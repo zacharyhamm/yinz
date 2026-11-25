@@ -723,6 +723,29 @@ raise SystemExit(result.returncode)
         self.assertFalse(worktree.exists())
         self.assertEqual(self.state()["closeout"]["pane"], "closed")
 
+    def test_installed_closeout_failed_capture_recaptures_and_cleans_up_in_one_call(self):
+        # The capture fails during the lifecycle (as while drive runs in the
+        # background); the recorded controller's own cleanup request recaptures it.
+        self.env["YINZ_SMOKE_CLOSEOUT_UNAVAILABLE"] = "1"
+        worktree = self.dispatch_completion_fixture(replay=False, offer_available=False)
+        self.assertNotIn("closeout", self.state())
+        self.env.pop("YINZ_SMOKE_CLOSEOUT_UNAVAILABLE")
+        self.env["YINZ_SMOKE_ISSUE_BEHAVIOR"] = f"issue-lifecycle-test-{self.item_id}"
+        self.env["YINZ_PANE_ID"] = "99"
+        launcher = [sys.executable, str(self.repo / "scripts/issue-lifecycle"), "--control", str(self.repo),
+                    "--item", str(self.item_id), "closeout", "--decision", "accept", "--request", "cleanup"]
+        result = subprocess.run(launcher, cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Only the recorded controller smoke/terminal_0", result.stdout + result.stderr)
+        self.assertTrue(worktree.exists())
+        self.env["YINZ_PANE_ID"] = "0"
+        self.lifecycle("closeout", flags=("--decision", "accept", "--request", "cleanup"))
+        self.assertFalse(worktree.exists())
+        self.assertEqual([e["effect"] for e in self.closeout_events()], ["pane"])
+        saved = self.state()["closeout"]
+        self.assertEqual((saved["authorizedRequest"], saved["git"], saved["pane"]), ("cleanup", "complete", "closed"))
+        self.assertEqual(self.git(self.repo, "branch", "--list", saved["target"]["branch"]), "")
+
     def test_installed_closeout_stale_offer_or_reused_conversation_preserves_targets(self):
         worktree, handoff = self.closeout_fixture()
         self.env["YINZ_SMOKE_CLOSEOUT_CONVERSATION"] = "replacement"

@@ -16,8 +16,13 @@ import {
   loadState,
   normalizeReceipt,
   saveState,
+  uniqueHandles,
 } from "./runtime.ts";
-import { yinzCommand, type YinzRunner } from "./yinz_agent.ts";
+import {
+  ControlIdentitySchema,
+  yinzCommand,
+  type YinzRunner,
+} from "./yinz_agent.ts";
 import {
   handoffMatchesState,
   handoffStateFields,
@@ -29,6 +34,9 @@ export const CloseoutArgsSchema = z.object({
   decision: z.enum(["accept", "decline"]).optional(),
   request: z.string().trim().min(1).optional(),
   bind: CloseoutOriginSchema.optional(),
+  // The invoking pane, supplied by the launcher. It may recapture an origin
+  // whose first capture failed, and only for the recorded controller pane.
+  control: ControlIdentitySchema.optional(),
 }).strip();
 export interface CloseoutDependencies {
   git: typeof gitOperation;
@@ -50,6 +58,26 @@ const ReplySchema = z.object({
   closeout_target: CloseoutFenceSchema.optional(),
 }).loose();
 type Origin = z.infer<typeof CloseoutOriginSchema>;
+type Control = z.infer<typeof ControlIdentitySchema>;
+const SavedOriginSchema = z.object({
+  origin: CloseoutOriginSchema.optional(),
+  unavailable: z.string().optional(),
+  control: z.unknown().optional(),
+}).loose();
+async function savedOrigin(context: Context) {
+  const raw = await context.readResource("controller-origin");
+  const saved = SavedOriginSchema.parse(raw ?? {});
+  const control = ControlIdentitySchema.safeParse(saved.control);
+  return {
+    exists: raw != null,
+    origin: saved.origin,
+    unavailable: saved.unavailable,
+    control: control.success ? control.data : undefined,
+  };
+}
+function sameControl(a: Control, b: { session: string; paneId: string }) {
+  return a.session === b.session && a.paneId === b.paneId;
+}
 async function command(
   context: Context,
   origin: { session: string },
@@ -98,32 +126,82 @@ function successfulFence(observed: z.infer<typeof ReplySchema>) {
   }
   return CloseoutFenceSchema.parse(observed.closeout_target);
 }
-/** First successful control binding is frozen independently of future placement settings. */
+function capturedOrigin(
+  control: Control,
+  observed: z.infer<typeof ReplySchema>,
+): Origin {
+  const fence = successfulFence(observed);
+  if (fence.pane_id !== control.paneId) {
+    throw new Error("Original controller unavailable");
+  }
+  return {
+    ...control,
+    server_instance: fence.server_instance,
+    provider: fence.provider,
+    conversation: fence.conversation,
+  };
+}
+/**
+ * First successful control binding is frozen independently of future placement
+ * settings. A failed capture (for example while the controller runs drive in
+ * the background) is retried for the same pane; another pane never replaces it.
+ */
 export async function captureCloseoutOrigin(
   context: Context,
   control: { session: string; paneId: string },
   deps = closeoutDependencies,
 ) {
-  if (await context.readResource("controller-origin") != null) return;
+  let saved: Awaited<ReturnType<typeof savedOrigin>>;
+  try {
+    saved = await savedOrigin(context);
+  } catch {
+    // Any existing record, even an unreadable one, freezes the origin.
+    return;
+  }
+  if (saved.origin) return;
+  if (saved.exists && !(saved.control && sameControl(saved.control, control))) {
+    return;
+  }
+  const pane = ControlIdentitySchema.parse({
+    session: control.session,
+    paneId: control.paneId,
+  });
   let record: Record<string, unknown>;
   try {
-    const observed = await snapshot(context, control, deps);
-    const fence = successfulFence(observed);
-    if (fence.pane_id !== control.paneId) {
-      throw new Error("Original controller unavailable");
-    }
     record = {
-      origin: {
-        ...control,
-        server_instance: fence.server_instance,
-        provider: fence.provider,
-        conversation: fence.conversation,
-      },
+      origin: capturedOrigin(pane, await snapshot(context, pane, deps)),
     };
   } catch (error) {
-    record = { unavailable: String(error), control };
+    record = { unavailable: String(error), control: pane };
   }
   await context.writeResource("controller-origin", "controller-origin", record);
+}
+function unavailableOrigin(
+  saved: Awaited<ReturnType<typeof savedOrigin>>,
+  control: Control | undefined,
+  cause?: unknown,
+) {
+  const diagnostic = [saved.unavailable, cause && String(cause)]
+    .filter(Boolean).join(" Recapture: ");
+  const prefix = `Original controller identity unavailable.${
+    diagnostic ? ` ${diagnostic}` : ""
+  }`;
+  const oneCall =
+    "closeout --decision accept --request '<the user's actual words>'";
+  if (saved.control) {
+    const pane = `${saved.control.session}/${saved.control.paneId}`;
+    if (control && !sameControl(saved.control, control)) {
+      return new Error(
+        `${prefix} Only the recorded controller ${pane} can recapture it; this pane is ${control.session}/${control.paneId}. Run ${oneCall} in the foreground from ${pane}, or retain remaining resources.`,
+      );
+    }
+    return new Error(
+      `${prefix} Remaining resources are retained. Cleanup still runs in one call: from controller ${pane}, run ${oneCall} in the foreground (not as a background task); it recaptures the identity before any effect.`,
+    );
+  }
+  return new Error(
+    `${prefix} Retain remaining resources, or from the controller pane call closeout with bind containing its exact session, paneId, server_instance, provider and conversation; with the user's cleanup request, bind, decision and request together decide in one call.`,
+  );
 }
 function binding(state: LifecycleState) {
   if (state.phase !== "done" || !state.outcome?.outcomeMet || !state.receipt) {
@@ -245,25 +323,40 @@ export async function offerCloseout(
   state: LifecycleState,
   deps = closeoutDependencies,
   bind?: Origin,
+  control?: Control,
 ) {
   await validate(context, state, deps);
   if (state.closeout && state.closeout.decision !== "invalidated") {
     return { state, dataHandles: [] };
   }
-  const raw = await context.readResource("controller-origin");
-  const saved = z.object({
-    origin: CloseoutOriginSchema.optional(),
-    unavailable: z.string().optional(),
-  }).loose().parse(raw ?? {});
-  const remembered = saved.origin ?? state.closeout?.origin;
-  const origin = bind ?? remembered;
-  if (!origin) {
-    throw new Error(
-      `Original controller identity unavailable. ${
-        saved.unavailable ?? ""
-      } Retain remaining resources, or call closeout with bind containing the exact session, paneId, server_instance, provider and conversation to create an offer before consenting`,
-    );
+  const saved = await savedOrigin(context);
+  // A failed capture can succeed after a binding created the closeout; the
+  // offered controller stays frozen and a later capture never replaces it.
+  if (
+    saved.origin && state.closeout?.origin &&
+    JSON.stringify(saved.origin) !== JSON.stringify(state.closeout.origin)
+  ) {
+    throw new Error("Binding cannot replace the original controller");
   }
+  const remembered = state.closeout?.origin ?? saved.origin;
+  let origin = bind ?? remembered;
+  let captured: z.infer<typeof ReplySchema> | undefined;
+  if (
+    !origin && control && saved.control && sameControl(saved.control, control)
+  ) {
+    // The recorded controller is invoking closeout itself: its first capture
+    // failed, so observe it now. The fence checks below still apply.
+    try {
+      captured = await snapshot(context, saved.control, deps);
+      origin = capturedOrigin(saved.control, captured);
+    } catch (error) {
+      throw unavailableOrigin(saved, control, error);
+    }
+    await context.writeResource("controller-origin", "controller-origin", {
+      origin,
+    });
+  }
+  if (!origin) throw unavailableOrigin(saved, control);
   if (remembered && JSON.stringify(remembered) !== JSON.stringify(origin)) {
     throw new Error("Binding cannot replace the original controller");
   }
@@ -279,7 +372,7 @@ export async function offerCloseout(
   ) {
     return saveOfferedRecovery(context, state, deps);
   }
-  const observed = await snapshot(context, origin, deps);
+  const observed = captured ?? await snapshot(context, origin, deps);
   if (
     recovering && prior.git === "complete" &&
     prior.pane === "unknown" && observed.outcome === "target_not_found" &&
@@ -433,12 +526,26 @@ export async function closeout(
         "No current closeout offer: omit handoffId and pass the user's request to offer and decide in one call",
       );
     }
-    if (args.decision && args.bind) {
+    if (
+      args.decision && args.bind &&
+      !(args.control && sameControl(args.control, args.bind))
+    ) {
       // A caller-supplied binding names the pane to close; the user must see
-      // that exact controller before deciding.
+      // that exact controller before deciding, unless it is the very pane
+      // where the user asked for cleanup.
       throw new Error(
-        "A binding creates an offer only: present it, then record the user's decision in a separate closeout call",
+        "A binding creates an offer only unless it names the invoking pane: present it, then record the user's decision in a separate closeout call",
       );
+    }
+    if (args.decision && args.bind) {
+      // A failed capture names its controller; another pane binding itself
+      // must not replace it in one call.
+      const saved = await savedOrigin(context);
+      if (saved.control && !sameControl(saved.control, args.bind)) {
+        throw new Error(
+          `A binding of a pane other than the recorded controller ${saved.control.session}/${saved.control.paneId} creates an offer only: present it, then record the user's decision in a separate closeout call`,
+        );
+      }
     }
     if (args.decision === "accept" && state.closeout?.authorizedRequest) {
       // Re-completion recovers the earlier operation as a renewed offer,
@@ -447,21 +554,23 @@ export async function closeout(
         "Closeout recovery renews an earlier acceptance: run closeout without a decision, present the offer, then accept with its handoffId",
       );
     }
-    const offered = await offerCloseout(context, state, deps, args.bind);
+    const offered = await offerCloseout(
+      context,
+      state,
+      deps,
+      args.bind,
+      args.control,
+    );
     if (!args.decision) return { dataHandles: offered.dataHandles };
     // The user's own cleanup request is the decision; the offer only records
     // the exact targets it covers. Every target check still runs below.
-    const decided = await decide(context, state, args, deps);
-    // Swamp requires unique output names; both steps save state.
+    const { bind: _bind, ...decision } = args;
+    const decided = await decide(context, state, decision, deps);
     return {
-      dataHandles: [
-        ...new Map(
-          [...offered.dataHandles, ...decided.dataHandles].map((handle) => [
-            handle.name,
-            handle,
-          ]),
-        ).values(),
-      ],
+      dataHandles: uniqueHandles([
+        ...offered.dataHandles,
+        ...decided.dataHandles,
+      ]),
     };
   }
   return decide(context, state, args, deps);

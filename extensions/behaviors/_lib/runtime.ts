@@ -15,6 +15,10 @@ export const GlobalArgsSchema = z.object({
 }).strict();
 
 export type Handle = { name: string };
+/** Swamp rejects repeated output names; keep the last handle written for each. */
+export function uniqueHandles<T extends Handle>(handles: T[]): T[] {
+  return [...new Map(handles.map((handle) => [handle.name, handle])).values()];
+}
 export interface Context {
   repoDir: string;
   modelId: string;

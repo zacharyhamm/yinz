@@ -419,10 +419,18 @@ it and obtain fresh explicit acceptance or decline for the still-pending origina
 pane. Decline is terminal for drive and resume, with no repeated offer. Successful
 Git deletion and the completed issue remain recorded.
 
+A failed origin capture (`Original controller identity unavailable`, typically
+because the controller ran `drive` as a background task) is retried when the
+recorded controller runs `closeout` in the foreground: the user's cleanup request
+still decides in one call. If the diagnostic names another recorded controller,
+run it there. Never work around a refusal by removing the worktree or branch with
+Git or by closing the controller pane yourself: that leaves the lifecycle without
+a cleanup record.
+
 Legacy/missing origins and older servers retain resources. Use the explicit
-exact-target `bind` procedure in the [lifecycle guide](../../../../docs/ISSUE_LIFECYCLE.md#optional-resource-close-out)
-to create an offer before consent; never choose the latest worker or invoking
-pane. Snapshot refusals preserve the server reason, such as `Controller closeout
+exact-target `bind` procedure in the [lifecycle guide](../../../../docs/ISSUE_LIFECYCLE.md#optional-resource-close-out);
+it decides in one call only when it binds the invoking pane, otherwise present the
+offer before consent. Never choose the latest worker or another pane. Snapshot refusals preserve the server reason, such as `Controller closeout
 would affect other panes`; resolve that condition before retrying the offer.
 Accepted cleanup facts survive rollback/refresh while current consent is revoked.
 After rollback to summarize, record the corrected outcome again. With the same

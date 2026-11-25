@@ -1,8 +1,10 @@
 import {
+  captureCloseoutOrigin,
   closeout,
   CloseoutArgsSchema,
   offerCloseout,
 } from "./_lib/issue_closeout.ts";
+import { ControlIdentitySchema } from "./_lib/yinz_agent.ts";
 /** Agenda-backed issue development with local Git integration and durable evidence. */
 import { z } from "npm:zod@4.6.7";
 import {
@@ -53,6 +55,7 @@ import {
   normalizeFailure,
   normalizeReceipt,
   saveState,
+  uniqueHandles,
   withIssue,
 } from "./_lib/runtime.ts";
 import { RoundRecord } from "./_lib/review_continuity.ts";
@@ -73,6 +76,12 @@ const StartArgs = z.object({
   // The workflow supplies {} when no default was selected.
   agent: z.union([
     WorkerSelectionSchema,
+    z.object({}).strict().transform(() => undefined),
+  ]).optional(),
+  // The invoking controller pane. Start runs in the foreground, where the
+  // closeout identity snapshot can succeed; {} when outside a Yinz pane.
+  control: z.union([
+    ControlIdentitySchema,
     z.object({}).strict().transform(() => undefined),
   ]).optional(),
 })
@@ -342,6 +351,9 @@ export const behavior = {
                 issueKey,
               });
             }
+            // Retries only a failed capture for the same controller pane.
+            const { control } = StartArgs.parse(args);
+            if (control) await captureCloseoutOrigin(context, control);
             // Repeated start never replaces the origin; say which one workers keep.
             context.logger.info(
               "Resuming existing issue {issue}; workers keep {worktree}",
@@ -392,6 +404,9 @@ export const behavior = {
             worktree: origin.worktree,
             issueKey,
           });
+          if (parsed.control) {
+            await captureCloseoutOrigin(context, parsed.control);
+          }
           return saved;
         }),
     },
@@ -652,13 +667,7 @@ export const behavior = {
           try {
             const offered = await offerCloseout(context, next);
             return {
-              dataHandles: [
-                ...new Map(
-                  [...filed, ...offered.dataHandles].map(
-                    (handle) => [handle.name, handle],
-                  ),
-                ).values(),
-              ],
+              dataHandles: uniqueHandles([...filed, ...offered.dataHandles]),
             };
           } catch (error) {
             // Optional cleanup cannot undo successful Agenda/outcome completion.
@@ -673,7 +682,8 @@ export const behavior = {
               ...handoffStateFields(StateSchema.parse(next)),
               presentation: reason,
             });
-            return { dataHandles: [...filed, handoff] };
+            // Completion saves state once per filed follow-up.
+            return { dataHandles: uniqueHandles([...filed, handoff]) };
           }
         }),
     },

@@ -497,7 +497,15 @@ else:
     const interrupted = await loadState(fixture.context);
     equal(interrupted.phase, "merged");
     equal(interrupted.reviewFollowUps![0].agendaItem?.status, "creating");
-    await behavior.methods.summarize.execute(summary, fixture.context);
+    const { dataHandles } = await behavior.methods.summarize.execute(
+      summary,
+      fixture.context,
+    );
+    // Each filed follow-up saves state, and closeout is unavailable here:
+    // Swamp rejects a result naming the same output twice.
+    const names = dataHandles.map((handle) => handle.name);
+    equal(names.length, new Set(names).size);
+    assert(names.includes("state") && names.includes("handoff"));
     const completed = await loadState(fixture.context);
     equal(completed.phase, "done");
     const filed = completed.reviewFollowUps![0].agendaItem!;
@@ -550,6 +558,90 @@ Deno.test("existing lifecycle start resumes without writing or consulting Agenda
     );
     equal(fixture.writes, []);
   } finally {
+    await Deno.remove(repo, { recursive: true });
+  }
+});
+
+Deno.test("start captures the invoking controller's closeout identity and retries only a failed capture", async () => {
+  const repo = await tempRepo();
+  const previousPath = Deno.env.get("PATH");
+  try {
+    const bin = join(repo, "vault-bin");
+    const reply = join(repo, "snapshot.json");
+    await Deno.writeTextFile(
+      join(bin, "yinz"),
+      `#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+assert args[:3] == ["--session", "dev", "agent"] and args[-1] == "--json", args
+if args[3] == "closeout-support":
+    print(json.dumps({"outcome": "ok", "output": "agent-controller-closeout-v1", "server_instance": "incarnation"}))
+else:
+    assert args[3:5] == ["closeout-snapshot", "terminal_4"], args
+    print(pathlib.Path(${JSON.stringify(reply)}).read_text())
+`,
+    );
+    await Deno.chmod(join(bin, "yinz"), 0o755);
+    Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
+    const busy =
+      "Controller has background work, a draft or unverified input; inspect before closeout";
+    await Deno.writeTextFile(
+      reply,
+      JSON.stringify({
+        outcome: "rejected",
+        message: busy,
+        server_instance: "incarnation",
+      }),
+    );
+    const fixture = fakeContext(repo, createState(issue));
+    const control = { session: "dev", paneId: "terminal_4" };
+    await behavior.methods.start.execute({ control }, fixture.context);
+    const failed = fixture.resources.get("controller-origin") as {
+      unavailable: string;
+      control: unknown;
+    };
+    assert(failed.unavailable.includes(busy), failed.unavailable);
+    equal(failed.control, control);
+    await Deno.writeTextFile(
+      reply,
+      JSON.stringify({
+        outcome: "ok",
+        server_instance: "incarnation",
+        closeout_target: {
+          server_instance: "incarnation",
+          pane_id: "terminal_4",
+          provider: "claude",
+          conversation: "conversation",
+          input_revision: 3,
+          turn: "turn",
+        },
+      }),
+    );
+    // Another pane never replaces the recorded controller.
+    await behavior.methods.start.execute(
+      { control: { session: "dev", paneId: "terminal_5" } },
+      fixture.context,
+    );
+    equal(fixture.resources.get("controller-origin"), failed);
+    await behavior.methods.start.execute({ control }, fixture.context);
+    const origin = {
+      ...control,
+      server_instance: "incarnation",
+      provider: "claude",
+      conversation: "conversation",
+    };
+    equal(fixture.resources.get("controller-origin"), { origin });
+    // A successful capture is frozen.
+    await Deno.writeTextFile(reply, JSON.stringify({ outcome: "rejected" }));
+    await behavior.methods.start.execute({ control }, fixture.context);
+    equal(fixture.resources.get("controller-origin"), { origin });
+    equal(
+      fixture.writes.map((write) => write.name),
+      ["controller-origin", "controller-origin"],
+    );
+  } finally {
+    if (previousPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", previousPath);
     await Deno.remove(repo, { recursive: true });
   }
 });

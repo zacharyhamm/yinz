@@ -78,6 +78,9 @@ else:
                     "TEST_VAULT_LOG": str(self.log), "TEST_VAULT_VALUE": str(self.value),
                     "TEST_CANONICAL_ROOT": str(self.control),
                     "SWAMP_SERVER_URL": "http://must-not-use.invalid", "SWAMP_REPO_DIR": "/wrong"}
+        # Tests opt in to an invoking pane; a Yinz pane running the suite must not leak one.
+        for key in ("YINZ_SESSION_NAME", "YINZ_PANE_ID"):
+            self.env.pop(key, None)
 
     def launch(self, command="status", *args, cwd=None, stdin=None):
         return subprocess.run([sys.executable, str(LAUNCHER), "--control", str(self.control),
@@ -153,13 +156,17 @@ else:
 
     def test_closeout_dispatch_is_thin_and_recovery_does_not_replace_target(self):
         self.env.update(YINZ_SESSION_NAME="recovery", YINZ_PANE_ID="99")
-        for method in ("closeout", "resume-closeout"):
+        # closeout names the invoking pane, which the behavior uses only to
+        # recapture a failed origin for that same recorded controller.
+        expected = {"closeout": {"control": {"session": "recovery", "paneId": "terminal_99"}},
+                    "resume-closeout": {}}
+        for method, inputs in expected.items():
             with self.subTest(method=method):
                 result = self.launch(method)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 call = self.calls()[-1]
                 self.assertEqual(call["args"][:4], ["behavior", "run", "issue-work-7", method.replace("-", "_")])
-                self.assertEqual(call["input"], {})
+                self.assertEqual(call["input"], inputs)
 
     def start_input(self):
         return next(call["input"] for call in reversed(self.calls())
@@ -191,6 +198,12 @@ else:
         self.assertEqual(self.calls()[-1]["args"][:2], ["data", "query"])
         self.assertIn('name == "state"', self.calls()[-1]["args"][2])
         self.assertIn(f"Issue issue-work-7: workers use {self.origin.resolve()}", result.stderr)
+
+    def test_start_passes_invoking_pane_for_closeout_identity(self):
+        self.env.update(YINZ_SESSION_NAME="dev", YINZ_PANE_ID="4")
+        result = self.launch("start")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.start_input()["control"], {"session": "dev", "paneId": "terminal_4"})
 
     def test_start_on_main_implies_new_worktree_and_flag_overrides_feature_origin(self):
         canonical = f"{self.control}/.worktrees/issue-7"

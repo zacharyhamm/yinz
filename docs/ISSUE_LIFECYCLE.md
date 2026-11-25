@@ -1104,13 +1104,29 @@ The first successfully observed controller binding is stored independently of
 later worker placement. An offer pins that session, server incarnation, terminal
 pane, provider and conversation. Acceptance samples a fresh fence for the
 accepting turn. Recovery never substitutes its invoking pane, an active pane or
-a worker. Old states, missing origin records and servers without
+a worker.
+
+The launcher passes the invoking pane to `start`, worker launches and `closeout`.
+`start` runs in the foreground and captures the binding there. The server refuses
+a snapshot while the controller has background work, a draft or unverified input,
+so a capture can fail, for example while the controller runs `drive` as a
+background task. A failed capture records the pane and its diagnostic. Later
+captures retry it for that same pane only; another pane never replaces the record,
+and a successful binding is frozen. When the recorded controller itself runs
+`closeout`, a failed capture is retried before the offer. A user's cleanup
+request then still decides in one call, and every fence and target check applies.
+Run that call in the foreground for the same reason. The diagnostic names the
+recorded controller when another pane asks.
+
+Old states, missing origin records and servers without
 `agent-controller-closeout-v1` retain resources with a diagnostic. To explicitly
 bind an unavailable legacy origin, inspect the exact intended controller using
 `yinz --session development agent closeout-snapshot terminal_7 --json`, then call
 `closeout` with `bind: {session, paneId, server_instance, provider, conversation}`.
-This creates an offer only; present it before a separate accept/decline request.
-An existing qualified original binding cannot be replaced by this operation.
+A binding creates an offer only, to present before a separate accept/decline
+request, unless it names the invoking pane: then the pane to close is the one
+where the user asked, and a binding with the user's cleanup request decides in one
+call. An existing qualified original binding cannot be replaced by this operation.
 Snapshot refusals retain the server's diagnostic, for example `Controller closeout
 would affect other panes`. Resolve that reported condition before requesting an
 offer again; a refusal never authorizes a replacement controller.

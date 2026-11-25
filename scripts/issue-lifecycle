@@ -234,8 +234,13 @@ def main():
         agent = resolve_agent(control, inputs)
         inputs = {"agent": agent} if agent else {}
     identity = control_identity()
-    if args.command in ("drive", "agent", "restart-agent") and identity:
+    # Start runs in the foreground, where the controller's closeout identity can
+    # be captured; closeout lets the recorded controller recapture a failed one.
+    if args.command in ("start", "drive", "agent", "restart-agent", "closeout") and identity:
         inputs["control"] = identity
+    elif args.command == "closeout":
+        # Only the launcher attests the invoking pane; an input file cannot claim one.
+        inputs.pop("control", None)
     if args.command == "status" and inputs:
         parser.error("status takes no method inputs")
     if args.command == "verify" and inputs:

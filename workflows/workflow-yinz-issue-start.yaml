@@ -33,6 +33,17 @@ inputs:
         effort:
           type: string
           minLength: 1
+    control:
+      type: object
+      default: {}
+      additionalProperties: false
+      properties:
+        session:
+          type: string
+          minLength: 1
+        paneId:
+          type: string
+          pattern: "^terminal_[0-9]+$"
 jobs:
   - name: capture
     steps:
@@ -49,6 +60,7 @@ jobs:
             workerWorktree: ${{ inputs.workerWorktree }}
             newWorktree: ${{ inputs.newWorktree }}
             agent: ${{ inputs.agent }}
+            control: ${{ inputs.control }}
         dependsOn: []
         weight: 0
         allowFailure: false

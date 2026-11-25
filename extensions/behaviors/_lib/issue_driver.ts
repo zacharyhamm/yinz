@@ -64,6 +64,7 @@ import {
   loadState,
   normalizeReceipt,
   saveState,
+  uniqueHandles,
 } from "./runtime.ts";
 import {
   checkLogQuery,
@@ -1111,11 +1112,7 @@ async function drive(
     );
     // Swamp requires unique output names even when a foreground invocation has
     // written several versions of state, driver and agent-task along the way.
-    return {
-      dataHandles: [
-        ...new Map(handles.map((handle) => [handle.name, handle])).values(),
-      ],
-    };
+    return { dataHandles: uniqueHandles(handles) };
   }
 
   // Ordinary timeouts observed by this invocation for the current task.
@@ -1746,7 +1743,13 @@ async function drive(
         let offered = state;
         try {
           if (dependencies.offerCloseout) {
-            const result = await dependencies.offerCloseout(context, state);
+            const result = await dependencies.offerCloseout(
+              context,
+              state,
+              undefined,
+              undefined,
+              input.control,
+            );
             offered = result.state;
             handles.push(...result.dataHandles);
           }
@@ -1769,7 +1772,7 @@ async function drive(
             : "authorize_closeout",
           offered.closeout
             ? closeoutPresentation(offered)
-            : "Original controller identity unavailable; call closeout with an exact explicit binding to create an offer, or retain resources",
+            : "Original controller identity unavailable; run closeout from the recorded controller in the foreground, or call closeout with an exact explicit binding, or retain resources",
         );
       }
 

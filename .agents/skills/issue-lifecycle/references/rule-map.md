@@ -316,6 +316,7 @@ D036, D038, D039, D056 and D058.
 | R059 | (new) | Legacy states collected in one section | [Design: legacy states](../../../../docs/ISSUE_LIFECYCLE.md#legacy-states) |
 | R060 | (new) | A user cleanup request is closeout acceptance: one call offers and accepts, handoffId optional, targets still revalidated (supersedes R040 and the separate-consent wording) | [Design: optional close-out](../../../../docs/ISSUE_LIFECYCLE.md#optional-resource-close-out), [Code: issue_closeout.ts closeout](../../../../extensions/behaviors/_lib/issue_closeout.ts) |
 | R061 | (new) | drive completes a landed merge automatically (outcome, follow-ups, Agenda done); summarize handoff only after an explicit outcome rollback | [Design: automatic completion](../../../../docs/ISSUE_LIFECYCLE.md#automatic-completion), [Code: issue_completion.ts](../../../../extensions/behaviors/_lib/issue_completion.ts) |
+| R062 | (new) | Origin capture runs at start, retries a failed capture for the same pane only, and the recorded controller's foreground closeout recaptures it before deciding in one call; a binding of the invoking pane decides in one call; never delete lifecycle resources manually | [Design: optional close-out](../../../../docs/ISSUE_LIFECYCLE.md#optional-resource-close-out), [Recovery: close-out](recovery.md#close-out-failures), [Code: issue_closeout.ts captureCloseoutOrigin](../../../../extensions/behaviors/_lib/issue_closeout.ts) |
 
 ## Review-loop revision
 

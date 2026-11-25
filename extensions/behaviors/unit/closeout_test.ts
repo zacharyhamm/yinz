@@ -1033,6 +1033,150 @@ Deno.test("closeout unused rollback offer gets new identity but executed changed
   }
 });
 
+const control = { session: "original", paneId: "terminal_7" };
+const busy =
+  "Controller has background work, a draft or unverified input; inspect before closeout";
+function failedCapture() {
+  return { unavailable: `Error: ${busy}`, control };
+}
+
+Deno.test("closeout capture retries a failed capture for the same controller only", async () => {
+  const h = fixture();
+  h.resources.delete("controller-origin");
+  h.snapshotReply({
+    outcome: "rejected",
+    message: busy,
+    server_instance: "incarnation",
+  });
+  await captureCloseoutOrigin(h.context, control, h.deps);
+  const failed = h.resources.get("controller-origin") as {
+    unavailable: string;
+    control: unknown;
+  };
+  assert(failed.unavailable.includes(busy));
+  equal(failed.control, control);
+  h.snapshotReply(undefined);
+  await captureCloseoutOrigin(
+    h.context,
+    { session: "original", paneId: "terminal_8" },
+    h.deps,
+  );
+  equal(h.resources.get("controller-origin"), failed);
+  await captureCloseoutOrigin(h.context, control, h.deps);
+  equal(h.resources.get("controller-origin"), { origin });
+  h.snapshotReply({ outcome: "rejected", server_instance: "incarnation" });
+  await captureCloseoutOrigin(h.context, control, h.deps);
+  equal(h.resources.get("controller-origin"), { origin });
+});
+
+Deno.test("closeout one-call cleanup recaptures a failed origin from the recorded controller", async () => {
+  const h = fixture();
+  h.resources.set("controller-origin", failedCapture());
+  const { dataHandles } = await closeout(
+    h.context,
+    { decision: "accept", request: "cleanup", control },
+    h.deps,
+  );
+  const names = dataHandles.map((handle) => handle.name);
+  equal(names.length, new Set(names).size);
+  equal(h.events.filter((e) => e.startsWith("effect:")), [
+    "effect:worktree",
+    "effect:branch",
+    "effect:pane",
+  ]);
+  equal(h.resources.get("controller-origin"), { origin });
+  equal(h.state().closeout?.origin, origin);
+  equal(h.state().closeout?.authorizedRequest, "cleanup");
+  equal(h.state().closeout?.pane, "closed");
+});
+
+Deno.test("closeout recapture refuses another pane and a busy controller without effects", async () => {
+  const h = fixture();
+  h.resources.set("controller-origin", failedCapture());
+  await rejects(
+    () =>
+      closeout(h.context, {
+        decision: "accept",
+        request: "cleanup",
+        control: { session: "original", paneId: "terminal_8" },
+      }, h.deps),
+    "Only the recorded controller original/terminal_7 can recapture it",
+  );
+  // Without an invoking pane the diagnostic names the one-call route.
+  await rejects(
+    () =>
+      closeout(h.context, { decision: "accept", request: "cleanup" }, h.deps),
+    "from controller original/terminal_7, run closeout --decision accept",
+  );
+  h.snapshotReply({
+    outcome: "rejected",
+    message: "Controller closeout would affect other panes",
+    server_instance: "incarnation",
+  });
+  await rejects(
+    () =>
+      closeout(h.context, {
+        decision: "accept",
+        request: "cleanup",
+        control,
+      }, h.deps),
+    "Recapture: Error: Original controller unavailable; retain remaining resources: Controller closeout would affect other panes",
+  );
+  equal(h.resources.get("controller-origin"), failedCapture());
+  assert(!h.state().closeout);
+  equal(
+    h.events.filter((e) => e.startsWith("effect:") || e === "observe:preview"),
+    [],
+  );
+});
+
+Deno.test("closeout binding the invoking pane decides in one call", async () => {
+  const h = fixture();
+  h.resources.delete("controller-origin");
+  await rejects(
+    () =>
+      closeout(h.context, {
+        bind: origin,
+        decision: "accept",
+        request: "cleanup",
+        control: { session: "original", paneId: "terminal_8" },
+      }, h.deps),
+    "binding creates an offer only",
+  );
+  assert(!h.state().closeout);
+  await closeout(h.context, {
+    bind: origin,
+    decision: "accept",
+    request: "cleanup",
+    control,
+  }, h.deps);
+  equal(h.events.filter((e) => e.startsWith("effect:")), [
+    "effect:worktree",
+    "effect:branch",
+    "effect:pane",
+  ]);
+  equal(h.state().closeout?.origin, origin);
+  equal(h.state().closeout?.pane, "closed");
+});
+
+Deno.test("closeout self-binding cannot replace a recorded failed controller in one call", async () => {
+  const h = fixture();
+  h.resources.set("controller-origin", failedCapture());
+  const other = { session: "original", paneId: "terminal_8" };
+  await rejects(
+    () =>
+      closeout(h.context, {
+        bind: { ...origin, ...other },
+        decision: "accept",
+        request: "cleanup",
+        control: other,
+      }, h.deps),
+    "recorded controller original/terminal_7 creates an offer only",
+  );
+  assert(!h.state().closeout);
+  equal(h.events.filter((e) => e.startsWith("effect:")), []);
+});
+
 for (const outcome of ["rejected", "target_not_found"]) {
   Deno.test(`closeout ${outcome} snapshot preserves actionable diagnostic during capture and offer`, async () => {
     const h = fixture();
