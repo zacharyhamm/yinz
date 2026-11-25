@@ -227,6 +227,7 @@ Deno.test("one unreviewed version has defined ratios of 1", () => {
   equal(result.firstVersion, 1);
   const [record] = result.versions;
   equal(record.findingsBySeverity, null);
+  equal(record.openFindingsBySeverity, null);
   equal(record.newFindingIds, []);
   equal(record.ratios, { size: 1, files: 1 });
   equal(record.files, 2);
@@ -358,7 +359,7 @@ Deno.test("archive shapes from real transitions keep one record per version", ()
   state = transition(state, "review_plan", review(2, ["F1", "F4"]));
   const rereviewed = metrics(state);
   // v2 uses its re-review. F3, raised only by the superseded review, is
-  // earlier for every later review and new for no version (assumption 5).
+  // earlier for every later version and new for no version.
   equal(field(rereviewed, "version"), [1, 2]);
   equal(field(rereviewed, "newFindingIds"), [["F1", "F2"], ["F4"]]);
   equal(rereviewed.versions[1].findingsBySeverity, {
@@ -429,12 +430,58 @@ Deno.test("a re-review repeating a superseded review is the version's review", (
   equal(result.versions[1].newFindingIds, ["F2"]);
 });
 
+Deno.test("a re-review keeping an ID does not hide it from its version", () => {
+  const reworded = (id: string, text: string) => ({
+    ...finding(id),
+    description: text,
+  });
+  let direct = transition(classified(), "plan", content(fileList(3)));
+  direct = transition(direct, "review_plan", review(1, ["F1"]));
+  direct = transition(direct, "plan", content(fileList(4)));
+  let state = transition(direct, "review_plan", {
+    planVersion: 2,
+    findings: [reworded("F2", "First wording")],
+  });
+  direct = transition(direct, "review_plan", {
+    planVersion: 2,
+    findings: [reworded("F2", "Second wording"), finding("F3")],
+  });
+
+  // The rollback archives the first review, which differs from the re-review
+  // that keeps F2 under its ID, so both reviews of v2 stay in history.
+  state = rollbackState(state, "review_plan", UUIDS[0]);
+  state = transition(state, "review_plan", {
+    planVersion: 2,
+    findings: [reworded("F2", "Second wording"), finding("F3")],
+  });
+  equal(
+    state.planningContext!.history.map((h) => h.review?.findings.length),
+    [1, 1],
+  );
+  equal(state.planReview?.findings.length, 2);
+  const result = metrics(state);
+  equal(field(result, "newFindingIds"), [["F1"], ["F2", "F3"]]);
+  // The rollback alone does not change the version's numbers.
+  equal(
+    field(result, "newFindingIds"),
+    field(metrics(direct), "newFindingIds"),
+  );
+
+  // Both reviews of v2 are earlier for v3.
+  state = transition(state, "plan", content(fileList(5)));
+  state = transition(state, "review_plan", review(3, ["F2", "F3", "F4"]));
+  equal(field(metrics(state), "newFindingIds"), [["F1"], ["F2", "F3"], [
+    "F4",
+  ]]);
+});
+
 Deno.test("legacy plans, root files and empty first versions", () => {
   const empty = planOf(1, [], { legacy: true });
   const result = metrics(stateWith({
     history: [{ generation: 0, plan: empty }],
     plan: planOf(2, ["Cargo.toml", "src/a.rs", "src/b.rs"], { legacy: true }),
-    // Reviewer-resolved findings still count by their reported severity.
+    // Reviewer-resolved findings count by their reported severity in
+    // findingsBySeverity and are left out of openFindingsBySeverity.
     planReview: {
       planVersion: 2,
       findings: [
@@ -454,4 +501,38 @@ Deno.test("legacy plans, root files and empty first versions", () => {
     high: 0,
     critical: 0,
   });
+  equal(result.versions[1].openFindingsBySeverity, {
+    low: 0,
+    medium: 1,
+    high: 0,
+    critical: 0,
+  });
+  equal(field(result, "openFindingsBySeverity")[0], null);
+});
+
+Deno.test("open counts fall while resolved findings are carried forward", () => {
+  const result = metrics(stateWith({
+    history: [{
+      generation: 0,
+      plan: planOf(1, fileList(3)),
+      review: review(1, ["F3", "F4"]),
+    }],
+    plan: planOf(2, fileList(3)),
+    planReview: {
+      planVersion: 2,
+      findings: [
+        { ...finding("F3"), resolution: "Verified fixed" },
+        { ...finding("F4"), resolution: "Verified fixed" },
+        finding("F5"),
+      ],
+    },
+  }));
+  equal(field(result, "findingsBySeverity"), [
+    { low: 0, medium: 0, high: 1, critical: 1 },
+    { low: 1, medium: 0, high: 1, critical: 1 },
+  ]);
+  equal(field(result, "openFindingsBySeverity"), [
+    { low: 0, medium: 0, high: 1, critical: 1 },
+    { low: 1, medium: 0, high: 0, critical: 0 },
+  ]);
 });

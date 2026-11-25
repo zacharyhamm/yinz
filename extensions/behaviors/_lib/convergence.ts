@@ -33,12 +33,21 @@ export interface PlanVersionMetrics {
   checks: number;
   /**
    * Reviewer-reported severities of every finding in the version's latest
-   * review; adjudications and resolution text are ignored. Null when unreviewed.
+   * review, including findings it retains with a resolution; adjudications
+   * are ignored. Null when unreviewed.
    */
   findingsBySeverity: SeverityCounts | null;
   /**
-   * IDs in the version's latest review that no earlier review in the
-   * generation reported, in review order. Empty when unreviewed.
+   * As findingsBySeverity, counting only findings the reviewer left without a
+   * resolution, the same filter as blockingPlanFindings. A reviewer may carry
+   * verified-fixed findings forward, so this is the count that falls as
+   * planning converges. Null when unreviewed.
+   */
+  openFindingsBySeverity: SeverityCounts | null;
+  /**
+   * IDs in the version's latest review that no review of an earlier version
+   * in the generation reported, in review order. Re-reviews of the same
+   * version never hide each other's IDs. Empty when unreviewed.
    */
   newFindingIds: string[];
   steps: StepMetrics[];
@@ -64,9 +73,9 @@ function topLevel(file: string): string {
   return slash < 0 ? "." : file.slice(0, slash);
 }
 
-function severityCounts(review: PlanReview): SeverityCounts {
+function severityCounts(findings: PlanReview["findings"]): SeverityCounts {
   const counts: SeverityCounts = { low: 0, medium: 0, high: 0, critical: 0 };
-  for (const finding of review.findings) counts[finding.severity] += 1;
+  for (const finding of findings) counts[finding.severity] += 1;
   return counts;
 }
 
@@ -88,51 +97,62 @@ export function planMetrics(state: LifecycleState): PlanMetrics {
   for (const entry of entries) plans.set(entry.plan.version, entry.plan);
   if (state.plan) plans.set(state.plan.version, state.plan);
 
-  // Chronological reviews. Versions only increase, so a stable sort by version
-  // keeps history order and tolerates in-place archive replacement.
-  const reviews: PlanReview[] = [
-    ...entries.flatMap((entry) => entry.review ? [entry.review] : []),
-    ...(state.planReview ? [state.planReview] : []),
-  ].sort((a, b) => a.planVersion - b.planVersion);
-
-  // Equal reviews of one version count once, at their first occurrence, so a
-  // review is never compared with its own archived copy. A version's review
-  // is its latest occurrence: the current planReview when one is present,
-  // even when it repeats an earlier review that a re-review superseded.
-  const listed: { review: PlanReview; key: string }[] = [];
-  const latest = new Map<number, number>();
-  for (const review of reviews) {
-    const key = canonical(review);
-    let index = listed.findIndex((item) => item.key === key);
-    if (index < 0) index = listed.push({ review, key }) - 1;
-    latest.set(review.planVersion, index);
+  // Reviews per version in chronological order. Versions only increase, so a
+  // stable sort by version keeps history order and tolerates in-place archive
+  // replacement. A version's review is its last one: the current planReview
+  // when present, even when it repeats a review that a re-review superseded.
+  const reviews = new Map<number, PlanReview[]>();
+  for (
+    const review of [
+      ...entries.flatMap((entry) => entry.review ? [entry.review] : []),
+      ...(state.planReview ? [state.planReview] : []),
+    ].sort((a, b) => a.planVersion - b.planVersion)
+  ) {
+    reviews.set(review.planVersion, [
+      ...(reviews.get(review.planVersion) ?? []),
+      review,
+    ]);
   }
 
-  // Every listed review, including a superseded re-review, makes its IDs
-  // earlier for every later review in the generation.
+  // A version's new IDs are those of its latest review that no review of a
+  // lower version reported. Every review of a version, including a superseded
+  // re-review, makes its IDs earlier for higher versions only, so a re-review
+  // that keeps an ID never hides it from its own version.
+  const latest = new Map<number, { review: PlanReview; newIds: string[] }>();
   const seen = new Set<string>();
-  const unseen = listed.map(({ review }) => {
-    const ids = review.findings.map((finding) => finding.id).filter((id) =>
-      !seen.has(id)
-    );
-    for (const finding of review.findings) seen.add(finding.id);
-    return ids;
-  });
+  for (const [version, versionReviews] of reviews) {
+    const review = versionReviews[versionReviews.length - 1];
+    latest.set(version, {
+      review,
+      newIds: review.findings.map((finding) => finding.id).filter((id) =>
+        !seen.has(id)
+      ),
+    });
+    for (const { findings } of versionReviews) {
+      for (const finding of findings) seen.add(finding.id);
+    }
+  }
 
   const records = [...plans.values()]
     .sort((a, b) => a.version - b.version)
     .map((plan) => {
       const files = distinctFiles(plan);
-      const index = latest.get(plan.version);
-      const review = index === undefined ? undefined : listed[index].review;
+      const reviewed = latest.get(plan.version);
       return {
         version: plan.version,
         sizeBytes: new TextEncoder().encode(canonical(plan)).length,
         files: files.size,
         directories: new Set([...files].map(topLevel)).size,
         checks: plan.checks?.length ?? 0,
-        findingsBySeverity: review ? severityCounts(review) : null,
-        newFindingIds: index === undefined ? [] : [...unseen[index]],
+        findingsBySeverity: reviewed
+          ? severityCounts(reviewed.review.findings)
+          : null,
+        openFindingsBySeverity: reviewed
+          ? severityCounts(
+            reviewed.review.findings.filter((finding) => !finding.resolution),
+          )
+          : null,
+        newFindingIds: reviewed ? [...reviewed.newIds] : [],
         steps: plan.steps.map((step) => ({
           id: step.id,
           descriptionLength: step.description.length,
