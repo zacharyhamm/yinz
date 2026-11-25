@@ -404,11 +404,23 @@ impl SessionConfiguration {
             &self.apply_editor_overrides(self.application_theme_source().clone()),
         )
     }
-    /// The session theme source with a session-wide KDL `fragment` applied. A parse
-    /// failure reports the same actionable reason as the runtime reconfigure.
-    fn application_theme_source_with(&self, fragment: &str) -> Result<Config> {
-        Config::from_kdl(fragment, Some(self.application_theme_source().clone()))
-            .map_err(|error| anyhow!(yinz_config::editor::validation_error(error)))
+    /// The session theme source with a session-wide KDL `fragment` applied. The fragment
+    /// is the whole user change, so its actions name layouts in the session's layout dir,
+    /// as in [`Self::reconfigure_runtime_config`]. A parse failure reports the same
+    /// actionable reason as the runtime reconfigure.
+    fn application_theme_source_with(
+        &self,
+        fragment: &str,
+        config_dir: Option<&Path>,
+        search: &yinz_runtime::ConfigSearch,
+    ) -> Result<Config> {
+        let layout_dir = yinz_config::config::session_layout_dir(config_dir, search);
+        Config::from_kdl_in(
+            fragment,
+            Some(self.application_theme_source().clone()),
+            layout_dir.as_deref(),
+        )
+        .map_err(|error| anyhow!(yinz_config::editor::validation_error(error)))
     }
     fn set_application_theme_source(&mut self, source: Config) {
         self.application_theme_source = Some(source);
@@ -862,7 +874,11 @@ fn reconfigure_target(
             // With nobody attached the change is session-wide, so it is the session's
             // theme too. A saved change reaches the source once it is written.
             if target.client_id == ClientId::NONE && !target.save_only {
-                let source = staged.application_theme_source_with(&config)?;
+                let source = staged.application_theme_source_with(
+                    &config,
+                    session.config_dir.as_deref(),
+                    &session.config_search()?,
+                )?;
                 staged.set_application_theme_source(source);
             }
         }
@@ -934,7 +950,11 @@ pub(super) fn reconfigure_all_clients(
             with_session_mut(session_data, |session| -> Result<()> {
                 let mut staged = session.session_configuration.clone();
                 // `yinz action reconfigure` is session-wide, so it is the session's theme too.
-                let source = staged.application_theme_source_with(&config)?;
+                let source = staged.application_theme_source_with(
+                    &config,
+                    session.config_dir.as_deref(),
+                    &session.config_search()?,
+                )?;
                 staged.set_application_theme_source(source);
                 let mut changes = vec![];
                 for client_id in client_ids {
@@ -1386,9 +1406,11 @@ fn update_new_saved_config(
             // never the writing client's whole config with its own attach options; it is
             // committed only once the write succeeds.
             let source = with_session(session_data, |session| {
-                session
-                    .session_configuration
-                    .application_theme_source_with(&fragment)
+                session.session_configuration.application_theme_source_with(
+                    &fragment,
+                    session.config_dir.as_deref(),
+                    &session.config_search()?,
+                )
             })?
             .context("session is unavailable")??;
             let written = write_managed_config_fragment(session_data, &fragment)?;

@@ -4180,3 +4180,87 @@ mod scroll_animation_duration_reconfigure {
         }
     }
 }
+
+/// Every session-wide reconfigure parses the whole fragment for the session theme too, so
+/// that parse names layouts in the session's layout dir like the runtime one.
+mod named_layout_reconfigure {
+    use super::ligature_reconfigure::Fixture;
+    use super::*;
+
+    const FRAGMENT: &str =
+        r#"keybinds { normal { bind "Alt y" { NewTab { layout "dev"; }; }; }; }"#;
+
+    fn with_dev_layout(clients: &[ClientId]) -> Fixture {
+        let fixture = Fixture::new(clients, None);
+        let layouts = fixture.dir.path().join("layouts");
+        std::fs::create_dir_all(&layouts).unwrap();
+        std::fs::write(layouts.join("dev.kdl"), "layout { pane; }\n").unwrap();
+        fixture
+    }
+
+    fn assert_bound(fixture: &Fixture, client: ClientId) {
+        let key = KeyWithModifier::from_str("Alt y").unwrap();
+        fixture.with(|session| {
+            let config = session
+                .session_configuration
+                .get_client_configuration(&client);
+            assert!(
+                matches!(
+                    config
+                        .keybinds
+                        .get_actions_for_key_in_mode(&InputMode::Normal, &key)
+                        .map(Vec::as_slice),
+                    Some([Action::NewTab { .. }])
+                ),
+                "{:?}",
+                config.keybinds
+            );
+        });
+    }
+
+    fn assert_saved(fixture: &Fixture) {
+        let managed = fixture.dir.path().join("config.d/yinz-managed.kdl");
+        let text = std::fs::read_to_string(managed).unwrap();
+        assert!(text.contains(r#"layout "dev""#), "{text}");
+    }
+
+    #[test]
+    fn session_wide_reconfigure_resolves_a_named_user_layout_saved_or_not() {
+        for clients in [vec![CLIENT], vec![]] {
+            let client = clients.first().copied().unwrap_or(ClientId::NONE);
+            for write in [false, true] {
+                // `yinz action reconfigure [--write]`.
+                let fixture = with_dev_layout(&clients);
+                let result = fixture.all(FRAGMENT, write);
+                assert_eq!(result.exit_status, None, "{result:?}");
+                assert_eq!(result.error_message, None);
+                assert_bound(&fixture, client);
+                if write {
+                    assert_saved(&fixture);
+                }
+            }
+        }
+        // A departed client's change with nobody attached applies session-wide unsaved.
+        let fixture = with_dev_layout(&[]);
+        reconfigure_client(
+            ClientId::new(9),
+            FRAGMENT.into(),
+            false,
+            &fixture.state,
+            &fixture.data,
+        )
+        .unwrap();
+        assert_bound(&fixture, ClientId::NONE);
+        // With clients attached, a departed client's saved change is save-only.
+        let fixture = with_dev_layout(&[CLIENT]);
+        reconfigure_client(
+            ClientId::new(9),
+            FRAGMENT.into(),
+            true,
+            &fixture.state,
+            &fixture.data,
+        )
+        .unwrap();
+        assert_saved(&fixture);
+    }
+}
