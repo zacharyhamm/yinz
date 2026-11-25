@@ -148,7 +148,7 @@ use yinz_types::style::Style;
 use {
     yinz_config::config::Config, yinz_ipc::ipc::ClientAttributes, yinz_ipc::ipc::ExitReason,
     yinz_ipc::ipc::ServerToClientMsg, yinz_runtime::consts::DEFAULT_SCROLL_BUFFER_SIZE,
-    yinz_runtime::consts::SCROLL_BUFFER_SIZE, yinz_types::data::InputMode,
+    yinz_types::data::InputMode,
     yinz_types::input::actions::Action, yinz_types::input::command::RunCommand,
     yinz_types::input::command::TerminalAction, yinz_types::input::keybinds::Keybinds,
     yinz_types::input::layout::FloatingPaneLayout, yinz_types::input::layout::Layout,
@@ -3350,7 +3350,7 @@ fn init_session(
     use yinz_runtime::logging::startup_stage;
     config.options = config.options.merge(config_options.clone());
 
-    let _ = SCROLL_BUFFER_SIZE.set(
+    yinz_terminal::panes::scrollback::configure(
         config_options
             .scroll_buffer_size
             .unwrap_or(DEFAULT_SCROLL_BUFFER_SIZE),

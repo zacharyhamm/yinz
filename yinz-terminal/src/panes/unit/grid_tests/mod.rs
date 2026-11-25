@@ -11,7 +11,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use vte;
-use yinz_runtime::consts::SCROLL_BUFFER_SIZE;
 use yinz_types::input::options::DEFAULT_WORD_SEPARATORS;
 use yinz_types::pane_size::SizeInPixels;
 use yinz_types::position::Position;

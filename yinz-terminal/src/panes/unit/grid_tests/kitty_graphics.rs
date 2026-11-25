@@ -1202,7 +1202,7 @@ fn kitty_conformance_full_screen_index_scroll_reaps_image() {
         &kitty_apc("a=T,f=24,s=10,v=20,i=1,C=1", &rgb_raster(10, 20)),
     );
     assert_eq!(kitty_image_store.borrow().image_count(), 1);
-    let scroll_buffer_size = *SCROLL_BUFFER_SIZE.get().unwrap();
+    let scroll_buffer_size = crate::panes::scrollback::limit();
     for _ in 0..(scroll_buffer_size + grid.height) {
         grid.add_canonical_line();
     }
@@ -1563,7 +1563,7 @@ fn kitty_placement_anchor_survives_scroll_buffer_front_eviction() {
     let (mut grid, _kitty_image_store) = new_kitty_grid(10, 20);
     let mut vte_parser = vte::Parser::new();
     let mut interceptor = KittyApcInterceptor::new();
-    let scroll_buffer_size = *SCROLL_BUFFER_SIZE.get().unwrap();
+    let scroll_buffer_size = crate::panes::scrollback::limit();
     for _ in 0..(scroll_buffer_size + grid.height) {
         grid.add_canonical_line();
     }

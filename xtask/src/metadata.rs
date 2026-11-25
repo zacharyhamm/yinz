@@ -35,8 +35,13 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         ],
     ),
     ("yinz-types", &[]),
+    // The error prelude and logging traits, without the host runtime.
+    ("yinz-errors", &["yinz-types"]),
     ("yinz-plugin-location", &["yinz-types"]),
-    ("yinz-runtime", &["yinz-types", "yinz-plugin-location"]),
+    (
+        "yinz-runtime",
+        &["yinz-types", "yinz-errors", "yinz-plugin-location"],
+    ),
     ("yinz-key-codec", &["yinz-types"]),
     ("yinz-host-protocol", &["yinz-types"]),
     ("yinz-storage", &["yinz-types", "yinz-runtime"]),
@@ -164,7 +169,13 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ),
     (
         "yinz-routing",
-        &["yinz-bus", "yinz-types", "yinz-runtime", "yinz-ipc"],
+        &[
+            "yinz-bus",
+            "yinz-types",
+            "yinz-errors",
+            "yinz-runtime",
+            "yinz-ipc",
+        ],
     ),
     (
         "yinz-panes",
@@ -281,7 +292,9 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
 /// Config watcher tests wait on effective configuration content with test-support.
 /// The native terminal's production round trips feed PTY bytes through the server's real grid
 /// and native producer into its consumer; the client itself never links the server emulator.
+/// Routing's production code needs only the error prelude; its tests build thread channels.
 const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
+    ("yinz-routing", &["yinz-runtime"]),
     ("yinz-native-terminal", &["yinz-terminal"]),
     ("yinz-project-config", &["yinz-test-support"]),
     ("yinz-config", &["yinz-test-support"]),

@@ -405,7 +405,7 @@ fn an_image_scrolled_out_of_the_scrollback_is_released() {
     session.ok("a=T,f=24,s=10,v=20,i=1,C=1", &rgb(10, 20));
     assert_eq!(session.image_count(), 1);
 
-    let scrollback = *SCROLL_BUFFER_SIZE.get().unwrap_or(&10_000);
+    let scrollback = crate::panes::scrollback::limit();
     for _ in 0..scrollback + 40 {
         session.grid.add_canonical_line();
     }

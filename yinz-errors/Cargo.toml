@@ -1,0 +1,15 @@
+[package]
+name = "yinz-errors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Error prelude and logging traits shared across Yinz crates"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+log = { workspace = true }
+thiserror = { workspace = true }
+yinz-types = { workspace = true }

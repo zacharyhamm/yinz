@@ -370,7 +370,10 @@ pub(crate) fn restored_agent_observer(
 
 pub(crate) fn start_server(path: PathBuf, debug: bool, termios: Option<String>) {
     // Set instance-wide debug mode
-    yinz_runtime::consts::DEBUG_MODE.set(debug).unwrap();
+    if let Err(error) = yinz_runtime::errors::set_debug_mode(debug) {
+        eprintln!("Could not start server: {error:#}");
+        crate::remote_commands::exit(1);
+    }
     let os_input = startup_stage("server.os_backend", || {
         get_os_input(|| get_server_os_input_from_termios_arg(termios.as_deref()))
     });

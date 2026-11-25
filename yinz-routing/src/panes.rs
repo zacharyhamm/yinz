@@ -4,7 +4,7 @@ use yinz_bus::pty::{ClientTabIndexOrPaneId, PtyInstruction, ReplacedPane};
 use yinz_bus::route::{ActionCompletionResult, NotificationEnd};
 use yinz_bus::thread_bus::ThreadSenders;
 use yinz_bus::{ClientId, PaneId};
-use yinz_runtime::errors::prelude::*;
+use yinz_errors::prelude::*;
 use yinz_types::data::{NewPanePlacement, UnblockCondition};
 use yinz_types::geometry::Direction;
 use yinz_types::input::command::{OpenFilePayload, RunCommandAction, TerminalAction};

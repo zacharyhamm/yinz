@@ -9,6 +9,7 @@ pub mod kitty_test_support;
 pub mod link_handler;
 mod palette_spans;
 pub mod parser_boundary;
+pub mod scrollback;
 mod search;
 pub mod selection;
 pub mod terminal_character;

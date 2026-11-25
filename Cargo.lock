@@ -7176,6 +7176,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "yinz-errors"
+version = "0.1.2-alpha.28"
+dependencies = [
+ "anyhow",
+ "log",
+ "thiserror 2.0.19",
+ "yinz-types",
+]
+
+[[package]]
 name = "yinz-host-protocol"
 version = "0.1.2-alpha.28"
 dependencies = [
@@ -7519,6 +7529,7 @@ dependencies = [
  "tokio",
  "uuid",
  "yinz-bus",
+ "yinz-errors",
  "yinz-ipc",
  "yinz-runtime",
  "yinz-types",
@@ -7552,6 +7563,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "yinz-errors",
  "yinz-plugin-location",
  "yinz-types",
 ]

@@ -66,8 +66,7 @@ use yinz_types::style::Palette;
 use yinz_types::style::Styling;
 
 use yinz_host_protocol::nested_session::NestedSessionMessage;
-use yinz_runtime::consts::DEFAULT_SCROLL_BUFFER_SIZE;
-use yinz_runtime::consts::SCROLL_BUFFER_SIZE;
+use super::scrollback;
 use yinz_types::data::PaletteColor;
 use yinz_types::input::options::DEFAULT_WORD_SEPARATORS;
 
@@ -436,7 +435,7 @@ fn bounded_push(
         value.columns.shrink_to_fit();
     }
     let mut dropped_line_width = None;
-    if vec.len() >= *SCROLL_BUFFER_SIZE.get().unwrap() {
+    if vec.len() >= scrollback::limit() {
         let line = vec.pop_front();
         if let Some(line) = line {
             sixel_grid.offset_grid_top();
@@ -1046,11 +1045,6 @@ impl Grid {
     ) -> Self {
         let sixel_grid = SixelGrid::new(character_cell_size.clone(), sixel_image_store);
         let kitty_grid = KittyGrid::new(character_cell_size.clone(), kitty_image_store);
-        // make sure this is initialized as it is used internally
-        // if it was already initialized (which should happen normally unless this is a test or
-        // something changed since this comment was written), we get an Error which we ignore
-        // I don't know why this needs to be a OneCell, but whatevs
-        let _ = SCROLL_BUFFER_SIZE.set(DEFAULT_SCROLL_BUFFER_SIZE);
         Grid {
             lines_above: VecDeque::new(),
             viewport: VecDeque::from(vec![Row::new().canonical()]),
@@ -2556,7 +2550,7 @@ impl Grid {
         self.output_buffer.update_all_lines();
     }
     pub fn reset_viewport(&mut self) {
-        let max_lines_to_scroll = *SCROLL_BUFFER_SIZE.get().unwrap() * 2; // while not very elegant, this can prevent minor bugs from becoming showstoppers by sticking the whole app display in an endless loop
+        let max_lines_to_scroll = scrollback::limit() * 2; // while not very elegant, this can prevent minor bugs from becoming showstoppers by sticking the whole app display in an endless loop
         let mut lines_scrolled = 0;
         let should_clear_output_buffer = self.is_scrolled;
         while self.is_scrolled && lines_scrolled < max_lines_to_scroll {

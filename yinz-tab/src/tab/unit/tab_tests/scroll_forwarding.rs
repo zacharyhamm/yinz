@@ -402,8 +402,8 @@ fn bottom_actions_keep_output_queued_until_a_bounded_reset_reaches_the_bottom() 
             .get_pane_with_id(pane_id)
             .map(|pane| (pane.get_content_columns(), pane.get_content_rows()))
             .unwrap();
-        // Building the pane's grid initialized the buffer size this bound comes from.
-        let reset_limit = *yinz_runtime::consts::SCROLL_BUFFER_SIZE.get().unwrap() * 2;
+        // The grid caps a single scroll at twice the process-wide scrollback limit.
+        let reset_limit = yinz_terminal::panes::scrollback::limit() * 2;
         // The buffer holds logical lines, so wrapping each over three rows keeps it deep enough.
         let wrapped_line = [vec![b'X'; cols * 3], b"\r\n".to_vec()].concat();
         tab.handle_pty_bytes(terminal_id, wrapped_line.repeat(reset_limit / 3 + rows + 4))

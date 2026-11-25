@@ -16,7 +16,7 @@ use yinz_bus::{
     os_input_output::ClientTransport, plugins::PluginInstruction, pty::PtyInstruction,
     screen::ScreenInstruction, PaneId, ServerInstruction,
 };
-use yinz_runtime::errors::prelude::*;
+use yinz_errors::prelude::*;
 use yinz_types::geometry::{Direction, ResizeStrategy};
 use {
     yinz_types::data::Event, yinz_types::data::InputMode, yinz_types::data::NewPanePlacement,

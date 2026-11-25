@@ -3,7 +3,7 @@
 use crate::home::find_default_config_dir;
 use directories::ProjectDirs;
 use lazy_static::lazy_static;
-use std::{path::PathBuf, sync::OnceLock};
+use std::path::PathBuf;
 use yinz_types::internal_ids::SessionName;
 
 pub const YINZ_CONFIG_FILE_ENV: &str = "YINZ_CONFIG_FILE";
@@ -11,8 +11,6 @@ pub const YINZ_CONFIG_DIR_ENV: &str = "YINZ_CONFIG_DIR";
 pub const YINZ_LAYOUT_DIR_ENV: &str = "YINZ_LAYOUT_DIR";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_SCROLL_BUFFER_SIZE: usize = 10_000;
-pub static SCROLL_BUFFER_SIZE: OnceLock<usize> = OnceLock::new();
-pub static DEBUG_MODE: OnceLock<bool> = OnceLock::new();
 
 pub const SYSTEM_DEFAULT_CONFIG_DIR: &str = "/etc/yinz";
 pub const SYSTEM_DEFAULT_DATA_DIR_PREFIX: &str = system_default_data_dir();

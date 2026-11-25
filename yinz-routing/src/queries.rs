@@ -5,7 +5,7 @@ use yinz_bus::pty::PtyInstruction;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::thread_bus::ThreadSenders;
 use yinz_bus::{ClientId, PaneId};
-use yinz_runtime::errors::prelude::*;
+use yinz_errors::prelude::*;
 use yinz_types::data::{ListPanesResponse, ListTabsResponse, PaneListEntry, TabInfo};
 
 pub(super) fn list_panes(
