@@ -293,6 +293,51 @@ fn runtime_repository_aliases_resolve_before_replacing_configuration() {
     assert_eq!(configuration.get_client_configuration(&CLIENT), invalid);
 }
 
+/// A fragment's actions name layouts as the session's config does: from the `layouts` folder
+/// of the session's config dir, explicit or discovered.
+#[test]
+fn runtime_fragment_naming_a_user_layout_resolves_in_the_session_layout_dir() {
+    let root = tempfile::tempdir().unwrap();
+    let fragment = r#"keybinds { normal { bind "Alt y" { NewTab { layout "dev"; }; }; }; }"#;
+    let explicit = root.path().join("explicit");
+    std::fs::create_dir_all(explicit.join("layouts")).unwrap();
+    std::fs::write(explicit.join("layouts/dev.kdl"), "layout { pane; }\n").unwrap();
+    let mut configuration = SessionConfiguration::default();
+    let (_, changed) = configuration
+        .reconfigure_runtime_config(
+            &CLIENT,
+            fragment.into(),
+            None,
+            Some(&explicit),
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
+    assert!(changed);
+
+    let discovered = root.path().join("home-config");
+    std::fs::create_dir_all(discovered.join("layouts")).unwrap();
+    std::fs::write(discovered.join("layouts/dev.kdl"), "layout { pane; }\n").unwrap();
+    let search = yinz_runtime::ConfigSearch::new(
+        Some(discovered),
+        root.path().join("missing-xdg"),
+        root.path().join("missing-system"),
+    );
+    let mut configuration = SessionConfiguration::default();
+    configuration
+        .reconfigure_runtime_config(&CLIENT, fragment.into(), None, None, &search)
+        .unwrap();
+    // No config dir at all: only builtin layouts are found by name.
+    assert!(SessionConfiguration::default()
+        .reconfigure_runtime_config(
+            &CLIENT,
+            fragment.into(),
+            None,
+            None,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .is_err());
+}
+
 #[test]
 fn a_config_change_reconfigures_every_thread_with_plugin_default_keybinds() {
     for was_written_to_disk in [false, true] {

@@ -2055,6 +2055,15 @@ pub(crate) fn resolve_config_dir(
         .or_else(|| search.find_default_config_dir())
 }
 
+/// Where a session's configuration text finds the layouts its actions name by bare name when
+/// it configures no `layout_dir`: the `layouts` folder of the explicit config dir, else of the
+/// first existing conventional one. [`Config::load`] parses with this dir, so pass it to
+/// [`Config::from_kdl_in`] or [`Config::from_path_in`] to parse that text again, as a
+/// replacement server, a reconfigure or `setup --check` does.
+pub fn session_layout_dir(config_dir: Option<&Path>, search: &ConfigSearch) -> Option<PathBuf> {
+    home::get_layout_dir(resolve_config_dir(config_dir, search))
+}
+
 pub(crate) fn load_default_layout_config(
     config: Config,
     config_dir: Option<PathBuf>,
@@ -2239,6 +2248,10 @@ mod config_test;
 #[cfg(test)]
 #[path = "unit/config_overlay_tests.rs"]
 mod overlay_tests;
+
+#[cfg(test)]
+#[path = "unit/session_layout_dir_tests.rs"]
+mod session_layout_dir_tests;
 
 #[cfg(test)]
 #[path = "unit/config_kdl_discovery_tests.rs"]

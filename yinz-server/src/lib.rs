@@ -1701,7 +1701,13 @@ pub fn start_server_impl(
                             let text = cli_assets.update_configuration.as_ref().context(
                                 "replacement server is missing its effective configuration",
                             )?;
-                            let mut config = Config::from_kdl(text, None)
+                            // The source parsed this text against its session's layout dir;
+                            // layouts its actions name must resolve there again.
+                            let layout_dir = yinz_config::config::session_layout_dir(
+                                cli_assets.config_dir.as_deref(),
+                                paths.config(),
+                            );
+                            let mut config = Config::from_kdl_in(text, None, layout_dir.as_deref())
                                 .map_err(|error| anyhow!("{error}"))
                                 .context("restore replacement configuration")?;
                             yinz_config::cli_assets::restore_themes(

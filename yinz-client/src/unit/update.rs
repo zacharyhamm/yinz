@@ -125,12 +125,55 @@ fn resume_preserves_remote_destination_configuration_and_focus() {
             ..Default::default()
         },
     };
-    let restored: Resume = serde_json::from_slice(&serde_json::to_vec(&resume).unwrap()).unwrap();
+    let restored = Resume::decode(
+        &serde_json::to_vec(&resume).unwrap(),
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(restored.remote_host, resume.remote_host);
     assert_eq!(restored.cli_args.config, resume.cli_args.config);
     assert_eq!(restored.cli_args.data_dir, resume.cli_args.data_dir);
     assert_eq!(restored.target, resume.target);
     assert_eq!(restored.config.keybinds, resume.config.keybinds);
+}
+
+/// The resumed client parses its captured configuration against the session's layout dir, so
+/// a layout its actions name by bare name still resolves.
+#[test]
+fn resume_resolves_named_user_layouts_in_the_session_layout_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("layouts")).unwrap();
+    std::fs::write(dir.path().join("layouts/dev.kdl"), "layout { pane; }\n").unwrap();
+    let config = yinz_config::config::Config::from_kdl_in(
+        r#"keybinds { normal { bind "Alt y" { NewTab { layout "dev"; }; }; }; }"#,
+        None,
+        Some(&dir.path().join("layouts")),
+    )
+    .unwrap();
+    let resume = Resume {
+        operation: "operation-1".into(),
+        source_client: yinz_types::data::ClientId::new(1),
+        cli_args: yinz_cli::args::CliArgs {
+            config_dir: Some(dir.path().into()),
+            ..Default::default()
+        },
+        config: config.clone(),
+        options: Default::default(),
+        remote_host: None,
+        target: SessionConnection {
+            name: Some("session".into()),
+            ..Default::default()
+        },
+    };
+    let bytes = serde_json::to_vec(&resume).unwrap();
+    let restored = Resume::decode(&bytes, &yinz_runtime::ConfigSearch::empty()).unwrap();
+    assert_eq!(restored.config.keybinds, config.keybinds);
+
+    // With no config dir to find the layout in, decoding fails rather than inventing one.
+    let mut without_dir = resume;
+    without_dir.cli_args.config_dir = None;
+    let bytes = serde_json::to_vec(&without_dir).unwrap();
+    assert!(Resume::decode(&bytes, &yinz_runtime::ConfigSearch::empty()).is_err());
 }
 
 #[test]

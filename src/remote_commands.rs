@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     io::Write,
+    path::Path,
     process::{Command as ProcessCommand, Stdio},
     sync::OnceLock,
     time::Duration,
@@ -366,9 +367,11 @@ fn running_names(rows: Vec<yinz_cli::session_picker::PickerRow>) -> Vec<SessionN
         .collect()
 }
 
-fn parse_remote_config(stdout: &[u8]) -> Result<Config> {
+/// Layouts the remote configuration's actions name resolve against `layout_dir`, the local
+/// discovered one: layouts are input files read on this machine.
+fn parse_remote_config(stdout: &[u8], layout_dir: Option<&Path>) -> Result<Config> {
     let kdl: String = serde_json::from_slice(stdout).context("decode remote configuration")?;
-    Config::from_kdl(&kdl, None)
+    Config::from_kdl_in(&kdl, None, layout_dir)
         .map_err(|e| anyhow!("{e}"))
         .context("parse remote configuration")
 }
@@ -378,6 +381,7 @@ fn read_remote_config(
     request: &Request,
     env: &yinz_types::envs::EnvironmentVariables,
     cancelled: &std::sync::atomic::AtomicBool,
+    layout_dir: Option<&Path>,
 ) -> Result<Config> {
     let output = ssh::response_output(
         &mut ssh_command(host, request, env).context("build remote configuration request")?,
@@ -390,7 +394,7 @@ fn read_remote_config(
         "read remote configuration: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    parse_remote_config(&output.stdout)
+    parse_remote_config(&output.stdout, layout_dir)
 }
 
 /// The actions whose config fragment is checked against the session's configuration. Reading it
@@ -557,7 +561,13 @@ pub(crate) fn dispatch(paths: &yinz_runtime::RuntimePaths, opts: &mut CliArgs) -
                 &local_config.env,
                 &cancellation.cancelled,
             )?;
-            match read_remote_config(&host, &request, &local_config.env, &cancellation.cancelled) {
+            match read_remote_config(
+                &host,
+                &request,
+                &local_config.env,
+                &cancellation.cancelled,
+                paths.config().default_layout_dir().as_deref(),
+            ) {
                 Ok(config) => Some(config),
                 Err(error) => {
                     if !cancellation.is_cancelled() {

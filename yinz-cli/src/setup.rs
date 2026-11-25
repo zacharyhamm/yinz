@@ -410,7 +410,11 @@ impl Setup {
                 config_file.display()
             )
             .unwrap();
-            match Config::from_path(&config_file, None) {
+            // Check the file as the session loads it: layouts its actions name resolve
+            // against the session's layout dir.
+            let session_layout_dir =
+                yinz_config::config::session_layout_dir(opts.config_dir.as_deref(), search);
+            match Config::from_path_in(&config_file, None, session_layout_dir.as_deref()) {
                 Ok(_) => message.push_str("[CONFIG FILE]: Well defined.\n"),
                 Err(e) => writeln!(
                     &mut message,

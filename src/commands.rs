@@ -455,6 +455,18 @@ pub(crate) fn send_action_to_session(
     attach_with_cli_client(paths, cli_action, &session_name, config, caller);
 }
 
+/// The configuration a CLI action reads, with the discovered layout dir filled in when it sets
+/// none: `actions_from_cli` resolves layouts named by bare name (`--layout dev`, a reconfigure
+/// fragment's `NewTab { layout "dev"; }`) only against `options.layout_dir`. Without a loaded
+/// configuration only the layout dir is filled in.
+fn with_default_layout_dir(config: Option<Config>, search: &yinz_runtime::ConfigSearch) -> Config {
+    let mut config = config.unwrap_or_default();
+    if config.options.layout_dir.is_none() {
+        config.options.layout_dir = search.default_layout_dir();
+    }
+    config
+}
+
 pub(crate) fn command_target(
     paths: &yinz_runtime::RuntimePaths,
     explicit: Option<String>,
@@ -690,7 +702,8 @@ fn attach_with_cli_client(
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
         }))
     };
-    match yinz_cli::actions::actions_from_cli(cli_action, path_resolution, config) {
+    let config = with_default_layout_dir(config, paths.config());
+    match yinz_cli::actions::actions_from_cli(cli_action, path_resolution, Some(config)) {
         Ok(actions) => {
             let exit_status = match crate::remote_commands::selected() {
                 Some(target) => yinz_client::cli_client::start_cli_client_at(

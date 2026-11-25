@@ -1129,7 +1129,8 @@ impl Config {
     }
 
     /// Parse a configuration with no layout dir: a layout named by an action resolves only
-    /// against a configured `layout_dir`, else to a builtin.
+    /// against a configured `layout_dir`, else to a builtin. To parse a session's configuration
+    /// text, use [`Config::from_kdl_in`] with [`crate::config::session_layout_dir`].
     pub fn from_kdl(kdl_config: &str, base_config: Option<Config>) -> Result<Config, ConfigError> {
         Self::from_kdl_with(kdl_config, base_config, ConfigRead::Ordinary, None)
     }

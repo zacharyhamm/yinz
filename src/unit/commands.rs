@@ -170,3 +170,78 @@ fn only_an_absent_named_session_allows_creation() {
         ))
     );
 }
+
+/// A CLI action names layouts as the session's config does: `actions_from_cli` reads only
+/// `options.layout_dir`, so the discovered layout dir is filled in when the config sets none.
+#[test]
+fn cli_actions_resolve_named_user_layouts_in_the_discovered_layout_dir() {
+    // Parsing the whole CLI needs more than a test thread's stack in debug builds.
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(named_user_layouts_resolve_in_the_discovered_layout_dir)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn named_user_layouts_resolve_in_the_discovered_layout_dir() {
+    use clap::Parser;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home-config");
+    std::fs::create_dir_all(home.join("layouts")).unwrap();
+    std::fs::write(home.join("layouts/dev.kdl"), "layout { pane; }\n").unwrap();
+    let search = yinz_runtime::ConfigSearch::new(
+        Some(home.clone()),
+        root.path().join("missing-xdg"),
+        root.path().join("missing-system"),
+    );
+    let action = |arguments: &[&str]| {
+        let mut argv = vec!["yinz", "action"];
+        argv.extend_from_slice(arguments);
+        match yinz_cli::args::CliArgs::try_parse_from(argv)
+            .unwrap()
+            .command
+        {
+            Some(yinz_cli::args::Command::Action(action)) => *action,
+            other => panic!("expected an action, got {other:?}"),
+        }
+    };
+    let cwd = root.path().to_path_buf();
+    let local = || {
+        let cwd = cwd.clone();
+        yinz_cli::actions::PathResolution::Local(Box::new(move || cwd.clone()))
+    };
+
+    let config = super::with_default_layout_dir(None, &search);
+    assert_eq!(config.options.layout_dir, Some(home.join("layouts")));
+    let fragment = r#"keybinds { normal { bind "Alt y" { NewTab { layout "dev"; }; }; }; }"#;
+    yinz_cli::actions::actions_from_cli(
+        action(&["reconfigure", "--kdl", fragment]),
+        local(),
+        Some(config.clone()),
+    )
+    .unwrap();
+    yinz_cli::actions::actions_from_cli(
+        action(&["new-tab", "--layout", "dev"]),
+        local(),
+        Some(config),
+    )
+    .unwrap();
+    // Without the discovered dir the same actions find only builtin layouts.
+    assert!(yinz_cli::actions::actions_from_cli(
+        action(&["reconfigure", "--kdl", fragment]),
+        local(),
+        None,
+    )
+    .is_err());
+
+    // A configured layout dir is kept.
+    let mut configured = yinz_config::config::Config::default();
+    configured.options.layout_dir = Some(root.path().join("configured"));
+    assert_eq!(
+        super::with_default_layout_dir(Some(configured), &search)
+            .options
+            .layout_dir,
+        Some(root.path().join("configured"))
+    );
+}

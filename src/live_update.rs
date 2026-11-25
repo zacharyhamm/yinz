@@ -92,12 +92,19 @@ fn http_client() -> Result<HttpClient> {
         .context("initialize participant release downloader")
 }
 
-fn decode_configuration(value: &serde_json::Value) -> Result<yinz_config::config::Config> {
-    yinz_config::config::Config::from_kdl(
+/// The source session's effective configuration. Layouts its actions name resolve against the
+/// discovered layout dir, as they did when the source loaded it.
+fn decode_configuration(
+    search: &yinz_runtime::ConfigSearch,
+    value: &serde_json::Value,
+) -> Result<yinz_config::config::Config> {
+    let layout_dir = yinz_config::config::session_layout_dir(None, search);
+    yinz_config::config::Config::from_kdl_in(
         value
             .as_str()
             .context("update configuration is not KDL text")?,
         None,
+        layout_dir.as_deref(),
     )
     .map_err(|error| anyhow!("{error}"))
     .context("decode effective update configuration")

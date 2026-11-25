@@ -186,3 +186,47 @@ fn restoration_for_another_update_is_refused_before_recording_clients() {
     );
     assert!(state.read().unwrap().pending_update_clients.is_empty());
 }
+
+/// The source parsed each client's configuration against the session's layout dir; a layout its
+/// actions name by bare name must resolve there again on the replacement.
+#[test]
+fn restored_clients_resolve_named_user_layouts_in_the_session_layout_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("layouts")).unwrap();
+    std::fs::write(dir.path().join("layouts/dev.kdl"), "layout { pane; }\n").unwrap();
+    let source = Config::from_kdl_in(
+        r#"keybinds { normal { bind "Alt y" { NewTab { layout "dev"; }; }; }; }"#,
+        None,
+        Some(&dir.path().join("layouts")),
+    )
+    .unwrap();
+    let configuration = source.to_string(false).unwrap();
+    assert!(Config::from_kdl(&configuration, None).is_err());
+    let operation = uuid::Uuid::new_v4().to_string();
+    let (state, data) = replacement(&operation, dir.path());
+    let client = ClientId::from(7);
+    let reply = handle(
+        restore(
+            &operation,
+            vec![session_update::Client {
+                id: client,
+                supports_update: true,
+                supports_source_update: false,
+                resumed: None,
+                configuration,
+                themes: None,
+                mode: InputMode::Normal,
+            }],
+        ),
+        1.into(),
+        &state,
+        &data,
+    );
+    assert_eq!(reply.result, Ok(serde_json::Value::Null));
+    let state = state.read().unwrap();
+    let (restored, _) = state
+        .pending_update_clients
+        .get(&(operation, client))
+        .expect("client restoration is recorded");
+    assert_eq!(restored.keybinds, source.keybinds);
+}

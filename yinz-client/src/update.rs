@@ -343,30 +343,58 @@ fn read_bounded(mut file: File, maximum: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct Resume {
     pub operation: String,
     pub source_client: yinz_types::data::ClientId,
     pub cli_args: yinz_cli::args::CliArgs,
-    #[serde(with = "config_kdl")]
+    #[serde(serialize_with = "config_kdl")]
     pub config: yinz_config::config::Config,
     pub options: yinz_types::input::options::Options,
     pub remote_host: Option<String>,
     pub target: SessionConnection,
 }
 
-mod config_kdl {
-    use serde::{Deserialize, Deserializer, Serializer};
-    use yinz_config::config::Config;
+fn config_kdl<S: serde::Serializer>(
+    config: &yinz_config::config::Config,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let text = config.to_string(false).map_err(serde::ser::Error::custom)?;
+    serializer.serialize_str(&text)
+}
 
-    pub fn serialize<S: Serializer>(config: &Config, serializer: S) -> Result<S::Ok, S::Error> {
-        let text = config.to_string(false).map_err(serde::ser::Error::custom)?;
-        serializer.serialize_str(&text)
-    }
+/// A [`Resume`] as written, its configuration still KDL text: layouts its actions name resolve
+/// against the session's layout dir, which only the resumed process can find.
+#[derive(Deserialize)]
+struct ResumeFile {
+    operation: String,
+    source_client: yinz_types::data::ClientId,
+    cli_args: yinz_cli::args::CliArgs,
+    config: String,
+    options: yinz_types::input::options::Options,
+    remote_host: Option<String>,
+    target: SessionConnection,
+}
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Config, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        Config::from_kdl(&text, None).map_err(serde::de::Error::custom)
+impl Resume {
+    pub(crate) fn decode(bytes: &[u8], search: &yinz_runtime::ConfigSearch) -> Result<Self> {
+        let file: ResumeFile =
+            serde_json::from_slice(bytes).context("decode client resume state")?;
+        let layout_dir =
+            yinz_config::config::session_layout_dir(file.cli_args.config_dir.as_deref(), search);
+        let config =
+            yinz_config::config::Config::from_kdl_in(&file.config, None, layout_dir.as_deref())
+                .map_err(|error| anyhow!("{error}"))
+                .context("decode resumed client configuration")?;
+        Ok(Self {
+            operation: file.operation,
+            source_client: file.source_client,
+            cli_args: file.cli_args,
+            config,
+            options: file.options,
+            remote_host: file.remote_host,
+            target: file.target,
+        })
     }
 }
 
@@ -428,8 +456,7 @@ pub fn resume_client(
             && metadata.mode() & 0o077 == 0,
         "client resume state must be a private file owned by this user"
     );
-    let resume: Resume = serde_json::from_slice(&read_bounded(file, MAX_RESUME_BYTES)?)
-        .context("decode client resume state")?;
+    let resume = Resume::decode(&read_bounded(file, MAX_RESUME_BYTES)?, paths.config())?;
     std::fs::remove_file(path).context("remove consumed client resume state")?;
     run_resume(paths, resume, true)
 }

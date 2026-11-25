@@ -108,8 +108,9 @@ fn plugin_or_alias(
 /// Input files (layouts, request JSON, config fragments) are still read locally.
 ///
 /// A layout named without `--layout-dir` resolves against `config.options.layout_dir`. Callers
-/// fill that in with the discovered layout dir (`ConfigSearch::layout_dir_or_default`) when the
-/// configuration sets none; nothing here searches for a config dir.
+/// fill that in with the discovered layout dir (`ConfigSearch::default_layout_dir`) when the
+/// configuration sets none; nothing here searches for a config dir. A `reconfigure` fragment's
+/// actions resolve against the same dir.
 pub fn actions_from_cli(
     cli_action: CliAction,
     path_resolution: PathResolution,

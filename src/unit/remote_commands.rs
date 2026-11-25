@@ -247,6 +247,7 @@ fn large_remote_configuration_preserves_custom_plugin_aliases() {
         &request,
         &env,
         &std::sync::atomic::AtomicBool::new(false),
+        None,
     )
     .unwrap();
 
@@ -368,4 +369,17 @@ fn closeout_requests_route_to_the_selected_session() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Layouts the remote configuration's actions name are input files read on this machine, so
+/// they resolve against the local discovered layout dir.
+#[test]
+fn remote_configuration_resolves_named_layouts_in_the_local_layout_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("layouts")).unwrap();
+    std::fs::write(dir.path().join("layouts/dev.kdl"), "layout { pane; }\n").unwrap();
+    let kdl = r#"keybinds { normal { bind "Alt y" { NewTab { layout "dev"; }; }; }; }"#;
+    let stdout = serde_json::to_vec(kdl).unwrap();
+    parse_remote_config(&stdout, Some(&dir.path().join("layouts"))).unwrap();
+    assert!(parse_remote_config(&stdout, None).is_err());
 }

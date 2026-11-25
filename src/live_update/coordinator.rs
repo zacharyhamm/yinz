@@ -450,7 +450,7 @@ fn build_source_release(
     let migration: yinz_types::session_migration::SessionMigrationInventory =
         serde_json::from_value(source.request(&operation, Command::PrepareMigration)?)
             .context("preflight source update terminals")?;
-    let config = decode_configuration(&inventory.configuration)?;
+    let config = decode_configuration(paths.config(), &inventory.configuration)?;
     for host in &migration.remote_hosts {
         targets.insert(transport::remote_target(host, &config.env)?);
     }
@@ -821,7 +821,7 @@ fn reconcile_update_participants(
         serde_json::from_value(source.request(&store.journal.operation, Command::Inventory)?)
             .context("refresh update participants")?;
     inventory_update_clients(store, source, &current, release)?;
-    let config = decode_configuration(&current.configuration)?;
+    let config = decode_configuration(paths.config(), &current.configuration)?;
     inventory_update_hosts(store, release, migration.remote_hosts.clone(), &config)?;
     prepare_update_participants(paths, store, source, release)
 }
@@ -877,7 +877,8 @@ pub(super) fn execute_release(
         });
         store.save()?;
         inventory_update_clients(store, source, &inventory, &release)?;
-        let config: yinz_config::config::Config = decode_configuration(&inventory.configuration)?;
+        let config: yinz_config::config::Config =
+            decode_configuration(paths.config(), &inventory.configuration)?;
         let hosts = store
             .journal
             .migration
@@ -1096,7 +1097,7 @@ pub(super) fn execute_release(
     commit(paths, store, Some(source), &mut replacement)
 }
 
-fn cleanup_remote_helpers(store: &mut Store) -> Result<()> {
+fn cleanup_remote_helpers(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Result<()> {
     if store
         .journal
         .remote_helpers
@@ -1106,6 +1107,7 @@ fn cleanup_remote_helpers(store: &mut Store) -> Result<()> {
         return Ok(());
     }
     let config = decode_configuration(
+        paths.config(),
         &store
             .journal
             .source
@@ -1213,6 +1215,7 @@ fn participant(
         Route::Client(id) => client_participant(source, &journal.operation, *id, request),
         Route::Remote { host, helper, .. } => {
             let config: yinz_config::config::Config = decode_configuration(
+                paths.config(),
                 &journal
                     .source
                     .as_ref()
@@ -1760,6 +1763,7 @@ fn recreate_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Res
         .map(|participant| participant.installation.host.clone())
         .context("missing source installation")?;
     let config = decode_configuration(
+        paths.config(),
         &store
             .journal
             .source
@@ -2103,6 +2107,7 @@ fn commit_participant(
         ),
         Route::Remote { host, helper, .. } => {
             let configuration: yinz_config::config::Config = decode_configuration(
+                paths.config(),
                 &store
                     .journal
                     .source
@@ -2312,7 +2317,7 @@ fn commit(
         verify_identity(source, &operation, &source_identity(store)?)?;
         source.kill()?;
     }
-    cleanup_remote_helpers(store)?;
+    cleanup_remote_helpers(paths, store)?;
     cleanup_source_build(store)?;
     store.phase(Phase::Complete)?;
     let release: update::Release =
@@ -2408,7 +2413,7 @@ fn finish_retired(
         set_installation_state(&mut store.journal, index, "committed");
         store.save()?;
     }
-    cleanup_remote_helpers(store)?;
+    cleanup_remote_helpers(paths, store)?;
     if let Some(source) = source {
         source.kill()?;
     }
@@ -2682,7 +2687,7 @@ fn recover(
             "source session is restored; some update participants still require recovery: {}",
             failures.join("; ")
         );
-        cleanup_remote_helpers(store)?;
+        cleanup_remote_helpers(paths, store)?;
         store.phase(Phase::Failed)?;
         Ok(())
     })();

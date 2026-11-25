@@ -273,16 +273,21 @@ fn dispatch(
                     ..Default::default()
                 })
                 .context("client restoration belongs to a different update target")?;
+            let paths = session_paths(data)?;
+            let search = paths.config();
+            let layout_dir =
+                yinz_config::config::session_layout_dir(assets.config_dir.as_deref(), search);
             let mut saved = Vec::new();
             for client in clients {
-                let mut config = Config::from_kdl(&client.configuration, None)
-                    .map_err(|error| anyhow!("{error}"))
-                    .context("decode restored client configuration")?;
+                let mut config =
+                    Config::from_kdl_in(&client.configuration, None, layout_dir.as_deref())
+                        .map_err(|error| anyhow!("{error}"))
+                        .context("decode restored client configuration")?;
                 yinz_config::cli_assets::restore_themes(
                     &mut config,
                     client.themes.as_deref(),
                     &assets,
-                    session_paths(data)?.config(),
+                    search,
                 )
                 .context("restore client themes")?;
                 saved.push((client.id, config, client.mode));
