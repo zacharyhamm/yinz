@@ -11003,6 +11003,8 @@ Config {
         cursor_blink: None,
         cursor_trail: None,
         cursor_unfocused_hollow: None,
+        smooth_scrolling: None,
+        scroll_animation_duration: None,
         open_links: None,
         middle_click_paste: None,
     },

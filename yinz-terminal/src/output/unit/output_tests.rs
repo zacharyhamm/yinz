@@ -1312,7 +1312,7 @@ fn test_output_buffer_changed_chunks_in_viewport_when_all_dirty() {
     let row = Row::from_columns(columns);
     let viewport = vec![row];
 
-    let chunks = buffer.changed_chunks_in_viewport(&viewport, 10, 1, 0, 0);
+    let chunks = buffer.changed_chunks_in_viewport(&viewport, 10, 1, 0, 0, None);
 
     assert_eq!(
         chunks.len(),
@@ -1339,7 +1339,7 @@ fn test_output_buffer_changed_chunks_in_viewport_partial() {
         })
         .collect();
 
-    let chunks = buffer.changed_chunks_in_viewport(&rows, 10, 10, 0, 0);
+    let chunks = buffer.changed_chunks_in_viewport(&rows, 10, 10, 0, 0, None);
 
     assert_eq!(chunks.len(), 3, "Should return only changed lines");
     assert_eq!(chunks[0].y, 2, "First chunk should be at line 2");
@@ -1534,7 +1534,7 @@ fn test_output_buffer_changed_chunks_are_ascending_regardless_of_mark_order() {
         buffer.update_line(line_index);
     }
 
-    let chunks = buffer.changed_chunks_in_viewport(&viewport_of(10), 10, 10, 0, 0);
+    let chunks = buffer.changed_chunks_in_viewport(&viewport_of(10), 10, 10, 0, 0, None);
 
     assert_eq!(
         chunks.iter().map(|chunk| chunk.y).collect::<Vec<_>>(),
@@ -1553,7 +1553,7 @@ fn test_output_buffer_changed_chunks_drops_lines_below_the_viewport() {
     buffer.update_line(5);
     buffer.update_line(70);
 
-    let chunks = buffer.changed_chunks_in_viewport(&viewport_of(4), 10, 4, 0, 0);
+    let chunks = buffer.changed_chunks_in_viewport(&viewport_of(4), 10, 4, 0, 0, None);
 
     assert_eq!(
         chunks.iter().map(|chunk| chunk.y).collect::<Vec<_>>(),
@@ -1570,7 +1570,7 @@ fn test_output_buffer_changed_chunks_apply_offsets() {
     buffer.update_line(1);
     buffer.update_line(2);
 
-    let chunks = buffer.changed_chunks_in_viewport(&viewport_of(10), 10, 10, 4, 20);
+    let chunks = buffer.changed_chunks_in_viewport(&viewport_of(10), 10, 10, 4, 20, None);
 
     assert_eq!(
         chunks
@@ -2688,7 +2688,7 @@ mod dirty_line_properties {
                 .filter(|line| *line < height)
                 .collect()
         };
-        let chunks = buffer.changed_chunks_in_viewport(&viewport, width, height, x, y);
+        let chunks = buffer.changed_chunks_in_viewport(&viewport, width, height, x, y, None);
         assert_eq!(chunks.len(), expected_lines.len());
         for (chunk, line) in chunks.iter().zip(expected_lines) {
             assert_eq!((chunk.x, chunk.y), (x, line + y));
@@ -2786,7 +2786,7 @@ fn viewport_clipping_counts_cells_and_blanks_partial_wide_characters() {
         .into_iter()
         .enumerate()
     {
-        let chunks = buffer.changed_chunks_in_viewport(&viewport, width, 1, 0, 0);
+        let chunks = buffer.changed_chunks_in_viewport(&viewport, width, 1, 0, 0, None);
         assert_eq!(
             chunks[0]
                 .terminal_characters
@@ -3821,5 +3821,219 @@ mod clusters {
             output.contains(&format!("\u{1b}[6X{FAMILY}\u{1b}[1;7H")),
             "{output:?}"
         );
+    }
+}
+
+mod row_shifts {
+    use super::super::super::RowShift;
+    use super::*;
+
+    fn rows(texts: &[(&str, bool)]) -> Vec<Row> {
+        texts
+            .iter()
+            .map(|(text, canonical)| {
+                let row = Row::from_columns(text.chars().map(TerminalCharacter::new).collect());
+                if *canonical {
+                    row.canonical()
+                } else {
+                    row
+                }
+            })
+            .collect()
+    }
+
+    fn shifted(height: usize) -> OutputBuffer {
+        let mut buffer = OutputBuffer::default();
+        buffer.clear();
+        for _ in 0..height {
+            buffer.note_scroll_up(4);
+        }
+        buffer
+    }
+
+    fn moved(chunks: &[CharacterChunk]) -> Vec<Option<bool>> {
+        chunks
+            .iter()
+            .map(|chunk| chunk.row_shift.map(|shift| shift.moved))
+            .collect()
+    }
+
+    #[test]
+    fn row_shift_changed_lines_follow_their_content_through_a_scroll() {
+        let mut buffer = OutputBuffer::default();
+        buffer.clear();
+        // Row 2 changed before the scroll, so after it the change is on row 1.
+        buffer.update_line(2);
+        // Row 0's change scrolls out entirely.
+        buffer.update_line(0);
+        buffer.note_scroll_up(4);
+        assert_eq!(buffer.shifted_up(), 1);
+        assert!(buffer.renders_all_lines());
+        let viewport = rows(&[("b", true), ("c", true), ("d", true), ("", true)]);
+        let chunks = buffer.changed_chunks_in_viewport(&viewport, 3, 4, 5, 7, Some(&[]));
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(
+            moved(&chunks),
+            vec![Some(true), Some(false), Some(true), Some(false)]
+        );
+        assert_eq!(
+            chunks[0].row_shift,
+            Some(RowShift {
+                x: 5,
+                top: 7,
+                width: 3,
+                height: 4,
+                lines: 1,
+                moved: true,
+            })
+        );
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| (chunk.x, chunk.y))
+                .collect::<Vec<_>>(),
+            vec![(5, 7), (5, 8), (5, 9), (5, 10)]
+        );
+        // A change after the scroll is recorded on the row it names.
+        buffer.update_line(0);
+        let chunks = buffer.changed_chunks_in_viewport(&viewport, 3, 4, 0, 0, Some(&[]));
+        assert_eq!(
+            moved(&chunks),
+            vec![Some(false), Some(false), Some(true), Some(false)]
+        );
+    }
+
+    #[test]
+    fn row_shift_two_scrolls_accumulate_and_the_bottom_rows_are_fresh() {
+        let buffer = shifted(2);
+        assert_eq!(buffer.shifted_up(), 2);
+        let viewport = rows(&[("a", true), ("b", true), ("c", true), ("d", true)]);
+        let chunks = buffer.changed_chunks_in_viewport(&viewport, 2, 4, 0, 0, Some(&[]));
+        assert_eq!(
+            moved(&chunks),
+            vec![Some(true), Some(true), Some(false), Some(false)]
+        );
+        assert!(chunks
+            .iter()
+            .all(|chunk| chunk.row_shift.unwrap().lines == 2));
+    }
+
+    #[test]
+    fn row_shift_falls_back_to_all_lines_once_nothing_would_move() {
+        assert_eq!(shifted(3).shifted_up(), 3);
+        let buffer = shifted(4);
+        assert_eq!(buffer.shifted_up(), 0);
+        assert!(buffer.should_update_all_lines);
+        let viewport = rows(&[("a", true), ("b", true), ("c", true), ("d", true)]);
+        let chunks = buffer.changed_chunks_in_viewport(&viewport, 2, 4, 0, 0, Some(&[]));
+        assert_eq!(chunks.len(), 4);
+        assert!(chunks.iter().all(|chunk| chunk.row_shift.is_none()));
+        // Scrolls on a buffer already rendering everything stay plain too.
+        let mut all = OutputBuffer::default();
+        all.note_scroll_up(4);
+        assert_eq!(all.shifted_up(), 0);
+        assert!(all.should_update_all_lines);
+    }
+
+    #[test]
+    fn row_shift_without_fresh_rows_sends_every_row_untagged() {
+        let buffer = shifted(1);
+        let viewport = rows(&[("a", true), ("b", true), ("c", true), ("d", true)]);
+        let chunks = buffer.changed_chunks_in_viewport(&viewport, 2, 4, 0, 0, None);
+        assert_eq!(chunks.len(), 4);
+        assert!(chunks.iter().all(|chunk| chunk.row_shift.is_none()));
+    }
+
+    #[test]
+    fn row_shift_fresh_rows_also_resend_where_their_old_content_moved() {
+        let buffer = shifted(1);
+        let viewport = rows(&[("a", true), ("b", true), ("c", true), ("d", true)]);
+        let chunks = buffer.changed_chunks_in_viewport(&viewport, 2, 4, 0, 0, Some(&[1]));
+        assert_eq!(
+            moved(&chunks),
+            vec![Some(false), Some(false), Some(true), Some(false)]
+        );
+    }
+
+    #[test]
+    fn row_shift_a_fresh_row_freshens_its_whole_wrapped_line() {
+        let mut buffer = OutputBuffer::default();
+        buffer.clear();
+        buffer.note_scroll_up(4);
+        // Row 1 is changed after the scroll and continues the logical line started on row 0.
+        buffer.update_line(1);
+        let viewport = rows(&[("a", true), ("b", false), ("c", true), ("d", true)]);
+        let chunks = buffer.changed_chunks_in_viewport(&viewport, 2, 4, 0, 0, Some(&[]));
+        assert_eq!(
+            moved(&chunks),
+            vec![Some(false), Some(false), Some(true), Some(false)]
+        );
+    }
+
+    #[test]
+    fn row_shift_replay_after_a_shifted_render_resends_every_row() {
+        let mut buffer = shifted(1);
+        buffer.consume();
+        assert_eq!(buffer.shifted_up(), 0);
+        assert!(!buffer.renders_all_lines());
+        buffer.replay_last_read();
+        assert!(buffer.should_update_all_lines);
+        let viewport = rows(&[("a", true), ("b", true), ("c", true), ("d", true)]);
+        let chunks = buffer.changed_chunks_in_viewport(&viewport, 2, 4, 0, 0, Some(&[]));
+        assert_eq!(chunks.len(), 4);
+        assert!(chunks.iter().all(|chunk| chunk.row_shift.is_none()));
+        // Saved and restored rendered lines carry the same all-rows replay.
+        let mut buffer = shifted(1);
+        buffer.consume();
+        let saved = buffer.take_rendered_lines();
+        buffer.restore_rendered_lines(saved);
+        buffer.replay_last_read();
+        assert!(buffer.should_update_all_lines);
+    }
+
+    #[test]
+    fn row_shift_rects_cover_every_row_and_clear_resets_the_shift() {
+        let mut buffer = shifted(1);
+        assert_eq!(buffer.changed_rects_in_viewport(4), HashMap::from([(0, 4)]));
+        buffer.clear();
+        assert_eq!(buffer.shifted_up(), 0);
+        assert!(buffer.changed_rects_in_viewport(4).is_empty());
+        let mut buffer = shifted(1);
+        buffer.update_all_lines();
+        assert_eq!(buffer.shifted_up(), 0);
+    }
+
+    #[test]
+    fn row_shift_moves_with_its_chunk_and_survives_a_middle_cut() {
+        let mut chunk =
+            CharacterChunk::new("abcdef".chars().map(TerminalCharacter::new).collect(), 0, 1);
+        chunk.row_shift = Some(RowShift {
+            x: 0,
+            top: 0,
+            width: 6,
+            height: 3,
+            lines: 1,
+            moved: true,
+        });
+        chunk.offset(2, 3);
+        let shift = chunk.row_shift.unwrap();
+        assert_eq!((shift.x, shift.top), (2, 3));
+        chunk.unoffset(2, 3);
+        assert_eq!(chunk.row_shift.unwrap().x, 0);
+        chunk.offset(2, 3);
+        let stack = FloatingPanesStack {
+            layers: vec![PaneGeom {
+                x: 4,
+                y: 0,
+                cols: Dimension::fixed(2),
+                rows: Dimension::fixed(10),
+                ..Default::default()
+            }],
+        };
+        let parts = stack
+            .visible_character_chunks(vec![chunk.clone()], None)
+            .unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|part| part.row_shift == chunk.row_shift));
     }
 }

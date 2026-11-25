@@ -130,6 +130,14 @@ fn changed_saved_terminal_settings(
         .cursor_unfocused_hollow
         .filter(|value| *value != current.cursor_unfocused_hollow_enabled())
         .map(|_| "cursor_unfocused_hollow");
+    let smooth_scrolling = requested
+        .smooth_scrolling
+        .filter(|value| *value != current.smooth_scrolling_enabled())
+        .map(|_| "smooth_scrolling");
+    let scroll_animation_duration = requested
+        .scroll_animation_duration
+        .filter(|value| *value != current.scroll_animation_duration_ms())
+        .map(|_| "scroll_animation_duration");
     [
         (
             "underline_offset",
@@ -150,6 +158,8 @@ fn changed_saved_terminal_settings(
     })
     .chain(cursor_trail)
     .chain(cursor_unfocused_hollow)
+    .chain(smooth_scrolling)
+    .chain(scroll_animation_duration)
 }
 
 struct SavedTerminalReconfigure {
@@ -169,6 +179,10 @@ impl SavedTerminalReconfigure {
             requested
                 .cursor_unfocused_hollow
                 .map(|_| "cursor_unfocused_hollow"),
+            requested.smooth_scrolling.map(|_| "smooth_scrolling"),
+            requested
+                .scroll_animation_duration
+                .map(|_| "scroll_animation_duration"),
         ];
         let saved_changes = if names.iter().any(Option::is_some) {
             let (file, dir) = with_session(session_data, |session| {

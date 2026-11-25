@@ -351,6 +351,7 @@ mod budget {
                             ..Default::default()
                         }],
                     },
+                    Vec::new(),
                 );
                 for &(pane_id, placements) in panes {
                     self.output.add_kitty_image_chunks_to_client(

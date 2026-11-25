@@ -136,6 +136,7 @@ impl Grid {
                                 );
                             }
                             self.alternate_screen_state = None;
+                            self.invalidate_scroll_offset();
                             self.clear_viewport_before_rendering = true;
                             self.force_change_size(self.height, self.width); // the alternative_viewport might have been of a different size...
                             self.mark_for_rerender();
@@ -247,6 +248,7 @@ impl Grid {
                                 &mut self.kitty_grid,
                                 KittyGrid::new(self.character_cell_size.clone(), kitty_image_store),
                             );
+                            self.invalidate_scroll_offset();
                             self.alternate_screen_state = Some(AlternateScreenState::new(
                                 current_lines_above,
                                 current_viewport,

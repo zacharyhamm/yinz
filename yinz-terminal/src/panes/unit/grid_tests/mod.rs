@@ -1347,6 +1347,7 @@ mod notifications;
 mod osc133_navigation;
 mod osc133_selection;
 mod redraw_scrollback;
+mod row_shifts;
 mod scroll_region_and_forwarding;
 mod sixel_and_ui;
 mod synchronized_output;

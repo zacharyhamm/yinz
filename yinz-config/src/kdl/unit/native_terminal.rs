@@ -142,6 +142,8 @@ fn documented_native_terminal_example_loads() {
     assert_eq!(config.terminal.font_ligatures, Some(true));
     assert_eq!(config.terminal.cursor_trail, Some(true));
     assert_eq!(config.terminal.cursor_unfocused_hollow, Some(true));
+    assert_eq!(config.terminal.smooth_scrolling, Some(true));
+    assert_eq!(config.terminal.scroll_animation_duration, Some(100));
     assert_eq!(config.terminal.cell_width, Some(1.0));
     assert_eq!(config.terminal.line_height, Some(1.0));
     assert_eq!(config.terminal.baseline_offset, Some(2));
@@ -1358,4 +1360,81 @@ fn opacity_boundaries_are_validated_at_the_node() {
         panic!("expected KdlError");
     };
     assert!(input[error.offset.unwrap()..].starts_with("opacity 0.6"));
+}
+
+#[test]
+fn smooth_scrolling_and_scroll_animation_duration_validate_roundtrip_and_overlay() {
+    let unset = Config::from_kdl("terminal { padding 2; }", None).unwrap();
+    assert_eq!(unset.terminal.smooth_scrolling, None);
+    assert_eq!(unset.terminal.scroll_animation_duration, None);
+    assert!(unset.terminal.smooth_scrolling_enabled());
+    assert_eq!(unset.terminal.scroll_animation_duration_ms(), 100);
+    let text = unset.to_string(false).unwrap();
+    assert!(!text.contains("smooth_scrolling") && !text.contains("scroll_animation_duration"));
+    for (enabled, duration) in [(false, 1), (true, 250), (true, 1000)] {
+        let config = Config::from_kdl(
+            &format!(
+                "terminal {{ smooth_scrolling {enabled}; scroll_animation_duration {duration}; padding 2; }}"
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.terminal.smooth_scrolling, Some(enabled));
+        assert_eq!(config.terminal.scroll_animation_duration, Some(duration));
+        assert_eq!(config.terminal.smooth_scrolling_enabled(), enabled);
+        assert_eq!(config.terminal.scroll_animation_duration_ms(), duration);
+        let text = config.to_string(false).unwrap();
+        assert!(
+            text.contains(&format!("smooth_scrolling {enabled}")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("scroll_animation_duration {duration}")),
+            "{text}"
+        );
+        assert_eq!(
+            Config::from_kdl(&text, None).unwrap().terminal,
+            config.terminal
+        );
+        let inherited = Config::from_kdl("terminal { opacity 0.5; }", Some(config)).unwrap();
+        assert_eq!(inherited.terminal.smooth_scrolling, Some(enabled));
+        assert_eq!(inherited.terminal.scroll_animation_duration, Some(duration));
+        let overridden = Config::from_kdl(
+            &format!("terminal {{ smooth_scrolling {}; }}", !enabled),
+            Some(inherited),
+        )
+        .unwrap();
+        assert_eq!(overridden.terminal.smooth_scrolling, Some(!enabled));
+        assert_eq!(
+            overridden.terminal.scroll_animation_duration,
+            Some(duration)
+        );
+    }
+    const BOOLEAN: &str = "terminal smooth_scrolling must be a plain boolean true or false";
+    const DURATION: &str =
+        "terminal scroll_animation_duration must be a plain integer between 1 and 1000 milliseconds";
+    for (bad, expected) in [
+        ("smooth_scrolling 1", BOOLEAN),
+        ("smooth_scrolling \"true\"", BOOLEAN),
+        ("smooth_scrolling (bool)true", BOOLEAN),
+        ("scroll_animation_duration 0", DURATION),
+        ("scroll_animation_duration 1001", DURATION),
+        ("scroll_animation_duration -5", DURATION),
+        ("scroll_animation_duration 100.5", DURATION),
+        ("scroll_animation_duration \"100\"", DURATION),
+        ("scroll_animation_duration (ms)100", DURATION),
+        ("(ms)scroll_animation_duration 100", DURATION),
+    ] {
+        let input = format!("terminal {{ padding 4; {bad}; opacity 0.5; }}");
+        let ConfigError::KdlError(error) = Config::from_kdl(&input, None).unwrap_err() else {
+            panic!("{input}: expected KdlError");
+        };
+        assert_eq!(error.error_message, expected, "{input}");
+        let offset = error.offset.unwrap();
+        let span = &input[offset..offset + error.len.unwrap()];
+        assert!(
+            span.contains("scroll") && !span.starts_with("terminal"),
+            "{input}: {span:?}"
+        );
+    }
 }

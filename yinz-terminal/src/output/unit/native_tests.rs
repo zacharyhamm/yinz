@@ -1,3 +1,4 @@
+use super::super::native::ShiftLinks;
 use super::super::*;
 use yinz_types::structured_render::{
     decode, WireCell, WireColor, ATTR_BOLD, ATTR_THEME_BACKGROUND,
@@ -356,6 +357,7 @@ fn native_presentation_centers_cells_cursor_geometry_and_repaints_gutters() {
                     ..Default::default()
                 }],
             },
+            Vec::new(),
         );
         let frames = output.serialize_native(
             &mut states,
@@ -516,6 +518,11 @@ impl LinkConsumer {
         }
         if frame.header().full_repaint() || frame.header().clear() {
             self.cells.fill(0);
+        }
+        for entry in frame.shifts().entries {
+            let mut moved = std::mem::take(&mut self.cells);
+            entry.apply_links(&mut moved, self.cols);
+            self.cells = moved;
         }
         let entries = frame.links().entries;
         let carried = entries.len();
@@ -832,7 +839,7 @@ fn render_negotiation_text_profile_blanks_kitty_placeholders_and_omits_geometry(
         ),
     ]);
     for id in [limited, capable] {
-        output.set_native_geometry(id, GeometryRecord::default());
+        output.set_native_geometry(id, GeometryRecord::default(), Vec::new());
         output.client_character_chunks.insert(
             id,
             vec![CharacterChunk::new(
@@ -922,6 +929,7 @@ fn render_negotiation_simultaneous_shared_portable_text_and_ansi_output() {
                     ..Default::default()
                 }],
             },
+            Vec::new(),
         );
         output.add_kitty_image_chunks_to_client(
             id,
@@ -1263,7 +1271,7 @@ fn native_popups_follow_the_panes_in_paint_order() {
     use yinz_types::structured_render::{PaneRect, PANE_FOCUSED, PANE_POPUP};
     let client = ClientId::new(1);
     let mut output = popup_test_output(&[client]);
-    output.set_native_geometry(client, tiled_geometry());
+    output.set_native_geometry(client, tiled_geometry(), Vec::new());
     let toast = CellRect {
         x: 4,
         y: 0,
@@ -1330,7 +1338,7 @@ fn native_popups_share_the_presentation_offset() {
     let (dx, dy) = presentation.offset();
     assert!(dx > 0 && dy > 0);
     let mut output = popup_test_output(&[client]);
-    output.set_native_geometry(client, tiled_geometry());
+    output.set_native_geometry(client, tiled_geometry(), Vec::new());
     output.add_native_popup(
         client,
         CellRect {
@@ -1368,7 +1376,7 @@ fn native_popups_need_negotiated_tab_geometry() {
     let limited = ClientId::new(1);
     let deferred = ClientId::new(2);
     let mut output = popup_test_output(&[limited, deferred]);
-    output.set_native_geometry(limited, tiled_geometry());
+    output.set_native_geometry(limited, tiled_geometry(), Vec::new());
     let rect = CellRect {
         x: 1,
         y: 1,
@@ -1454,7 +1462,7 @@ fn native_popups_leave_ansi_output_unchanged() {
     let render = |with_popups: bool| {
         let mut output = popup_test_output(&[native, ansi]);
         output.add_post_vte_instruction_to_client(ansi, "\x1b[2;3H\x1b[?25h");
-        output.set_native_geometry(native, tiled_geometry());
+        output.set_native_geometry(native, tiled_geometry(), Vec::new());
         if with_popups {
             for client in [native, ansi] {
                 output.add_native_popup(
@@ -1476,4 +1484,637 @@ fn native_popups_leave_ansi_output_unchanged() {
     let without = render(false);
     assert_eq!(render(true), without);
     assert!(without[&ansi].contains("popup"));
+}
+
+mod row_shifts {
+    use super::*;
+    use yinz_types::data::PaletteColor;
+    use yinz_types::structured_render::{FrameView, ShiftEntry};
+
+    const SIZE: Size = Size { cols: 8, rows: 5 };
+
+    fn shifting() -> NativeRenderState {
+        let mut state = NativeRenderState::default();
+        state.agreement.features |= yinz_types::render_negotiation::SHIFTS;
+        state
+    }
+
+    fn text_row(text: &str, x: usize, y: usize) -> CharacterChunk {
+        CharacterChunk::new(text.chars().map(TerminalCharacter::new).collect(), x, y)
+    }
+
+    /// A 4x3 pane at (1, 1) after one full-height scroll: the bottom row is new.
+    fn pane_rows(texts: [&str; 3]) -> Vec<CharacterChunk> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(row, text)| {
+                let mut chunk = text_row(text, 1, 1 + row);
+                chunk.row_shift = Some(RowShift {
+                    x: 1,
+                    top: 1,
+                    width: 4,
+                    height: 3,
+                    lines: 1,
+                    moved: row < 2,
+                });
+                chunk
+            })
+            .collect()
+    }
+
+    fn baseline_rows() -> Vec<CharacterChunk> {
+        ["aaaa", "bbbb", "cccc"]
+            .iter()
+            .enumerate()
+            .map(|(row, text)| text_row(text, 1, 1 + row))
+            .collect()
+    }
+
+    fn frame_for(
+        output: &mut Output,
+        states: &mut HashMap<ClientId, NativeRenderState>,
+        sizes: &HashMap<ClientId, Size>,
+        presentations: &HashMap<ClientId, Presentation>,
+    ) -> HashMap<ClientId, Vec<u8>> {
+        output.serialize_native(states, sizes, presentations)
+    }
+
+    /// Serializes a baseline for every client, then the shifted rows; returns the second frames.
+    fn baseline_then_shift(
+        clients: &[ClientId],
+        states: &mut HashMap<ClientId, NativeRenderState>,
+        sizes: &HashMap<ClientId, Size>,
+        presentations: &HashMap<ClientId, Presentation>,
+        prepare: impl FnOnce(&mut Output),
+    ) -> HashMap<ClientId, Vec<u8>> {
+        let mut output = Output::default();
+        for client in clients {
+            output
+                .client_character_chunks
+                .insert(*client, baseline_rows());
+        }
+        let first = frame_for(&mut output, states, sizes, presentations);
+        for client in clients {
+            assert!(decode(&first[client]).unwrap().header().full_repaint());
+        }
+        let mut output = Output::default();
+        for client in clients {
+            output
+                .client_character_chunks
+                .insert(*client, pane_rows(["bbbb", "cccc", "dddd"]));
+        }
+        prepare(&mut output);
+        frame_for(&mut output, states, sizes, presentations)
+    }
+
+    fn row_ys(frame: &FrameView<'_>) -> Vec<u16> {
+        frame.rows().map(|(row, _)| row.y).collect()
+    }
+
+    #[test]
+    fn native_shift_is_sent_only_with_the_agreement_and_omits_moved_rows() {
+        let (with, without) = (ClientId::new(1), ClientId::new(2));
+        let mut states =
+            HashMap::from([(with, shifting()), (without, NativeRenderState::default())]);
+        let sizes = HashMap::from([(with, SIZE), (without, SIZE)]);
+        let frames = baseline_then_shift(
+            &[with, without],
+            &mut states,
+            &sizes,
+            &HashMap::new(),
+            |_| {},
+        );
+        let shifted = decode(&frames[&with]).unwrap();
+        assert!(!shifted.header().full_repaint() && !shifted.header().clear());
+        assert_eq!(
+            shifted.shifts().entries,
+            vec![ShiftEntry {
+                x: 1,
+                y: 1,
+                cols: 4,
+                rows: 3,
+                lines: 1
+            }]
+        );
+        assert_eq!(row_ys(&shifted), vec![3]);
+        let plain = decode(&frames[&without]).unwrap();
+        assert!(plain.shifts().is_empty());
+        assert_eq!(row_ys(&plain), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn native_shift_is_translated_by_the_presentation_offset() {
+        let client = ClientId::new(1);
+        let terminal = Size { cols: 12, rows: 9 };
+        let presentations = HashMap::from([(
+            client,
+            Presentation {
+                terminal,
+                content: SIZE,
+                background: PaletteColor::Rgb((1, 2, 3)),
+            },
+        )]);
+        let (dx, dy) = presentations[&client].offset();
+        assert!(dx > 0 && dy > 0);
+        let mut states = HashMap::from([(client, shifting())]);
+        let sizes = HashMap::from([(client, terminal)]);
+        let frames = baseline_then_shift(&[client], &mut states, &sizes, &presentations, |_| {});
+        let frame = decode(&frames[&client]).unwrap();
+        assert_eq!(
+            frame.shifts().entries,
+            vec![ShiftEntry {
+                x: (1 + dx) as u16,
+                y: (1 + dy) as u16,
+                cols: 4,
+                rows: 3,
+                lines: 1
+            }]
+        );
+        assert_eq!(row_ys(&frame), vec![(3 + dy) as u16]);
+    }
+
+    #[test]
+    fn native_shift_is_omitted_for_cropped_cleared_resized_and_re_presented_recipients() {
+        let client = ClientId::new(1);
+        // Cropped: the recipient is narrower than the shifting rectangle's right edge.
+        let cropped = Size { cols: 4, rows: 5 };
+        let mut states = HashMap::from([(client, shifting())]);
+        let sizes = HashMap::from([(client, cropped)]);
+        let frames = baseline_then_shift(&[client], &mut states, &sizes, &HashMap::new(), |_| {});
+        let frame = decode(&frames[&client]).unwrap();
+        assert!(frame.shifts().is_empty());
+        assert_eq!(row_ys(&frame), vec![1, 2, 3]);
+        // Cleared: a host display clear makes the frame a baseline.
+        let mut states = HashMap::from([(client, shifting())]);
+        let sizes = HashMap::from([(client, SIZE)]);
+        let frames = baseline_then_shift(&[client], &mut states, &sizes, &HashMap::new(), |o| {
+            o.mark_host_display_cleared_for_client(client)
+        });
+        let frame = decode(&frames[&client]).unwrap();
+        assert!(frame.header().full_repaint() && frame.shifts().is_empty());
+        assert_eq!(row_ys(&frame), vec![1, 2, 3]);
+        // A display erase in the frame's own instructions clears too.
+        let mut states = HashMap::from([(client, shifting())]);
+        let frames = baseline_then_shift(&[client], &mut states, &sizes, &HashMap::new(), |o| {
+            o.add_pre_vte_instruction_to_client(client, "\x1b[2J")
+        });
+        let frame = decode(&frames[&client]).unwrap();
+        assert!(frame.header().clear() && frame.shifts().is_empty());
+        // Resized between the frames.
+        let mut states = HashMap::from([(client, shifting())]);
+        let mut output = Output::default();
+        output
+            .client_character_chunks
+            .insert(client, baseline_rows());
+        output.serialize_native(&mut states, &sizes, &HashMap::new());
+        output
+            .client_character_chunks
+            .insert(client, pane_rows(["bbbb", "cccc", "dddd"]));
+        let bigger = HashMap::from([(client, Size { cols: 9, rows: 6 })]);
+        let frames = output.serialize_native(&mut states, &bigger, &HashMap::new());
+        let frame = decode(&frames[&client]).unwrap();
+        assert!(frame.header().full_repaint() && frame.shifts().is_empty());
+        // Presentation changed between the frames.
+        let mut states = HashMap::from([(client, shifting())]);
+        let mut output = Output::default();
+        output
+            .client_character_chunks
+            .insert(client, baseline_rows());
+        output.serialize_native(&mut states, &sizes, &HashMap::new());
+        output
+            .client_character_chunks
+            .insert(client, pane_rows(["bbbb", "cccc", "dddd"]));
+        let presented = HashMap::from([(
+            client,
+            Presentation {
+                terminal: SIZE,
+                content: Size { cols: 6, rows: 5 },
+                background: PaletteColor::Rgb((1, 2, 3)),
+            },
+        )]);
+        let frames = output.serialize_native(&mut states, &sizes, &presented);
+        let frame = decode(&frames[&client]).unwrap();
+        assert!(frame.header().full_repaint() && frame.shifts().is_empty());
+    }
+
+    #[test]
+    fn native_shift_is_omitted_where_a_floating_pane_cuts_the_rows() {
+        let client = ClientId::new(1);
+        let mut states = HashMap::from([(client, shifting())]);
+        let sizes = HashMap::from([(client, SIZE)]);
+        let mut output = Output::default();
+        output
+            .client_character_chunks
+            .insert(client, baseline_rows());
+        output.serialize_native(&mut states, &sizes, &HashMap::new());
+        let float = FloatingPanesStack {
+            layers: vec![PaneGeom {
+                x: 3,
+                y: 2,
+                cols: yinz_types::pane_size::Dimension::fixed(1),
+                rows: yinz_types::pane_size::Dimension::fixed(1),
+                ..Default::default()
+            }],
+        };
+        let mut output = Output::default();
+        output.add_clients(
+            &HashSet::from([client]),
+            Rc::new(RefCell::new(LinkHandler::new())),
+            Some(float),
+        );
+        output
+            .add_character_chunks_to_multiple_clients(
+                pane_rows(["bbbb", "cccc", "dddd"]),
+                [client].into_iter(),
+                None,
+            )
+            .unwrap();
+        let frames = output.serialize_native(&mut states, &sizes, &HashMap::new());
+        let frame = decode(&frames[&client]).unwrap();
+        assert!(frame.shifts().is_empty());
+        let mut ys = row_ys(&frame);
+        ys.sort_unstable();
+        ys.dedup();
+        assert_eq!(ys, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn native_shift_is_omitted_under_toasts_menus_and_input_overlays() {
+        let client = ClientId::new(1);
+        let sizes = HashMap::from([(client, SIZE)]);
+        let over_pane = CellRect {
+            x: 4,
+            y: 3,
+            cols: 3,
+            rows: 2,
+        };
+        let beside_pane = CellRect {
+            x: 6,
+            y: 0,
+            cols: 2,
+            rows: 5,
+        };
+        type Prepare = fn(&mut Output, ClientId, CellRect);
+        let cases: [(Prepare, &str); 4] = [
+            (
+                |o, c, r| o.set_notification_rects(HashMap::from([(c, vec![r])])),
+                "toast",
+            ),
+            (
+                |o, c, r| o.set_context_menu_rects(HashMap::from([(c, vec![r])])),
+                "menu",
+            ),
+            // Any overlay the native scene lists as a popup, such as the notification browser.
+            (|o, c, r| o.add_native_popup(c, r, false), "popup"),
+            (
+                |o, c, _| o.set_input_overlay_clients([c].into_iter()),
+                "input overlay",
+            ),
+        ];
+        for (prepare, name) in cases {
+            let mut states = HashMap::from([(client, shifting())]);
+            let frames =
+                baseline_then_shift(&[client], &mut states, &sizes, &HashMap::new(), |o| {
+                    prepare(o, client, over_pane)
+                });
+            let frame = decode(&frames[&client]).unwrap();
+            assert!(frame.shifts().is_empty(), "{name}");
+            assert_eq!(row_ys(&frame), vec![1, 2, 3], "{name}");
+        }
+        // A toast, menu or popup beside the pane leaves the shift alone.
+        for (prepare, name) in &cases[..3] {
+            let mut states = HashMap::from([(client, shifting())]);
+            let frames =
+                baseline_then_shift(&[client], &mut states, &sizes, &HashMap::new(), |o| {
+                    prepare(o, client, beside_pane)
+                });
+            let frame = decode(&frames[&client]).unwrap();
+            assert_eq!(frame.shifts().entries.len(), 1, "{name}");
+        }
+    }
+
+    /// Toast, menu and popup rectangles are in session coordinates, like the chunks; the presentation
+    /// offset applies to neither when deciding whether one covers a shift.
+    #[test]
+    fn native_shift_overlay_checks_ignore_the_presentation_offset() {
+        let client = ClientId::new(1);
+        let terminal = Size { cols: 16, rows: 11 };
+        let presentations = HashMap::from([(
+            client,
+            Presentation {
+                terminal,
+                content: SIZE,
+                background: PaletteColor::Rgb((1, 2, 3)),
+            },
+        )]);
+        let (dx, dy) = presentations[&client].offset();
+        assert_eq!((dx, dy), (4, 3));
+        let sizes = HashMap::from([(client, terminal)]);
+        // Over the pane in session space, clear of the translated rectangle (x 5..9, y 4..7).
+        let over_session = CellRect {
+            x: 1,
+            y: 1,
+            cols: 2,
+            rows: 1,
+        };
+        // Over the translated rectangle only, clear of the pane in session space (x 1..5).
+        let over_translated = CellRect {
+            x: 6,
+            y: 1,
+            cols: 2,
+            rows: 3,
+        };
+        for kind in ["toast", "menu", "popup"] {
+            let set = |o: &mut Output, rect: CellRect| match kind {
+                "menu" => o.set_context_menu_rects(HashMap::from([(client, vec![rect])])),
+                "toast" => o.set_notification_rects(HashMap::from([(client, vec![rect])])),
+                _ => o.add_native_popup(client, rect, false),
+            };
+            let mut states = HashMap::from([(client, shifting())]);
+            let frames = baseline_then_shift(&[client], &mut states, &sizes, &presentations, |o| {
+                set(o, over_session)
+            });
+            let frame = decode(&frames[&client]).unwrap();
+            assert!(frame.shifts().is_empty(), "{kind}");
+            assert_eq!(
+                row_ys(&frame),
+                vec![(1 + dy) as u16, (2 + dy) as u16, (3 + dy) as u16]
+            );
+            let mut states = HashMap::from([(client, shifting())]);
+            let frames = baseline_then_shift(&[client], &mut states, &sizes, &presentations, |o| {
+                set(o, over_translated)
+            });
+            let frame = decode(&frames[&client]).unwrap();
+            assert_eq!(frame.shifts().entries.len(), 1, "{kind}");
+            assert_eq!(frame.shifts().entries[0].x, (1 + dx) as u16);
+        }
+    }
+
+    #[test]
+    fn native_shift_other_tabs_floating_stack_does_not_suppress_shifts() {
+        let (a, b) = (ClientId::new(1), ClientId::new(2));
+        let mut states = HashMap::from([(a, shifting()), (b, shifting())]);
+        let sizes = HashMap::from([(a, SIZE), (b, SIZE)]);
+        let mut output = Output::default();
+        for client in [a, b] {
+            output
+                .client_character_chunks
+                .insert(client, baseline_rows());
+        }
+        output.serialize_native(&mut states, &sizes, &HashMap::new());
+        let handler = Rc::new(RefCell::new(LinkHandler::new()));
+        let mut output = Output::default();
+        // Client A's tab: one shifting tiled pane, no floats.
+        output.add_clients(&HashSet::from([a]), handler.clone(), None);
+        output
+            .add_character_chunks_to_multiple_clients(
+                pane_rows(["bbbb", "cccc", "dddd"]),
+                [a].into_iter(),
+                None,
+            )
+            .unwrap();
+        // Client B's tab renders later, with a float over the same cells; its stack stays in
+        // the output's slot until serialization.
+        let float = FloatingPanesStack {
+            layers: vec![PaneGeom {
+                x: 2,
+                y: 1,
+                cols: yinz_types::pane_size::Dimension::fixed(2),
+                rows: yinz_types::pane_size::Dimension::fixed(3),
+                ..Default::default()
+            }],
+        };
+        output.add_clients(&HashSet::from([b]), handler, Some(float));
+        output
+            .add_character_chunks_to_multiple_clients(
+                pane_rows(["bbbb", "cccc", "dddd"]),
+                [b].into_iter(),
+                None,
+            )
+            .unwrap();
+        let frames = output.serialize_native(&mut states, &sizes, &HashMap::new());
+        let frame_a = decode(&frames[&a]).unwrap();
+        assert_eq!(frame_a.shifts().entries.len(), 1);
+        assert_eq!(row_ys(&frame_a), vec![3]);
+        let frame_b = decode(&frames[&b]).unwrap();
+        assert!(frame_b.shifts().is_empty());
+        let mut ys = row_ys(&frame_b);
+        ys.sort_unstable();
+        ys.dedup();
+        assert_eq!(ys, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn native_shift_moves_the_link_shadow_so_moved_ids_stay_pinned() {
+        let client = ClientId::new(1);
+        let handler = Rc::new(RefCell::new(LinkHandler::new()));
+        let sizes = HashMap::from([(client, SIZE)]);
+        let mut states = HashMap::from([(client, shifting())]);
+        let mut consumer = LinkConsumer::new(SIZE.cols, SIZE.rows);
+        let linked_row = |handler: &Rc<RefCell<LinkHandler>>, uri: &str, y: usize| {
+            CharacterChunk::new(
+                vec![linked_character(&mut handler.borrow_mut(), uri, 'l')],
+                1,
+                y,
+            )
+        };
+        // Baseline: a link on each pane row.
+        let mut output = Output::default();
+        output.add_clients(&HashSet::from([client]), handler.clone(), None);
+        let rows: Vec<_> = (0..3)
+            .map(|row| linked_row(&handler, &format!("https://row/{row}"), 1 + row))
+            .collect();
+        output.client_character_chunks.insert(client, rows);
+        consumer.apply(&output.serialize_native(&mut states, &sizes, &HashMap::new())[&client]);
+        assert_eq!(consumer.uri_at(1, 1), Some("https://row/0"));
+        // Scroll by one: rows 1 and 2 move up, the bottom row gets a new link.
+        let mut rows: Vec<_> = (0..3)
+            .map(|row| {
+                let uri = format!("https://row/{}", row + 1);
+                let mut chunk = linked_row(&handler, &uri, 1 + row);
+                chunk.row_shift = Some(RowShift {
+                    x: 1,
+                    top: 1,
+                    width: 1,
+                    height: 3,
+                    lines: 1,
+                    moved: row < 2,
+                });
+                chunk
+            })
+            .collect();
+        output.add_clients(&HashSet::from([client]), handler.clone(), None);
+        output
+            .client_character_chunks
+            .insert(client, std::mem::take(&mut rows));
+        let frames = output.serialize_native(&mut states, &sizes, &HashMap::new());
+        let frame = decode(&frames[&client]).unwrap();
+        assert_eq!(frame.shifts().entries.len(), 1);
+        consumer.apply(&frames[&client]);
+        for (y, uri) in [
+            (1, "https://row/1"),
+            (2, "https://row/2"),
+            (3, "https://row/3"),
+        ] {
+            assert_eq!(consumer.uri_at(1, y), Some(uri));
+        }
+        // Exhaust the ID space with links written elsewhere: reclamation must never retarget
+        // the IDs still visible in the moved cells.
+        for index in 0..300 {
+            output.add_clients(&HashSet::from([client]), handler.clone(), None);
+            output.client_character_chunks.insert(
+                client,
+                vec![linked_row(&handler, &format!("https://other/{index}"), 0)],
+            );
+            consumer.apply(&output.serialize_native(&mut states, &sizes, &HashMap::new())[&client]);
+            for (y, uri) in [
+                (1, "https://row/1"),
+                (2, "https://row/2"),
+                (3, "https://row/3"),
+            ] {
+                assert_eq!(consumer.uri_at(1, y), Some(uri), "after {index}");
+            }
+        }
+    }
+}
+
+mod scroll_hints {
+    use super::*;
+    use yinz_types::render_negotiation as caps;
+    use yinz_types::structured_render::{GeometryRecord, PaneRect, ScrollEntry};
+
+    const SIZE: Size = Size { cols: 20, rows: 10 };
+
+    fn agreed(features: u32) -> NativeRenderState {
+        let mut state = NativeRenderState::default();
+        state.agreement.features |= features;
+        state
+    }
+
+    fn pane(n: u32) -> PaneId {
+        PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(n))
+    }
+
+    fn geometry(rows: u16) -> GeometryRecord {
+        GeometryRecord {
+            panes: vec![
+                PaneRect {
+                    cols: 10,
+                    rows,
+                    ..Default::default()
+                },
+                PaneRect {
+                    x: 10,
+                    cols: 10,
+                    rows,
+                    ..Default::default()
+                },
+            ],
+        }
+    }
+
+    /// Sends a frame whose second pane is scrolled back `offset` lines in `epoch`.
+    fn frame(
+        output: &mut Output,
+        states: &mut HashMap<ClientId, NativeRenderState>,
+        client: ClientId,
+        geometry: GeometryRecord,
+        (offset, epoch): (usize, u64),
+    ) -> Vec<ScrollEntry> {
+        output.client_character_chunks.insert(client, vec![]);
+        output.set_native_geometry(
+            client,
+            geometry,
+            vec![
+                NativePaneScroll {
+                    pane: pane(1),
+                    state: None,
+                },
+                NativePaneScroll {
+                    pane: pane(2),
+                    state: Some((offset, epoch)),
+                },
+            ],
+        );
+        let frames =
+            output.serialize_native(states, &HashMap::from([(client, SIZE)]), &HashMap::new());
+        decode(&frames[&client]).unwrap().scroll().entries
+    }
+
+    #[test]
+    fn native_scroll_hint_reports_the_signed_offset_change_by_geometry_index() {
+        let client = ClientId::new(1);
+        let mut states = HashMap::from([(client, agreed(caps::GEOMETRY | caps::SCROLL))]);
+        let mut output = Output::default();
+        // The first frame is a baseline: nothing to compare with.
+        assert!(frame(&mut output, &mut states, client, geometry(10), (0, 7)).is_empty());
+        assert_eq!(
+            frame(&mut output, &mut states, client, geometry(10), (3, 7)),
+            vec![ScrollEntry { pane: 1, lines: 3 }]
+        );
+        assert_eq!(
+            frame(&mut output, &mut states, client, geometry(10), (1, 7)),
+            vec![ScrollEntry { pane: 1, lines: -2 }]
+        );
+        // An unchanged offset carries nothing.
+        assert!(frame(&mut output, &mut states, client, geometry(10), (1, 7)).is_empty());
+    }
+
+    #[test]
+    fn native_scroll_hint_is_suppressed_by_clears_geometry_and_epoch_changes() {
+        let client = ClientId::new(1);
+        let mut states = HashMap::from([(client, agreed(caps::GEOMETRY | caps::SCROLL))]);
+        let mut output = Output::default();
+        frame(&mut output, &mut states, client, geometry(10), (0, 1));
+        // A cleared frame is a baseline.
+        output.mark_host_display_cleared_for_client(client);
+        assert!(frame(&mut output, &mut states, client, geometry(10), (2, 1)).is_empty());
+        // Tracking moved to the cleared frame's state, so the next change is relative to it.
+        assert_eq!(
+            frame(&mut output, &mut states, client, geometry(10), (5, 1)),
+            vec![ScrollEntry { pane: 1, lines: 3 }]
+        );
+        // Changed geometry: indices may name other panes.
+        assert!(frame(&mut output, &mut states, client, geometry(9), (6, 1)).is_empty());
+        assert_eq!(
+            frame(&mut output, &mut states, client, geometry(9), (4, 1)),
+            vec![ScrollEntry { pane: 1, lines: -2 }]
+        );
+        // A new epoch: the offsets are not comparable.
+        assert!(frame(&mut output, &mut states, client, geometry(9), (1, 2)).is_empty());
+    }
+
+    /// Popups follow the panes in the geometry, so they leave pane indices alone: a hint still
+    /// names its pane. A popup appearing changes the geometry, which suppresses that frame's hints.
+    #[test]
+    fn native_scroll_hint_indexes_panes_before_popups() {
+        use crate::ui::damage::CellRect;
+        let client = ClientId::new(1);
+        let mut states = HashMap::from([(client, agreed(caps::GEOMETRY | caps::SCROLL))]);
+        let mut output = Output::default();
+        let toast = CellRect {
+            x: 12,
+            y: 1,
+            cols: 6,
+            rows: 2,
+        };
+        frame(&mut output, &mut states, client, geometry(10), (0, 1));
+        output.add_native_popup(client, toast, false);
+        assert!(frame(&mut output, &mut states, client, geometry(10), (2, 1)).is_empty());
+        output.add_native_popup(client, toast, false);
+        assert_eq!(
+            frame(&mut output, &mut states, client, geometry(10), (5, 1)),
+            vec![ScrollEntry { pane: 1, lines: 3 }]
+        );
+    }
+
+    #[test]
+    fn native_scroll_hint_is_omitted_without_the_agreement() {
+        let client = ClientId::new(1);
+        let mut states = HashMap::from([(client, agreed(caps::GEOMETRY))]);
+        let mut output = Output::default();
+        frame(&mut output, &mut states, client, geometry(10), (0, 1));
+        assert!(frame(&mut output, &mut states, client, geometry(10), (4, 1)).is_empty());
+    }
 }

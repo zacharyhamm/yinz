@@ -60,6 +60,8 @@ terminal {
     cursor_blink true
     cursor_trail true
     cursor_unfocused_hollow true
+    smooth_scrolling true
+    scroll_animation_duration 100
     startup_mode "remember"
     macos_option_as_alt "none"
     open_links true
@@ -531,7 +533,10 @@ side's own key. Before this change, unsaved padding was accepted but never
 reached native windows, which read padding only from files.
 `cursor_unfocused_hollow` also requires `--write` or a saved edit. It is compared
 with the session's effective saved files, where omission means `true`, so an
-explicit `true` against an unset saved value is equivalent. An invalid fragment, with or without `--write`, is refused with
+explicit `true` against an unset saved value is equivalent. `smooth_scrolling`
+and `scroll_animation_duration` work the same way: each requires `--write` or a
+saved edit and is compared with the effective saved files, where omission means
+`true` and 100 milliseconds respectively. An invalid fragment, with or without `--write`, is refused with
 the same per-entry message as file validation, such as the `"ss1"` error above; it
 names the entry rather than drawing the source pointer that `yinz setup --check`
 shows. For example, disable and then restore ligatures:
@@ -844,6 +849,19 @@ cursor changes, only the cursor row is rebuilt, without font, cache or geometry
 work. A focus change does the same, and a repeated focus event does nothing.
 Content and selection are preserved.
 
+`smooth_scrolling` takes a plain boolean, `true` by default. When the session
+reports that a pane's view moved through its scrollback (see Scroll metadata
+under [Frame features and image media](#frame-features-and-image-media)), the
+window slides that pane's rows into place instead of jumping. While the slide
+runs, the pane's rows are drawn in a separate layer and left out of the retained
+scene; they return when it ends. `scroll_animation_duration` sets how long a
+slide takes, as a plain integer from 1 to 1000 milliseconds, 100 by default.
+Other values, typed values and duplicates are rejected at the node. `false`
+jumps immediately. A full repaint, a clear, a geometry change, a frame error, a
+session switch, a font or cell metric change, and a reload that changes either
+setting cancel running slides. Headless capture applies the same frames but
+never draws. Touchpad momentum is not provided.
+
 Issue #115 observations (2026-11-24): this worktree's debug binary ran in
 bounded foreground headless Sway 1.12 sessions (GLES2 renderer) on a
 1200×600 output at scale 2. A second empty output received focus, and a
@@ -966,7 +984,7 @@ diagnostic. The session stays available to reattach from a fresh terminal.
 | Client and server | Attachment behavior |
 |---|---|
 | ANSI client with either server | Ordinary ANSI render messages (server tag 1), including when other clients use native frames. |
-| Older boolean native client with revision-1 server | Legacy support (client tag 42) selects the v4 legacy profile with inline images. No negotiation result is sent. False returns to ANSI. True can resume the same profile with a full repaint and the next sequence. A revision-1 offer requires a fresh attachment once the legacy profile has been used. |
+| Older boolean native client with revision-1 server | Legacy support (client tag 42) selects the v4 legacy profile with inline images, without row shifts or scroll metadata. No negotiation result is sent. False returns to ANSI. True can resume the same profile with a full repaint and the next sequence. A revision-1 offer requires a fresh attachment once the legacy profile has been used. |
 | Revision-1 native client with an older or silent server | Missing advertisement on Connected or an opening timeout ends native startup with endpoint-specific recovery guidance. |
 | Revision-1 native client with an unfamiliar advertised revision, including zero | Reports the received and supported revisions and stops before sending an offer. |
 | Revision-1 endpoints with no common frame version | An explicit rejection lists the first eight offered versions, the count of any remaining entries, and the writable versions. An empty offer appears as `[]`. If the server cannot deliver a negotiation result, it closes that attachment. Other attachments keep their profiles. |
@@ -1000,8 +1018,8 @@ images in its own medium.
 | Geometry (1) | Pane bounds locate graphics and constrain clipping to the owning pane. The record lists the visible scene; see [Pane and overlay composition](#pane-and-overlay-composition). |
 | Links (2) | Hyperlink table and cell references. A full repaint carries every mapping its cells use; deltas carry only new or retargeted entries. See [Unicode cells, clusters and hyperlinks](#unicode-cells-clusters-and-hyperlinks). Disabled clients receive plain cells. |
 | Kitty (4), Sixel (8) | Independently selectable. Both require geometry and inline media. Kitty also follows the server's graphics setting. Text-only clients get cells without graphics placeholders. |
-| Row shifts (16) | Move existing cells within the current grid. The reader can apply shifts. The writer currently sends ordinary cell deltas. |
-| Scroll metadata (32) | Signed lines for a pane indexed in the preceding applicable geometry. Requires v3 or later and geometry. A producer must establish geometry first and omit hints on geometry replacement or reset. A consumer must resolve the index before applying the hint. Current live peers omit this feature. |
+| Row shifts (16) | Move existing cells within the current grid. When a pane's whole viewport scrolls up (main or alternate screen), the writer moves the pane's rows and sends only the rows that changed; see [Full snapshots and incremental frames](#full-snapshots-and-incremental-frames). It sends ordinary rows instead for partial scroll regions, reverse scrolls, scrollback viewing, panes holding Sixel or Kitty images, a selection, search results, plugin highlights, a command-output flash or a synchronized-output frame, and for recipients the moved rectangle does not fit or that see a floating pane, overlay pane, translucent layer, toast, context menu, command palette or permission modal over it. |
+| Scroll metadata (32) | Signed lines for a pane indexed in the preceding applicable geometry. Requires v3 or later and geometry. The writer reports how far each pane's view moved through its scrollback since the previous frame, only when that frame carried the same geometry, the frame neither clears nor repaints fully, and the pane's scrollback was not reset, resized or swapped in between. The reader accepts the records only under this agreement and resolves each index before animating (see `smooth_scrolling`); unresolved indices are skipped. |
 
 Inline (media bit 1) carries image bytes on the connection and works across a
 forward. Shared (bit 2) is an optional addition for Kitty RGBA on a proven local
@@ -1103,6 +1121,49 @@ A full repaint carries the complete cells, geometry and cursor. Full repaints
 follow a new attachment, a resize, a presentation change or a display clear.
 Reattaching starts a fresh sequence.
 
+### Full snapshots and incremental frames
+
+Every native frame is either a baseline or a delta. A baseline (full repaint or
+clear) resets the viewer's cells, clusters and graphics; a full repaint also
+resets its hyperlink table. It carries every visible row, the margins of a
+centered view and, with links, every mapping its cells use, so it never depends
+on what the viewer showed before. A baseline never carries row shifts or scroll
+records. The server sends one:
+
+- on a new attachment, including after a reattach or a revision-1 profile
+  change;
+- when the recipient's terminal size or presentation (tab size, centering
+  offset or margin colour) changes;
+- when the recipient's display is cleared, such as for an explicit client
+  repaint or a layout change that clears the tab. A clear that is not part of a
+  whole-tab repaint requests a targeted repaint of that client in the same pass,
+  so the clearing frame still carries every visible row.
+
+A delta changes only the rows it carries, after applying its row shifts. Each
+recipient's shifts are decided on its own from the same composed rows: a shift is
+translated by that recipient's centering offset, and dropped for that recipient
+when it would not fit its grid, when anything cut into the moved rectangle, or
+when one of its toasts, its context menu, an input overlay or any other popup in
+its geometry covers it. Toast, menu and popup rectangles are compared with the
+shift before the offset, in the session coordinates they share. A dropped shift falls back to sending every row of the
+pane. Simultaneous native clients of different sizes and offsets, cropped
+recipients, recipients that did not agree to shifts, and ANSI clients therefore
+watch the same scroll independently. ANSI output does not change: ANSI clients
+always receive every row.
+
+Every attachment receives every frame in order through its bounded writer queue,
+so a shift always applies to the cells the previous frame left. Frames are never
+coalesced; a future coalescing writer must fold shifts into the merged frame or
+send a full repaint. A targeted repaint of one client in the same pass writes its
+rows after the pass's shifts, so they overwrite the moved cells.
+
+Watchers receive ANSI output. When a watcher replays a render the followed client
+already consumed, a render that moved rows is replayed as every row, because the
+watcher never saw the shift; the same holds for the followed client's replay
+state preserved across another client's targeted repaint. A recording replays
+its frames, shifts and scroll records included, through the same reader, so a
+replayed capture reconstructs what the live viewer showed.
+
 ### Unicode cells, clusters and hyperlinks
 
 The server's grid emulates one code point per cell, as Zellij does with grapheme
@@ -1169,9 +1230,10 @@ cell. The full mapping works as follows:
   that no row emitted earlier in the same frame uses. With none free, the cell
   is sent without a link.
 
-The scrolling and replay work that adds row shifts must shift this shadow with
-the cells (as Zellij's `LinkTable::shift` does) before it releases written
-cells. Otherwise a shifted cell keeps an ID the server considers free.
+- A frame's row shifts move the shadow with the cells, before the frame's written
+  cells are released, so a moved cell keeps its ID pinned and reclamation never
+  retargets an ID a visible moved cell shows. Cluster texts move with their cells
+  on the viewer.
 
 ### Pacing, budgets and cleanup
 

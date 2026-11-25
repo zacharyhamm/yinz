@@ -1466,8 +1466,8 @@ impl TerminalPaneOps for TerminalPane {
                 // we do this because once these fake_cursor_locations
                 // have been drained, we have to make sure to render the line
                 // they appeared on so that whatever clears their location
-                // won't leave a hole
-                self.grid.update_line_for_rendering(*y);
+                // won't leave a hole (also where a row shift moved it)
+                self.grid.resend_overpainted_line(*y);
             }
             Some(std::mem::take(&mut self.fake_cursor_locations))
         } else {
@@ -1644,6 +1644,9 @@ impl Pane for TerminalPane {
     }
     fn restore_rendered_lines(&mut self, rendered: crate::output::RenderedLines) {
         self.grid.restore_rendered_lines(rendered);
+    }
+    fn viewport_scroll_state(&self) -> Option<(usize, u64)> {
+        self.grid.viewport_scroll_state()
     }
     fn should_render(&self) -> bool {
         self.grid.should_render

@@ -2390,7 +2390,8 @@ pub enum CliAction {
     /// require --write or a host configuration edit, even when the values already match.
     /// Changing effective native terminal cell_width,
     /// line_height, baseline_offset, underline_offset, underline_thickness,
-    /// cursor_trail, cursor_unfocused_hollow, ligatures/font_ligatures, font_features, padding
+    /// cursor_trail, cursor_unfocused_hollow, smooth_scrolling, scroll_animation_duration,
+    /// ligatures/font_ligatures, font_features, padding
     /// (padding, padding_top, padding_right, padding_bottom, padding_left), padding_balance,
     /// padding_color, minimum_contrast, opacity, opacity_mode or blur requires --write or editing the saved
     /// configuration/drop-in for file reload. An unsupported unsaved change refuses the entire
@@ -2408,7 +2409,8 @@ pub enum CliAction {
         /// Persist the change. Required for explicit native initial_columns and initial_rows and
         /// effective native cell_width, line_height,
         /// baseline_offset, underline_offset, underline_thickness, cursor_trail,
-        /// cursor_unfocused_hollow, ligatures/font_ligatures, font_features, padding (padding,
+        /// cursor_unfocused_hollow, smooth_scrolling, scroll_animation_duration,
+        /// ligatures/font_ligatures, font_features, padding (padding,
         /// padding_top, padding_right, padding_bottom, padding_left), padding_balance,
         /// padding_color, minimum_contrast, opacity, opacity_mode or blur changes. Writes the session's managed drop-in.
         /// Native windows apply the live change when file reload succeeds and the edited layer

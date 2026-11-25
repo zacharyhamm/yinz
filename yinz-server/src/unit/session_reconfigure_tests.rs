@@ -3920,3 +3920,91 @@ mod cursor_unfocused_hollow_reconfigure {
         shared::unsaved_changes_refuse_whole_fragment_and_write_persists(CURSOR_UNFOCUSED_HOLLOW);
     }
 }
+
+mod smooth_scrolling_reconfigure {
+    use super::cursor_trail_reconfigure::{self as shared, SavedBoolean};
+
+    const SMOOTH_SCROLLING: SavedBoolean = SavedBoolean {
+        name: "smooth_scrolling",
+        field: |terminal| &mut terminal.smooth_scrolling,
+    };
+
+    #[test]
+    fn failed_save_leaves_runtime_intact_and_unsaved_retry_is_refused() {
+        shared::failed_save_leaves_runtime_intact_and_unsaved_retry_is_refused(SMOOTH_SCROLLING);
+    }
+
+    #[test]
+    fn unsaved_changes_refuse_whole_fragment_and_write_persists() {
+        shared::unsaved_changes_refuse_whole_fragment_and_write_persists(SMOOTH_SCROLLING);
+    }
+}
+
+mod scroll_animation_duration_reconfigure {
+    use super::ligature_reconfigure::Fixture;
+    use super::*;
+
+    #[test]
+    fn unsaved_changes_refuse_whole_fragment_at_both_entry_points_and_write_persists() {
+        for clients in [vec![CLIENT], vec![]] {
+            let fixture = Fixture::new(&clients, None);
+            let before = fixture.snapshot();
+            let fragment = "terminal { scroll_animation_duration 250; }\nmouse_mode false";
+            let result = fixture.all(fragment, false);
+            assert_eq!(result.exit_status, Some(1));
+            let error = result.error_message.as_deref().unwrap();
+            for word in [
+                "scroll_animation_duration",
+                "--write",
+                "configuration/drop-in",
+                "entire fragment",
+            ] {
+                assert!(error.contains(word), "{error}");
+            }
+            assert_eq!(fixture.snapshot(), before);
+            fixture.assert_no_propagation();
+
+            let err = reconfigure_client(
+                CLIENT,
+                fragment.into(),
+                false,
+                &fixture.state,
+                &fixture.data,
+            )
+            .unwrap_err();
+            let message = format!("{err:#}");
+            assert!(message.contains("scroll_animation_duration"), "{message}");
+            assert_eq!(fixture.snapshot(), before);
+            fixture.assert_no_propagation();
+
+            // An explicit 100 equals the unset saved value, so nothing needs saving.
+            let equivalent = fixture.all(
+                "terminal { scroll_animation_duration 100; }\nmouse_mode false",
+                false,
+            );
+            assert_eq!(equivalent.exit_status, None);
+
+            let saved = fixture.all("terminal { scroll_animation_duration 250; }", true);
+            assert_eq!(saved.exit_status, None);
+            let loaded = Config::load_saved(None, Some(fixture.dir.path())).unwrap();
+            assert_eq!(loaded.terminal.scroll_animation_duration, Some(250));
+
+            // The saved value is now what a change is compared with.
+            let unchanged = fixture.all(
+                "terminal { scroll_animation_duration 250; }\nmouse_mode true",
+                false,
+            );
+            assert_eq!(unchanged.exit_status, None);
+            let reverted = fixture.all(
+                "terminal { scroll_animation_duration 100; }\nmouse_mode true",
+                false,
+            );
+            assert_eq!(reverted.exit_status, Some(1));
+            assert!(reverted
+                .error_message
+                .as_deref()
+                .unwrap()
+                .contains("scroll_animation_duration"));
+        }
+    }
+}

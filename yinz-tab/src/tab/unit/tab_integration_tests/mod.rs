@@ -1860,6 +1860,7 @@ mod highlights;
 mod host_focus;
 mod layout;
 mod mouse;
+mod native_shifts;
 mod osc99;
 mod pane_content;
 mod pane_creation;

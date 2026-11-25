@@ -189,6 +189,8 @@ struct Recording {
     geometry_records: Vec<(u64, GeometryRecord)>,
     state: Option<TerminalState>,
     applied_bytes: usize,
+    /// Frames that moved rows instead of resending them.
+    shifted_frames: usize,
 }
 
 impl Recording {
@@ -205,6 +207,9 @@ impl Recording {
             if let Some(geometry) = view.geometry() {
                 self.geometry_records.push((header.seq, geometry));
             }
+            if !view.shifts().is_empty() {
+                self.shifted_frames += 1;
+            }
             let state = self
                 .state
                 .get_or_insert_with(|| TerminalState::new(header.rows.into(), header.cols.into()));
@@ -214,6 +219,25 @@ impl Recording {
             rest = &rest[4 + length..];
         }
         self.applied_bytes = bytes.len() - rest.len();
+    }
+
+    /// Each row's text and each cell's link, for comparing two reconstructions.
+    fn cells(&self) -> Vec<(String, Vec<Option<String>>)> {
+        let state = self.state.as_ref().unwrap();
+        let screen = state.screen();
+        (0..state.size().rows)
+            .map(|row| {
+                let cols = 0..state.size().cols;
+                (
+                    cols.clone().fold(String::new(), |mut text, col| {
+                        screen.push_text_to(row, col, &mut text);
+                        text
+                    }),
+                    cols.map(|col| screen.link_at(row, col).map(str::to_owned))
+                        .collect(),
+                )
+            })
+            .collect()
     }
 
     fn grid_and_marker(&self, marker: &str) -> Option<(u16, u16)> {
@@ -292,6 +316,51 @@ fn native_headless_creates_and_reattaches_with_structured_content() {
         });
         assert_eq!(recording.grid_and_marker(CONTENT), Some(size));
     }
+}
+
+#[test]
+fn native_scroll_reconstructs_from_shifts() {
+    const MARKER: &str = "native-scroll-marker";
+    let fixture = NativeFixture::new();
+    // One line at a time, so renders see fewer new lines than the pane has rows and can move
+    // the others; a link scrolls along with them.
+    fs::write(
+        &fixture.layout,
+        r#"layout { pane command="/bin/sh" { args "-c" "stty -echo; i=0; while [ $i -lt 60 ]; do printf 'scroll line %s \\033]8;;https://example.com/%s\\033\\\\link\\033]8;;\\033\\\\\\n' $i $i; i=$((i+1)); sleep 0.05; done; printf native-scroll-marker; exec /bin/sh"; }; }"#,
+    )
+    .unwrap();
+    let session = "native-scroll";
+    let path = fixture.fixture.path().join("scroll.frames");
+    let scrolled = fixture.capture_until(
+        session,
+        &mut fixture.terminal(session, true, &path),
+        &path,
+        MARKER,
+        |recording| recording.grid_and_marker(MARKER).is_some(),
+    );
+    assert!(
+        scrolled.shifted_frames > 0,
+        "the recording should move rows: {} frames",
+        scrolled.frames.len()
+    );
+    let path = fixture.fixture.path().join("reattached.frames");
+    let reattached = fixture.capture_until(
+        session,
+        &mut fixture.terminal(session, false, &path),
+        &path,
+        MARKER,
+        |recording| recording.grid_and_marker(MARKER).is_some(),
+    );
+    assert!(reattached.frames[0].full_repaint());
+    let cells = scrolled.cells();
+    assert!(
+        cells.iter().any(|(_, links)| links
+            .iter()
+            .flatten()
+            .any(|uri| uri.starts_with("https://example.com/"))),
+        "scrolled links reach the viewer"
+    );
+    assert_eq!(cells, reattached.cells());
 }
 
 #[test]

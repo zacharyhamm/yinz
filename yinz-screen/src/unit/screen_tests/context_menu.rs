@@ -54,7 +54,9 @@ fn click_context(pane_id: PaneId, click: (usize, usize)) -> ContextMenuContext {
 }
 
 /// A screen with one tab and a menu already open and resolved, anchored at `click`.
-fn screen_with_open_menu(click: (usize, usize)) -> (Screen, ClientId, ContextMenuRequestId) {
+pub(super) fn screen_with_open_menu(
+    click: (usize, usize),
+) -> (Screen, ClientId, ContextMenuRequestId) {
     let client_id = ClientId::new(1);
     let mut screen = screen_with_menu_configured();
     let request_id = screen.open_context_menu(

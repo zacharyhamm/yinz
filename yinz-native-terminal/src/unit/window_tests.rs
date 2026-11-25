@@ -6878,3 +6878,129 @@ fn blur_reload_without_window_records_nothing_and_invalid_edit_keeps_working_blu
     assert_eq!(app.settings.blur, Some(false));
     assert_eq!(app.blur, snapshot);
 }
+
+#[cfg(unix)]
+mod native_scroll_animation {
+    use super::*;
+    use yinz_types::render_negotiation::Offer;
+    use yinz_types::structured_render::{
+        FrameBuilder, GeometryRecord, PaneRect, ScrollRecord, WireCell,
+    };
+
+    const COLS: u16 = 12;
+    const ROWS: u16 = 6;
+
+    /// A headless window negotiated with a production agreement, before its first frame.
+    fn app(
+        smooth: Option<bool>,
+    ) -> (
+        App,
+        yinz_ipc::ipc::IpcReceiverWithContext<ClientToServerMsg>,
+    ) {
+        let args = TerminalArgs {
+            session_name: Some("scrolling".into()),
+            rows: Some(ROWS),
+            cols: Some(COLS),
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        config.terminal.system_fonts = Some(false);
+        config.terminal.smooth_scrolling = smooth;
+        let mut app = App::new(
+            args,
+            CliArgs::default(),
+            (config, Options::default()),
+            Arc::new(|_| true),
+            Clipboard::in_memory,
+        )
+        .unwrap();
+        let (sender, peer) = switch_peer();
+        app.sender = Some(sender);
+        app.handshake =
+            session::Handshake::Selected(Offer::reader(None).select(None).unwrap(), None);
+        (app, peer)
+    }
+
+    fn frame(seq: u64, full: bool, scroll: Option<i32>) -> ServerToClientMsg {
+        let mut frame = FrameBuilder::new(COLS, ROWS, seq);
+        frame.set_full_repaint(full);
+        if full {
+            for row in 0..ROWS {
+                let cells: Vec<WireCell> = format!("row {row}")
+                    .chars()
+                    .map(|ch| WireCell {
+                        ch: ch as u32,
+                        ..WireCell::BLANK
+                    })
+                    .collect();
+                frame.push_row(row, 0, &cells);
+            }
+        }
+        frame.push_geometry(&GeometryRecord {
+            panes: vec![PaneRect {
+                cols: COLS,
+                rows: ROWS,
+                ..Default::default()
+            }],
+        });
+        if let Some(lines) = scroll {
+            let mut record = ScrollRecord::default();
+            record.add(0, lines);
+            frame.push_scroll(&record);
+        }
+        ServerToClientMsg::RenderFrame {
+            frame: frame.finish(),
+        }
+    }
+
+    fn deliver(app: &mut App, message: ServerToClientMsg) {
+        app.handle_message(message, || panic!("unexpected exit"))
+            .unwrap();
+    }
+
+    #[test]
+    fn native_scroll_animation_starts_holds_rows_and_retires() {
+        let (mut app, _peer) = app(None);
+        deliver(&mut app, frame(1, true, None));
+        assert!(!app.scroll_animations.is_active());
+        let start = Instant::now();
+        deliver(&mut app, frame(2, false, Some(2)));
+        assert!(app.scroll_animations.is_active());
+        let held = app.scroll_animations.held_out(&app.state);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].content.rows, ROWS as usize);
+        // The headless draw path still hands the held rows to the retained scene.
+        app.draw().unwrap();
+        // A running animation keeps the window redrawing until it has finished.
+        app.advance_scroll_animations(start);
+        assert!(app.scroll_animations.is_active());
+        let duration =
+            Duration::from_millis(u64::from(app.settings.scroll_animation_duration_ms()));
+        app.advance_scroll_animations(Instant::now() + duration * 2);
+        assert!(!app.scroll_animations.is_active());
+        assert!(app.scroll_animations.held_out(&app.state).is_empty());
+    }
+
+    #[test]
+    fn native_scroll_animation_is_off_without_smooth_scrolling() {
+        let (mut app, _peer) = app(Some(false));
+        deliver(&mut app, frame(1, true, None));
+        deliver(&mut app, frame(2, false, Some(2)));
+        assert!(!app.scroll_animations.is_active());
+    }
+
+    #[test]
+    fn native_scroll_animation_is_cancelled_by_a_full_repaint_and_a_settings_change() {
+        let (mut app, _peer) = app(None);
+        deliver(&mut app, frame(1, true, None));
+        deliver(&mut app, frame(2, false, Some(-1)));
+        assert!(app.scroll_animations.is_active());
+        deliver(&mut app, frame(3, true, None));
+        assert!(!app.scroll_animations.is_active());
+        assert!(app.scroll_animations.held_out(&app.state).is_empty());
+        deliver(&mut app, frame(4, false, Some(1)));
+        assert!(app.scroll_animations.is_active());
+        app.cancel_scroll_animations();
+        assert!(!app.scroll_animations.is_active());
+    }
+}

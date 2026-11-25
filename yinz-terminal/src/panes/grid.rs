@@ -721,6 +721,13 @@ pub struct Grid {
     command_output_flash: Option<Selection>,
     word_separators: String,
     osc7_payload: Option<String>,
+    /// Rows whose last render painted over the grid's cells (fake cursors), resent by the next
+    /// render even where a row shift would otherwise move them on native viewers.
+    overpainted_rows: Vec<usize>,
+    /// Bumped whenever `lines_below` lengths stop being comparable (scrollback gained or lost
+    /// rows, reflow, reset, the alternate screen), so a viewing offset is only compared with
+    /// one from the same epoch.
+    scrollback_epoch: u64,
 }
 
 impl Grid {
@@ -1137,6 +1144,8 @@ impl Grid {
             text_selection_active: false,
             word_separators: DEFAULT_WORD_SEPARATORS.to_owned(),
             osc7_payload: None,
+            overpainted_rows: Vec::new(),
+            scrollback_epoch: 0,
         }
     }
     pub fn set_selection_options(&mut self, osc133_command_selection: bool, word_separators: &str) {
@@ -1171,8 +1180,26 @@ impl Grid {
     pub fn restore_rendered_lines(&mut self, rendered: crate::output::RenderedLines) {
         self.output_buffer.restore_rendered_lines(rendered);
     }
+    /// How far the viewport is scrolled back into the scrollback, and the epoch that offset
+    /// belongs to; `None` on the alternate screen, which has no scrollback.
+    pub fn viewport_scroll_state(&self) -> Option<(usize, u64)> {
+        if self.alternate_screen_state.is_some() {
+            return None;
+        }
+        Some((self.lines_below.len(), self.scrollback_epoch))
+    }
+    pub(crate) fn invalidate_scroll_offset(&mut self) {
+        self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
+    }
     pub fn update_line_for_rendering(&mut self, line_index: usize) {
         self.output_buffer.update_line(line_index);
+    }
+    /// Resend a row the last render painted over outside the grid. After a full-height scroll
+    /// the painted cell also moved up on viewers that apply row shifts, so that row is resent
+    /// too.
+    pub fn resend_overpainted_line(&mut self, line_index: usize) {
+        self.output_buffer.update_line(line_index);
+        self.overpainted_rows.push(line_index);
     }
     pub fn advance_to_next_tabstop(&mut self, styles: RcCharacterStyles) {
         let next_tabstop = self
@@ -1751,6 +1778,7 @@ impl Grid {
         if new_columns == 0 || new_rows == 0 {
             return;
         }
+        self.invalidate_scroll_offset();
         if self.alternate_screen_state.is_some() {
             // in alternate screen we do nothing but log the new size, the program in the terminal
             // is in control now...
@@ -1999,6 +2027,30 @@ impl Grid {
         }
         lines
     }
+    /// The rows a shifted render must resend whatever changed, or `None` when the grid holds
+    /// state a row shift cannot carry: images, a selection or highlights that are painted per
+    /// row, scrollback being viewed, a short viewport, or a synchronized-output frame.
+    fn rows_that_must_be_resent(&self) -> Option<Vec<usize>> {
+        let shiftable = self.sixel_grid.image_coordinates().next().is_none()
+            && self.kitty_grid.placement_count() == 0
+            && self.search_results.selections.is_empty()
+            && self.selection.is_empty()
+            && self.plugin_highlights.is_empty()
+            && self.command_output_flash.is_none()
+            && self.render_lock_deadline.is_none()
+            && self.viewport.len() == self.height
+            && self.lines_below.is_empty();
+        if !shiftable {
+            return None;
+        }
+        Some(
+            self.hover_position
+                .map(|hover| hover.line().max(0) as usize)
+                .into_iter()
+                .chain(self.overpainted_rows.iter().copied())
+                .collect(),
+        )
+    }
     pub fn read_changes(
         &mut self,
         x_offset: usize,
@@ -2009,12 +2061,15 @@ impl Grid {
         Vec<KittyImageChunk>,
     ) {
         self.kitty_refresh_placeholder_placements();
+        let fresh_rows = self.rows_that_must_be_resent();
+        self.overpainted_rows.clear();
         let changed_character_chunks = self.output_buffer.changed_chunks_in_viewport(
             self.viewport.make_contiguous(),
             self.width,
             self.height,
             x_offset,
             y_offset,
+            fresh_rows.as_deref(),
         );
         let changed_rects = self
             .output_buffer
@@ -2165,6 +2220,11 @@ impl Grid {
             if !forced_repaint {
                 return Ok(None);
             }
+            // Rows replaced outside `read_changes` must not be moved later by a scroll
+            // counted against the previous render.
+            if self.output_buffer.shifted_up() > 0 {
+                self.output_buffer.update_all_lines();
+            }
             let chunks = (0..self.height)
                 .flat_map(|y| {
                     let mut row = self.completed_text.get(y).cloned().unwrap_or_default();
@@ -2237,8 +2297,7 @@ impl Grid {
 
         for character_chunk in character_chunks.iter_mut() {
             // Store text and highlights relative to the pane.
-            character_chunk.x -= content_x;
-            character_chunk.y -= content_y;
+            character_chunk.unoffset(content_x, content_y);
             character_chunk.theme_background = self.theme_background();
             character_chunk.add_changed_colors(self.effective_colors());
             // CharacterChunk still carries `Option<AnsiCode>` because
@@ -2709,6 +2768,12 @@ impl Grid {
             if let Some(command_output_flash) = self.command_output_flash.as_mut() {
                 command_output_flash.move_up(1);
             }
+            // Native viewers can move the whole viewport's rows instead of receiving them.
+            if self.viewport.len() == self.height && self.lines_below.is_empty() {
+                self.output_buffer.note_scroll_up(self.height);
+            } else {
+                self.output_buffer.update_all_lines();
+            }
         } else {
             let outcome = self.scroll_region_content_up(
                 scroll_region_top,
@@ -2731,8 +2796,8 @@ impl Grid {
                     RegionRowsScrolled::Nothing => {},
                 }
             }
+            self.output_buffer.update_all_lines();
         }
-        self.output_buffer.update_all_lines();
     }
     /// Add a line feed and report whether it scrolled the grid.
     pub fn add_canonical_line(&mut self) -> bool {
@@ -3110,6 +3175,7 @@ impl Grid {
         }
     }
     fn clear_lines_above(&mut self) {
+        self.invalidate_scroll_offset();
         self.lines_above.clear();
         self.scrollback_buffer_lines = self.recalculate_scrollback_buffer_count();
     }
@@ -3362,6 +3428,7 @@ impl Grid {
         self.program_status_revision = self.program_status_revision.wrapping_add(1);
     }
     pub fn reset_terminal_state(&mut self) {
+        self.invalidate_scroll_offset();
         let changed = self.program_status.clear_all();
         let applicable_changed = self.applicable_program_status.clear_all();
         if changed || applicable_changed {
@@ -3422,6 +3489,7 @@ impl Grid {
     /// anchored in the preserved lines are dropped with the rest of the graphics state; the
     /// text remains.
     pub fn reset_terminal_state_preserving_scrollback(&mut self) {
+        self.invalidate_scroll_offset();
         if let Some(mut alternate_screen_state) = self.alternate_screen_state.take() {
             if let Some(image_ids_to_reap) = self.sixel_grid.clear() {
                 self.sixel_grid.reap_images(image_ids_to_reap);
@@ -3484,6 +3552,7 @@ impl Grid {
         }
     }
     fn transfer_rows_to_lines_above(&mut self, count: usize) {
+        self.invalidate_scroll_offset();
         self.kitty_settle_placements_below_the_viewport();
         let transferred_rows_count = transfer_rows_from_viewport_to_lines_above(
             &mut self.viewport,
@@ -3802,6 +3871,7 @@ impl Grid {
         }
     }
     pub fn delete_viewport_and_scroll(&mut self) {
+        self.invalidate_scroll_offset();
         self.lines_above.clear();
         self.viewport.clear();
         self.lines_below.clear();

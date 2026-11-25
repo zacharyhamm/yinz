@@ -652,11 +652,15 @@ impl Tab {
                 self.should_clear_display_before_rendering = false;
             }
             // The clear itself repaints no tiled pane: only a whole-tab repaint satisfies these.
+            // Without one, each cleared client gets a targeted repaint later in this pass, so
+            // the frame that clears carries every visible row and never relies on old cells.
             for client in connected_clients {
                 if repaints_whole_tab {
                     self.client_repaints.remove(&client);
                 } else if let Some(clear_display) = self.client_repaints.get_mut(&client) {
                     *clear_display = false;
+                } else if client_id_override.is_none() {
+                    self.client_repaints.insert(client, false);
                 }
             }
         }
@@ -869,6 +873,35 @@ impl Tab {
         &self,
         client: ClientId,
     ) -> yinz_types::structured_render::GeometryRecord {
+        let panes = self.native_panes(client).map(|(rect, _)| rect).collect();
+        yinz_types::structured_render::GeometryRecord { panes }
+    }
+
+    /// The native geometry with each pane's scrollback viewing state, in geometry index order
+    /// because both come from one traversal.
+    pub fn native_geometry_with_scroll(
+        &self,
+        client: ClientId,
+    ) -> (
+        yinz_types::structured_render::GeometryRecord,
+        Vec<yinz_terminal::output::NativePaneScroll>,
+    ) {
+        let (panes, scroll) = self.native_panes(client).unzip();
+        (
+            yinz_types::structured_render::GeometryRecord { panes },
+            scroll,
+        )
+    }
+
+    fn native_panes(
+        &self,
+        client: ClientId,
+    ) -> impl Iterator<
+        Item = (
+            yinz_types::structured_render::PaneRect,
+            yinz_terminal::output::NativePaneScroll,
+        ),
+    > + '_ {
         use yinz_types::structured_render::*;
         let focused = self.get_active_pane_id(client);
         let floating_ids = self.floating_panes.rendered_pane_ids();
@@ -880,11 +913,10 @@ impl Tab {
             0
         };
         // Collapsed stack members are included: their one-row title occupies screen cells.
-        let panes = self
-            .tiled_panes
+        self.tiled_panes
             .visible_pane_ids()
             .into_iter()
-            .filter_map(|id| {
+            .filter_map(move |id| {
                 self.tiled_panes
                     .get_pane(id)
                     .map(|pane| (id, pane, tiled_flags))
@@ -904,7 +936,7 @@ impl Tab {
                             .map(|pane| (id, pane, PANE_FLOATING))
                     }),
             )
-            .map(|(id, pane, extra)| {
+            .map(move |(id, pane, extra)| {
                 let x = pane.x();
                 let y = pane.y();
                 let cols = pane.cols();
@@ -930,7 +962,7 @@ impl Tab {
                 if matches!(id, PaneId::Plugin(_)) && !pane.supports_mouse_selection() {
                     flags |= PANE_PLUGIN_UI;
                 }
-                PaneRect {
+                let rect = PaneRect {
                     x: x.min(u16::MAX as usize) as u16,
                     y: y.min(u16::MAX as usize) as u16,
                     cols: cols.min(u16::MAX as usize) as u16,
@@ -944,9 +976,12 @@ impl Tab {
                         .saturating_sub(top + pane.get_content_rows())
                         .min(u8::MAX as usize) as u8,
                     flags,
-                }
+                };
+                let scroll = yinz_terminal::output::NativePaneScroll {
+                    pane: id,
+                    state: pane.viewport_scroll_state(),
+                };
+                (rect, scroll)
             })
-            .collect();
-        GeometryRecord { panes }
     }
 }

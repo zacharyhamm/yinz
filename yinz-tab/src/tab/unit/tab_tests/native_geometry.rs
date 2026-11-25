@@ -354,3 +354,35 @@ fn native_geometry_overlay_panes_stay_floating_without_covering_tiled_panes() {
         .iter()
         .all(|rect| rect.flags & (PANE_UNDER_FLOATING | PANE_FLOATING) == 0));
 }
+
+#[test]
+fn native_geometry_with_scroll_follows_geometry_order() {
+    let client = ClientId::new(1);
+    let check = |tab: &Tab| {
+        let (geometry, scroll) = tab.native_geometry_with_scroll(client);
+        assert_eq!(geometry, tab.native_geometry(client));
+        assert_eq!(scroll.len(), geometry.panes.len());
+        for (rect, pane) in geometry.panes.iter().zip(&scroll) {
+            assert_eq!(bounds(rect), pane_bounds(tab, pane.pane));
+            let expected = tab
+                .get_pane_with_id(pane.pane)
+                .unwrap()
+                .viewport_scroll_state();
+            assert_eq!(pane.state, expected);
+            assert!(pane.state.is_some(), "terminal panes report scrollback");
+        }
+        scroll.iter().map(|pane| pane.pane).collect::<Vec<_>>()
+    };
+    // Tiled and floating panes, in paint order.
+    let mut tab = create_tab_with_two_floating_panes();
+    tab.floating_panes.toggle_show_panes(true);
+    let order = check(&tab);
+    assert_eq!(order.len(), 3);
+    assert_eq!(order[0], PaneId::Terminal(TerminalId::new(1)));
+    // Only the fullscreen pane.
+    let mut tab = create_tab_with_four_panes();
+    let first = PaneId::Terminal(TerminalId::new(1));
+    tab.tiled_panes.focus_pane(first, client);
+    tab.toggle_active_pane_fullscreen(client);
+    assert_eq!(check(&tab), vec![first]);
+}

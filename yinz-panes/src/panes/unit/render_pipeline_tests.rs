@@ -654,6 +654,85 @@ fn multiplayer_cursor_cells_reach_native_and_ansi_and_restore_after_moving() {
 }
 
 #[test]
+fn row_shift_moved_fake_cursor_cell_is_overwritten() {
+    use yinz_terminal::output::{CharacterChunk, NativeRenderState};
+    use yinz_types::{
+        data::PaletteColor,
+        pane_size::Size,
+        render_negotiation as caps,
+        structured_render::{decode, WireCell, WireColor},
+    };
+    const SIZE: Size = Size { cols: 4, rows: 3 };
+    let fake = WireColor::Rgb(10, 20, 30);
+    let shifting = || {
+        let mut state = NativeRenderState::default();
+        state.agreement.features |= caps::SHIFTS;
+        HashMap::from([(CLIENT, state)])
+    };
+    let sizes = HashMap::from([(CLIENT, SIZE)]);
+    // Serializes `chunks` and applies the frame the way a native reader does.
+    let send = |links: &Rc<RefCell<LinkHandler>>,
+                states: &mut HashMap<ClientId, NativeRenderState>,
+                screen: &mut Vec<WireCell>,
+                chunks: Vec<CharacterChunk>| {
+        let mut output = Output::default();
+        output.add_clients(&HashSet::from([CLIENT]), links.clone(), None);
+        output
+            .add_character_chunks_to_client(CLIENT, chunks, None)
+            .unwrap();
+        let bytes = output.serialize_native(states, &sizes, &HashMap::new())[&CLIENT].clone();
+        let frame = decode(&bytes).unwrap();
+        if frame.header().full_repaint() || frame.header().clear() {
+            screen.fill(WireCell::BLANK);
+        }
+        for entry in &frame.shifts().entries {
+            entry.apply(screen, SIZE.cols, SIZE.rows);
+        }
+        frame.apply(screen, SIZE.cols, SIZE.rows);
+        frame.shifts().entries
+    };
+    let mut surface = Surface::new(&[geom(0, 0, SIZE.cols, SIZE.rows)]);
+    let links = surface.links.clone();
+    let pane = &mut surface.panes[0];
+    let mut states = shifting();
+    let mut screen = vec![WireCell::BLANK; SIZE.cols * SIZE.rows];
+    pane.handle_pty_bytes(b"aa\r\nbb\r\ncc".to_vec());
+    let (chunks, ..) = pane.render(Some(CLIENT)).unwrap().unwrap();
+    send(&links, &mut states, &mut screen, chunks);
+    let cursor = pane
+        .render_fake_cursor(
+            PaletteColor::Rgb((10, 20, 30)),
+            PaletteColor::Rgb((40, 50, 60)),
+        )
+        .unwrap();
+    assert_eq!((cursor.x, cursor.y), (2, 2));
+    send(&links, &mut states, &mut screen, vec![cursor]);
+    assert_eq!(WireColor::unpack(screen[2 * SIZE.cols + 2].bg), fake);
+    // One bottom-row linefeed moves the painted cell up to row 1 on the viewer.
+    pane.handle_pty_bytes(b"\r\n".to_vec());
+    assert_eq!(pane.drain_fake_cursors().unwrap(), HashSet::from([(2, 2)]));
+    let (chunks, ..) = pane.render(Some(CLIENT)).unwrap().unwrap();
+    let shifts = send(&links, &mut states, &mut screen, chunks);
+    assert_eq!(
+        shifts.len(),
+        1,
+        "the frame must move rows, not resend them all"
+    );
+    assert_eq!((shifts[0].rows, shifts[0].lines), (3, 1));
+    assert!(
+        screen.iter().all(|cell| WireColor::unpack(cell.bg) != fake),
+        "a moved fake cursor cell survived"
+    );
+    // The incremental result equals a fresh viewer's full repaint.
+    pane.render_full_viewport();
+    pane.set_should_render(true);
+    let (chunks, ..) = pane.render(Some(CLIENT)).unwrap().unwrap();
+    let mut fresh = vec![WireCell::BLANK; SIZE.cols * SIZE.rows];
+    send(&links, &mut shifting(), &mut fresh, chunks);
+    assert_eq!(screen, fresh);
+}
+
+#[test]
 fn multiplayer_cursors_are_painted_after_shared_pane_contents() {
     use crate::ui::pane_contents_and_ui::PaneContentsAndUi;
     use yinz_terminal::output::NativeRenderState;

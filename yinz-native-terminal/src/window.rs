@@ -14,6 +14,7 @@ use crate::render::retained::RetainedScene;
 use crate::render::scene::{
     notice_scene, BlinkPhase, CursorOptions, Margins, Notice, RowContext, RowScene, SceneInputs,
 };
+use crate::render::scroll_animation::{ScrollAnimations, ScrollLayer, ScrollSettings};
 use crate::session::{self, Recorder, Sender};
 use crate::text::font::{points_to_pixels, CellChange, FontOptions};
 use glutin::config::ConfigTemplateBuilder;
@@ -137,6 +138,9 @@ struct App {
     pacer: Pacer,
     cursor_trail: CursorTrail,
     trail_mesh: TrailMesh,
+    /// Smooth scrolls of panes whose scrollback offset the session reported.
+    scroll_animations: ScrollAnimations,
+    scroll_layer: ScrollLayer,
     blink: BlinkPhase,
     next_blink: Instant,
     scale: f64,
@@ -1471,6 +1475,8 @@ impl App {
             pacer: Pacer::new(None),
             cursor_trail: CursorTrail::default(),
             trail_mesh: TrailMesh::default(),
+            scroll_animations: ScrollAnimations::default(),
+            scroll_layer: ScrollLayer::default(),
             blink: BlinkPhase::On,
             next_blink: now + Duration::from_millis(500),
             scale: 1.0,
@@ -2076,6 +2082,7 @@ impl App {
         let previous_metrics = self.cache.metrics();
         let had_trail = self.cursor_trail.is_active();
         let previous_cursor = self.cursor_options();
+        let previous_scroll = self.scroll_settings();
         reload.apply(
             &mut self.active_fonts,
             &mut self.cache,
@@ -2084,6 +2091,9 @@ impl App {
             &mut self.paints,
         );
         self.cursor_options_changed(previous_cursor);
+        if self.cache.metrics() != previous_metrics || self.scroll_settings() != previous_scroll {
+            self.cancel_scroll_animations();
+        }
         if self.cache.metrics() != previous_metrics || !self.cursor_trail_enabled() {
             self.cursor_trail.reset();
             if had_trail {
@@ -2122,11 +2132,23 @@ impl App {
             ServerToClientMsg::RenderFrame { frame } => {
                 if !self.connection_geometry.received_frame {
                     self.handshake.begin_frames(&mut self.state)?;
+                    self.cancel_scroll_animations();
                 }
-                let applied = self
-                    .selection
-                    .apply_frame(&mut self.state, &frame)
-                    .context("apply native render frame")?;
+                let settings = self.scroll_settings();
+                let cell_height = self.cache.metrics().height;
+                let now = Instant::now();
+                let animations = &mut self.scroll_animations;
+                let applied = match self.selection.apply_frame_observed(
+                    &mut self.state,
+                    &frame,
+                    |before, view| animations.note_frame(before, view, settings, cell_height, now),
+                ) {
+                    Ok(applied) => applied,
+                    Err(error) => {
+                        self.cancel_scroll_animations();
+                        return Err(error).context("apply native render frame");
+                    },
+                };
                 self.recorder.frame(&frame)?;
                 self.send(ClientToServerMsg::RenderFrameAck { seq: applied.seq })?;
                 let first = !self.connection_geometry.received_frame;
@@ -2185,6 +2207,23 @@ impl App {
 
     fn cursor_trail_enabled(&self) -> bool {
         self.settings.cursor_trail.unwrap_or(true)
+    }
+
+    fn scroll_settings(&self) -> ScrollSettings {
+        ScrollSettings {
+            enabled: self.settings.smooth_scrolling_enabled(),
+            duration: Duration::from_millis(u64::from(
+                self.settings.scroll_animation_duration_ms(),
+            )),
+        }
+    }
+
+    /// Stops every scroll animation; the next draw releases the rows they held out.
+    fn cancel_scroll_animations(&mut self) {
+        if self.scroll_animations.is_active() {
+            self.scroll_animations.cancel();
+            self.pacer.schedule();
+        }
     }
 
     fn configured_cursor_shape(&self) -> Option<CursorShape> {
@@ -2412,6 +2451,8 @@ impl App {
         self.retained
             .set_contrast(self.settings.minimum_contrast_ratio());
         self.cursor_trail.reset();
+        self.scroll_animations.cancel();
+        self.scroll_layer.clear();
         if let Some(surfaces) = &mut self.surfaces {
             surfaces.renderer.clear_images();
             surfaces.window.set_title("Yinz");
@@ -2467,6 +2508,9 @@ impl App {
             .set_contrast(self.settings.minimum_contrast_ratio());
         let cursor = self.cursor_options();
         let size = self.surfaces.as_ref().map(Surfaces::size);
+        // Rows an animation draws in its own layer stay out of the retained scene until it ends.
+        self.retained
+            .set_held_out(self.scroll_animations.held_out(&self.state));
         let Some(size) = refresh_drawable(
             size,
             &mut self.retained,
@@ -2482,6 +2526,7 @@ impl App {
         ) else {
             return Ok(());
         };
+        let scrolling = self.build_scroll_layer(Instant::now(), preedit.as_ref());
         let origin = self.content_origin(size);
         let margins = self.padding_margins(size, origin);
         let notice = self.switch_overlay(size, origin);
@@ -2496,7 +2541,7 @@ impl App {
                     margins: &margins,
                     trail: trail_active.then_some(&self.trail_mesh),
                     notice: notice.as_ref(),
-                    ..Default::default()
+                    layer: scrolling.then_some(&self.scroll_layer),
                 },
             );
             let (row, col) = self.state.cursor_position();
@@ -2514,12 +2559,48 @@ impl App {
                 .swap_buffers(&surfaces.context)
                 .context("present native terminal frame")?;
             self.pacer.drawn(Instant::now());
-            if trail_active {
+            if trail_active || scrolling {
                 self.pacer.schedule();
             }
         }
         Ok(())
     }
+    /// Draws the moving rows of every running scroll animation into the scroll layer; returns
+    /// whether one is running.
+    fn build_scroll_layer(&mut self, now: Instant, preedit: Option<&Preedit>) -> bool {
+        if !self.scroll_animations.is_active() {
+            self.scroll_layer.clear();
+            return false;
+        }
+        let cursor = self.cursor_options();
+        self.scroll_animations.build_layer(
+            &mut self.scroll_layer,
+            SceneInputs {
+                state: &self.state,
+                phase: self.blink,
+                paints: &self.paints,
+                cursor,
+                hovered_link: None,
+                preedit,
+            },
+            &mut self.cache,
+            self.retained.transparency(),
+            self.retained.contrast(),
+            self.retained.all_images(),
+            now,
+        );
+        true
+    }
+
+    /// Retires finished scroll animations; a running one keeps the window redrawing.
+    fn advance_scroll_animations(&mut self, now: Instant) {
+        if !self.scroll_animations.is_active() {
+            return;
+        }
+        self.scroll_animations.retire(now);
+        self.pacer.schedule();
+    }
+
     fn event(&mut self, event: WindowEvent, exit: impl FnOnce()) -> Result<()> {
         match event {
             WindowEvent::CloseRequested => {
@@ -2958,6 +3039,7 @@ impl ApplicationHandler<u64> for App {
             },
             Ok(false) => {},
         }
+        self.advance_scroll_animations(now);
         if now >= self.next_blink {
             self.blink = if self.blink == BlinkPhase::On {
                 BlinkPhase::Off

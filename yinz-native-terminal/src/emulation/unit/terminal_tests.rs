@@ -721,6 +721,31 @@ fn render_negotiation_rejects_cancelling_scroll_records_before_apply() {
     );
     assert_eq!(state.applied_seq, None);
     assert!(!row_text(&state, 0).contains("changed"));
+    // Under a scroll agreement the same frame applies, cancelling entries included.
+    let mut negotiated = TerminalState::new(2, 8);
+    let mut agreement = caps::Agreement::default();
+    agreement.features |= caps::SCROLL;
+    negotiated.negotiate(agreement.clone(), None);
+    negotiated.apply_frame(&frame).unwrap();
+    assert_eq!(negotiated.applied_seq, Some(1));
+    assert!(row_text(&negotiated, 0).contains("changed"));
+    // A non-cancelling record on an incremental frame applies and leaves the cells alone.
+    let mut next = FrameBuilder::new(8, 2, 2);
+    let mut scroll = structured_render::ScrollRecord::default();
+    scroll.add(0, 3);
+    next.push_scroll(&scroll);
+    let next = next.finish();
+    assert_eq!(
+        structured_render::decode(&next)
+            .unwrap()
+            .scroll()
+            .entries
+            .len(),
+        1
+    );
+    negotiated.apply_frame(&next).unwrap();
+    assert_eq!(negotiated.applied_seq, Some(2));
+    assert!(row_text(&negotiated, 0).contains("changed"));
 }
 
 #[test]

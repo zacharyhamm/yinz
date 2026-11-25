@@ -1841,3 +1841,360 @@ fn render_negotiation_withdraw_mid_transfer_releases_leases_on_ack() {
     screen.remove_client(CLIENT_1).unwrap();
     assert_eq!(budget.usage().entries, 0);
 }
+
+/// Native viewers of one session receive row shifts decided for each of them, and nothing about
+/// it changes what ANSI clients and watchers receive.
+mod native_shifts {
+    use super::*;
+    use yinz_types::render_negotiation::{Offer, Request, SHIFTS};
+    use yinz_types::structured_render::{decode, WireCell};
+
+    /// A viewer's cells, rebuilt from its frames the way the native reader applies them.
+    #[derive(Default)]
+    struct Rebuilt {
+        cols: usize,
+        rows: usize,
+        cells: Vec<WireCell>,
+        shifted: bool,
+        cleared: bool,
+    }
+
+    impl Rebuilt {
+        fn apply(&mut self, bytes: &[u8]) {
+            let frame = decode(bytes).unwrap();
+            let header = frame.header();
+            self.cleared = header.full_repaint() || header.clear();
+            if self.cleared {
+                self.cols = header.cols as usize;
+                self.rows = header.rows as usize;
+                self.cells = vec![WireCell::BLANK; self.cols * self.rows];
+            }
+            let shifts = frame.shifts().entries;
+            assert!(
+                shifts.is_empty() || !self.cleared,
+                "a baseline never shifts"
+            );
+            self.shifted = !shifts.is_empty();
+            for entry in &shifts {
+                entry.apply(&mut self.cells, self.cols, self.rows);
+            }
+            frame.apply(&mut self.cells, self.cols, self.rows);
+        }
+
+        fn text(&self) -> String {
+            self.cells
+                .chunks(self.cols.max(1))
+                .map(|row| row.iter().map(|cell| cell.character()).collect::<String>() + "\n")
+                .collect()
+        }
+    }
+
+    #[derive(Default)]
+    struct Received {
+        native: HashMap<ClientId, Rebuilt>,
+        ansi: HashMap<ClientId, String>,
+    }
+
+    impl Received {
+        /// Applies every frame sent since the last drain; returns the ANSI bytes per client.
+        fn drain(&mut self, receiver: &ServerReceiver) -> HashMap<ClientId, String> {
+            let mut ansi: HashMap<ClientId, String> = HashMap::new();
+            for (event, _) in receiver.try_iter() {
+                match event {
+                    ServerInstruction::RenderFrames(frames) => {
+                        for (client, bytes) in frames {
+                            self.native.entry(client).or_default().apply(&bytes);
+                        }
+                    },
+                    ServerInstruction::Render(Some(output)) => {
+                        for (client, bytes) in output {
+                            ansi.entry(client).or_default().push_str(&bytes);
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            for (client, bytes) in &ansi {
+                self.ansi.entry(*client).or_default().push_str(bytes);
+            }
+            ansi
+        }
+
+        fn shifted(&self, client: ClientId) -> bool {
+            self.native[&client].shifted
+        }
+    }
+
+    fn native(screen: &mut Screen, client: ClientId, shifts: bool) {
+        let mut offer = Offer::reader(None);
+        if !shifts {
+            offer.features &= !SHIFTS;
+        }
+        screen
+            .negotiate_render(client, Request::Offer(offer))
+            .unwrap();
+    }
+
+    fn feed(screen: &mut Screen, client: ClientId, bytes: &str) {
+        screen
+            .get_active_tab_mut(client)
+            .unwrap()
+            .get_active_pane_mut(client)
+            .unwrap()
+            .terminal_mut()
+            .unwrap()
+            .handle_pty_bytes(bytes.as_bytes().to_vec());
+    }
+
+    fn many_lines(prefix: &str) -> String {
+        (0..40).map(|n| format!("\r\n{prefix} {n}")).collect()
+    }
+
+    /// Asks every native client for a full repaint and checks it rebuilds the same cells.
+    fn assert_matches_a_full_repaint(
+        screen: &mut Screen,
+        receiver: &ServerReceiver,
+        received: &mut Received,
+        clients: &[ClientId],
+    ) {
+        let before: HashMap<ClientId, String> = clients
+            .iter()
+            .map(|client| (*client, received.native[client].text()))
+            .collect();
+        for client in clients {
+            screen
+                .get_active_tab_mut(*client)
+                .unwrap()
+                .request_client_repaint(*client, true);
+        }
+        screen.render_to_clients().unwrap();
+        received.drain(receiver);
+        for client in clients {
+            assert!(received.native[client].cleared, "client {client:?}");
+            assert_eq!(
+                received.native[client].text(),
+                before[client],
+                "client {client:?} diverged from a full repaint"
+            );
+        }
+    }
+
+    /// Two native clients of different sizes, an ANSI client and a watcher of the first
+    /// native client scroll one pane; returns what each received for the scroll.
+    fn scroll_scenario(
+        shifts: bool,
+    ) -> (Received, HashMap<ClientId, String>, Screen, ServerReceiver) {
+        let size = Size { cols: 60, rows: 16 };
+        let (mut screen, _, receiver) =
+            create_new_screen_with_capture(size, true, true, true, false);
+        new_tab(&mut screen, 1, TabId::new(0));
+        let (small, large, ansi, watcher) = (
+            CLIENT_1,
+            ClientId::new(2),
+            ClientId::new(3),
+            ClientId::new(4),
+        );
+        screen.set_client_size(small, size).unwrap();
+        for (client, size) in [(large, Size { cols: 70, rows: 20 }), (ansi, size)] {
+            screen.add_client(client).unwrap();
+            screen.set_client_size(client, size).unwrap();
+        }
+        screen.add_watcher_client(watcher).unwrap();
+        screen.set_watcher_size(watcher, size);
+        screen.set_followed_client(small).unwrap();
+        native(&mut screen, small, shifts);
+        native(&mut screen, large, shifts);
+        feed(&mut screen, small, &many_lines("line"));
+        screen.render_to_clients().unwrap();
+        let mut received = Received::default();
+        received.drain(&receiver);
+        feed(&mut screen, small, "\r\nscrolled");
+        screen.render_to_clients().unwrap();
+        let scroll_ansi = received.drain(&receiver);
+        (received, scroll_ansi, screen, receiver)
+    }
+
+    #[test]
+    fn native_shift_reaches_native_clients_of_different_sizes_and_leaves_ansi_alone() {
+        let (small, large, ansi, watcher) = (
+            CLIENT_1,
+            ClientId::new(2),
+            ClientId::new(3),
+            ClientId::new(4),
+        );
+        let (mut with, with_ansi, mut screen, receiver) = scroll_scenario(true);
+        assert!(with.shifted(small));
+        assert!(with.shifted(large));
+        assert!(with.native[&large].text().contains("scrolled"));
+        assert!(with_ansi[&ansi].contains("scrolled"));
+        let (without, without_ansi, _, _) = scroll_scenario(false);
+        assert!(!without.shifted(small) && !without.shifted(large));
+        // ANSI clients and watchers get the same bytes for the scroll whether native viewers
+        // shift or not. (The setup frames can differ by a one-time title update.)
+        assert_eq!(with_ansi[&ansi], without_ansi[&ansi]);
+        assert!(with_ansi.contains_key(&watcher));
+        assert_eq!(with_ansi.get(&watcher), without_ansi.get(&watcher));
+        for client in [small, large] {
+            assert_eq!(with.native[&client].text(), without.native[&client].text());
+        }
+        assert_matches_a_full_repaint(&mut screen, &receiver, &mut with, &[small, large]);
+    }
+
+    #[test]
+    fn native_shift_is_suppressed_under_a_floating_pane_and_a_toast() {
+        use crate::screen::Notification;
+        use std::time::Instant;
+        use yinz_types::animation::Tween;
+        use yinz_types::internal_ids::NotificationId;
+        let size = Size { cols: 60, rows: 16 };
+        let (mut screen, _, receiver) =
+            create_new_screen_with_capture(size, true, true, true, false);
+        new_tab(&mut screen, 1, TabId::new(0));
+        native(&mut screen, CLIENT_1, true);
+        feed(&mut screen, CLIENT_1, &many_lines("line"));
+        screen.render_to_clients().unwrap();
+        let mut received = Received::default();
+        received.drain(&receiver);
+        feed(&mut screen, CLIENT_1, "\r\nclear");
+        screen.render_to_clients().unwrap();
+        received.drain(&receiver);
+        assert!(received.shifted(CLIENT_1), "nothing covers the pane yet");
+        // A toast over the pane.
+        let mut notification = Notification::new(
+            NotificationId::new(0),
+            "build finished".to_owned(),
+            None,
+            None,
+            Instant::now(),
+        );
+        notification.reveal = Tween::settled(1.0);
+        notification.y_offset = Tween::settled(0.0);
+        screen.notices.notifications.push(notification);
+        screen.render_to_clients().unwrap();
+        received.drain(&receiver);
+        feed(&mut screen, CLIENT_1, "\r\nunder a toast");
+        screen.render_to_clients().unwrap();
+        received.drain(&receiver);
+        assert!(!received.shifted(CLIENT_1), "a toast covers the pane");
+        screen.notices.notifications.clear();
+        screen.render_to_clients().unwrap();
+        received.drain(&receiver);
+        // A floating pane over the pane.
+        screen
+            .get_active_tab_mut(CLIENT_1)
+            .unwrap()
+            .new_pane(
+                PaneId::Terminal(TerminalId::new(2)),
+                None,
+                None,
+                false,
+                true,
+                NewPanePlacement::Floating(None),
+                Some(CLIENT_1),
+                None,
+            )
+            .unwrap();
+        screen.render_to_clients().unwrap();
+        received.drain(&receiver);
+        let tiled = PaneId::Terminal(TerminalId::new(1));
+        screen
+            .get_active_tab_mut(CLIENT_1)
+            .unwrap()
+            .get_pane_with_id_mut(tiled)
+            .unwrap()
+            .terminal_mut()
+            .unwrap()
+            .handle_pty_bytes(b"\r\nunder a float".to_vec());
+        screen.render_to_clients().unwrap();
+        received.drain(&receiver);
+        assert!(!received.shifted(CLIENT_1), "a floating pane cuts the rows");
+        assert_matches_a_full_repaint(&mut screen, &receiver, &mut received, &[CLIENT_1]);
+    }
+
+    #[test]
+    fn native_shift_is_suppressed_under_a_context_menu() {
+        let (mut screen, client, _) = super::super::context_menu::screen_with_open_menu((10, 5));
+        let receiver = screen_wired_to_server(&mut screen);
+        native(&mut screen, client, true);
+        feed(&mut screen, client, &many_lines("line"));
+        screen.render_to_clients().unwrap();
+        let mut received = Received::default();
+        received.drain(&receiver);
+        feed(&mut screen, client, "\r\nunder a menu");
+        screen.render_to_clients().unwrap();
+        received.drain(&receiver);
+        assert!(!received.shifted(client), "an open menu covers the pane");
+        assert!(screen.close_context_menu(client));
+        screen.render_to_clients().unwrap();
+        received.drain(&receiver);
+        feed(&mut screen, client, "\r\nmenu closed");
+        screen.render_to_clients().unwrap();
+        received.drain(&receiver);
+        assert!(received.shifted(client));
+        assert_matches_a_full_repaint(&mut screen, &receiver, &mut received, &[client]);
+    }
+
+    #[test]
+    fn native_shift_survives_a_floating_pane_on_another_tab() {
+        let size = Size { cols: 60, rows: 16 };
+        let (mut screen, _, receiver) =
+            create_new_screen_with_capture(size, true, true, true, false);
+        new_tab(&mut screen, 1, TabId::new(0));
+        new_tab(&mut screen, 2, TabId::new(1));
+        let (a, b) = (CLIENT_1, ClientId::new(2));
+        screen.add_client(b).unwrap();
+        screen.set_client_size(b, size).unwrap();
+        screen
+            .go_to_tab(yinz_types::internal_ids::TabNumber::new(1), a)
+            .unwrap();
+        screen
+            .go_to_tab(yinz_types::internal_ids::TabNumber::new(2), b)
+            .unwrap();
+        assert_eq!(screen.core.active_tab_ids[&a], TabId::new(0));
+        assert_eq!(screen.core.active_tab_ids[&b], TabId::new(1));
+        // B's tab renders after A's and has a float over the same cells.
+        screen
+            .core
+            .tabs
+            .get_mut(&TabId::new(1))
+            .unwrap()
+            .new_pane(
+                PaneId::Terminal(TerminalId::new(3)),
+                None,
+                None,
+                false,
+                true,
+                NewPanePlacement::Floating(None),
+                Some(b),
+                None,
+            )
+            .unwrap();
+        native(&mut screen, a, true);
+        native(&mut screen, b, true);
+        let tiled = |screen: &mut Screen, tab: usize, pane: u32, bytes: &str| {
+            screen
+                .core
+                .tabs
+                .get_mut(&TabId::new(tab))
+                .unwrap()
+                .get_pane_with_id_mut(PaneId::Terminal(TerminalId::new(pane)))
+                .unwrap()
+                .terminal_mut()
+                .unwrap()
+                .handle_pty_bytes(bytes.as_bytes().to_vec());
+        };
+        tiled(&mut screen, 0, 1, &many_lines("a"));
+        tiled(&mut screen, 1, 2, &many_lines("b"));
+        screen.render_to_clients().unwrap();
+        let mut received = Received::default();
+        received.drain(&receiver);
+        tiled(&mut screen, 0, 1, "\r\na scrolled");
+        tiled(&mut screen, 1, 2, "\r\nb scrolled");
+        screen.render_to_clients().unwrap();
+        received.drain(&receiver);
+        assert!(received.shifted(a), "B's float must not suppress A's shift");
+        assert!(!received.shifted(b), "B's float covers its own pane");
+        assert!(received.native[&a].text().contains("a scrolled"));
+        assert_matches_a_full_repaint(&mut screen, &receiver, &mut received, &[a, b]);
+    }
+}

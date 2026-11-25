@@ -1,5 +1,5 @@
 mod native;
-pub use native::{NativeRenderState, Staging, TransferImage};
+pub use native::{NativePaneScroll, NativeRenderState, Staging, TransferImage};
 mod presentation;
 pub use presentation::Presentation;
 mod translucency;
@@ -1022,6 +1022,7 @@ pub struct Output {
     /// Screen overlays each native client sees this frame, in paint order, appended to its
     /// geometry as `PANE_POPUP` rects.
     native_popups: HashMap<ClientId, Vec<yinz_types::structured_render::PaneRect>>,
+    native_scroll: HashMap<ClientId, Vec<NativePaneScroll>>,
     sixel_chunks: HashMap<ClientId, Vec<SixelImageChunk>>,
     client_kitty_chunks: HashMap<ClientId, HashMap<PaneId, Vec<KittyImageChunk>>>,
     client_rendered_kitty_panes: HashMap<ClientId, HashSet<PaneId>>,
@@ -1808,6 +1809,43 @@ impl Output {
     pub fn set_context_menu_rects(&mut self, context_menu_rects: HashMap<ClientId, Vec<CellRect>>) {
         self.context_menu_rects = context_menu_rects;
     }
+    /// Whether something this frame paints for `client` above the panes, without repainting
+    /// it every frame, covers any cell of `rect` (session coordinates, the chunks' space): its
+    /// toasts, its context menu, or an input overlay, which owns the whole view. Screen overlays
+    /// recorded as native popups this pass count too, so any overlay the native scene lists
+    /// above a pane keeps that pane's rows from moving under it.
+    pub(crate) fn static_overlay_covers(&self, client: ClientId, rect: CellRect) -> bool {
+        if self.input_overlay_clients.contains(&client) {
+            return true;
+        }
+        let overlaps = |other: &CellRect| {
+            !other.is_empty()
+                && !rect.is_empty()
+                && other.x < rect.x + rect.cols
+                && rect.x < other.x + other.cols
+                && other.y < rect.y + rect.rows
+                && rect.y < other.y + other.rows
+        };
+        self.notification_rects
+            .get(&client)
+            .into_iter()
+            .chain(self.context_menu_rects.get(&client))
+            .flatten()
+            .any(overlaps)
+            || self
+                .native_popups
+                .get(&client)
+                .into_iter()
+                .flatten()
+                .any(|popup| {
+                    overlaps(&CellRect {
+                        x: popup.x.into(),
+                        y: popup.y.into(),
+                        cols: popup.cols.into(),
+                        rows: popup.rows.into(),
+                    })
+                })
+    }
     /// Whether `client_id` may be shown a cursor at this cell - its own, or the fake one standing
     /// in for another client. `client_id` is the client doing the *looking*: a menu is drawn only
     /// for the client that opened it, so only that client's menu can hide anything from them.
@@ -2157,6 +2195,7 @@ impl FloatingPanesStack {
                 left_chunk.theme_background = c_chunk.theme_background;
                 left_chunk.changed_colors = c_chunk.changed_colors;
                 left_chunk.agent_theme = c_chunk.agent_theme.clone();
+                left_chunk.row_shift = c_chunk.row_shift;
                 if !c_chunk.selection_and_colors.is_empty() {
                     left_chunk.selection_and_colors = c_chunk.selection_and_colors.clone();
                 }
@@ -2229,6 +2268,33 @@ pub struct CharacterChunk {
     pub theme_background: bool,
     pub agent_theme: Option<Rc<crate::agent_theme::SourcePalette>>,
     selection_and_colors: Vec<HighlightSelection>,
+    /// The scroll this row took part in since the last render, when the grid allows native
+    /// viewers to move its rows instead of receiving them again. Cuts and clones keep it, so
+    /// the native serializer can tell when another layer covered part of the shifted rows.
+    pub row_shift: Option<RowShift>,
+}
+
+/// A rectangle of rows that scrolled up by `lines` since the last render, in the same
+/// coordinates as the chunks that carry it. `moved` rows hold what the rows `lines` below them
+/// held at the previous render, so a viewer that applies the shift needs only the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowShift {
+    pub x: usize,
+    pub top: usize,
+    pub width: usize,
+    pub height: usize,
+    pub lines: usize,
+    pub moved: bool,
+}
+
+impl RowShift {
+    /// The same rectangle with the moved flag cleared, so every row of one shift compares equal.
+    pub fn rect(&self) -> Self {
+        Self {
+            moved: false,
+            ..*self
+        }
+    }
 }
 
 pub use crate::panes::kitty_graphics::grid_state::KittyImageChunk;
@@ -2253,8 +2319,21 @@ impl CharacterChunk {
     pub(crate) fn offset(&mut self, x: usize, y: usize) {
         self.x += x;
         self.y += y;
+        if let Some(shift) = self.row_shift.as_mut() {
+            shift.x += x;
+            shift.top += y;
+        }
         for highlight in &mut self.selection_and_colors {
             highlight.selection = highlight.selection.offset(x, y);
+        }
+    }
+    /// Undo [`Self::offset`] for the chunk position and its row shift.
+    pub(crate) fn unoffset(&mut self, x: usize, y: usize) {
+        self.x -= x;
+        self.y -= y;
+        if let Some(shift) = self.row_shift.as_mut() {
+            shift.x -= x;
+            shift.top -= y;
         }
     }
     pub fn add_selection_and_colors(
@@ -2430,6 +2509,10 @@ pub struct OutputBuffer {
     last_read: ChangedLines,
     last_read_all: bool,
     styled_underlines: bool,
+    /// Full-height scrolls since the last render. While nonzero, `changed_lines` holds indices
+    /// offset by it: index `i` names the row now at `i - shifted_up`, so rows that changed
+    /// before a scroll keep following their content (and drop off once it scrolls out).
+    shifted_up: usize,
 }
 
 /// Row metadata retained across a targeted pass so watchers can replay the followed client.
@@ -2446,7 +2529,24 @@ impl Default for OutputBuffer {
             last_read: ChangedLines::default(),
             last_read_all: false,
             styled_underlines: true,
+            shifted_up: 0,
         }
+    }
+}
+
+/// Mark every row of a wrapped logical line fresh when any of its rows is.
+fn spread_to_wrapped_lines(fresh: &mut [bool], viewport: &[Row]) {
+    let continues = |line: usize| viewport.get(line).is_some_and(|row| !row.is_canonical);
+    let mut line = 0;
+    while line < fresh.len() {
+        let mut end = line + 1;
+        while end < fresh.len() && continues(end) {
+            end += 1;
+        }
+        if fresh[line..end].iter().any(|slot| *slot) {
+            fresh[line..end].iter_mut().for_each(|slot| *slot = true);
+        }
+        line = end;
     }
 }
 
@@ -2465,15 +2565,51 @@ impl OutputBuffer {
 
     pub fn update_line(&mut self, line_index: usize) {
         if !self.should_update_all_lines {
-            self.changed_lines.insert(line_index);
+            self.changed_lines.insert(line_index + self.shifted_up);
         }
     }
     pub fn update_lines(&mut self, start: usize, end: usize) {
         if !self.should_update_all_lines {
             for idx in start..=end {
-                self.changed_lines.insert(idx);
+                self.changed_lines.insert(idx + self.shifted_up);
             }
         }
+    }
+    /// Record that the whole `viewport_height`-row viewport scrolled up by one line. The new
+    /// bottom row is changed; every other row holds what the row below it held. Falls back to
+    /// [`Self::update_all_lines`] once nothing would be left to move.
+    pub fn note_scroll_up(&mut self, viewport_height: usize) {
+        if self.should_update_all_lines {
+            return;
+        }
+        if self.shifted_up + 1 >= viewport_height {
+            self.update_all_lines();
+            return;
+        }
+        self.shifted_up += 1;
+        self.changed_lines
+            .insert(viewport_height - 1 + self.shifted_up);
+    }
+    /// Whether the next render emits every viewport row.
+    pub fn renders_all_lines(&self) -> bool {
+        self.should_update_all_lines || self.shifted_up > 0
+    }
+    /// Full-height scrolls since the last render.
+    pub fn shifted_up(&self) -> usize {
+        self.shifted_up
+    }
+    /// The current rows changed since the shift, ignoring rows whose change scrolled out.
+    fn changed_since_shift(&self, viewport_height: usize) -> Vec<bool> {
+        let mut changed = vec![false; viewport_height];
+        for line in self.changed_lines.iter() {
+            if let Some(slot) = line
+                .checked_sub(self.shifted_up)
+                .and_then(|line| changed.get_mut(line))
+            {
+                *slot = true;
+            }
+        }
+        changed
     }
     pub fn update_all_lines(&mut self) {
         self.clear();
@@ -2482,12 +2618,14 @@ impl OutputBuffer {
     pub fn clear(&mut self) {
         self.changed_lines.clear();
         self.should_update_all_lines = false;
+        self.shifted_up = 0;
     }
     /// Clear the changed lines once a render has read them, remembering them for
-    /// [`Self::replay_last_read`]. Swapping keeps both allocations.
+    /// [`Self::replay_last_read`]. Swapping keeps both allocations. A shifted render is
+    /// remembered as all lines: a replay goes to recipients that never saw the shift.
     pub fn consume(&mut self) {
         std::mem::swap(&mut self.changed_lines, &mut self.last_read);
-        self.last_read_all = self.should_update_all_lines;
+        self.last_read_all = self.renders_all_lines();
         self.clear();
     }
     /// Mark the lines the last render read as changed again, so a second render
@@ -2552,6 +2690,10 @@ impl OutputBuffer {
             Some(handoff),
         )
     }
+    /// The rows to render. After a full-height scroll every row is returned; with `fresh_rows`
+    /// (rows that must be resent whatever changed, such as a hover row) each also carries the
+    /// [`RowShift`] that lets native viewers move the unchanged ones. Without `fresh_rows` the
+    /// grid has state the shift cannot carry, and the rows are plain.
     pub fn changed_chunks_in_viewport(
         &self,
         viewport: &[Row],
@@ -2559,7 +2701,42 @@ impl OutputBuffer {
         viewport_height: usize,
         x_offset: usize,
         y_offset: usize,
+        fresh_rows: Option<&[usize]>,
     ) -> Vec<CharacterChunk> {
+        if self.shifted_up > 0 && !self.should_update_all_lines {
+            let fresh = fresh_rows.map(|also_fresh| {
+                let mut fresh = self.changed_since_shift(viewport_height);
+                for line in also_fresh {
+                    // The row's old content moved up too; resend where it landed.
+                    for line in [Some(*line), line.checked_sub(self.shifted_up)] {
+                        if let Some(slot) = line.and_then(|line| fresh.get_mut(line)) {
+                            *slot = true;
+                        }
+                    }
+                }
+                spread_to_wrapped_lines(&mut fresh, viewport);
+                fresh
+            });
+            return (0..viewport_height)
+                .map(|line_index| {
+                    let terminal_characters =
+                        self.extract_line_from_viewport(line_index, viewport, viewport_width);
+                    let mut chunk =
+                        CharacterChunk::new(terminal_characters, x_offset, line_index + y_offset);
+                    if let Some(fresh) = &fresh {
+                        chunk.row_shift = Some(RowShift {
+                            x: x_offset,
+                            top: y_offset,
+                            width: viewport_width,
+                            height: viewport_height,
+                            lines: self.shifted_up,
+                            moved: !fresh[line_index],
+                        });
+                    }
+                    chunk
+                })
+                .collect();
+        }
         if self.should_update_all_lines {
             let mut changed_chunks = Vec::new();
             for line_index in 0..viewport_height {
@@ -2644,7 +2821,7 @@ impl OutputBuffer {
             },
         };
 
-        if self.should_update_all_lines {
+        if self.renders_all_lines() {
             // for line_index in 0..self.viewport.len() {
             for line_index in 0..viewport_height {
                 add_changed_line(line_index);

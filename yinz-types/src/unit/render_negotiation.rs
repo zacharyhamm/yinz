@@ -3,18 +3,19 @@ use super::*;
 #[test]
 fn render_negotiation_intersects_versions_features_and_media() {
     let mut offer = Offer::reader(None);
-    assert_eq!(offer.features & SCROLL, 0);
-    assert_ne!(offer.features & SHIFTS, 0);
-    offer.features |= SCROLL | 0x8000;
+    assert_eq!(offer.features & (SHIFTS | SCROLL), SHIFTS | SCROLL);
+    offer.features |= 0x8000;
     offer.versions = vec![3, 2, 3, 4, 5];
     let selected = offer.select(None).unwrap();
     assert_eq!(
         selected,
         Agreement {
+            features: LEGACY | SHIFTS | SCROLL,
             media: INLINE | CHUNKED,
             ..Agreement::default()
         }
     );
+    assert!(offer.accepts(&selected, None));
     let synthetic = offer
         .intersect(&[2, 3], SHIFTS | SCROLL | GEOMETRY, None, true)
         .unwrap();
@@ -137,7 +138,7 @@ fn render_negotiation_new_reader_accepts_an_older_server_agreement() {
     // Exactly what a server from before chunking selects for each offer.
     let older = Agreement {
         version: 4,
-        features: PRODUCED,
+        features: LEGACY,
         media: INLINE,
         proof_response: Vec::new(),
     };
@@ -165,7 +166,7 @@ fn render_negotiation_new_reader_accepts_an_older_server_agreement() {
     no_kitty.features &= !KITTY;
     assert!(!no_kitty.accepts(
         &Agreement {
-            features: PRODUCED & !KITTY,
+            features: LEGACY & !KITTY,
             media: INLINE | CHUNKED,
             ..older.clone()
         },
@@ -174,4 +175,43 @@ fn render_negotiation_new_reader_accepts_an_older_server_agreement() {
     let mut unoffered = Offer::reader(None);
     unoffered.media &= !CHUNKED;
     assert!(!unoffered.accepts(&own, None));
+}
+
+#[test]
+fn render_negotiation_selects_shifts_and_scroll_for_a_full_offer() {
+    let offer = Offer::reader(None);
+    let selected = offer.select(None).unwrap();
+    assert_eq!(selected.features & (SHIFTS | SCROLL), SHIFTS | SCROLL);
+    assert!(offer.accepts(&selected, None));
+    // Scroll metadata needs geometry indices and wire version 3.
+    let mut v2 = Offer::reader(None);
+    v2.versions = vec![2];
+    let a = v2.intersect(&[2], PRODUCED, None, true).unwrap();
+    assert_eq!(a.features & (SHIFTS | SCROLL), SHIFTS);
+    assert!(v2.accepts(&a, None));
+    let mut no_geometry = Offer::reader(None);
+    no_geometry.features &= !GEOMETRY;
+    let a = no_geometry.select(None).unwrap();
+    assert_eq!(a.features & (SHIFTS | SCROLL), SHIFTS);
+    assert!(no_geometry.accepts(&a, None));
+    // An older reader that never offered either gets neither.
+    let mut older = Offer::reader(None);
+    older.features = LEGACY;
+    let a = older.select(None).unwrap();
+    assert_eq!(a.features & (SHIFTS | SCROLL), 0);
+    assert!(older.accepts(&a, None));
+    // A reader that offered shifts but not scroll keeps shifts only, and refuses scroll.
+    let mut shifts_only = Offer::reader(None);
+    shifts_only.features = LEGACY | SHIFTS;
+    let a = shifts_only.select(None).unwrap();
+    assert_eq!(a.features & (SHIFTS | SCROLL), SHIFTS);
+    assert!(shifts_only.accepts(&a, None));
+}
+
+#[test]
+fn render_negotiation_legacy_profile_excludes_shifts_and_scroll() {
+    let legacy = Agreement::default();
+    assert_eq!(legacy.features, LEGACY);
+    assert_eq!(legacy.features & (SHIFTS | SCROLL), 0);
+    assert!(Offer::reader(None).accepts(&legacy, None));
 }

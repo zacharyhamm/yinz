@@ -650,7 +650,8 @@ impl Screen {
                         .get(client)
                         .and_then(|tab| self.core.tabs.get(tab))
                     {
-                        output.set_native_geometry(*client, tab.native_geometry(*client));
+                        let (geometry, scroll) = tab.native_geometry_with_scroll(*client);
+                        output.set_native_geometry(*client, geometry, scroll);
                     }
                 }
                 let presentations = self

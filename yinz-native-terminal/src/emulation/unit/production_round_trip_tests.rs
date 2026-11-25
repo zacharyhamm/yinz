@@ -548,6 +548,7 @@ mod scene {
                 GeometryRecord {
                     panes: vec![pane(0), pane(1)],
                 },
+                Vec::new(),
             );
             for (rect, focused) in popups {
                 output.add_native_popup(CLIENT, *rect, *focused);
@@ -725,5 +726,472 @@ mod scene {
         scene.frame(&[], "");
         assert!(scene.viewer.cursor_is_visible());
         assert_eq!(scene.viewer.cursor_position(), (0, 15));
+    }
+}
+
+/// Row shifts and scroll metadata under a live negotiated agreement: frames go through
+/// `TerminalState::apply_frame`, so the reader's validation runs, and each incremental
+/// reconstruction is compared cell for cell with what a freshly attached viewer receives.
+mod shifts {
+    use super::*;
+    use crate::emulation::terminal::TerminalState;
+    use crate::render::scroll_animation::{ScrollAnimations, ScrollSettings};
+    use std::time::{Duration, Instant};
+    use yinz_terminal::output::NativePaneScroll;
+    use yinz_types::render_negotiation::{self as caps, Offer};
+    use yinz_types::structured_render::{GeometryRecord, PaneRect};
+
+    struct Viewer {
+        client: ClientId,
+        size: Size,
+        presentation: Option<Presentation>,
+        features: u32,
+        state: TerminalState,
+        /// Whether the last frame moved rows, and how many row records it carried.
+        shifted: bool,
+        rows: usize,
+        cleared: bool,
+    }
+
+    fn agreement(features: u32) -> caps::Agreement {
+        let mut agreement = Offer::reader(None).select(None).unwrap();
+        agreement.features &= features;
+        agreement
+    }
+
+    impl Viewer {
+        fn new(client: u32, size: Size, presentation: Option<Presentation>, features: u32) -> Self {
+            let mut state = TerminalState::new(size.rows, size.cols);
+            state.negotiate(agreement(features), None);
+            Viewer {
+                client: ClientId::new(client),
+                size,
+                presentation,
+                features,
+                state,
+                shifted: false,
+                rows: 0,
+                cleared: false,
+            }
+        }
+    }
+
+    /// One pane shared by several native viewers through one `Output` per pass.
+    struct Shared {
+        grid: Grid,
+        links: Rc<RefCell<LinkHandler>>,
+        states: HashMap<ClientId, NativeRenderState>,
+        viewers: Vec<Viewer>,
+        geometry: bool,
+    }
+
+    impl Shared {
+        fn new(rows: usize, cols: usize, viewers: Vec<Viewer>) -> Self {
+            let trip = RoundTrip::new(rows, cols, wide(cols, rows));
+            let states = viewers
+                .iter()
+                .map(|viewer| {
+                    let mut state = NativeRenderState::default();
+                    state.agreement = agreement(viewer.features);
+                    state.negotiated = true;
+                    (viewer.client, state)
+                })
+                .collect();
+            Shared {
+                grid: trip.grid,
+                links: trip.links,
+                states,
+                viewers,
+                geometry: false,
+            }
+        }
+
+        fn feed(&mut self, bytes: &str) -> &mut Self {
+            vte::Parser::new().advance(&mut self.grid, bytes.as_bytes());
+            self
+        }
+
+        fn pass(&mut self) -> &mut Self {
+            let chunks = self
+                .grid
+                .render(0, 0, &Style::default())
+                .unwrap()
+                .map(|frame| frame.0)
+                .unwrap_or_default();
+            let clients: Vec<ClientId> = self.viewers.iter().map(|v| v.client).collect();
+            let mut output = Output::default();
+            output.add_clients(&clients.iter().copied().collect(), self.links.clone(), None);
+            output
+                .add_character_chunks_to_multiple_clients(chunks, clients.iter().copied(), None)
+                .unwrap();
+            if self.geometry {
+                let geometry = GeometryRecord {
+                    panes: vec![PaneRect {
+                        cols: self.grid.width as u16,
+                        rows: self.grid.height as u16,
+                        ..Default::default()
+                    }],
+                };
+                let scroll = vec![NativePaneScroll {
+                    pane: yinz_terminal::panes::PaneId::Terminal(
+                        yinz_types::internal_ids::TerminalId::new(1),
+                    ),
+                    state: self.grid.viewport_scroll_state(),
+                }];
+                for client in &clients {
+                    output.set_native_geometry(*client, geometry.clone(), scroll.clone());
+                }
+            }
+            let sizes = self.viewers.iter().map(|v| (v.client, v.size)).collect();
+            let presentations = self
+                .viewers
+                .iter()
+                .filter_map(|v| v.presentation.map(|p| (v.client, p)))
+                .collect();
+            let frames = output.serialize_native(&mut self.states, &sizes, &presentations);
+            for viewer in &mut self.viewers {
+                let bytes = &frames[&viewer.client];
+                let view = decode(bytes).unwrap();
+                viewer.shifted = !view.shifts().is_empty();
+                viewer.rows = view.rows().count();
+                viewer.cleared = view.header().full_repaint() || view.header().clear();
+                viewer.state.apply_frame(bytes).unwrap();
+            }
+            self
+        }
+
+        fn viewer(&self, index: usize) -> &Viewer {
+            &self.viewers[index]
+        }
+
+        /// What a viewer attaching now, with `index`'s size and presentation, reconstructs.
+        fn fresh(&mut self, index: usize) -> TerminalState {
+            let viewer = &self.viewers[index];
+            let (client, size, presentation) =
+                (ClientId::new(99), viewer.size, viewer.presentation);
+            self.grid.render_full_viewport();
+            let chunks = self
+                .grid
+                .render(0, 0, &Style::default())
+                .unwrap()
+                .unwrap()
+                .0;
+            let mut output = Output::default();
+            output.add_clients(&HashSet::from([client]), self.links.clone(), None);
+            output
+                .add_character_chunks_to_client(client, chunks, None)
+                .unwrap();
+            let mut state = NativeRenderState::default();
+            state.agreement = agreement(u32::MAX);
+            let mut states = HashMap::from([(client, state)]);
+            let frames = output.serialize_native(
+                &mut states,
+                &HashMap::from([(client, size)]),
+                &presentation.map(|p| (client, p)).into_iter().collect(),
+            );
+            let mut fresh = TerminalState::new(size.rows, size.cols);
+            fresh.negotiate(agreement(u32::MAX), None);
+            fresh.apply_frame(&frames[&client]).unwrap();
+            fresh
+        }
+
+        /// Every cell of each viewer equals a fresh attachment's: text, cluster text, link
+        /// URI, width, colors and attributes.
+        fn assert_equivalent(&mut self) {
+            for index in 0..self.viewers.len() {
+                let fresh = self.fresh(index);
+                let viewer = &self.viewers[index];
+                let (incremental, fresh) = (viewer.state.screen(), fresh.screen());
+                for row in 0..viewer.size.rows {
+                    for col in 0..viewer.size.cols {
+                        let at = format!("viewer {index} cell ({row}, {col})");
+                        let (mut a, mut b) = (incremental.cell(row, col), fresh.cell(row, col));
+                        assert_eq!(
+                            incremental.text_at(row, col),
+                            fresh.text_at(row, col),
+                            "{at}"
+                        );
+                        assert_eq!(
+                            incremental.link_at(row, col),
+                            fresh.link_at(row, col),
+                            "{at}"
+                        );
+                        a.link = 0;
+                        b.link = 0;
+                        a.ch = 0;
+                        b.ch = 0;
+                        assert_eq!(a, b, "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn all() -> u32 {
+        u32::MAX
+    }
+
+    fn one(rows: usize, cols: usize) -> Shared {
+        Shared::new(
+            rows,
+            cols,
+            vec![Viewer::new(1, wide(cols, rows), None, all())],
+        )
+    }
+
+    fn lines(range: std::ops::Range<usize>) -> String {
+        range.map(|n| format!("\r\nline {n}")).collect()
+    }
+
+    #[test]
+    fn row_shift_round_trip_scrolls_by_one_and_by_all_but_one_line() {
+        let mut trip = one(6, 12);
+        trip.feed(&lines(0..8)).pass();
+        assert!(trip.viewer(0).cleared);
+        trip.feed("\r\nnext").pass();
+        assert!(trip.viewer(0).shifted);
+        assert_eq!(trip.viewer(0).rows, 1, "only the new bottom row is sent");
+        trip.assert_equivalent();
+        trip.feed(&lines(10..15)).pass();
+        assert!(
+            trip.viewer(0).shifted,
+            "five lines on six rows still move one row"
+        );
+        trip.assert_equivalent();
+    }
+
+    #[test]
+    fn row_shift_round_trip_falls_back_when_the_whole_view_scrolls() {
+        let mut trip = one(6, 12);
+        trip.feed(&lines(0..8)).pass();
+        trip.feed(&lines(10..16)).pass();
+        assert!(!trip.viewer(0).shifted);
+        assert_eq!(trip.viewer(0).rows, 6);
+        trip.assert_equivalent();
+    }
+
+    #[test]
+    fn row_shift_round_trip_scroll_and_edit_in_one_frame() {
+        let mut trip = one(6, 12);
+        trip.feed(&lines(0..8)).pass();
+        trip.feed("\r\nA\r\nB\x1b[2;3Hedit\x1b[6;1H").pass();
+        assert!(trip.viewer(0).shifted);
+        trip.assert_equivalent();
+    }
+
+    #[test]
+    fn row_shift_round_trip_partial_region_sends_rows() {
+        let mut trip = one(6, 12);
+        trip.feed(&lines(0..8)).pass();
+        trip.feed("\x1b[2;4r\x1b[4;1H\nregion\x1b[r").pass();
+        assert!(!trip.viewer(0).shifted);
+        trip.assert_equivalent();
+    }
+
+    #[test]
+    fn row_shift_round_trip_alternate_screen() {
+        let mut trip = one(6, 12);
+        trip.feed("\x1b[?1049h").feed(&lines(0..8)).pass();
+        trip.feed("\r\nalt").pass();
+        assert!(trip.viewer(0).shifted);
+        trip.assert_equivalent();
+    }
+
+    #[test]
+    fn row_shift_round_trip_moves_wide_clusters_and_links() {
+        let mut trip = one(6, 20);
+        let mut bytes = String::new();
+        for n in 0..7 {
+            bytes.push_str(&format!(
+                "\r\n{FAMILY}\u{754C}e\u{301}{}",
+                osc8(None, &format!("https://line/{n}"), "link")
+            ));
+        }
+        trip.feed(&bytes).pass();
+        trip.feed("\r\n\u{754C}tail").pass();
+        assert!(trip.viewer(0).shifted);
+        let state = trip.viewer(0).state.screen();
+        assert_eq!(state.unit_text(0, state.unit_span(0, 0)), FAMILY);
+        assert_eq!(state.text_at(0, 4), "\u{754C}");
+        assert_eq!(state.text_at(0, 6), "e\u{301}");
+        assert!(state.link_at(0, 7).is_some());
+        trip.assert_equivalent();
+    }
+
+    #[test]
+    fn row_shift_round_trip_keeps_moved_links_across_reclamation() {
+        let mut trip = one(6, 20);
+        let mut bytes = String::new();
+        for n in 0..6 {
+            bytes.push_str(&format!(
+                "\r\n{}",
+                osc8(None, &format!("https://kept/{n}"), "k")
+            ));
+        }
+        trip.feed(&bytes).pass();
+        trip.feed("\r\nscroll").pass();
+        assert!(trip.viewer(0).shifted);
+        let kept: Vec<_> = (0..4)
+            .map(|row| {
+                trip.viewer(0)
+                    .state
+                    .screen()
+                    .link_at(row, 0)
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert!(kept.iter().all(Option::is_some), "{kept:?}");
+        // More than 255 new links on the bottom row, each frame reusing freed IDs.
+        for n in 0..300 {
+            trip.feed(&format!(
+                "\x1b[6;1H{}",
+                osc8(None, &format!("https://new/{n}"), "n")
+            ))
+            .pass();
+            for (row, uri) in kept.iter().enumerate() {
+                assert_eq!(
+                    trip.viewer(0).state.screen().link_at(row, 0),
+                    uri.as_deref(),
+                    "after {n}"
+                );
+            }
+        }
+        trip.assert_equivalent();
+    }
+
+    #[test]
+    fn row_shift_round_trip_resize_then_scroll() {
+        let mut trip = one(6, 12);
+        trip.feed(&lines(0..8)).pass();
+        trip.viewers[0].size = wide(14, 7);
+        trip.viewers[0].state = {
+            let mut state = TerminalState::new(7, 14);
+            state.negotiate(agreement(all()), None);
+            // The client resized: its next live frame starts from a full repaint.
+            state
+        };
+        trip.states.get_mut(&CLIENT).unwrap().force_repaint();
+        trip.feed("\r\nresized").pass();
+        assert!(trip.viewer(0).cleared && !trip.viewer(0).shifted);
+        trip.assert_equivalent();
+        trip.feed("\r\nafter").pass();
+        assert!(trip.viewer(0).shifted);
+        trip.assert_equivalent();
+    }
+
+    #[test]
+    fn row_shift_round_trip_full_repaint_and_shift_in_either_order() {
+        let mut trip = one(6, 12);
+        trip.feed(&lines(0..8)).pass();
+        trip.feed("\r\nshifted").pass();
+        assert!(trip.viewer(0).shifted);
+        trip.states.get_mut(&CLIENT).unwrap().force_repaint();
+        trip.grid.render_full_viewport();
+        trip.pass();
+        assert!(trip.viewer(0).cleared && !trip.viewer(0).shifted);
+        trip.assert_equivalent();
+        trip.feed("\r\nagain").pass();
+        assert!(trip.viewer(0).shifted);
+        trip.assert_equivalent();
+    }
+
+    #[test]
+    fn row_shift_round_trip_independent_recipients() {
+        let centered = Presentation {
+            terminal: wide(16, 9),
+            content: wide(12, 6),
+            background: PaletteColor::EightBit(0),
+        };
+        let mut trip = Shared::new(
+            6,
+            12,
+            vec![
+                Viewer::new(1, wide(12, 6), None, all()),
+                Viewer::new(2, wide(16, 9), Some(centered), all()),
+                Viewer::new(3, wide(8, 6), None, all()),
+                Viewer::new(4, wide(12, 6), None, all() & !caps::SHIFTS),
+            ],
+        );
+        trip.feed(&lines(0..8)).pass();
+        trip.feed("\r\nboth").pass();
+        let shifted: Vec<bool> = trip.viewers.iter().map(|v| v.shifted).collect();
+        // The cropped viewer cannot fit the rectangle; the last never agreed to shifts.
+        assert_eq!(shifted, vec![true, true, false, false]);
+        assert_eq!(trip.viewer(0).rows, 1);
+        assert_eq!(trip.viewer(1).rows, 1);
+        assert_eq!(trip.viewer(2).rows, 6);
+        assert_eq!(trip.viewer(3).rows, 6);
+        trip.assert_equivalent();
+    }
+
+    #[test]
+    fn row_shift_round_trip_replay_after_consume_sends_every_row() {
+        let mut trip = one(6, 12);
+        trip.feed(&lines(0..8)).pass();
+        trip.feed("\r\nreplayed").pass();
+        assert!(trip.viewer(0).shifted);
+        // A watcher replays the consumed render; it never saw the shift.
+        trip.grid.replay_last_render();
+        trip.pass();
+        assert!(!trip.viewer(0).shifted);
+        assert_eq!(trip.viewer(0).rows, 6);
+        trip.assert_equivalent();
+    }
+
+    #[test]
+    fn native_scroll_hint_round_trip_starts_an_animation_for_the_right_pane() {
+        let mut trip = one(6, 12);
+        trip.geometry = true;
+        trip.feed(&lines(0..20)).pass();
+        trip.grid.move_viewport_up(2);
+        let chunks = trip
+            .grid
+            .render(0, 0, &Style::default())
+            .unwrap()
+            .unwrap()
+            .0;
+        let mut output = Output::default();
+        output.add_clients(&HashSet::from([CLIENT]), trip.links.clone(), None);
+        output
+            .add_character_chunks_to_client(CLIENT, chunks, None)
+            .unwrap();
+        output.set_native_geometry(
+            CLIENT,
+            GeometryRecord {
+                panes: vec![PaneRect {
+                    cols: 12,
+                    rows: 6,
+                    ..Default::default()
+                }],
+            },
+            vec![NativePaneScroll {
+                pane: yinz_terminal::panes::PaneId::Terminal(
+                    yinz_types::internal_ids::TerminalId::new(1),
+                ),
+                state: trip.grid.viewport_scroll_state(),
+            }],
+        );
+        let frames = output.serialize_native(
+            &mut trip.states,
+            &HashMap::from([(CLIENT, wide(12, 6))]),
+            &HashMap::new(),
+        );
+        let bytes = &frames[&CLIENT];
+        assert_eq!(decode(bytes).unwrap().scroll().lines_for(0), Some(2));
+        let mut animations = ScrollAnimations::default();
+        let settings = ScrollSettings {
+            enabled: true,
+            duration: Duration::from_millis(100),
+        };
+        let now = Instant::now();
+        trip.viewers[0]
+            .state
+            .apply_frame_with(bytes, |before, view| {
+                animations.note_frame(before, view, settings, 16, now)
+            })
+            .unwrap();
+        assert!(animations.is_active());
+        let held = animations.held_out(&trip.viewers[0].state);
+        assert_eq!(held.len(), 1);
     }
 }

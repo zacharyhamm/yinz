@@ -322,6 +322,44 @@ fn cursor_unfocused_hollow_optional_boolean_roundtrips() {
 }
 
 #[test]
+fn smooth_scrolling_settings_default_and_roundtrip() {
+    let default = TerminalConfig::default();
+    assert_eq!(
+        (default.smooth_scrolling, default.scroll_animation_duration),
+        (None, None)
+    );
+    assert!(default.smooth_scrolling_enabled());
+    assert_eq!(
+        default.scroll_animation_duration_ms(),
+        DEFAULT_SCROLL_ANIMATION_MS
+    );
+    assert_eq!(DEFAULT_SCROLL_ANIMATION_MS, 100);
+    let config: TerminalConfig = serde_json::from_value(
+        serde_json::json!({"smooth_scrolling": false, "scroll_animation_duration": 250}),
+    )
+    .unwrap();
+    assert!(!config.smooth_scrolling_enabled());
+    assert_eq!(config.scroll_animation_duration_ms(), 250);
+    let value = serde_json::to_value(&config).unwrap();
+    assert_eq!(value["smooth_scrolling"], false);
+    assert_eq!(value["scroll_animation_duration"], 250);
+    assert_eq!(
+        serde_json::from_value::<TerminalConfig>(value).unwrap(),
+        config
+    );
+    for bad in [
+        r#"{"smooth_scrolling":1}"#,
+        r#"{"scroll_animation_duration":-1}"#,
+        r#"{"scroll_animation_duration":"100"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<TerminalConfig>(bad).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn padding_sides_prefer_side_then_shorthand_then_zero() {
     let config = TerminalConfig::default();
     assert_eq!(config.padding_sides(), PaddingSides::default());

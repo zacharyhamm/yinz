@@ -50,6 +50,63 @@ pub struct NativeRenderState {
     viewport_links: Vec<u8>,
     size: Option<Size>,
     presentation: Option<Presentation>,
+    /// The geometry the last frame carried, after the presentation offset.
+    last_geometry: Option<GeometryRecord>,
+    /// Each pane's scrollback viewing offset as of the last frame with geometry.
+    scroll_offsets: HashMap<PaneId, TrackedScroll>,
+}
+
+/// A pane's scrollback viewing state, listed in the order of the geometry record's panes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativePaneScroll {
+    pub pane: PaneId,
+    /// Lines scrolled back into the scrollback and the epoch the count belongs to; `None`
+    /// for a pane without scrollback.
+    pub state: Option<(usize, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedScroll {
+    offset: usize,
+    epoch: u64,
+    content_cols: u16,
+    content_rows: u16,
+}
+
+/// The signed change of each pane's viewing offset since the last frame, keyed by geometry
+/// index. Tracking always moves to the current state; `suppressed` frames (baselines, changed
+/// geometry) report nothing, and so does a pane whose epoch or content size changed.
+fn scroll_hints(
+    tracked: &mut HashMap<PaneId, TrackedScroll>,
+    panes: &[PaneRect],
+    scroll: &[NativePaneScroll],
+    suppressed: bool,
+) -> ScrollRecord {
+    let mut record = ScrollRecord::default();
+    let mut seen = HashMap::with_capacity(scroll.len());
+    for (index, (rect, pane)) in panes.iter().zip(scroll).enumerate() {
+        let Some((offset, epoch)) = pane.state else {
+            continue;
+        };
+        let current = TrackedScroll {
+            offset,
+            epoch,
+            content_cols: rect.content_cols(),
+            content_rows: rect.content_rows(),
+        };
+        if let (false, Some(previous), Ok(index)) =
+            (suppressed, tracked.get(&pane.pane), u16::try_from(index))
+            && previous.epoch == current.epoch
+            && previous.content_cols == current.content_cols
+            && previous.content_rows == current.content_rows
+        {
+            let lines = offset as i64 - previous.offset as i64;
+            record.add(index, lines.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        }
+        seen.insert(pane.pane, current);
+    }
+    *tracked = seen;
+    record
 }
 
 /// A hyperlink as native viewers distinguish it: the program's explicit OSC 8 `id=`, if any,
@@ -625,8 +682,16 @@ impl NativeRenderState {
 }
 
 impl Output {
-    pub fn set_native_geometry(&mut self, client: ClientId, geometry: GeometryRecord) {
+    /// The geometry a native client's next frame carries, with each pane's scrollback viewing
+    /// state in the same order (empty when not tracked).
+    pub fn set_native_geometry(
+        &mut self,
+        client: ClientId,
+        geometry: GeometryRecord,
+        scroll: Vec<NativePaneScroll>,
+    ) {
         self.native_geometry.insert(client, geometry);
+        self.native_scroll.insert(client, scroll);
     }
 
     /// Record a screen overlay (toast, menu, palette, modal) that paints `rect` for `client`.
@@ -724,10 +789,52 @@ impl Output {
             if cleared {
                 state.viewport_links = vec![LINK_NONE; size.cols * size.rows];
             }
+            // The clear decision is final: a frame that clears is a baseline and never shifts.
+            let shifts = if cleared || state.agreement.features & caps::SHIFTS == 0 {
+                Vec::new()
+            } else {
+                accepted_row_shifts(
+                    &chunks,
+                    (builder.cols() as usize, builder.rows() as usize),
+                    (dx, dy),
+                    |shift| {
+                        self.static_overlay_covers(
+                            *client,
+                            CellRect {
+                                x: shift.x,
+                                y: shift.top,
+                                cols: shift.width,
+                                rows: shift.height,
+                            },
+                        )
+                    },
+                )
+            };
+            if !shifts.is_empty() {
+                let entries: Vec<ShiftEntry> = shifts
+                    .iter()
+                    .map(|shift| ShiftEntry {
+                        x: (shift.x + dx) as u16,
+                        y: (shift.top + dy) as u16,
+                        cols: shift.width as u16,
+                        rows: shift.height as u16,
+                        lines: shift.lines as u16,
+                    })
+                    .collect();
+                // The client moves each cell's link ID with it; so does the shadow, before
+                // written cells are released, so a moved ID stays pinned.
+                for entry in &entries {
+                    entry.apply_links(&mut state.viewport_links, size.cols);
+                }
+                builder.push_shifts(&ShiftRecord { entries });
+            }
             let layouts: Vec<Option<NativeLayout<'_>>> = chunks
                 .iter()
                 .map(|chunk| {
-                    (chunk.x + dx < size.cols && chunk.y + dy < size.rows)
+                    let moved = chunk
+                        .row_shift
+                        .is_some_and(|shift| shift.moved && shifts.contains(&shift.rect()));
+                    (!moved && chunk.x + dx < size.cols && chunk.y + dy < size.rows)
                         .then(|| native_layout(chunk, size.cols, dx))
                 })
                 .collect();
@@ -883,12 +990,33 @@ impl Output {
                 .remove(client)
                 .filter(|_| state.agreement.features & caps::GEOMETRY != 0)
             {
+                // Scroll hints index the panes, which come before the popups.
+                let pane_count = geometry.panes.len();
                 geometry.panes.extend(popups);
                 for pane in &mut geometry.panes {
                     pane.x = pane.x.saturating_add(dx.min(u16::MAX as usize) as u16);
                     pane.y = pane.y.saturating_add(dy.min(u16::MAX as usize) as u16);
                 }
                 builder.push_geometry(&geometry);
+                let scroll = self.native_scroll.remove(client).unwrap_or_default();
+                if scroll.len() == pane_count {
+                    // Hints index the geometry, so they mean nothing to a client whose geometry
+                    // (popups included, as the reader compares it) just changed or whose cells
+                    // were reset.
+                    let suppressed = cleared
+                        || state.agreement.features & caps::SCROLL == 0
+                        || state.last_geometry.as_ref() != Some(&geometry);
+                    let record = scroll_hints(
+                        &mut state.scroll_offsets,
+                        &geometry.panes[..pane_count],
+                        &scroll,
+                        suppressed,
+                    );
+                    if !record.is_empty() {
+                        builder.push_scroll(&record);
+                    }
+                }
+                state.last_geometry = Some(geometry);
             }
             let mut cursor = state.cursor;
             cursor.x = cursor.x.saturating_add(dx.min(u16::MAX as usize) as u16);
@@ -973,6 +1101,101 @@ impl Output {
         }
         frames
     }
+}
+
+/// A chunk's (row, first column, end column) in chunk space.
+type RowSpan = (usize, usize, usize);
+
+/// Moves the IDs in a row-major link shadow the way `ShiftEntry::apply` moves the cells.
+pub(super) trait ShiftLinks {
+    fn apply_links(&self, shadow: &mut [u8], cols: usize);
+}
+
+impl ShiftLinks for ShiftEntry {
+    fn apply_links(&self, shadow: &mut [u8], cols: usize) {
+        if cols == 0 || !self.fits(cols, shadow.len() / cols) {
+            return;
+        }
+        let (x, y) = (self.x as usize, self.y as usize);
+        let (width, height, lines) = (self.cols as usize, self.rows as usize, self.lines as usize);
+        for row in y..y + height {
+            let target = row * cols + x;
+            if row + lines < y + height {
+                let source = (row + lines) * cols + x;
+                shadow.copy_within(source..source + width, target);
+            } else {
+                shadow[target..target + width].fill(LINK_NONE);
+            }
+        }
+    }
+}
+
+/// The row shifts this recipient can apply, as chunk-space rectangles (`moved` cleared). A
+/// shift is kept only when its rectangle, moved by the presentation offset, fits the recipient
+/// grid of `cols` x `rows`; when for every one of its rows the chunks that carry it cover its
+/// whole width, so nothing cut into it (a floating or overlay pane, a translucent layer); and
+/// when `covered` reports no static overlay over it. Overlay rectangles and shift rectangles
+/// are both compared in session coordinates, before the offset.
+fn accepted_row_shifts(
+    chunks: &[CharacterChunk],
+    (cols, rows): (usize, usize),
+    (dx, dy): (usize, usize),
+    covered: impl Fn(&RowShift) -> bool,
+) -> Vec<RowShift> {
+    let mut candidates: Vec<(RowShift, Vec<RowSpan>)> = Vec::new();
+    for chunk in chunks {
+        let Some(shift) = chunk.row_shift.map(|shift| shift.rect()) else {
+            continue;
+        };
+        let span = (chunk.y, chunk.x, chunk.x + chunk.width());
+        match candidates.iter_mut().find(|(rect, _)| *rect == shift) {
+            Some((_, spans)) => spans.push(span),
+            None => candidates.push((shift, vec![span])),
+        }
+    }
+    let mut accepted: Vec<RowShift> = Vec::new();
+    for (shift, mut spans) in candidates {
+        let fits = shift.width > 0
+            && shift.lines > 0
+            && shift.lines < shift.height
+            && shift.x + dx + shift.width <= cols
+            && shift.top + dy + shift.height <= rows;
+        if !fits || covered(&shift) || !spans_cover(&shift, &mut spans) {
+            continue;
+        }
+        let overlaps = |other: &RowShift| {
+            other.x < shift.x + shift.width
+                && shift.x < other.x + other.width
+                && other.top < shift.top + shift.height
+                && shift.top < other.top + other.height
+        };
+        // Overlapping shifts would depend on their order; neither is needed for correctness.
+        if accepted.iter().any(overlaps) {
+            continue;
+        }
+        accepted.push(shift);
+    }
+    accepted
+}
+
+/// Whether the (row, start, end) spans cover every column of every row of the shift.
+fn spans_cover(shift: &RowShift, spans: &mut [RowSpan]) -> bool {
+    spans.sort_unstable();
+    let mut spans = spans.iter().peekable();
+    for row in shift.top..shift.top + shift.height {
+        let mut reach = shift.x;
+        while spans.next_if(|(y, _, _)| *y < row).is_some() {}
+        while let Some(&(_, start, end)) = spans.next_if(|(y, _, _)| *y == row) {
+            if start > reach {
+                return false;
+            }
+            reach = reach.max(end);
+        }
+        if reach < shift.x + shift.width {
+            return false;
+        }
+    }
+    true
 }
 
 // Gutters use explicit cells because native clients do not interpret ANSI erases.

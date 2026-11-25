@@ -17,8 +17,11 @@ pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
 /// and optional on acceptance so a reader still accepts an older server's agreement.
 pub const CHUNKED: u32 = 4;
-const PRODUCED: u32 = GEOMETRY | LINKS | KITTY | SIXEL;
-const READABLE: u32 = PRODUCED | SHIFTS;
+/// What a server selected before row shifts and scroll metadata were produced. The legacy
+/// boolean profile and older shipped readers reject scroll records, so they keep this set.
+const LEGACY: u32 = GEOMETRY | LINKS | KITTY | SIXEL;
+const PRODUCED: u32 = LEGACY | SHIFTS | SCROLL;
+const READABLE: u32 = PRODUCED;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {
@@ -57,11 +60,12 @@ pub struct Agreement {
 }
 
 impl Default for Agreement {
-    // The shipped boolean client expects all implemented sections, and cannot prove a shared root.
+    // The shipped boolean client expects the sections implemented before shifts and scroll
+    // metadata, and cannot prove a shared root. It rejects scroll records, so it never gets them.
     fn default() -> Self {
         Self {
             version: crate::structured_render::WIRE_VERSION.into(),
-            features: PRODUCED,
+            features: LEGACY,
             media: INLINE,
             proof_response: Vec::new(),
         }

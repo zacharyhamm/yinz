@@ -250,15 +250,32 @@ impl LocalSelection {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_frame(
         &mut self,
         state: &mut crate::emulation::terminal::TerminalState,
         frame: &[u8],
     ) -> Result<crate::emulation::terminal::FrameApplied, crate::emulation::terminal::FrameError>
     {
+        self.apply_frame_observed(state, frame, |_, _| {})
+    }
+
+    /// [`Self::apply_frame`], also showing `observe` the state before the frame and the frame
+    /// itself once it passed validation, as the scroll animations need.
+    pub(crate) fn apply_frame_observed(
+        &mut self,
+        state: &mut crate::emulation::terminal::TerminalState,
+        frame: &[u8],
+        observe: impl FnOnce(
+            &crate::emulation::terminal::TerminalState,
+            &yinz_types::structured_render::FrameView<'_>,
+        ),
+    ) -> Result<crate::emulation::terminal::FrameApplied, crate::emulation::terminal::FrameError>
+    {
         let old_size = state.size();
         let mut candidate = None;
         let applied = state.apply_frame_with(frame, |old, view| {
+            observe(old, view);
             let header = view.header();
             if (header.rows as usize, header.cols as usize) != (old_size.rows, old_size.cols)
                 && self.captured.is_none()

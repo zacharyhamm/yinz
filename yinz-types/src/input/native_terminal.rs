@@ -108,9 +108,23 @@ pub struct TerminalConfig {
     /// not blink. Unset means true, see
     /// [`TerminalConfig::cursor_unfocused_hollow_enabled`].
     pub cursor_unfocused_hollow: Option<bool>,
+    /// Whether a scrollback scroll the session reports animates; unset means true, see
+    /// [`TerminalConfig::smooth_scrolling_enabled`].
+    pub smooth_scrolling: Option<bool>,
+    /// How long a scroll animation runs, in milliseconds; KDL accepts
+    /// [`MIN_SCROLL_ANIMATION_MS`]`..=`[`MAX_SCROLL_ANIMATION_MS`]. Unset means
+    /// [`DEFAULT_SCROLL_ANIMATION_MS`], see [`TerminalConfig::scroll_animation_duration_ms`].
+    pub scroll_animation_duration: Option<u16>,
     pub open_links: Option<bool>,
     pub middle_click_paste: Option<bool>,
 }
+
+/// The scroll animation length when `scroll_animation_duration` is unset.
+pub const DEFAULT_SCROLL_ANIMATION_MS: u16 = 100;
+/// Shortest accepted `scroll_animation_duration`.
+pub const MIN_SCROLL_ANIMATION_MS: u16 = 1;
+/// Longest accepted `scroll_animation_duration`.
+pub const MAX_SCROLL_ANIMATION_MS: u16 = 1000;
 
 /// Smallest accepted `minimum_contrast`; it leaves every colour unchanged.
 pub const MIN_CONTRAST: f32 = 1.0;
@@ -162,6 +176,18 @@ impl TerminalConfig {
     /// Whether an unfocused window draws a hollow cursor; unset means true.
     pub fn cursor_unfocused_hollow_enabled(&self) -> bool {
         self.cursor_unfocused_hollow.unwrap_or(true)
+    }
+
+    /// Whether reported scrollback scrolls animate; unset means true.
+    pub fn smooth_scrolling_enabled(&self) -> bool {
+        self.smooth_scrolling.unwrap_or(true)
+    }
+
+    /// The scroll animation length in milliseconds; unset means
+    /// [`DEFAULT_SCROLL_ANIMATION_MS`].
+    pub fn scroll_animation_duration_ms(&self) -> u16 {
+        self.scroll_animation_duration
+            .unwrap_or(DEFAULT_SCROLL_ANIMATION_MS)
     }
 
     /// The effective window opacity; unset means 1.0 (opaque).

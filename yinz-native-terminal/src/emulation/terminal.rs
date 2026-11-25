@@ -367,7 +367,8 @@ impl TerminalState {
                 return Err(invalid("invalid or unnegotiated row shift"));
             }
             let geometry = view.geometry();
-            if view.has_scroll_record()
+            // Scroll records carry no cells; the window's animation consumer reads them.
+            if view.has_scroll_record() && features & caps::SCROLL == 0
                 || geometry.is_some() && features & caps::GEOMETRY == 0
                 || features & caps::LINKS == 0
                     && (!view.links().entries.is_empty()

@@ -135,6 +135,7 @@ Commands:
                                     values already match. Changing effective native terminal
                                     cell_width, line_height, baseline_offset, underline_offset,
                                     underline_thickness, cursor_trail, cursor_unfocused_hollow,
+                                    smooth_scrolling, scroll_animation_duration,
                                     ligatures/font_ligatures, font_features, padding (padding,
                                     padding_top, padding_right, padding_bottom, padding_left),
                                     padding_balance, padding_color, minimum_contrast, opacity,

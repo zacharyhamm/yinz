@@ -535,6 +535,11 @@ pub trait Pane: TiledGridPane {
         None
     }
     fn restore_rendered_lines(&mut self, _rendered: yinz_terminal::output::RenderedLines) {}
+    /// How far the pane's view is scrolled back into its scrollback, with the epoch the offset
+    /// belongs to. Native viewers animate a change between two offsets of one epoch.
+    fn viewport_scroll_state(&self) -> Option<(usize, u64)> {
+        None
+    }
     /// Replay one client's frame without dirtying its contents.
     fn invalidate_frame(&mut self, client_id: ClientId);
     /// Layout intent survives presentation changes such as a collapsed tab bar.

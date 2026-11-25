@@ -268,7 +268,10 @@ fn exchange(
     };
     assert_eq!(offer.proof.is_some(), shared);
     assert_eq!(offer.media & caps::SHARED != 0, shared);
-    assert_eq!(offer.features & caps::SCROLL, 0);
+    assert_eq!(
+        offer.features & (caps::SHIFTS | caps::SCROLL),
+        caps::SHIFTS | caps::SCROLL
+    );
     write_packet(server, &request);
     let mut state = TerminalState::new(40, 120);
     let mut selected = false;
