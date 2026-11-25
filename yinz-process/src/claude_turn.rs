@@ -612,9 +612,10 @@ fn agent_ancestor(kind: &str) -> Option<(u32, u64)> {
     }
     None
 }
-pub fn run() -> Result<()> {
-    let mut observation: Observation =
-        serde_json::from_reader(std::io::stdin()).context("read turn observation")?;
+/// Run a detached observer from the observation on stdin. `fallback_paths` resolves this
+/// process's own directories, used only for an observation that carries no paths.
+pub fn run(fallback_paths: impl FnOnce() -> Result<yinz_runtime::RuntimePaths>) -> Result<()> {
+    let mut observation = read_observation(std::io::stdin(), fallback_paths)?;
     if observation.permissions {
         return permissions::run(&observation);
     }
@@ -663,6 +664,30 @@ pub fn run() -> Result<()> {
         &observation.hook,
         &observation.paths,
     )
+}
+
+/// Read an observation, filling in `paths` when it has none.
+///
+/// Outside Linux the observer runs whatever binary is installed at the reporter's path, so a
+/// reporter from a build before observations carried paths can hand its observation to a newer
+/// observer. Such a reporter's observer resolved its directories from the environment it
+/// inherited, so the fallback resolves them the same way.
+fn read_observation(
+    reader: impl Read,
+    fallback_paths: impl FnOnce() -> Result<yinz_runtime::RuntimePaths>,
+) -> Result<Observation> {
+    let mut observation: Value =
+        serde_json::from_reader(reader).context("read turn observation")?;
+    if let Some(fields) = observation.as_object_mut()
+        && !fields.contains_key("paths")
+    {
+        let paths = ObserverPaths::new(&fallback_paths().context("resolve observer paths")?);
+        fields.insert(
+            "paths".into(),
+            serde_json::to_value(paths).context("encode observer paths")?,
+        );
+    }
+    serde_json::from_value(observation).context("decode turn observation")
 }
 
 fn conversation_marker(kind: &str, hook: &HookEvent) -> String {

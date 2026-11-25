@@ -131,7 +131,7 @@ fn main() {
         std::process::exit(1);
     }
     if std::env::args().nth(1).as_deref() == Some(yinz_process::claude_turn::OBSERVER_FLAG) {
-        if yinz_process::claude_turn::run().is_err() {
+        if yinz_process::claude_turn::run(yinz_runtime::RuntimePaths::from_process).is_err() {
             std::process::exit(1);
         }
         return;

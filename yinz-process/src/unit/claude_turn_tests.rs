@@ -2356,6 +2356,38 @@ fn restored_claude_poll_loads_only_the_observed_process() {
     assert!(restored_observation(u32::MAX).is_none());
 }
 
+#[test]
+fn observation_without_paths_takes_the_observer_processes_own_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let resolved =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
+    let mut sent = serde_json::to_value(observation(Path::new("transcript"), None)).unwrap();
+    sent.as_object_mut().unwrap().remove("paths");
+
+    let received = read_observation(sent.to_string().as_bytes(), || Ok(resolved.clone())).unwrap();
+
+    assert_eq!(received.paths.tmp_dir, resolved.tmp_dir());
+    assert_eq!(received.paths.log_dir, resolved.log_dir());
+    assert_eq!(received.paths.log_file, resolved.log_file());
+    assert_eq!(received.hook.session_id, "conversation");
+}
+
+#[test]
+fn observation_with_paths_keeps_the_reporters_paths() {
+    let sent = serde_json::to_string(&observation(Path::new("transcript"), None)).unwrap();
+
+    let received = read_observation(sent.as_bytes(), || {
+        Err(anyhow!(
+            "an observation with paths must not resolve its own"
+        ))
+    })
+    .unwrap();
+
+    assert_eq!(received.paths.tmp_dir, test_paths().tmp_dir);
+    assert_eq!(received.paths.log_file, test_paths().log_file);
+}
+
 pub(crate) fn test_paths() -> ObserverPaths {
     let tmp = std::env::temp_dir();
     ObserverPaths {
