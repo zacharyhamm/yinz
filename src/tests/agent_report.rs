@@ -94,6 +94,18 @@ fn agent_command(dir: &std::path::Path, args: &[&str]) -> Command {
     command
 }
 
+/// The directories a reporter running with `dir` as its socket and temp root hands its
+/// detached turn observer: the observer resolves no paths of its own.
+fn observer_paths(dir: &std::path::Path) -> serde_json::Value {
+    let inputs = yinz_runtime::PathInputs {
+        socket_dir: Some(dir.to_path_buf()),
+        temp_dir: dir.to_path_buf(),
+        ..yinz_runtime::PathInputs::for_root(dir)
+    };
+    let paths = yinz_runtime::RuntimePaths::resolve(&inputs).unwrap();
+    serde_json::to_value(yinz_process::claude_turn::ObserverPaths::new(&paths)).unwrap()
+}
+
 fn write_event(child: &mut Child, json: &str) {
     child
         .stdin
@@ -853,7 +865,8 @@ fn claude_observer_delivers_confirmation_after_its_binary_is_replaced() {
             "route":{"Local":{"session":"report-test","pane":"terminal_7"}},
             // Missing process evidence makes the observer immediately send an
             // unavailable confirmation; its delivery must still survive install.
-            "process":null
+            "process":null,
+            "paths":observer_paths(dir.path())
         })
         .to_string(),
     );
@@ -1344,7 +1357,8 @@ fn claude_observer_preserves_native_acquisition_until_acknowledged() {
     .unwrap();
     std::fs::write(&observation,serde_json::json!({"kind":"claude","hook":{"hook_event_name":"UserPromptSubmit","session_id":"conversation",
         "prompt_id":"notice","transcript_path":transcript,"_yinz_claude_notifications":{"source":source}},
-        "route":{"Local":{"session":"report-test","pane":"terminal_7"}},"process":[source.pid,source.started]}).to_string()).unwrap();
+        "route":{"Local":{"session":"report-test","pane":"terminal_7"}},"process":[source.pid,source.started],
+        "paths":observer_paths(dir.path())}).to_string()).unwrap();
     receiver
         .get_sender::<ServerToClientMsg>()
         .unwrap()
@@ -1663,7 +1677,8 @@ fn issue85_observer_ack_loss(interrupted: bool) {
             "hook":{"hook_event_name":"UserPromptSubmit","session_id":"conversation",
                 "prompt_id":"prompt","transcript_path":transcript},
             "process":[std::process::id(),started],
-            "route":{"Local":{"session":"report-test","pane":"terminal_7"}}
+            "route":{"Local":{"session":"report-test","pane":"terminal_7"}},
+            "paths":observer_paths(dir.path())
         })
         .to_string(),
     );
