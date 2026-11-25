@@ -216,6 +216,7 @@ pub(crate) fn run_cli(
     paths: &yinz_runtime::RuntimePaths,
     args: &TerminalArgs,
     opts: &CliArgs,
+    finish: impl FnOnce(Result<Ended>) -> Result<()>,
 ) -> Result<()> {
     match route(args, opts) {
         Launch::Managed(host) => finish(run(paths, args.clone(), opts.clone(), host.into())),

@@ -153,3 +153,10 @@ mod remote_tests;
 pub use window::live_forward::ForwardedWindow;
 #[cfg(feature = "attachment-test-support")]
 pub use window::live_window::exercise_live_switch;
+
+#[cfg(any(test, feature = "attachment-test-support"))]
+#[path = "unit/local_entry.rs"]
+mod local_entry_test;
+
+#[cfg(feature = "attachment-test-support")]
+pub use local_entry_test::exercise_cli_window_entry;

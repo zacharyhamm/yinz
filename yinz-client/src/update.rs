@@ -227,6 +227,16 @@ impl Updates {
         request: ParticipantRequest,
         replay: Replay,
     ) -> Result<&mut Job> {
+        // ANSI admission historically prunes before it collects a finished worker.
+        // Keep that worker's token replayable across this admission.
+        if replay == Replay::Evictable && self.jobs.len() >= MAX_REQUESTS {
+            self.jobs
+                .retain(|_, job| job.replay != Replay::Evictable || job.result.is_none());
+            anyhow::ensure!(
+                self.jobs.len() < MAX_REQUESTS,
+                "too many client update requests; reconnect before retrying"
+            );
+        }
         self.settle_previous()?;
         let at_capacity = self.jobs.len() >= MAX_REQUESTS;
         if at_capacity {

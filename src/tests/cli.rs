@@ -350,3 +350,19 @@ fn cli_web_status_ports_and_generated_completion() {
         assert!(text.contains("https-port"));
     }
 }
+
+#[cfg(feature = "native-terminal")]
+#[test]
+fn terminal_command_selects_the_update_capable_graphical_entry() {
+    let opts = try_parse_cli(["yinz", "terminal", "example"]).unwrap();
+    let Some(Command::Terminal(args)) = &opts.command else {
+        panic!("expected a terminal command");
+    };
+    yinz_native_terminal::exercise_cli_window_entry(|| {
+        crate::native_remote::run_cli(&yinz_runtime::RuntimePaths::from_process().unwrap(), args, &opts, |result| {
+            assert_eq!(result?, yinz_native_terminal::Ended::Normally);
+            Ok(())
+        })
+    })
+    .unwrap();
+}

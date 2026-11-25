@@ -727,6 +727,13 @@ pub fn run(
     } else {
         Host::Embedding
     };
+    #[cfg(any(test, feature = "attachment-test-support"))]
+    if let Some(observer) = crate::local_entry_test::OBSERVER.take() {
+        observer
+            .send(host)
+            .map_err(|_| anyhow!("local window observer dropped"))?;
+        return Ok(());
+    }
     use std::io::IsTerminal;
     let show_errors = shows_startup_errors(&args, std::io::stderr().is_terminal());
     let Startup {

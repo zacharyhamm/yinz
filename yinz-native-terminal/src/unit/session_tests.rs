@@ -1150,6 +1150,7 @@ fn native_update_advertisement_stays_disabled_for_all_graphical_openings() {
     assert!(!forwarded.supports_in_place_update && !forwarded.supports_source_update);
     for new in [false, true] {
         let opening = yinz_client::native_first_message(
+            &crate::testing::paths(),
             &Default::default(),
             &Default::default(),
             &Default::default(),

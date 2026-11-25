@@ -282,6 +282,38 @@ fn lost_helper_acknowledgement_is_settled_before_later_rollback() {
 }
 
 #[test]
+fn ansi_admission_at_capacity_retains_the_last_unpolled_result() {
+    let mut updates = Updates::new(None);
+    updates.executable = Ok("/usr/bin/true".into());
+    let request = ParticipantRequest::Status {
+        operation: "op".into(),
+    };
+    for index in 1..MAX_REQUESTS {
+        let token = index.to_string();
+        finished(&mut updates, &token, request.clone());
+        poll(&mut updates, &token).unwrap();
+    }
+    finished(&mut updates, "unpolled", request.clone());
+    let launches = Updates::test_counts().1;
+    assert_eq!(
+        updates
+            .handle("next", ClientRequest::Participant(request.clone()))
+            .unwrap(),
+        ClientReply::Pending
+    );
+    let expected = ClientReply::Participant(serde_json::json!({"phase": "published"}));
+    assert_eq!(poll(&mut updates, "unpolled").unwrap(), expected);
+    assert_eq!(
+        updates
+            .handle("unpolled", ClientRequest::Participant(request))
+            .unwrap(),
+        expected
+    );
+    assert_eq!(updates.jobs.len(), 2);
+    assert_eq!(Updates::test_counts().1, launches + 1);
+}
+
+#[test]
 fn acknowledged_failure_does_not_block_a_later_successfully_published_operation() {
     let mut updates = Updates::new(None);
     let executable = std::fs::canonicalize("/usr/bin/true").unwrap();

@@ -390,7 +390,7 @@ fn main() {
     configure_logger(paths);
     if let Some(Command::Terminal(args)) = &opts.command {
         #[cfg(feature = "native-terminal")]
-        let result = native_remote::run_cli(paths, args, &opts);
+        let result = native_remote::run_cli(paths, args, &opts, |result| native_remote::finish(result));
         #[cfg(not(feature = "native-terminal"))]
         let result: anyhow::Result<()> = {
             let _ = args;

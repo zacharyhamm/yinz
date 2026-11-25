@@ -99,6 +99,20 @@ impl Peer {
     }
 }
 
+fn cli_window(paths: Arc<yinz_runtime::RuntimePaths>, args: TerminalArgs, opts: CliArgs) -> Result<()> {
+    crate::run_graphical_cli(paths, args, opts, crate::RemoteExit {
+        publish: |_| panic!("unexpected signal"),
+        terminate: |_| panic!("unexpected exit"),
+    })
+}
+
+fn open_local(opts: CliArgs, entry: fn(Arc<yinz_runtime::RuntimePaths>, TerminalArgs, CliArgs) -> Result<()>) -> (App, Peer) {
+    let host =
+        crate::local_entry_test::capture_host(|| entry(crate::testing::paths(), TerminalArgs::default(), opts.clone()))
+            .unwrap();
+    open(opts, host, session::Endpoint::Local)
+}
+
 fn open(opts: CliArgs, host: Host, endpoint: session::Endpoint) -> (App, Peer) {
     let mut app = switch_app(opts);
     let (local, remote) = UnixStream::pair().unwrap();
@@ -234,7 +248,7 @@ fi
 printf '{"Ok":"%s"}\n' "$phase"
 "#,
         );
-        let (mut app, peer) = open(CliArgs::default(), Host::YinzCli, session::Endpoint::Local);
+        let (mut app, peer) = open_local(CliArgs::default(), cli_window);
         app.updates.as_mut().unwrap().set_test_executable(path);
         (helper, app, peer)
     }
@@ -319,17 +333,22 @@ fn native_update_route_verbs_errors_and_connection_tokens() {
 
 #[test]
 fn native_update_route_forwarded_and_embedded_windows_decline_before_dispatch() {
-    for (endpoint, host) in [
-        (
-            session::Endpoint::Forwarded(Some("label".into())),
-            Host::YinzCli,
-        ),
-        (session::Endpoint::Forwarded(None), Host::Embedding),
-        (session::Endpoint::Local, Host::Embedding),
+    for endpoint in [
+        session::Endpoint::Forwarded(Some("label".into())),
+        session::Endpoint::Forwarded(None),
+        session::Endpoint::Local,
     ] {
         let local = matches!(endpoint, session::Endpoint::Local);
         let before = Updates::test_counts();
-        let (mut app, mut peer) = open(CliArgs::default(), host, endpoint);
+        let (mut app, mut peer) = match endpoint {
+            session::Endpoint::Local => open_local(CliArgs::default(), crate::run),
+            session::Endpoint::Forwarded(Some(_)) => {
+                open(CliArgs::default(), Host::YinzCli, endpoint)
+            },
+            session::Endpoint::Forwarded(None) => {
+                open(CliArgs::default(), Host::Embedding, endpoint)
+            },
+        };
         app.connection_geometry.received_frame = false;
         let disabled = |outcome: Outcome| {
             assert_eq!(
@@ -405,15 +424,10 @@ fn pressure(failure: bool) {
     let mut peer = stage(&mut app);
     for i in 0..67 {
         let token = format!("peer-{i}");
-        until("peer admission", || {
-            match peer.request(&mut app, &token, ClientRequest::Participant(status())) {
-                Err(error) if error.contains("still running") => None,
-                result => {
-                    assert_eq!(result, Ok(ClientReply::Pending));
-                    Some(())
-                },
-            }
-        });
+        assert_eq!(
+            admit_after_settlement(&mut app, &mut peer, &token),
+            Ok(ClientReply::Pending)
+        );
         assert_eq!(peer.complete(&mut app, &token), value("status"));
         if i == 1 {
             let result = if failure {
@@ -451,6 +465,65 @@ fn pressure(failure: bool) {
         1
     );
     assert_eq!(helper.launches().lines().count(), 130);
+}
+
+// Distinct requests collect each preceding worker without delivering its result to its owner.
+fn admit_after_settlement(app: &mut App, peer: &mut Peer, token: &str) -> Outcome {
+    until("previous worker to settle", || {
+        let result = peer.request(app, token, ClientRequest::Participant(status()));
+        match result {
+            Err(error) if error.contains("still running") => None,
+            result => Some(result),
+        }
+    })
+}
+
+#[test]
+fn native_update_route_switch_reclaims_only_the_departed_owners_capacity() {
+    let (_helper, mut app, mut source) = Helper::new();
+    for i in 0..63 {
+        assert_eq!(
+            admit_after_settlement(&mut app, &mut source, &format!("source-{i}")),
+            Ok(ClientReply::Pending)
+        );
+    }
+
+    // Each staged owner takes the only free slot. Keep the source results unobserved
+    // across attempts so each discarded destination must release its own slot.
+    let mut fill_last_slot = |app: &mut App| {
+        let mut dest = stage(app);
+        assert_eq!(
+            admit_after_settlement(app, &mut dest, "destination"),
+            Ok(ClientReply::Pending)
+        );
+        assert!(admit_after_settlement(app, &mut source, "overflow")
+            .unwrap_err()
+            .contains("too many"));
+        dest
+    };
+
+    let _cancelled = fill_last_slot(&mut app);
+    cancel(&mut app);
+    let _timed_out = fill_last_slot(&mut app);
+    let pending = app.pending_switch.as_ref().unwrap();
+    app.receive_switch(pending.id, pending.deadline).unwrap();
+    assert!(app.pending_switch.is_none());
+
+    let mut failed = fill_last_slot(&mut app);
+    let (id, events) = failed.staged.take().unwrap();
+    drop(failed);
+    events.send(destination_frame()).unwrap();
+    app.receive_switch(id, Instant::now()).unwrap();
+    assert!(app.pending_switch.is_none());
+    assert_eq!(app.connection_id, 0);
+
+    let mut dest = fill_last_slot(&mut app);
+    dest.promote(&mut app);
+    // Admission precedes delivery of the destination result. Only releasing
+    // the departed source can make room, and the destination must still replay.
+    dest.start(&mut app, "after-promotion", status());
+    assert_eq!(dest.complete(&mut app, "destination"), value("status"));
+    assert_eq!(dest.complete(&mut app, "after-promotion"), value("status"));
 }
 
 #[test]
@@ -630,10 +703,10 @@ fn native_update_inventory_reports_running_image_and_selected_installation() {
         assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
         return;
     };
-    let default_dir = yinz_runtime::home::xdg_data_dir();
+    let default_dir = crate::testing::paths().xdg_data_dir().to_owned();
     assert!(default_dir.starts_with(&root));
     fs::create_dir_all(&default_dir).unwrap();
-    assert_eq!(yinz_runtime::home::get_default_data_dir(), default_dir);
+    assert_eq!(crate::testing::paths().data_dir(), default_dir);
     let selected = root.join("explicit");
     assert_ne!(selected, default_dir);
     let executable = Path::new(
@@ -650,7 +723,7 @@ fn native_update_inventory_reports_running_image_and_selected_installation() {
         data_dir: Some(selected.clone()),
         ..Default::default()
     };
-    let (mut app, mut peer) = open(opts, Host::YinzCli, session::Endpoint::Local);
+    let (mut app, mut peer) = open_local(opts, cli_window);
     app.updates
         .as_mut()
         .unwrap()
