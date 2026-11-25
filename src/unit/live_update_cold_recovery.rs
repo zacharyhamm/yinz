@@ -246,7 +246,12 @@ fn recover_retired_source_update(automatic: bool, fail_cleanup: bool) {
         .as_mut()
         .unwrap()
         .server_pid = std::process::id();
-    assert!(finish_retired(&mut store, None).is_err());
+    assert!(finish_retired(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        &mut store,
+        None
+    )
+    .is_err());
     assert_eq!(
         Transaction::open(&binary, &data, &operation)
             .unwrap()
@@ -263,16 +268,31 @@ fn recover_retired_source_update(automatic: bool, fail_cleanup: bool) {
     drop(store);
     fs::remove_dir(&runtime).unwrap();
     if fail_cleanup {
-        let error = crate::live_update::recover_operation(&data, &operation).unwrap_err();
+        let error = crate::live_update::recover_operation(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
+            &data,
+            &operation,
+        )
+        .unwrap_err();
         assert!(format!("{error:#}").contains("clean committed source build artifacts"));
         let journal: Journal = serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
         assert_ne!(journal.phase, Phase::Complete);
         fs::remove_file(&artifacts).unwrap();
     }
     if automatic {
-        update::transaction::recover_standalone(&binary, &data).unwrap();
+        update::transaction::recover_standalone(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
+            &binary,
+            &data,
+        )
+        .unwrap();
     } else {
-        crate::live_update::recover_operation(&data, &operation).unwrap();
+        crate::live_update::recover_operation(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
+            &data,
+            &operation,
+        )
+        .unwrap();
     }
     assert!(runtime.is_dir());
     assert!(!checkout.exists());

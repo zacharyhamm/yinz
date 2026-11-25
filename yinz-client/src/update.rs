@@ -406,7 +406,10 @@ impl Restart {
 }
 
 /// Entry point for the hidden resume command. Only private, regular, same-user files are read.
-pub fn resume_client(path: &Path) -> Result<i32> {
+pub fn resume_client(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
+    path: &Path,
+) -> Result<i32> {
     use std::os::unix::fs::OpenOptionsExt;
     anyhow::ensure!(
         path.file_name()
@@ -428,16 +431,21 @@ pub fn resume_client(path: &Path) -> Result<i32> {
     let resume: Resume = serde_json::from_slice(&read_bounded(file, MAX_RESUME_BYTES)?)
         .context("decode client resume state")?;
     std::fs::remove_file(path).context("remove consumed client resume state")?;
-    run_resume(resume, true)
+    run_resume(paths, resume, true)
 }
 
-pub(crate) fn run_resume(resume: Resume, replaced: bool) -> Result<i32> {
+pub(crate) fn run_resume(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
+    resume: Resume,
+    replaced: bool,
+) -> Result<i32> {
     let os =
         crate::os_input_output::get_client_os_input().context("open resumed client terminal")?;
-    run_resume_with_os(resume, replaced, Box::new(os))
+    run_resume_with_os(paths, resume, replaced, Box::new(os))
 }
 
 pub(crate) fn run_resume_with_os(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     mut resume: Resume,
     replaced: bool,
     os: Box<dyn crate::os_input_output::ClientOsApi>,
@@ -456,6 +464,7 @@ pub(crate) fn run_resume_with_os(
         let cancellation = crate::remote_sessions::StartupCancellation::new()?;
         // Updating must only reattach: an absent endpoint must never resurrect commands.
         let forward = crate::remote_sessions::connect(
+            paths.socket_dir(),
             host,
             name.as_str(),
             false,
@@ -476,7 +485,7 @@ pub(crate) fn run_resume_with_os(
     } else {
         anyhow::ensure!(
             matches!(
-                yinz_session::sessions::session_status(&name)
+                yinz_session::sessions::session_status(&paths, &name)
                     .map_err(std::io::Error::from)
                     .context("probe migrated session")?,
                 yinz_ipc::probe::SessionProbe::Alive
@@ -490,6 +499,7 @@ pub(crate) fn run_resume_with_os(
     };
     loop {
         let outcome = crate::start_client(
+            paths.clone(),
             os.clone(),
             resume.cli_args.clone(),
             resume.config.clone(),
@@ -509,6 +519,7 @@ pub(crate) fn run_resume_with_os(
         };
         // Subsequent user-requested session switches retain their ordinary create behavior.
         let next = crate::session_switch::legacy_reconnect(
+            &paths,
             target.clone(),
             resume.remote_host.clone(),
             &resume.options,

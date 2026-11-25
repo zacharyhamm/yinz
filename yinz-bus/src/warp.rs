@@ -19,6 +19,7 @@
 //! path writes them to a CLI client and the plugin path returns them to Steel. The failure
 //! strings already carry recovery instructions.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 use yinz_types::internal_ids::SessionName;
 use yinz_types::internal_ids::TabId;
@@ -239,20 +240,25 @@ pub struct AdoptedPaneFinish {
 /// Returns the live connection, so the warp itself can reuse it. Reconnecting
 /// afterwards would reopen exactly the window this is checking for.
 fn connect_to_session(
+    sockets: &Path,
     session_name: &SessionName,
     reply_timeout: Duration,
 ) -> Result<IpcSenderWithContext<ClientToServerMsg>> {
-    use {yinz_ipc::consts::ipc_connect, yinz_runtime::consts::YINZ_SOCK_DIR};
+    use yinz_ipc::consts::ipc_connect;
 
-    let path = YINZ_SOCK_DIR.join(session_name);
+    let path = sockets.join(session_name);
     let stream =
         ipc_connect(&path).with_context(|| format!("session '{session_name}' is not running"))?;
     bound_reply_time(&stream, reply_timeout);
     Ok(IpcSenderWithContext::new(stream))
 }
 
-fn warp_capabilities(session: &SessionName, timeout: Duration) -> Result<(bool, bool, bool, u32)> {
-    let mut probe = connect_to_session(session, timeout)?;
+fn warp_capabilities(
+    sockets: &Path,
+    session: &SessionName,
+    timeout: Duration,
+) -> Result<(bool, bool, bool, u32)> {
+    let mut probe = connect_to_session(sockets, session, timeout)?;
     probe.send_client_msg(ClientToServerMsg::ConnStatus)?;
     let mut receiver: IpcReceiverWithContext<ServerToClientMsg> = probe
         .get_receiver()
@@ -417,12 +423,19 @@ pub fn warp_pane_to_session(
         if to_session == current_session {
             return Err(format!("this pane is already in session '{to_session}'"));
         }
+        let sockets = senders
+            .context()
+            .map_err(|e| format!("{e:#}"))?
+            .paths
+            .socket_dir()
+            .to_path_buf();
 
         // Reachability first, and the connection is kept: everything after this
         // point has released a supervisor.
         let (supports_companions, supports_held, supports_tracking, terminal_version) =
-            warp_capabilities(to_session, timeout).map_err(|e| format!("{e:#}"))?;
-        let mut sender = connect_to_session(to_session, timeout).map_err(|e| format!("{e:#}"))?;
+            warp_capabilities(&sockets, to_session, timeout).map_err(|e| format!("{e:#}"))?;
+        let mut sender =
+            connect_to_session(&sockets, to_session, timeout).map_err(|e| format!("{e:#}"))?;
 
         let (response_sender, response_receiver) = pane_warp_reply();
         // The same instant this side will stop waiting at, handed down so that every
@@ -556,7 +569,9 @@ pub fn adopt_pane_here_with_recovery(
 /// wording all happen on the side that owns the pane — the only side that can
 /// decide any of them. The source then connects back into this server to deliver
 /// the pane, which our route and pty threads handle, not the caller's.
+/// `sockets` is the local socket dir the other session listens under.
 pub fn warp_pane_from_session(
+    sockets: &Path,
     current_session: &SessionName,
     from_session: &SessionName,
     pane_id: PaneId,
@@ -571,7 +586,8 @@ pub fn warp_pane_from_session(
         return Err(format!("'{from_session}' is this session"));
     }
 
-    let mut sender = connect_to_session(from_session, timeout).map_err(|e| format!("{e:#}"))?;
+    let mut sender =
+        connect_to_session(sockets, from_session, timeout).map_err(|e| format!("{e:#}"))?;
     sender
         .send_client_msg(ClientToServerMsg::Action {
             action: Action::WarpPane {
@@ -620,10 +636,17 @@ pub fn warp_tab_to_session(
     if to_session == current_session {
         return Err(format!("this tab is already in session '{to_session}'"));
     }
+    let sockets = senders
+        .context()
+        .map_err(|e| format!("{e:#}"))?
+        .paths
+        .socket_dir()
+        .to_path_buf();
 
     let (supports_companions, supports_held, supports_tracking, terminal_version) =
-        warp_capabilities(to_session, timeout).map_err(|e| format!("{e:#}"))?;
-    let mut sender = connect_to_session(to_session, timeout).map_err(|e| format!("{e:#}"))?;
+        warp_capabilities(&sockets, to_session, timeout).map_err(|e| format!("{e:#}"))?;
+    let mut sender =
+        connect_to_session(&sockets, to_session, timeout).map_err(|e| format!("{e:#}"))?;
 
     let (response_sender, response_receiver) = crossbeam::channel::unbounded();
     // See `warp_pane_to_session`: one clock, shared all the way down. It matters
@@ -752,7 +775,9 @@ pub fn adopt_tab_here_with_recovery(
 /// The mirror of the push, exactly as [`warp_pane_from_session`] is: this hands
 /// the source session a `WarpTab` naming *us*, so every check, the release, the
 /// rollback and the recovery wording happen on the side that owns the tab.
+/// `sockets` is the local socket dir the other session listens under.
 pub fn warp_tab_from_session(
+    sockets: &Path,
     current_session: &SessionName,
     from_session: &SessionName,
     tab_id: TabId,
@@ -766,7 +791,8 @@ pub fn warp_tab_from_session(
         return Err(format!("'{from_session}' is this session"));
     }
 
-    let mut sender = connect_to_session(from_session, timeout).map_err(|e| format!("{e:#}"))?;
+    let mut sender =
+        connect_to_session(sockets, from_session, timeout).map_err(|e| format!("{e:#}"))?;
     sender
         .send_client_msg(ClientToServerMsg::Action {
             action: Action::WarpTab {

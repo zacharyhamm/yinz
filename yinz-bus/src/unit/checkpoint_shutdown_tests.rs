@@ -38,7 +38,7 @@ fn checkpoint_task_finishes_before_background_thread_on_exit_and_receive_error()
         let mut bus = Bus::new(vec![receiver], None, None, None, None, None, None, None);
         bus.senders.should_silently_fail = true;
         bus.senders.session_checkpoint = Arc::new(SessionCheckpointWriter {
-            cache_dir: root.path().to_owned(),
+            cache_dir: Some(root.path().to_owned()),
             name: Mutex::new(None),
             progress: Mutex::default(),
             before_write: Some(write_barrier(started, released)),
@@ -94,7 +94,7 @@ fn checkpoint_shutdown_does_not_start_overdue_writes_after_cancellation() {
     let mut bus = Bus::new(vec![receiver], None, None, None, None, None, None, None);
     bus.senders.should_silently_fail = true;
     bus.senders.session_checkpoint = Arc::new(SessionCheckpointWriter {
-        cache_dir: root.path().to_owned(),
+        cache_dir: Some(root.path().to_owned()),
         name: Mutex::new(None),
         progress: Mutex::default(),
         before_write: Some(Box::new(move || {

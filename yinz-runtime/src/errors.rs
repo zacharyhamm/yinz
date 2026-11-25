@@ -69,7 +69,7 @@ mod panic_context {
     #[derive(Debug, ThisError, Diagnostic)]
     #[error("{0}{backtrace}", backtrace = self.show_backtrace())]
     #[diagnostic(help("{}", self.show_help()))]
-    struct Panic(String);
+    struct Panic(String, std::path::PathBuf);
 
     impl Panic {
         // We already capture a backtrace with `anyhow` using the `backtrace` crate in the background.
@@ -99,14 +99,17 @@ mod panic_context {
 -> To help us fix this, please open an issue: https://github.com/zacharyhamm/yinz/issues
 
 ",
-                crate::consts::YINZ_TMP_LOG_FILE.display()
+                self.1.display()
             )
         }
     }
 
-    /// Custom panic handler/hook. Prints the [`ErrorContext`].
-    pub fn handle_panic<T>(info: &PanicHookInfo<'_>, sender: Option<&SenderWithContext<T>>)
-    where
+    /// Custom panic handler/hook. Prints the [`ErrorContext`], and names `log_file` in its help.
+    pub fn handle_panic<T>(
+        info: &PanicHookInfo<'_>,
+        sender: Option<&SenderWithContext<T>>,
+        log_file: &std::path::Path,
+    ) where
         T: ErrorInstruction + Clone,
     {
         use std::{process, thread};
@@ -121,7 +124,11 @@ mod panic_context {
 
         let err_ctx = OPENCALLS.with(|ctx| *ctx.borrow());
 
-        let mut report: Report = Panic(format!("\u{1b}[0;31m{}\u{1b}[0;0m", msg)).into();
+        let mut report: Report = Panic(
+            format!("\u{1b}[0;31m{}\u{1b}[0;0m", msg),
+            log_file.to_path_buf(),
+        )
+        .into();
 
         let mut location_string = String::new();
         if let Some(location) = info.location() {

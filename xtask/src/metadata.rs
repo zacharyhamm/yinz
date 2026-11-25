@@ -25,6 +25,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         &[
             "yinz-types",
             "yinz-runtime",
+            "yinz-agent-runtime",
             "yinz-ipc",
             "yinz-cli",
             "yinz-config",
@@ -40,20 +41,54 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-plugin-location", &["yinz-types"]),
     (
         "yinz-runtime",
-        &["yinz-types", "yinz-errors", "yinz-plugin-location"],
+        &[
+            "yinz-types",
+            "yinz-errors",
+            "yinz-agent-runtime",
+            "yinz-plugin-location",
+        ],
+    ),
+    // Host-side agent services. No yinz-runtime: they receive paths, the binary and the
+    // secure-dir helper through `AgentEnvironment`.
+    ("yinz-agent-runtime", &["yinz-types", "yinz-errors"]),
+    // The Muse bridge takes its agent environment from the composition root.
+    (
+        "yinz-muse",
+        &[
+            "yinz-types",
+            "yinz-errors",
+            "yinz-agent-runtime",
+            "yinz-test-support",
+        ],
+    ),
+    (
+        "yinz-tile",
+        &[
+            "yinz-project-config",
+            "yinz-plugin-authoring",
+            "yinz-types",
+            "yinz-runtime",
+            "yinz-agent-runtime",
+        ],
     ),
     ("yinz-key-codec", &["yinz-types"]),
     ("yinz-host-protocol", &["yinz-types"]),
     ("yinz-storage", &["yinz-types", "yinz-runtime"]),
     (
         "yinz-project-config",
-        &["yinz-types", "yinz-runtime", "yinz-test-support"],
+        &[
+            "yinz-types",
+            "yinz-runtime",
+            "yinz-agent-runtime",
+            "yinz-test-support",
+        ],
     ),
     (
         "yinz-config",
         &[
             "yinz-types",
             "yinz-runtime",
+            "yinz-agent-runtime",
             "yinz-project-config",
             "yinz-test-support",
         ],
@@ -91,7 +126,12 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ),
     (
         "yinz-ipc",
-        &["yinz-types", "yinz-runtime", "yinz-host-protocol"],
+        &[
+            "yinz-types",
+            "yinz-runtime",
+            "yinz-agent-runtime",
+            "yinz-host-protocol",
+        ],
     ),
     (
         "yinz-session",
@@ -102,6 +142,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         &[
             "yinz-types",
             "yinz-runtime",
+            "yinz-agent-runtime",
             "yinz-key-codec",
             "yinz-storage",
             "yinz-config",
@@ -125,6 +166,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         &[
             "yinz-types",
             "yinz-runtime",
+            "yinz-agent-runtime",
             "yinz-ipc",
             "yinz-test-support",
             "yinz-process-api",
@@ -135,6 +177,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         &[
             "yinz-types",
             "yinz-runtime",
+            "yinz-agent-runtime",
             "yinz-session",
             "yinz-process",
             "yinz-test-support",
@@ -145,6 +188,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         &[
             "yinz-types",
             "yinz-runtime",
+            "yinz-agent-runtime",
             "yinz-storage",
             "yinz-config",
             "yinz-ipc",
@@ -159,6 +203,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         &[
             "yinz-types",
             "yinz-runtime",
+            "yinz-agent-runtime",
             // The OS backend runs accepted Bubblewrap environment launch checks.
             "yinz-project-config",
             "yinz-ipc",
@@ -182,6 +227,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         &[
             "yinz-types",
             "yinz-runtime",
+            "yinz-agent-runtime",
             "yinz-key-codec",
             "yinz-config",
             "yinz-ipc",
@@ -216,6 +262,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-terminal",
             "yinz-types",
             "yinz-runtime",
+            "yinz-agent-runtime",
             "yinz-key-codec",
             "yinz-storage",
             "yinz-config",
@@ -242,6 +289,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-ipc",
             "yinz-types",
             "yinz-runtime",
+            "yinz-agent-runtime",
             "yinz-test-support",
         ],
     ),
@@ -251,6 +299,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-agent-control",
             "yinz-types",
             "yinz-runtime",
+            "yinz-agent-runtime",
             "yinz-storage",
             "yinz-config",
             "yinz-ipc",
@@ -271,6 +320,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         &[
             "yinz-types",
             "yinz-runtime",
+            "yinz-agent-runtime",
             "yinz-storage",
             "yinz-ipc",
             "yinz-session",
@@ -295,6 +345,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
 /// Routing's production code needs only the error prelude; its tests build thread channels.
 const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-routing", &["yinz-runtime"]),
+    ("yinz-muse", &["yinz-test-support"]),
     ("yinz-native-terminal", &["yinz-terminal"]),
     ("yinz-project-config", &["yinz-test-support"]),
     ("yinz-config", &["yinz-test-support"]),

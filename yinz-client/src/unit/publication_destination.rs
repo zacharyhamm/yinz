@@ -9,8 +9,12 @@ use yinz_types::input::actions::Action;
 pub fn exercise_test_destination(socket: &std::path::Path, deadline: Instant) -> Result<Vec<u8>> {
     let args = Default::default();
     let mut config = Default::default();
+    // The caller isolates the socket dir through the environment, as a real client does.
+    let paths = std::sync::Arc::new(
+        yinz_runtime::RuntimePaths::from_process().context("resolve destination paths")?,
+    );
     let mut sessions =
-        crate::session_switch::Sessions::new(None, "source".into(), &args, &mut config);
+        crate::session_switch::Sessions::new(paths, None, "source".into(), &args, &mut config);
     let mut prepared =
         crate::session_switch::commit_test_destination(&mut sessions, socket, deadline)?;
     let transport = get_cli_client_os_input().context("create destination transport")?;

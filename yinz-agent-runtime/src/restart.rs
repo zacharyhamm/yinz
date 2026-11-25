@@ -8,15 +8,15 @@ pub fn restart_with_prompt(
     prompt: Option<&str>,
 ) -> Result<Vec<String>, String> {
     // Use one provider revision for cleaning, defaults, resume and prompt grammar.
-    crate::agent::provider::with_snapshot(&crate::agent::provider::providers(), || {
-        use crate::agent::launch::{prompt_args, shape_args, Spec};
+    crate::provider::with_snapshot(&crate::provider::providers(), || {
+        use crate::launch::{prompt_args, shape_args, Spec};
         let resuming = session_id.is_some_and(|id| !id.trim().is_empty());
         let (cleaned, separator) = clean_restart_args(program, args, resuming, false)?;
         let mut inner_program = program;
         let mut inner_args = cleaned.as_slice();
         loop {
             let (next_program, next_args) =
-                crate::agent::unwrapped_program_and_args(inner_program, inner_args)
+                crate::unwrapped_program_and_args(inner_program, inner_args)
                     .ok_or("unsupported agent wrapper for restart")?;
             if next_program == inner_program && next_args.len() == inner_args.len() {
                 break;
@@ -24,7 +24,7 @@ pub fn restart_with_prompt(
             inner_program = next_program;
             inner_args = next_args;
         }
-        let kind = crate::agent::kind_from_program_and_args(inner_program, inner_args)
+        let kind = crate::kind_from_program_and_args(inner_program, inner_args)
             .ok_or("unsupported agent command for restart")?;
         let spec = Spec {
             kind: Some(kind.clone()),
@@ -34,7 +34,7 @@ pub fn restart_with_prompt(
             ..Default::default()
         };
         let (mut leading, flags) = shape_args(Some(&kind), &spec)?;
-        let provider = crate::agent::provider::provider(&kind);
+        let provider = crate::provider::provider(&kind);
         if let Some(provider) = &provider {
             // Launch defaults are already present in the held command.
             leading.drain(..provider.launch.args.len());
@@ -67,7 +67,7 @@ fn clean_restart_args(
 ) -> Result<(Vec<String>, Option<usize>), String> {
     let name = program.file_name().and_then(|name| name.to_str());
     if matches!(name, Some("yinz" | "sh"))
-        && let Some((inner, inner_args)) = crate::agent::unwrapped_program_and_args(program, args)
+        && let Some((inner, inner_args)) = crate::unwrapped_program_and_args(program, args)
         && inner != program
     {
         let mut result = args[..args.len() - inner_args.len()].to_vec();
@@ -121,9 +121,9 @@ fn clean_restart_args(
         return Ok((cleaned, separator));
     }
     if let Some(provider) = name
-        .and_then(crate::agent::kind_of)
+        .and_then(crate::kind_of)
         .as_deref()
-        .and_then(crate::agent::provider::provider)
+        .and_then(crate::provider::provider)
     {
         let grammar = provider
             .restart
@@ -617,7 +617,7 @@ fn clean_restart_args(
 
 fn provider_restart_args(
     kind: &str,
-    grammar: &crate::agent::provider::AgentRestart,
+    grammar: &crate::provider::AgentRestart,
     args: &[String],
 ) -> Result<(Vec<String>, Option<usize>), String> {
     let mut cleaned = Vec::new();
@@ -691,7 +691,10 @@ fn provider_restart_args(
 mod tests;
 
 /// Reconstruct an exact conversation resume without replaying the original prompt.
-pub fn restore_command(command: &mut yinz_types::input::command::RunCommand) -> Result<(), String> {
+pub fn restore_command(
+    command: &mut yinz_types::input::command::RunCommand,
+    env: &super::AgentEnvironment,
+) -> Result<(), String> {
     let Some(agent) = command.resume_agent.clone() else {
         return Ok(());
     };
@@ -717,15 +720,14 @@ pub fn restore_command(command: &mut yinz_types::input::command::RunCommand) -> 
             yinz_types::agent::kind_from_program_and_args(&command.command, &command.args);
         if command_kind
             .as_deref()
-            .is_some_and(|kind| kind != crate::agent::launch::normalize_kind(&agent.kind))
+            .is_some_and(|kind| kind != crate::launch::normalize_kind(&agent.kind))
         {
             return Err("saved command and agent provider disagree".into());
         }
         // A bare provider executable never received its launch defaults, which the resume
         // below assumes the held command already has.
         let bare_provider = command.args.is_empty()
-            && command.command.as_os_str()
-                == crate::agent::launch::binary_for(&agent.kind).as_str();
+            && command.command.as_os_str() == crate::launch::binary_for(&agent.kind).as_str();
         if command_kind.is_none() || bare_provider {
             let shell = command.command.file_name().and_then(|name| name.to_str());
             if !bare_provider
@@ -749,12 +751,12 @@ pub fn restore_command(command: &mut yinz_types::input::command::RunCommand) -> 
             {
                 return Err("unsupported saved agent command or wrapper".into());
             }
-            let mut fresh = crate::agent::launch::command_in_context(
+            let mut fresh = crate::launch::command_in_context(
                 &agent.kind,
                 command.cwd.clone(),
                 command.target.clone(),
             )?;
-            crate::agent::pi::prepare_command(&mut fresh)?;
+            crate::pi::prepare_command(&mut fresh, env)?;
             command.command = fresh.path;
             command.args = fresh.args;
         }

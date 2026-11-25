@@ -49,6 +49,10 @@ impl TestHost {
                     // Never in tests: signal_hook registration is process-wide and
                     // would hijack the test harness's SIGINT.
                     handle_signals: false,
+                    sockets: yinz_runtime::RuntimePaths::from_process()
+                        .unwrap()
+                        .socket_dir()
+                        .to_path_buf(),
                 },
             )
         });
@@ -546,10 +550,25 @@ fn host_with_process_group(member_script: &str) -> (TestHost, PathBuf, GroupProc
     let mut leader = GroupProcess::spawn("trap 'exit 0' HUP; echo ready; read line", 0);
     let member = GroupProcess::spawn(member_script, super::super::kernel_pid(leader.pid).as_raw());
     let host_id = protocol::new_host_id();
-    let listener = bind_listener(&host_id).unwrap();
-    let socket = protocol::socket_path(&host_id);
+    let listener = bind_listener(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
+        &host_id,
+    )
+    .unwrap();
+    let socket = protocol::socket_path(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
+        &host_id,
+    );
     let (session, event_rx, wake_rx) = session_with_child(leader.child.take().unwrap());
     let mut ctx = HostContext {
+        sockets: yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
         host_id,
         host_pid: ProcessId::new(std::process::id()),
         label: "test/group".into(),
@@ -564,7 +583,12 @@ fn host_with_process_group(member_script: &str) -> (TestHost, PathBuf, GroupProc
     let (control, host_control) = UnixStream::pair().unwrap();
     let handle = std::thread::spawn(move || {
         let result = event_loop(&mut ctx, host_control, Some(listener), event_rx, wake_rx);
-        cleanup_socket(&ctx.host_id);
+        cleanup_socket(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir(),
+            &ctx.host_id,
+        );
         result
     });
     (
@@ -795,6 +819,10 @@ fn losing_the_server_detaches_rather_than_killing_the_child() {
             ServeConfig {
                 label: "test/detach".to_owned(),
                 handle_signals: false,
+                sockets: yinz_runtime::RuntimePaths::from_process()
+                    .unwrap()
+                    .socket_dir()
+                    .to_path_buf(),
             },
         )
     });
@@ -888,7 +916,13 @@ fn losing_the_server_detaches_rather_than_killing_the_child() {
         "the detached child to be killed",
     );
     assert!(
-        !protocol::socket_path(&host_id).exists(),
+        !protocol::socket_path(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir(),
+            &host_id
+        )
+        .exists(),
         "the supervisor should unlink its socket on the way out"
     );
 }
@@ -924,6 +958,10 @@ fn a_detached_supervisor_does_not_spin_after_its_child_exits() {
             ServeConfig {
                 label: "test/spin".to_owned(),
                 handle_signals: false,
+                sockets: yinz_runtime::RuntimePaths::from_process()
+                    .unwrap()
+                    .socket_dir()
+                    .to_path_buf(),
             },
         )
     });
@@ -1067,6 +1105,10 @@ fn a_protocol_mismatch_is_refused_cleanly() {
             ServeConfig {
                 label: "test/skew".to_owned(),
                 handle_signals: false,
+                sockets: yinz_runtime::RuntimePaths::from_process()
+                    .unwrap()
+                    .socket_dir()
+                    .to_path_buf(),
             },
         )
     });
@@ -1443,6 +1485,10 @@ fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
     let pty = openpty(None, None).unwrap();
     let (_reaped_tx, child_reaped) = mpsc::channel();
     let mut ctx = HostContext {
+        sockets: yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
         host_id: protocol::new_host_id(),
         host_pid: ProcessId::new(std::process::id()),
         label: "original/7".into(),

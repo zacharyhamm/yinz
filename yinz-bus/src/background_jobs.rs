@@ -1,6 +1,5 @@
 use yinz_types::internal_ids::SessionName;
 use yinz_types::units::ElapsedSeconds;
-use {yinz_runtime::consts::YINZ_SESSION_INFO_CACHE_DIR, yinz_runtime::consts::YINZ_SOCK_DIR};
 
 use std::str::FromStr;
 use yinz_ipc::ipc::MAX_IPC_FRAME_LEN;
@@ -441,6 +440,13 @@ fn background_jobs_with_runtime(
                     let name = current_session_name.clone();
                     let info = current_session_info.clone();
                     let plugins = current_session_plugin_list.clone();
+                    let paths = match senders.context() {
+                        Ok(context) => context.paths.clone(),
+                        Err(error) => {
+                            log::error!("cannot scan palette sessions: {error:#}");
+                            continue;
+                        },
+                    };
                     runtime.spawn(async move {
                         while running.load(Ordering::SeqCst) {
                             let (Ok(name), Ok(current), Ok(plugins)) = (
@@ -453,8 +459,10 @@ fn background_jobs_with_runtime(
                                 );
                                 break;
                             };
+                            let paths = paths.clone();
                             let scanned = tokio::task::spawn_blocking(move || {
                                 scan_session_list_default_dirs(
+                                    &paths,
                                     &name,
                                     &current.available_layouts,
                                     &plugins,
@@ -1518,7 +1526,8 @@ fn job_already_running(
 /// Serializes renames with both periodic checkpoints and explicit saves. A snapshot can wait
 /// on either thread after a rename, so its destination and metadata use the current name.
 pub struct SessionCheckpointWriter {
-    cache_dir: PathBuf,
+    /// The session-info dir (`RuntimePaths::session_info_dir`); `None` for a disabled writer.
+    cache_dir: Option<PathBuf>,
     name: Mutex<Option<SessionName>>,
     progress: Mutex<CheckpointProgress>,
     #[cfg(test)]
@@ -1533,15 +1542,22 @@ struct CheckpointProgress {
     phase: Option<(&'static str, Instant)>,
 }
 
+/// A disabled writer: every write, acknowledgement and rename fails, naming the missing dir.
+/// It stands in where `ThreadSenders` is built from `Default` and nothing checkpoints; it never
+/// writes to a default location.
 impl Default for SessionCheckpointWriter {
     fn default() -> Self {
-        Self::new(YINZ_SESSION_INFO_CACHE_DIR.clone())
+        Self::with_dir(None)
     }
 }
 
 impl SessionCheckpointWriter {
-    /// A writer publishing checkpoints under `cache_dir` instead of the session cache.
+    /// A writer publishing checkpoints under `cache_dir`, the session-info dir.
     pub fn new(cache_dir: PathBuf) -> Self {
+        Self::with_dir(Some(cache_dir))
+    }
+
+    fn with_dir(cache_dir: Option<PathBuf>) -> Self {
         Self {
             cache_dir,
             name: Mutex::new(None),
@@ -1555,6 +1571,13 @@ impl SessionCheckpointWriter {
 }
 
 impl SessionCheckpointWriter {
+    fn session_dir(&self, name: &SessionName) -> Result<PathBuf> {
+        self.cache_dir
+            .as_ref()
+            .map(|dir| dir.join(name))
+            .ok_or_else(|| anyhow!("session checkpoint writer has no session-info dir"))
+    }
+
     fn progress(&self) -> String {
         let progress = self
             .progress
@@ -1591,7 +1614,7 @@ impl SessionCheckpointWriter {
         let name = name.get_or_insert(session_name);
         session_info.name = name.clone();
         let result = yinz_runtime::session_checkpoint::write_checkpoint_with_progress(
-            &self.cache_dir.join(&*name),
+            &self.session_dir(name)?,
             &yinz_session::metadata::session_info::to_string(&session_info)
                 .context("Failed to encode session metadata")?,
             layout,
@@ -1616,7 +1639,7 @@ impl SessionCheckpointWriter {
             .lock()
             .map_err(|_| anyhow!("checkpoint lock poisoned"))?;
         let name = name.get_or_insert(session_name);
-        yinz_runtime::session_recovery::acknowledge(&self.cache_dir.join(&*name), run)
+        yinz_runtime::session_recovery::acknowledge(&self.session_dir(name)?, run)
     }
 
     pub fn rename(&self, old: &SessionName, new: &SessionName) -> Result<()> {
@@ -1624,13 +1647,13 @@ impl SessionCheckpointWriter {
             .name
             .lock()
             .map_err(|_| anyhow!("checkpoint lock poisoned"))?;
-        let old_dir = self.cache_dir.join(old);
+        let old_dir = self.session_dir(old)?;
         // A session renamed before its first checkpoint has no folder yet.
         if old_dir
             .try_exists()
             .context("Failed to inspect session checkpoint folder")?
         {
-            fs::rename(&old_dir, self.cache_dir.join(new))
+            fs::rename(&old_dir, self.session_dir(new)?)
                 .context("Failed to rename session checkpoint folder")?;
         }
         *name = Some(new.clone());
@@ -1664,7 +1687,9 @@ pub fn scan_session_list(
     (session_infos_on_machine, resurrectable_sessions)
 }
 
+/// [`scan_session_list`] over `paths`' socket and session-info dirs.
 pub fn scan_session_list_default_dirs(
+    paths: &yinz_runtime::RuntimePaths,
     current_session_name: &SessionName,
     available_layouts: &[LayoutInfo],
     current_session_plugin_list: &BTreeMap<PluginId, RunPlugin>,
@@ -1676,8 +1701,8 @@ pub fn scan_session_list_default_dirs(
         current_session_name,
         available_layouts,
         current_session_plugin_list,
-        &YINZ_SOCK_DIR,
-        &YINZ_SESSION_INFO_CACHE_DIR,
+        paths.socket_dir(),
+        paths.session_info_dir(),
     )
 }
 

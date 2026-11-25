@@ -435,7 +435,7 @@ fn start_run(
     let dir = env
         .user_plugin_dir
         .clone()
-        .or_else(yinz_runtime::home::default_user_plugin_dir)
+        .or_else(|| env.paths.config().default_user_plugin_dir())
         .unwrap_or_default();
     let key = (
         env.plugin_id,

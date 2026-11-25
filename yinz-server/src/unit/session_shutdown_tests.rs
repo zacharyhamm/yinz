@@ -46,6 +46,7 @@ fn shutdown_keeps_workers_available_until_the_screen_finishes() {
     let (to_background_jobs, background_jobs_thread) =
         worker!(BackgroundJob::ReportPluginList(_), BackgroundJob::Exit);
     let senders = ThreadSenders {
+        context: Some(crate::test_context()),
         to_screen: Some(to_screen),
         to_pty: Some(to_pty),
         to_plugin: Some(to_plugin),
@@ -114,6 +115,7 @@ fn shutdown_does_not_hide_missing_bus_senders() {
     let shutdown = Shutdown::default();
     let (sender, receiver) = channels::unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_context()),
         to_screen: Some(shutdown.sender(sender)),
         ..Default::default()
     };
@@ -134,14 +136,14 @@ fn shutdown_does_not_hide_missing_bus_senders() {
         .is_err());
 }
 
-struct SpawnFailure {
-    name: &'static str,
-    to_server: SenderWithContext<ServerInstruction>,
-    completed: yinz_test_support::Watched<Vec<&'static str>>,
+pub(super) struct SpawnFailure {
+    pub(super) name: &'static str,
+    pub(super) to_server: SenderWithContext<ServerInstruction>,
+    pub(super) completed: yinz_test_support::Watched<Vec<&'static str>>,
 }
 
 thread_local! {
-    static SPAWN_FAILURE: std::cell::RefCell<Option<SpawnFailure>> = const { std::cell::RefCell::new(None) };
+    pub(super) static SPAWN_FAILURE: std::cell::RefCell<Option<SpawnFailure>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn injected_worker_spawn(
@@ -197,6 +199,7 @@ fn failed_worker_spawns_preserve_partial_startup_until_the_server_queue_disconne
             );
             let mut starting = None;
             let result = init_session(
+                std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process().unwrap()),
                 None,
                 &mut starting,
                 Box::new(crate::capturing_os::CapturingOs::default()),
@@ -241,7 +244,10 @@ fn failed_worker_spawns_preserve_partial_startup_until_the_server_queue_disconne
 pub(crate) fn empty_session() -> SessionMetaData {
     SessionMetaData {
         shutdown: Shutdown::default(),
-        senders: ThreadSenders::default(),
+        senders: ThreadSenders {
+            context: Some(crate::test_context()),
+            ..Default::default()
+        },
         data_access: Arc::new(DataAccess::sqlite(Path::new("/unused"))),
         default_shell: None,
         current_input_modes: HashMap::new(),
@@ -377,7 +383,10 @@ fn panic_reporting_releases_poisoned_locks_even_when_the_server_queue_is_full() 
         .unwrap();
     let (to_panic, panic_receiver) = channels::unbounded();
     let original_hook = std::panic::take_hook();
-    install_server_panic_hook(shutdown.sender(to_panic));
+    install_server_panic_hook(
+        shutdown.sender(to_panic),
+        std::env::temp_dir().join("yinz-test.log"),
+    );
     let state = Arc::new(RwLock::new(SessionState::new()));
     let worker_state = state.clone();
     let (done, completed) = channels::bounded(1);

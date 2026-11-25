@@ -263,17 +263,35 @@ fn deletion_preserves_servers_without_claims_and_replacements_after_shutdown() {
 #[test]
 fn discovery_leaves_stale_sockets_for_the_owner_to_reclaim() {
     use yinz_ipc::session_ownership::SessionOwnership;
-    std::fs::create_dir_all(&*YINZ_SOCK_DIR).unwrap();
-    let temporary = tempfile::NamedTempFile::new_in(&*YINZ_SOCK_DIR).unwrap();
+    std::fs::create_dir_all(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
+    )
+    .unwrap();
+    let temporary = tempfile::NamedTempFile::new_in(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
+    )
+    .unwrap();
     let socket = temporary.path().to_owned();
     let name = SessionName::new(socket.file_name().unwrap().to_str().unwrap());
     drop(temporary);
     drop(UnixListener::bind(&socket).unwrap());
-    assert_eq!(session_status(&name).unwrap(), SessionProbe::Absent);
+    assert_eq!(
+        session_status(&yinz_runtime::RuntimePaths::from_process().unwrap(), &name).unwrap(),
+        SessionProbe::Absent
+    );
     assert!(socket.exists());
     let owner = SessionOwnership::acquire(&socket).unwrap().unwrap();
     let _listener = owner.bind().unwrap();
-    let candidates = session_socket_candidates_in(&YINZ_SOCK_DIR).unwrap();
+    let candidates = session_socket_candidates_in(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
+    )
+    .unwrap();
     assert!(candidates.iter().any(|(candidate, _)| candidate == &name));
     assert!(!candidates
         .iter()

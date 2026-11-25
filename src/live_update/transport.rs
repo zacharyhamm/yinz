@@ -143,8 +143,8 @@ impl Drop for Connection {
 
 /// Older servers cannot pin their builtin generation across publication. Probe
 /// them with the established message before sending any updater-specific request.
-pub fn preflight_local_sessions() -> Result<()> {
-    preflight_sessions_in(&yinz_runtime::consts::YINZ_SOCK_DIR)
+pub fn preflight_local_sessions(paths: &yinz_runtime::RuntimePaths) -> Result<()> {
+    preflight_sessions_in(paths.socket_dir())
 }
 
 pub(super) fn preflight_sessions_in(directory: &Path) -> Result<()> {

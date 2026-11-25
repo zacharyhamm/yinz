@@ -514,9 +514,9 @@ fn steel_git_plugins_pin_imports_workers_and_attached_clients_until_reload() {
     let location = RunPluginLocation::Git(source);
     let identity = url::Url::from(&location).to_string();
     assert!(!identity.contains(first.root.to_str().unwrap()));
-    let permissions = yinz_config::permission::PermissionCache::from_path_or_default(Some(
+    let permissions = yinz_config::permission::PermissionCache::from_path(
         harness.directory.path().join("permissions.kdl"),
-    ));
+    );
     assert!(permissions
         .get_permissions(location.to_string())
         .unwrap()

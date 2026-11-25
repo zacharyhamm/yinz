@@ -23,8 +23,7 @@ use clap::Parser;
 use yinz_runtime::logging::*;
 use {
     yinz_cli::args::CliAction, yinz_cli::args::CliArgs, yinz_cli::args::Command,
-    yinz_cli::args::Sessions, yinz_cli::setup::Setup,
-    yinz_runtime::consts::create_config_and_cache_folders, yinz_types::data::UnblockCondition,
+    yinz_cli::args::Sessions, yinz_cli::setup::Setup, yinz_types::data::UnblockCondition,
 };
 
 fn release_channel(prerelease: bool) -> yinz_types::session_update::ReleaseChannel {
@@ -38,7 +37,8 @@ fn release_channel(prerelease: bool) -> yinz_types::session_update::ReleaseChann
 fn main() {
     let process_started = std::time::Instant::now();
     if std::env::args().nth(1).as_deref() == Some(yinz_types::session_update::COORDINATOR_ARG) {
-        yinz_runtime::logging::configure_logger();
+        let paths = &process_paths();
+        yinz_runtime::logging::configure_logger(paths);
         let result = (|| {
             let args: Vec<_> = std::env::args_os().skip(2).collect();
             let source_build = args.last().is_some_and(|arg| arg == "--source-build");
@@ -52,6 +52,7 @@ fn main() {
                 anyhow::bail!("invalid session update invocation");
             };
             live_update::coordinator_main(
+                paths,
                 std::path::Path::new(socket),
                 std::path::Path::new(data_dir),
                 operation.to_str().context("invalid update operation id")?,
@@ -66,11 +67,17 @@ fn main() {
         return;
     }
     if std::env::args().nth(1).as_deref() == Some(yinz_types::update_client::RESUME_ARG) {
-        yinz_runtime::logging::configure_logger();
+        let paths = &process_paths();
+        yinz_runtime::logging::configure_logger(paths);
         let result = std::env::args_os()
             .nth(2)
             .context("missing client resume path")
-            .and_then(|path| yinz_client::update::resume_client(std::path::Path::new(&path)));
+            .and_then(|path| {
+                yinz_client::update::resume_client(
+                    std::sync::Arc::new(paths.clone()),
+                    std::path::Path::new(&path),
+                )
+            });
         match result {
             Ok(status) => std::process::exit(status),
             Err(error) => {
@@ -87,7 +94,8 @@ fn main() {
         return;
     }
     if std::env::args().nth(1).as_deref() == Some(yinz_types::update_client::PARTICIPANT_ARG) {
-        if let Err(error) = live_update::participant_main() {
+        let paths = &process_paths();
+        if let Err(error) = live_update::participant_main(paths) {
             eprintln!("Error: {error:#}");
             std::process::exit(1);
         }
@@ -109,9 +117,12 @@ fn main() {
                 anyhow::bail!("invalid Bubblewrap invocation");
             };
             anyhow::ensure!(separator == "--", "missing Bubblewrap command separator");
-            yinz_config::project_config::bubblewrap::Environment::at_root(std::path::Path::new(
-                root,
-            ))
+            // The re-exec resolves its own paths, as the launch that prepared it did.
+            let paths = yinz_runtime::RuntimePaths::from_process()?;
+            yinz_config::project_config::bubblewrap::Environment::at_root(
+                std::path::Path::new(root),
+                &paths,
+            )
             .run(command)
         })();
         if let Err(error) = result {
@@ -128,7 +139,8 @@ fn main() {
     yinz_server::run_compilation_worker();
     yinz_server::plugin_testing::run_worker();
     if std::env::args().nth(1).as_deref() == Some("--plugin-test-server") {
-        yinz_runtime::logging::configure_logger();
+        let paths = &process_paths();
+        yinz_runtime::logging::configure_logger(paths);
         let socket: std::path::PathBuf = std::env::args_os()
             .nth(2)
             .expect("test server socket")
@@ -150,6 +162,7 @@ fn main() {
             }
         });
         yinz_server::start_server_impl(
+            std::sync::Arc::new(paths.clone()),
             Some(commands::restored_agent_observer(&os)),
             Box::new(os),
             socket,
@@ -173,10 +186,14 @@ fn main() {
     // the contract the connecting side parses.
     #[cfg(unix)]
     if let Some(mode) = yinz_server::pty_host::remote::broker::broker_invocation() {
+        // The broker resolves this machine's paths from the environment ssh gave it.
+        let paths = &process_paths();
         let result = match mode.as_str() {
-            "ensure" => yinz_server::pty_host::remote::broker::ensure(),
-            "serve" => yinz_server::pty_host::remote::broker::serve_forever(),
-            "report" => yinz_server::pty_host::remote::broker::report_agent_hook(process_started),
+            "ensure" => yinz_server::pty_host::remote::broker::ensure(paths),
+            "serve" => yinz_server::pty_host::remote::broker::serve_forever(paths),
+            "report" => {
+                yinz_server::pty_host::remote::broker::report_agent_hook(process_started, paths)
+            },
             other => Err(yinz_runtime::errors::prelude::anyhow!(
                 "unknown --pty-broker mode {other:?}, expected 'ensure', 'serve' or 'report'"
             )),
@@ -191,7 +208,18 @@ fn main() {
     }
 
     let mut opts = CliArgs::parse();
-    if let Err(error) = remote_commands::dispatch(&mut opts) {
+    // Resolved once, after argument parsing, so `--help` and `--version` need no paths.
+    let paths = &process_paths();
+    for session in [opts.session.as_deref(), update_session(&opts)]
+        .into_iter()
+        .flatten()
+    {
+        if let Err(message) = yinz_cli::args::validate_session_socket(session, paths) {
+            eprintln!("error: invalid value '{session}' for '--session <SESSION>': {message}");
+            std::process::exit(2);
+        }
+    }
+    if let Err(error) = remote_commands::dispatch(paths, &mut opts) {
         if !agent::report_rejection(&opts, &error) {
             eprintln!("Error: {error:#}");
         }
@@ -206,20 +234,23 @@ fn main() {
     }) = &opts.command
     {
         let result = if *recover {
-            update::recover(opts.data_dir.as_deref())
+            update::recover(paths, opts.data_dir.as_deref())
         } else {
             match (resume_client, client, session) {
                 (Some(original), Some(current), Some(session)) => {
                     live_update::resume_client_update(
+                        paths,
                         session,
                         opts.data_dir.as_deref(),
                         *original,
                         *current,
                     )
                 },
-                (None, None, None) => {
-                    update::run(opts.data_dir.as_deref(), release_channel(*prerelease))
-                },
+                (None, None, None) => update::run(
+                    paths,
+                    opts.data_dir.as_deref(),
+                    release_channel(*prerelease),
+                ),
                 _ => Err(anyhow::anyhow!(
                     "--resume-client, --client, and --session must be supplied together"
                 )),
@@ -240,6 +271,7 @@ fn main() {
     }) = &opts.command
     {
         if let Err(error) = remote_session::list(
+            paths,
             client_version,
             *contract_version,
             *bootstrap_version,
@@ -264,6 +296,7 @@ fn main() {
     }) = &opts.command
     {
         let result = remote_session::bootstrap(
+            paths,
             session_name.as_deref(),
             *create,
             *new,
@@ -282,7 +315,7 @@ fn main() {
         return;
     }
     if let Some(Command::Repl { eval }) = &opts.command {
-        if let Err(error) = repl::run(&opts, eval.as_deref()) {
+        if let Err(error) = repl::run(paths, &opts, eval.as_deref()) {
             eprintln!("Error: {error:#}");
             remote_commands::exit(1);
         }
@@ -297,6 +330,7 @@ fn main() {
             process_started
         };
         let result = agent_report::run(
+            paths,
             *action.clone(),
             opts.session.clone(),
             opts.data_dir.as_deref(),
@@ -311,7 +345,7 @@ fn main() {
     ) {
         let result = std::env::current_exe()
             .context("find this yinz binary")
-            .and_then(|binary| yinz_codex::report(&binary));
+            .and_then(|binary| yinz_codex::report(&binary, &paths.agent_environment()));
         remote_commands::exit(if result.is_ok() { 0 } else { 1 });
     }
     if let Some(Command::Bubblewrap(yinz_cli::args::Bubblewrap::Prepare { project })) =
@@ -326,9 +360,9 @@ fn main() {
             let config = opts
                 .config_dir
                 .clone()
-                .or_else(yinz_runtime::home::find_default_config_dir);
+                .or_else(|| paths.config().find_default_config_dir());
             let root = yinz_config::project_config::root(&project).map_err(anyhow::Error::msg)?;
-            yinz_config::project_config::bubblewrap::Environment::for_project(&root)?
+            yinz_config::project_config::bubblewrap::Environment::for_project(&root, paths)?
                 .prepare(config.as_deref())
         })();
         match result {
@@ -351,10 +385,14 @@ fn main() {
         }
     };
     let logger_started = std::time::Instant::now();
-    configure_logger();
+    configure_logger(paths);
     if let Some(Command::Terminal(args)) = &opts.command {
         #[cfg(feature = "native-terminal")]
-        let result = yinz_native_terminal::run(args.clone(), opts.clone());
+        let result = yinz_native_terminal::run(
+            std::sync::Arc::new(paths.clone()),
+            args.clone(),
+            opts.clone(),
+        );
         #[cfg(not(feature = "native-terminal"))]
         let result: anyhow::Result<()> = {
             let _ = args;
@@ -382,13 +420,15 @@ fn main() {
             logger_started.duration_since(process_started).as_micros(),
             logger_started.elapsed().as_micros(),
         );
-        startup_stage("cli.create_directories", create_config_and_cache_folders);
+        startup_stage("cli.create_directories", || {
+            paths.create_config_and_cache_folders()
+        });
     } else {
-        create_config_and_cache_folders();
+        paths.create_config_and_cache_folders();
     }
 
     if let Some(Command::Agent(command)) = opts.command.clone() {
-        match agent::run(command, &opts) {
+        match agent::run(paths, command, &opts) {
             Ok(code) => remote_commands::exit(code),
             Err(error) => {
                 eprintln!("Error: {error:#}");
@@ -407,7 +447,7 @@ fn main() {
     if let Some(Command::PtyHosts(pty_hosts)) = opts.command.clone()
         && !matches!(pty_hosts, yinz_cli::args::PtyHosts::Adopt { .. })
     {
-        if let Err(e) = commands::pty_hosts(pty_hosts) {
+        if let Err(e) = commands::pty_hosts(paths, pty_hosts) {
             eprintln!("Error: {e:#}");
             remote_commands::exit(1);
         }
@@ -415,7 +455,7 @@ fn main() {
     }
 
     if let Some(Command::Web(yinz_cli::args::Web::Status { https_port })) = &opts.command {
-        match web_cli::run(&opts, *https_port) {
+        match web_cli::run(paths, &opts, *https_port) {
             Ok(code) => remote_commands::exit(code),
             Err(error) => {
                 eprintln!("Error: {error:#}");
@@ -434,7 +474,7 @@ fn main() {
         let data_dir = opts
             .data_dir
             .clone()
-            .unwrap_or_else(yinz_runtime::home::get_default_data_dir);
+            .unwrap_or_else(|| paths.data_dir().to_path_buf());
         let status_guidance = web_cli::suggested_command(&opts, &data_dir, &["web", "status"]);
         if let Err(error) = set_password::run(
             &data_dir,
@@ -451,11 +491,12 @@ fn main() {
 
     if let Some(Command::Hooks(hooks)) = opts.command.clone() {
         if let Err(e) = agent_hooks::run(
+            paths,
             hooks,
             &opts
                 .data_dir
                 .clone()
-                .unwrap_or_else(yinz_runtime::home::get_default_data_dir),
+                .unwrap_or_else(|| paths.data_dir().to_path_buf()),
         ) {
             eprintln!("Error: {e:#}");
             remote_commands::exit(1);
@@ -471,7 +512,7 @@ fn main() {
         remote_commands::exit(0);
     }
     if let Some(Command::Data(command)) = opts.command.clone() {
-        if let Err(error) = commands::data(command, &opts) {
+        if let Err(error) = commands::data(paths, command, &opts) {
             eprintln!("{error:#}");
             remote_commands::exit(1);
         }
@@ -480,7 +521,7 @@ fn main() {
 
     // Plugin authoring: local file work, plus one action sent to a session for `reload`.
     if let Some(Command::Plugins(plugins)) = opts.command.clone() {
-        if let Err(e) = commands::plugins(plugins, &opts) {
+        if let Err(e) = commands::plugins(paths, plugins, &opts) {
             eprintln!("Error: {e:#}");
             remote_commands::exit(1);
         }
@@ -491,7 +532,10 @@ fn main() {
         let config = if remote_commands::selected().is_some() {
             remote_commands::config().cloned()
         } else if startup_kind.is_some() {
-            startup_stage("cli.initial_config", || yinz_cli::setup::load_config(&opts)).ok()
+            startup_stage("cli.initial_config", || {
+                yinz_cli::setup::load_config(&opts, paths)
+            })
+            .ok()
         } else if matches!(opts.command.as_ref(), Some(Command::Action(action)) if matches!(action.as_ref(), CliAction::Reconfigure { .. }))
         {
             // Preflight the fragment without blocking on a non-regular saved input.
@@ -499,26 +543,27 @@ fn main() {
             yinz_config::config::Config::load_saved(
                 opts.config.as_deref(),
                 opts.config_dir.as_deref(),
+                paths.config(),
             )
             .ok()
         } else {
-            yinz_cli::setup::load_config(&opts).ok()
+            yinz_cli::setup::load_config(&opts, paths).ok()
         };
         if let Some(Command::Action(cli_action)) = opts.command {
-            commands::send_action_to_session(*cli_action, opts.session, config);
+            commands::send_action_to_session(paths, *cli_action, opts.session, config);
             remote_commands::exit(0);
         }
         #[cfg(unix)]
         if let Some(Command::PtyHosts(pty_hosts)) = opts.command.clone() {
-            commands::pty_host_adopt(pty_hosts, opts.session, config);
+            commands::pty_host_adopt(paths, pty_hosts, opts.session, config);
             remote_commands::exit(0);
         }
         if let Some(Command::Subscribe(subscribe_cli)) = opts.command {
-            commands::subscribe_to_session(subscribe_cli, opts.session, config);
+            commands::subscribe_to_session(paths, subscribe_cli, opts.session, config);
             remote_commands::exit(0);
         }
         if let Some(Command::Events(events_cli)) = opts.command {
-            commands::stream_session_events(events_cli, opts.session, config);
+            commands::stream_session_events(paths, events_cli, opts.session, config);
             remote_commands::exit(0);
         }
         if let Some(Command::Sessions(Sessions::Run {
@@ -599,7 +644,7 @@ fn main() {
                 borderless,
                 tab_id,
             };
-            commands::send_action_to_session(command_cli_action, opts.session, config);
+            commands::send_action_to_session(paths, command_cli_action, opts.session, config);
             remote_commands::exit(0);
         }
         if let Some(Command::Sessions(Sessions::Plugin {
@@ -661,7 +706,7 @@ fn main() {
                 borderless,
                 tab_id,
             };
-            commands::send_action_to_session(command_cli_action, opts.session, config);
+            commands::send_action_to_session(paths, command_cli_action, opts.session, config);
             remote_commands::exit(0);
         }
         if let Some(Command::Sessions(Sessions::Edit {
@@ -705,7 +750,7 @@ fn main() {
                 borderless,
                 tab_id,
             };
-            commands::send_action_to_session(command_cli_action, opts.session, config);
+            commands::send_action_to_session(paths, command_cli_action, opts.session, config);
             remote_commands::exit(0);
         }
         if let Some(Command::Sessions(Sessions::Pipe {
@@ -734,7 +779,7 @@ fn main() {
                 plugin_cwd: None,
                 plugin_title: None,
             };
-            commands::send_action_to_session(command_cli_action, opts.session, config);
+            commands::send_action_to_session(paths, command_cli_action, opts.session, config);
             remote_commands::exit(0);
         }
     }
@@ -746,28 +791,28 @@ fn main() {
         reverse,
     })) = opts.command
     {
-        commands::list_sessions(no_formatting, short, reverse, exited);
+        commands::list_sessions(paths, no_formatting, short, reverse, exited);
     } else if let Some(Command::Sessions(Sessions::ListAliases)) = opts.command {
-        commands::list_aliases(opts);
+        commands::list_aliases(paths, opts);
     } else if let Some(Command::Sessions(Sessions::Watch { ref session_name })) = opts.command {
-        commands::watch_session(session_name.clone(), opts);
+        commands::watch_session(paths, session_name.clone(), opts);
     } else if let Some(Command::Sessions(Sessions::KillAllSessions { yes })) = opts.command {
-        commands::kill_all_sessions(yes);
+        commands::kill_all_sessions(paths, yes);
     } else if let Some(Command::Sessions(Sessions::KillSession { ref target_session })) =
         opts.command
     {
-        commands::kill_session(target_session);
+        commands::kill_session(paths, target_session);
     } else if let Some(Command::Sessions(Sessions::DeleteAllSessions { yes, force })) = opts.command
     {
-        commands::delete_all_sessions(yes, force);
+        commands::delete_all_sessions(paths, yes, force);
     } else if let Some(Command::Sessions(Sessions::DeleteSession {
         ref target_session,
         force,
     })) = opts.command
     {
-        commands::delete_session(target_session, force);
+        commands::delete_session(paths, target_session, force);
     } else if let Some(path) = opts.server {
-        commands::start_server(path, opts.debug, opts.server_termios);
+        commands::start_server(paths, path, opts.debug, opts.server_termios);
     } else if opts.pty_host.is_some() {
         // Only reachable when `--pty-host` was not the first argument, so the
         // fast path in `main()` did not catch it. There is no control channel on
@@ -779,8 +824,8 @@ fn main() {
         remote_commands::exit(1);
     } else if opts.layout.is_some() || opts.layout_string.is_some() {
         if opts.session.is_some() || yinz_process::pane_context::inside_pane() {
-            let config = yinz_cli::setup::load_config(&opts).ok();
-            let options = Setup::from_cli_args(&opts).ok().map(|r| r.2);
+            let config = yinz_cli::setup::load_config(&opts, paths).ok();
+            let options = Setup::from_cli_args(&opts, paths).ok().map(|r| r.2);
             let new_layout_cli_action = CliAction::NewTab {
                 layout: opts.layout.clone(),
                 layout_string: opts.layout_string.clone(),
@@ -796,16 +841,38 @@ fn main() {
                 block_until_exit: false,
                 no_focus: false,
             };
-            commands::send_action_to_session(new_layout_cli_action, opts.session.clone(), config);
+            commands::send_action_to_session(
+                paths,
+                new_layout_cli_action,
+                opts.session.clone(),
+                config,
+            );
         } else {
-            commands::start_client(opts);
+            commands::start_client(paths, opts);
         }
     } else if let Some(layout_for_new_session) = &opts.new_session_with_layout {
         let mut opts = opts.clone();
         opts.new_session_with_layout = None;
         opts.layout = Some(layout_for_new_session.clone());
-        commands::start_client(opts);
+        commands::start_client(paths, opts);
     } else {
-        commands::start_client(opts);
+        commands::start_client(paths, opts);
+    }
+}
+
+/// This process's paths, from its environment and platform directories. A process that cannot
+/// determine them (no home directory and no `YINZ_SOCKET_DIR`) exits with the reason.
+fn process_paths() -> yinz_runtime::RuntimePaths {
+    yinz_runtime::RuntimePaths::from_process().unwrap_or_else(|error| {
+        eprintln!("Error: {error:#}");
+        std::process::exit(1);
+    })
+}
+
+/// The session `yinz update --session` names, checked like `--session` itself.
+fn update_session(opts: &CliArgs) -> Option<&str> {
+    match &opts.command {
+        Some(Command::Update { session, .. }) => session.as_deref(),
+        _ => None,
     }
 }

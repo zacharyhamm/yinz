@@ -9,6 +9,7 @@ workspace = true
 [dependencies]
 yinz-types = { workspace = true }
 yinz-runtime = { workspace = true }
+yinz-agent-runtime = { workspace = true }
 yinz-key-codec = { workspace = true }
 yinz-config = { workspace = true }
 yinz-ipc = { workspace = true }

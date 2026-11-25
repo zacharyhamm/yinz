@@ -37,6 +37,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -205,7 +206,16 @@ pub fn run_pty_host(label: String) -> ! {
     unsafe {
         close_fds::close_open_fds(protocol::CONTROL_FD + 1, &[]);
     }
-    yinz_runtime::logging::configure_logger();
+    // A supervisor resolves its own paths once, from the environment the server spawned it
+    // with, exactly as the server resolved them.
+    let paths = match yinz_runtime::RuntimePaths::from_process() {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        },
+    };
+    yinz_runtime::logging::configure_logger(&paths);
 
     // A new session (and therefore a new process group), so a SIGINT/SIGTERM/
     // SIGHUP aimed at the server's group cannot reach us. No double fork: staying
@@ -242,6 +252,7 @@ pub fn run_pty_host(label: String) -> ! {
         ServeConfig {
             label,
             handle_signals: true,
+            sockets: paths.socket_dir().to_path_buf(),
         },
     ) {
         Ok(()) => 0,
@@ -287,6 +298,8 @@ pub struct ServeConfig {
     /// process, so only the real supervisor binary does it. Tests drive `serve()`
     /// in-process and must not disturb the test harness.
     pub handle_signals: bool,
+    /// The local socket dir, under which the supervisor binds its control socket.
+    pub sockets: PathBuf,
 }
 
 /// Run one supervisor to completion over an already-connected control socket.
@@ -294,6 +307,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
     let ServeConfig {
         label,
         handle_signals,
+        sockets,
     } = config;
     let host_pid = ProcessId::new(std::process::id());
 
@@ -311,7 +325,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
     let host_id = protocol::new_host_id();
     // A bind failure is not fatal: the named socket only powers `pty-host
     // list|kill` and, later, re-attach. Pane creation must not depend on it.
-    let listener = match bind_listener(&host_id) {
+    let listener = match bind_listener(&sockets, &host_id) {
         Ok(listener) => Some(listener),
         Err(e) => {
             log::warn!("pty-host {host_id} could not bind its control socket: {e:#}");
@@ -325,7 +339,9 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
             yinz_version: VERSION.to_owned(),
             host_id: host_id.clone(),
             host_pid,
-            control_socket: listener.as_ref().map(|_| protocol::socket_path(&host_id)),
+            control_socket: listener
+                .as_ref()
+                .map(|_| protocol::socket_path(&sockets, &host_id)),
         },
     )
     .context("failed to send HelloAck")?;
@@ -337,7 +353,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
         log::warn!(
             "pty-host protocol mismatch: server speaks v{protocol_version}, we speak v{PROTOCOL_VERSION}"
         );
-        cleanup_socket(&host_id);
+        cleanup_socket(&sockets, &host_id);
         return Ok(());
     }
 
@@ -357,7 +373,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
         job_control,
     } = spawn
     else {
-        cleanup_socket(&host_id);
+        cleanup_socket(&sockets, &host_id);
         return Err(anyhow!("expected Spawn after the handshake"));
     };
 
@@ -372,6 +388,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
         state: State::Attached,
         ring: RingBuffer::new(),
         session: None,
+        sockets: sockets.clone(),
     };
 
     let (event_tx, event_rx) = mpsc::channel();
@@ -426,13 +443,13 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
                     message: format!("{e:#}"),
                 },
             );
-            cleanup_socket(&ctx.host_id);
+            cleanup_socket(&ctx.sockets, &ctx.host_id);
             return Err(e);
         },
     }
 
     let result = event_loop(&mut ctx, control, listener, event_rx, wake_rx);
-    cleanup_socket(&ctx.host_id);
+    cleanup_socket(&ctx.sockets, &ctx.host_id);
     result
 }
 
@@ -447,6 +464,7 @@ struct HostContext {
     state: State,
     ring: RingBuffer,
     session: Option<Session>,
+    sockets: PathBuf,
 }
 
 impl HostContext {
@@ -1160,8 +1178,8 @@ fn terminate(ctx: &mut HostContext, event_rx: &Receiver<HostEvent>) -> Result<()
     kill_current_child(ctx, event_rx).context("failed to terminate pane")
 }
 
-fn cleanup_socket(host_id: &SupervisorId) {
-    let path = protocol::socket_path(host_id);
+fn cleanup_socket(sockets: &Path, host_id: &SupervisorId) {
+    let path = protocol::socket_path(sockets, host_id);
     if path.exists() {
         let _ = std::fs::remove_file(&path);
     }
@@ -1174,10 +1192,10 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn bind_listener(host_id: &SupervisorId) -> Result<UnixListener> {
-    let dir = protocol::socket_dir();
+fn bind_listener(sockets: &Path, host_id: &SupervisorId) -> Result<UnixListener> {
+    let dir = protocol::socket_dir(sockets);
     ensure_secure_dir(&dir)?;
-    let path = protocol::socket_path(host_id);
+    let path = protocol::socket_path(sockets, host_id);
     protocol::check_socket_path_length(&path, 0)?;
     if path.exists() {
         let _ = std::fs::remove_file(&path);

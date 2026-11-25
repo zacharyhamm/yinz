@@ -30,6 +30,8 @@ pub(crate) struct CapturingOs {
     pub(crate) fail_client: Option<ClientId>,
     pub(crate) refused: Watched<Option<(ClientId, u64, std::time::Instant)>>,
     pub(crate) removed_clients: Watched<Vec<ClientId>>,
+    /// The runtime context session init handed the OS.
+    pub(crate) runtime_context: Watched<Option<std::sync::Arc<yinz_runtime::RuntimeContext>>>,
 }
 
 impl SupervisorThemeHooks for CapturingOs {}
@@ -87,7 +89,11 @@ impl TerminalProcesses for CapturingOs {
     }
 }
 
-impl TerminalSupervision for CapturingOs {}
+impl TerminalSupervision for CapturingOs {
+    fn set_runtime_context(&self, context: std::sync::Arc<yinz_runtime::RuntimeContext>) {
+        *self.runtime_context.lock() = Some(context);
+    }
+}
 
 impl RemotePanes for CapturingOs {}
 

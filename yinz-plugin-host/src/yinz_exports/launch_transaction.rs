@@ -499,6 +499,7 @@ pub(super) fn launch_with_preflight<'a>(
                     });
                 }
                 prepare_automation_agent(
+                    &*super::agent_control::session_paths(senders)?,
                     spec,
                     request.cwd,
                     request.project,

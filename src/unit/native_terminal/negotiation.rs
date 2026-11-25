@@ -532,6 +532,7 @@ fn render_negotiation_established_forward_uses_portable_pixels_and_terminal_asse
     };
     let consumer = std::thread::spawn(move || {
         yinz_native_terminal::run_forwarded(
+            std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process().unwrap()),
             args,
             opts,
             Stream::from(local).into(),
@@ -817,6 +818,7 @@ fn render_negotiation_established_forward_assembles_a_chunked_100_mib_image() {
     };
     let consumer = std::thread::spawn(move || {
         yinz_native_terminal::run_forwarded(
+            std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process().unwrap()),
             args,
             yinz_cli::args::CliArgs {
                 config: Some("/missing/local-config".into()),

@@ -45,10 +45,11 @@ fn recipient_source(version: &str, declared: bool) -> String {
 /// Pre-grant `permissions` to the plugin at `url`, so no permission modal stands between the
 /// test and the plugin's answer.
 fn grant(url: &str, permissions: Vec<PermissionType>) {
-    let cache_path = yinz_runtime::consts::YINZ_PLUGIN_PERMISSIONS_CACHE.clone();
+    let cache_path = yinz_integration_tests::test_env::paths()
+        .permissions_cache()
+        .to_path_buf();
     std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache =
-        yinz_config::permission::PermissionCache::from_path_or_default(Some(cache_path));
+    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
     cache.cache(
         yinz_runtime::plugin_location::parse_plugin_location(url, None)
             .unwrap()
@@ -160,7 +161,10 @@ fn plugin_request(
     plugin: &Path,
 ) -> yinz_types::cli::PluginResponse {
     yinz_client::store_client::plugin_request(
-        &yinz.session_name().into(),
+        &yinz_client::session_target::SessionTarget::local(
+            &yinz_integration_tests::test_env::paths(),
+            &yinz.session_name().into(),
+        ),
         yinz_types::cli::PluginRequest {
             operation,
             target: Some(plugin.display().to_string()),
@@ -179,7 +183,10 @@ fn plugin_request(
 /// `yinz plugins list`: every instance the session runs.
 fn plugins_list(yinz: &TestSession) -> Vec<PluginStatus> {
     yinz_client::store_client::plugin_request(
-        &yinz.session_name().into(),
+        &yinz_client::session_target::SessionTarget::local(
+            &yinz_integration_tests::test_env::paths(),
+            &yinz.session_name().into(),
+        ),
         yinz_types::cli::PluginRequest {
             operation: PluginOperation::List,
             target: None,
@@ -279,7 +286,12 @@ fn a_cold_pipe_to_an_undeclared_plugin_delivers_without_a_pane() {
 fn the_repl_leaves_no_plugin_pane_before_during_or_after() {
     let mut yinz = bare_session("", "layout { pane; }");
     assert_no_plugin_pane(&yinz, "before the REPL connects");
-    let mut repl = yinz_client::repl::Client::connect(&yinz.session_name().into(), None).unwrap();
+    let mut repl = yinz_client::repl::Client::connect(
+        &yinz_integration_tests::test_env::paths(),
+        &yinz.session_name().into(),
+        None,
+    )
+    .unwrap();
     let reply = repl.eval("(+ 40 2)").unwrap();
     assert!(
         reply.get("error").is_none() && reply.to_string().contains("42"),

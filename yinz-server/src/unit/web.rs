@@ -7,6 +7,7 @@ fn web_backend_shares_site_identity_quiesce_activation_and_reply() {
     let shutdown = Shutdown::default();
     let (sender, receiver) = channels::unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_context()),
         to_plugin: Some(shutdown.sender(sender)),
         ..Default::default()
     };

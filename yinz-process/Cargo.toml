@@ -14,6 +14,7 @@ interprocess = { workspace = true }
 yinz-types = { workspace = true }
 yinz-process-api = { workspace = true }
 yinz-runtime = { workspace = true }
+yinz-agent-runtime = { workspace = true }
 sysinfo = { version = "0.39.5", default-features = false, features = ["system"] }
 anyhow = { workspace = true }
 async-trait = { version = "0.1.50", default-features = false }

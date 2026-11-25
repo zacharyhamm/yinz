@@ -141,7 +141,7 @@ fn enqueue_agent_report(
     report: yinz_types::agent::report::AgentReport,
     accepted_at: std::time::Instant,
 ) -> Result<Enqueued> {
-    yinz_runtime::agent::report::validate_report(&report)?;
+    yinz_agent_runtime::report::validate_report(&report)?;
     let senders = senders.context("no session for report")?;
     // Hold the seal across the enqueue, so a report accepted here precedes the screen's
     // seal marker. The screen queue is unbounded, so the send cannot block.
@@ -172,7 +172,10 @@ fn accept_agent_report(
     let session_name = senders
         .map(|senders| senders.session.current())
         .unwrap_or_default();
-    let trace = yinz_runtime::agent::report::report_diagnostics(&report, &session_name);
+    let log = senders
+        .and_then(|senders| senders.context().ok())
+        .map(|context| context.paths.agent_environment().report_log());
+    let trace = yinz_agent_runtime::report::report_diagnostics(&report, &session_name, log);
     if trace.enabled {
         trace.record("acceptance", Duration::ZERO, "enter");
     }
@@ -1261,6 +1264,7 @@ pub(crate) fn route_thread_main(
                                     };
                                     let (live_sessions_map, resurrectable_sessions_map) =
                                         crate::background_jobs::scan_session_list_default_dirs(
+                                            &senders.context()?.paths,
                                             &session_name,
                                             &available_layouts,
                                             &plugin_list,

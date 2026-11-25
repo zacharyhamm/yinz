@@ -227,6 +227,7 @@ fn the_client_loop_releases_render_pressure_on_delivery_and_terminal_failure() {
                 recovery: &mut None,
                 send_client_instructions: None,
                 sessions: &mut crate::session_switch::Sessions::new(
+                    crate::test_support::test_paths(),
                     None,
                     "test".into(),
                     &Default::default(),

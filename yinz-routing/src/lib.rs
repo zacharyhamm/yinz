@@ -1257,12 +1257,19 @@ pub fn route_action(
             // Handed straight on to the source session, which does all of it —
             // including connecting back into this server to deliver the tab,
             // which our own route and pty threads then handle.
-            match yinz_bus::warp::warp_tab_from_session(
-                &senders.session.current(),
-                &from_session,
-                tab_id,
-                yinz_bus::warp::WARP_PULL_TIMEOUT,
-            ) {
+            let pulled = senders
+                .context()
+                .map_err(|error| format!("{error:#}"))
+                .and_then(|context| {
+                    yinz_bus::warp::warp_tab_from_session(
+                        context.paths.socket_dir(),
+                        &senders.session.current(),
+                        &from_session,
+                        tab_id,
+                        yinz_bus::warp::WARP_PULL_TIMEOUT,
+                    )
+                });
+            match pulled {
                 Ok(message) => {
                     send_output_to_client(cli_client_id, os_input.as_deref(), vec![message])
                 },

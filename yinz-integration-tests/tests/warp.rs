@@ -557,6 +557,7 @@ fn tab_groups_follow_separately_pulled_tabs() {
         {
             // Both fake servers share environment variables; pass the receiver's name explicitly.
             yinz_bus::warp::warp_tab_from_session(
+                yinz_integration_tests::test_env::paths().socket_dir(),
                 &receiver.session_name().into(),
                 &sender.session_name().into(),
                 yinz_types::internal_ids::TabId::new(tab.as_u64().unwrap() as usize),
@@ -1772,7 +1773,10 @@ fn agent_connection(
     yinz_ipc::ipc::IpcReceiverWithContext<yinz_ipc::ipc::ServerToClientMsg>,
 ) {
     let socket = yinz_ipc::consts::ipc_connect(
-        &yinz_runtime::consts::YINZ_SOCK_DIR.join(session.session_name()),
+        &yinz_integration_tests::test_env::paths()
+            .socket_dir()
+            .to_path_buf()
+            .join(session.session_name()),
     )
     .unwrap();
     let sender = yinz_ipc::ipc::IpcSenderWithContext::new(socket);
@@ -1825,7 +1829,7 @@ fn tracking_report(
         prompt: (name == "UserPromptSubmit").then(|| prompt.into()),
         ..Default::default()
     };
-    let trace = yinz_runtime::agent::report::ReportTrace::new(std::time::Instant::now());
+    let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
     let (mut sender, mut receiver) = agent_connection(session);
     sender
         .send_client_msg(ClientToServerMsg::AgentReport(AgentReport {
@@ -2059,8 +2063,16 @@ fn warp_disconnected_destination_restores_the_only_held_pane() {
     // Initialize isolation before resolving the lazy socket directory.
     yinz_integration_tests::test_env::init();
     let name = format!("warp-disconnect-{}", std::process::id());
-    std::fs::create_dir_all(&*yinz_runtime::consts::YINZ_SOCK_DIR).unwrap();
-    let path = yinz_runtime::consts::YINZ_SOCK_DIR.join(&name);
+    std::fs::create_dir_all(
+        &yinz_integration_tests::test_env::paths()
+            .socket_dir()
+            .to_path_buf(),
+    )
+    .unwrap();
+    let path = yinz_integration_tests::test_env::paths()
+        .socket_dir()
+        .to_path_buf()
+        .join(&name);
     let _socket = RemoveOnDrop(path.clone());
     let listener = ListenerOptions::new()
         .name(path.as_path().to_fs_name::<GenericFilePath>().unwrap())
@@ -2346,7 +2358,7 @@ fn restored_claude_observer_after_adoption() {
         panic!("expected Claude agent state");
     };
     let (mut sender, mut replies) = agent_connection(&source);
-    let trace = yinz_runtime::agent::report::ReportTrace::new(std::time::Instant::now());
+    let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
     sender
         .send_client_msg(ClientToServerMsg::AgentReport(AgentReport {
             report_id: trace.report_id,

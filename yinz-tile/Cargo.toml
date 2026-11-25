@@ -15,6 +15,7 @@ yinz-project-config = { workspace = true }
 yinz-plugin-authoring = { workspace = true }
 yinz-types = { workspace = true }
 yinz-runtime = { workspace = true }
+yinz-agent-runtime = { workspace = true }
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 fuzzy-matcher = { workspace = true }
 serde = { workspace = true }

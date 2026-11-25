@@ -33,6 +33,12 @@ fn harness() -> Harness {
         senders: ThreadSenders {
             to_screen: Some(SenderWithContext::new(to_screen)),
             to_pty: Some(SenderWithContext::new(to_pty)),
+            // The process's own paths: the suite's sessions bind under the socket dir the test
+            // environment selects, exactly where the warp looks.
+            context: Some(std::sync::Arc::new(yinz_runtime::RuntimeContext::new(
+                std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process().unwrap()),
+                yinz_types::internal_ids::HostId::new("test-host"),
+            ))),
             ..Default::default()
         },
         screen,
@@ -189,7 +195,15 @@ fn the_capability_probe_reads_its_answer_after_an_older_servers_pushes() {
     let listener = session.listener.as_ref().unwrap();
     let probe = {
         let name = session.name.clone();
-        std::thread::spawn(move || warp_capabilities(&name, Duration::from_secs(10)))
+        std::thread::spawn(move || {
+            warp_capabilities(
+                yinz_runtime::RuntimePaths::from_process()
+                    .unwrap()
+                    .socket_dir(),
+                &name,
+                Duration::from_secs(10),
+            )
+        })
     };
     let mut answer: IpcSenderWithContext<ServerToClientMsg> =
         IpcSenderWithContext::new(listener.accept().unwrap());
@@ -229,7 +243,15 @@ fn an_unanswered_capability_probe_times_out() {
     let listener = session.listener.as_ref().unwrap();
     let probe = {
         let name = session.name.clone();
-        std::thread::spawn(move || warp_capabilities(&name, TEST_TIMEOUT))
+        std::thread::spawn(move || {
+            warp_capabilities(
+                yinz_runtime::RuntimePaths::from_process()
+                    .unwrap()
+                    .socket_dir(),
+                &name,
+                TEST_TIMEOUT,
+            )
+        })
     };
     let mut request: IpcReceiverWithContext<ClientToServerMsg> =
         IpcReceiverWithContext::new(listener.accept().unwrap());
@@ -306,6 +328,9 @@ fn an_unreachable_target_releases_nothing() {
 #[test]
 fn bringing_a_pane_from_the_current_session_is_refused() {
     let result = warp_pane_from_session(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
         &yinz_types::internal_ids::SessionName::new("here"),
         &yinz_types::internal_ids::SessionName::new("here"),
         PaneId::Terminal(crate::TerminalId::new(3)),
@@ -322,6 +347,9 @@ fn bringing_a_pane_into_a_nameless_session_is_refused() {
     // no name has nothing to put in that field and must say so rather than
     // asking the far side to warp to "".
     let result = warp_pane_from_session(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
         &yinz_types::internal_ids::SessionName::new(""),
         &yinz_types::internal_ids::SessionName::new(unreachable_session("nameless")),
         PaneId::Terminal(crate::TerminalId::new(3)),
@@ -340,6 +368,9 @@ fn bringing_a_pane_from_an_unreachable_session_reports_which_one() {
     let missing = unreachable_session("source");
 
     let result = warp_pane_from_session(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
         &yinz_types::internal_ids::SessionName::new("here"),
         &yinz_types::internal_ids::SessionName::new(&missing),
         PaneId::Terminal(crate::TerminalId::new(3)),
@@ -505,6 +536,9 @@ fn an_unreachable_target_releases_no_part_of_a_tab() {
 #[test]
 fn bringing_a_tab_from_the_current_session_is_refused() {
     let result = warp_tab_from_session(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
         &yinz_types::internal_ids::SessionName::new("here"),
         &yinz_types::internal_ids::SessionName::new("here"),
         TabId::new(0),
@@ -519,6 +553,9 @@ fn bringing_a_tab_into_a_nameless_session_is_refused() {
     // A session with no name has no address to give the source, so asking would
     // send a tab to nowhere.
     let result = warp_tab_from_session(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
         &yinz_types::internal_ids::SessionName::new(""),
         &yinz_types::internal_ids::SessionName::new(unreachable_session("nameless-tab")),
         TabId::new(0),
@@ -536,6 +573,9 @@ fn bringing_a_tab_from_an_unreachable_session_reports_which_one() {
     let missing = unreachable_session("tab-source");
 
     let result = warp_tab_from_session(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
         &yinz_types::internal_ids::SessionName::new("here"),
         &yinz_types::internal_ids::SessionName::new(&missing),
         TabId::new(0),
@@ -692,8 +732,17 @@ struct FakeSession {
 impl FakeSession {
     fn bind(tag: &str) -> Self {
         let name = SessionName::new(format!("warp-test-{}-{tag}", std::process::id()));
-        std::fs::create_dir_all(&*yinz_runtime::consts::YINZ_SOCK_DIR).unwrap();
-        let path = yinz_runtime::consts::YINZ_SOCK_DIR.join(&name);
+        std::fs::create_dir_all(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir(),
+        )
+        .unwrap();
+        let path = yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf()
+            .join(&name);
         let listener = ListenerOptions::new()
             .name(path.as_path().to_fs_name::<GenericFilePath>().unwrap())
             .create_sync()
@@ -862,6 +911,9 @@ fn a_source_that_ends_without_answering_a_pane_pull_is_a_failure() {
             .unwrap();
     });
     let result = warp_pane_from_session(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
         &SessionName::new("here"),
         &session.name,
         PaneId::Terminal(crate::TerminalId::new(1)),

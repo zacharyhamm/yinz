@@ -32,7 +32,10 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
         snapshot.contains("Claude composer")
     });
 
-    let socket_path = yinz_runtime::consts::YINZ_SOCK_DIR.join(yinz.session_name());
+    let socket_path = yinz_integration_tests::test_env::paths()
+        .socket_dir()
+        .to_path_buf()
+        .join(yinz.session_name());
     let connect = || {
         let socket = yinz_ipc::consts::ipc_connect(&socket_path).unwrap();
         let sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);
@@ -45,7 +48,7 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
     let (mut sender, mut receiver) = connect();
     let send_report = |hook: HookEvent| {
         let (mut reports, mut replies) = connect();
-        let trace = yinz_runtime::agent::report::ReportTrace::new(std::time::Instant::now());
+        let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
         reports
             .send_client_msg(ClientToServerMsg::AgentReport(AgentReport {
                 report_id: trace.report_id,
@@ -170,7 +173,7 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
         snapshot.contains("Steering accepted")
     });
     // Native Post acquisition protects even work completed before the first registry sample.
-    let (mut launch, _) = yinz_runtime::agent::hooks::parse_hook_event(
+    let (mut launch, _) = yinz_agent_runtime::hooks::parse_hook_event(
         "claude",
         serde_json::json!({
             "hook_event_name":"PostToolUse","session_id":"claude-session","prompt_id":"initial",
@@ -344,7 +347,10 @@ impl NotificationIpc {
         IpcSenderWithContext<ClientToServerMsg>,
         yinz_ipc::ipc::IpcReceiverWithContext<ServerToClientMsg>,
     ) {
-        let path = yinz_runtime::consts::YINZ_SOCK_DIR.join(self.yinz.session_name());
+        let path = yinz_integration_tests::test_env::paths()
+            .socket_dir()
+            .to_path_buf()
+            .join(self.yinz.session_name());
         let sender = IpcSenderWithContext::<ClientToServerMsg>::new(
             yinz_ipc::consts::ipc_connect(&path).unwrap(),
         );
@@ -393,7 +399,7 @@ impl NotificationIpc {
 
     fn report(&self, hook: HookEvent) -> AgentResponse {
         let (mut sender, mut receiver) = self.connect();
-        let trace = yinz_runtime::agent::report::ReportTrace::new(std::time::Instant::now());
+        let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
         sender
             .send_client_msg(ClientToServerMsg::AgentReport(AgentReport {
                 report_id: trace.report_id,
@@ -430,7 +436,7 @@ impl NotificationIpc {
 
     fn native(&self, raw: serde_json::Value) -> HookEvent {
         let (mut hook, _) =
-            yinz_runtime::agent::hooks::parse_hook_event("claude", raw.to_string()).unwrap();
+            yinz_agent_runtime::hooks::parse_hook_event("claude", raw.to_string()).unwrap();
         hook.claude_notifications
             .get_or_insert_with(Default::default)
             .source = Some(Self::source());

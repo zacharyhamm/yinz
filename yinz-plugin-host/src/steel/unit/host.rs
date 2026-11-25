@@ -1113,7 +1113,6 @@ fn granted_cwd_queries_preserve_distinct_guest_path_projections() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     use yinz_bus::pty::PtyInstruction;
-    use yinz_runtime::consts::{YINZ_SOCK_DIR, YINZ_SOCK_MAX_LENGTH};
     use yinz_types::data::GetPaneCwdResponse;
     let mut env = env();
     env.plugin_id = yinz_types::internal_ids::PluginId::new(u32::MAX);
@@ -1151,8 +1150,8 @@ fn granted_cwd_queries_preserve_distinct_guest_path_projections() {
             dispatch(&mut env, json!("GetPluginIds")).unwrap(),
             json!({
                 "initial_cwd": initial, "plugin_id":u32::MAX, "client_id":u32::MAX, "yinz_pid":std::process::id(),
-                "host_id":yinz_runtime::host_identity::host_id(), "hostname":yinz_runtime::host_identity::host_display_name(),
-                "max_session_name_bytes": YINZ_SOCK_MAX_LENGTH.saturating_sub(YINZ_SOCK_DIR.join("x").as_os_str().len())
+                "host_id":yinz_types::internal_ids::HostId::new("test-host"), "hostname":yinz_runtime::host_identity::host_display_name(),
+                "max_session_name_bytes": yinz_runtime::consts::YINZ_SOCK_MAX_LENGTH.saturating_sub(crate::test_env::test_paths().socket_dir().to_path_buf().join("x").as_os_str().len())
             })
         );
         responder.join().unwrap();

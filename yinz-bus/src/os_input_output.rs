@@ -204,6 +204,9 @@ pub trait TerminalSupervision: Send + Sync {
     /// This server's absolute data directory, exported to local panes so their agent hooks
     /// can find its live update journal. Set once at session init, before any pane exists.
     fn set_session_data_dir(&self, _dir: PathBuf) {}
+    /// The session's paths and host identity, for spawns that read either. Set once at session
+    /// init, before any pane exists.
+    fn set_runtime_context(&self, _context: std::sync::Arc<yinz_runtime::RuntimeContext>) {}
     /// Terminate every pty-host supervisor this server owns, on the way out.
     fn shutdown_pty_hosts(&self) {}
     fn begin_confirmed_pty_host_shutdown(&self) -> Result<()> {

@@ -184,7 +184,15 @@ impl EventJournal {
         mut event: Value,
         resolved_projects: &[String],
     ) {
-        let host_id = json!(yinz_runtime::host_identity::host_id());
+        let Some(host_id) = host
+            .host_id()
+            .context("agent journal needs the host id")
+            .to_log()
+            .ok()
+        else {
+            return;
+        };
+        let host_id = json!(host_id);
         let session = host.session_name();
         self.sequence += 1;
         event["schema_version"] = 1.into();
@@ -241,7 +249,15 @@ impl EventJournal {
         mut options: EventSubscription,
         panes: impl Iterator<Item = &'a Value>,
     ) {
-        let host_id = json!(yinz_runtime::host_identity::host_id());
+        let Some(host_id) = host
+            .host_id()
+            .context("agent journal needs the host id")
+            .to_log()
+            .ok()
+        else {
+            return;
+        };
+        let host_id = json!(host_id);
         let session = host.session_name();
         let result = (|| -> Result<Subscriber> {
             canonicalize(&mut options)?;

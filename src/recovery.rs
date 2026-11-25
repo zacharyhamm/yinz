@@ -29,16 +29,16 @@ pub(crate) fn choose(candidates: &[Candidate]) -> Result<Outcome> {
         .context("choose session recovery")
 }
 
-pub(crate) fn local() -> Result<Option<String>> {
+pub(crate) fn local(paths: &yinz_runtime::RuntimePaths) -> Result<Option<String>> {
     use yinz_session::sessions::{dismiss_recovery, recovery_candidates};
-    let candidates = recovery_candidates()?;
+    let candidates = recovery_candidates(paths)?;
     if candidates.is_empty() {
         return Ok(None);
     }
     match choose(&candidates)? {
         Outcome::Picked(Destination::Local(name)) => Ok(Some(name.into_string())),
         Outcome::Picked(Destination::StartFresh) => {
-            dismiss_recovery(&candidates)?;
+            dismiss_recovery(paths, &candidates)?;
             Ok(None)
         },
         Outcome::Interrupted => crate::remote_commands::exit(yinz_client::INTERRUPTED_EXIT_STATUS),

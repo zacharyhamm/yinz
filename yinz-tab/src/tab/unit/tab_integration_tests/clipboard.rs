@@ -32,7 +32,10 @@ fn clipboard_history_records_explicit_copies_with_current_session_and_destinatio
             assert_eq!(entry.content, "héllo\0\n");
             assert_eq!(entry.destination, destination);
             assert_eq!(entry.yinz_session_name.as_str(), session);
-            assert_eq!(entry.host_id, yinz_runtime::host_identity::host_id());
+            assert_eq!(
+                entry.host_id,
+                yinz_types::internal_ids::HostId::new("test-host")
+            );
             assert!(entry.copied_at_ms > 0);
         }
     }

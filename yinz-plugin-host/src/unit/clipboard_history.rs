@@ -95,6 +95,7 @@ fn clipboard_worker_drains_in_order_and_continues_after_a_storage_error() {
     let data = PluginDataStore::new(dir.path());
     let (to_plugin, receiver) = channels::unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_plugin: Some(SenderWithContext::new(to_plugin)),
         ..Default::default()
     };
@@ -156,7 +157,10 @@ fn clipboard_update_pause_flushes_preceding_writes_and_holds_following_writes() 
     let (shutdown, mut finished) = tokio::sync::mpsc::channel(1);
     let writer = start_worker(
         Arc::new(PluginDataStore::new(dir.path())),
-        ThreadSenders::default(),
+        ThreadSenders {
+            context: Some(crate::test_env::test_context()),
+            ..Default::default()
+        },
         shutdown,
     );
     writer

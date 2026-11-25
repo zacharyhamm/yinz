@@ -10,7 +10,7 @@ use yinz_cli::args::{Agent, CliAction, CliArgs, Command, Plugins, Sessions};
 use yinz_client::{
     cli_client::StreamEnd,
     remote_sessions::{self, StartupCancellation},
-    session_target::{SessionEndpoint, SessionTarget},
+    session_target::SessionTarget,
 };
 use yinz_config::config::Config;
 use yinz_process::ssh;
@@ -179,20 +179,20 @@ pub(crate) fn take_startup_cancellation() -> Option<StartupCancellation> {
             .take()
     })
 }
-pub(crate) fn target(name: &SessionName) -> SessionTarget {
-    selected().cloned().unwrap_or_else(|| SessionTarget {
-        name: name.clone(),
-        socket: name.socket(),
-    })
+pub(crate) fn target(paths: &yinz_runtime::RuntimePaths, name: &SessionName) -> SessionTarget {
+    selected()
+        .cloned()
+        .unwrap_or_else(|| SessionTarget::local(paths, name))
 }
 /// The session a command addresses and the pane calling it. A local shell's session and pane
 /// identity never apply to a selected remote session.
 pub(crate) fn pane_target(
+    paths: &yinz_runtime::RuntimePaths,
     explicit: Option<SessionName>,
 ) -> Result<(Option<SessionName>, Option<TerminalId>)> {
     match selected() {
         Some(target) => Ok((Some(target.name.clone()), None)),
-        None => yinz_process::pane_context::target(explicit),
+        None => yinz_process::pane_context::target(explicit, paths.socket_dir()),
     }
 }
 /// Local streams end when the server closes them. Through SSH, a close without the server's
@@ -309,14 +309,14 @@ fn confirm_all_sessions(
     Ok(())
 }
 
-fn handle(request: &str, opts: &mut CliArgs) -> Result<()> {
+fn handle(paths: &yinz_runtime::RuntimePaths, request: &str, opts: &mut CliArgs) -> Result<()> {
     let versions: RequestVersions =
         serde_json::from_str(request).context("decode remote CLI request versions")?;
     remote_sessions::check_versions(&versions.version, versions.contract, versions.bootstrap)
         .context("check remote CLI request")?;
     let request: Request = serde_json::from_str(request).context("decode remote CLI request")?;
     let Some(command) = request.command else {
-        let config = yinz_cli::setup::load_config(opts)
+        let config = yinz_cli::setup::load_config(opts, paths)
             .map_err(|e| anyhow!("{e}"))
             .context("load remote configuration")?;
         let kdl = config
@@ -426,7 +426,7 @@ fn select_name(explicit: Option<&str>, names: Vec<SessionName>, host: &str) -> R
     }
 }
 
-pub(crate) fn dispatch(opts: &mut CliArgs) -> Result<()> {
+pub(crate) fn dispatch(paths: &yinz_runtime::RuntimePaths, opts: &mut CliArgs) -> Result<()> {
     // Password provisioning always targets this machine, including when a global
     // --remote option was inherited from a wrapper or shell function.
     if matches!(
@@ -437,20 +437,21 @@ pub(crate) fn dispatch(opts: &mut CliArgs) -> Result<()> {
         return Ok(());
     }
     if let Some(Command::RemoteCommand { request }) = &opts.command {
-        return handle(&request.clone(), opts);
+        return handle(paths, &request.clone(), opts);
     }
     let Some(host) = opts.remote.clone() else {
         return Ok(());
     };
     match route(opts.command.as_ref()) {
         Route::New => {
-            yinz_runtime::logging::configure_logger();
+            yinz_runtime::logging::configure_logger(paths);
             std::process::exit(
-                crate::remote_session::start(opts, &host).context("start a remote session")?,
+                crate::remote_session::start(paths, opts, &host)
+                    .context("start a remote session")?,
             );
         },
         Route::Attach => {
-            yinz_runtime::logging::configure_logger();
+            yinz_runtime::logging::configure_logger(paths);
             let Some(Command::Sessions(Sessions::Attach {
                 session_name,
                 create,
@@ -460,7 +461,7 @@ pub(crate) fn dispatch(opts: &mut CliArgs) -> Result<()> {
                 bail!("expected remote attach arguments")
             };
             std::process::exit(
-                crate::remote_session::attach(opts, &host, session_name.as_deref(), *create)
+                crate::remote_session::attach(paths, opts, &host, session_name.as_deref(), *create)
                     .context("attach to the remote session")?,
             );
         },
@@ -479,7 +480,7 @@ pub(crate) fn dispatch(opts: &mut CliArgs) -> Result<()> {
         "remote commands do not support local server, layout, or data-directory overrides"
     );
     let local_config =
-        crate::remote_session::read_local_config(opts).context("read SSH configuration")?;
+        crate::remote_session::read_local_config(paths, opts).context("read SSH configuration")?;
     let cancellation = StartupCancellation::new().context("watch for remote startup signals")?;
     let mut request = Request {
         version: VERSION.into(),
@@ -490,7 +491,7 @@ pub(crate) fn dispatch(opts: &mut CliArgs) -> Result<()> {
     };
     if route(opts.command.as_ref()) == Route::Host {
         // This route exits below, before main would configure the logger.
-        yinz_runtime::logging::configure_logger();
+        yinz_runtime::logging::configure_logger(paths);
         request.command = opts.command.clone();
         // Session-targeting host commands should be as explicit as local commands run outside a pane.
         if let Some(Command::Sessions(
@@ -538,6 +539,7 @@ pub(crate) fn dispatch(opts: &mut CliArgs) -> Result<()> {
         };
         let name = select_name(explicit, names, &host).context("select the remote session")?;
         let forward = remote_sessions::connect(
+            paths.socket_dir(),
             &host,
             name.as_str(),
             false,

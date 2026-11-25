@@ -45,7 +45,13 @@ fn action_and_pipe_clients_fail_when_the_server_disconnects() {
         // failing on EOF, so this regression does not itself spin forever.
         os.queue_from_server(ServerToClientMsg::Log { lines: vec![] });
         assert_eq!(
-            start_cli_client(Box::new(os), &"test".into(), vec![action], None),
+            start_cli_client(
+                Box::new(os),
+                &crate::test_support::test_paths(),
+                &"test".into(),
+                vec![action],
+                None
+            ),
             2
         );
     }
@@ -66,6 +72,7 @@ fn streaming_clients_do_not_treat_a_malformed_message_as_eof() {
         if events {
             start_events_client(
                 Box::new(os.clone()),
+                &crate::test_support::test_paths(),
                 &"test".into(),
                 EventsCli {
                     event_type: vec![],
@@ -76,6 +83,7 @@ fn streaming_clients_do_not_treat_a_malformed_message_as_eof() {
         } else {
             start_subscribe_client(
                 Box::new(os.clone()),
+                &crate::test_support::test_paths(),
                 &"test".into(),
                 SubscribeCli {
                     pane_id: vec!["1".into()],
@@ -98,6 +106,7 @@ fn invalid_pipe_input_is_an_error_not_end_of_input() {
     assert_eq!(
         start_cli_client(
             Box::new(os.clone()),
+            &crate::test_support::test_paths(),
             &"test".into(),
             vec![pipe_action(None)],
             None,
@@ -127,6 +136,7 @@ fn pipe_output_accepts_closed_stdout_but_reports_other_write_errors() {
         assert_eq!(
             start_cli_client(
                 Box::new(os),
+                &crate::test_support::test_paths(),
                 &"test".into(),
                 vec![pipe_action(Some("input".into()))],
                 None,
@@ -157,6 +167,7 @@ fn action_and_pipe_logs_accept_closed_stdout_but_report_other_write_errors() {
             assert_eq!(
                 start_cli_client(
                     Box::new(os.clone()),
+                    &crate::test_support::test_paths(),
                     &"test".into(),
                     vec![action.clone()],
                     None
@@ -183,6 +194,7 @@ fn an_action_error_before_its_unblock_exits_non_zero() {
     assert_eq!(
         start_cli_client(
             Box::new(os.clone()),
+            &crate::test_support::test_paths(),
             &"test".into(),
             vec![Action::NoOp],
             None
@@ -208,6 +220,7 @@ fn a_pipe_error_before_its_unblock_exits_non_zero() {
     assert_eq!(
         start_cli_client(
             Box::new(os.clone()),
+            &crate::test_support::test_paths(),
             &"test".into(),
             vec![pipe_action(Some("input".into()))],
             None,
@@ -244,6 +257,7 @@ fn pipe_input_eof_waits_for_the_final_response() {
         assert_eq!(
             start_cli_client(
                 Box::new(os.clone()),
+                &crate::test_support::test_paths(),
                 &"test".into(),
                 vec![pipe_action(None)],
                 None,
@@ -284,6 +298,7 @@ fn lifecycle_stream_shares_json_output_and_cleans_up_on_broken_stdout_or_eof() {
             os.queue_server_hangup();
             start_events_client(
                 Box::new(os.clone()),
+                &crate::test_support::test_paths(),
                 &"test".into(),
                 EventsCli {
                     event_type: vec!["agent_lifecycle".into()],
@@ -330,7 +345,13 @@ fn pipe_focus_survives_explicit_payload_stdin_and_eof() {
         };
         *focus_plugin = focus;
         assert_eq!(
-            start_cli_client(Box::new(os.clone()), &"test".into(), vec![action], None),
+            start_cli_client(
+                Box::new(os.clone()),
+                &crate::test_support::test_paths(),
+                &"test".into(),
+                vec![action],
+                None
+            ),
             0
         );
         let forwarded: Vec<_> = os

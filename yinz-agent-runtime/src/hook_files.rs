@@ -1,9 +1,9 @@
 //! Installation of provider-owned hook files. Agent-specific content comes from Scheme providers.
-use crate::errors::prelude::*;
 use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+use yinz_errors::prelude::*;
 use yinz_types::agent::provider::{AgentHookArtifact, AgentHookBase};
 
 pub fn path(hook: &AgentHookArtifact, home: &Path, config: &Path) -> PathBuf {

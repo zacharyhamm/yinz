@@ -18,22 +18,20 @@ use log4rs::append::rolling_file::{
 use log4rs::config::{Appender, Config, Logger, Root};
 use log4rs::encode::pattern::PatternEncoder;
 
-use crate::consts::{YINZ_TMP_DIR, YINZ_TMP_LOG_DIR, YINZ_TMP_LOG_FILE};
+use crate::paths::RuntimePaths;
 use crate::shared::set_permissions;
 
 const LOG_MAX_BYTES: u64 = 1024 * 1024 * 16; // 16 MiB per log
 
-pub fn configure_logger() {
-    atomic_create_dir(&YINZ_TMP_DIR).unwrap();
-    atomic_create_dir(&YINZ_TMP_LOG_DIR).unwrap();
-    atomic_create_file(&YINZ_TMP_LOG_FILE).unwrap();
+/// Send this process's log to `paths`' log file, rolling it at 16 MiB.
+pub fn configure_logger(paths: &RuntimePaths) {
+    atomic_create_dir(paths.tmp_dir()).unwrap();
+    atomic_create_dir(paths.log_dir()).unwrap();
+    atomic_create_file(paths.log_file()).unwrap();
 
     let trigger = SizeTrigger::new(LOG_MAX_BYTES);
     let roller = FixedWindowRoller::builder()
-        .build(
-            YINZ_TMP_LOG_DIR.join("yinz.log.old.{}").to_str().unwrap(),
-            1,
-        )
+        .build(paths.log_dir().join("yinz.log.old.{}").to_str().unwrap(), 1)
         .unwrap();
 
     // {n} means platform dependent newline
@@ -44,7 +42,7 @@ pub fn configure_logger() {
     let log_file = RollingFileAppender::builder()
         .encoder(Box::new(PatternEncoder::new(file_pattern)))
         .build(
-            &*YINZ_TMP_LOG_FILE,
+            paths.log_file(),
             Box::new(CompoundPolicy::new(Box::new(trigger), Box::new(roller))),
         )
         .unwrap();
@@ -88,9 +86,10 @@ pub fn atomic_create_dir(dir_name: &Path) -> io::Result<()> {
     crate::shared::ensure_secure_dir(dir_name).map_err(io::Error::other)
 }
 
-pub fn debug_to_file(message: &[u8], terminal_id: i32) -> io::Result<()> {
+/// Append raw pane bytes to `<log_dir>/yinz-<terminal_id>.log`, for `--debug`.
+pub fn debug_to_file(log_dir: &Path, message: &[u8], terminal_id: i32) -> io::Result<()> {
     let mut path = PathBuf::new();
-    path.push(&*YINZ_TMP_LOG_DIR);
+    path.push(log_dir);
     path.push(format!("yinz-{}.log", terminal_id));
 
     let mut file = fs::OpenOptions::new()

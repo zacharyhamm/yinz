@@ -73,8 +73,11 @@ fn attach_boolean_options_survive_setup_and_the_final_command_merge() -> Result<
                         argv.extend(["--disable-splash-screen".to_owned(), value.to_string()]);
                     }
                     let args = CliArgs::try_parse_from(argv).context("parse attach options")?;
-                    let (_, _, options, _, options_without_layout) = Setup::from_cli_args(&args)
-                        .map_err(|error| anyhow!("load attach configuration: {error}"))?;
+                    let (_, _, options, _, options_without_layout) = Setup::from_cli_args(
+                        &args,
+                        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+                    )
+                    .map_err(|error| anyhow!("load attach configuration: {error}"))?;
                     let Some(Command::Sessions(Sessions::Attach {
                         options: Some(cli), ..
                     })) = args.command

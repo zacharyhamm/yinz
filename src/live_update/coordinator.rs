@@ -21,6 +21,7 @@ std::thread_local! {
 /// The binding is proved by a real exec and restored-frame receipt, never by a
 /// matching version or installation alone.
 pub(super) fn resume_client(
+    paths: &yinz_runtime::RuntimePaths,
     socket: &Path,
     data_dir: &Path,
     original: ClientId,
@@ -211,7 +212,7 @@ pub(super) fn resume_client(
             .retain(|id| *id != original);
         store.save()?;
         let mut source = locate_server(&store, false)?;
-        finish_forward(&mut store, source.as_mut(), Some(&mut replacement))
+        finish_forward(paths, &mut store, source.as_mut(), Some(&mut replacement))
     })();
     if let Err(error) = &result {
         store
@@ -227,32 +228,35 @@ pub(super) fn resume_client(
     result
 }
 
-pub fn run(socket: &Path, data_dir: &Path, operation: &str) -> Result<()> {
+pub fn run(
+    paths: &yinz_runtime::RuntimePaths,
+    socket: &Path,
+    data_dir: &Path,
+    operation: &str,
+) -> Result<()> {
     let store = Store::open(socket, data_dir, operation)?;
     anyhow::ensure!(
         store.journal.operation == operation,
         "another update now owns this session"
     );
-    run_store(store)
+    run_store(paths, store)
 }
 
 pub fn run_with_channel(
+    paths: &yinz_runtime::RuntimePaths,
     socket: &Path,
     data_dir: &Path,
     operation: &str,
     source_build: bool,
     channel: ReleaseChannel,
 ) -> Result<()> {
-    run_store(Store::open_with_channel(
-        socket,
-        data_dir,
-        operation,
-        source_build,
-        channel,
-    )?)
+    run_store(
+        paths,
+        Store::open_with_channel(socket, data_dir, operation, source_build, channel)?,
+    )
 }
 
-fn run_store(mut store: Store) -> Result<()> {
+fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) -> Result<()> {
     if matches!(store.journal.phase, Phase::Complete | Phase::Failed) {
         return Ok(());
     }
@@ -271,7 +275,7 @@ fn run_store(mut store: Store) -> Result<()> {
         );
         let mut recreated = false;
         if !store.journal.handoff_committed && source.is_none() && store.journal.source.is_some() {
-            match recreate_source(&mut store) {
+            match recreate_source(paths, &mut store) {
                 Ok(recovery) => {
                     // recreate_source has already initialized and restored clients.
                     recreated = true;
@@ -294,12 +298,12 @@ fn run_store(mut store: Store) -> Result<()> {
             initialize_recovery_source(&store, source)?;
         }
         if store.journal.handoff_committed {
-            finish_forward(&mut store, source.as_mut(), None)
+            finish_forward(paths, &mut store, source.as_mut(), None)
         } else if let Some(source) = source.as_mut() {
             if store.journal.phase == Phase::Discover {
-                execute(&mut store, source)
+                execute(paths, &mut store, source)
             } else {
-                recover(&mut store, source, None)
+                recover(paths, &mut store, source, None)
             }
         } else {
             store.phase(Phase::RecoveryRequired)?;
@@ -340,7 +344,11 @@ fn record_discovery_failure(store: &mut Store, error: &anyhow::Error) -> Result<
     }
 }
 
-fn execute(store: &mut Store, source: &mut Connection) -> Result<()> {
+fn execute(
+    paths: &yinz_runtime::RuntimePaths,
+    store: &mut Store,
+    source: &mut Connection,
+) -> Result<()> {
     let operation = store.journal.operation.clone();
     let inventory: Inventory =
         serde_json::from_value(source.request(&operation, Command::Inventory)?)
@@ -361,15 +369,15 @@ fn execute(store: &mut Store, source: &mut Connection) -> Result<()> {
         },
     )?;
     if store.journal.source_build {
-        let release = build_source_release(store, source, &inventory)?;
+        let release = build_source_release(paths, store, source, &inventory)?;
         let inventory: Inventory =
             serde_json::from_value(source.request(&operation, Command::Inventory)?)
                 .context("refresh participants after source compilation")?;
-        return execute_release(store, source, inventory, release);
+        return execute_release(paths, store, source, inventory, release);
     }
     let http = http_client()?;
     let release = resolve_release(store, &mut |url, out| update::download(&http, url, out))?;
-    execute_release(store, source, inventory, release)
+    execute_release(paths, store, source, inventory, release)
 }
 
 /// A crash after pinning but before preparation must not rediscover a newer tag.
@@ -402,6 +410,7 @@ fn record_source_build_failure(store: &mut Store, error: &anyhow::Error) -> Resu
 }
 
 fn build_source_release(
+    paths: &yinz_runtime::RuntimePaths,
     store: &mut Store,
     source: &mut Connection,
     inventory: &Inventory,
@@ -415,7 +424,7 @@ fn build_source_release(
             .assets
             .data_dir
             .as_deref()
-            .unwrap_or(&yinz_runtime::home::get_default_data_dir()),
+            .unwrap_or(paths.data_dir()),
     )?;
     targets.insert(server.target);
     for client in &inventory.clients {
@@ -510,6 +519,7 @@ fn build_source_release(
 }
 
 fn transfer_source_artifact(
+    paths: &yinz_runtime::RuntimePaths,
     store: &Store,
     source: &mut Connection,
     index: usize,
@@ -534,6 +544,7 @@ fn transfer_source_artifact(
             break;
         }
         let reply = participant(
+            paths,
             source,
             &store.journal,
             index,
@@ -749,6 +760,7 @@ fn inventory_update_hosts(
 }
 
 fn prepare_update_participants(
+    paths: &yinz_runtime::RuntimePaths,
     store: &mut Store,
     source: &mut Connection,
     release: &update::Release,
@@ -774,11 +786,12 @@ fn prepare_update_participants(
                     artifact.target == store.journal.participants[index].installation.target
                 })
                 .context("a participant requires an unbuilt source target; retry a new update")?;
-            transfer_source_artifact(store, source, index, artifact)?;
+            transfer_source_artifact(paths, store, source, index, artifact)?;
         }
         set_installation_state(&mut store.journal, index, "preparing");
         store.save()?;
         participant(
+            paths,
             source,
             &store.journal,
             index,
@@ -798,6 +811,7 @@ fn prepare_update_participants(
 }
 
 fn reconcile_update_participants(
+    paths: &yinz_runtime::RuntimePaths,
     store: &mut Store,
     source: &mut Connection,
     release: &update::Release,
@@ -809,11 +823,12 @@ fn reconcile_update_participants(
     inventory_update_clients(store, source, &current, release)?;
     let config = decode_configuration(&current.configuration)?;
     inventory_update_hosts(store, release, migration.remote_hosts.clone(), &config)?;
-    prepare_update_participants(store, source, release)
+    prepare_update_participants(paths, store, source, release)
 }
 
 /// The release is resolved exactly once, before any participant is prepared.
 pub(super) fn execute_release(
+    paths: &yinz_runtime::RuntimePaths,
     store: &mut Store,
     source: &mut Connection,
     inventory: Inventory,
@@ -845,13 +860,15 @@ pub(super) fn execute_release(
         let migration = wait_for_update_preparation(store, source)?;
         store.journal.migration = Some(migration);
         store.save()?;
-        let mut installation: Installation =
-            serde_json::from_value(participate(ParticipantInvocation {
+        let mut installation: Installation = serde_json::from_value(participate(
+            paths,
+            ParticipantInvocation {
                 data_dir: inventory.assets.data_dir.clone(),
                 executable: inventory.executable.clone(),
                 request: ParticipantRequest::Inventory,
-            })?)
-            .context("decode server installation")?;
+            },
+        )?)
+        .context("decode server installation")?;
         installation.running_version = inventory.running_version.clone();
         store.journal.participants.push(Participant {
             installation,
@@ -921,7 +938,7 @@ pub(super) fn execute_release(
                 ),
             },
         )?;
-        prepare_update_participants(store, source, &release)?;
+        prepare_update_participants(paths, store, source, &release)?;
         Ok(())
     })();
     if let Err(error) = prepared {
@@ -929,7 +946,7 @@ pub(super) fn execute_release(
             .journal
             .errors
             .push(format!("Preparation failed: {error:#}"));
-        recover(store, source, None)?;
+        recover(paths, store, source, None)?;
         return Err(error);
     }
     if store.journal.phase == Phase::Complete {
@@ -948,7 +965,7 @@ pub(super) fn execute_release(
             },
         )?;
         let migration = wait_for_update_preparation(store, source)?;
-        reconcile_update_participants(store, source, &release, &migration)?;
+        reconcile_update_participants(paths, store, source, &release, &migration)?;
         store.journal.migration = Some(migration);
         store.save()?;
         store.phase(Phase::Transfer)?;
@@ -965,7 +982,7 @@ pub(super) fn execute_release(
                 .context("decode frozen migration inventory")?;
         // Reconcile the authoritative frozen inventory as well: completions
         // admitted during preparation may reveal another host or attachment.
-        reconcile_update_participants(store, source, &release, &actual)?;
+        reconcile_update_participants(paths, store, source, &release, &actual)?;
         store.journal.migration = Some(actual);
         let frozen: Inventory =
             serde_json::from_value(source.request(&operation, Command::Inventory)?)
@@ -994,7 +1011,7 @@ pub(super) fn execute_release(
         original.configuration = frozen.configuration;
         original.themes = frozen.themes;
         store.save()?;
-        publish_participants(store, source)?;
+        publish_participants(paths, store, source)?;
         start_replacement(store)
     })();
     let mut replacement = match publication {
@@ -1004,7 +1021,7 @@ pub(super) fn execute_release(
                 .journal
                 .errors
                 .push(format!("Publication failed: {error:#}"));
-            recover(store, source, None)?;
+            recover(paths, store, source, None)?;
             return Err(error);
         },
     };
@@ -1072,11 +1089,11 @@ pub(super) fn execute_release(
             // discard fresh input. Keep the working owner and backups for recovery.
             store.phase(Phase::RecoveryRequired)?;
         } else {
-            recover(store, source, Some(&mut replacement))?;
+            recover(paths, store, source, Some(&mut replacement))?;
         }
         return Err(error);
     }
-    commit(store, Some(source), &mut replacement)
+    commit(paths, store, Some(source), &mut replacement)
 }
 
 fn cleanup_remote_helpers(store: &mut Store) -> Result<()> {
@@ -1113,13 +1130,18 @@ fn cleanup_remote_helpers(store: &mut Store) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn publish_participants(store: &mut Store, source: &mut Connection) -> Result<()> {
+pub(super) fn publish_participants(
+    paths: &yinz_runtime::RuntimePaths,
+    store: &mut Store,
+    source: &mut Connection,
+) -> Result<()> {
     let operation = store.journal.operation.clone();
     let unique = unique_participants(&store.journal);
     for &index in &unique {
         set_installation_state(&mut store.journal, index, "publishing");
         store.save()?;
         participant(
+            paths,
             source,
             &store.journal,
             index,
@@ -1139,6 +1161,7 @@ pub(super) fn publish_participants(store: &mut Store, source: &mut Connection) -
             if !store.journal.disconnected_clients.contains(&id))
         {
             participant(
+                paths,
                 source,
                 &store.journal,
                 index,
@@ -1171,6 +1194,7 @@ fn unique_participants(journal: &Journal) -> Vec<usize> {
 }
 
 fn participant(
+    paths: &yinz_runtime::RuntimePaths,
     source: &mut Connection,
     journal: &Journal,
     index: usize,
@@ -1178,11 +1202,14 @@ fn participant(
 ) -> Result<serde_json::Value> {
     let p = &journal.participants[index];
     match &p.route {
-        Route::Server => participate(ParticipantInvocation {
-            data_dir: Some(p.installation.data_dir.clone()),
-            executable: p.installation.executable.clone(),
-            request,
-        }),
+        Route::Server => participate(
+            paths,
+            ParticipantInvocation {
+                data_dir: Some(p.installation.data_dir.clone()),
+                executable: p.installation.executable.clone(),
+                request,
+            },
+        ),
         Route::Client(id) => client_participant(source, &journal.operation, *id, request),
         Route::Remote { host, helper, .. } => {
             let config: yinz_config::config::Config = decode_configuration(
@@ -1214,6 +1241,7 @@ fn prepare_unconfirmed(participant: &Participant) -> bool {
 }
 
 fn rollback_participant(
+    paths: &yinz_runtime::RuntimePaths,
     source: &mut Connection,
     store: &Store,
     index: usize,
@@ -1224,17 +1252,20 @@ fn rollback_participant(
         prepare_unconfirmed: prepare_unconfirmed(participant),
     };
     if !matches!(participant.route, Route::Client(_)) {
-        return self::participant(source, &store.journal, index, request);
+        return self::participant(paths, source, &store.journal, index, request);
     }
     if store.journal.participants.iter().any(|candidate| {
         matches!(candidate.route, Route::Server)
             && candidate.installation.host == participant.installation.host
     }) {
-        return participate(ParticipantInvocation {
-            executable: participant.installation.executable.clone(),
-            data_dir: Some(participant.installation.data_dir.clone()),
-            request,
-        });
+        return participate(
+            paths,
+            ParticipantInvocation {
+                executable: participant.installation.executable.clone(),
+                data_dir: Some(participant.installation.data_dir.clone()),
+                request,
+            },
+        );
     }
     // A restarted source assigns fresh client IDs. An attachment ID or a resume
     // claim alone is not proof that it can recover this installation.
@@ -1684,7 +1715,7 @@ fn initialize_recovery_source(store: &Store, source: &mut Connection) -> Result<
 
 /// Recover a source which died after its full frozen snapshot became durable,
 /// while the coordinator still has authority to roll the installation back.
-fn recreate_source(store: &mut Store) -> Result<Connection> {
+fn recreate_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Result<Connection> {
     anyhow::ensure!(
         !store.journal.handoff_committed,
         "cannot cold-roll back a committed handoff"
@@ -1753,8 +1784,8 @@ fn recreate_source(store: &mut Store) -> Result<Connection> {
         };
         let result=match &participant.route {
             Route::Remote{host,helper,..}=>transport::remote_participant(host,helper,&invocation,&config.env),
-            Route::Server=>participate(invocation),
-            Route::Client(_) if participant.installation.host==server_host=>participate(invocation),
+            Route::Server=>participate(paths, invocation),
+            Route::Client(_) if participant.installation.host==server_host=>participate(paths, invocation),
             Route::Client(_)=>Err(anyhow!("remote client installation {} is disconnected; its rollback receipt remains pending",participant.installation.executable.display())),
         };
         match result {
@@ -2050,6 +2081,7 @@ pub(super) fn manual_commit_candidates(
 }
 
 fn commit_participant(
+    paths: &yinz_runtime::RuntimePaths,
     store: &Store,
     index: usize,
     mut source: Option<&mut Connection>,
@@ -2061,11 +2093,14 @@ fn commit_participant(
         operation: operation.clone(),
     };
     match &participant_record.route {
-        Route::Server => participate(ParticipantInvocation {
-            executable: participant_record.installation.executable.clone(),
-            data_dir: Some(participant_record.installation.data_dir.clone()),
-            request,
-        }),
+        Route::Server => participate(
+            paths,
+            ParticipantInvocation {
+                executable: participant_record.installation.executable.clone(),
+                data_dir: Some(participant_record.installation.data_dir.clone()),
+                request,
+            },
+        ),
         Route::Remote { host, helper, .. } => {
             let configuration: yinz_config::config::Config = decode_configuration(
                 &store
@@ -2236,6 +2271,7 @@ fn verify_source_readiness(store: &Store, replacement: &mut Connection) -> Resul
 }
 
 fn commit(
+    paths: &yinz_runtime::RuntimePaths,
     store: &mut Store,
     mut source: Option<&mut Connection>,
     replacement: &mut Connection,
@@ -2261,7 +2297,7 @@ fn commit(
         if store.journal.participants[index].state == "committed" {
             continue;
         }
-        match commit_participant(store, index, source.as_deref_mut(), replacement) {
+        match commit_participant(paths, store, index, source.as_deref_mut(), replacement) {
             Ok(_) => set_installation_state(&mut store.journal, index, "committed"),
             Err(error) => failures.push(format!("{error:#}")),
         }
@@ -2321,7 +2357,11 @@ fn notify_plugin_repair(
 /// there is no live migration to finish.
 /// Honor the durable handoff decision and release installation claims without
 /// replaying a stale terminal snapshot into a newer session.
-fn finish_retired(store: &mut Store, mut source: Option<&mut Connection>) -> Result<()> {
+fn finish_retired(
+    paths: &yinz_runtime::RuntimePaths,
+    store: &mut Store,
+    mut source: Option<&mut Connection>,
+) -> Result<()> {
     anyhow::ensure!(
         store.journal.handoff_committed,
         "session handoff is not committed"
@@ -2355,13 +2395,16 @@ fn finish_retired(store: &mut Store, mut source: Option<&mut Connection>) -> Res
         anyhow::ensure!(matches!(participant.route, Route::Server),
             "retired session has an uncommitted remote installation {}; recover that participant on its host; backups retained",
             participant.installation.executable.display());
-        participate(ParticipantInvocation {
-            executable: participant.installation.executable.clone(),
-            data_dir: Some(participant.installation.data_dir.clone()),
-            request: ParticipantRequest::Commit {
-                operation: store.journal.operation.clone(),
+        participate(
+            paths,
+            ParticipantInvocation {
+                executable: participant.installation.executable.clone(),
+                data_dir: Some(participant.installation.data_dir.clone()),
+                request: ParticipantRequest::Commit {
+                    operation: store.journal.operation.clone(),
+                },
             },
-        })?;
+        )?;
         set_installation_state(&mut store.journal, index, "committed");
         store.save()?;
     }
@@ -2374,6 +2417,7 @@ fn finish_retired(store: &mut Store, mut source: Option<&mut Connection>) -> Res
 }
 
 fn finish_forward(
+    paths: &yinz_runtime::RuntimePaths,
     store: &mut Store,
     mut source: Option<&mut Connection>,
     replacement: Option<&mut Connection>,
@@ -2384,7 +2428,7 @@ fn finish_forward(
         None
     };
     let Some(replacement) = replacement.or(found.as_mut()) else {
-        return finish_retired(store, source);
+        return finish_retired(paths, store, source);
     };
     let operation = store.journal.operation.clone();
     verify_identity(
@@ -2471,16 +2515,17 @@ fn finish_forward(
     notify_plugin_repair(replacement, &operation, &plugins);
     plugins?;
     clients?;
-    commit(store, source, replacement)
+    commit(paths, store, source, replacement)
 }
 
 fn recover(
+    paths: &yinz_runtime::RuntimePaths,
     store: &mut Store,
     source: &mut Connection,
     replacement: Option<&mut Connection>,
 ) -> Result<()> {
     if store.journal.handoff_committed {
-        return finish_forward(store, Some(source), replacement);
+        return finish_forward(paths, store, Some(source), replacement);
     }
     verify_identity(source, &store.journal.operation, &source_identity(store)?)?;
     store.phase(Phase::Recovering)?;
@@ -2562,7 +2607,7 @@ fn recover(
             ) {
                 continue;
             }
-            match rollback_participant(source, store, index) {
+            match rollback_participant(paths, source, store, index) {
                 Ok(_) => set_installation_state(&mut store.journal, index, "rolled_back"),
                 Err(error) => failures.push(format!(
                     "Installation {} recovery: {error:#}",

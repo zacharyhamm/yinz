@@ -157,16 +157,18 @@ pub(crate) mod transaction;
 
 #[cfg(test)]
 fn install(source: &Path, executable: &Path, data_dir: &Path) -> Result<()> {
-    install_with_target(source, executable, data_dir, None)
+    let paths = yinz_runtime::RuntimePaths::from_process()?;
+    install_with_target(&paths, source, executable, data_dir, None)
 }
 
 fn install_with_target(
+    paths: &yinz_runtime::RuntimePaths,
     source: &Path,
     executable: &Path,
     data_dir: &Path,
     target: Option<&semver::Version>,
 ) -> Result<()> {
-    transaction::recover_standalone(executable, data_dir)?;
+    transaction::recover_standalone(paths, executable, data_dir)?;
     let operation = format!("standalone-{}", uuid::Uuid::new_v4());
     let mut transaction =
         transaction::Transaction::prepare(source, executable, data_dir, &operation)?;
@@ -198,7 +200,11 @@ fn install_with_target(
     transaction.commit()
 }
 
-pub fn run(data_dir: Option<&Path>, channel: ReleaseChannel) -> Result<()> {
+pub fn run(
+    paths: &yinz_runtime::RuntimePaths,
+    data_dir: Option<&Path>,
+    channel: ReleaseChannel,
+) -> Result<()> {
     let target = target(std::env::consts::OS, std::env::consts::ARCH)?;
     let client = HttpClient::builder()
         .connect_timeout(Duration::from_secs(20))
@@ -207,6 +213,7 @@ pub fn run(data_dir: Option<&Path>, channel: ReleaseChannel) -> Result<()> {
         .build()
         .context("initialize release downloader")?;
     run_with(
+        paths,
         data_dir,
         &std::env::current_exe().context("locate current executable")?,
         target,
@@ -392,17 +399,18 @@ fn installed_version(executable: &Path) -> Result<semver::Version> {
     )
 }
 
-pub(crate) fn recover(data_dir: Option<&Path>) -> Result<()> {
+pub(crate) fn recover(paths: &yinz_runtime::RuntimePaths, data_dir: Option<&Path>) -> Result<()> {
     let executable = std::env::current_exe().context("locate installed executable")?;
     let data_dir = data_dir
         .map(Path::to_path_buf)
-        .unwrap_or_else(yinz_runtime::home::get_default_data_dir);
-    transaction::recover_standalone(&executable, &data_dir)?;
+        .unwrap_or_else(|| paths.data_dir().to_path_buf());
+    transaction::recover_standalone(paths, &executable, &data_dir)?;
     println!("Interrupted update recovered; you can run yinz update again.");
     Ok(())
 }
 
 fn run_with(
+    paths: &yinz_runtime::RuntimePaths,
     data_dir: Option<&Path>,
     executable: &Path,
     target: &str,
@@ -412,8 +420,8 @@ fn run_with(
     let executable = executable.canonicalize().context("resolve executable")?;
     let data_dir = data_dir
         .map(Path::to_path_buf)
-        .unwrap_or_else(yinz_runtime::home::get_default_data_dir);
-    transaction::recover_standalone(&executable, &data_dir)?;
+        .unwrap_or_else(|| paths.data_dir().to_path_buf());
+    transaction::recover_standalone(paths, &executable, &data_dir)?;
     println!("Checking latest Yinz release ({})...", channel.label());
     let release = discover(channel, &mut download)?;
     let latest = version(&release.tag_name)?;
@@ -444,6 +452,7 @@ fn run_with(
     );
     progress(Progress::Installing);
     install_with_target(
+        paths,
         &prepared.source,
         &executable,
         &data_dir,

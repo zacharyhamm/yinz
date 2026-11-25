@@ -148,7 +148,7 @@ pub(super) fn ordinal(s: &str) -> Option<usize> {
 pub(super) fn matching_target(target: &str) -> impl Fn(&Agent) -> bool {
     let target = normalize(target);
     // OpenCode conversations can outlive the plugin that offers new launches.
-    let offered = yinz_runtime::agent::launch::offered();
+    let offered = yinz_agent_runtime::launch::offered();
     let mut providers: Vec<_> = offered.iter().map(|p| normalize(p)).collect();
     providers.push("opencode".into());
     providers.retain(|name| !name.is_empty());

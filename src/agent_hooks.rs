@@ -39,16 +39,16 @@ pub(crate) const CLAUDE_EVENTS: &[&str] = yinz_types::agent::CLAUDE_HOOK_EVENTS;
 const CODEX_EVENTS: &[&str] = yinz_types::agent::CODEX_HOOK_EVENTS;
 const MUSE_EVENTS: &[&str] = yinz_types::agent::MUSE_HOOK_EVENTS;
 const AGY_EVENTS: &[&str] = yinz_types::agent::AGY_HOOK_EVENTS;
-const PI_EVENTS: &[&str] = yinz_runtime::agent::pi::PI_HOOK_EVENTS;
+const PI_EVENTS: &[&str] = yinz_agent_runtime::pi::PI_HOOK_EVENTS;
 
 /// The pi extension `install` writes, with this binary's own path baked in.
 ///
 /// pi is extended with a TypeScript module rather than a shell hook, so it is the
 /// second agent - beside opencode - whose wiring is one file the agent loads, and the
-/// file is the very one a spawned pane is handed inline: `yinz_runtime::agent::pi`
+/// file is the very one a spawned pane is handed inline: `yinz_agent_runtime::pi`
 /// renders it, so an installed copy and a spawned pane's copy cannot drift apart.
 fn pi_extension(yinz: &Path) -> String {
-    yinz_runtime::agent::pi::render_pi_extension(yinz)
+    yinz_agent_runtime::pi::render_pi_extension(yinz)
 }
 
 /// Bumped whenever [`script`] changes, or whenever the set of events wired around it does, so
@@ -110,7 +110,7 @@ fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<
         non_empty(std::env::var_os("XDG_CONFIG_HOME")).unwrap_or_else(|| home.join(".config"));
     let binary = std::env::current_exe().context("find this yinz binary")?;
     for hook in &provider.hooks {
-        use yinz_runtime::agent::hook_files;
+        use yinz_agent_runtime::hook_files;
         let path = hook_files::path(hook, &home, &config);
         match command {
             Hooks::Install { dry_run, .. } => {
@@ -167,7 +167,7 @@ fn provider_status(
     hook: &yinz_types::agent::provider::AgentHookArtifact,
     binary: &Path,
 ) -> Result<()> {
-    use yinz_runtime::agent::hook_files;
+    use yinz_agent_runtime::hook_files;
     let expected = hook_files::render(
         hook,
         binary,
@@ -182,7 +182,7 @@ fn provider_status(
     Ok(())
 }
 
-pub(crate) fn run(hooks: Hooks, data_dir: &Path) -> Result<()> {
+pub(crate) fn run(paths: &yinz_runtime::RuntimePaths, hooks: Hooks, data_dir: &Path) -> Result<()> {
     let (name, project) = match &hooks {
         Hooks::Install {
             agent,
@@ -248,7 +248,7 @@ pub(crate) fn run(hooks: Hooks, data_dir: &Path) -> Result<()> {
     });
     if reporting {
         // Report shell context once, including when one agent's status failed.
-        pane_line()?;
+        pane_line(paths)?;
     }
     result
 }
@@ -514,7 +514,7 @@ fn opencode_plugin(yinz: &Path) -> String {
         .expect("install provider fixture");
     let provider = yinz_server::inspect_agent_provider("yinz:agent-opencode", data.path())
         .expect("builtin Scheme provider evaluates");
-    yinz_runtime::agent::hook_files::render(
+    yinz_agent_runtime::hook_files::render(
         &provider.hooks[0],
         yinz,
         yinz_server::pty_host::remote::broker::PANE_TOKEN_ENV,
@@ -777,7 +777,7 @@ pub(crate) fn agent_root(
     xdg_config_home: Option<OsString>,
     home: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<PathBuf> {
-    yinz_runtime::agent::paths::config_root(
+    yinz_agent_runtime::paths::config_root(
         match agent {
             HookAgent::Claude => "claude",
             HookAgent::Codex => "codex",
@@ -855,7 +855,7 @@ impl Files {
             HookAgent::Pi => {
                 let extension = root
                     .join("extensions")
-                    .join(yinz_runtime::agent::pi::PI_EXTENSION_FILE);
+                    .join(yinz_agent_runtime::pi::PI_EXTENSION_FILE);
                 (extension.clone(), extension)
             },
             HookAgent::Agy => (
@@ -1071,7 +1071,7 @@ fn write_generated(path: &Path, text: &str) -> Result<bool> {
 fn install_pi(files: &Files, yinz: &Path, dry_run: bool) -> Result<()> {
     let extension = pi_extension(yinz);
     if let Some(existing) = read_generated(&files.script)?
-        && !existing.contains(yinz_runtime::agent::pi::PI_EXTENSION_MARKER)
+        && !existing.contains(yinz_agent_runtime::pi::PI_EXTENSION_MARKER)
     {
         return Err(anyhow!(
             "{} exists and was not written by yinz; move it aside first",
@@ -1256,7 +1256,7 @@ pub(crate) fn uninstall(files: &Files) -> Result<()> {
 
 /// Remove pi's generated extension only when it is one we wrote.
 fn uninstall_pi(files: &Files) -> Result<()> {
-    let marker = yinz_runtime::agent::pi::PI_EXTENSION_MARKER;
+    let marker = yinz_agent_runtime::pi::PI_EXTENSION_MARKER;
     match read_generated(&files.script)? {
         Some(text) if text.contains(marker) => {
             std::fs::remove_file(&files.script)
@@ -1277,8 +1277,8 @@ fn uninstall_pi(files: &Files) -> Result<()> {
 /// What is wired, and the things that would quietly stop it working.
 fn status(files: &Files) -> Result<()> {
     if files.agent == HookAgent::Pi {
-        let marker = yinz_runtime::agent::pi::PI_EXTENSION_MARKER;
-        let version = yinz_runtime::agent::pi::PI_EXTENSION_VERSION;
+        let marker = yinz_agent_runtime::pi::PI_EXTENSION_MARKER;
+        let version = yinz_agent_runtime::pi::PI_EXTENSION_VERSION;
         status_line(format_args!("{}:", files.name()))?;
         match read_generated(&files.script)? {
             Some(text) if text.contains(&format!("{marker} v{version}")) => {
@@ -1412,7 +1412,7 @@ fn status(files: &Files) -> Result<()> {
 ///
 /// Outside [`status`] because it is about the shell rather than about an agent: a report
 /// covering both of them would otherwise say it twice.
-fn pane_line() -> Result<()> {
+fn pane_line(paths: &yinz_runtime::RuntimePaths) -> Result<()> {
     // Same order the script keeps, and for the same reason: a remote pane carries both,
     // and only the token names the pane the report will actually reach.
     let token = yinz_server::pty_host::remote::broker::PANE_TOKEN_ENV;
@@ -1422,7 +1422,7 @@ fn pane_line() -> Result<()> {
         ))?;
         return Ok(());
     }
-    match yinz_process::pane_context::current_pane() {
+    match yinz_process::pane_context::current_pane(paths.socket_dir()) {
         Ok(Some((session, pane_id))) => status_line(format_args!(
             "pane:    this shell is yinz pane {pane_id} in {session}"
         ))?,

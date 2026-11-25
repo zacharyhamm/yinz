@@ -5,8 +5,8 @@ use yinz_bus::global_async_runtime::get_tokio_runtime;
 use yinz_bus::os_input_output::ClientTransport;
 use yinz_bus::route::ActionCompletionResult;
 use yinz_bus::ClientId;
-use yinz_ipc::ipc::{ExitReason, ServerToClientMsg};
 use yinz_errors::prelude::*;
+use yinz_ipc::ipc::{ExitReason, ServerToClientMsg};
 
 pub(super) const ACTION_COMPLETION_TIMEOUT: Duration = Duration::from_secs(1);
 

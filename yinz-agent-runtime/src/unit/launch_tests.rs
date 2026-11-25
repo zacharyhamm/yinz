@@ -292,7 +292,7 @@ fn display_command_drops_only_the_planners_hook_wiring() {
 
     // The same settings with their keys in another order, as a plugin may print them.
     let mut reordered = String::from("{\"hooks\":{");
-    let settings = crate::agent::claude_hook_settings(crate::agent::CLAUDE_HOOK_REPORT_COMMAND);
+    let settings = crate::claude_hook_settings(crate::CLAUDE_HOOK_REPORT_COMMAND);
     let events = settings["hooks"].as_object().unwrap();
     let mut names: Vec<&String> = events.keys().collect();
     names.reverse();
@@ -333,7 +333,7 @@ fn shown(command: yinz_types::command::CommandToRun) -> String {
 
 #[test]
 fn pi_display_and_remote_filtering_match_only_the_generated_argument() {
-    use crate::agent::pi::{self, EXTENSION_ARGUMENT};
+    use crate::pi::{self, EXTENSION_ARGUMENT};
     let generated = format!(
         "/data with spaces/yinz/pi/{EXTENSION_ARGUMENT}/{}",
         pi::PI_EXTENSION_FILE
@@ -396,7 +396,7 @@ fn pi_display_and_remote_filtering_match_only_the_generated_argument() {
 
 #[test]
 fn pi_archive_resumes_use_the_host_extension_path_and_remote_installations() {
-    use crate::agent::pi;
+    use crate::pi;
     for host in [None, Some("remote-host")] {
         let mut command =
             super::resume_command("pi", "archived", Some("/work"), host, None).unwrap();
@@ -406,7 +406,8 @@ fn pi_archive_resumes_use_the_host_extension_path_and_remote_installations() {
             .any(|args| args == ["--session", "archived"]));
         assert!(command.args.iter().any(|arg| arg == pi::EXTENSION_ARGUMENT));
         if host.is_some() {
-            pi::prepare_command(&mut command).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            pi::prepare_command(&mut command, &crate::test_environment(root.path())).unwrap();
             assert!(!command.args.iter().any(|arg| arg == pi::EXTENSION_ARGUMENT));
         }
     }
@@ -434,7 +435,7 @@ fn claude_launches_override_the_inline_marker_to_match_their_hooks() {
 
 #[test]
 fn pi_launches_use_host_resolved_reporting_and_keep_user_extensions() {
-    use crate::agent::pi::{self, EXTENSION_ARGUMENT};
+    use crate::pi::{self, EXTENSION_ARGUMENT};
     for hooks in [None, Some(false), Some(true)] {
         for remote in [false, true] {
             let (mut command, _) = plan(&Spec {
@@ -467,7 +468,8 @@ fn pi_launches_use_host_resolved_reporting_and_keep_user_extensions() {
             );
             if remote {
                 command.target = yinz_types::command::PaneTarget::ssh("test-host").unwrap();
-                pi::prepare_command(&mut command).unwrap();
+                let root = tempfile::tempdir().unwrap();
+                pi::prepare_command(&mut command, &crate::test_environment(root.path())).unwrap();
                 assert!(!command.args.iter().any(|arg| arg == EXTENSION_ARGUMENT));
             }
             assert!(command

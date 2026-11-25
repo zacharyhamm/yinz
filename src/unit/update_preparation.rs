@@ -149,6 +149,7 @@ fn stalled_update_preparation_reports_pending_work_and_runs_failure_cleanup() {
         let old_timeout = PREPARATION_TIMEOUT.replace(Duration::from_secs(1));
         let started = Instant::now();
         let result = execute_release(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
             &mut store,
             &mut source,
             inventory,
@@ -301,7 +302,12 @@ fn recover_installation_owned_by_another_update(state: &str) -> (Store, Result<(
     store.phase(Phase::Prepare).unwrap();
     let server = Server::new(socket.clone(), inventory, false);
     let mut source = Connection::connect(&socket).unwrap();
-    let result = recover(&mut store, &mut source, None);
+    let result = recover(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        &mut store,
+        &mut source,
+        None,
+    );
     installation.assert_untouched();
     if result.is_ok() {
         assert!(server

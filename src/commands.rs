@@ -30,8 +30,6 @@ use {
     yinz_session::sessions::SessionNameMatch,
 };
 
-use yinz_runtime::consts::session_layout_cache_file_name;
-
 use miette::{Report, Result};
 use yinz_server::start_server as start_server_impl;
 use yinz_server_os::get_server_os_input_from_termios_arg;
@@ -42,13 +40,20 @@ use {
     yinz_types::input::actions::Action, yinz_types::input::options::Options,
 };
 
-pub(crate) fn list_sessions(no_formatting: bool, short: bool, reverse: bool, exited: bool) {
+pub(crate) fn list_sessions(
+    paths: &yinz_runtime::RuntimePaths,
+    no_formatting: bool,
+    short: bool,
+    reverse: bool,
+    exited: bool,
+) {
     yinz_cli::sessions::list_sessions(
+        paths,
         no_formatting,
         short,
         reverse,
         exited,
-        current_session().as_ref(),
+        current_session(paths).as_ref(),
     );
 }
 
@@ -64,9 +69,12 @@ pub(crate) fn can_pick_a_session() -> bool {
 /// A nameless `yinz attach` with several sessions running: a menu that
 /// attaches to the session picked, or switches to it when run from inside a
 /// session.
-fn pick_session_to_attach(remote: Option<(&CliArgs, Vec<String>)>) -> SessionName {
+fn pick_session_to_attach(
+    paths: &yinz_runtime::RuntimePaths,
+    remote: Option<(&CliArgs, Vec<String>)>,
+) -> SessionName {
     use yinz_cli::session_picker::{Destination, Outcome, PickerRow};
-    let mut sessions = yinz_cli::sessions::collect_sessions(false).unwrap_or_else(|e| {
+    let mut sessions = yinz_cli::sessions::collect_sessions(paths, false).unwrap_or_else(|e| {
         eprintln!("Error occurred: {:?}", e);
         crate::remote_commands::exit(1);
     });
@@ -76,7 +84,7 @@ fn pick_session_to_attach(remote: Option<(&CliArgs, Vec<String>)>) -> SessionNam
     }
     // Newest first, as the listing this replaces printed them.
     yinz_cli::sessions::sort_sessions(&mut sessions, true);
-    let current = current_session();
+    let current = current_session(paths);
     let rows = sessions
         .into_iter()
         .map(|(name, age, listing)| PickerRow {
@@ -100,7 +108,7 @@ fn pick_session_to_attach(remote: Option<(&CliArgs, Vec<String>)>) -> SessionNam
     // Discovery runs the same SSH as the attach it leads to, so both use the configured env.
     // A config that fails to load is reported by that attach; local picks do not need it.
     let env = match opts {
-        Some(opts) if !hosts.is_empty() => crate::remote_session::load_local_config(opts)
+        Some(opts) if !hosts.is_empty() => crate::remote_session::load_local_config(paths, opts)
             .map(|(config, _)| config.env)
             .unwrap_or_default(),
         _ => Default::default(),
@@ -113,7 +121,7 @@ fn pick_session_to_attach(remote: Option<(&CliArgs, Vec<String>)>) -> SessionNam
             {
                 *session_name = Some(name.to_string());
             }
-            match crate::remote_session::attach(&opts, &host, Some(name.as_str()), false) {
+            match crate::remote_session::attach(paths, &opts, &host, Some(name.as_str()), false) {
                 Ok(code) => crate::remote_commands::exit(code),
                 Err(error) => {
                     eprintln!("Error: {error:#}");
@@ -141,11 +149,12 @@ fn pick_session_to_attach(remote: Option<(&CliArgs, Vec<String>)>) -> SessionNam
 }
 
 fn attach_picked_local_session(
+    paths: &yinz_runtime::RuntimePaths,
     name: SessionName,
     config_options: Options,
     config: &Config,
 ) -> ClientInfo {
-    if current_session().is_some() {
+    if current_session(paths).is_some() {
         let switch = yinz_cli::args::CliAction::SwitchSession {
             name: name.into_string(),
             tab_position: None,
@@ -155,7 +164,7 @@ fn attach_picked_local_session(
             layout_dir: None,
             cwd: None,
         };
-        send_action_to_session(switch, None, Some(config.clone()));
+        send_action_to_session(paths, switch, None, Some(config.clone()));
         crate::remote_commands::exit(0);
     }
     ClientInfo::Attach(name, config_options)
@@ -173,8 +182,8 @@ fn sessions_to_kill(
         .collect())
 }
 
-pub(crate) fn kill_all_sessions(yes: bool) {
-    match sessions_to_kill(get_sessions_with_status) {
+pub(crate) fn kill_all_sessions(paths: &yinz_runtime::RuntimePaths, yes: bool) {
+    match sessions_to_kill(|| get_sessions_with_status(paths)) {
         Ok(sessions) if sessions.is_empty() => {
             eprintln!("No active yinz sessions found.");
             crate::remote_commands::exit(1);
@@ -196,7 +205,7 @@ pub(crate) fn kill_all_sessions(yes: bool) {
             }
             let mut all_delivered = true;
             for session in &sessions {
-                if let Err(e) = kill_session_impl(&session.0) {
+                if let Err(e) = kill_session_impl(paths, &session.0) {
                     // One unreachable server must not stop the rest being
                     // killed, but it must not be reported as killed either.
                     log::error!("failed to kill session {:?}: {e}", session.0);
@@ -213,28 +222,29 @@ pub(crate) fn kill_all_sessions(yes: bool) {
     }
 }
 
-pub(crate) fn delete_all_sessions(yes: bool, force: bool) {
+pub(crate) fn delete_all_sessions(paths: &yinz_runtime::RuntimePaths, yes: bool, force: bool) {
     use std::collections::BTreeMap;
     use yinz_server::background_jobs::scan_session_list_default_dirs;
 
     let (_live_sessions, resurrectable_map) =
-        scan_session_list_default_dirs(&SessionName::default(), &[], &BTreeMap::new());
+        scan_session_list_default_dirs(paths, &SessionName::default(), &[], &BTreeMap::new());
     let mut resurrectable_sessions: Vec<(SessionName, Duration)> =
         resurrectable_map.into_iter().collect();
     if force {
-        for entry in get_resurrectable_sessions() {
+        for entry in get_resurrectable_sessions(paths) {
             if !resurrectable_sessions.iter().any(|(n, _)| *n == entry.0) {
                 resurrectable_sessions.push(entry);
             }
         }
     }
-    let dead_sessions = match sessions_to_delete(force, resurrectable_sessions, get_sessions) {
-        Ok(dead_sessions) => dead_sessions,
-        Err(kind) => {
-            eprintln!("{}", session_listing_error_message(kind));
-            crate::remote_commands::exit(1);
-        },
-    };
+    let dead_sessions =
+        match sessions_to_delete(force, resurrectable_sessions, || get_sessions(paths)) {
+            Ok(dead_sessions) => dead_sessions,
+            Err(kind) => {
+                eprintln!("{}", session_listing_error_message(paths, kind));
+                crate::remote_commands::exit(1);
+            },
+        };
     if !yes {
         println!("WARNING: this action will delete all resurrectable sessions.");
         if !Confirm::new()
@@ -250,7 +260,7 @@ pub(crate) fn delete_all_sessions(yes: bool, force: bool) {
         }
     }
     for session in &dead_sessions {
-        delete_session_impl(session.0.as_str(), force);
+        delete_session_impl(paths, session.0.as_str(), force);
     }
     crate::remote_commands::exit(0);
 }
@@ -275,6 +285,7 @@ fn sessions_to_delete(
 
 /// Success requires a completion reply, or an absent session with reclaimed orphans.
 fn kill_outcome(
+    paths: &yinz_runtime::RuntimePaths,
     probe: Result<SessionProbe, std::io::ErrorKind>,
     complete: impl FnOnce() -> std::io::Result<()>,
     cleanup: impl FnOnce() -> std::result::Result<usize, String>,
@@ -282,7 +293,7 @@ fn kill_outcome(
     let shutdown = match probe {
         Ok(SessionProbe::Absent) => None,
         Ok(_) => Some(complete().map_err(|e| format!("server shutdown unconfirmed: {e}"))),
-        Err(kind) => Some(Err(session_listing_error_message(kind))),
+        Err(kind) => Some(Err(session_listing_error_message(paths, kind))),
     };
     if matches!(shutdown, Some(Ok(()))) {
         return Ok(());
@@ -298,7 +309,7 @@ fn kill_outcome(
     }
 }
 
-pub(crate) fn kill_session(target_session: &Option<String>) {
+pub(crate) fn kill_session(paths: &yinz_runtime::RuntimePaths, target_session: &Option<String>) {
     let Some(name) = target_session else {
         eprintln!("Please specify the session name to kill.");
         crate::remote_commands::exit(1);
@@ -308,14 +319,11 @@ pub(crate) fn kill_session(target_session: &Option<String>) {
         crate::remote_commands::exit(1);
     }
     let outcome = kill_outcome(
-        session_status(&SessionName::new(name.clone())),
+        paths,
+        session_status(paths, &SessionName::new(name.clone())),
+        || yinz_ipc::ipc::kill_session_with_completion(&paths.socket_dir().join(name)),
         || {
-            yinz_ipc::ipc::kill_session_with_completion(
-                &yinz_runtime::consts::YINZ_SOCK_DIR.join(name),
-            )
-        },
-        || {
-            yinz_process::pty_host::cli::terminate_orphans_of_session(name)
+            yinz_process::pty_host::cli::terminate_orphans_of_session(paths.socket_dir(), name)
                 .map(|terminated| terminated.len())
                 .map_err(|e| format!("{e:#}"))
         },
@@ -329,15 +337,19 @@ pub(crate) fn kill_session(target_session: &Option<String>) {
     }
 }
 
-pub(crate) fn delete_session(target_session: &Option<String>, force: bool) {
+pub(crate) fn delete_session(
+    paths: &yinz_runtime::RuntimePaths,
+    target_session: &Option<String>,
+    force: bool,
+) {
     match target_session {
         Some(target_session) => {
             if let Err(e) = validate_session_name(target_session) {
                 eprintln!("{}", e);
                 crate::remote_commands::exit(1);
             }
-            assert_dead_session(target_session, force);
-            delete_session_impl(target_session, force);
+            assert_dead_session(paths, target_session, force);
+            delete_session_impl(paths, target_session, force);
             crate::remote_commands::exit(0);
         },
         None => {
@@ -368,7 +380,12 @@ pub(crate) fn restored_agent_observer(
     })
 }
 
-pub(crate) fn start_server(path: PathBuf, debug: bool, termios: Option<String>) {
+pub(crate) fn start_server(
+    paths: &yinz_runtime::RuntimePaths,
+    path: PathBuf,
+    debug: bool,
+    termios: Option<String>,
+) {
     // Set instance-wide debug mode
     if let Err(error) = yinz_runtime::errors::set_debug_mode(debug) {
         eprintln!("Could not start server: {error:#}");
@@ -378,6 +395,7 @@ pub(crate) fn start_server(path: PathBuf, debug: bool, termios: Option<String>) 
         get_os_input(|| get_server_os_input_from_termios_arg(termios.as_deref()))
     });
     if let Err(error) = start_server_impl(
+        std::sync::Arc::new(paths.clone()),
         Some(restored_agent_observer(&os_input)),
         Box::new(os_input),
         path,
@@ -387,11 +405,12 @@ pub(crate) fn start_server(path: PathBuf, debug: bool, termios: Option<String>) 
     }
 }
 
-fn create_new_client() -> ClientInfo {
-    ClientInfo::New(generate_unique_session_name_or_exit(), None, None)
+fn create_new_client(paths: &yinz_runtime::RuntimePaths) -> ClientInfo {
+    ClientInfo::New(generate_unique_session_name_or_exit(paths), None, None)
 }
 
 fn find_indexed_session(
+    paths: &yinz_runtime::RuntimePaths,
     sessions: Vec<SessionName>,
     config_options: Options,
     index: usize,
@@ -399,13 +418,13 @@ fn find_indexed_session(
 ) -> ClientInfo {
     match sessions.get(index) {
         Some(session) => ClientInfo::Attach(session.clone(), config_options),
-        None if create => create_new_client(),
+        None if create => create_new_client(paths),
         None => {
             println!(
                 "No session indexed by {} found. The following sessions are active:",
                 index
             );
-            print_sessions_with_index(sessions, current_session().as_ref());
+            print_sessions_with_index(sessions, current_session(paths).as_ref());
             crate::remote_commands::exit(1);
         },
     }
@@ -415,6 +434,7 @@ fn find_indexed_session(
 ///
 /// Checks session to send the action to and attaches with client
 pub(crate) fn send_action_to_session(
+    paths: &yinz_runtime::RuntimePaths,
     mut cli_action: yinz_cli::args::CliAction,
     requested_session_name: Option<String>,
     config: Option<Config>,
@@ -426,21 +446,25 @@ pub(crate) fn send_action_to_session(
             | yinz_cli::args::CliAction::Wait(_)
     );
     let (session_name, caller) = resolve_command_session(
+        paths,
         requested_session_name,
         "send actions to",
         named_store_action,
     );
     fill_caller_pane(&mut cli_action, caller);
-    attach_with_cli_client(cli_action, &session_name, config, caller);
+    attach_with_cli_client(paths, cli_action, &session_name, config, caller);
 }
 
 pub(crate) fn command_target(
+    paths: &yinz_runtime::RuntimePaths,
     explicit: Option<String>,
 ) -> (Option<SessionName>, Option<TerminalId>) {
-    crate::remote_commands::pane_target(explicit.map(SessionName::new)).unwrap_or_else(|error| {
-        eprintln!("{error:#}");
-        crate::remote_commands::exit(1);
-    })
+    crate::remote_commands::pane_target(paths, explicit.map(SessionName::new)).unwrap_or_else(
+        |error| {
+            eprintln!("{error:#}");
+            crate::remote_commands::exit(1);
+        },
+    )
 }
 
 pub(crate) fn fill_caller_pane(action: &mut yinz_cli::args::CliAction, caller: Option<TerminalId>) {
@@ -455,8 +479,8 @@ pub(crate) fn fill_caller_pane(action: &mut yinz_cli::args::CliAction, caller: O
     }
 }
 
-pub(crate) fn current_session() -> Option<SessionName> {
-    yinz_process::pane_context::current_pane()
+pub(crate) fn current_session(paths: &yinz_runtime::RuntimePaths) -> Option<SessionName> {
+    yinz_process::pane_context::current_pane(paths.socket_dir())
         .ok()
         .flatten()
         .map(|(session, _)| session)
@@ -466,20 +490,23 @@ pub(crate) fn current_session() -> Option<SessionName> {
 /// one asked for, or the one this shell is inside. Anything else is an error naming the choices,
 /// with `purpose` finishing the sentence ("subscribe to", "stream events from").
 pub(crate) fn resolve_session_for_stream(
+    paths: &yinz_runtime::RuntimePaths,
     requested_session_name: Option<String>,
     purpose: &str,
 ) -> SessionName {
-    resolve_session_for_command(requested_session_name, purpose).0
+    resolve_session_for_command(paths, requested_session_name, purpose).0
 }
 
 pub(crate) fn resolve_session_for_command(
+    paths: &yinz_runtime::RuntimePaths,
     requested_session_name: Option<String>,
     purpose: &str,
 ) -> (SessionName, Option<TerminalId>) {
-    resolve_command_session(requested_session_name, purpose, false)
+    resolve_command_session(paths, requested_session_name, purpose, false)
 }
 
 fn resolve_command_session(
+    paths: &yinz_runtime::RuntimePaths,
     requested_session_name: Option<String>,
     purpose: &str,
     names_only: bool,
@@ -487,14 +514,14 @@ fn resolve_command_session(
     if let Some(target) = crate::remote_commands::selected() {
         return (target.name.clone(), None);
     }
-    let (requested_session_name, caller) = command_target(requested_session_name);
+    let (requested_session_name, caller) = command_target(paths, requested_session_name);
     if let Some(session_name) = requested_session_name {
-        wait_for_command_session(&session_name);
+        wait_for_command_session(paths, &session_name);
         return (session_name, caller);
     }
-    let session = match get_active_session() {
+    let session = match get_active_session(paths) {
         ActiveSession::None => {
-            eprintln!("{}", no_active_session_message());
+            eprintln!("{}", no_active_session_message(paths));
             crate::remote_commands::exit(1);
         },
         ActiveSession::One(session_name) => session_name,
@@ -503,11 +530,11 @@ fn resolve_command_session(
                 "Please specify the session name to {purpose}. The following sessions are active:"
             );
             if names_only {
-                for (name, _) in get_sessions().unwrap_or_default() {
+                for (name, _) in get_sessions(paths).unwrap_or_default() {
                     eprintln!("{name}");
                 }
             } else {
-                match yinz_cli::sessions::collect_sessions(false) {
+                match yinz_cli::sessions::collect_sessions(paths, false) {
                     Ok(sessions) => print_sessions(sessions, false, false, true, None),
                     Err(error) => eprintln!("Error occurred: {error:?}"),
                 }
@@ -518,16 +545,18 @@ fn resolve_command_session(
     (session, caller)
 }
 
-fn wait_for_command_session(session_name: &SessionName) {
-    command_session_ready(session_name, Duration::from_secs(30), session_status).unwrap_or_else(
-        |error| {
-            eprintln!("{error}");
-            crate::remote_commands::exit(1);
-        },
-    );
+fn wait_for_command_session(paths: &yinz_runtime::RuntimePaths, session_name: &SessionName) {
+    command_session_ready(paths, session_name, Duration::from_secs(30), |name| {
+        session_status(paths, name)
+    })
+    .unwrap_or_else(|error| {
+        eprintln!("{error}");
+        crate::remote_commands::exit(1);
+    });
 }
 
 fn command_session_ready(
+    paths: &yinz_runtime::RuntimePaths,
     session_name: &SessionName,
     within: Duration,
     mut probe: impl FnMut(&SessionName) -> Result<SessionProbe, std::io::ErrorKind>,
@@ -537,7 +566,7 @@ fn command_session_ready(
     loop {
         let status = probe(session_name);
         if status != Ok(SessionProbe::Unresponsive) {
-            return match named_session_exists_or_error(session_name, status)? {
+            return match named_session_exists_or_error(paths, session_name, status)? {
                 true => Ok(()),
                 false => Err(format!("Session '{session_name}' not found.")),
             };
@@ -558,11 +587,12 @@ fn command_session_ready(
 mod command_session_tests;
 
 pub(crate) fn subscribe_to_session(
+    paths: &yinz_runtime::RuntimePaths,
     subscribe_cli: yinz_cli::args::SubscribeCli,
     requested_session_name: Option<String>,
     _config: Option<Config>,
 ) {
-    let session_name = resolve_session_for_stream(requested_session_name, "subscribe to");
+    let session_name = resolve_session_for_stream(paths, requested_session_name, "subscribe to");
     let os_input = get_os_input(yinz_client::os_input_output::get_cli_client_os_input);
     match crate::remote_commands::selected() {
         Some(target) => crate::remote_commands::finish_stream(
@@ -574,6 +604,7 @@ pub(crate) fn subscribe_to_session(
         ),
         None => yinz_client::cli_client::start_subscribe_client(
             Box::new(os_input),
+            paths,
             &session_name,
             subscribe_cli,
         ),
@@ -581,11 +612,13 @@ pub(crate) fn subscribe_to_session(
 }
 
 pub(crate) fn stream_session_events(
+    paths: &yinz_runtime::RuntimePaths,
     events_cli: yinz_cli::args::EventsCli,
     requested_session_name: Option<String>,
     _config: Option<Config>,
 ) {
-    let session_name = resolve_session_for_stream(requested_session_name, "stream events from");
+    let session_name =
+        resolve_session_for_stream(paths, requested_session_name, "stream events from");
     let os_input = get_os_input(yinz_client::os_input_output::get_cli_client_os_input);
     match crate::remote_commands::selected() {
         Some(target) => crate::remote_commands::finish_stream(
@@ -593,6 +626,7 @@ pub(crate) fn stream_session_events(
         ),
         None => yinz_client::cli_client::start_events_client(
             Box::new(os_input),
+            paths,
             &session_name,
             events_cli,
         ),
@@ -600,6 +634,7 @@ pub(crate) fn stream_session_events(
 }
 
 fn attach_with_cli_client(
+    paths: &yinz_runtime::RuntimePaths,
     cli_action: yinz_cli::args::CliAction,
     session_name: &SessionName,
     config: Option<Config>,
@@ -607,8 +642,10 @@ fn attach_with_cli_client(
 ) {
     let caller = action_caller(&cli_action, caller);
     if let yinz_cli::args::CliAction::Wait(request) = cli_action {
-        match yinz_client::wait_client::wait(&crate::remote_commands::target(session_name), request)
-        {
+        match yinz_client::wait_client::wait(
+            &crate::remote_commands::target(paths, session_name),
+            request,
+        ) {
             Ok(result) => {
                 println!("{result}");
                 crate::remote_commands::exit(0);
@@ -629,7 +666,7 @@ fn attach_with_cli_client(
     if let Some(action) = service_action {
         let result = action.map_err(anyhow::Error::msg).and_then(|action| {
             yinz_client::store_client::request(
-                &crate::remote_commands::target(session_name),
+                &crate::remote_commands::target(paths, session_name),
                 action,
                 caller,
             )
@@ -664,6 +701,7 @@ fn attach_with_cli_client(
                 ),
                 None => yinz_client::cli_client::start_cli_client(
                     Box::new(os_input),
+                    paths,
                     session_name,
                     actions,
                     caller,
@@ -692,18 +730,23 @@ fn action_caller(
     }
 }
 
-fn attach_with_session_index(config_options: Options, index: usize, create: bool) -> ClientInfo {
+fn attach_with_session_index(
+    paths: &yinz_runtime::RuntimePaths,
+    config_options: Options,
+    index: usize,
+    create: bool,
+) -> ClientInfo {
     // Ignore the session_name when `--index` is provided
-    match get_sessions_sorted_by_mtime() {
+    match get_sessions_sorted_by_mtime(paths) {
         Ok(sessions) if sessions.is_empty() => {
             if create {
-                create_new_client()
+                create_new_client(paths)
             } else {
                 eprintln!("No active yinz sessions found.");
                 crate::remote_commands::exit(1);
             }
         },
-        Ok(sessions) => find_indexed_session(sessions, config_options, index, create),
+        Ok(sessions) => find_indexed_session(paths, sessions, config_options, index, create),
         Err(e) => {
             eprintln!("Error occurred: {:?}", e);
             crate::remote_commands::exit(1);
@@ -712,6 +755,7 @@ fn attach_with_session_index(config_options: Options, index: usize, create: bool
 }
 
 fn named_session_exists_or_error(
+    paths: &yinz_runtime::RuntimePaths,
     session_name: &SessionName,
     probe: Result<SessionProbe, std::io::ErrorKind>,
 ) -> Result<bool, String> {
@@ -720,13 +764,14 @@ fn named_session_exists_or_error(
         Ok(SessionProbe::Absent) => Ok(false),
         Ok(SessionProbe::Unresponsive) => Err(unresponsive_session_message(session_name.as_str())),
         Ok(SessionProbe::Denied) => Err(denied_session_message(session_name.as_str())),
-        Err(kind) => Err(session_listing_error_message(kind)),
+        Err(kind) => Err(session_listing_error_message(paths, kind)),
     }
 }
 
 /// `picker` is the config to switch sessions with when no name is given and
 /// the choice is put to the person; `None` lists the sessions and exits instead.
 fn attach_with_session_name(
+    paths: &yinz_runtime::RuntimePaths,
     session_name: Option<SessionName>,
     config_options: Options,
     create: bool,
@@ -734,18 +779,19 @@ fn attach_with_session_name(
 ) -> ClientInfo {
     match &session_name {
         Some(session) if create => {
-            let session_exists = named_session_exists_or_error(session, session_status(session))
-                .unwrap_or_else(|error| {
-                    eprintln!("{error}");
-                    crate::remote_commands::exit(1);
-                });
+            let session_exists =
+                named_session_exists_or_error(paths, session, session_status(paths, session))
+                    .unwrap_or_else(|error| {
+                        eprintln!("{error}");
+                        crate::remote_commands::exit(1);
+                    });
             if session_exists {
                 ClientInfo::Attach(session_name.unwrap(), config_options)
             } else {
                 ClientInfo::New(session_name.unwrap(), None, None)
             }
         },
-        Some(prefix) => match match_session_name(prefix.as_str()) {
+        Some(prefix) => match match_session_name(paths, prefix.as_str()) {
             Ok(SessionNameMatch::UniquePrefix(s)) | Ok(SessionNameMatch::Exact(s)) => {
                 ClientInfo::Attach(s, config_options)
             },
@@ -762,7 +808,7 @@ fn attach_with_session_name(
                     false,
                     false,
                     true,
-                    current_session().as_ref(),
+                    current_session(paths).as_ref(),
                 );
                 crate::remote_commands::exit(1);
             },
@@ -771,12 +817,12 @@ fn attach_with_session_name(
                 crate::remote_commands::exit(1);
             },
             Err(kind) => {
-                eprintln!("{}", session_listing_error_message(kind));
+                eprintln!("{}", session_listing_error_message(paths, kind));
                 crate::remote_commands::exit(1);
             },
         },
-        None => match get_active_session() {
-            ActiveSession::None if create => create_new_client(),
+        None => match get_active_session(paths) {
+            ActiveSession::None if create => create_new_client(paths),
             ActiveSession::None => {
                 eprintln!("No active yinz sessions found.");
                 crate::remote_commands::exit(1);
@@ -784,13 +830,14 @@ fn attach_with_session_name(
             ActiveSession::One(session_name) => ClientInfo::Attach(session_name, config_options),
             ActiveSession::Many => match picker {
                 Some(config) => attach_picked_local_session(
-                    pick_session_to_attach(None),
+                    paths,
+                    pick_session_to_attach(paths, None),
                     config_options,
                     config,
                 ),
                 None => {
                     println!("Please specify the session to attach to, either by using the full name or a unique prefix.\nThe following sessions are active:");
-                    list_sessions(false, false, true, false);
+                    list_sessions(paths, false, false, true, false);
                     crate::remote_commands::exit(1);
                 },
             },
@@ -805,7 +852,7 @@ fn handle_client_outcome(outcome: yinz_client::ClientOutcome) -> Option<SessionC
     outcome.reconnect_to_session
 }
 
-pub(crate) fn start_client(opts: CliArgs) {
+pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, opts: CliArgs) {
     // Remote destinations must not depend on the local default layout.
     let mut picked_session = if matches!(
         &opts.command,
@@ -819,7 +866,7 @@ pub(crate) fn start_client(opts: CliArgs) {
         }))
     ) && can_pick_a_session()
     {
-        let hosts: Vec<_> = yinz_runtime::remote_hosts::load(&yinz_runtime::consts::YINZ_CACHE_DIR)
+        let hosts: Vec<_> = yinz_runtime::remote_hosts::load(paths.cache_dir())
             .map(|hosts| {
                 hosts
                     .into_iter()
@@ -830,7 +877,7 @@ pub(crate) fn start_client(opts: CliArgs) {
                 log::warn!("load remembered SSH hosts: {error:#}");
                 Vec::new()
             });
-        (!hosts.is_empty()).then(|| pick_session_to_attach(Some((&opts, hosts))))
+        (!hosts.is_empty()).then(|| pick_session_to_attach(paths, Some((&opts, hosts))))
     } else {
         None
     };
@@ -840,7 +887,7 @@ pub(crate) fn start_client(opts: CliArgs) {
         config_options,
         mut config_without_layout,
         mut config_options_without_layout,
-    ) = match startup_stage("cli.setup", || Setup::from_cli_args(&opts)) {
+    ) = match startup_stage("cli.setup", || Setup::from_cli_args(&opts, paths)) {
         Ok(results) => results,
         Err(e) => {
             log::error!("startup trace: client configuration failed");
@@ -872,6 +919,7 @@ pub(crate) fn start_client(opts: CliArgs) {
             //
             // ideally, we should write tests for this whole function and refctor it
             reload_config_from_disk(
+                paths,
                 &mut config_without_layout,
                 &mut config_options_without_layout,
                 &opts,
@@ -907,7 +955,7 @@ pub(crate) fn start_client(opts: CliArgs) {
 
         let start_client_plan = |session_name: SessionName| {
             startup_stage("cli.validate_session_name", || {
-                assert_session_ne(session_name.as_str());
+                assert_session_ne(paths, session_name.as_str());
             });
         };
 
@@ -918,10 +966,10 @@ pub(crate) fn start_client(opts: CliArgs) {
             && opts.layout.is_none()
             && opts.layout_string.is_none()
             && opts.new_session_with_layout.is_none()
-            && current_session().is_none()
+            && current_session(paths).is_none()
             && can_pick_a_session()
         {
-            match crate::recovery::local() {
+            match crate::recovery::local(paths) {
                 Ok(Some(name)) => {
                     opts.command = Some(Command::Sessions(Sessions::Attach {
                         session_name: Some(name),
@@ -958,9 +1006,10 @@ pub(crate) fn start_client(opts: CliArgs) {
             should_create_detached = create_background;
 
             let mut client = if let Some(name) = picked_session.take() {
-                attach_picked_local_session(name, config_options.clone(), &config)
+                attach_picked_local_session(paths, name, config_options.clone(), &config)
             } else if let Some(idx) = index {
                 attach_with_session_index(
+                    paths,
                     config_options.clone(),
                     idx,
                     create || should_create_detached,
@@ -969,17 +1018,21 @@ pub(crate) fn start_client(opts: CliArgs) {
                 let session_exists = session_name
                     .as_ref()
                     .map(|session_name| {
-                        named_session_exists_or_error(session_name, session_status(session_name))
-                            .unwrap_or_else(|error| {
-                                eprintln!("{error}");
-                                crate::remote_commands::exit(1);
-                            })
+                        named_session_exists_or_error(
+                            paths,
+                            session_name,
+                            session_status(paths, session_name),
+                        )
+                        .unwrap_or_else(|error| {
+                            eprintln!("{error}");
+                            crate::remote_commands::exit(1);
+                        })
                     })
                     .unwrap_or(false);
                 let resurrection_layout =
                     session_name
                         .as_ref()
-                        .and_then(|s| match resurrection_layout(s) {
+                        .and_then(|s| match resurrection_layout(paths, s) {
                             Ok(layout) => layout,
                             Err(e) => {
                                 eprintln!("{}", e);
@@ -999,12 +1052,13 @@ pub(crate) fn start_client(opts: CliArgs) {
                         }
                         ClientInfo::Resurrect(
                             session_name.clone(),
-                            session_layout_cache_file_name(session_name),
+                            paths.session_layout_cache_file(session_name),
                             force_run_commands,
                             new_session_cwd.clone(),
                         )
                     },
                     _ => attach_with_session_name(
+                        paths,
                         session_name,
                         config_options.clone(),
                         create || should_create_detached,
@@ -1013,7 +1067,7 @@ pub(crate) fn start_client(opts: CliArgs) {
                 }
             };
 
-            if let Some(val) = current_session()
+            if let Some(val) = current_session(paths)
                 && &val == client.get_session_name()
             {
                 eprintln!("You are trying to attach to the current session (\"{}\"). Yinz does not support nesting a session in itself.", val);
@@ -1031,6 +1085,7 @@ pub(crate) fn start_client(opts: CliArgs) {
             let tab_number_to_focus = reconnect_to_session.as_ref().and_then(|r| r.tab_position);
             let pane_id_to_focus = reconnect_to_session.as_ref().and_then(|r| r.pane_id);
             reconnect_to_session = handle_client_outcome(start_client_impl(
+                std::sync::Arc::new(paths.clone()),
                 Box::new(os_input),
                 opts,
                 config,
@@ -1046,6 +1101,7 @@ pub(crate) fn start_client(opts: CliArgs) {
             if let Some(session_name) = opts.session.clone().map(SessionName::new) {
                 start_client_plan(session_name.clone());
                 reconnect_to_session = handle_client_outcome(start_client_impl(
+                    std::sync::Arc::new(paths.clone()),
                     Box::new(os_input),
                     opts,
                     config,
@@ -1059,7 +1115,7 @@ pub(crate) fn start_client(opts: CliArgs) {
                 ));
             } else {
                 if let Some(session_name) = config_options.session_name.as_ref() {
-                    if let Some(val) = current_session() {
+                    if let Some(val) = current_session(paths) {
                         // This prevents the same type of recursion as above, only that here we
                         // don't get the command to "attach", but to start a new session instead.
                         // This occurs for example when declaring the session name inside a layout
@@ -1075,12 +1131,14 @@ pub(crate) fn start_client(opts: CliArgs) {
                     match config_options.attach_to_session {
                         Some(true) => {
                             let client = attach_with_session_name(
+                                paths,
                                 Some(session_name.clone()),
                                 config_options.clone(),
                                 true,
                                 None,
                             );
                             reconnect_to_session = handle_client_outcome(start_client_impl(
+                                std::sync::Arc::new(paths.clone()),
                                 Box::new(os_input),
                                 opts,
                                 config,
@@ -1096,6 +1154,7 @@ pub(crate) fn start_client(opts: CliArgs) {
                         _ => {
                             start_client_plan(session_name.clone());
                             reconnect_to_session = handle_client_outcome(start_client_impl(
+                                std::sync::Arc::new(paths.clone()),
                                 Box::new(os_input),
                                 opts,
                                 config,
@@ -1117,9 +1176,10 @@ pub(crate) fn start_client(opts: CliArgs) {
                     crate::remote_commands::exit(0);
                 }
 
-                let session_name = generate_unique_session_name_or_exit();
+                let session_name = generate_unique_session_name_or_exit(paths);
                 start_client_plan(session_name.clone());
                 reconnect_to_session = handle_client_outcome(start_client_impl(
+                    std::sync::Arc::new(paths.clone()),
                     Box::new(os_input),
                     opts,
                     config,
@@ -1139,17 +1199,17 @@ pub(crate) fn start_client(opts: CliArgs) {
     }
 }
 
-fn generate_unique_session_name_or_exit() -> SessionName {
-    let Some(unique_session_name) = generate_unique_session_name() else {
+fn generate_unique_session_name_or_exit(paths: &yinz_runtime::RuntimePaths) -> SessionName {
+    let Some(unique_session_name) = generate_unique_session_name(paths) else {
         eprintln!("Failed to generate a unique session name, giving up");
         crate::remote_commands::exit(1);
     };
     unique_session_name
 }
 
-pub(crate) fn list_aliases(opts: CliArgs) {
+pub(crate) fn list_aliases(paths: &yinz_runtime::RuntimePaths, opts: CliArgs) {
     let (config, _layout, _config_options, _config_without_layout, _config_options_without_layout) =
-        match Setup::from_cli_args(&opts) {
+        match Setup::from_cli_args(&opts, paths) {
             Ok(results) => results,
             Err(e) => {
                 if let ConfigError::KdlError(error) = e {
@@ -1167,12 +1227,16 @@ pub(crate) fn list_aliases(opts: CliArgs) {
     crate::remote_commands::exit(0);
 }
 
-pub(crate) fn watch_session(session_name: Option<String>, opts: CliArgs) {
+pub(crate) fn watch_session(
+    paths: &yinz_runtime::RuntimePaths,
+    session_name: Option<String>,
+    opts: CliArgs,
+) {
     // A remote session has its own layout: a local default layout must not stop a remote watcher.
     let setup = if crate::remote_commands::selected().is_some() {
-        Setup::config_without_layout(&opts)
+        Setup::config_without_layout(&opts, paths)
     } else {
-        Setup::from_cli_args(&opts).map(|(config, _, options, _, _)| (config, options))
+        Setup::from_cli_args(&opts, paths).map(|(config, _, options, _, _)| (config, options))
     };
     let (config, config_options) = match setup {
         Ok(results) => results,
@@ -1193,7 +1257,7 @@ pub(crate) fn watch_session(session_name: Option<String>, opts: CliArgs) {
         ClientInfo::RemoteWatch(target.clone())
     } else {
         match &session_name {
-            Some(prefix) => match match_session_name(prefix.as_str()) {
+            Some(prefix) => match match_session_name(paths, prefix.as_str()) {
                 Ok(SessionNameMatch::UniquePrefix(s)) | Ok(SessionNameMatch::Exact(s)) => {
                     ClientInfo::Watch(s, config_options.clone())
                 },
@@ -1210,7 +1274,7 @@ pub(crate) fn watch_session(session_name: Option<String>, opts: CliArgs) {
                         false,
                         false,
                         true,
-                        current_session().as_ref(),
+                        current_session(paths).as_ref(),
                     );
                     crate::remote_commands::exit(1);
                 },
@@ -1219,15 +1283,15 @@ pub(crate) fn watch_session(session_name: Option<String>, opts: CliArgs) {
                     crate::remote_commands::exit(1);
                 },
                 Err(kind) => {
-                    eprintln!("{}", session_listing_error_message(kind));
+                    eprintln!("{}", session_listing_error_message(paths, kind));
                     crate::remote_commands::exit(1);
                 },
             },
             None if yinz_process::pane_context::inside_pane() => ClientInfo::Watch(
-                resolve_session_for_stream(None, "watch"),
+                resolve_session_for_stream(paths, None, "watch"),
                 config_options.clone(),
             ),
-            None => match get_active_session() {
+            None => match get_active_session(paths) {
                 ActiveSession::None => {
                     eprintln!("No active yinz sessions found.");
                     crate::remote_commands::exit(1);
@@ -1247,6 +1311,7 @@ pub(crate) fn watch_session(session_name: Option<String>, opts: CliArgs) {
 
     // Start the watcher client
     handle_client_outcome(start_client_impl(
+        std::sync::Arc::new(paths.clone()),
         Box::new(os_input),
         opts,
         config,
@@ -1261,11 +1326,12 @@ pub(crate) fn watch_session(session_name: Option<String>, opts: CliArgs) {
 }
 
 fn reload_config_from_disk(
+    paths: &yinz_runtime::RuntimePaths,
     config_without_layout: &mut Config,
     config_options_without_layout: &mut Options,
     opts: &CliArgs,
 ) {
-    match Setup::from_cli_args(opts) {
+    match Setup::from_cli_args(opts, paths) {
         Ok((_, _, _, reloaded_config_without_layout, reloaded_config_options_without_layout)) => {
             *config_without_layout = reloaded_config_without_layout;
             *config_options_without_layout = reloaded_config_options_without_layout;
@@ -1277,16 +1343,19 @@ fn reload_config_from_disk(
 }
 
 #[cfg(unix)]
-pub(crate) fn pty_hosts(command: yinz_cli::args::PtyHosts) -> anyhow::Result<()> {
+pub(crate) fn pty_hosts(
+    paths: &yinz_runtime::RuntimePaths,
+    command: yinz_cli::args::PtyHosts,
+) -> anyhow::Result<()> {
     use yinz_cli::args::PtyHosts as PtyHostsCli;
     use yinz_server::pty_host::cli;
     match command {
         PtyHostsCli::List { json, host } => match host {
-            Some(host) => cli::remote_list(&host, json),
-            None => cli::list(json),
+            Some(host) => cli::remote_list(paths.socket_dir(), &host, json),
+            None => cli::list(paths.socket_dir(), json),
         },
-        PtyHostsCli::Kill { host_id } => cli::kill(&host_id),
-        PtyHostsCli::KillAll => cli::kill_all(),
+        PtyHostsCli::Kill { host_id } => cli::kill(paths.socket_dir(), &host_id),
+        PtyHostsCli::KillAll => cli::kill_all(paths.socket_dir()),
         // Handled by `pty_host_adopt`: it needs a session, which the rest of this
         // command deliberately does not.
         PtyHostsCli::Adopt { .. } => Ok(()),
@@ -1299,6 +1368,7 @@ pub(crate) fn pty_hosts(command: yinz_cli::args::PtyHosts) -> anyhow::Result<()>
 /// session, then hands the pane to one as an ordinary CLI action.
 #[cfg(unix)]
 pub(crate) fn pty_host_adopt(
+    paths: &yinz_runtime::RuntimePaths,
     command: yinz_cli::args::PtyHosts,
     requested_session_name: Option<String>,
     config: Option<Config>,
@@ -1318,14 +1388,14 @@ pub(crate) fn pty_host_adopt(
         return;
     };
 
-    let (session, caller) = command_target(session.or(requested_session_name));
+    let (session, caller) = command_target(paths, session.or(requested_session_name));
     let session = session.map(SessionName::into_string);
     // With `--host`, `host_id` is a broker pane token rather than a local
     // supervisor id, and the broker on that machine is the only thing that can
     // resolve it.
     let resolved = match &host {
-        Some(host) => cli::remote_adopt_request(host, &host_id, session),
-        None => cli::adopt_request(&host_id, session),
+        Some(host) => cli::remote_adopt_request(paths.socket_dir(), host, &host_id, session),
+        None => cli::adopt_request(paths.socket_dir(), &host_id, session),
     };
     let (session, payload) = match resolved {
         Ok(resolved) => resolved,
@@ -1338,6 +1408,7 @@ pub(crate) fn pty_host_adopt(
     let os_input = get_os_input(yinz_client::os_input_output::get_cli_client_os_input);
     let exit_status = yinz_client::cli_client::start_cli_client(
         Box::new(os_input),
+        paths,
         &SessionName::new(session),
         vec![Action::AdoptPane {
             payload: Box::new(payload),
@@ -1352,7 +1423,11 @@ pub(crate) fn pty_host_adopt(
 /// `yinz plugins ...`: the plugin folder is the session's - `user_plugin_dir` in the config,
 /// or `<config dir>/plugins` - so what is written here is what `plugin_reload` and a layout's
 /// `file:` location find.
-pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyhow::Result<()> {
+pub(crate) fn plugins(
+    paths: &yinz_runtime::RuntimePaths,
+    command: yinz_cli::args::Plugins,
+    opts: &CliArgs,
+) -> anyhow::Result<()> {
     use anyhow::Context;
     use yinz_cli::args::Plugins as PluginsCli;
     let config = if matches!(
@@ -1368,28 +1443,31 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
         yinz_config::config::Config::validate_plugin_overlays(
             opts.config.as_deref(),
             opts.config_dir.as_deref(),
+            paths.config(),
         )
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         Some(
-            yinz_cli::setup::load_config(opts)
+            yinz_cli::setup::load_config(opts, paths)
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?,
         )
     } else {
-        yinz_cli::setup::load_config(opts).ok()
+        yinz_cli::setup::load_config(opts, paths).ok()
     };
     let plugin_dir = || {
-        yinz_runtime::home::user_plugin_dir_or_default(
-            config
-                .as_ref()
-                .and_then(|config| config.options.user_plugin_dir.clone()),
-            opts.config_dir.clone(),
-        )
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no plugin folder is configured; set `user_plugin_dir` in the config or pass \
-             --config-dir"
+        paths
+            .config()
+            .user_plugin_dir_or_default(
+                config
+                    .as_ref()
+                    .and_then(|config| config.options.user_plugin_dir.clone()),
+                opts.config_dir.clone(),
             )
-        })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no plugin folder is configured; set `user_plugin_dir` in the config or pass \
+             --config-dir"
+                )
+            })
     };
     if let PluginsCli::Test {
         name,
@@ -1415,7 +1493,7 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
                 &opts
                     .data_dir
                     .clone()
-                    .unwrap_or_else(yinz_runtime::home::get_default_data_dir),
+                    .unwrap_or_else(|| paths.data_dir().to_path_buf()),
                 &path,
                 &options,
                 None,
@@ -1428,7 +1506,7 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
                     &opts
                         .data_dir
                         .clone()
-                        .unwrap_or_else(yinz_runtime::home::get_default_data_dir),
+                        .unwrap_or_else(|| paths.data_dir().to_path_buf()),
                     directory,
                     &name,
                     &options,
@@ -1497,7 +1575,7 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
     };
     if let Some((operation, target, configuration, json)) = lifecycle {
         let (session, caller) =
-            resolve_session_for_command(opts.session.clone(), "manage plugins in");
+            resolve_session_for_command(paths, opts.session.clone(), "manage plugins in");
         let result = plugin_lifecycle_request(
             operation,
             target,
@@ -1506,7 +1584,12 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
             plugin_dir().ok().as_deref(),
             caller,
         )
-        .and_then(|request| yinz_client::store_client::plugin_request(&session, request));
+        .and_then(|request| {
+            yinz_client::store_client::plugin_request(
+                &yinz_client::session_target::SessionTarget::local(paths, &session),
+                request,
+            )
+        });
         if json {
             match &result {
                 Ok(response) => println!("{}", serde_json::to_string(response)?),
@@ -1561,7 +1644,7 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
             let data_dir = opts
                 .data_dir
                 .clone()
-                .unwrap_or_else(yinz_runtime::home::get_default_data_dir);
+                .unwrap_or_else(|| paths.data_dir().to_path_buf());
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let signals = [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM]
                 .map(|signal| signal_hook::flag::register(signal, cancel.clone()))
@@ -1669,7 +1752,12 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
         PluginsCli::Edit { name, file } => {
             let edits: Vec<yinz_server::plugin_authoring::authoring::edits::EditPair> =
                 serde_json::from_str(&read_source(Some(&file))?)?;
-            let written = yinz_server::plugin_authoring::edit(&plugin_dir()?, &name, &edits)?;
+            let written = yinz_server::plugin_authoring::edit(
+                &plugin_dir()?,
+                &name,
+                &edits,
+                paths.cache_dir(),
+            )?;
             println!(
                 "{}",
                 serde_json::json!({"path":written.path,"backup":written.replaced})
@@ -1693,6 +1781,7 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
                 &source,
                 overwrite,
                 !no_check,
+                paths.cache_dir(),
             )?;
             println!("{}", written.path.display());
             if let Some(replaced) = written.replaced {
@@ -1706,6 +1795,7 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
                     &written.path,
                     &source,
                     yinz_types::authoring::PluginCheckMode::Syntax,
+                    paths.cache_dir(),
                 )
                 .warnings,
             );
@@ -1721,7 +1811,7 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
                 let data_dir = opts
                     .data_dir
                     .clone()
-                    .unwrap_or_else(yinz_runtime::home::get_default_data_dir);
+                    .unwrap_or_else(|| paths.data_dir().to_path_buf());
                 let installed = yinz_server::plugin_authoring::git::status(&data_dir, source)?
                     .context("repository is not installed; use plugins install")?;
                 let report = yinz_server::plugin_authoring::check_repository(&installed)?;
@@ -1782,6 +1872,7 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
                     &path,
                     &source,
                     yinz_types::authoring::PluginCheckMode::Semantic,
+                    paths.cache_dir(),
                 );
                 println!("{}", serde_json::to_string(&report)?);
                 if !report.diagnostics.is_empty() {
@@ -1789,7 +1880,8 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
                 }
                 return Ok(());
             }
-            let report = yinz_server::plugin_authoring::check_plugin_report(&path)?;
+            let report =
+                yinz_server::plugin_authoring::check_plugin_report(&path, paths.cache_dir())?;
             println!("{} checks successfully", path.display());
             print_plugin_pane(&report);
             print_plugin_findings(&report.warnings);
@@ -1807,7 +1899,8 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
                 },
                 (None, None) => anyhow::bail!("give a plugin name, or --file"),
             };
-            let warnings = yinz_server::plugin_authoring::format_file(&path, check)?;
+            let warnings =
+                yinz_server::plugin_authoring::format_file(&path, check, paths.cache_dir())?;
             println!("{} is formatted", path.display());
             print_plugin_findings(&warnings);
             Ok(())
@@ -1823,13 +1916,14 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
         } => {
             let (requested, caller, target_error) = match yinz_process::pane_context::target(
                 opts.session.clone().map(SessionName::new),
+                paths.socket_dir(),
             ) {
                 Ok((requested, caller)) => (requested, caller, None),
                 Err(error) => (None, None, Some(format!("{error:#}"))),
             };
             let session = requested.or_else(|| {
                 if target_error.is_none() {
-                    match get_active_session() {
+                    match get_active_session(paths) {
                         ActiveSession::One(session) => Some(session),
                         _ => None,
                     }
@@ -1846,7 +1940,10 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
                     plugin_dir().ok().as_deref(),
                     caller,
                 )?;
-                match yinz_client::store_client::plugin_request(&session, request) {
+                match yinz_client::store_client::plugin_request(
+                    &yinz_client::session_target::SessionTarget::local(paths, &session),
+                    request,
+                ) {
                     Err(error)
                         if error.is::<yinz_client::store_client::PluginRequestRejected>() =>
                     {
@@ -1900,7 +1997,7 @@ pub(crate) fn plugins(command: yinz_cli::args::Plugins, opts: &CliArgs) -> anyho
                     .unwrap_or_default(),
                 &std::env::current_dir().context("resolve log working directory")?,
             )?;
-            let log_file = yinz_runtime::consts::YINZ_TMP_LOG_FILE.clone();
+            let log_file = paths.log_file().to_path_buf();
             let output = if log_file.exists() {
                 yinz_server::plugin_authoring::log_target_tail(&log_file, &target, lines)?
             } else {
@@ -2045,7 +2142,11 @@ pub(crate) fn read_source(file: Option<&Path>) -> anyhow::Result<String> {
 #[path = "unit/plugin_lifecycle.rs"]
 mod plugin_lifecycle_tests;
 
-pub(crate) fn data(command: yinz_cli::args::Data, opts: &CliArgs) -> anyhow::Result<()> {
+pub(crate) fn data(
+    paths: &yinz_runtime::RuntimePaths,
+    command: yinz_cli::args::Data,
+    opts: &CliArgs,
+) -> anyhow::Result<()> {
     use anyhow::Context;
     use yinz_cli::args::Data;
     use yinz_types::cli::DataRequest;
@@ -2080,11 +2181,11 @@ pub(crate) fn data(command: yinz_cli::args::Data, opts: &CliArgs) -> anyhow::Res
             }
         },
     };
-    let session = resolve_session_for_stream(opts.session.clone(), "query data in");
+    let session = resolve_session_for_stream(paths, opts.session.clone(), "query data in");
     println!(
         "{}",
         yinz_client::store_client::data_request(
-            &crate::remote_commands::target(&session),
+            &crate::remote_commands::target(paths, &session),
             request
         )?
     );

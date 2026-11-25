@@ -52,7 +52,15 @@ fn non_utf8_environment_survives_resolution_and_terminal_launch() {
             assert!(output.status.success(), "{output:?}");
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
             assert_eq!(
-                launch("claude", Path::new("/usr/bin/true"), &[]).unwrap(),
+                launch(
+                    "claude",
+                    Path::new("/usr/bin/true"),
+                    &[],
+                    yinz_runtime::RuntimePaths::from_process()
+                        .unwrap()
+                        .socket_dir()
+                )
+                .unwrap(),
                 0
             );
         }

@@ -17,8 +17,12 @@ fn enclosing_local_session_is_rejected_before_preparation_even_from_a_remote_ses
         // Accepted remote requests must not contact a real SSH host.
         std::env::set_var("PATH", dir.path());
     }
-    std::fs::create_dir_all(protocol::socket_dir()).unwrap();
+    std::fs::create_dir_all(protocol::socket_dir(
+        crate::test_support::test_paths().socket_dir(),
+    ))
+    .unwrap();
     let listener = std::os::unix::net::UnixListener::bind(protocol::socket_path(
+        crate::test_support::test_paths().socket_dir(),
         &yinz_types::internal_ids::SupervisorId::new("abcdef012345"),
     ))
     .unwrap();
@@ -45,6 +49,7 @@ fn enclosing_local_session_is_rejected_before_preparation_even_from_a_remote_ses
     let args = Default::default();
     let mut local_config = LocalConfig::default();
     let mut remote = Sessions::new(
+        crate::test_support::test_paths(),
         Some("host-a".into()),
         "source".into(),
         &args,
@@ -68,7 +73,13 @@ fn enclosing_local_session_is_rejected_before_preparation_even_from_a_remote_ses
     ] {
         let args = Default::default();
         let mut local_config = LocalConfig::default();
-        let mut sessions = Sessions::new(host, "source".into(), &args, &mut local_config);
+        let mut sessions = Sessions::new(
+            crate::test_support::test_paths(),
+            host,
+            "source".into(),
+            &args,
+            &mut local_config,
+        );
         let (result, prepared) = sessions.handle(prepare_request(destination, "enclosing"), &os);
         assert!(result
             .unwrap_err()
@@ -82,6 +93,7 @@ fn enclosing_local_session_is_rejected_before_preparation_even_from_a_remote_ses
         ..Default::default()
     };
     let error = legacy_target(
+        &crate::test_support::test_paths(),
         target("enclosing"),
         None,
         &Default::default(),
@@ -91,9 +103,13 @@ fn enclosing_local_session_is_rejected_before_preparation_even_from_a_remote_ses
     .err()
     .unwrap();
     assert!(error.to_string().contains("nesting a session in itself"));
-    assert!(!YINZ_SOCK_DIR.join("enclosing").exists());
+    assert!(!crate::test_support::test_paths()
+        .socket_dir()
+        .join("enclosing")
+        .exists());
     assert!(matches!(
         legacy_target(
+            &crate::test_support::test_paths(),
             target("stale-owner"),
             None,
             &Default::default(),
@@ -104,6 +120,7 @@ fn enclosing_local_session_is_rejected_before_preparation_even_from_a_remote_ses
         crate::ClientInfo::New(..)
     ));
     let error = legacy_target(
+        &crate::test_support::test_paths(),
         target("enclosing"),
         Some("host-a".into()),
         &Default::default(),
@@ -119,7 +136,13 @@ fn enclosing_local_session_is_rejected_before_preparation_even_from_a_remote_ses
     unsafe { std::env::set_var(PANE_REF_ENV_KEY, "unavailable") };
     let args = Default::default();
     let mut local_config = LocalConfig::default();
-    let mut local = Sessions::new(None, "source".into(), &args, &mut local_config);
+    let mut local = Sessions::new(
+        crate::test_support::test_paths(),
+        None,
+        "source".into(),
+        &args,
+        &mut local_config,
+    );
     assert_eq!(
         local
             .handle(prepare_request(Destination::Local, "enclosing"), &os)
@@ -239,9 +262,13 @@ fn resurrection_preserves_optional_and_explicit_missing_config() {
             ..Default::default()
         };
         let options = Default::default();
-        let assets =
-            crate::startup::StartupContext::detached(&cli_args, &options, &Default::default())
-                .build_cli_assets(&options, None, false, None);
+        let assets = crate::startup::StartupContext::detached(
+            &crate::test_support::test_paths(),
+            &cli_args,
+            &options,
+            &Default::default(),
+        )
+        .build_cli_assets(&options, None, false, None);
         assert_eq!(assets.config_file_path.as_ref(), Some(&config_path));
         let command =
             resurrection_command("saved", &assets, cli_args.config.as_deref(), &None).unwrap();
@@ -260,7 +287,8 @@ fn resurrection_preserves_optional_and_explicit_missing_config() {
         assert_eq!(bootstrap_args.config, cli_args.config);
         assert_eq!(bootstrap_args.config_dir, cli_args.config_dir);
         assert_eq!(
-            Setup::config_without_layout(&bootstrap_args).is_ok(),
+            Setup::config_without_layout(&bootstrap_args, &crate::test_support::test_paths())
+                .is_ok(),
             !explicit
         );
     }
@@ -285,7 +313,13 @@ fn client_loop_rename_updates_current_identity_without_cancelling_preparation() 
     for host in [None, Some("host-a".into())] {
         let args = Default::default();
         let mut local_config = LocalConfig::default();
-        let mut sessions = Sessions::new(host.clone(), "alpha".into(), &args, &mut local_config);
+        let mut sessions = Sessions::new(
+            crate::test_support::test_paths(),
+            host.clone(),
+            "alpha".into(),
+            &args,
+            &mut local_config,
+        );
         let machine = sessions.machine.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         sessions.preparation = Some(Preparation {
@@ -453,7 +487,13 @@ fn cancellation_does_not_wait_for_a_blocked_worker_and_releases_its_late_result(
     let client = std::thread::spawn(move || {
         let args = Default::default();
         let mut config = LocalConfig::default();
-        let mut sessions = Sessions::new(None, "source".into(), &args, &mut config);
+        let mut sessions = Sessions::new(
+            crate::test_support::test_paths(),
+            None,
+            "source".into(),
+            &args,
+            &mut config,
+        );
         sessions.preparation = Some(Preparation {
             id: "switch".into(),
             cancelled,
@@ -575,6 +615,7 @@ fn shutdown_and_drop_reap_active_and_cancelled_preparation_children() {
             let args = Default::default();
             let mut local_config = LocalConfig::default();
             let mut sessions = Sessions::new(
+                crate::test_support::test_paths(),
                 Some("host".into()),
                 "source".into(),
                 &args,
@@ -613,7 +654,13 @@ fn shutdown_and_drop_reap_active_and_cancelled_preparation_children() {
 fn preparation_worker_panic_is_reported_and_shutdown_is_idempotent() {
     let args = Default::default();
     let mut local_config = LocalConfig::default();
-    let mut sessions = Sessions::new(None, "source".into(), &args, &mut local_config);
+    let mut sessions = Sessions::new(
+        crate::test_support::test_paths(),
+        None,
+        "source".into(),
+        &args,
+        &mut local_config,
+    );
     let (sender, receiver) = mpsc::channel();
     sessions.workers.push(std::thread::spawn(move || {
         let _sender = sender;
@@ -671,6 +718,7 @@ fn fatal_client_exit_reaps_preparation_children() {
         let args = Default::default();
         let mut local_config = LocalConfig::default();
         let mut sessions = Sessions::new(
+            crate::test_support::test_paths(),
             Some("host".into()),
             "source".into(),
             &args,
@@ -802,7 +850,13 @@ fn destination_identity_and_stale_commits_are_client_scoped() {
     for source in [None, Some("host-a".into()), Some("host-b".into())] {
         let args = Default::default();
         let mut local_config = LocalConfig::default();
-        let mut sessions = Sessions::new(source, "same".into(), &args, &mut local_config);
+        let mut sessions = Sessions::new(
+            crate::test_support::test_paths(),
+            source,
+            "same".into(),
+            &args,
+            &mut local_config,
+        );
         let os = FakeClientOsApi::new();
         for destination in [
             Destination::CurrentServer,
@@ -838,6 +892,7 @@ fn destination_identity_and_stale_commits_are_client_scoped() {
     let args = Default::default();
     let mut local_config = LocalConfig::default();
     let mut remote = Sessions::new(
+        crate::test_support::test_paths(),
         Some("host-a".into()),
         "same".into(),
         &args,
@@ -879,7 +934,13 @@ fn disconnect_between_preparation_and_commit_keeps_source_attached() {
         worker.join().unwrap();
         let args = Default::default();
         let mut local_config = LocalConfig::default();
-        let mut sessions = Sessions::new(None, "source".into(), &args, &mut local_config);
+        let mut sessions = Sessions::new(
+            crate::test_support::test_paths(),
+            None,
+            "source".into(),
+            &args,
+            &mut local_config,
+        );
         sessions.preparation = Some(Preparation {
             id: "pending".into(),
             cancelled: stop,
@@ -954,7 +1015,13 @@ fn large_renders_preserve_order_and_leave_output_beyond_the_commit_budget_on_the
         sent_all.recv_timeout(Duration::from_secs(30)).unwrap();
         let args = Default::default();
         let mut local_config = LocalConfig::default();
-        let mut sessions = Sessions::new(None, "source".into(), &args, &mut local_config);
+        let mut sessions = Sessions::new(
+            crate::test_support::test_paths(),
+            None,
+            "source".into(),
+            &args,
+            &mut local_config,
+        );
         sessions.preparation = Some(Preparation {
             id: "pending".into(),
             cancelled: Default::default(),
@@ -994,7 +1061,13 @@ fn commit_deadline_preserves_a_frame_that_keeps_arriving() {
         .unwrap();
     let args = Default::default();
     let mut local_config = LocalConfig::default();
-    let mut sessions = Sessions::new(None, "source".into(), &args, &mut local_config);
+    let mut sessions = Sessions::new(
+        crate::test_support::test_paths(),
+        None,
+        "source".into(),
+        &args,
+        &mut local_config,
+    );
     sessions.preparation = Some(Preparation {
         id: "pending".into(),
         cancelled: Default::default(),
@@ -1064,7 +1137,13 @@ fn commit_clears_both_startup_timeouts_and_keeps_input_usable() {
     assert!(socket.write_timeout().unwrap().is_some());
     let args = Default::default();
     let mut local_config = LocalConfig::default();
-    let mut sessions = Sessions::new(None, "source".into(), &args, &mut local_config);
+    let mut sessions = Sessions::new(
+        crate::test_support::test_paths(),
+        None,
+        "source".into(),
+        &args,
+        &mut local_config,
+    );
     sessions.preparation = Some(Preparation {
         id: "pending".into(),
         cancelled: Default::default(),
@@ -1179,7 +1258,13 @@ fn fragmented_attachment_and_commit_resume_on_the_active_connection() {
         socket.write_all(&frame[..split]).unwrap();
         let args = Default::default();
         let mut local_config = LocalConfig::default();
-        let mut sessions = Sessions::new(None, "source".into(), &args, &mut local_config);
+        let mut sessions = Sessions::new(
+            crate::test_support::test_paths(),
+            None,
+            "source".into(),
+            &args,
+            &mut local_config,
+        );
         sessions.preparation = Some(Preparation {
             id: "pending".into(),
             cancelled: Default::default(),
@@ -1295,7 +1380,7 @@ fn local_switch_options_exclude_the_source_layout_and_reload_without_losing_cli_
         std::env::set_var("YINZ_SOCKET_DIR", dir.path());
         std::env::set_var(yinz_process::pty_host::PANE_REF_ENV_KEY, "unavailable");
     }
-    std::fs::create_dir_all(&*YINZ_SOCK_DIR).unwrap();
+    std::fs::create_dir_all(crate::test_support::test_paths().socket_dir()).unwrap();
     let config = dir.path().join("config.kdl");
     let theme_dir = dir.path().join("themes");
     std::fs::create_dir(&theme_dir).unwrap();
@@ -1331,7 +1416,7 @@ fn local_switch_options_exclude_the_source_layout_and_reload_without_losing_cli_
             layout_string: Some("default_mode \"locked\"\nlayout { pane; }".into()),
             ..Default::default()
         };
-        let mut local = LocalConfig::load(&args).unwrap();
+        let mut local = LocalConfig::load(&args, &crate::test_support::test_paths()).unwrap();
         let explicit = args.command.is_some();
         let expected = if explicit {
             Some(InputMode::Normal)
@@ -1340,7 +1425,7 @@ fn local_switch_options_exclude_the_source_layout_and_reload_without_losing_cli_
         };
         assert_ne!(expected, Some(InputMode::Locked));
         assert_eq!(
-            yinz_cli::setup::Setup::from_cli_args(&args)
+            yinz_cli::setup::Setup::from_cli_args(&args, &crate::test_support::test_paths())
                 .unwrap()
                 .2
                 .default_mode,
@@ -1352,7 +1437,9 @@ fn local_switch_options_exclude_the_source_layout_and_reload_without_losing_cli_
         );
         assert!(local.config.themes.get_theme("switch-theme").is_some());
         std::fs::write(&config, "mouse_mode false\n").unwrap();
-        let socket = YINZ_SOCK_DIR.join("target");
+        let socket = crate::test_support::test_paths()
+            .socket_dir()
+            .join("target");
         let listener = ListenerOptions::new()
             .name(socket.as_path().to_fs_name::<GenericFilePath>().unwrap())
             .create_sync()
@@ -1389,7 +1476,13 @@ fn local_switch_options_exclude_the_source_layout_and_reload_without_losing_cli_
                 IpcRecv::Msg(ClientToServerMsg::ClientExited, _)
             ));
         });
-        let mut sessions = Sessions::new(None, "source".into(), &args, &mut local);
+        let mut sessions = Sessions::new(
+            crate::test_support::test_paths(),
+            None,
+            "source".into(),
+            &args,
+            &mut local,
+        );
         assert_eq!(
             sessions
                 .handle(
@@ -1413,7 +1506,7 @@ fn local_switch_options_exclude_the_source_layout_and_reload_without_losing_cli_
         server.join().unwrap();
         let valid_options = local.options.clone();
         std::fs::write(&config, "invalid { config").unwrap();
-        local.reload(&args);
+        local.reload(&args, &crate::test_support::test_paths());
         assert_eq!(local.options, valid_options);
         assert!(local.config.themes.get_theme("switch-theme").is_some());
         let listener = ListenerOptions::new()
@@ -1443,6 +1536,7 @@ fn local_switch_options_exclude_the_source_layout_and_reload_without_losing_cli_
                 .unwrap();
         });
         let info = legacy_target(
+            &crate::test_support::test_paths(),
             SessionConnection {
                 name: Some("target".into()),
                 ..Default::default()
@@ -1454,9 +1548,13 @@ fn local_switch_options_exclude_the_source_layout_and_reload_without_losing_cli_
         )
         .unwrap();
         let mut os: Box<dyn ClientOsApi> = Box::new(FakeClientOsApi::new());
-        let (message, _) =
-            crate::startup::StartupContext::detached(&args, &local.options, &local.config.env)
-                .first_message(&mut os, info, Default::default());
+        let (message, _) = crate::startup::StartupContext::detached(
+            &crate::test_support::test_paths(),
+            &args,
+            &local.options,
+            &local.config.env,
+        )
+        .first_message(&mut os, info, Default::default());
         let ClientToServerMsg::AttachClient { cli_assets, .. } = message else {
             panic!("expected legacy attachment")
         };
@@ -1513,6 +1611,7 @@ fn legacy_remote_bootstrap_signals_restore_the_terminal_and_clean_up_children() 
             .local_flags
             .contains(LocalFlags::ISIG));
         let outcome = legacy_reconnect(
+            &crate::test_support::test_paths(),
             yinz_types::data::SessionConnection {
                 name: Some("next".into()),
                 ..Default::default()
@@ -1686,6 +1785,7 @@ fn exercise_switched_clipboard(ambiguous_key: bool, blocked_output: bool) {
             ..Default::default()
         };
         let outcome = crate::start_client(
+            crate::test_support::test_paths(),
             Box::new(os),
             args,
             Default::default(),

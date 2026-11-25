@@ -33,7 +33,6 @@ use std::{
 use tokio::sync::mpsc::Sender;
 use url::Url;
 use yinz_config::permission::PermissionCache;
-use yinz_runtime::consts::YINZ_CACHE_DIR;
 use yinz_runtime::owned_dir::OwnedDir;
 use yinz_storage::data_access::DataAccess;
 use yinz_types::geometry::FloatingPaneCoordinates;
@@ -296,8 +295,9 @@ impl PluginBridge {
         plugin_aliases: PluginAliases,
         server_session: crate::ServerSession,
     ) -> Result<Self> {
-        let mut temporary_root = OwnedDir::new(&YINZ_CACHE_DIR.join("plugin-tmp"))
-            .context("failed to create plugin host temporary directory")?;
+        let mut temporary_root =
+            OwnedDir::new(&senders.context()?.paths.cache_dir().join("plugin-tmp"))
+                .context("failed to create plugin host temporary directory")?;
         let temporary_cleanup_done = Some(
             temporary_root
                 .drop_notification()
@@ -2523,7 +2523,7 @@ impl PluginBridge {
             .location;
         let key = location.to_string();
 
-        let mut permission_cache = PermissionCache::from_path_or_default(None);
+        let mut permission_cache = PermissionCache::from_path(self.permission_cache_path(None)?);
         permission_cache.grant(key.clone(), permissions);
         permission_cache.write_to_file().with_context(err_context)?;
         let granted = permission_cache

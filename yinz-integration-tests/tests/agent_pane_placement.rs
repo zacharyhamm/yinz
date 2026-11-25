@@ -72,7 +72,10 @@ fn cli_agent_spawn_preserves_keyboard_focus_in_current_existing_and_new_tabs() {
 
         // A CLI connection has no attached screen, so placement uses the attached-client fallback.
         let socket = yinz_ipc::consts::ipc_connect(
-            &yinz_runtime::consts::YINZ_SOCK_DIR.join(yinz.session_name()),
+            &yinz_integration_tests::test_env::paths()
+                .socket_dir()
+                .to_path_buf()
+                .join(yinz.session_name()),
         )
         .unwrap();
         let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);
@@ -292,7 +295,10 @@ fn cli_new_project_spawn_creates_an_agent_at_the_root_and_preserves_focus() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap().join("new-app");
     let socket = yinz_ipc::consts::ipc_connect(
-        &yinz_runtime::consts::YINZ_SOCK_DIR.join(yinz.session_name()),
+        &yinz_integration_tests::test_env::paths()
+            .socket_dir()
+            .to_path_buf()
+            .join(yinz.session_name()),
     )
     .unwrap();
     let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);

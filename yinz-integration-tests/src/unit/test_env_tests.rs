@@ -12,9 +12,14 @@ fn fake_host_identity_does_not_wait_for_persistent_identity_io() {
     lock.lock().unwrap();
     let (completed, completion) = std::sync::mpsc::channel();
     let identity_dir = data_dir.clone();
+    // The YINZ_HOST_ID the harness sets, as the process's path inputs capture it.
+    let env = yinz_runtime::PathInputs::from_process()
+        .unwrap()
+        .host_id_env;
     let worker = std::thread::spawn(move || {
         completed
-            .send(yinz_runtime::host_identity::init_host_id(
+            .send(yinz_runtime::host_identity::resolve_host_id(
+                env.as_deref(),
                 &identity_dir,
                 None,
             ))

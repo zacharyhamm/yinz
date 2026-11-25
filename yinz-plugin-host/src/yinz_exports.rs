@@ -856,8 +856,10 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 connect_to_session.layout,
                 connect_to_session.cwd,
             )?,
-            PluginCommand::DeleteDeadSession(session_name) => delete_dead_session(&session_name)?,
-            PluginCommand::DeleteAllDeadSessions => delete_all_dead_sessions()?,
+            PluginCommand::DeleteDeadSession(session_name) => {
+                delete_dead_session(&env.paths, &session_name)?
+            },
+            PluginCommand::DeleteAllDeadSessions => delete_all_dead_sessions(&env.paths)?,
             PluginCommand::OpenFileInPlace(file_to_open, context) => {
                 return open_file_in_place(env, file_to_open, context)
             },
@@ -891,7 +893,7 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             },
             PluginCommand::MessageToPlugin(message) => message_to_plugin(env, message)?,
             PluginCommand::DisconnectOtherClients => disconnect_other_clients(env),
-            PluginCommand::KillSessions(session_list) => kill_sessions(session_list),
+            PluginCommand::KillSessions(session_list) => kill_sessions(env, session_list),
             PluginCommand::KillSessionsAndReply(session_list) => {
                 return kill_sessions_and_reply(env, session_list).map_err(guest_error)
             },

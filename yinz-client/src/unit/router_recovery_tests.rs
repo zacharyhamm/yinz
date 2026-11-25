@@ -36,12 +36,15 @@ fn continuously_ready_frames_cannot_prevent_recovery_draining_from_finishing() {
     // The reader stopped with complete frames still available, without EOF/Idle.
     assert!(matches!(os.recv_from_server(), IpcRecv::Msg(..)));
     let now = Instant::now();
-    assert!(recovery.poll(&os, "work", now).unwrap().is_none());
+    assert!(recovery
+        .poll(&os, &crate::test_support::test_paths(), "work", now)
+        .unwrap()
+        .is_none());
     recovery.control.reader_drained(0);
     // Before an initial render, poll reports the failure instead of retrying.
     // This proves that the marker releases the recovery gate.
     assert!(recovery
-        .poll(&os, "work", now)
+        .poll(&os, &crate::test_support::test_paths(), "work", now)
         .err()
         .unwrap()
         .to_string()

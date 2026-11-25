@@ -37,6 +37,16 @@ pub fn spawn_agent_for_cli(
     .map_err(|error| error.to_string())
 }
 
+/// The session's paths, for an agent launch that installs reporting or checks Bubblewrap.
+pub(super) fn session_paths(
+    senders: &ThreadSenders,
+) -> Result<std::sync::Arc<yinz_runtime::RuntimePaths>, AgentSpawnError> {
+    senders
+        .context()
+        .map(|context| context.paths.clone())
+        .map_err(|error| format!("{error:#}").into())
+}
+
 pub(super) fn spawn_agent_for_control(
     placement: yinz_types::agent::control::AgentPlacement,
     spec: AgentSpawnSpec,
@@ -49,6 +59,7 @@ pub(super) fn spawn_agent_for_control(
 ) -> Result<SpawnedAgent, AgentSpawnError> {
     spawn_agent_prepared(placement, spec, client_id, senders, data_access, |spec| {
         prepare_automation_agent(
+            &*session_paths(senders)?,
             spec,
             cwd,
             project,
@@ -321,7 +332,9 @@ pub(super) fn prepare_new_project_agent(
     validate_automation_spec(spec)?;
     let plan = plan_new_project(name, destination, data)?;
     if spec.bubblewrap {
-        let environment = yinz_config::project_config::bubblewrap::Environment::at_root(&plan.root);
+        let paths = session_paths(senders)?;
+        let environment =
+            yinz_config::project_config::bubblewrap::Environment::at_root(&plan.root, &paths);
         environment
             .preflight()
             .map_err(|error| format!("{error:#}"))?;
@@ -334,6 +347,7 @@ pub(super) fn prepare_new_project_agent(
     // Creating a new project explicitly selects its main checkout.
     spec.allow_outside_worktree = Some(true);
     let mut prepared = prepare_automation_agent(
+        &*session_paths(senders)?,
         spec,
         Some(root.clone()),
         None,
@@ -599,7 +613,7 @@ fn validate_automation_spec(spec: &mut AgentSpawnSpec) -> Result<(), AgentSpawnE
     {
         return Err(format!("agent spawn requires a kind or command. {}", guidance()).into());
     }
-    let (command, _) = yinz_runtime::agent::launch::plan(spec)?;
+    let (command, _) = yinz_agent_runtime::launch::plan(spec)?;
     if yinz_types::agent::kind_from_program_and_args(&command.path, &command.args).is_none() {
         return Err(format!(
             "agent spawn requires a recognized agent command. {}",
@@ -613,6 +627,7 @@ fn validate_automation_spec(spec: &mut AgentSpawnSpec) -> Result<(), AgentSpawnE
 }
 
 pub(super) fn prepare_automation_agent(
+    paths: &yinz_runtime::RuntimePaths,
     spec: &mut AgentSpawnSpec,
     cwd: Option<PathBuf>,
     project: Option<String>,
@@ -639,9 +654,9 @@ pub(super) fn prepare_automation_agent(
         let cwd = cwd
             .filter(|cwd| cwd.is_absolute())
             .ok_or("SSH cwd must be absolute")?;
-        let mut command = yinz_runtime::agent::launch::plan(spec)?.0;
+        let mut command = yinz_agent_runtime::launch::plan(spec)?.0;
         // SSH uses the remote installation, never the local extension placeholder.
-        yinz_runtime::agent::pi::strip_extension(&mut command.args);
+        yinz_agent_runtime::pi::strip_extension(&mut command.args);
         command.target = yinz_types::command::PaneTarget::ssh(&host)?;
         command.cwd = Some(cwd.clone());
         return Ok(PreparedAgent {
@@ -697,7 +712,7 @@ pub(super) fn prepare_automation_agent(
     if !source.is_dir() {
         return Err("agent cwd is not a directory".into());
     }
-    prepare_agent(spec, source, None, data, session_name)
+    prepare_agent(paths, spec, source, None, data, session_name)
 }
 
 /// Other live agents whose folder is the one a reused worktree put this agent in.

@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 yinz-types = { workspace = true }
 yinz-runtime = { workspace = true }
+yinz-agent-runtime = { workspace = true }
 kdl = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

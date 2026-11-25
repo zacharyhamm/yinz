@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use std::fs::OpenOptions;
-use yinz_runtime::agent::report::ROUTE_ENV;
+use yinz_agent_runtime::report::ROUTE_ENV;
 
 #[test]
 fn writable_root_overrides_bypass_the_bridge_in_every_config_spelling() {
@@ -238,7 +238,7 @@ fn launcher_forwards_its_directory_unless_overridden_or_bypassed() {
     }
     if let Ok(args) = std::env::var(ARGS_ENV) {
         let args: Vec<String> = serde_json::from_str(&args).unwrap();
-        let result = launch(Path::new("../codex"), &args);
+        let result = launch(Path::new("../codex"), &args, &crate::tests::test_agent());
         let expected = std::env::var("YINZ_TEST_TRUST_RESULT").unwrap_or_default();
         match expected.as_str() {
             "error" => {
@@ -647,7 +647,10 @@ fn launcher_keeps_the_ui_alive_across_backend_connection_failures() {
     let role = std::env::var(ROLE_ENV).unwrap_or_default();
     if role == "launcher" {
         let program = PathBuf::from(std::env::var_os(ROOT_ENV).unwrap()).join("codex");
-        assert_eq!(launch(&program, &[]).unwrap(), 23);
+        assert_eq!(
+            launch(&program, &[], &crate::tests::test_agent()).unwrap(),
+            23
+        );
         return;
     }
 
@@ -798,7 +801,8 @@ fn launcher_reports_an_unresolvable_working_directory() {
     const CHILD_ENV: &str = "YINZ_TEST_CODEX_DELETED_CWD";
     if std::env::var_os(CHILD_ENV).is_some() {
         std::fs::remove_dir(std::env::current_dir().unwrap()).unwrap();
-        let error = launch(Path::new("/usr/bin/true"), &[]).unwrap_err();
+        let error =
+            launch(Path::new("/usr/bin/true"), &[], &crate::tests::test_agent()).unwrap_err();
         assert!(error
             .to_string()
             .contains("resolve Codex launcher working directory"));
@@ -1026,7 +1030,7 @@ async fn reconnects_replace_only_after_handshake_and_cancel_owned_children() {
 fn routed_native_hooks_preserve_small_payloads_and_bound_large_ones() {
     const TEST: &str = "tests::routed_native_hooks_preserve_small_payloads_and_bound_large_ones";
     if let Ok(reporter) = std::env::var("YINZ_TEST_CODEX_REPORTER") {
-        report(Path::new(&reporter)).unwrap();
+        report(Path::new(&reporter), &crate::tests::test_agent()).unwrap();
         return;
     }
     let root = tempfile::tempdir().unwrap();
@@ -1043,6 +1047,7 @@ fn routed_native_hooks_preserve_small_payloads_and_bound_large_ones() {
     let registration = Registration::new(
         &directory(),
         HashMap::from([("YINZ_REMOTE_PANE_TOKEN".into(), "remote-token".into())]),
+        &crate::tests::test_agent(),
     )
     .unwrap();
     registration.select(&session).unwrap();
@@ -1152,11 +1157,11 @@ fn routed_native_hooks_preserve_small_payloads_and_bound_large_ones() {
         .to_string();
         assert!(tool.len() > yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
         let (prepared, _) =
-            yinz_runtime::agent::hooks::parse_hook_event("codex", tool.clone()).unwrap();
+            yinz_agent_runtime::hooks::parse_hook_event("codex", tool.clone()).unwrap();
         let expected = prepared.tool_capture.unwrap();
         let forwarded = forward(&tool);
         assert!(forwarded.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
-        let (hook, raw) = yinz_runtime::agent::hooks::parse_hook_event("codex", forwarded).unwrap();
+        let (hook, raw) = yinz_agent_runtime::hooks::parse_hook_event("codex", forwarded).unwrap();
         assert_eq!(hook.session_id, session);
         assert_eq!(hook.turn_id.as_deref(), Some("turn-1"));
         assert!(hook.tool_response.is_none());
@@ -1240,11 +1245,20 @@ fn registry_and_a_session_named_codex_coexist() {
             sockets.canonicalize().unwrap()
         );
         if cfg!(target_os = "linux") && std::env::var_os("XDG_RUNTIME_DIR").is_some() {
-            assert_ne!(&*yinz_runtime::consts::YINZ_SOCK_DIR, &sockets);
+            assert_ne!(
+                &yinz_runtime::RuntimePaths::from_process()
+                    .unwrap()
+                    .socket_dir()
+                    .to_path_buf(),
+                &sockets
+            );
         }
         return;
     }
-    let sockets = &*yinz_runtime::consts::YINZ_SOCK_DIR;
+    let sockets = &yinz_runtime::RuntimePaths::from_process()
+        .unwrap()
+        .socket_dir()
+        .to_path_buf();
     std::fs::create_dir_all(sockets).unwrap();
     let _listener = std::os::unix::net::UnixListener::bind(sockets.join("codex")).unwrap();
     let registration = registration(&directory(), "aaaaaaaaaaaa");
@@ -1281,7 +1295,12 @@ fn registry_and_a_session_named_codex_coexist() {
 }
 
 fn registration(root: &Path, pane: &str) -> Registration {
-    Registration::new(root, HashMap::from([("YINZ_PANE_REF".into(), pane.into())])).unwrap()
+    Registration::new(
+        root,
+        HashMap::from([("YINZ_PANE_REF".into(), pane.into())]),
+        &crate::tests::test_agent(),
+    )
+    .unwrap()
 }
 
 fn loaded_conversations(registration: &Registration, threads: &[&str]) -> Conversations {
@@ -2769,7 +2788,10 @@ fn routed_hook_traces_finish_for_success_unbound_and_errors() {
     const CASE_ENV: &str = "YINZ_TEST_CODEX_TRACE_CASE";
     const REPORTER_ENV: &str = "YINZ_TEST_CODEX_TRACE_REPORTER";
     if let Ok(case) = std::env::var(CASE_ENV) {
-        let result = report(Path::new(&std::env::var(REPORTER_ENV).unwrap()));
+        let result = report(
+            Path::new(&std::env::var(REPORTER_ENV).unwrap()),
+            &crate::tests::test_agent(),
+        );
         assert_eq!(
             result.is_ok(),
             matches!(case.as_str(), "success" | "unbound")
@@ -2786,6 +2808,7 @@ fn routed_hook_traces_finish_for_success_unbound_and_errors() {
     let registration = Registration::new(
         &directory(),
         HashMap::from([("YINZ_REMOTE_PANE_TOKEN".into(), "private-token".into())]),
+        &crate::tests::test_agent(),
     )
     .unwrap();
     registration.select(&session).unwrap();
@@ -3105,3 +3128,11 @@ mod recovery_delivery_tests;
 
 #[path = "tracking_tests.rs"]
 mod tracking_tests;
+
+/// The agent environment a test process registers and reports under: the process's own paths,
+/// which the test harness isolates through the environment.
+pub(super) fn test_agent() -> AgentEnvironment {
+    yinz_runtime::RuntimePaths::from_process()
+        .expect("resolve test paths")
+        .agent_environment()
+}

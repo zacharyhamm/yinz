@@ -135,7 +135,7 @@ fn disk_preview_preserves_other_layers_and_reports_precedence() {
     std::fs::create_dir(dir.path().join("config.d")).unwrap();
     std::fs::write(dir.path().join("config.kdl"), "mouse_mode true\n").unwrap();
     std::fs::write(dir.path().join("config.d/z-last.kdl"), "mouse_mode true\n").unwrap();
-    let disk = Disk::read(None, Some(dir.path())).unwrap();
+    let disk = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
     let (fragment, config, underlay) = disk
         .preview(&[patch(&["mouse_mode"], json!(false))], &[])
         .unwrap();
@@ -302,7 +302,13 @@ fn edits_to_multiple_options_accumulate_and_theme_edits_survive_theme_loading() 
         )],
     )
     .unwrap();
-    crate::config::apply_themes(&mut changed, None, None).unwrap();
+    crate::config::apply_themes(
+        &mut changed,
+        None,
+        None,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(
         changed
             .themes
@@ -385,7 +391,7 @@ fn directory_theme_edits_reload_and_preview_reports_directory_precedence() {
         definition.to_string(false).unwrap(),
     )
     .unwrap();
-    let disk = Disk::read(None, Some(dir.path())).unwrap();
+    let disk = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
     let (fragment, preview, underlay) = disk
         .preview(
             &[patch(
@@ -396,7 +402,13 @@ fn directory_theme_edits_reload_and_preview_reports_directory_precedence() {
         )
         .unwrap();
     Config::try_write_editor_fragment(&disk.overlay, &fragment, underlay, || Ok(())).unwrap();
-    let mut loaded = Config::load(None, Some(dir.path()), false).unwrap();
+    let mut loaded = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(
         loaded
             .themes
@@ -407,14 +419,25 @@ fn directory_theme_edits_reload_and_preview_reports_directory_precedence() {
             .base,
         yinz_types::data::PaletteColor::EightBit(7)
     );
-    crate::config::apply_themes(&mut loaded, None, Some(dir.path().into())).unwrap();
+    crate::config::apply_themes(
+        &mut loaded,
+        None,
+        Some(dir.path().into()),
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(loaded.themes, preview.themes);
     Config::write_managed_fragment(&disk.overlay, "mouse_mode false").unwrap();
     assert_eq!(
-        Config::load(None, Some(dir.path()), false)
-            .unwrap()
-            .options
-            .mouse_mode,
+        Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty()
+        )
+        .unwrap()
+        .options
+        .mouse_mode,
         Some(false)
     );
 }
@@ -458,9 +481,19 @@ fn overlay_validation_uses_the_selected_base_and_preceding_theme_definitions() {
             std::fs::write(path, definition.to_string(false).unwrap()).unwrap();
         }
         let config_path = (source == "explicit").then_some(explicit.as_path());
-        Config::validate_plugin_overlays(config_path, Some(dir.path()))
-            .unwrap_or_else(|error| panic!("{source}: {error}"));
-        let loaded = Config::load(config_path, Some(dir.path()), false).unwrap();
+        Config::validate_plugin_overlays(
+            config_path,
+            Some(dir.path()),
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap_or_else(|error| panic!("{source}: {error}"));
+        let loaded = Config::load(
+            config_path,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         assert_eq!(
             loaded
                 .themes
@@ -477,12 +510,22 @@ fn overlay_validation_uses_the_selected_base_and_preceding_theme_definitions() {
             "plugins { bad repo=1; }",
         ] {
             std::fs::write(overlay.join("30-broken.kdl"), malformed).unwrap();
-            assert!(Config::validate_plugin_overlays(config_path, Some(dir.path())).is_err());
+            assert!(Config::validate_plugin_overlays(
+                config_path,
+                Some(dir.path()),
+                &yinz_runtime::ConfigSearch::empty()
+            )
+            .is_err());
         }
         if source == "overlay" {
             std::fs::remove_file(overlay.join("30-broken.kdl")).unwrap();
             std::fs::rename(overlay.join("10-theme.kdl"), overlay.join("30-theme.kdl")).unwrap();
-            assert!(Config::validate_plugin_overlays(config_path, Some(dir.path())).is_err());
+            assert!(Config::validate_plugin_overlays(
+                config_path,
+                Some(dir.path()),
+                &yinz_runtime::ConfigSearch::empty()
+            )
+            .is_err());
         }
     }
 }
@@ -542,9 +585,9 @@ fn disk_revisions_include_theme_file_contents() {
     let themes = dir.path().join("themes");
     std::fs::create_dir(&themes).unwrap();
     std::fs::write(themes.join("custom.kdl"), "themes {}\n").unwrap();
-    let before = Disk::read(None, Some(dir.path())).unwrap();
+    let before = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
     std::fs::write(themes.join("custom.kdl"), "themes {}\n// changed\n").unwrap();
-    let after = Disk::read(None, Some(dir.path())).unwrap();
+    let after = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
     assert_ne!(before, after);
 }
 
@@ -892,7 +935,13 @@ fn shared_binding_saves_keep_their_precedence_after_repeated_resets() {
             &format!(r#"keybinds {{ {shared} {{ bind "Ctrl b" {{ Quit; }}; }}; }}"#),
         )
         .unwrap();
-        let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+        let loaded = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         let normal = &loaded.keybinds.0[&InputMode::Normal];
         assert_eq!(
             normal[&"Ctrl a".parse().unwrap()],
@@ -946,7 +995,8 @@ fn resetting_shared_binding_preserves_identity_on_later_save() {
         )
         .unwrap();
         for _ in 0..2 {
-            let disk = Disk::read(None, Some(dir.path())).unwrap();
+            let disk =
+                Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
             let (fragment, expected, underlay) = disk
                 .preview(
                     &[],
@@ -958,14 +1008,26 @@ fn resetting_shared_binding_preserves_identity_on_later_save() {
                 )
                 .unwrap();
             Config::try_write_editor_fragment(&overlay, &fragment, underlay, || Ok(())).unwrap();
-            let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+            let loaded = Config::load(
+                None,
+                Some(dir.path()),
+                false,
+                &yinz_runtime::ConfigSearch::empty(),
+            )
+            .unwrap();
             assert_eq!(loaded.keybinds, expected.keybinds, "{shared}");
             assert_eq!(
                 loaded.keybinds.0[&InputMode::Normal][&"Ctrl a".parse().unwrap()],
                 vec![Action::NoOp]
             );
         }
-        let mut expected = Config::load(None, Some(dir.path()), false).unwrap();
+        let mut expected = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         expected
             .keybinds
             .0
@@ -977,7 +1039,13 @@ fn resetting_shared_binding_preserves_identity_on_later_save() {
             r#"keybinds { shared_among "normal" { bind "Ctrl c" { NoOp; }; }; }"#,
         )
         .unwrap();
-        let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+        let loaded = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         assert_eq!(loaded.keybinds, expected.keybinds, "{shared}");
         assert_eq!(
             loaded.keybinds.0[&InputMode::Normal][&"Ctrl b".parse().unwrap()],
@@ -1026,7 +1094,13 @@ fn shared_reset_splits_do_not_collide_with_legacy_save_identities() {
             ),
         )
         .unwrap();
-        let original = Config::load(None, Some(dir.path()), false).unwrap();
+        let original = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         let mut expected = original.clone();
         expected
             .keybinds
@@ -1050,10 +1124,17 @@ fn shared_reset_splits_do_not_collide_with_legacy_save_identities() {
             if nested {
                 path.push("Copy".into());
             }
-            let disk = Disk::read(None, Some(dir.path())).unwrap();
+            let disk =
+                Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
             let (fragment, preview, underlay) = disk.preview(&[], &[path]).unwrap();
             Config::try_write_editor_fragment(&overlay, &fragment, underlay, || Ok(())).unwrap();
-            let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+            let loaded = Config::load(
+                None,
+                Some(dir.path()),
+                false,
+                &yinz_runtime::ConfigSearch::empty(),
+            )
+            .unwrap();
             assert_eq!(loaded.keybinds, preview.keybinds, "{source}");
             assert_eq!(loaded.keybinds, expected.keybinds, "{source}");
         }
@@ -1069,7 +1150,13 @@ fn shared_reset_splits_do_not_collide_with_legacy_save_identities() {
             r#"configuration_edits { reset "keybinds" "locked" "bind:[\"Ctrl a\"]"; }"#,
         )
         .unwrap();
-        let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+        let loaded = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         assert_eq!(loaded.keybinds, expected.keybinds, "{source}");
         for bindings in expected.keybinds.0.values_mut() {
             if let Some(actions) = bindings.get_mut(&"Ctrl b".parse().unwrap()) {
@@ -1081,7 +1168,13 @@ fn shared_reset_splits_do_not_collide_with_legacy_save_identities() {
             &format!(r#"keybinds {{ {collision} {{ bind "Ctrl b" {{ NoOp; }}; }}; }}"#),
         )
         .unwrap();
-        let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+        let loaded = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         assert_eq!(loaded.keybinds, expected.keybinds, "{source}");
 
         // Replacing the source must replace all its split pieces, too.
@@ -1102,7 +1195,13 @@ fn shared_reset_splits_do_not_collide_with_legacy_save_identities() {
             ),
         )
         .unwrap();
-        let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+        let loaded = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         assert_eq!(loaded.keybinds, expected.keybinds, "{source}");
     }
 }
@@ -1163,7 +1262,13 @@ fn shared_resets_preserve_unbind_order_and_nested_actions() {
             }; }"#,
         )
         .unwrap();
-        let mut expected = Config::load(None, Some(dir.path()), false).unwrap();
+        let mut expected = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         let normal = expected.keybinds.0.get_mut(&InputMode::Normal).unwrap();
         if suffix.is_empty() {
             normal.clear();
@@ -1187,7 +1292,13 @@ fn shared_resets_preserve_unbind_order_and_nested_actions() {
                 &format!(r#"configuration_edits {{ reset "keybinds" "normal" {suffix}; }}"#),
             )
             .unwrap();
-            let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+            let loaded = Config::load(
+                None,
+                Some(dir.path()),
+                false,
+                &yinz_runtime::ConfigSearch::empty(),
+            )
+            .unwrap();
             for mode in InputMode::iter() {
                 assert_eq!(
                     loaded.keybinds.0.get(&mode).cloned().unwrap_or_default(),
@@ -1224,7 +1335,7 @@ fn binding_reset_uses_configured_layout_directory() {
         }; }"#,
     )
     .unwrap();
-    let disk = Disk::read(None, Some(dir.path())).unwrap();
+    let disk = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
     let (fragment, expected, underlay) = disk
         .preview(
             &[],
@@ -1236,7 +1347,13 @@ fn binding_reset_uses_configured_layout_directory() {
         )
         .unwrap();
     Config::try_write_editor_fragment(&overlay, &fragment, underlay, || Ok(())).unwrap();
-    let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+    let loaded = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(loaded.keybinds, expected.keybinds);
     let bindings = &loaded.keybinds.0[&InputMode::Normal];
     assert!(!bindings.contains_key(&"Ctrl b".parse().unwrap()));
@@ -1262,7 +1379,7 @@ fn binding_reset_preserves_empty_action_blocks() {
         r#"keybinds { normal { bind "Ctrl a" {}; bind "Ctrl b" { Copy; }; }; }"#,
     )
     .unwrap();
-    let disk = Disk::read(None, Some(dir.path())).unwrap();
+    let disk = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
     let (fragment, expected, underlay) = disk
         .preview(
             &[],
@@ -1274,7 +1391,13 @@ fn binding_reset_preserves_empty_action_blocks() {
         )
         .unwrap();
     Config::try_write_editor_fragment(&overlay, &fragment, underlay, || Ok(())).unwrap();
-    let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+    let loaded = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(loaded.keybinds, expected.keybinds);
     let bindings = &loaded.keybinds.0[&InputMode::Normal];
     assert!(!bindings.contains_key(&"Ctrl b".parse().unwrap()));
@@ -1298,7 +1421,8 @@ fn binding_resets_leave_malformed_configuration_unchanged() {
         "keybinds { normal { bind \"Ctrl b\" { UnknownAction; }; }; }",
     ] {
         std::fs::write(&path, source).unwrap();
-        let disk = Disk::read(None, Some(dir.path())).unwrap();
+        let disk =
+            Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
         assert!(
             disk.preview(
                 &[],
@@ -1333,7 +1457,13 @@ fn raw_grouped_resets_remove_each_stored_edit_and_restore_inherited_bindings() {
         }"#,
     )
     .unwrap();
-    let inherited = Config::load(None, Some(dir.path()), false).unwrap();
+    let inherited = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     let overlay = dir.path().join("config.d");
     let path = Config::write_managed_fragment(
         &overlay,
@@ -1364,7 +1494,13 @@ fn raw_grouped_resets_remove_each_stored_edit_and_restore_inherited_bindings() {
         let edits = patches_from_kdl(stored.get(EDITS_BLOCK).unwrap()).unwrap();
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].path, vec!["mouse_mode"]);
-        let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+        let loaded = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         assert_eq!(loaded.keybinds, inherited.keybinds);
         assert_eq!(loaded.options.mouse_mode, Some(false));
     }
@@ -1400,8 +1536,15 @@ fn persisted_resets_preserve_unrelated_kdl_subtrees() {
                 pane {{ bind "Ctrl e" {{ LaunchOrFocusPlugin "foo" {{ custom {{}}; }}; NewTab {{}}; }}; }}
             }}"#),
         ).unwrap();
-        let before = Config::load(None, Some(dir.path()), false).unwrap();
-        let disk = Disk::read(None, Some(dir.path())).unwrap();
+        let before = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
+        let disk =
+            Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
         let (fragment, preview, underlay) = disk
             .preview(
                 &[],
@@ -1413,7 +1556,13 @@ fn persisted_resets_preserve_unrelated_kdl_subtrees() {
             )
             .unwrap();
         Config::try_write_editor_fragment(&overlay, &fragment, underlay, || Ok(())).unwrap();
-        let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+        let loaded = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         assert_eq!(loaded.keybinds, preview.keybinds);
         for (mode, keys) in [
             (InputMode::Normal, vec!["Ctrl b", "Ctrl c", "Ctrl d"]),
@@ -1470,13 +1619,19 @@ fn global_unbind_resets_keep_identity_and_precedence_across_legacy_saves() {
             reset.push("unbind:[\"Ctrl a\"]".into());
         }
         for _ in 0..2 {
-            let disk = Disk::read(None, Some(dir.path())).unwrap();
+            let disk =
+                Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
             let (fragment, preview, underlay) = disk.preview(&[], &[reset.clone()]).unwrap();
             Config::try_write_editor_fragment(&overlay, &fragment, underlay, || Ok(())).unwrap();
             assert_eq!(
-                Config::load(None, Some(dir.path()), false)
-                    .unwrap()
-                    .keybinds,
+                Config::load(
+                    None,
+                    Some(dir.path()),
+                    false,
+                    &yinz_runtime::ConfigSearch::empty()
+                )
+                .unwrap()
+                .keybinds,
                 preview.keybinds
             );
         }
@@ -1489,7 +1644,13 @@ fn global_unbind_resets_keep_identity_and_precedence_across_legacy_saves() {
                 &format!("keybinds {{ locked {{ {binding}; }}; }}"),
             )
             .unwrap();
-            let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+            let loaded = Config::load(
+                None,
+                Some(dir.path()),
+                false,
+                &yinz_runtime::ConfigSearch::empty(),
+            )
+            .unwrap();
             for mode in InputMode::iter() {
                 let bindings = &loaded.keybinds.0[&mode];
                 assert_eq!(
@@ -1526,13 +1687,25 @@ fn global_unbind_resets_keep_identity_and_precedence_across_legacy_saves() {
             r#"configuration_edits { reset "keybinds" "pane" "unbind:[\"Ctrl a\"]"; }"#,
         )
         .unwrap();
-        let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+        let loaded = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         assert_eq!(
             loaded.keybinds.0[&InputMode::Pane][&"Ctrl a".parse().unwrap()],
             vec![Action::NoOp]
         );
         Config::write_managed_fragment(&overlay, r#"keybinds { unbind "Ctrl a"; }"#).unwrap();
-        let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+        let loaded = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         for bindings in loaded.keybinds.0.values() {
             assert!(!bindings.contains_key(&"Ctrl a".parse().unwrap()));
         }
@@ -1588,7 +1761,13 @@ mod keybinding_saves {
     }
 
     fn reload(dir: &tempfile::TempDir) -> Config {
-        Config::load(None, Some(dir.path()), false).unwrap()
+        Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap()
     }
 
     fn save(dir: &tempfile::TempDir, changes: &[KeybindingChange]) {

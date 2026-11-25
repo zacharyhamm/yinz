@@ -8,8 +8,28 @@ use yinz_storage::data_access::DataAccess;
 use yinz_types::input::layout::RunPluginLocation;
 use yinz_types::internal_ids::TabId;
 
+/// Paths under one scratch root that lives as long as the test process, so a fixture's
+/// `/tmp`, log and caches never touch the developer's own.
+pub(crate) fn test_paths() -> Arc<yinz_runtime::RuntimePaths> {
+    static ROOT: std::sync::LazyLock<tempfile::TempDir> =
+        std::sync::LazyLock::new(|| tempfile::tempdir().expect("create test path root"));
+    Arc::new(
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(ROOT.path()))
+            .expect("resolve test paths"),
+    )
+}
+
+/// The context test senders carry: [`test_paths`] and a fixed host id.
+pub(crate) fn test_context() -> Arc<yinz_runtime::RuntimeContext> {
+    Arc::new(yinz_runtime::RuntimeContext::new(
+        test_paths(),
+        yinz_types::internal_ids::HostId::new("test-host"),
+    ))
+}
+
 pub(crate) fn test_env() -> PluginEnv {
     PluginEnv {
+        paths: test_paths(),
         issued_actors: Default::default(),
         web: Default::default(),
         web_pending: Default::default(),
@@ -40,7 +60,11 @@ pub(crate) fn test_env() -> PluginEnv {
         },
         permissions: Arc::new(Mutex::new(None)),
         permissions_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        senders: ThreadSenders::default().silently_fail_on_send(),
+        senders: ThreadSenders {
+            context: Some(test_context()),
+            ..Default::default()
+        }
+        .silently_fail_on_send(),
         plugin_own_data_dir: PathBuf::from("."),
         temporary_data_dir: None,
         data_access: Arc::new(DataAccess::sqlite(&PathBuf::from("."))),

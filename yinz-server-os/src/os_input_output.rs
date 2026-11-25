@@ -849,10 +849,29 @@ pub struct ServerOsInputOutput {
     /// Writer threads that have not finished draining yet. See `LiveWriters`.
     live_writers: Arc<LiveWriters>,
     cached_resizes: Arc<Mutex<Option<BTreeMap<TerminalId, CachedResize>>>>,
+    /// The session's paths and host identity, with the ssh forwards that live under its socket
+    /// dir. Set once by `set_runtime_context` at session init, before any pane exists.
+    runtime: Arc<std::sync::OnceLock<SessionRuntime>>,
+    detected_themes: Arc<Mutex<HashMap<TerminalId, yinz_process::agent_theme::detected::Detector>>>,
+}
+
+struct SessionRuntime {
+    context: Arc<yinz_runtime::RuntimeContext>,
     /// ssh forwards to the machines this session has remote panes on. One per
     /// host and option set, shared by every matching pane.
     remote_hosts: Arc<RemoteHosts>,
-    detected_themes: Arc<Mutex<HashMap<TerminalId, yinz_process::agent_theme::detected::Detector>>>,
+}
+
+impl ServerOsInputOutput {
+    fn runtime(&self) -> Result<&SessionRuntime> {
+        self.runtime
+            .get()
+            .ok_or_else(|| anyhow!("server OS has no runtime context"))
+    }
+
+    fn remote_hosts(&self) -> Result<Arc<RemoteHosts>> {
+        Ok(self.runtime()?.remote_hosts.clone())
+    }
 }
 
 #[cfg(not(windows))]
@@ -879,9 +898,18 @@ impl ServerOsInputOutput {
         mut cmd: RunCommand,
         report_progress: Option<&mut dyn FnMut(&str)>,
     ) -> Result<(RunCommand, RunCommand, Option<RemoteEndpoint>)> {
-        yinz_runtime::agent::restart::restore_command(&mut cmd)
-            .map_err(|error| anyhow!("{error}"))
-            .context("restore saved agent")?;
+        // Only a saved agent's resume reads the installation's paths.
+        if cmd.resume_agent.is_some() {
+            let env = self
+                .runtime()
+                .context("restore saved agent")?
+                .context
+                .paths
+                .agent_environment();
+            yinz_agent_runtime::restart::restore_command(&mut cmd, &env)
+                .map_err(|error| anyhow!("{error}"))
+                .context("restore saved agent")?;
+        }
         let rerun_cmd = cmd.clone();
         match &cmd.target {
             PaneTarget::Local => {
@@ -907,7 +935,7 @@ impl ServerOsInputOutput {
                 if let Some(report_progress) = report_progress {
                     report_progress("running launch checks");
                 }
-                check_bubblewrap_launch(root, &cmd)?;
+                check_bubblewrap_launch(root, &cmd, &self.runtime()?.context.paths)?;
                 Ok((cmd, rerun_cmd, None))
             },
         }
@@ -1001,7 +1029,8 @@ impl ServerOsInputOutput {
         let RemoteEndpoint { host, ssh_options } =
             endpoint.context("a local command has no endpoint to open")?;
         let (conn, reader_socket) = self
-            .remote_hosts
+            .remote_hosts()
+            .map_err(|e| pane_start_failed(terminal_id, &host, e))?
             .open_pane_with_ssh_options(
                 &host,
                 &command,
@@ -1072,8 +1101,10 @@ impl ServerOsInputOutput {
         handoff: &RemotePaneHandoff,
         quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
     ) -> Result<AdoptedTerminal> {
-        let resumed = self
-            .remote_hosts
+        let remote_hosts = self
+            .remote_hosts()
+            .map_err(|e| pane_start_failed(terminal_id, &handoff.host, e))?;
+        let resumed = remote_hosts
             .reconnect(&handoff.host, &handoff.pane_token, handoff.received)
             .map_err(|e| pane_start_failed(terminal_id, &handoff.host, e))?;
 
@@ -1083,7 +1114,7 @@ impl ServerOsInputOutput {
                 handoff.host.clone(),
                 handoff.pane_token.clone(),
                 handoff.cmd.clone(),
-                Some(self.remote_hosts.clone() as Arc<dyn Reconnector>),
+                Some(remote_hosts.clone() as Arc<dyn Reconnector>),
             )
             .context("failed to build a connection for an adopted remote pane")?,
         );
@@ -1194,7 +1225,11 @@ fn resolve_failed(
 /// local command already is. Its terminal id is a placeholder, as a broker's is:
 /// [`resolve_failed`] names the pane.
 #[cfg(unix)]
-fn check_bubblewrap_launch(root: &Path, cmd: &RunCommand) -> Result<()> {
+fn check_bubblewrap_launch(
+    root: &Path,
+    cmd: &RunCommand,
+    paths: &yinz_runtime::RuntimePaths,
+) -> Result<()> {
     use yinz_project_config::bubblewrap::{Environment, ProgramNotFound};
     let cwd = cmd
         .cwd
@@ -1203,7 +1238,7 @@ fn check_bubblewrap_launch(root: &Path, cmd: &RunCommand) -> Result<()> {
     let (program, _) = yinz_types::agent::unwrapped_program_and_args(&cmd.command, &cmd.args)
         .unwrap_or((&cmd.command, &cmd.args));
     let program = program.to_path_buf();
-    Environment::at_root(root)
+    Environment::at_root(root, paths)
         .check_launch(cwd, &program)
         .map_err(|error| {
             if error.downcast_ref::<ProgramNotFound>().is_some() {
@@ -1219,7 +1254,11 @@ fn check_bubblewrap_launch(root: &Path, cmd: &RunCommand) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn check_bubblewrap_launch(_root: &Path, _cmd: &RunCommand) -> Result<()> {
+fn check_bubblewrap_launch(
+    _root: &Path,
+    _cmd: &RunCommand,
+    _paths: &yinz_runtime::RuntimePaths,
+) -> Result<()> {
     Err(anyhow!("Bubblewrap agent environments require Linux"))
 }
 
@@ -1499,6 +1538,19 @@ impl TerminalSupervision for ServerOsInputOutput {
     fn set_session_data_dir(&self, dir: std::path::PathBuf) {
         self.pty_backend.set_session_data_dir(dir);
     }
+    fn set_runtime_context(&self, context: Arc<yinz_runtime::RuntimeContext>) {
+        let remote_hosts = Arc::new(RemoteHosts::new(context.paths.socket_dir().to_path_buf()));
+        if self
+            .runtime
+            .set(SessionRuntime {
+                context,
+                remote_hosts,
+            })
+            .is_err()
+        {
+            log::warn!("server OS runtime context was already set; keeping the first");
+        }
+    }
     #[cfg(not(windows))]
     fn begin_confirmed_pty_host_shutdown(&self) -> Result<()> {
         self.pty_backend.begin_confirmed_pty_host_shutdown()
@@ -1508,11 +1560,14 @@ impl TerminalSupervision for ServerOsInputOutput {
     }
     fn shutdown_pty_hosts(&self) {
         self.pty_backend.shutdown_pty_hosts();
-        self.remote_hosts.shutdown();
+        if let Some(runtime) = self.runtime.get() {
+            runtime.remote_hosts.shutdown();
+        }
     }
     #[cfg(not(windows))]
     fn rename_pty_host_session(&self, old: &SessionName, new: &SessionName) -> Result<()> {
-        self.pty_backend.rename_pty_host_session(old, new)
+        let sockets = self.runtime()?.context.paths.socket_dir().to_path_buf();
+        self.pty_backend.rename_pty_host_session(&sockets, old, new)
     }
     #[cfg(not(windows))]
     fn terminate_orphaned_pty_hosts(
@@ -1520,8 +1575,11 @@ impl TerminalSupervision for ServerOsInputOutput {
         session: &str,
         progress: &mut dyn FnMut(),
     ) -> Result<()> {
-        crate::pty_host::cli::terminate_orphans_of_session_with_progress(session, progress)
-            .map(|_| ())
+        let sockets = self.runtime()?.context.paths.socket_dir().to_path_buf();
+        crate::pty_host::cli::terminate_orphans_of_session_with_progress(
+            &sockets, session, progress,
+        )
+        .map(|_| ())
     }
     #[cfg(not(windows))]
     fn release_terminal_for_warp(
@@ -2014,7 +2072,7 @@ fn server_os_input_with_backend(
 ) -> Result<ServerOsInputOutput, std::io::Error> {
     Ok(ServerOsInputOutput {
         pty_backend,
-        remote_hosts: Arc::new(RemoteHosts::new()),
+        runtime: Arc::default(),
         detected_themes: Default::default(),
         client_senders: Arc::new(Mutex::new(HashMap::new())),
         live_writers: Arc::new(LiveWriters::default()),

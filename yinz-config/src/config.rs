@@ -14,6 +14,7 @@ use thiserror::Error;
 use super::theme::{Themes, UiConfig};
 use crate::kdl::action::NotWritable;
 use yinz_runtime::home;
+use yinz_runtime::ConfigSearch;
 use yinz_types::envs::EnvironmentVariables;
 use yinz_types::input::context_menu::ContextMenu;
 use yinz_types::input::hooks::Hooks;
@@ -576,12 +577,15 @@ impl ConfigRead {
 }
 
 impl Config {
+    /// Load the config file and its `config.d` drop-ins. Without `config_dir`, `search` finds
+    /// the first existing conventional config dir.
     pub fn load(
         config_path: Option<&Path>,
         config_dir: Option<&Path>,
         clean: bool,
+        search: &ConfigSearch,
     ) -> ConfigResult {
-        Self::load_with(config_path, config_dir, clean, ConfigRead::Ordinary)
+        Self::load_with(config_path, config_dir, clean, ConfigRead::Ordinary, search)
     }
 
     /// Read runtime layers from checked regular files, skipping invalid drop-ins.
@@ -589,8 +593,9 @@ impl Config {
         config_path: Option<&Path>,
         config_dir: Option<&Path>,
         clean: bool,
+        search: &ConfigSearch,
     ) -> ConfigResult {
-        Self::load_with(config_path, config_dir, clean, ConfigRead::Checked)
+        Self::load_with(config_path, config_dir, clean, ConfigRead::Checked, search)
     }
 
     pub(crate) fn load_with(
@@ -598,20 +603,41 @@ impl Config {
         config_dir: Option<&Path>,
         clean: bool,
         mode: ConfigRead,
+        search: &ConfigSearch,
     ) -> ConfigResult {
         if clean {
             return Config::from_default_assets();
         }
-        Self::load_layers(config_path, config_dir, mode, mode.reader(), None)
+        let config_dir = resolve_config_dir(config_dir, search);
+        Self::load_layers(
+            config_path,
+            config_dir.as_deref(),
+            mode,
+            mode.reader(),
+            None,
+        )
     }
 
     /// Read the saved layers using regular files. I/O errors that could affect the
     /// winning configuration make the snapshot indeterminate.
-    pub fn load_saved(config_path: Option<&Path>, config_dir: Option<&Path>) -> ConfigResult {
+    pub fn load_saved(
+        config_path: Option<&Path>,
+        config_dir: Option<&Path>,
+        search: &ConfigSearch,
+    ) -> ConfigResult {
         let mode = ConfigRead::Saved;
-        Self::load_layers(config_path, config_dir, mode, mode.reader(), None)
+        let config_dir = resolve_config_dir(config_dir, search);
+        Self::load_layers(
+            config_path,
+            config_dir.as_deref(),
+            mode,
+            mode.reader(),
+            None,
+        )
     }
 
+    /// `config_dir` is the session's resolved config dir: the explicit one, else the
+    /// discovered one (see [`resolve_config_dir`]).
     fn load_layers(
         config_path: Option<&Path>,
         config_dir: Option<&Path>,
@@ -622,9 +648,7 @@ impl Config {
         // The config *directory*, whichever file is read: the drop-ins hang off it, so a
         // one-off `--config /somewhere/else.kdl` still gets the user's `config.d`, and never
         // `/somewhere/config.d`.
-        let config_dir = config_dir
-            .map(Path::to_path_buf)
-            .or_else(home::find_default_config_dir);
+        let config_dir = config_dir.map(Path::to_path_buf);
         let overlay_dir = home::get_config_overlay_dir(config_dir.clone());
 
         let mut config = Config::from_default_assets()?;
@@ -639,10 +663,16 @@ impl Config {
             (None, None) => None,
         };
         if let Some(path) = main {
-            config = Config::from_path_with(path, Some(config), mode, read_main)?;
+            config = Config::from_path_with(
+                path,
+                Some(config),
+                mode,
+                read_main,
+                home::get_layout_dir(config_dir.clone()).as_deref(),
+            )?;
         }
         config.load_overlay_dir(overlay_dir.as_deref(), mode, managed_file)?;
-        config.resolve_plugin_repositories(config_path, config_dir.as_deref())
+        config.resolve_repositories_in(config_path, config_dir.as_deref())
     }
 }
 
@@ -691,14 +721,26 @@ pub const FIRST_RUN_CONFIG: &str = "\
 ";
 
 impl Config {
+    /// Resolve plugin repository paths against the config dir: `config_dir`, else the one
+    /// `search` discovers, else the config file's folder, else the cwd.
     pub fn resolve_plugin_repositories(
+        self,
+        config_path: Option<&Path>,
+        config_dir: Option<&Path>,
+        search: &ConfigSearch,
+    ) -> ConfigResult {
+        let config_dir = resolve_config_dir(config_dir, search);
+        self.resolve_repositories_in(config_path, config_dir.as_deref())
+    }
+
+    /// [`Self::resolve_plugin_repositories`] with the config dir already resolved.
+    pub(crate) fn resolve_repositories_in(
         mut self,
         config_path: Option<&Path>,
         config_dir: Option<&Path>,
     ) -> ConfigResult {
         let base = config_dir
             .map(Path::to_path_buf)
-            .or_else(home::find_default_config_dir)
             .or_else(|| config_path.and_then(Path::parent).map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
         let base = if base.is_absolute() {
@@ -721,10 +763,9 @@ impl Config {
     pub fn validate_plugin_overlays(
         config_path: Option<&Path>,
         config_dir: Option<&Path>,
+        search: &ConfigSearch,
     ) -> Result<(), ConfigError> {
-        let config_dir = config_dir
-            .map(Path::to_path_buf)
-            .or_else(home::find_default_config_dir);
+        let config_dir = resolve_config_dir(config_dir, search);
         let base_path = config_path.map(Path::to_path_buf).or_else(|| {
             config_dir
                 .as_ref()
@@ -733,7 +774,11 @@ impl Config {
         });
         let mut config = Self::from_default_assets()?;
         if let Some(path) = base_path {
-            config = Self::from_path(&path, Some(config))?;
+            config = Self::from_path_in(
+                &path,
+                Some(config),
+                home::get_layout_dir(config_dir.clone()).as_deref(),
+            )?;
         }
         let directory = home::get_config_overlay_dir(config_dir.clone());
         if let Some(directory) = directory.filter(|path| path.exists()) {
@@ -755,9 +800,13 @@ impl Config {
                 let text = std::fs::read_to_string(&path)
                     .map_err(|e| ConfigError::IoPath(e, path.clone()))?;
                 if crate::editor::edits_themes(&text) {
-                    apply_themes(&mut config, None, config_dir.clone())?;
+                    apply_themes_with(&mut config, None, config_dir.clone(), ConfigRead::Ordinary)?;
                 }
-                config = Self::from_path(&path, Some(config))?;
+                config = Self::from_path_in(
+                    &path,
+                    Some(config),
+                    home::get_layout_dir(config_dir.clone()).as_deref(),
+                )?;
             }
         }
         Ok(())
@@ -851,7 +900,8 @@ impl Config {
                     .file_name()
                     .is_some_and(|name| name == MANAGED_CONFIG_FILE_NAME))
             .then(|| ManagedConfigRevision(std::sync::Arc::new(text.clone())));
-            match Config::from_file_text(&path, text, Some(base), mode) {
+            let layout_dir = home::get_layout_dir(overlay_dir.parent().map(Path::to_path_buf));
+            match Config::from_file_text(&path, text, Some(base), mode, layout_dir.as_deref()) {
                 Ok(layered) => {
                     *self = layered;
                     if let Some(revision) = revision
@@ -1012,12 +1062,15 @@ impl Config {
             },
             None => Config::from_default_assets().map_err(|e| e.to_string())?,
         };
-        Config::from_kdl_with(&text, Some(defaults), mode).map_err(|error| {
-            managed_recovery(format!(
-                "The merged configuration would not load. {}",
-                error.diagnostic_message_for_file(&path)
-            ))
-        })?;
+        let layout_dir = home::get_layout_dir(overlay_dir.parent().map(Path::to_path_buf));
+        Config::from_kdl_with(&text, Some(defaults), mode, layout_dir.as_deref()).map_err(
+            |error| {
+                managed_recovery(format!(
+                    "The merged configuration would not load. {}",
+                    error.diagnostic_message_for_file(&path)
+                ))
+            },
+        )?;
         let mut tmp = tempfile::NamedTempFile::new_in(overlay_dir)
             .map_err(|e| format!("failed to stage {}: {e}", path.display()))?;
         tmp.write_all(text.as_bytes())
@@ -1055,9 +1108,20 @@ impl Config {
             Err(e) => Err(e),
         }
     }
+    /// Parse one config file with no config dir; see [`Config::from_kdl`].
     pub fn from_path(path: &Path, default_config: Option<Config>) -> ConfigResult {
+        Self::from_path_in(path, default_config, None)
+    }
+
+    /// Parse one config file whose named layouts resolve against `layout_dir`; see
+    /// [`Config::from_kdl_in`].
+    pub fn from_path_in(
+        path: &Path,
+        default_config: Option<Config>,
+        layout_dir: Option<&Path>,
+    ) -> ConfigResult {
         let mode = ConfigRead::Ordinary;
-        Self::from_path_with(path, default_config, mode, mode.reader())
+        Self::from_path_with(path, default_config, mode, mode.reader(), layout_dir)
     }
 
     fn from_path_with(
@@ -1065,6 +1129,7 @@ impl Config {
         default_config: Option<Config>,
         mode: ConfigRead,
         read: impl FnOnce(&Path) -> io::Result<String>,
+        layout_dir: Option<&Path>,
     ) -> ConfigResult {
         if path.extension().and_then(|extension| extension.to_str()) == Some("lua") {
             return Err(ConfigError::UnsupportedFormat(
@@ -1072,7 +1137,7 @@ impl Config {
             ));
         }
         let kdl_config = read(path).map_err(|error| ConfigError::IoPath(error, path.into()))?;
-        Self::from_file_text(path, kdl_config, default_config, mode)
+        Self::from_file_text(path, kdl_config, default_config, mode, layout_dir)
     }
 
     pub(crate) fn from_file_text(
@@ -1080,8 +1145,9 @@ impl Config {
         kdl_config: String,
         default_config: Option<Config>,
         mode: ConfigRead,
+        layout_dir: Option<&Path>,
     ) -> ConfigResult {
-        match Config::from_kdl_with(&kdl_config, default_config, mode) {
+        match Config::from_kdl_with(&kdl_config, default_config, mode, layout_dir) {
             Ok(config) => Ok(config),
             Err(ConfigError::KdlDeserializationError(kdl_error)) => {
                 let error_message = match kdl_error.kind {
@@ -1116,19 +1182,22 @@ impl Config {
     pub fn config_file_path(
         config_path: Option<&Path>,
         config_dir: Option<&Path>,
+        search: &ConfigSearch,
     ) -> Option<PathBuf> {
         config_path.map(Path::to_path_buf).or_else(|| {
             config_dir
                 .map(Path::to_path_buf)
                 .or_else(|| {
-                    home::try_create_home_config_dir();
-                    home::find_default_config_dir()
+                    search.try_create_home_config_dir();
+                    search.find_default_config_dir()
                 })
                 .map(|config_dir| config_dir.join(DEFAULT_CONFIG_FILE_NAME))
         })
     }
-    pub fn default_config_file_path() -> Option<PathBuf> {
-        home::find_default_config_dir().map(|config_dir| config_dir.join(DEFAULT_CONFIG_FILE_NAME))
+    pub fn default_config_file_path(search: &ConfigSearch) -> Option<PathBuf> {
+        search
+            .find_default_config_dir()
+            .map(|config_dir| config_dir.join(DEFAULT_CONFIG_FILE_NAME))
     }
     /// Write `config` - this configuration's own text, from `Config::to_string` - to
     /// `config_file_path`, backing the existing file up first. Refused before the file is
@@ -1519,9 +1588,12 @@ impl DiskConfigHistory {
     }
 }
 
+/// Watch the config file and its drop-ins. Without `config_dir`, each reload asks `search` for
+/// the first existing conventional config dir, so one created after startup is found.
 pub async fn watch_config_file_changes<F, Fut>(
     config_file_path: PathBuf,
     config_dir: Option<&Path>,
+    search: ConfigSearch,
     on_config_change: F,
 ) where
     F: Fn(DiskConfigChange) -> Fut + Send + 'static,
@@ -1530,6 +1602,7 @@ pub async fn watch_config_file_changes<F, Fut>(
     watch_config_file_changes_inner(
         config_file_path,
         config_dir,
+        search,
         on_config_change,
         || {},
         || {},
@@ -1542,6 +1615,7 @@ pub async fn watch_config_file_changes<F, Fut>(
 async fn watch_config_file_changes_inner<F, Fut>(
     config_file_path: PathBuf,
     config_dir: Option<&Path>,
+    search: ConfigSearch,
     on_config_change: F,
     on_ready: impl FnOnce() + Send,
     on_main_lost: impl Fn() + Send,
@@ -1613,12 +1687,14 @@ async fn watch_config_file_changes_inner<F, Fut>(
         config_file_path: &Path,
         config_dir: Option<&Path>,
         main_text: &str,
+        search: &ConfigSearch,
     ) -> Result<(DiskConfigObservation, Option<PathBuf>), ReloadError> {
         let mode = ConfigRead::Checked;
         let mut managed_revision = None;
+        let config_dir = resolve_config_dir(config_dir, search);
         let config = Config::load_layers(
             Some(config_file_path),
-            config_dir,
+            config_dir.as_deref(),
             mode,
             |_| Ok(main_text.to_owned()),
             Some(&mut managed_revision),
@@ -1628,17 +1704,15 @@ async fn watch_config_file_changes_inner<F, Fut>(
             config.terminal.initial_columns,
             config.terminal.initial_rows,
         ];
-        let config_dir = config_dir.map(Path::to_path_buf);
         let mut config = merge_default_layout(config, config_dir.clone(), mode)
             .map_err(ReloadError::SelectedLayout)?
-            .resolve_plugin_repositories(Some(config_file_path), config_dir.as_deref())
+            .resolve_repositories_in(Some(config_file_path), config_dir.as_deref())
             .map_err(ReloadError::Config)?;
         let config_options = apply_themes_with(&mut config, None, config_dir.clone(), mode)
             .map_err(ReloadError::Config)?;
-        let theme_dir = config_options.theme_dir.or_else(|| {
-            home::get_theme_dir(config_dir.or_else(home::find_default_config_dir))
-                .filter(|dir| dir.exists())
-        });
+        let theme_dir = config_options
+            .theme_dir
+            .or_else(|| home::get_theme_dir(config_dir).filter(|dir| dir.exists()));
         Ok((
             DiskConfigObservation {
                 host_axes,
@@ -1649,16 +1723,10 @@ async fn watch_config_file_changes_inner<F, Fut>(
         ))
     }
 
-    fn expected_overlay_dir(config_dir: Option<&Path>) -> Option<PathBuf> {
-        home::get_config_overlay_dir(
-            config_dir
-                .map(Path::to_path_buf)
-                .or_else(home::find_default_config_dir),
-        )
-    }
-
-    fn existing_overlay_dir(config_dir: Option<&Path>) -> Option<PathBuf> {
-        expected_overlay_dir(config_dir).filter(|dir| dir.is_dir())
+    fn existing_overlay_dir(config_dir: Option<&Path>, search: &ConfigSearch) -> Option<PathBuf> {
+        search
+            .config_overlay_dir_or_default(config_dir.map(Path::to_path_buf))
+            .filter(|dir| dir.is_dir())
     }
 
     fn event_is_in_theme_dir(event: &Event, theme_dir: Option<&Path>) -> bool {
@@ -1689,7 +1757,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
             }
         };
         let watched_theme_dir = initial_main.as_ref().ok().and_then(|main| {
-            match load_config_and_theme_dir(&config_file_path, config_dir, &main.text) {
+            match load_config_and_theme_dir(&config_file_path, config_dir, &main.text, &search) {
                 Ok((observation, theme_dir)) => {
                     if disk_history.previous.is_none() {
                         disk_history.previous = Some(observation);
@@ -1713,7 +1781,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
             }
             last_main = Some(initial_main);
         }
-        let mut watched_overlay_dir = existing_overlay_dir(config_dir);
+        let mut watched_overlay_dir = existing_overlay_dir(config_dir, &search);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut watcher = match PollWatcher::new(
             move |res: Result<Event, notify::Error>| {
@@ -1794,7 +1862,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
                         }
                     },
                     _ = presence_probe.tick() => {
-                        let overlay_dir = existing_overlay_dir(config_dir);
+                        let overlay_dir = existing_overlay_dir(config_dir, &search);
                         let changed = overlay_dir != watched_overlay_dir || overlay_watch_failed;
                         if changed {
                             overlay_watch_failed = false;
@@ -1850,7 +1918,8 @@ async fn watch_config_file_changes_inner<F, Fut>(
             settle_at = None;
 
             let (config, theme_dir) =
-                match load_config_and_theme_dir(&config_file_path, config_dir, &main.text) {
+                match load_config_and_theme_dir(&config_file_path, config_dir, &main.text, &search)
+                {
                     Ok(loaded) => loaded,
                     Err(error) => {
                         dependency_retry_pending |= error.retries_dependency();
@@ -1974,7 +2043,16 @@ fn selected_layout_dir(
         .and_then(|cli_options| cli_options.layout_dir.clone())
         .or_else(|| config.options.layout_dir.clone())
         .or_else(|| home::get_layout_dir(config_dir))
-        .or_else(|| home::get_layout_dir(home::find_default_config_dir()))
+}
+
+/// The session's config dir: the explicit one, else the first existing conventional one.
+pub(crate) fn resolve_config_dir(
+    config_dir: Option<&Path>,
+    search: &ConfigSearch,
+) -> Option<PathBuf> {
+    config_dir
+        .map(Path::to_path_buf)
+        .or_else(|| search.find_default_config_dir())
 }
 
 pub(crate) fn load_default_layout_config(
@@ -1984,7 +2062,7 @@ pub(crate) fn load_default_layout_config(
     mode: ConfigRead,
 ) -> ConfigResult {
     merge_default_layout(config, config_dir.clone(), mode)?
-        .resolve_plugin_repositories(config_path, config_dir.as_deref())
+        .resolve_repositories_in(config_path, config_dir.as_deref())
 }
 
 fn merge_default_layout(
@@ -2007,7 +2085,9 @@ pub fn load_layout_and_config(
     layout_string: Option<&str>,
     layout_path: Option<&std::path::Path>,
     cwd: PathBuf,
+    search: &ConfigSearch,
 ) -> Result<(Option<yinz_types::data::LayoutInfo>, Config), ConfigError> {
+    let config_dir = resolve_config_dir(config_dir.as_deref(), search);
     let layout_dir = configured_layout_dir(cli_config_options, &config, config_dir.clone());
     // Choose the layout source here; the shared layout loader resolves files and builtins.
     let (layout_info, chosen_layout) = if let Some(ref layout_string) = layout_string {
@@ -2039,7 +2119,7 @@ pub fn load_layout_and_config(
     }
     .and_then(|(layout_info, config)| {
         config
-            .resolve_plugin_repositories(config_path, config_dir.as_deref())
+            .resolve_repositories_in(config_path, config_dir.as_deref())
             .map(|config| (layout_info, config))
     })
 }
@@ -2053,7 +2133,9 @@ pub fn load_checked_layout_and_config(
     layout_string: Option<&str>,
     layout_path: Option<&Path>,
     cwd: PathBuf,
+    search: &ConfigSearch,
 ) -> Result<(Option<LayoutInfo>, Config), ConfigError> {
+    let config_dir = resolve_config_dir(config_dir.as_deref(), search);
     let (identity, config) = if let Some(raw) = layout_string {
         let (_, config) =
             crate::layout::from_stringified_layout_with(raw, config, ConfigRead::Checked)?;
@@ -2067,14 +2149,16 @@ pub fn load_checked_layout_and_config(
         crate::layout::checked_native_layout(path.as_deref(), layout_dir.as_ref(), &cwd, config)?
     };
     config
-        .resolve_plugin_repositories(config_path, config_dir.as_deref())
+        .resolve_repositories_in(config_path, config_dir.as_deref())
         .map(|config| (Some(identity), config))
 }
 pub fn apply_themes(
     config: &mut Config,
     cli_config_options: Option<Options>,
     config_dir: Option<PathBuf>,
+    search: &ConfigSearch,
 ) -> Result<Options, ConfigError> {
+    let config_dir = resolve_config_dir(config_dir.as_deref(), search);
     apply_themes_with(config, cli_config_options, config_dir, ConfigRead::Ordinary)
 }
 
@@ -2083,7 +2167,9 @@ pub fn apply_checked_themes(
     config: &mut Config,
     cli_config_options: Option<Options>,
     config_dir: Option<PathBuf>,
+    search: &ConfigSearch,
 ) -> Result<Options, ConfigError> {
+    let config_dir = resolve_config_dir(config_dir.as_deref(), search);
     apply_themes_with(config, cli_config_options, config_dir, ConfigRead::Checked)
 }
 
@@ -2102,7 +2188,8 @@ pub(crate) fn apply_themes_with(
 
     let user_theme_dir = match config_options.theme_dir.clone() {
         Some(dir) => Some(dir),
-        None => match home::get_theme_dir(config_dir.or_else(home::find_default_config_dir)) {
+        // `config_dir` is already resolved by the caller.
+        None => match home::get_theme_dir(config_dir) {
             Some(dir) if mode.exists(&dir)? => Some(dir),
             _ => None,
         },

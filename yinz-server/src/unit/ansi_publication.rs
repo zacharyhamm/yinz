@@ -38,6 +38,7 @@ impl PublicationScreen {
         )
         .should_silently_fail();
         bus.senders.session = owners;
+        bus.senders.context = Some(crate::test_context());
         let thread = std::thread::spawn(move || {
             screen_thread_main(
                 None,

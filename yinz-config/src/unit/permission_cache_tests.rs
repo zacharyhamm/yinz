@@ -5,7 +5,7 @@ use std::io::Read;
 fn stale_permission_writers_preserve_other_grants_and_revocations() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("permissions.kdl");
-    let load = || PermissionCache::from_path_or_default(Some(path.clone()));
+    let load = || PermissionCache::from_path(path.clone());
     let mut first = load();
     first.cache("first".into(), vec![PermissionType::ReadApplicationState]);
     first.write_to_file().unwrap();
@@ -43,7 +43,7 @@ fn parallel_permission_writers_merge_and_corrupt_cache_is_not_overwritten() {
             let path = &path;
             let ready = &ready;
             scope.spawn(move || {
-                let mut cache = PermissionCache::from_path_or_default(Some(path.clone()));
+                let mut cache = PermissionCache::from_path(path.clone());
                 cache.cache(
                     index.to_string(),
                     vec![PermissionType::ReadApplicationState],
@@ -53,14 +53,9 @@ fn parallel_permission_writers_merge_and_corrupt_cache_is_not_overwritten() {
             });
         }
     });
-    assert_eq!(
-        PermissionCache::from_path_or_default(Some(path.clone()))
-            .granted
-            .len(),
-        8
-    );
+    assert_eq!(PermissionCache::from_path(path.clone()).granted.len(), 8);
     fs::write(&path, "broken {").unwrap();
-    let mut cache = PermissionCache::from_path_or_default(Some(path.clone()));
+    let mut cache = PermissionCache::from_path(path.clone());
     cache.cache("new".into(), vec![]);
     assert_eq!(
         cache.write_to_file().unwrap_err().kind(),
@@ -73,7 +68,7 @@ fn parallel_permission_writers_merge_and_corrupt_cache_is_not_overwritten() {
 fn additive_grants_merge_with_current_permissions_after_a_concurrent_revocation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("permissions.kdl");
-    let load = || PermissionCache::from_path_or_default(Some(path.clone()));
+    let load = || PermissionCache::from_path(path.clone());
     let mut first = load();
     first.cache("plugin".into(), vec![PermissionType::ReadApplicationState]);
     first.write_to_file().unwrap();
@@ -108,7 +103,7 @@ fn permission_publication_preserves_symlinks_and_refuses_a_dangling_target() {
     let target = dir.path().join("target.kdl");
     let link = dir.path().join("permissions.kdl");
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    let mut cache = PermissionCache::from_path_or_default(Some(link.clone()));
+    let mut cache = PermissionCache::from_path(link.clone());
     cache.grant("plugin".into(), vec![PermissionType::ReadApplicationState]);
     assert_eq!(
         cache.write_to_file().unwrap_err().kind(),
@@ -119,7 +114,7 @@ fn permission_publication_preserves_symlinks_and_refuses_a_dangling_target() {
     cache.write_to_file().unwrap();
     assert!(link.is_symlink());
     assert_eq!(
-        PermissionCache::from_path_or_default(Some(target)).get_permissions("plugin".into()),
+        PermissionCache::from_path(target).get_permissions("plugin".into()),
         Some(&vec![PermissionType::ReadApplicationState])
     );
 }
@@ -132,7 +127,7 @@ fn normalized_permission_keys_preserve_legacy_symlink_grants() {
     let link = dir.path().join("legacy.scm");
     std::os::unix::fs::symlink(&source, &link).unwrap();
     let path = dir.path().join("permissions.kdl");
-    let mut cache = PermissionCache::from_path_or_default(Some(path.clone()));
+    let mut cache = PermissionCache::from_path(path.clone());
     cache.cache(
         link.to_string_lossy().into_owned(),
         vec![PermissionType::ReadApplicationState],
@@ -149,7 +144,7 @@ fn normalized_permission_keys_preserve_legacy_symlink_grants() {
     ));
     cache.grant(canonical.clone(), vec![PermissionType::RunCommands]);
     cache.write_to_file().unwrap();
-    let saved = PermissionCache::from_path_or_default(Some(path));
+    let saved = PermissionCache::from_path(path);
     assert!(saved.check_permissions(
         canonical,
         &vec![
@@ -174,7 +169,7 @@ fn legacy_permission_migration_respects_concurrent_and_pending_revocations() {
             .to_string_lossy()
             .into_owned();
         let path = dir.path().join("permissions.kdl");
-        let load = || PermissionCache::from_path_or_default(Some(path.clone()));
+        let load = || PermissionCache::from_path(path.clone());
         let mut writer = load();
         writer.cache(legacy.clone(), vec![PermissionType::RunCommands]);
         writer.write_to_file().unwrap();

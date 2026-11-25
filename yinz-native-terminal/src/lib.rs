@@ -34,11 +34,19 @@ pub mod platform {
 #[cfg(test)]
 mod testing {
     pub mod painter;
+
+    /// Paths for a native terminal test: the process's own, which the test harness isolates
+    /// through the environment as it does for a spawned client.
+    pub fn paths() -> std::sync::Arc<yinz_runtime::RuntimePaths> {
+        std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process().expect("resolve test paths"))
+    }
 }
 
 mod session;
 mod window;
+/// Open a native window, or a headless connection, with the process's resolved `paths`.
 pub fn run(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     args: yinz_cli::args::TerminalArgs,
     opts: yinz_cli::args::CliArgs,
 ) -> anyhow::Result<()> {
@@ -47,10 +55,10 @@ pub fn run(
         "native terminal windows currently support local sessions; omit --remote"
     );
     if args.headless {
-        let connection = session::connect(&args, &opts, args.opening_size())?;
+        let connection = session::connect(&paths, &args, &opts, args.opening_size())?;
         session::headless(connection, &args)
     } else {
-        window::run(args, opts, None)
+        window::run(paths, args, opts, None)
     }
 }
 
@@ -58,6 +66,7 @@ pub mod host_reply;
 
 /// Attach over an established Yinz forward. The transport owner supplies the stream and its origin.
 pub fn run_forwarded(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     args: yinz_cli::args::TerminalArgs,
     opts: yinz_cli::args::CliArgs,
     stream: interprocess::local_socket::Stream,
@@ -69,7 +78,7 @@ pub fn run_forwarded(
     if args.headless {
         session::headless(connection, &args)
     } else {
-        window::run(args, opts, Some(connection))
+        window::run(paths, args, opts, Some(connection))
     }
 }
 

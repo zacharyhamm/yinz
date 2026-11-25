@@ -7,7 +7,8 @@ use yinz_types::internal_ids::SessionName;
 fn dead_session_deletion_rejects_paths() {
     for invalid in ["", ".", "..", "../outside", "/tmp/outside"] {
         assert!(
-            delete_dead_session(&SessionName::new(invalid)).is_err(),
+            delete_dead_session(&crate::test_env::test_paths(), &SessionName::new(invalid))
+                .is_err(),
             "{invalid:?}"
         );
     }

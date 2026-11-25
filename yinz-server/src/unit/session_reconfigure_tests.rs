@@ -38,6 +38,7 @@ fn assert_reconfiguration_returns_before_reply(server_message_count: usize) {
     let (completion_tx, mut completion_rx) = tokio::sync::oneshot::channel();
     let server = thread::spawn(move || {
         let session = reconfiguration_session(ThreadSenders {
+            context: Some(crate::test_context()),
             to_plugin: Some(SenderWithContext::new(plugin_tx)),
             should_silently_fail: true,
             ..Default::default()
@@ -167,6 +168,7 @@ fn background_reconfiguration_validation_and_enqueue_failures_complete_synchrono
         let (plugin_tx, plugin_rx) = channels::unbounded();
         drop(plugin_rx);
         let session = reconfiguration_session(ThreadSenders {
+            context: Some(crate::test_context()),
             to_plugin: Some(SenderWithContext::new(plugin_tx)),
             ..Default::default()
         });
@@ -250,6 +252,7 @@ fn runtime_repository_aliases_resolve_before_replacing_configuration() {
             "plugins { panel repo=\"tools\"; }".into(),
             Some(Path::new("/elsewhere/config.kdl")),
             Some(directory.path()),
+            &yinz_runtime::ConfigSearch::empty(),
         )
         .unwrap();
     assert!(changed);
@@ -264,6 +267,7 @@ fn runtime_repository_aliases_resolve_before_replacing_configuration() {
             "plugins { panel repo=\"tools\"; }".into(),
             None,
             Some(directory.path()),
+            &yinz_runtime::ConfigSearch::empty(),
         )
         .unwrap();
     assert!(!changed);
@@ -282,7 +286,8 @@ fn runtime_repository_aliases_resolve_before_replacing_configuration() {
             &CLIENT,
             "mouse_mode false".into(),
             None,
-            Some(directory.path())
+            Some(directory.path()),
+            &yinz_runtime::ConfigSearch::empty()
         )
         .is_err());
     assert_eq!(configuration.get_client_configuration(&CLIENT), invalid);
@@ -295,6 +300,7 @@ fn a_config_change_reconfigures_every_thread_with_plugin_default_keybinds() {
         let (to_plugin, plugin_rx) = channels::unbounded();
         let (to_pty, pty_rx) = channels::unbounded();
         let mut session = reconfiguration_session(ThreadSenders {
+            context: Some(crate::test_context()),
             to_screen: Some(SenderWithContext::new(to_screen)),
             to_plugin: Some(SenderWithContext::new(to_plugin)),
             to_pty: Some(SenderWithContext::new(to_pty)),
@@ -412,7 +418,13 @@ fn a_config_change_reconfigures_every_thread_with_plugin_default_keybinds() {
             let fragment = "mouse_mode false".to_owned();
             let (config, changed) = session
                 .session_configuration
-                .reconfigure_runtime_config(&CLIENT, fragment.clone(), None, Some(directory.path()))
+                .reconfigure_runtime_config(
+                    &CLIENT,
+                    fragment.clone(),
+                    None,
+                    Some(directory.path()),
+                    &yinz_runtime::ConfigSearch::empty(),
+                )
                 .unwrap();
             assert!(changed);
             let session = Arc::new(RwLock::new(Some(session)));
@@ -442,6 +454,7 @@ fn reconfigure_resolves_layout_overrides_and_resets_from_the_active_config_direc
     let (to_screen, screen_rx) = channels::unbounded();
     let (to_plugin, plugin_rx) = channels::unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_context()),
         to_screen: Some(SenderWithContext::new(to_screen)),
         to_plugin: Some(SenderWithContext::new(to_plugin)),
         should_silently_fail: true,
@@ -500,7 +513,8 @@ fn session_handoff_loads_custom_layout_from_relative_directories() {
     let explicit_dir = relative_root.join("custom-layouts");
     for configured in [None, Some(explicit_dir)] {
         let layout_dir =
-            layout_dir_or_default(configured.clone(), Some(config_dir.clone())).unwrap();
+            yinz_runtime::home::layout_dir_for(configured.clone(), Some(config_dir.clone()))
+                .unwrap();
         std::fs::create_dir_all(&layout_dir).unwrap();
         std::fs::write(
             layout_dir.join("custom.kdl"),
@@ -512,15 +526,18 @@ fn session_handoff_loads_custom_layout_from_relative_directories() {
             ..Default::default()
         };
         connection.apply_layout_dir(&layout_dir);
-        let (_, layout) = yinz_config::cli_assets::load_config_and_layout(&CliAssets {
-            config_dir: Some(config_dir.clone()),
-            configuration_options: Some(Options {
-                layout_dir: configured,
+        let (_, layout) = yinz_config::cli_assets::load_config_and_layout(
+            &CliAssets {
+                config_dir: Some(config_dir.clone()),
+                configuration_options: Some(Options {
+                    layout_dir: configured,
+                    ..Default::default()
+                }),
+                layout: connection.layout,
                 ..Default::default()
-            }),
-            layout: connection.layout,
-            ..Default::default()
-        })
+            },
+            &yinz_runtime::ConfigSearch::empty(),
+        )
         .unwrap();
         assert_eq!(layout.tabs.len(), 1);
         assert_eq!(layout.tabs[0].0.as_deref(), Some("Custom handoff tab"));
@@ -537,6 +554,7 @@ fn stale_client_rebinding_preserves_session_background_reconciliation() {
     configuration.set_client_runtime_configuration(other, saved);
     let (to_plugin, plugin_rx) = channels::unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_context()),
         to_plugin: Some(SenderWithContext::new(to_plugin)),
         should_silently_fail: true,
         ..Default::default()
@@ -546,7 +564,13 @@ fn stale_client_rebinding_preserves_session_background_reconciliation() {
         ("load_plugins clear-defaults=true {}", Action::NoOp),
     ] {
         let (current, changed) = configuration
-            .reconfigure_runtime_config(&CLIENT, fragment.into(), None, None)
+            .reconfigure_runtime_config(
+                &CLIENT,
+                fragment.into(),
+                None,
+                None,
+                &yinz_runtime::ConfigSearch::empty(),
+            )
             .unwrap();
         assert!(changed);
         let current = current.unwrap().background_plugins;
@@ -583,7 +607,13 @@ fn background_declarations_are_session_wide_and_preserve_kdl_merge_rules() {
     configuration.set_client_runtime_configuration(other, Config::default());
     let apply = |configuration: &mut SessionConfiguration, client, fragment: &str| {
         configuration
-            .reconfigure_runtime_config(&client, fragment.into(), None, None)
+            .reconfigure_runtime_config(
+                &client,
+                fragment.into(),
+                None,
+                None,
+                &yinz_runtime::ConfigSearch::empty(),
+            )
             .unwrap();
     };
     apply(
@@ -627,7 +657,13 @@ fn background_declarations_are_session_wide_and_preserve_kdl_merge_rules() {
         1
     );
     assert!(configuration
-        .reconfigure_runtime_config(&CLIENT, "load_plugins {".into(), None, None)
+        .reconfigure_runtime_config(
+            &CLIENT,
+            "load_plugins {".into(),
+            None,
+            None,
+            &yinz_runtime::ConfigSearch::empty()
+        )
         .is_err());
     for invalid in [
         "load_plugins { missing-alias; }",
@@ -635,7 +671,13 @@ fn background_declarations_are_session_wide_and_preserve_kdl_merge_rules() {
     ] {
         let before = configuration.get_client_configuration(&CLIENT);
         assert!(configuration
-            .reconfigure_runtime_config(&CLIENT, invalid.into(), None, None)
+            .reconfigure_runtime_config(
+                &CLIENT,
+                invalid.into(),
+                None,
+                None,
+                &yinz_runtime::ConfigSearch::empty()
+            )
             .is_err());
         assert_eq!(configuration.get_client_configuration(&CLIENT), before);
     }
@@ -655,13 +697,20 @@ fn unsaved_background_aliases_survive_attachment_and_staged_reconfiguration() {
                 .into(),
             None,
             None,
+            &yinz_runtime::ConfigSearch::empty(),
         )
         .unwrap();
     configuration.set_client_runtime_configuration(other, saved);
     let expected = configuration.get_client_configuration(&CLIENT);
     for client in [other, CLIENT] {
         let (updated, changed) = configuration
-            .reconfigure_runtime_config(&client, "mouse_mode false".into(), None, None)
+            .reconfigure_runtime_config(
+                &client,
+                "mouse_mode false".into(),
+                None,
+                None,
+                &yinz_runtime::ConfigSearch::empty(),
+            )
             .unwrap();
         assert!(changed);
         let updated = updated.unwrap();
@@ -673,7 +722,13 @@ fn unsaved_background_aliases_survive_attachment_and_staged_reconfiguration() {
         let mut staged = configuration.clone();
         for client in clients {
             let (_, changed) = staged
-                .reconfigure_runtime_config(&client, "pane_frames false".into(), None, None)
+                .reconfigure_runtime_config(
+                    &client,
+                    "pane_frames false".into(),
+                    None,
+                    None,
+                    &yinz_runtime::ConfigSearch::empty(),
+                )
                 .unwrap();
             assert!(changed);
         }
@@ -690,7 +745,13 @@ fn unsaved_background_aliases_survive_attachment_and_staged_reconfiguration() {
     ] {
         let before = [CLIENT, other].map(|id| configuration.get_client_configuration(&id));
         assert!(configuration
-            .reconfigure_runtime_config(&other, invalid.into(), None, None)
+            .reconfigure_runtime_config(
+                &other,
+                invalid.into(),
+                None,
+                None,
+                &yinz_runtime::ConfigSearch::empty()
+            )
             .is_err());
         assert_eq!(
             [CLIENT, other].map(|id| configuration.get_client_configuration(&id)),
@@ -738,6 +799,7 @@ fn background_aliases_keep_overrides_when_rebinding_and_reset_on_saved_replaceme
             .into(),
             None,
             None,
+            &yinz_runtime::ConfigSearch::empty(),
         )
         .unwrap();
     // The attached client's saved alias is stale; its unrelated alias remains its own.
@@ -814,6 +876,7 @@ fn unsaved_background_clear_survives_attachment_keybinding_save_and_default_relo
             "load_plugins clear-defaults=true {}".into(),
             None,
             None,
+            &yinz_runtime::ConfigSearch::empty(),
         )
         .unwrap();
     configuration.set_client_runtime_configuration(other, saved.clone());
@@ -968,7 +1031,13 @@ fn theme_save_rejects_stale_names_and_write_failure_without_mutation() {
 fn detached_runtime_changes_accumulate_without_client_entries() {
     let mut configuration = SessionConfiguration::default();
     configuration
-        .reconfigure_runtime_config(&ClientId::NONE, "mouse_mode false".into(), None, None)
+        .reconfigure_runtime_config(
+            &ClientId::NONE,
+            "mouse_mode false".into(),
+            None,
+            None,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
         .unwrap();
     for key in ["Ctrl g", "Ctrl h"] {
         let (_, changed) = configuration.rebind_keys(
@@ -979,7 +1048,13 @@ fn detached_runtime_changes_accumulate_without_client_entries() {
         assert!(changed);
     }
     let (config, changed) = configuration
-        .reconfigure_runtime_config(&ClientId::NONE, "pane_frames false".into(), None, None)
+        .reconfigure_runtime_config(
+            &ClientId::NONE,
+            "pane_frames false".into(),
+            None,
+            None,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
         .unwrap();
     assert!(changed);
     let config = config.unwrap();
@@ -1007,7 +1082,13 @@ fn saved_configuration_resets_detached_overrides_even_if_disk_is_unchanged() {
     for disk_changed in [false, true] {
         let mut configuration = SessionConfiguration::default();
         configuration
-            .reconfigure_runtime_config(&ClientId::NONE, "mouse_mode false".into(), None, None)
+            .reconfigure_runtime_config(
+                &ClientId::NONE,
+                "mouse_mode false".into(),
+                None,
+                None,
+                &yinz_runtime::ConfigSearch::empty(),
+            )
             .unwrap();
         let mut saved = Config::default();
         if disk_changed {
@@ -1073,6 +1154,7 @@ mod rebind_saves {
             let (to_screen, screen) = channels::unbounded();
             let (to_plugin, plugin) = channels::unbounded();
             let mut session = reconfiguration_session(ThreadSenders {
+                context: Some(crate::test_context()),
                 to_screen: Some(SenderWithContext::new(to_screen)),
                 to_plugin: Some(SenderWithContext::new(to_plugin)),
                 should_silently_fail: true,
@@ -1106,6 +1188,7 @@ mod rebind_saves {
                 Some(&dir.path().join("config.kdl")),
                 Some(dir.path()),
                 false,
+                &yinz_runtime::ConfigSearch::empty(),
             )
             .unwrap()
         }
@@ -1231,9 +1314,14 @@ mod rebind_saves {
             Some(vec![Action::Quit])
         );
         assert_eq!(
-            Config::load(None, Some(fixture.dir.path()), false)
-                .unwrap()
-                .keybinds,
+            Config::load(
+                None,
+                Some(fixture.dir.path()),
+                false,
+                &yinz_runtime::ConfigSearch::empty()
+            )
+            .unwrap()
+            .keybinds,
             reloaded.keybinds
         );
         // The client's screen and plugins hear of the binding, and that it was saved.
@@ -1555,7 +1643,13 @@ mod rebind_saves {
             std::fs::read_to_string(&explicit).unwrap(),
             "mouse_mode false\n"
         );
-        let next_start = Config::load(Some(&explicit), Some(&created), false).unwrap();
+        let next_start = Config::load(
+            Some(&explicit),
+            Some(&created),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         assert_eq!(
             bound(&next_start.keybinds, InputMode::Normal, "Ctrl Alt y"),
             Some(vec![Action::Quit])
@@ -1595,6 +1689,7 @@ mod ligature_reconfigure {
             let (plugin_tx, plugin) = channels::unbounded();
             let (pty_tx, pty) = channels::unbounded();
             let mut session = reconfiguration_session(ThreadSenders {
+                context: Some(crate::test_context()),
                 to_screen: Some(SenderWithContext::new(screen_tx)),
                 to_plugin: Some(SenderWithContext::new(plugin_tx)),
                 to_pty: Some(SenderWithContext::new(pty_tx)),
@@ -2683,11 +2778,14 @@ mod application_theme {
     }
 
     fn load(dir: &Path) -> Config {
-        yinz_config::cli_assets::load_config_and_layout(&yinz_types::input::cli_assets::CliAssets {
-            config_file_path: Some(dir.join("config.kdl")),
-            config_dir: Some(dir.into()),
-            ..Default::default()
-        })
+        yinz_config::cli_assets::load_config_and_layout(
+            &yinz_types::input::cli_assets::CliAssets {
+                config_file_path: Some(dir.join("config.kdl")),
+                config_dir: Some(dir.into()),
+                ..Default::default()
+            },
+            &yinz_runtime::ConfigSearch::empty(),
+        )
         .unwrap()
         .0
     }
@@ -2705,6 +2803,7 @@ mod application_theme {
             std::fs::write(dir.path().join("config.kdl"), "theme \"nightfox\"\n").unwrap();
             let (to_screen, screen) = channels::unbounded();
             let mut session = reconfiguration_session(ThreadSenders {
+                context: Some(crate::test_context()),
                 to_screen: Some(SenderWithContext::new(to_screen)),
                 should_silently_fail: true,
                 ..Default::default()
@@ -2988,6 +3087,7 @@ mod underline_metrics_reconfigure {
             Some(&fixture.dir.path().join("config.kdl")),
             Some(fixture.dir.path()),
             false,
+            &yinz_runtime::ConfigSearch::empty(),
         )
         .unwrap()
     }
@@ -3276,7 +3376,13 @@ mod underline_metrics_reconfigure {
             request(&fixture, CLIENT, all, "mouse_mode false", false).unwrap();
             request(&fixture, CLIENT, all, good, true).unwrap();
             assert!(managed(&fixture).exists());
-            assert!(Config::load(Some(&main), Some(fixture.dir.path()), false).is_err());
+            assert!(Config::load(
+                Some(&main),
+                Some(fixture.dir.path()),
+                false,
+                &yinz_runtime::ConfigSearch::empty()
+            )
+            .is_err());
             std::fs::write(&main, "// restored").unwrap();
             assert_eq!(load(&fixture).terminal.underline_thickness, Some(1));
             request(&fixture, CLIENT, all, good, false).unwrap();
@@ -3608,7 +3714,13 @@ fn native_startup_dimensions_unsaved_requires_write() {
             std::fs::remove_file(&blocked).unwrap();
 
             apply("terminal { initial_columns 100; }", true).unwrap();
-            let loaded = Config::load(Some(&main), Some(fixture.dir.path()), false).unwrap();
+            let loaded = Config::load(
+                Some(&main),
+                Some(fixture.dir.path()),
+                false,
+                &yinz_runtime::ConfigSearch::empty(),
+            )
+            .unwrap();
             assert_eq!(loaded.terminal.initial_columns, Some(100));
             assert_eq!(fixture.snapshot(), before);
             apply("terminal { ligatures true; }\nmouse_mode false", false).unwrap();
@@ -3815,7 +3927,12 @@ mod cursor_trail_reconfigure {
                 assert_eq!(fixture.snapshot(), before);
 
                 request(&fragment, true).unwrap();
-                let saved = Config::load_saved(None, Some(fixture.dir.path())).unwrap();
+                let saved = Config::load_saved(
+                    None,
+                    Some(fixture.dir.path()),
+                    &yinz_runtime::ConfigSearch::empty(),
+                )
+                .unwrap();
                 assert_eq!(get(setting, &saved.terminal), Some(false));
                 assert_eq!(saved.options.mouse_mode, Some(false));
                 request(
@@ -3872,7 +3989,12 @@ mod cursor_trail_reconfigure {
             // Persisting with --write succeeds and saves the setting to the managed drop-in.
             let saved = fixture.all(&format!("terminal {{ {name} false; }}"), true);
             assert_eq!(saved.exit_status, None);
-            let loaded = Config::load_saved(None, Some(fixture.dir.path())).unwrap();
+            let loaded = Config::load_saved(
+                None,
+                Some(fixture.dir.path()),
+                &yinz_runtime::ConfigSearch::empty(),
+            )
+            .unwrap();
             assert_eq!(get(setting, &loaded.terminal), Some(false));
 
             // Now toggling back to true without --write is also refused.
@@ -3986,7 +4108,12 @@ mod scroll_animation_duration_reconfigure {
 
             let saved = fixture.all("terminal { scroll_animation_duration 250; }", true);
             assert_eq!(saved.exit_status, None);
-            let loaded = Config::load_saved(None, Some(fixture.dir.path())).unwrap();
+            let loaded = Config::load_saved(
+                None,
+                Some(fixture.dir.path()),
+                &yinz_runtime::ConfigSearch::empty(),
+            )
+            .unwrap();
             assert_eq!(loaded.terminal.scroll_animation_duration, Some(250));
 
             // The saved value is now what a change is compared with.

@@ -106,6 +106,10 @@ fn plugin_or_alias(
 
 /// Translate CLI actions using explicit local or session-side path resolution.
 /// Input files (layouts, request JSON, config fragments) are still read locally.
+///
+/// A layout named without `--layout-dir` resolves against `config.options.layout_dir`. Callers
+/// fill that in with the discovered layout dir (`ConfigSearch::layout_dir_or_default`) when the
+/// configuration sets none; nothing here searches for a config dir.
 pub fn actions_from_cli(
     cli_action: CliAction,
     path_resolution: PathResolution,

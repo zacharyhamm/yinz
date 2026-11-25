@@ -744,7 +744,7 @@ impl TerminalPaneOps for TerminalPane {
             ),
             AgentRestartSession::Fresh => None,
         };
-        let args = yinz_runtime::agent::restart_with_prompt(
+        let args = yinz_agent_runtime::restart_with_prompt(
             &command.command,
             &command.args,
             session_id,
@@ -2414,7 +2414,7 @@ impl TerminalPane {
     fn restart_command_args(&self) -> Result<Option<Vec<String>>, String> {
         match self.is_held.as_ref() {
             Some((_, false, command)) if self.was_an_agent && command.resume_agent.is_none() => {
-                yinz_runtime::agent::restart_args(&command.command, &command.args)
+                yinz_agent_runtime::restart_args(&command.command, &command.args)
                     .map(Some)
                     .map_err(|error| format!("Cannot restart agent: {error}"))
             },

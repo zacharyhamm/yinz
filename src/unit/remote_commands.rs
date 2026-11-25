@@ -97,6 +97,7 @@ fn remote_helper_rejects_incompatible_and_non_host_requests_before_dispatch() {
             session: None,
         };
         assert!(handle(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
             &serde_json::to_string(&request).unwrap(),
             &mut CliArgs::default()
         )
@@ -114,7 +115,12 @@ fn remote_helper_rejects_unknown_commands_with_matching_contracts() {
         "session": null,
     })
     .to_string();
-    let error = handle(&request, &mut CliArgs::default()).unwrap_err();
+    let error = handle(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        &request,
+        &mut CliArgs::default(),
+    )
+    .unwrap_err();
     assert!(
         format!("{error:#}").contains("decode remote CLI request"),
         "{error:#}"
@@ -333,7 +339,11 @@ fn web_status_clears_inherited_remote_without_contact() {
         })),
         ..Default::default()
     };
-    dispatch(&mut opts).unwrap();
+    dispatch(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        &mut opts,
+    )
+    .unwrap();
     assert!(opts.remote.is_none());
 }
 

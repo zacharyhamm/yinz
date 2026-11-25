@@ -12,7 +12,7 @@ fn fixture() -> (tempfile::TempDir, Environment) {
         .success());
     fs::create_dir(root.join(".yinz")).unwrap();
     fs::write(root.join(".yinz/bubblewrap.kdl"), "").unwrap();
-    let env = Environment::at(root.canonicalize().unwrap(), &temp.path().join("data"));
+    let env = test_at(root.canonicalize().unwrap(), &temp.path().join("data"));
     (temp, env)
 }
 
@@ -763,7 +763,7 @@ fn check_wait_handles_success_failure_and_kills_descendants() {
 #[ignore = "requires real Bubblewrap user namespaces"]
 fn real_bubblewrap_checks_run_once_capture_output_and_share_deadline() {
     if let Ok(root) = std::env::var("BWRAP_RUN_TEST_ROOT") {
-        let env = Environment::at(
+        let env = test_at(
             PathBuf::from(root),
             Path::new(&std::env::var("BWRAP_RUN_TEST_DATA").unwrap()),
         );
@@ -912,7 +912,7 @@ fn unsupported_version_stops_empty_declarations_before_provisioning() {
     const TEST: &str =
         "bubblewrap::tests::unsupported_version_stops_empty_declarations_before_provisioning";
     if let Ok(root) = std::env::var("BWRAP_VERSION_TEST_ROOT") {
-        let env = Environment::at(
+        let env = test_at(
             PathBuf::from(root),
             Path::new(&std::env::var("BWRAP_VERSION_TEST_DATA").unwrap()),
         );
@@ -950,4 +950,14 @@ fn unsupported_version_stops_empty_declarations_before_provisioning() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// An environment whose records live under `data`, with its socket and pi mounts beside them.
+fn test_at(root: PathBuf, data: &Path) -> Environment {
+    Environment::at(
+        root,
+        data,
+        data.join("run/cv1"),
+        data.join("pi/yinz-agent-report.ts"),
+    )
 }

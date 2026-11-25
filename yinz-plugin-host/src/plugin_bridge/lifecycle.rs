@@ -7,6 +7,8 @@ fn make_plugin_url_path_safe(url: String) -> String {
 
 #[derive(Debug, Clone)]
 pub struct LoadingContext {
+    /// The session's paths, from the bridge's senders.
+    pub(crate) paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     pub(crate) web: crate::web_host::WebHost,
     pub(crate) panes: PluginPanes,
     /// Set for a load or a reload: its prepare step reads the plugin's pane declaration. `None`
@@ -290,6 +292,7 @@ impl LoadingContext {
         tab_index: Option<TabId>,
         size: Size,
     ) -> Result<Self> {
+        let paths = plugin_bridge.senders.context()?.paths.clone();
         let temporary_data_dir = plugin_bridge
             .temporary_root
             .child()
@@ -302,7 +305,8 @@ impl LoadingContext {
             .unwrap()
             .cache_dir_of_plugin_id(plugin_id)
             .unwrap_or_else(|| {
-                YINZ_CACHE_DIR
+                paths
+                    .cache_dir()
                     .join(make_plugin_url_path_safe(
                         Url::from(&plugin_config.location).to_string(),
                     ))
@@ -344,6 +348,7 @@ impl LoadingContext {
         }
 
         Ok(LoadingContext {
+            paths,
             web: plugin_bridge.web.clone(),
             panes: plugin_bridge.panes.clone(),
             pane_ticket: None,

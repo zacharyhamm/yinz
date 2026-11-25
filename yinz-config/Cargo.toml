@@ -9,6 +9,7 @@ workspace = true
 [dependencies]
 yinz-types = { workspace = true }
 yinz-runtime = { workspace = true }
+yinz-agent-runtime = { workspace = true }
 yinz-project-config = { workspace = true }
 anyhow = { workspace = true }
 include_dir = { workspace = true }

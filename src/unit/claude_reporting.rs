@@ -69,8 +69,7 @@ fn installed_and_inline_claude_hooks_report_once_with_unchanged_payloads() {
     let installed = temp.path().join("yinz-hook.sh");
     std::fs::write(&installed, script(HookAgent::Claude, &reporter)).unwrap();
     let settings: Value =
-        serde_json::from_str(&yinz_runtime::agent::launch::claude_hook_settings_argument())
-            .unwrap();
+        serde_json::from_str(&yinz_agent_runtime::launch::claude_hook_settings_argument()).unwrap();
     let empty_path = temp.path().join("empty");
     std::fs::create_dir(&empty_path).unwrap();
     for path in [temp.path(), empty_path.as_path()] {

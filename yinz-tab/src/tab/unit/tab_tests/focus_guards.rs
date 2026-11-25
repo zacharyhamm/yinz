@@ -171,7 +171,10 @@ fn mouse_resize_errors_clear_drag_state_on_motion_and_release() {
     let pane_id = PaneId::Terminal(TerminalId::new(2));
     for (overlay, release) in [(false, false), (false, true), (true, false), (true, true)] {
         let (sender, receiver) = unbounded();
-        let mut senders = ThreadSenders::default();
+        let mut senders = ThreadSenders {
+            context: Some(crate::test_context()),
+            ..Default::default()
+        };
         senders.replace_to_pty_writer(SenderWithContext::new(sender));
         let mut tab = create_new_tab_with_senders(
             Size {

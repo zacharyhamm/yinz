@@ -46,7 +46,11 @@ fn unavailable_target_is_throttled_then_actually_unloaded_before_restart() {
     let site = yinz_types::web::SiteHandle::default();
     let host = WebHost::new(Some(site.clone()));
     let mut bridge = PluginBridge::new(
-        yinz_bus::thread_bus::ThreadSenders::default().silently_fail_on_send(),
+        yinz_bus::thread_bus::ThreadSenders {
+            context: Some(crate::test_env::test_context()),
+            ..Default::default()
+        }
+        .silently_fail_on_send(),
         data.path().to_owned(),
         Arc::new(yinz_storage::data_access::DataAccess::sqlite(data.path())),
         PathBuf::from("/bin/sh"),

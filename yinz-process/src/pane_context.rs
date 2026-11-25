@@ -1,10 +1,14 @@
 //! Resolve a shell's stable pane reference without trusting inherited session metadata.
 use crate::pty_host::{client, protocol, PANE_REF_ENV_KEY};
+use std::path::Path;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::{SessionName, SupervisorId, TerminalId};
 
-pub fn resolve_pane_ref(reference: &str) -> Result<(SessionName, TerminalId)> {
-    resolve_with(reference, |id| client::query(&protocol::socket_path(id)))
+/// Resolve `reference` through its supervisor under `sockets`, the local socket dir.
+pub fn resolve_pane_ref(reference: &str, sockets: &Path) -> Result<(SessionName, TerminalId)> {
+    resolve_with(reference, |id| {
+        client::query(&protocol::socket_path(sockets, id))
+    })
 }
 
 fn resolve_with(
@@ -43,9 +47,9 @@ pub fn inside_pane() -> bool {
     .any(|key| std::env::var_os(key).is_some())
 }
 
-pub fn current_pane() -> Result<Option<(SessionName, TerminalId)>> {
+pub fn current_pane(sockets: &Path) -> Result<Option<(SessionName, TerminalId)>> {
     match std::env::var(PANE_REF_ENV_KEY) {
-        Ok(reference) => resolve_pane_ref(&reference).map(Some),
+        Ok(reference) => resolve_pane_ref(&reference, sockets).map(Some),
         Err(std::env::VarError::NotPresent) if !inside_pane() => Ok(None),
         Err(_) => bail!("pane has no valid {PANE_REF_ENV_KEY}; pass --session SESSION explicitly"),
     }
@@ -53,11 +57,14 @@ pub fn current_pane() -> Result<Option<(SessionName, TerminalId)>> {
 
 /// An explicit destination wins even when the caller cannot be identified.
 /// Only a caller owned by the destination may supply its default terminal id.
-pub fn target(explicit: Option<SessionName>) -> Result<(Option<SessionName>, Option<TerminalId>)> {
+pub fn target(
+    explicit: Option<SessionName>,
+    sockets: &Path,
+) -> Result<(Option<SessionName>, Option<TerminalId>)> {
     let caller = if explicit.is_some() {
-        current_pane().ok().flatten()
+        current_pane(sockets).ok().flatten()
     } else {
-        current_pane()?
+        current_pane(sockets)?
     };
     let session = explicit.or_else(|| caller.as_ref().map(|(session, _)| session.clone()));
     let terminal = caller

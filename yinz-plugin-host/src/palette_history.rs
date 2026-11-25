@@ -589,9 +589,9 @@ pub(super) fn execute(
         },
         HistoryAction::Resume { id } => {
             let h = history::run_header(&backend, id)?.ok_or("Run no longer retained")?;
-            let cwd =
-                agent_proto::launch::resume_directory(&h, &yinz_runtime::host_identity::host_id())?;
-            let mut command = yinz_runtime::agent::launch::resume_command(
+            let context = senders.context().map_err(|error| format!("{error:#}"))?;
+            let cwd = agent_proto::launch::resume_directory(&h, &context.host_id)?;
+            let mut command = yinz_agent_runtime::launch::resume_command(
                 &h.kind,
                 &h.session_id,
                 None,
@@ -604,9 +604,12 @@ pub(super) fn execute(
                 if !Path::new(cwd).is_dir() {
                     return Err("Recorded directory no longer exists".into());
                 }
-                yinz_runtime::agent::pi::prepare_command(&mut command)?;
+                yinz_agent_runtime::pi::prepare_command(
+                    &mut command,
+                    &context.paths.agent_environment(),
+                )?;
             } else {
-                yinz_runtime::agent::pi::strip_extension(&mut command.args);
+                yinz_agent_runtime::pi::strip_extension(&mut command.args);
             }
             let spec = AgentSpawnSpec {
                 kind: Some(h.kind.clone()),

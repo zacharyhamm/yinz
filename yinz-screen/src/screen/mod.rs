@@ -801,7 +801,7 @@ struct ScreenCore {
     projects: std::collections::BTreeSet<String>,
     project_sources: BTreeMap<String, String>,
     pane_projects: HashMap<PaneId, String>,
-    last_project: yinz_runtime::last_project::LastProject,
+    last_project: crate::last_project::LastProject,
     pixel_dimensions: PixelDimensions,
     client_pixel_dimensions: HashMap<ClientId, PixelDimensions>,
     client_cell_pixel_sizes: HashMap<ClientId, Option<SizeInPixels>>,

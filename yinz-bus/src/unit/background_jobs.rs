@@ -7,7 +7,7 @@ use yinz_types::data::SessionInfo;
 fn checkpoint_rename_redirects_queued_saves_and_metadata() {
     let root = tempdir().unwrap();
     let writer = Arc::new(SessionCheckpointWriter {
-        cache_dir: root.path().to_owned(),
+        cache_dir: Some(root.path().to_owned()),
         name: Mutex::new(None),
         progress: Mutex::default(),
         #[cfg(test)]
@@ -63,7 +63,7 @@ fn checkpoint_rename_redirects_queued_saves_and_metadata() {
 fn checkpoint_rename_before_first_save_and_failed_rename_keep_the_right_owner() {
     let root = tempdir().unwrap();
     let writer = SessionCheckpointWriter {
-        cache_dir: root.path().to_owned(),
+        cache_dir: Some(root.path().to_owned()),
         name: Mutex::new(None),
         progress: Mutex::default(),
         #[cfg(test)]
@@ -361,7 +361,7 @@ fn recovery_acknowledgement_follows_checkpoint_rename_in_both_orders() {
     for rename_first in [false, true] {
         let root = tempdir().unwrap();
         let writer = SessionCheckpointWriter {
-            cache_dir: root.path().to_owned(),
+            cache_dir: Some(root.path().to_owned()),
             ..Default::default()
         };
         let old = SessionName::new("old");

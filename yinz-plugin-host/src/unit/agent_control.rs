@@ -29,6 +29,7 @@ fn provider_usage_replies_keep_the_request_client_and_generation_without_screen_
     let (to_plugin, plugin_rx) = channels::unbounded();
     let (to_screen, screen_rx) = channels::unbounded();
     env.senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_plugin: Some(SenderWithContext::new(to_plugin)),
         to_screen: Some(SenderWithContext::new(to_screen)),
         ..Default::default()
@@ -101,6 +102,7 @@ fn lost_host_control_replies_keep_the_submission_identity_sent_to_screen() {
     ] {
         let (to_screen, screen_rx) = yinz_runtime::channels::unbounded();
         let senders = ThreadSenders {
+            context: Some(crate::test_env::test_context()),
             to_screen: Some(yinz_runtime::channels::SenderWithContext::new(to_screen)),
             ..Default::default()
         };
@@ -146,7 +148,10 @@ fn host_control_routing_rejection_keeps_the_prompt_submission_identity() {
             timeout_ms: 30_000,
         },
         crate::ClientId::new(1),
-        &ThreadSenders::default(),
+        &ThreadSenders {
+            context: Some(crate::test_env::test_context()),
+            ..Default::default()
+        },
         &data,
     );
     assert_eq!(response.outcome, AgentOutcome::Rejected);
@@ -223,6 +228,7 @@ fn project_event_membership_recovers_after_failed_probes_with_identical_inputs()
     };
     let (tx, rx) = yinz_runtime::channels::unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_pty: Some(yinz_runtime::channels::SenderWithContext::new(tx)),
         ..Default::default()
     };
@@ -298,6 +304,7 @@ fn project_containment_uses_canonical_paths() {
                 ..Default::default()
             };
             let prepared = prepare_automation_agent(
+                &crate::test_env::test_paths(),
                 &mut spec,
                 Some(cwd),
                 Some("work".into()),
@@ -319,6 +326,7 @@ fn project_containment_uses_canonical_paths() {
                 ..Default::default()
             };
             let result = prepare_automation_agent(
+                &crate::test_env::test_paths(),
                 &mut spec,
                 Some(cwd),
                 Some("work".into()),
@@ -512,6 +520,7 @@ fn spawn_guidance_lists_recognized_kinds_before_any_checkout_work() {
             ..Default::default()
         };
         let error = prepare_automation_agent(
+            &crate::test_env::test_paths(),
             &mut spec,
             Some(directory.path().into()),
             None,
@@ -544,6 +553,7 @@ fn spawn_guidance_lists_recognized_kinds_before_any_checkout_work() {
             ..Default::default()
         };
         assert!(prepare_automation_agent(
+            &crate::test_env::test_paths(),
             &mut spec,
             Some(directory.path().into()),
             None,
@@ -574,6 +584,7 @@ fn spawn_reports_renamed_and_reused_worktrees_and_keeps_them_out_of_git_status()
             ..Default::default()
         };
         prepare_automation_agent(
+            &crate::test_env::test_paths(),
             &mut spec,
             Some(root.clone()),
             None,
@@ -629,6 +640,7 @@ fn a_nested_worktree_dir_excludes_only_the_worktree() {
         ..Default::default()
     };
     let prepared = prepare_automation_agent(
+        &crate::test_env::test_paths(),
         &mut spec,
         Some(root.clone()),
         None,
@@ -670,6 +682,7 @@ fn a_worktree_ignored_by_the_project_adds_no_exclude_entry() {
         ..Default::default()
     };
     prepare_automation_agent(
+        &crate::test_env::test_paths(),
         &mut spec,
         Some(root.clone()),
         None,
@@ -689,6 +702,7 @@ fn reused_worktrees_name_the_live_agents_already_in_them() {
     let other = tempfile::tempdir().unwrap();
     let (tx, rx) = yinz_runtime::channels::unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_screen: Some(yinz_runtime::channels::SenderWithContext::new(tx)),
         ..Default::default()
     };
@@ -762,6 +776,7 @@ fn bubblewrap_rejects_remote_targets_before_checkout_changes() {
         ..Default::default()
     };
     let result = prepare_automation_agent(
+        &crate::test_env::test_paths(),
         &mut spec,
         Some(temp.path().into()),
         None,
@@ -835,7 +850,7 @@ fn bubblewrap_checkout_rejections_leave_git_and_paths_unchanged() {
                 .map(|path| path.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        let (_, mut checkout) = yinz_runtime::agent::launch::plan(&spec).unwrap();
+        let (_, mut checkout) = yinz_agent_runtime::launch::plan(&spec).unwrap();
         apply_project_worktree_dir(&mut checkout, spec.worktree_dir.as_deref(), &root, || {
             store.fetch(
                 project_data::store::SHARED,
@@ -976,9 +991,12 @@ fn bubblewrap_checks_reused_and_collision_suffixed_destinations() {
         assert_eq!(reused.path, outside);
         assert!(attempted.is_none());
         assert!(
-            yinz_config::project_config::bubblewrap::Environment::at_root(&root)
-                .validate_cwd(&reused.path)
-                .is_err()
+            yinz_config::project_config::bubblewrap::Environment::at_root(
+                &root,
+                &crate::test_env::test_paths()
+            )
+            .validate_cwd(&reused.path)
+            .is_err()
         );
     }
     std::fs::create_dir(root.join("collision")).unwrap();
@@ -1031,9 +1049,12 @@ fn bubblewrap_checks_reused_and_collision_suffixed_destinations() {
     .unwrap();
     assert_eq!(current.path, outside);
     assert!(
-        yinz_config::project_config::bubblewrap::Environment::at_root(&root)
-            .validate_cwd(&current.path)
-            .is_err()
+        yinz_config::project_config::bubblewrap::Environment::at_root(
+            &root,
+            &crate::test_env::test_paths()
+        )
+        .validate_cwd(&current.path)
+        .is_err()
     );
 }
 
@@ -1044,7 +1065,9 @@ fn bubblewrap_preparation_validates_each_distinct_checkout_once() {
     if let Some(directory) = std::env::var_os(CHILD) {
         let directory = PathBuf::from(directory);
         let root = directory.join("repo").canonicalize().unwrap();
-        let metadata = yinz_runtime::home::xdg_data_dir()
+        let metadata = crate::test_env::test_paths()
+            .xdg_data_dir()
+            .to_path_buf()
             .join("bubblewrap/environments")
             .join(yinz_config::project_config::root_key(&root));
         std::fs::create_dir_all(&metadata).unwrap();
@@ -1078,8 +1101,15 @@ fn bubblewrap_preparation_validates_each_distinct_checkout_once() {
                 allow_outside_worktree: Some(true),
                 ..Default::default()
             };
-            let prepared =
-                prepare_agent(&spec, root.clone(), Some(cwd), &data, &Default::default()).unwrap();
+            let prepared = prepare_agent(
+                &crate::test_env::test_paths(),
+                &spec,
+                root.clone(),
+                Some(cwd),
+                &data,
+                &Default::default(),
+            )
+            .unwrap();
             assert!(prepared.command.target.is_bubblewrap());
             assert_eq!(
                 std::fs::read_to_string(directory.join("calls"))
@@ -1089,7 +1119,10 @@ fn bubblewrap_preparation_validates_each_distinct_checkout_once() {
                 expected
             );
         }
-        let environment = yinz_config::project_config::bubblewrap::Environment::at_root(&root);
+        let environment = yinz_config::project_config::bubblewrap::Environment::at_root(
+            &root,
+            &crate::test_env::test_paths(),
+        );
         for malformed in ["", "/tmp", "/tmp\n/tmp\n/tmp", "relative\nrelative"] {
             // FIXME: Audit that the environment access only happens in single-threaded code.
             unsafe { std::env::set_var("YINZ_TEST_GIT_OUTPUT", malformed) };
@@ -1361,6 +1394,7 @@ fn project_launch_uses_worktree_defaults_collision_names_and_reuse() {
             ..Default::default()
         };
         let prepared = prepare_automation_agent(
+            &crate::test_env::test_paths(),
             &mut spec,
             None,
             Some("work".into()),
@@ -1429,6 +1463,7 @@ fn project_agent_list_rejects_partial_membership_until_local_probes_finish() {
         let agents = vec![assigned.clone(), probed.clone()];
         let (to_screen, screen_rx) = yinz_runtime::channels::unbounded();
         let senders = ThreadSenders {
+            context: Some(crate::test_env::test_context()),
             to_screen: Some(yinz_runtime::channels::SenderWithContext::new(to_screen)),
             ..Default::default()
         };
@@ -1508,7 +1543,10 @@ fn project_provider_snapshot_drives_native_filter_and_membership_events() {
         vec![status.clone()],
         vec!["work".into()],
         &data,
-        &ThreadSenders::default(),
+        &ThreadSenders {
+            context: Some(crate::test_env::test_context()),
+            ..Default::default()
+        },
     );
     assert_eq!(memberships["work"], Ok(Some(vec![status.pane_id])));
     crate::project_provider::clear(99);
@@ -1516,7 +1554,10 @@ fn project_provider_snapshot_drives_native_filter_and_membership_events() {
         vec![status],
         vec!["work".into()],
         &data,
-        &ThreadSenders::default(),
+        &ThreadSenders {
+            context: Some(crate::test_env::test_context()),
+            ..Default::default()
+        },
     );
     assert_eq!(memberships["work"], Ok(None));
 }
@@ -1590,14 +1631,20 @@ fn new_project_spawn_rejects_existing_paths_names_roots_and_unavailable_registry
         control_agent(
             new_project_request(root.clone()),
             crate::ClientId::new(1),
-            &ThreadSenders::default(),
+            &ThreadSenders {
+                context: Some(crate::test_env::test_context()),
+                ..Default::default()
+            },
             data,
         )
     };
     let missing_parent = control_agent(
         new_project_request(root.join("child")),
         crate::ClientId::new(1),
-        &ThreadSenders::default(),
+        &ThreadSenders {
+            context: Some(crate::test_env::test_context()),
+            ..Default::default()
+        },
         &data,
     );
     assert_eq!(missing_parent.outcome, AgentOutcome::Rejected);
@@ -1679,7 +1726,10 @@ fn new_project_spawn_validates_before_creation_and_retains_failed_launches() {
         let response = control_agent(
             request,
             crate::ClientId::new(1),
-            &ThreadSenders::default(),
+            &ThreadSenders {
+                context: Some(crate::test_env::test_context()),
+                ..Default::default()
+            },
             &data,
         );
         assert_eq!(response.outcome, AgentOutcome::Rejected, "{response:?}");
@@ -1702,7 +1752,10 @@ fn new_project_spawn_validates_before_creation_and_retains_failed_launches() {
             control_agent(
                 request.clone(),
                 crate::ClientId::new(1),
-                &ThreadSenders::default(),
+                &ThreadSenders {
+                    context: Some(crate::test_env::test_context()),
+                    ..Default::default()
+                },
                 &data
             )
             .outcome,
@@ -1788,7 +1841,10 @@ fn new_project_spawn_git_failure_retains_directory_without_registration() {
             destination: retained.clone(),
         },
         crate::ClientId::new(1),
-        &ThreadSenders::default(),
+        &ThreadSenders {
+            context: Some(crate::test_env::test_context()),
+            ..Default::default()
+        },
         &data,
     );
     assert_eq!(response.outcome, AgentOutcome::Rejected);
@@ -1930,6 +1986,7 @@ fn create_project_control_uses_permissions_relative_paths_and_correlated_deliver
     let (to_screen, screen_rx) = channels::unbounded();
     let (to_pty, pty_rx) = channels::unbounded();
     env.senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_plugin: Some(SenderWithContext::new(to_plugin)),
         to_screen: Some(SenderWithContext::new(to_screen)),
         to_pty: Some(SenderWithContext::new(to_pty)),
@@ -1994,7 +2051,10 @@ fn create_project_control_rejects_conflicts_and_inaccessible_parents_before_crea
                 destination,
             },
             crate::ClientId::new(1),
-            &ThreadSenders::default(),
+            &ThreadSenders {
+                context: Some(crate::test_env::test_context()),
+                ..Default::default()
+            },
             &data,
         )
     };

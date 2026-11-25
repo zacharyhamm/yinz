@@ -74,7 +74,7 @@ impl LiveAgent {
                 .run()
                 .map(|id| yinz_bus::command_palette::AgentRunSource {
                     id,
-                    host_id: yinz_runtime::host_identity::host_id(),
+                    host_id: yinz_types::internal_ids::HostId::new(self.host.clone()),
                     session: self.session.clone(),
                 }),
         }
@@ -334,6 +334,14 @@ impl Screen {
         &'a self,
     ) -> Vec<(LiveAgent, LiveAgentTab<'a>)> {
         let mut agents = Vec::new();
+        // Rows carry the session's host id, as everything written for this server does.
+        let host = match self.core.bus.senders.context() {
+            Ok(context) => context.host_id.to_string(),
+            Err(error) => {
+                log::error!("cannot list live agents: {error:#}");
+                return agents;
+            },
+        };
         let mut add = |session: &SessionName, pane: PaneInfo, tab: LiveAgentTab<'a>| {
             let Some(a) = &pane.agent else {
                 return;
@@ -341,7 +349,7 @@ impl Screen {
             if pane.exited || a.state == yinz_types::agent::AgentState::Exited {
                 return;
             }
-            let host = yinz_runtime::host_identity::host_id().to_string();
+            let host = host.clone();
             let mut metadata = BTreeMap::from([
                 ("title".into(), pane.title.clone()),
                 ("provider".into(), a.kind.clone()),

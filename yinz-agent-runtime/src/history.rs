@@ -316,5 +316,5 @@ pub fn enrich(event: &mut HookEvent) {
 }
 
 #[cfg(test)]
-#[path = "../unit/agent_history.rs"]
+#[path = "unit/agent_history.rs"]
 mod tests;

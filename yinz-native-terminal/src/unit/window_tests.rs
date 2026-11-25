@@ -129,6 +129,7 @@ fn switch_app(opts: CliArgs) -> App {
     let mut config = Config::default();
     config.terminal.system_fonts = Some(false);
     let mut app = App::new(
+        crate::testing::paths(),
         args,
         opts,
         (config, Options::default()),
@@ -524,6 +525,7 @@ fn native_switch_refusal_retains_source_and_supports_retry() {
     let copied = app.selection.text(app.state.screen()).unwrap();
     let prepare = || {
         session::prepare_connection(
+            &crate::testing::paths(),
             &app.args,
             &app.opts,
             Size {
@@ -566,6 +568,7 @@ fn native_switch_refusal_retains_source_and_supports_retry() {
 
     fs::remove_dir(swap).unwrap();
     let prepared = session::prepare_connection(
+        &crate::testing::paths(),
         &app.args,
         &app.opts,
         Size {
@@ -1271,7 +1274,7 @@ fn ligature_reload_from_files_preserves_warmed_caches_cells_selection_and_geomet
         ..Default::default()
     };
     let load = || {
-        yinz_cli::setup::Setup::config_without_layout(&opts)
+        yinz_cli::setup::Setup::config_without_layout(&opts, &crate::testing::paths())
             .unwrap()
             .0
             .terminal
@@ -1394,7 +1397,9 @@ fn ligature_reload_from_files_preserves_warmed_caches_cells_selection_and_geomet
     let before = retained.flatten();
     let atlas = cache.atlases().mask.stamp();
     std::fs::write(&path, "terminal { ligatures \"false\"; }").unwrap();
-    assert!(yinz_cli::setup::Setup::config_without_layout(&opts).is_err());
+    assert!(
+        yinz_cli::setup::Setup::config_without_layout(&opts, &crate::testing::paths()).is_err()
+    );
     assert_eq!(settings.font_ligatures, Some(true));
     let invalid = FontOptions {
         size: f32::NAN,
@@ -1442,7 +1447,7 @@ fn font_feature_reload_from_files_reshapes_runs_and_preserves_caches_cells_selec
         ..Default::default()
     };
     let load = || {
-        yinz_cli::setup::Setup::config_without_layout(&opts)
+        yinz_cli::setup::Setup::config_without_layout(&opts, &crate::testing::paths())
             .unwrap()
             .0
             .terminal
@@ -1649,7 +1654,9 @@ fn font_feature_reload_from_files_reshapes_runs_and_preserves_caches_cells_selec
     ));
     // Invalid main configuration aborts loading before fonts/settings commit.
     std::fs::write(&path, "terminal { font_features 4; }").unwrap();
-    assert!(yinz_cli::setup::Setup::config_without_layout(&opts).is_err());
+    assert!(
+        yinz_cli::setup::Setup::config_without_layout(&opts, &crate::testing::paths()).is_err()
+    );
     assert_eq!(active, effective_font_options(&working, 1.0, 1.0));
     check_content(&selection);
 }
@@ -1800,7 +1807,7 @@ fn baseline_offset_and_cell_metrics_file_reload_uses_metric_path_and_preserves_c
         ..Default::default()
     };
     let load = || {
-        yinz_cli::setup::Setup::config_without_layout(&opts)
+        yinz_cli::setup::Setup::config_without_layout(&opts, &crate::testing::paths())
             .unwrap()
             .0
             .terminal
@@ -1928,7 +1935,9 @@ fn baseline_offset_and_cell_metrics_file_reload_uses_metric_path_and_preserves_c
     state.set_cell_size(cache.metrics().width, cache.metrics().height);
     let generation = cache.generation();
     std::fs::write(&path, "terminal { baseline_offset 65; }").unwrap();
-    assert!(yinz_cli::setup::Setup::config_without_layout(&opts).is_err());
+    assert!(
+        yinz_cli::setup::Setup::config_without_layout(&opts, &crate::testing::paths()).is_err()
+    );
     assert_eq!(cache.generation(), generation);
     std::fs::write(
         &path,
@@ -2126,7 +2135,7 @@ fn baseline_offset_equivalent_file_reloads(initial: Option<i32>, changes: &[Opti
         ..Default::default()
     };
     let load = || {
-        yinz_cli::setup::Setup::config_without_layout(&opts)
+        yinz_cli::setup::Setup::config_without_layout(&opts, &crate::testing::paths())
             .unwrap()
             .0
             .terminal
@@ -2353,7 +2362,7 @@ fn baseline_offset_saved_file_reload_retains_inline_images_through_full_apply() 
         ..Default::default()
     };
     let load = || {
-        yinz_cli::setup::Setup::config_without_layout(&opts)
+        yinz_cli::setup::Setup::config_without_layout(&opts, &crate::testing::paths())
             .unwrap()
             .0
             .terminal
@@ -2505,6 +2514,7 @@ fn native_startup_dimensions_seed_budget() {
     let state = TerminalState::new(seed.rows, seed.cols);
     for new_session in [true, false] {
         let message = yinz_client::native_first_message(
+            &crate::testing::paths(),
             &CliArgs::default(),
             &Default::default(),
             &Default::default(),
@@ -2847,7 +2857,7 @@ fn native_startup_dimensions_save_without_resize() {
         ..Default::default()
     };
     let load = || {
-        yinz_cli::setup::Setup::config_without_layout(&opts)
+        yinz_cli::setup::Setup::config_without_layout(&opts, &crate::testing::paths())
             .unwrap()
             .0
             .terminal
@@ -3115,6 +3125,7 @@ fn native_startup_switch_uses_measured_geometry() {
     assert_eq!(grid, live.grid);
     // The same choice is handed to both the new-session handshake and local state.
     let ClientToServerMsg::FirstClientConnected { cli_assets } = yinz_client::native_first_message(
+        &crate::testing::paths(),
         &CliArgs::default(),
         &Default::default(),
         &Default::default(),
@@ -3197,14 +3208,17 @@ fn native_reload_invalid_startup_axis_retains_settings() {
         "terminal { initial_columns 80; initial_rows 24; padding 4; }",
     )
     .unwrap();
-    let mut live = load_native_config(&opts).unwrap().0.terminal;
+    let mut live = load_native_config(&opts, &crate::testing::paths())
+        .unwrap()
+        .0
+        .terminal;
     let original = live.clone();
     std::fs::write(
         &base,
         "// café\r\nterminal {\r\n    initial_rows 1001\r\n}\r\n",
     )
     .unwrap();
-    match load_native_config(&opts) {
+    match load_native_config(&opts, &crate::testing::paths()) {
         Ok((config, _)) => live = config.terminal,
         Err(error) => {
             let error = error.to_string();
@@ -3224,7 +3238,7 @@ fn native_reload_invalid_startup_axis_retains_settings() {
         "terminal { initial_columns 81; initial_rows 1001; }",
     )
     .unwrap();
-    let (config, _) = load_native_config(&opts).unwrap();
+    let (config, _) = load_native_config(&opts, &crate::testing::paths()).unwrap();
     assert_eq!(
         (
             config.terminal.initial_columns,
@@ -3288,7 +3302,7 @@ fn underline_metrics_native_reload_rejects_nonregular_main_and_recovers() {
         config_dir: Some(config_dir),
         ..Default::default()
     };
-    let (config, options) = load_native_config(&opts).unwrap();
+    let (config, options) = load_native_config(&opts, &crate::testing::paths()).unwrap();
     let mut paints = paints_for(&config, &options);
     let mut settings = config.terminal;
     assert_eq!(settings.underline_offset, Some(-2));
@@ -3339,7 +3353,8 @@ fn underline_metrics_native_reload_rejects_nonregular_main_and_recovers() {
             fs::hard_link(&pipe, &main).unwrap();
         }
         write_overlay(3);
-        let Err(error) = PreparedReload::load(&opts, &active, 1.0, 1.0) else {
+        let Err(error) = PreparedReload::load(&crate::testing::paths(), &opts, &active, 1.0, 1.0)
+        else {
             panic!("nonregular main was accepted");
         };
         let diagnostic = format!("{error:#}");
@@ -3360,7 +3375,7 @@ fn underline_metrics_native_reload_rejects_nonregular_main_and_recovers() {
 
     fs::remove_file(&main).unwrap();
     symlink(&regular, &main).unwrap();
-    PreparedReload::load(&opts, &active, 1.0, 1.0)
+    PreparedReload::load(&crate::testing::paths(), &opts, &active, 1.0, 1.0)
         .unwrap()
         .apply(
             &mut active,
@@ -3403,7 +3418,7 @@ fn underline_metrics_saved_reload_scales_once_and_keeps_cells_and_copy() {
         config_dir: Some(dir.path().to_path_buf()),
         ..Default::default()
     };
-    let (config, options) = load_native_config(&opts).unwrap();
+    let (config, options) = load_native_config(&opts, &crate::testing::paths()).unwrap();
     let mut paints = paints_for(&config, &options);
     let mut settings = config.terminal;
     let (zoom, scale) = (1.1, 1.5);
@@ -3501,7 +3516,8 @@ fn underline_metrics_saved_reload_scales_once_and_keeps_cells_and_copy() {
         write(&format!(
             "underline_offset {offset}; underline_thickness {thickness};"
         ));
-        let reload = PreparedReload::load(&opts, &active, zoom, scale).unwrap();
+        let reload =
+            PreparedReload::load(&crate::testing::paths(), &opts, &active, zoom, scale).unwrap();
         reload.apply(
             &mut active,
             &mut cache,
@@ -3605,7 +3621,7 @@ fn underline_metrics_saved_reload_scales_once_and_keeps_cells_and_copy() {
     let clamped = retained.flatten().rects;
     retained.mark_row(1);
     write("underline_offset -64; underline_thickness -63;");
-    PreparedReload::load(&opts, &active, zoom, scale)
+    PreparedReload::load(&crate::testing::paths(), &opts, &active, zoom, scale)
         .unwrap()
         .apply(
             &mut active,
@@ -3623,7 +3639,8 @@ fn underline_metrics_saved_reload_scales_once_and_keeps_cells_and_copy() {
     let live_options = active.clone();
     let live_rects = retained.flatten().rects;
     write("underline_offset 65;");
-    let Err(error) = PreparedReload::load(&opts, &active, zoom, scale) else {
+    let Err(error) = PreparedReload::load(&crate::testing::paths(), &opts, &active, zoom, scale)
+    else {
         panic!("invalid underline offset was accepted");
     };
     let diagnostic = format!("{error:#}");
@@ -3645,7 +3662,7 @@ fn underline_metrics_saved_reload_scales_once_and_keeps_cells_and_copy() {
         "terminal { underline_offset 0; underline_thickness 0; }",
     )
     .unwrap();
-    PreparedReload::load(&opts, &active, zoom, scale)
+    PreparedReload::load(&crate::testing::paths(), &opts, &active, zoom, scale)
         .unwrap()
         .apply(
             &mut active,
@@ -3662,7 +3679,7 @@ fn underline_metrics_saved_reload_scales_once_and_keeps_cells_and_copy() {
     write("");
     std::fs::remove_dir_all(&overlays).unwrap();
     retained.mark_row(1);
-    PreparedReload::load(&opts, &active, zoom, scale)
+    PreparedReload::load(&crate::testing::paths(), &opts, &active, zoom, scale)
         .unwrap()
         .apply(
             &mut active,
@@ -3680,7 +3697,7 @@ fn underline_metrics_saved_reload_scales_once_and_keeps_cells_and_copy() {
     );
 
     write("underline_offset -2; underline_thickness 1; baseline_offset 2; cell_width 1.5; ligatures false;");
-    PreparedReload::load(&opts, &active, zoom, scale)
+    PreparedReload::load(&crate::testing::paths(), &opts, &active, zoom, scale)
         .unwrap()
         .apply(
             &mut active,
@@ -5533,6 +5550,7 @@ fn minimum_contrast_is_applied_from_startup_configuration() {
     config.terminal.system_fonts = Some(false);
     config.terminal.minimum_contrast = Some(7.0);
     let app = App::new(
+        crate::testing::paths(),
         TerminalArgs {
             rows: Some(2),
             cols: Some(18),
@@ -5729,6 +5747,7 @@ fn opacity_mode_is_applied_from_startup_configuration() {
     config.terminal.opacity = Some(0.6);
     config.terminal.opacity_mode = Some(OpacityMode::Everything);
     let mut app = App::new(
+        crate::testing::paths(),
         TerminalArgs {
             rows: Some(2),
             cols: Some(18),
@@ -5763,6 +5782,7 @@ fn a_display_without_transparency_draws_opaque_and_warns_once() {
         config.terminal.padding = Some(8.0);
         config.terminal.padding_color = Some(PaddingColor::Extend);
         App::new(
+            crate::testing::paths(),
             TerminalArgs {
                 rows: Some(2),
                 cols: Some(18),
@@ -5911,6 +5931,7 @@ fn x11_without_a_compositing_manager_draws_opaque_and_warns_until_one_runs() {
         config.terminal.opacity = opacity;
         config.terminal.opacity_mode = Some(OpacityMode::Everything);
         App::new(
+            crate::testing::paths(),
             TerminalArgs {
                 rows: Some(2),
                 cols: Some(18),
@@ -6426,6 +6447,7 @@ fn blur_app(terminal: &str) -> App {
     .unwrap();
     config.terminal.system_fonts = Some(false);
     App::new(
+        crate::testing::paths(),
         TerminalArgs {
             rows: Some(2),
             cols: Some(18),
@@ -6907,6 +6929,7 @@ mod native_scroll_animation {
         config.terminal.system_fonts = Some(false);
         config.terminal.smooth_scrolling = smooth;
         let mut app = App::new(
+            crate::testing::paths(),
             args,
             CliArgs::default(),
             (config, Options::default()),

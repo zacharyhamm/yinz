@@ -44,8 +44,8 @@ fn agent_launchers_use_the_execution_hosts_binary_outside_path() {
     std::fs::create_dir(&bin).unwrap();
     symlink("/usr/bin/env", bin.join("env")).unwrap();
     for wrap in [
-        yinz_runtime::agent::launch::wrap_codex as fn(String, Vec<String>) -> (String, Vec<String>),
-        yinz_runtime::agent::launch::wrap_muse,
+        yinz_agent_runtime::launch::wrap_codex as fn(String, Vec<String>) -> (String, Vec<String>),
+        yinz_agent_runtime::launch::wrap_muse,
     ] {
         let (program, args) = wrap(
             "/opt/agent cli".into(),

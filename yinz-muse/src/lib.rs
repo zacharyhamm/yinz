@@ -15,9 +15,9 @@ use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use yinz_runtime::agent::registry;
-use yinz_runtime::agent::report::route_env_from_process;
-use yinz_runtime::errors::prelude::*;
+use yinz_agent_runtime::report::route_env_from_process;
+use yinz_agent_runtime::{registry, AgentEnvironment};
+use yinz_errors::prelude::*;
 
 fn directory() -> PathBuf {
     // Fixed at /tmp like the Codex registry: hooks inherit a filtered environment,
@@ -39,9 +39,20 @@ struct Registration {
 }
 
 impl Registration {
-    fn new(root: &Path, env: HashMap<String, String>, launcher_pid: u32) -> Result<Self> {
-        let registry =
-            registry::Registration::new(root, "session-", env).context("register Muse session")?;
+    fn new(
+        root: &Path,
+        env: HashMap<String, String>,
+        launcher_pid: u32,
+        agent: &AgentEnvironment,
+    ) -> Result<Self> {
+        let registry = registry::Registration::new(
+            root,
+            "session-",
+            env,
+            &agent.socket_dir,
+            agent.ensure_secure_dir,
+        )
+        .context("register Muse session")?;
         // The reporting process binds the session, and it never sees this memory.
         registry::write_json(&registry.dir.path().join("env.json"), &registry.env)
             .context("publish Muse pane environment")?;
@@ -97,7 +108,7 @@ pub fn config_root(
     xdg_config_home: Option<std::ffi::OsString>,
     home: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<PathBuf> {
-    yinz_runtime::agent::paths::config_root("muse", None, None, None, xdg_config_home, home)
+    yinz_agent_runtime::paths::config_root("muse", None, None, None, xdg_config_home, home)
 }
 
 /// The hook script and the settings document that wires it, resolved from the environment.
@@ -256,7 +267,7 @@ fn ancestor_pids() -> HashSet<u32> {
 /// Outside a pane there is nothing to route to, so the program runs directly.
 /// Inside one, the registration outlives the session exactly: it is removed when
 /// the agent exits, and a crash leaves the lease unlocked, which reads as gone.
-pub fn launch(program: &Path, args: &[String]) -> Result<i32> {
+pub fn launch(program: &Path, args: &[String], agent: &AgentEnvironment) -> Result<i32> {
     let pane = ["YINZ_PANE_REF", "YINZ_PANE_ID", "YINZ_REMOTE_PANE_TOKEN"]
         .iter()
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
@@ -268,7 +279,7 @@ pub fn launch(program: &Path, args: &[String]) -> Result<i32> {
             .context("run Muse");
     }
     let env = route_env_from_process();
-    let registration = Registration::new(&directory(), env, std::process::id())?;
+    let registration = Registration::new(&directory(), env, std::process::id(), agent)?;
     // Finish the provisional announcement before Muse can report its real session.
     if let Ok(yinz) = std::env::current_exe() {
         registration.announce(&yinz);
@@ -293,8 +304,8 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 /// nothing. What stays unbound is dropped, silently and successfully: hooks have no
 /// one to tell, and a hook that fails its agent's run is worse than a report that
 /// never lands.
-pub fn report(yinz: &Path) -> Result<()> {
-    yinz_runtime::agent::report::traced_report("muse", |trace| {
+pub fn report(yinz: &Path, agent: &AgentEnvironment) -> Result<()> {
+    yinz_agent_runtime::report::traced_report("muse", agent.report_log(), |trace| {
         // Unbounded like the Codex router's: the broadcast cap bounds the
         // normalized event, not the provider's own payload, and a prompt `agent
         // prompt` accepted arrives here whole inside `UserPromptSubmit`.
@@ -348,7 +359,7 @@ pub fn report(yinz: &Path) -> Result<()> {
 /// acknowledgement is matched by and the turn identity the completion needs,
 /// and what it forwards still fits the remote report's intake.
 fn prune_for_forward(raw: String) -> Result<String> {
-    yinz_runtime::agent::hooks::prune_for_forward("muse", raw).context("invalid Muse hook JSON")
+    yinz_agent_runtime::hooks::prune_for_forward("muse", raw).context("invalid Muse hook JSON")
 }
 
 /// Hand the hook to the session the binding names, wherever it lives.
@@ -357,7 +368,7 @@ fn prune_for_forward(raw: String) -> Result<String> {
 /// trusted because it came over the transport rather than out of the pane's bytes;
 /// anything else is a local session's socket directory and goes to `action`.
 fn forward(yinz: &Path, env: &HashMap<String, String>, raw: &str) -> Result<()> {
-    let mut child = yinz_runtime::agent::report::forwarding_command(yinz, "muse", env)
+    let mut child = yinz_agent_runtime::report::forwarding_command(yinz, "muse", env)
         .spawn()
         .context("deliver Muse hook")?;
     child

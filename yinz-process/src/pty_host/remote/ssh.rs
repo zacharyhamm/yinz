@@ -4,7 +4,7 @@
 //!
 //!   1. **Bootstrap** — `ssh <host> yinz --pty-broker ensure` runs to
 //!      completion and prints where the broker is listening. The remote decides
-//!      that path, never this side: `YINZ_SOCK_DIR` resolves differently on
+//!      that path, never this side: the socket dir resolves differently on
 //!      Linux and macOS (`$XDG_RUNTIME_DIR` vs the `~/.yinz/run` fallback), and the
 //!      `sun_path` limit differs too (108 vs 104), so a locally-computed guess
 //!      would be wrong in exactly the cases that are hardest to diagnose.
@@ -31,7 +31,7 @@ use yinz_types::internal_ids::TerminalId;
 use serde::Deserialize;
 use yinz_runtime::errors::prelude::*;
 use yinz_runtime::shared::ensure_secure_dir;
-use {yinz_runtime::consts::YINZ_SOCK_DIR, yinz_types::input::command::RunCommand};
+use yinz_types::input::command::RunCommand;
 
 pub use crate::ssh::SshOptions;
 use crate::ssh::{
@@ -92,8 +92,9 @@ pub struct BrokerEndpoint {
     pub yinz_version: String,
 }
 
-fn local_socket_dir() -> PathBuf {
-    YINZ_SOCK_DIR.join("r")
+/// Control and forward sockets under `sockets`, this machine's local socket dir.
+fn local_socket_dir(sockets: &Path) -> PathBuf {
+    sockets.join("r")
 }
 
 /// Make sure the directory both the control socket and the forwarded socket live
@@ -104,8 +105,8 @@ fn local_socket_dir() -> PathBuf {
 /// ssh of a session is the bootstrap — which would otherwise die with
 /// "unix_listener: cannot bind to path ...: No such file or directory" on any
 /// machine that has not opened a remote pane before.
-fn ensure_local_socket_dir() -> Result<PathBuf> {
-    let dir = local_socket_dir();
+fn ensure_local_socket_dir(sockets: &Path) -> Result<PathBuf> {
+    let dir = local_socket_dir(sockets);
     // Owner only: a control socket is an authenticated connection to another
     // machine, and anything that can reach it can use it.
     ensure_secure_dir(&dir)?;
@@ -116,7 +117,7 @@ fn ensure_local_socket_dir() -> Result<PathBuf> {
 /// target multiplexes through it as a separate connection, and therefore a
 /// separate ssh channel.
 ///
-/// Keyed by the server as well as the host because `YINZ_SOCK_DIR` is per
+/// Keyed by the server as well as the host because the socket dir is per
 /// user, not per session. On a host-only key two yinz sessions belonging to
 /// the same person land on the same path, and then: the second `start_forward`
 /// unlinks and rebinds the socket the first is using, so the first silently
@@ -127,11 +128,11 @@ fn ensure_local_socket_dir() -> Result<PathBuf> {
 ///
 /// Folded into the digest rather than appended to it, to keep the path well
 /// inside `sockaddr_un` — 104 bytes on macOS.
-fn local_socket_path(instance: &str, host: &str, options: &SshOptions) -> PathBuf {
+fn local_socket_path(sockets: &Path, instance: &str, host: &str, options: &SshOptions) -> PathBuf {
     // A host may be an alias, a user@host, or contain characters a path cannot
     // hold, so key by a digest rather than the name itself.
     let digest = socket_key(&format!("{host}\0{options:?}\0{instance}"));
-    local_socket_dir().join(format!("{digest}.sock"))
+    local_socket_dir(sockets).join(format!("{digest}.sock"))
 }
 
 fn socket_key(input: &str) -> String {
@@ -147,8 +148,8 @@ fn socket_key(input: &str) -> String {
 ///
 /// Unlike the forward this is shared across servers: `ControlMaster=auto`
 /// lets several processes reuse one authenticated connection to the same target.
-fn control_path(host: &str, options: &SshOptions) -> PathBuf {
-    local_socket_dir().join(format!(
+fn control_path(sockets: &Path, host: &str, options: &SshOptions) -> PathBuf {
+    local_socket_dir(sockets).join(format!(
         "{}.ctl",
         socket_key(&format!("{host}\0{options:?}"))
     ))
@@ -211,18 +212,8 @@ pub struct RemoteHosts {
     /// What makes this server's forward sockets its own. See
     /// `local_socket_path`.
     instance: String,
-}
-
-impl Default for RemoteHosts {
-    // Written out rather than derived: a derived `String::default()` would give
-    // every server the same empty instance id, which is the collision this
-    // exists to prevent, and nothing would fail loudly enough to notice.
-    fn default() -> Self {
-        Self {
-            forwards: Mutex::new(HashMap::new()),
-            instance: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
-        }
-    }
+    /// This machine's local socket dir, which holds the control and forward sockets.
+    sockets: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -246,13 +237,22 @@ struct SshReconnector {
 }
 
 impl RemoteHosts {
-    pub fn new() -> Self {
-        Self::default()
+    /// Hosts whose sockets live under `sockets`, the local socket dir.
+    ///
+    /// The instance id is random rather than derived: a constant one would give every server
+    /// the same id, which is the collision it exists to prevent, and nothing would fail loudly
+    /// enough to notice.
+    pub fn new(sockets: PathBuf) -> Self {
+        Self {
+            forwards: Mutex::new(HashMap::new()),
+            instance: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+            sockets,
+        }
     }
 
     /// Where this server's forward to `host` listens.
     pub fn forward_socket_path(&self, host: &str) -> PathBuf {
-        local_socket_path(&self.instance, host, &SshOptions::default())
+        local_socket_path(&self.sockets, &self.instance, host, &SshOptions::default())
     }
 
     /// Open a pane on `host`, returning its connection and the reader's socket.
@@ -410,6 +410,7 @@ impl RemoteHosts {
             forwards.remove(target);
         }
         let forward = Arc::new(start_forward(
+            &self.sockets,
             &self.instance,
             &target.host,
             &target.options,
@@ -584,20 +585,28 @@ impl Reconnector for SshReconnector {
 }
 
 /// Ask the remote where its broker listens, starting one if needed.
-pub fn bootstrap(host: &str) -> Result<BrokerEndpoint> {
-    bootstrap_with_options(host, &SshOptions::default())
+/// Ensure a broker on `host`, with ssh's control socket under `sockets`, the local socket dir.
+pub fn bootstrap(host: &str, sockets: &Path) -> Result<BrokerEndpoint> {
+    bootstrap_with_options(sockets, host, &SshOptions::default())
 }
 
-fn bootstrap_with_options(host: &str, options: &SshOptions) -> Result<BrokerEndpoint> {
+fn bootstrap_with_options(
+    sockets: &Path,
+    host: &str,
+    options: &SshOptions,
+) -> Result<BrokerEndpoint> {
     validate_ssh_host(host)?;
-    ensure_local_socket_dir()?;
+    ensure_local_socket_dir(sockets)?;
     // ssh's ControlPath is bound as a unix socket too, and overflowing
     // `sun_path` there fails deep inside ssh with a message about multiplexing
     // rather than about the length.
-    check_socket_path_length(&control_path(host, options), SSH_CONTROL_PATH_RENAME_MARGIN)?;
+    check_socket_path_length(
+        &control_path(sockets, host, options),
+        SSH_CONTROL_PATH_RENAME_MARGIN,
+    )?;
     let mut command = Command::new("ssh");
     command
-        .args(ssh_common_args(host, options))
+        .args(ssh_common_args(sockets, host, options))
         // End of options: see `validate_ssh_host`.
         .arg("--")
         .arg(host)
@@ -650,7 +659,7 @@ fn bootstrap_with_options(host: &str, options: &SshOptions) -> Result<BrokerEndp
 /// Multiplexed, because bootstrapping happens once per host per session and
 /// again on every reconnect, and a persistent master turns each repeat into a
 /// channel on an existing connection rather than a fresh handshake.
-fn ssh_common_args(host: &str, options: &SshOptions) -> Vec<String> {
+fn ssh_common_args(sockets: &Path, host: &str, options: &SshOptions) -> Vec<String> {
     let mut args = vec![
         "-o".to_owned(),
         "BatchMode=yes".to_owned(),
@@ -659,7 +668,7 @@ fn ssh_common_args(host: &str, options: &SshOptions) -> Vec<String> {
         "-o".to_owned(),
         format!(
             "ControlPath={}",
-            ssh_option_value(&control_path(host, options))
+            ssh_option_value(&control_path(sockets, host, options))
         ),
         "-o".to_owned(),
         "ControlPersist=60".to_owned(),
@@ -668,15 +677,20 @@ fn ssh_common_args(host: &str, options: &SshOptions) -> Vec<String> {
     args
 }
 
-fn start_forward(instance: &str, host: &str, options: &SshOptions) -> Result<HostForward> {
+fn start_forward(
+    sockets: &Path,
+    instance: &str,
+    host: &str,
+    options: &SshOptions,
+) -> Result<HostForward> {
     // `bootstrap` validates the host before anything is spawned.
-    let endpoint = bootstrap_with_options(host, options)?;
+    let endpoint = bootstrap_with_options(sockets, host, options)?;
 
-    let dir = ensure_local_socket_dir()?
+    let dir = ensure_local_socket_dir(sockets)?
         .canonicalize()
         .context("failed to resolve the local SSH socket directory")?;
     let local_socket = dir.join(
-        local_socket_path(instance, host, options)
+        local_socket_path(sockets, instance, host, options)
             .file_name()
             .context("local SSH socket path has no filename")?,
     );

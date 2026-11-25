@@ -24,6 +24,7 @@ fn session() -> SessionMetaData {
     SessionMetaData {
         shutdown: Default::default(),
         senders: ThreadSenders {
+            context: Some(crate::test_context()),
             should_silently_fail: true,
             ..Default::default()
         },
@@ -817,7 +818,10 @@ fn queued_palette_close_preserves_replacement_mode_and_preparation() {
         std::env::set_var("YINZ_TEST_CACHE_DIR", dir.path().join("cache"));
         std::env::remove_var(yinz_process::pty_host::PANE_REF_ENV_KEY);
     }
-    let sockets = &*yinz_runtime::consts::YINZ_SOCK_DIR;
+    let sockets = &yinz_runtime::RuntimePaths::from_process()
+        .unwrap()
+        .socket_dir()
+        .to_path_buf();
     std::fs::create_dir_all(sockets).unwrap();
     let source_path = sockets.join("source");
     let source = yinz_ipc::consts::ipc_bind(&source_path).unwrap();

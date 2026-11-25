@@ -185,11 +185,15 @@ impl SavedTerminalReconfigure {
                 .map(|_| "scroll_animation_duration"),
         ];
         let saved_changes = if names.iter().any(Option::is_some) {
-            let (file, dir) = with_session(session_data, |session| {
-                (session.config_file_path.clone(), session.config_dir.clone())
+            let (file, dir, search) = with_session(session_data, |session| {
+                (
+                    session.config_file_path.clone(),
+                    session.config_dir.clone(),
+                    session.config_search(),
+                )
             })?
             .context("session is unavailable")?;
-            Config::load_saved(file.as_deref(), dir.as_deref())
+            Config::load_saved(file.as_deref(), dir.as_deref(), &search?)
                 .map(|saved| changed_saved_terminal_settings(&requested, &saved.terminal).collect())
                 .map_err(|error| anyhow!(error.diagnostic_message()))
                 .with_context(|| format!(
@@ -505,11 +509,14 @@ impl SessionConfiguration {
         stringified_config: String,
         config_file_path: Option<&Path>,
         config_dir: Option<&Path>,
+        search: &yinz_runtime::ConfigSearch,
     ) -> Result<(Option<Config>, bool)> {
         let current = self.get_client_configuration(client_id);
         let base = self.base_client_configuration(client_id);
         let new_config = Config::from_kdl(&stringified_config, Some(base))
-            .and_then(|config| config.resolve_plugin_repositories(config_file_path, config_dir))
+            .and_then(|config| {
+                config.resolve_plugin_repositories(config_file_path, config_dir, search)
+            })
             .map_err(|error| anyhow!(yinz_config::editor::validation_error(error)))?;
         validate_background_plugins(&new_config)?;
         self.background_plugins = Some(BackgroundPluginConfiguration::from_config(&new_config));
@@ -685,6 +692,11 @@ impl SessionConfiguration {
 }
 
 impl SessionMetaData {
+    /// The session's config search, from its runtime context.
+    pub(crate) fn config_search(&self) -> Result<yinz_runtime::ConfigSearch> {
+        Ok(self.senders.context()?.paths.config().clone())
+    }
+
     /// Send the session's application theme to the screen when it changed. Called before
     /// any `Reconfigure` it accompanies and before a theme save closes its preview.
     pub(crate) fn publish_application_theme(&mut self) {
@@ -832,6 +844,7 @@ fn reconfigure_target(
             config.clone(),
             session.config_file_path.as_deref(),
             session.config_dir.as_deref(),
+            &session.config_search()?,
         )?;
         let current = session
             .session_configuration
@@ -927,6 +940,7 @@ pub(super) fn reconfigure_all_clients(
                         config.clone(),
                         session.config_file_path.as_deref(),
                         session.config_dir.as_deref(),
+                        &session.config_search()?,
                     )?;
                     validate_unsaved_native_settings(
                         &session
@@ -1181,16 +1195,22 @@ fn save_rebound_keys(
 pub(super) fn report_changes_in_config_file(
     config_file_path: PathBuf,
     config_dir: Option<&Path>,
+    search: yinz_runtime::ConfigSearch,
     to_server: SenderWithContext<ServerInstruction>,
 ) {
     let config_dir = config_dir.map(Path::to_path_buf);
     global_async_runtime::get_tokio_runtime().spawn(async move {
-        watch_config_file_changes(config_file_path, config_dir.as_deref(), move |new_config| {
-            let to_server = to_server.clone();
-            async move {
-                let _ = to_server.send(ServerInstruction::ConfigWrittenToDisk(new_config));
-            }
-        })
+        watch_config_file_changes(
+            config_file_path,
+            config_dir.as_deref(),
+            search,
+            move |new_config| {
+                let to_server = to_server.clone();
+                async move {
+                    let _ = to_server.send(ServerInstruction::ConfigWrittenToDisk(new_config));
+                }
+            },
+        )
         .await;
     });
 }
@@ -1209,13 +1229,19 @@ fn save_palette_theme(
     let fragment = theme_fragment(&current, name)?;
     let mut staged = configuration.clone();
     let (config, _) = staged
-        .reconfigure_runtime_config(&client, fragment.clone(), config_file_path, config_dir)
+        .reconfigure_runtime_config(
+            &client,
+            fragment.clone(),
+            config_file_path,
+            config_dir,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
         .context("validating theme configuration")?;
     let config = config.context("theme configuration is unavailable")?;
     let dir = yinz_runtime::home::get_config_overlay_dir(
         config_dir
             .map(Path::to_path_buf)
-            .or_else(yinz_runtime::home::find_default_config_dir),
+            .or_else(|| yinz_runtime::ConfigSearch::empty().find_default_config_dir()),
     )
     .context("no config directory to save the theme in")?;
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
@@ -1273,10 +1299,14 @@ fn write_managed_config_fragment(
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
     fragment: &str,
 ) -> Result<std::result::Result<ManagedConfigRevision, (Option<PathBuf>, String)>> {
-    let config_dir = with_session(session_data, |session| session.config_dir.clone())?.flatten();
+    let (config_dir, search) = with_session(session_data, |session| {
+        (session.config_dir.clone(), session.config_search())
+    })?
+    .context("session is unavailable")?;
+    let search = search?;
     Ok(write_fragment_in_config_dir(
         config_dir,
-        yinz_runtime::home::find_or_create_default_config_dir,
+        || search.find_or_create_default_config_dir(),
         fragment,
     ))
 }

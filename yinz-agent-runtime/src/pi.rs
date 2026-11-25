@@ -50,15 +50,19 @@ pub const PI_HOOK_EVENTS: &[&str] = &[
 /// substitution has to fail a test rather than write an extension pi cannot parse.
 pub const PI_EXTENSION_TEMPLATE: &str = include_str!("pi-extension.ts");
 
-pub fn pi_extension_path() -> PathBuf {
-    crate::home::xdg_data_dir()
+/// The generated extension's path under the platform's per-user data dir.
+pub fn pi_extension_path(xdg_data_dir: &Path) -> PathBuf {
+    xdg_data_dir
         .join("pi")
         .join(EXTENSION_ARGUMENT)
         .join(PI_EXTENSION_FILE)
 }
 
 /// Resolve only Yinz's injected argument. Remote agents use remotely installed hooks.
-pub fn prepare_command(command: &mut yinz_types::command::CommandToRun) -> Result<(), String> {
+pub fn prepare_command(
+    command: &mut yinz_types::command::CommandToRun,
+    env: &super::AgentEnvironment,
+) -> Result<(), String> {
     if command.target.is_remote() {
         strip_extension(&mut command.args);
     } else if command
@@ -66,12 +70,14 @@ pub fn prepare_command(command: &mut yinz_types::command::CommandToRun) -> Resul
         .windows(2)
         .any(|pair| pair == ["--extension", EXTENSION_ARGUMENT])
     {
-        let binary = crate::own_binary::server_binary()
+        let binary = env
+            .server_binary
+            .as_deref()
             .ok_or("cannot resolve Yinz binary for Pi reporting")?;
-        let path = ensure_pi_extension(binary).map_err(|error| {
+        let path = ensure_pi_extension(&env.xdg_data_dir, binary).map_err(|error| {
             format!(
                 "cannot create Pi reporting extension at {}: {error}",
-                pi_extension_path().display()
+                pi_extension_path(&env.xdg_data_dir).display()
             )
         })?;
         for index in 1..command.args.len() {
@@ -124,8 +130,8 @@ pub fn strip_extension(args: &mut Vec<String>) {
 /// half-written extension would be one that does not parse. Content rather than
 /// version-only comparison, so a version number forgotten in a bump still repairs
 /// itself. A failure rejects the spawn before Pi is started.
-pub fn ensure_pi_extension(yinz: &Path) -> std::io::Result<PathBuf> {
-    write_extension(&pi_extension_path(), yinz)
+pub fn ensure_pi_extension(xdg_data_dir: &Path, yinz: &Path) -> std::io::Result<PathBuf> {
+    write_extension(&pi_extension_path(xdg_data_dir), yinz)
 }
 
 fn write_extension(path: &Path, yinz: &Path) -> std::io::Result<PathBuf> {

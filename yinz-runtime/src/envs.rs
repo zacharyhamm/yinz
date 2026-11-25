@@ -10,7 +10,7 @@ pub fn get_yinz() -> Result<String> {
     Ok(var(YINZ_ENV_KEY)?)
 }
 
-pub const SESSION_NAME_ENV_KEY: &str = "YINZ_SESSION_NAME";
+pub use yinz_types::envs::SESSION_NAME_ENV_KEY;
 
 pub fn get_session_name() -> Result<SessionName> {
     Ok(SessionName::new(var(SESSION_NAME_ENV_KEY)?))
@@ -31,9 +31,9 @@ pub fn child_session_env(session_name: &SessionName) -> [(String, String); 2] {
 /// Read only to find that server's live update journal, which a hook installed without
 /// `--data-dir` could not otherwise locate. Never a general `--data-dir` default: a yinz
 /// started inside a pane would then silently share the outer session's database.
-pub const SESSION_DATA_DIR_ENV_KEY: &str = "YINZ_SESSION_DATA_DIR";
+pub use yinz_types::envs::SESSION_DATA_DIR_ENV_KEY;
 
-pub const SOCKET_DIR_ENV_KEY: &str = "YINZ_SOCKET_DIR";
+pub use yinz_types::envs::SOCKET_DIR_ENV_KEY;
 pub fn get_socket_dir() -> Result<String> {
     Ok(var(SOCKET_DIR_ENV_KEY)?)
 }

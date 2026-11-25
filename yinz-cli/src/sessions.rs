@@ -3,7 +3,7 @@ use humantime::format_duration;
 use std::{collections::HashMap, io, process, time::Duration};
 use suggest::Suggest;
 use yinz_ipc::probe::SessionProbe;
-use yinz_runtime::consts::YINZ_SOCK_DIR;
+use yinz_runtime::RuntimePaths;
 use yinz_session::sessions::*;
 use yinz_types::internal_ids::SessionName;
 /// What to tell a user who named a session whose server is not answering.
@@ -26,8 +26,8 @@ const SANDBOX_REMEDY: &str = "A sandbox, such as Codex's workspace-write, is pro
      Unix socket connections, or the socket belongs to another user. Spawn Codex with `yinz agent spawn --kind codex --allow-yinz`, or \
      give it full access.";
 /// Whether this process was refused a connection to any session socket.
-pub fn sessions_denied() -> bool {
-    get_sessions_with_status().is_ok_and(|sessions| {
+pub fn sessions_denied(paths: &RuntimePaths) -> bool {
+    get_sessions_with_status(paths).is_ok_and(|sessions| {
         sessions
             .iter()
             .any(|(_, _, status)| *status == SessionProbe::Denied)
@@ -35,11 +35,11 @@ pub fn sessions_denied() -> bool {
 }
 /// What to tell a user when no session answered: that there is none, or that a sandbox
 /// kept this process from reaching the ones there are.
-pub fn no_active_session_message() -> String {
-    if sessions_denied() {
+pub fn no_active_session_message(paths: &RuntimePaths) -> String {
+    if sessions_denied(paths) {
         format!(
             "Cannot connect to the Yinz sessions in {}: the connection was not permitted. {}",
-            YINZ_SOCK_DIR.display(),
+            paths.socket_dir().display(),
             SANDBOX_REMEDY
         )
     } else {
@@ -139,8 +139,8 @@ pub fn print_sessions_with_index(sessions: Vec<SessionName>, current: Option<&Se
         println!("{}: {}{}", i, session, suffix);
     }
 }
-pub fn get_active_session() -> ActiveSession {
-    match get_sessions() {
+pub fn get_active_session(paths: &RuntimePaths) -> ActiveSession {
+    match get_sessions(paths) {
         Ok(sessions) if sessions.is_empty() => ActiveSession::None,
         Ok(mut sessions) if sessions.len() == 1 => ActiveSession::One(sessions.pop().unwrap().0),
         Ok(_) => ActiveSession::Many,
@@ -179,11 +179,12 @@ fn kill_from_outside_remedy(name: &str) -> String {
 /// Every session `list-sessions` would show: the live sockets, plus the
 /// resurrectable sessions when `exited` is set.
 pub fn collect_sessions(
+    paths: &RuntimePaths,
     exited: bool,
 ) -> Result<Vec<(SessionName, Duration, SessionListing)>, io::ErrorKind> {
-    let live = get_sessions_with_status()?;
+    let live = get_sessions_with_status(paths)?;
     let resurrectable = if exited {
-        get_resurrectable_sessions()
+        get_resurrectable_sessions(paths)
     } else {
         Vec::new()
     };
@@ -218,13 +219,14 @@ pub fn merge_listings(
         .collect()
 }
 pub fn list_sessions(
+    paths: &RuntimePaths,
     no_formatting: bool,
     short: bool,
     reverse: bool,
     exited: bool,
     current: Option<&SessionName>,
 ) {
-    let exit_code = match collect_sessions(exited) {
+    let exit_code = match collect_sessions(paths, exited) {
         Ok(all_sessions) => {
             if all_sessions.is_empty() {
                 eprintln!("No active yinz sessions found.");
@@ -241,8 +243,8 @@ pub fn list_sessions(
     };
     process::exit(exit_code);
 }
-pub fn assert_session(name: &str) {
-    match session_status(&SessionName::new(name)) {
+pub fn assert_session(paths: &RuntimePaths, name: &str) {
+    match session_status(paths, &SessionName::new(name)) {
         Ok(SessionProbe::Alive) => return,
         // Attaching would connect and then wait forever for a reply that is
         // not coming; say so instead.
@@ -250,7 +252,7 @@ pub fn assert_session(name: &str) {
         Ok(SessionProbe::Denied) => eprintln!("{}", denied_session_message(name)),
         Ok(SessionProbe::Absent) => {
             println!("No session named {:?} found.", name);
-            if let Some(sugg) = get_sessions()
+            if let Some(sugg) = get_sessions(paths)
                 .unwrap()
                 .iter()
                 .map(|s| s.0.clone())
@@ -266,10 +268,12 @@ pub fn assert_session(name: &str) {
     };
     process::exit(1);
 }
-pub fn assert_dead_session(name: &str, force: bool) {
+pub fn assert_dead_session(paths: &RuntimePaths, name: &str, force: bool) {
     // An unresponsive server is still a running one: deleting under it needs
     // `--force` just like deleting under a healthy one.
-    match session_status(&SessionName::new(name)).map(|status| status != SessionProbe::Absent) {
+    match session_status(paths, &SessionName::new(name))
+        .map(|status| status != SessionProbe::Absent)
+    {
         Ok(exists) => {
             if exists && !force {
                 println!(
@@ -289,15 +293,15 @@ pub fn assert_dead_session(name: &str, force: bool) {
     };
     process::exit(1);
 }
-pub fn assert_session_ne(name: &str) {
+pub fn assert_session_ne(paths: &RuntimePaths, name: &str) {
     if let Err(e) = validate_session_name(name) {
         eprintln!("{}", e);
         process::exit(1);
     }
 
-    match session_status(&SessionName::new(name)) {
+    match session_status(paths, &SessionName::new(name)) {
         Ok(SessionProbe::Absent) => {
-            let resurrectable_sessions = get_resurrectable_session_names();
+            let resurrectable_sessions = get_resurrectable_session_names(paths);
             if resurrectable_sessions.iter().find(|s| s.as_str() == name).is_some() {
                 println!("Session with name {:?} already exists, but is dead. Use the attach command to resurrect it or, the delete-session command to kill it or specify a different name.", name);
             } else {
@@ -313,7 +317,7 @@ pub fn assert_session_ne(name: &str) {
     };
     process::exit(1);
 }
-pub fn session_listing_error_message(kind: io::ErrorKind) -> String {
+pub fn session_listing_error_message(paths: &RuntimePaths, kind: io::ErrorKind) -> String {
     format!(
         "Failed to list existing Yinz sessions in the socket directory:\n  {}\n\n\
          Reason: {}\n\n\
@@ -322,7 +326,7 @@ pub fn session_listing_error_message(kind: io::ErrorKind) -> String {
          points to a directory you do not own.\n\
          To fix this, set a readable and writable socket directory, eg.:\n  \
          YINZ_SOCKET_DIR=/tmp/yinz-$USER yinz",
-        YINZ_SOCK_DIR.display(),
+        paths.socket_dir().display(),
         io::Error::from(kind)
     )
 }
@@ -346,8 +350,8 @@ pub enum SessionListing {
 }
 const DENIED_LISTING: &str =
     "(UNREACHABLE - connecting is not permitted; a sandbox may block Unix sockets)";
-pub fn delete_session(name: &str, force: bool) {
-    if let Err(e) = yinz_session::sessions::delete_session(&SessionName::new(name), force) {
+pub fn delete_session(paths: &RuntimePaths, name: &str, force: bool) {
+    if let Err(e) = yinz_session::sessions::delete_session(paths, &SessionName::new(name), force) {
         if e.kind() == std::io::ErrorKind::NotFound {
             eprintln!("Session: {:?} not found.", name);
             process::exit(2);
@@ -359,11 +363,11 @@ pub fn delete_session(name: &str, force: bool) {
         println!("Session: {:?} successfully deleted.", name);
     }
 }
-pub fn generate_unique_session_name() -> Option<SessionName> {
-    match yinz_session::sessions::generate_unique_session_name() {
+pub fn generate_unique_session_name(paths: &RuntimePaths) -> Option<SessionName> {
+    match yinz_session::sessions::generate_unique_session_name(paths) {
         Ok(name) => name,
         Err(kind) => {
-            eprintln!("{}", session_listing_error_message(kind));
+            eprintln!("{}", session_listing_error_message(paths, kind));
             None
         },
     }

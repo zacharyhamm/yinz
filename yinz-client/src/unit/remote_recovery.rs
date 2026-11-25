@@ -83,13 +83,19 @@ fn recovery_waits_for_the_current_routers_drain_marker_before_disconnect() {
         .control
         .lost(1, "Host key verification failed".into());
     let now = Instant::now();
-    assert!(recovery.poll(&os, "work", now).unwrap().is_none());
+    assert!(recovery
+        .poll(&os, &crate::test_support::test_paths(), "work", now)
+        .unwrap()
+        .is_none());
     assert!(recovery.next_retry.is_none());
     recovery.control.reader_drained(0);
-    assert!(recovery.poll(&os, "work", now).unwrap().is_none());
+    assert!(recovery
+        .poll(&os, &crate::test_support::test_paths(), "work", now)
+        .unwrap()
+        .is_none());
     recovery.control.reader_drained(1);
     assert!(recovery
-        .poll(&os, "work", now)
+        .poll(&os, &crate::test_support::test_paths(), "work", now)
         .err()
         .unwrap()
         .to_string()
@@ -291,6 +297,7 @@ esac
         let (done, result) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             done.send(session_switch::prepare_recovery(
+                &crate::test_support::test_paths(),
                 "host".into(),
                 "work".into(),
                 Default::default(),
@@ -420,8 +427,13 @@ fn queued_stale_frames_and_session_switches_do_not_affect_the_replacement() {
     nested.stop();
     let args = Default::default();
     let mut config = Default::default();
-    let mut sessions =
-        session_switch::Sessions::new(Some("host".into()), "work".into(), &args, &mut config);
+    let mut sessions = session_switch::Sessions::new(
+        crate::test_support::test_paths(),
+        Some("host".into()),
+        "work".into(),
+        &args,
+        &mut config,
+    );
     let signal_quit_supported = Arc::new(AtomicBool::new(true));
     let outcome = ClientLoop {
         signal_quit_supported: signal_quit_supported.clone(),
@@ -516,7 +528,10 @@ fn recovery_status_counts_down_the_connection_attempt_deadline_to_zero() {
     });
     for elapsed in 0..=30 {
         let now = start + Duration::from_secs(elapsed);
-        assert!(recovery.poll(&os, "work", now).unwrap().is_none());
+        assert!(recovery
+            .poll(&os, &crate::test_support::test_paths(), "work", now)
+            .unwrap()
+            .is_none());
         let before = os.stdout_bytes().len();
         recovery.paint_status(&os, "work", now).unwrap();
         let output = String::from_utf8(os.stdout_bytes()[before..].to_vec()).unwrap();
@@ -752,7 +767,10 @@ fn recovery_status_uses_current_terminal_geometry_and_permanent_failures_do_not_
     assert!(output.contains("Ctrl-C to cancel"));
     recovery.control.state.lock().unwrap().failure = Some("Host key verification failed".into());
     recovery.control.reader_drained(0);
-    let error = recovery.poll(&os, "renamed", now).err().unwrap();
+    let error = recovery
+        .poll(&os, &crate::test_support::test_paths(), "renamed", now)
+        .err()
+        .unwrap();
     assert!(error.to_string().contains("Host key verification failed"));
     assert!(recovery.attempt.is_none());
 }

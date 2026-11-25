@@ -56,6 +56,7 @@ fn reports_are_accepted_while_consumers_are_paused_and_rejected_for_closed_queue
     let shutdown = Shutdown::default();
     let (tx, rx) = yinz_runtime::channels::unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_context()),
         to_screen: Some(shutdown.sender(tx)),
         ..Default::default()
     };
@@ -111,6 +112,7 @@ fn a_sealed_source_asks_the_reporter_to_retry_without_queueing() {
     use yinz_types::agent::report::{AgentReport, AgentReportState};
     let (tx, rx) = yinz_runtime::channels::unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_context()),
         to_screen: Some(yinz_runtime::channels::SenderWithContext::new(tx)),
         ..Default::default()
     };
@@ -265,6 +267,7 @@ fn paused_session() -> (SessionMetaData, PausedThreads) {
             session_ownership: None,
             session_update_quiesced: Default::default(),
             agent_reports_sealed: Default::default(),
+            context: Some(crate::test_context()),
             should_silently_fail: true,
         },
         data_access: std::sync::Arc::new(yinz_storage::data_access::DataAccess::sqlite(

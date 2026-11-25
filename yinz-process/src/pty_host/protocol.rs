@@ -7,14 +7,14 @@
 //! loop for every protocol tweak.
 
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use yinz_types::internal_ids::SessionName;
 use yinz_types::internal_ids::{ProcessId, SupervisorId};
 use yinz_types::units::UnixSeconds;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use yinz_runtime::errors::prelude::*;
-use {yinz_runtime::consts::YINZ_SOCK_DIR, yinz_types::input::command::RunCommand};
+use yinz_types::input::command::RunCommand;
 
 /// Bumped whenever the message set changes incompatibly. A supervisor outlives
 /// the server that spawned it, so a later yinz may well find itself talking to
@@ -335,16 +335,17 @@ pub fn decode_buffered(encoded: &str) -> Result<Vec<u8>> {
 
 // --- socket layout ---
 
-pub fn socket_dir() -> PathBuf {
-    YINZ_SOCK_DIR.join("pty")
+/// Supervisor sockets under `sockets`, the local socket dir (`RuntimePaths::socket_dir`).
+pub fn socket_dir(sockets: &Path) -> PathBuf {
+    sockets.join("pty")
 }
 
-pub fn socket_path(host_id: &SupervisorId) -> PathBuf {
-    socket_dir().join(format!("{host_id}.sock"))
+pub fn socket_path(sockets: &Path, host_id: &SupervisorId) -> PathBuf {
+    socket_dir(sockets).join(format!("{host_id}.sock"))
 }
 
-pub fn metadata_path(host_id: &SupervisorId) -> PathBuf {
-    socket_dir().join(format!("{host_id}.json"))
+pub fn metadata_path(sockets: &Path, host_id: &SupervisorId) -> PathBuf {
+    socket_dir(sockets).join(format!("{host_id}.json"))
 }
 
 /// OpenSSH's `mux.c` binds `ControlMaster` at `<ControlPath>.<random>` before renaming
@@ -354,7 +355,7 @@ pub fn metadata_path(host_id: &SupervisorId) -> PathBuf {
 pub const SSH_CONTROL_PATH_RENAME_MARGIN: usize = 20;
 
 /// A `sockaddr_un.sun_path` is 104 bytes on macOS and 108 elsewhere. The default
-/// `YINZ_SOCK_DIR` normally leaves room, but a long home or explicitly configured
+/// socket dir normally leaves room, but a long home or explicitly configured
 /// directory can overflow it, so check before binding rather than failing inside `bind`.
 ///
 /// `margin` reserves extra bytes beyond `path` itself — for a `ControlPath`, ssh binds

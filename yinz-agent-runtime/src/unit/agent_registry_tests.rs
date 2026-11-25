@@ -6,7 +6,8 @@ use std::time::{Duration, UNIX_EPOCH};
 #[test]
 fn a_probe_in_progress_does_not_make_a_dead_lease_look_held() {
     let root = tempfile::tempdir().unwrap();
-    let registration = Registration::new(root.path(), "dead-", HashMap::new()).unwrap();
+    let registration =
+        Registration::new(root.path(), "dead-", HashMap::new(), &sockets(), secure).unwrap();
     registration._lease.unlock().unwrap();
     // Another hook's probe of the same dead lease, caught while it holds its lock.
     let concurrent_probe = File::open(registration.dir.path().join("lease")).unwrap();
@@ -25,8 +26,10 @@ fn lookup_uses_the_latest_live_binding_and_ignores_invalid_entries() {
             .unwrap()
             .is_none()
     );
-    let first = Registration::new(root.path(), "first-", HashMap::new()).unwrap();
-    let second = Registration::new(root.path(), "second-", HashMap::new()).unwrap();
+    let first =
+        Registration::new(root.path(), "first-", HashMap::new(), &sockets(), secure).unwrap();
+    let second =
+        Registration::new(root.path(), "second-", HashMap::new(), &sockets(), secure).unwrap();
     for (registration, number) in [(&first, 1), (&second, 2)] {
         let path = registration.dir.path().join("binding.json");
         write_json(&path, &json!({"session": "selected", "number": number})).unwrap();
@@ -64,7 +67,8 @@ fn lookup_uses_the_latest_live_binding_and_ignores_invalid_entries() {
 #[test]
 fn leases_reject_symlinks_and_atomic_publication_keeps_the_old_binding_on_error() {
     let root = tempfile::tempdir().unwrap();
-    let registration = Registration::new(root.path(), "live-", HashMap::new()).unwrap();
+    let registration =
+        Registration::new(root.path(), "live-", HashMap::new(), &sockets(), secure).unwrap();
     assert_eq!(
         std::fs::metadata(root.path()).unwrap().permissions().mode() & 0o777,
         0o700
@@ -86,4 +90,16 @@ fn leases_reject_symlinks_and_atomic_publication_keeps_the_old_binding_on_error(
         .unwrap()
         .unwrap();
     assert_eq!(value, json!({"session": "original"}));
+}
+
+fn sockets() -> std::path::PathBuf {
+    std::path::PathBuf::from("/run/yinz-test/cv1")
+}
+
+/// Create the registry dir private to this user, as an installation's secure-dir helper does.
+fn secure(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path).context("create registry dir")?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .context("protect registry dir")
 }

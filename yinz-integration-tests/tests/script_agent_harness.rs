@@ -94,8 +94,15 @@ fn a_scheme_harness_spawns_an_agent_waits_on_it_prompts_it_and_sees_it_exit() {
         .join("scheme-agent-harness");
     fs::create_dir_all(&config_dir).unwrap();
     let plugin_dir = config_dir.join("plugins");
-    yinz_server::plugin_authoring::write(&plugin_dir, "harness", HARNESS, false, true)
-        .expect("the harness is written");
+    yinz_server::plugin_authoring::write(
+        &plugin_dir,
+        "harness",
+        HARNESS,
+        false,
+        true,
+        yinz_integration_tests::test_env::paths().cache_dir(),
+    )
+    .expect("the harness is written");
 
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config_dir(config_dir.clone())

@@ -65,8 +65,8 @@ use yinz_types::envs::EnvironmentVariables;
 use yinz_types::keys::{KeyModifier, KeyWithModifier};
 use {
     yinz_config::config::Config, yinz_ipc::ipc::ClientToServerMsg, yinz_ipc::ipc::ExitReason,
-    yinz_ipc::ipc::ServerToClientMsg, yinz_runtime::consts::YINZ_SOCK_DIR,
-    yinz_types::data::ClientId, yinz_types::data::LayoutInfo, yinz_types::data::SessionConnection,
+    yinz_ipc::ipc::ServerToClientMsg, yinz_runtime::RuntimePaths, yinz_types::data::ClientId,
+    yinz_types::data::LayoutInfo, yinz_types::data::SessionConnection,
     yinz_types::input::options::Options,
 };
 
@@ -307,13 +307,14 @@ fn prepare_socket_dir(sock_dir: &Path) -> std::result::Result<(), String> {
 /// client that connects to a session by name goes through here, so a socket directory that
 /// cannot be used produces the same message from `yinz action` as from `yinz attach`.
 pub(crate) fn ipc_pipe_for_session(
+    paths: &RuntimePaths,
     session_name: &SessionName,
     teardown: Option<ClientTeardown>,
 ) -> PathBuf {
-    if let Err(message) = prepare_socket_dir(&YINZ_SOCK_DIR) {
+    if let Err(message) = prepare_socket_dir(paths.socket_dir()) {
         ClientTeardown::exit_after_startup_error(teardown, message);
     }
-    let ipc_pipe = YINZ_SOCK_DIR.join(session_name);
+    let ipc_pipe = paths.socket_dir().join(session_name);
     check_ipc_pipe_length(&ipc_pipe, teardown);
     ipc_pipe
 }
@@ -482,7 +483,9 @@ impl InputInstruction {
 
 /// Retains an optional startup cancellation guard until client signal handling takes over.
 #[allow(clippy::too_many_arguments)]
+/// `paths` are this process's resolved paths: the socket dir, config search and log file.
 pub fn start_client(
+    paths: Arc<RuntimePaths>,
     os_input: Box<dyn ClientOsApi>,
     mut cli_args: CliArgs,
     config: Config,          // saved to disk (or default?)
@@ -509,7 +512,7 @@ pub fn start_client(
             options: config_options.clone(),
         })
     } else {
-        session_switch::LocalConfig::load(&cli_args)
+        session_switch::LocalConfig::load(&cli_args, &paths)
     };
     let mut local_config = match local_config {
         Ok(config) => config,
@@ -535,6 +538,7 @@ pub fn start_client(
             _ => None,
         };
         let mut outcome = run_client(
+            paths.clone(),
             os_input.clone(),
             cli_args.clone(),
             if coordinated {
@@ -567,14 +571,18 @@ pub fn start_client(
                         "Client replacement failed; reconnecting the existing client: {error:#}"
                     );
                     eprintln!("Client replacement failed; reconnecting this client. Restart it manually when convenient: {error:#}");
-                    outcome.exit_status =
-                        match update::run_resume_with_os(restart.resume, false, os_input.clone()) {
-                            Ok(status) => status,
-                            Err(error) => {
-                                outcome.exit_msg = format!("{error:#}");
-                                1
-                            },
-                        };
+                    outcome.exit_status = match update::run_resume_with_os(
+                        paths.clone(),
+                        restart.resume,
+                        false,
+                        os_input.clone(),
+                    ) {
+                        Ok(status) => status,
+                        Err(error) => {
+                            outcome.exit_msg = format!("{error:#}");
+                            1
+                        },
+                    };
                     return outcome;
                 },
             }
@@ -618,9 +626,10 @@ pub fn start_client(
         cli_args.update_source_client = None;
         reconnect = true;
         if remote_host.is_none() {
-            local_config.reload(&cli_args);
+            local_config.reload(&cli_args, &paths);
         }
         match session_switch::legacy_reconnect(
+            &paths,
             target,
             remote_host,
             &local_config.options,
@@ -637,6 +646,7 @@ pub fn start_client(
 }
 
 fn run_client(
+    paths: Arc<RuntimePaths>,
     mut os_input: Box<dyn ClientOsApi>,
     cli_args: CliArgs,
     config: Config,          // saved to disk (or default?)
@@ -667,7 +677,7 @@ fn run_client(
     };
     log::info!("startup trace: client session={own_session_name:?} kind={kind} detached={start_detached_and_exit} reconnect={is_a_reconnect}");
     if start_detached_and_exit {
-        start_server_detached(os_input, cli_args, config, config_options, info);
+        start_server_detached(&paths, os_input, cli_args, config, config_options, info);
         return ClientOutcome {
             exit_msg: String::new(),
             exit_status: 0,
@@ -746,6 +756,7 @@ fn run_client(
     log::info!("startup trace: terminal rows={} cols={} kitty_keyboard={} kitty_graphics={support_kitty_graphics_protocol}", full_screen_ws.rows, full_screen_ws.cols, !explicitly_disable_kitty_keyboard_protocol);
 
     let startup = crate::startup::StartupContext::attached(
+        &paths,
         &cli_args,
         &config_options,
         &config.env,
@@ -854,13 +865,14 @@ fn run_client(
         std::panic::set_hook({
             use yinz_runtime::errors::handle_panic;
             let send_client_instructions = send_client_instructions.clone();
+            let log_file = paths.log_file().to_path_buf();
             let os_input = os_input.clone();
             Box::new(move |info| {
                 // A paused host terminal must not keep a panicking client from tearing down.
                 crate::terminal_escapes::abandon_stalled_output();
                 os_input.disable_mouse().non_fatal();
                 if let Ok(()) = os_input.unset_raw_mode() {
-                    handle_panic(info, Some(&send_client_instructions));
+                    handle_panic(info, Some(&send_client_instructions), &log_file);
                 }
             })
         });
@@ -1078,6 +1090,7 @@ fn run_client(
         workers_started.elapsed().as_micros()
     );
     let mut sessions = session_switch::Sessions::new(
+        paths.clone(),
         remote_host.clone(),
         own_session_name.into_string(),
         &cli_args,
@@ -1196,6 +1209,7 @@ fn run_client(
 }
 
 pub fn start_server_detached(
+    paths: &RuntimePaths,
     mut os_input: Box<dyn ClientOsApi>,
     cli_args: CliArgs,
     config: Config,
@@ -1215,7 +1229,8 @@ pub fn start_server_detached(
         std::process::exit(1);
     }
 
-    let startup = crate::startup::StartupContext::detached(&cli_args, &config_options, &config.env);
+    let startup =
+        crate::startup::StartupContext::detached(paths, &cli_args, &config_options, &config.env);
     let (first_msg, ipc_pipe) = startup_stage("client.first_message", || {
         startup.first_message(&mut os_input, info, Default::default())
     });

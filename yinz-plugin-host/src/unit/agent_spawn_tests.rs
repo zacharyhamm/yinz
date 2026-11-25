@@ -82,6 +82,7 @@ fn checkout_hooks_receive_current_session_for_plugin_and_agent_launches() {
     .unwrap();
     state.set("agent-renamed".into());
     super::agent_launch::prepare_agent(
+        &crate::test_env::test_paths(),
         &AgentSpawnSpec {
             command: Some("/usr/bin/true".into()),
             branch: Some("agent-branch".into()),
@@ -106,6 +107,7 @@ fn agent_spawn_registration_failure_retains_created_pane_and_checkout() {
     let (tx, rx) = channels::unbounded();
     drop(rx);
     let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_screen: Some(yinz_runtime::channels::SenderWithContext::new(tx)),
         ..Default::default()
     };

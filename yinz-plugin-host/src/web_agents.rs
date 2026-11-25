@@ -145,6 +145,14 @@ fn error(code: &'static str, message: impl Into<String>) -> Error {
         message: message.into(),
     }
 }
+/// The session's socket dir, or the error a web request reports without one.
+fn socket_dir(senders: &ThreadSenders) -> Result<std::path::PathBuf> {
+    senders
+        .context()
+        .map(|context| context.paths.socket_dir().to_path_buf())
+        .map_err(|e| error("unavailable", format!("{e:#}")))
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     error("invalid", message)
 }
@@ -498,7 +506,12 @@ fn target(senders: &ThreadSenders, agent: &WebAgentRef) -> Result<WebLiveAgent> 
         .ok_or_else(|| error("target_changed", "Agent disappeared or changed identity"))
 }
 
-fn verify_peer_focus(live: &WebLiveAgent, agent: &WebAgentRef, deadline: Instant) -> Result<()> {
+fn verify_peer_focus(
+    sockets: &std::path::Path,
+    live: &WebLiveAgent,
+    agent: &WebAgentRef,
+    deadline: Instant,
+) -> Result<()> {
     let unavailable = || {
         error(
             "unavailable",
@@ -522,8 +535,9 @@ fn verify_peer_focus(live: &WebLiveAgent, agent: &WebAgentRef, deadline: Instant
         expected_session_id: agent.session_id.clone(),
         action: WebAgentAction::VerifyFocus,
     };
-    let response = palette_agents::control_peer(&live.tab_group_session, request, deadline)
-        .map_err(|_| unavailable())?;
+    let response =
+        palette_agents::control_peer(sockets, &live.tab_group_session, request, deadline)
+            .map_err(|_| unavailable())?;
     match response.outcome {
         AgentOutcome::Ok if Instant::now() < deadline => Ok(()),
         AgentOutcome::TargetChanged => Err(error(
@@ -565,6 +579,7 @@ fn control(
         };
         // Only a session obtained from this fresh snapshot can become a route.
         palette_agents::control_peer(
+            &socket_dir(senders)?,
             &live.tab_group_session,
             request,
             Instant::now() + Duration::from_secs(32),
@@ -783,7 +798,7 @@ fn launch(
         agent_launch::{prepare_agent_with_plan, OpeningPromptPolicy},
         launch_transaction::LaunchPreflight,
     };
-    use yinz_runtime::agent::launch::OfferedProvider;
+    use yinz_agent_runtime::launch::OfferedProvider;
     use yinz_types::agent::{
         control::AgentPlacement,
         launch::{LaunchOutcome, LaunchRequest},
@@ -825,6 +840,7 @@ fn launch(
             let (placeholder, _) = provider.plan(spec)?;
             let (_, cwd) = resolve()?;
             let original = CheckoutIdentity::open(&cwd)?;
+            let paths = agent_control::session_paths(senders)?;
             Ok(LaunchPreflight {
                 placeholder: Some(placeholder),
                 prepare: Some(Box::new(move |spec| {
@@ -834,6 +850,7 @@ fn launch(
                     spec.env
                         .insert(yinz_types::agent::AGENT_PANE_ENV.into(), "1".into());
                     prepare_agent_with_plan(
+                        &paths,
                         spec,
                         cwd,
                         None,
@@ -1004,7 +1021,7 @@ fn execute(
                 Vec::new()
             };
             Ok(
-                json!({"server_instance":yinz_bus::agent_launch::server_instance(),"providers":yinz_runtime::agent::launch::offered(), "projects":registry.keys().collect::<Vec<_>>(), "worktrees":checkouts}),
+                json!({"server_instance":yinz_bus::agent_launch::server_instance(),"providers":yinz_agent_runtime::launch::offered(), "projects":registry.keys().collect::<Vec<_>>(), "worktrees":checkouts}),
             )
         },
         Operation::Launch {
@@ -1155,7 +1172,7 @@ fn execute(
             let live = target(senders, &agent)?;
             let deadline = Instant::now() + Duration::from_secs(5);
             if !live.current_session {
-                verify_peer_focus(&live, &agent, deadline)?;
+                verify_peer_focus(&socket_dir(senders)?, &live, &agent, deadline)?;
             }
             let (reply, rx) = crossbeam::channel::bounded(1);
             senders

@@ -141,12 +141,12 @@ fn resume_rejects_symlinks_and_group_readable_files_before_consuming_them() {
     let real = directory.path().join("contents");
     std::fs::write(&real, "{}").unwrap();
     symlink(&real, &path).unwrap();
-    assert!(resume_client(&path).is_err());
+    assert!(resume_client(crate::test_support::test_paths(), &path).is_err());
     assert!(path.is_symlink());
     std::fs::remove_file(&path).unwrap();
     std::fs::write(&path, "{}").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-    assert!(resume_client(&path)
+    assert!(resume_client(crate::test_support::test_paths(), &path)
         .unwrap_err()
         .to_string()
         .contains("private"));
@@ -299,8 +299,13 @@ fn replacement_readiness_requires_advertised_server_protocol_and_is_sent_once() 
         ..Default::default()
     };
     let mut config = crate::session_switch::LocalConfig::default();
-    let mut sessions =
-        crate::session_switch::Sessions::new(None, "session".into(), &args, &mut config);
+    let mut sessions = crate::session_switch::Sessions::new(
+        crate::test_support::test_paths(),
+        None,
+        "session".into(),
+        &args,
+        &mut config,
+    );
     let os = crate::test_support::FakeClientOsApi::new();
     let ready = Request {
         token: "ready".into(),

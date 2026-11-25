@@ -12,26 +12,43 @@ use yinz_types::agent::control::{
 };
 use yinz_types::agent::AgentSpawnSpec;
 
-pub(crate) fn run(mut command: Agent, opts: &CliArgs) -> Result<i32> {
+pub(crate) fn run(
+    paths: &yinz_runtime::RuntimePaths,
+    mut command: Agent,
+    opts: &CliArgs,
+) -> Result<i32> {
     match &command {
-        Agent::Claude { command, args } => return launch_with_theme("claude", command, args),
-        Agent::CodexUntracked { command, args } => {
-            return launch_with_theme("codex", command, args)
+        Agent::Claude { command, args } => {
+            return launch_with_theme(paths, "claude", command, args)
         },
-        Agent::Codex { command, args } => return yinz_codex::launch(command, args),
-        Agent::Muse { command, args } => return yinz_muse::launch(command, args),
+        Agent::CodexUntracked { command, args } => {
+            return launch_with_theme(paths, "codex", command, args)
+        },
+        Agent::Codex { command, args } => {
+            return yinz_codex::launch(command, args, &paths.agent_environment())
+        },
+        Agent::Muse { command, args } => {
+            return yinz_muse::launch(command, args, &paths.agent_environment())
+        },
         Agent::CodexReport => {
-            yinz_codex::report(&std::env::current_exe().context("find this yinz binary")?)?;
+            yinz_codex::report(
+                &std::env::current_exe().context("find this yinz binary")?,
+                &paths.agent_environment(),
+            )?;
             return Ok(0);
         },
         Agent::MuseReport => {
-            yinz_muse::report(&std::env::current_exe().context("find this yinz binary")?)?;
+            yinz_muse::report(
+                &std::env::current_exe().context("find this yinz binary")?,
+                &paths.agent_environment(),
+            )?;
             return Ok(0);
         },
         _ => {},
     }
     if let Agent::Watch { filters, json } = command {
         crate::commands::stream_session_events(
+            paths,
             yinz_cli::args::EventsCli {
                 event_type: vec!["agent_lifecycle".into()],
                 filters,
@@ -44,7 +61,7 @@ pub(crate) fn run(mut command: Agent, opts: &CliArgs) -> Result<i32> {
     }
     let json = command.json();
     let submission_id = submission_id(&mut command);
-    match run_inner(command, opts) {
+    match run_inner(paths, command, opts) {
         Ok(code) => Ok(code),
         Err(error) if json => {
             let (outcome, error) = match error.downcast::<RequestFailed>() {
@@ -112,16 +129,16 @@ impl std::fmt::Display for RequestFailed {
 
 impl std::error::Error for RequestFailed {}
 
-fn run_inner(command: Agent, opts: &CliArgs) -> Result<i32> {
+fn run_inner(paths: &yinz_runtime::RuntimePaths, command: Agent, opts: &CliArgs) -> Result<i32> {
     let (explicit, caller) =
-        crate::remote_commands::pane_target(opts.session.clone().map(Into::into))?;
+        crate::remote_commands::pane_target(paths, opts.session.clone().map(Into::into))?;
     let explicit = explicit.map(|session| session.into_string());
     let session = match explicit {
         Some(session) => session,
-        None => crate::commands::resolve_session(yinz_cli::sessions::get_active_session())
+        None => crate::commands::resolve_session(yinz_cli::sessions::get_active_session(paths))
             .map_err(|error| {
-                if yinz_cli::sessions::sessions_denied() {
-                    anyhow!(yinz_cli::sessions::no_active_session_message())
+                if yinz_cli::sessions::sessions_denied(paths) {
+                    anyhow!(yinz_cli::sessions::no_active_session_message(paths))
                 } else {
                     error
                 }
@@ -136,7 +153,7 @@ fn run_inner(command: Agent, opts: &CliArgs) -> Result<i32> {
     {
         let send = |op: &str, args: serde_json::Value| -> Result<serde_json::Value> {
             let reply = yinz_client::store_client::request(
-                &crate::remote_commands::target(&session.clone().into()),
+                &crate::remote_commands::target(paths, &session.clone().into()),
                 yinz_cli::projects::pipe_action(
                     "agent_action",
                     serde_json::json!({"op":op,"args":args,"structured_reply":true}),
@@ -160,9 +177,9 @@ fn run_inner(command: Agent, opts: &CliArgs) -> Result<i32> {
         let cwd = run["cwd"]
             .as_str()
             .context("recorded working directory missing")?;
-        let path = yinz_runtime::agent::history::transcript(cwd, provider_session)
+        let path = yinz_agent_runtime::history::transcript(cwd, provider_session)
             .context("local Claude transcript unavailable")?;
-        let recovered = yinz_runtime::agent::history::recover(&path, provider_session, None);
+        let recovered = yinz_agent_runtime::history::recover(&path, provider_session, None);
         let reply = send(
             "agent_history_repair",
             serde_json::json!({"run_id":run_id,"apply":apply,
@@ -181,7 +198,7 @@ fn run_inner(command: Agent, opts: &CliArgs) -> Result<i32> {
     };
     if let Some(action) = action {
         let reply = yinz_client::store_client::request(
-            &crate::remote_commands::target(&session.into()),
+            &crate::remote_commands::target(paths, &session.into()),
             action,
             caller,
         )
@@ -192,8 +209,8 @@ fn run_inner(command: Agent, opts: &CliArgs) -> Result<i32> {
         return Ok(0);
     }
     let (request, json, timeout) = request(command, &mut std::io::stdin())?;
-    let response =
-        exchange(&session, request, timeout).map_err(|error| anyhow!(RequestFailed(error)))?;
+    let response = exchange(paths, &session, request, timeout)
+        .map_err(|error| anyhow!(RequestFailed(error)))?;
     print_response(&response, json, &mut std::io::stdout().lock())?;
     Ok(
         if matches!(
@@ -708,12 +725,17 @@ fn read_prompt(text: Option<String>, file: Option<&Path>, stdin: &mut impl Read)
 /// Codex's Linux sandbox blocks `connect()` on every socket, the session's included, unless
 /// the sandbox has network access. Neither writable roots nor a Unix socket allowlist lifts it.
 fn allow_sandboxed_yinz(spec: &mut AgentSpawnSpec) -> Result<()> {
-    yinz_runtime::agent::launch::allow_sandboxed_yinz(spec).map_err(anyhow::Error::msg)
+    yinz_agent_runtime::launch::allow_sandboxed_yinz(spec).map_err(anyhow::Error::msg)
 }
 
-fn exchange(session: &str, request: AgentRequest, timeout: Duration) -> Result<AgentResponse> {
+fn exchange(
+    paths: &yinz_runtime::RuntimePaths,
+    session: &str,
+    request: AgentRequest,
+    timeout: Duration,
+) -> Result<AgentResponse> {
     let socket = match yinz_ipc::consts::ipc_connect(
-        &crate::remote_commands::target(&session.into()).socket,
+        &crate::remote_commands::target(paths, &session.into()).socket,
     ) {
         Ok(socket) => socket,
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -1135,6 +1157,11 @@ fn write_response(response: &AgentResponse, json: bool, out: &mut impl Write) ->
 #[path = "unit/agent.rs"]
 mod tests;
 
-fn launch_with_theme(kind: &str, program: &Path, args: &[String]) -> Result<i32> {
-    yinz_process::agent_theme::launch(kind, program, args)
+fn launch_with_theme(
+    paths: &yinz_runtime::RuntimePaths,
+    kind: &str,
+    program: &Path,
+    args: &[String],
+) -> Result<i32> {
+    yinz_process::agent_theme::launch(kind, program, args, paths.socket_dir())
 }

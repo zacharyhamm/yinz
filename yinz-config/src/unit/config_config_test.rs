@@ -16,11 +16,23 @@ use {yinz_types::input::options::Clipboard, yinz_types::input::options::OnForceC
 
 #[test]
 fn explicit_config_must_exist() {
-    assert!(Config::load(Some(Path::new("nonexistent.yaml")), None, false).is_err());
+    assert!(Config::load(
+        Some(Path::new("nonexistent.yaml")),
+        None,
+        false,
+        &yinz_runtime::ConfigSearch::empty()
+    )
+    .is_err());
 }
 #[test]
 fn clean_skips_an_explicit_missing_config() {
-    assert!(Config::load(Some(Path::new("nonexistent.yaml")), None, true).is_ok());
+    assert!(Config::load(
+        Some(Path::new("nonexistent.yaml")),
+        None,
+        true,
+        &yinz_runtime::ConfigSearch::empty()
+    )
+    .is_ok());
 }
 #[test]
 fn discovery_rejects_an_invalid_config() {
@@ -29,14 +41,26 @@ fn discovery_rejects_an_invalid_config() {
         .unwrap()
         .write_all(b"keybinds: invalid\n")
         .unwrap();
-    assert!(Config::load(None, Some(tmp.path()), false).is_err());
+    assert!(Config::load(
+        None,
+        Some(tmp.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty()
+    )
+    .is_err());
 }
 #[test]
 fn empty_and_missing_config_directories_use_defaults() {
     let tmp = tempdir().unwrap();
     for dir in [tmp.path().to_path_buf(), tmp.path().join("missing")] {
         assert_eq!(
-            Config::load(None, Some(&dir), false).unwrap(),
+            Config::load(
+                None,
+                Some(&dir),
+                false,
+                &yinz_runtime::ConfigSearch::empty()
+            )
+            .unwrap(),
             Config::from_default_assets().unwrap()
         );
     }

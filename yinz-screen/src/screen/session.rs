@@ -15,7 +15,6 @@ use crate::ServerInstruction;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use yinz_ipc::ipc::ServerToClientMsg;
-use yinz_runtime::consts::YINZ_SOCK_DIR;
 use yinz_types::data::SessionInfo;
 use yinz_types::pane_size::Size;
 use yinz_types::style::ThemeHue;
@@ -36,6 +35,8 @@ impl Screen {
         if name == self.core.session_name {
             return Ok(());
         }
+        let context = self.core.bus.senders.context()?.clone();
+        let sockets = context.paths.socket_dir();
         let ownership = self
             .core
             .bus
@@ -50,7 +51,7 @@ impl Screen {
             let transaction = || -> Result<()> {
                 if !has_ownership
                     && (self.core.peer_sessions_cache.contains_key(&name)
-                        || YINZ_SOCK_DIR
+                        || sockets
                             .join(&name)
                             .try_exists()
                             .context("check destination socket")?)
@@ -58,7 +59,9 @@ impl Screen {
                     return Err(anyhow!("A session by this name already exists."));
                 }
                 if self.core.resurrectable_sessions_cache.contains_key(&name)
-                    || yinz_runtime::consts::session_info_folder_for_session(&name)
+                    || context
+                        .paths
+                        .session_info_folder(&name)
                         .try_exists()
                         .context("check destination session cache")?
                 {
@@ -76,20 +79,19 @@ impl Screen {
                     .session_checkpoint
                     .rename(&old_session_name, &name)
                     .and_then(|()| {
-                        std::fs::rename(
-                            YINZ_SOCK_DIR.join(&old_session_name),
-                            YINZ_SOCK_DIR.join(&name),
-                        )
-                        .context("rename IPC socket")
-                        .inspect_err(|_| {
-                            self.core
-                                .bus
-                                .senders
-                                .session_checkpoint
-                                .rename(&name, &old_session_name)
-                                .context("restore session checkpoint after socket rename failed")
-                                .non_fatal();
-                        })
+                        std::fs::rename(sockets.join(&old_session_name), sockets.join(&name))
+                            .context("rename IPC socket")
+                            .inspect_err(|_| {
+                                self.core
+                                    .bus
+                                    .senders
+                                    .session_checkpoint
+                                    .rename(&name, &old_session_name)
+                                    .context(
+                                        "restore session checkpoint after socket rename failed",
+                                    )
+                                    .non_fatal();
+                            })
                     });
                 if relabel_supervisors
                     && result.is_err()
@@ -103,7 +105,7 @@ impl Screen {
                 result
             };
             let renamed = match ownership {
-                Some(ownership) => ownership.rename(&YINZ_SOCK_DIR.join(&name), transaction),
+                Some(ownership) => ownership.rename(&sockets.join(&name), transaction),
                 None => transaction(),
             };
             if let Err(error) = renamed {
@@ -155,6 +157,15 @@ impl Screen {
     /// Collects the session's current shape and hands it to the pty thread to write to disk.
     pub(super) fn save_session(&mut self, completion_tx: Option<NotificationEnd>) -> Result<()> {
         let err_context = || "Failed to save session";
+        let sockets = self
+            .core
+            .bus
+            .senders
+            .context()
+            .with_context(err_context)?
+            .paths
+            .socket_dir()
+            .to_path_buf();
 
         self.update_active_pane_ids();
         let pane_manifest = self.generate_and_report_pane_state()?;
@@ -169,7 +180,7 @@ impl Screen {
         let available_layouts = vec![];
 
         let creation_time = {
-            let sock_path = YINZ_SOCK_DIR.join(&self.core.session_name);
+            let sock_path = sockets.join(&self.core.session_name);
             std::fs::metadata(&sock_path)
                 .ok()
                 .and_then(|f| f.created().ok().or_else(|| f.modified().ok()))

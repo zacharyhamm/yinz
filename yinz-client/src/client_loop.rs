@@ -248,11 +248,8 @@ impl ClientLoop<'_, '_> {
                 if result == "ok"
                     && let Some(host) = self.remote_host
                 {
-                    yinz_runtime::remote_hosts::remember(
-                        &yinz_runtime::consts::YINZ_CACHE_DIR,
-                        host,
-                    )
-                    .non_fatal();
+                    yinz_runtime::remote_hosts::remember(self.sessions.paths().cache_dir(), host)
+                        .non_fatal();
                 }
                 if let Some(saver) = &mut self.screensaver {
                     saver
@@ -311,9 +308,12 @@ impl ClientLoop<'_, '_> {
             parser.take_active(ForwardKind::Clipboard);
         }
         let result = (|| -> Result<()> {
-            if let Some(mut prepared) =
-                recovery.poll(self.os_input, self.sessions.name(), Instant::now())?
-            {
+            if let Some(mut prepared) = recovery.poll(
+                self.os_input,
+                self.sessions.paths(),
+                self.sessions.name(),
+                Instant::now(),
+            )? {
                 self.signal_quit_supported
                     .store(false, std::sync::atomic::Ordering::Release);
                 recovery.install(self.os_input, &mut prepared)?;

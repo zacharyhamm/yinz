@@ -622,7 +622,7 @@ impl<'a> KdlLayoutParser<'a> {
         let command = command.or_else(|| {
             resume_agent
                 .as_ref()
-                .map(|agent| yinz_runtime::agent::launch::binary_for(&agent.kind).into())
+                .map(|agent| yinz_agent_runtime::launch::binary_for(&agent.kind).into())
         });
         let edit = self.parse_path(pane_node, "edit")?;
         let line_number = self.parse_line_number(pane_node)?;

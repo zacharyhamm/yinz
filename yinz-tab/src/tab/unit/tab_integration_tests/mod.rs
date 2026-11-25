@@ -233,7 +233,11 @@ fn create_new_tab(size: Size, default_mode: ModeInfo) -> Tab {
     let position = 0;
     let name = String::new();
     let os_api = Box::new(FakeInputOutput::default());
-    let senders = ThreadSenders::default().silently_fail_on_send();
+    let senders = ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    }
+    .silently_fail_on_send();
     let max_panes = None;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
@@ -253,7 +257,10 @@ fn create_new_tab(size: Size, default_mode: ModeInfo) -> Tab {
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders::default())));
+    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    })));
     let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
     let debug = false;
     let arrow_fonts = true;
@@ -329,7 +336,11 @@ fn create_new_tab_with_stacked_pane_list(
     let position = 0;
     let name = String::new();
     let os_api = Box::new(FakeInputOutput::default());
-    let senders = ThreadSenders::default().silently_fail_on_send();
+    let senders = ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    }
+    .silently_fail_on_send();
     let max_panes = None;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
@@ -350,7 +361,10 @@ fn create_new_tab_with_stacked_pane_list(
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders::default())));
+    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    })));
     let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
     let debug = false;
     let arrow_fonts = true;
@@ -424,7 +438,11 @@ fn create_new_tab_without_pane_frames(size: Size, default_mode: ModeInfo) -> Tab
     let position = 0;
     let name = String::new();
     let os_api = Box::new(FakeInputOutput::default());
-    let senders = ThreadSenders::default().silently_fail_on_send();
+    let senders = ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    }
+    .silently_fail_on_send();
     let max_panes = None;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
@@ -444,7 +462,10 @@ fn create_new_tab_without_pane_frames(size: Size, default_mode: ModeInfo) -> Tab
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders::default())));
+    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    })));
     let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
     let debug = false;
     let arrow_fonts = true;
@@ -529,7 +550,11 @@ fn create_new_tab_with_swap_layouts(
     let position = 0;
     let name = String::new();
     let os_api = Box::new(FakeInputOutput::default());
-    let mut senders = ThreadSenders::default().silently_fail_on_send();
+    let mut senders = ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    }
+    .silently_fail_on_send();
     let (mock_plugin_sender, _mock_plugin_receiver): ChannelWithContext<PluginInstruction> =
         channels::unbounded();
     senders.replace_to_plugin(SenderWithContext::new(mock_plugin_sender));
@@ -551,7 +576,10 @@ fn create_new_tab_with_swap_layouts(
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders::default())));
+    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    })));
     let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
     let debug = false;
     let arrow_fonts = true;
@@ -635,7 +663,11 @@ fn create_new_tab_with_os_api(size: Size, default_mode: ModeInfo, os_api: &FakeI
     let position = 0;
     let name = String::new();
     let os_api = Box::new(os_api.clone());
-    let senders = ThreadSenders::default().silently_fail_on_send();
+    let senders = ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    }
+    .silently_fail_on_send();
     let max_panes = None;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
@@ -655,7 +687,10 @@ fn create_new_tab_with_os_api(size: Size, default_mode: ModeInfo, os_api: &FakeI
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders::default())));
+    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    })));
     let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
     let debug = false;
     let arrow_fonts = true;
@@ -723,7 +758,11 @@ fn create_new_tab_with_layout(size: Size, default_mode: ModeInfo, layout: &str) 
     let position = 0;
     let name = String::new();
     let os_api = Box::new(FakeInputOutput::default());
-    let senders = ThreadSenders::default().silently_fail_on_send();
+    let senders = ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    }
+    .silently_fail_on_send();
     let max_panes = None;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
@@ -746,7 +785,10 @@ fn create_new_tab_with_layout(size: Size, default_mode: ModeInfo, layout: &str) 
     let layout =
         yinz_config::layout::from_str(layout, "layout_file_name".into(), None, None).unwrap();
     let (tab_layout, floating_panes_layout) = layout.new_tab();
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders::default())));
+    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    })));
     let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
     let debug = false;
     let arrow_fonts = true;
@@ -829,7 +871,11 @@ fn create_new_tab_with_mock_pty_writer(
     let position = 0;
     let name = String::new();
     let os_api = Box::new(FakeInputOutput::default());
-    let mut senders = ThreadSenders::default().silently_fail_on_send();
+    let mut senders = ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    }
+    .silently_fail_on_send();
     senders.replace_to_pty_writer(mock_pty_writer);
     let max_panes = None;
     let mode_info = ModeInfo {
@@ -850,7 +896,10 @@ fn create_new_tab_with_mock_pty_writer(
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders::default())));
+    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    })));
     let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
     let debug = false;
     let arrow_fonts = true;
@@ -923,7 +972,11 @@ fn create_new_tab_with_sixel_support(
     let position = 0;
     let name = String::new();
     let os_api = Box::new(FakeInputOutput::default());
-    let senders = ThreadSenders::default().silently_fail_on_send();
+    let senders = ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    }
+    .silently_fail_on_send();
     let max_panes = None;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
@@ -945,7 +998,10 @@ fn create_new_tab_with_sixel_support(
     let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders::default())));
+    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    })));
     let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
     let debug = false;
     let arrow_fonts = true;
@@ -1255,7 +1311,11 @@ fn create_new_tab_with_plugin_receiver_and_os(
     let index = 0;
     let position = 0;
     let name = String::new();
-    let mut senders = ThreadSenders::default().silently_fail_on_send();
+    let mut senders = ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    }
+    .silently_fail_on_send();
     let (mock_plugin_sender, mock_plugin_receiver): ChannelWithContext<PluginInstruction> =
         channels::unbounded();
     senders.replace_to_plugin(SenderWithContext::new(mock_plugin_sender));
@@ -1278,7 +1338,10 @@ fn create_new_tab_with_plugin_receiver_and_os(
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders::default())));
+    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    })));
     let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
     let debug = false;
     let arrow_fonts = true;
@@ -1360,7 +1423,11 @@ fn create_new_tab_with_screen_receiver(
 
     let (screen_sender, screen_receiver) = channels::unbounded();
     let screen_sender = SenderWithContext::new(screen_sender);
-    let mut senders = ThreadSenders::default().silently_fail_on_send();
+    let mut senders = ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    }
+    .silently_fail_on_send();
     senders.to_screen = Some(screen_sender);
 
     let max_panes = None;
@@ -1374,7 +1441,10 @@ fn create_new_tab_with_screen_receiver(
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders::default())));
+    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    })));
     let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
     let mut tab = Tab::new(
         TabId::new(index),

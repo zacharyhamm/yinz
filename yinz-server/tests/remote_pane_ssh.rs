@@ -103,7 +103,7 @@ const RECONNECT_ATTEMPTS: &str = "5";
 /// This is also why these tests cannot run in parallel: `PATH` is process-wide
 /// state, and `set_var` is unsound with other threads live.
 ///
-/// The socket dir is deliberately *not* under `target/`. `YINZ_SOCK_DIR` ends
+/// The socket dir is deliberately *not* under `target/`. the socket dir ends
 /// up in a `sockaddr_un`, which holds 108 bytes; a checkout path plus
 /// `target/remote-test/` plus the contract-version dir plus a hashed socket name
 /// blows through that, and `check_socket_path_length` would refuse every pane.
@@ -173,7 +173,12 @@ fn remote_test_dir() -> PathBuf {
 fn start() -> Arc<RemoteHosts> {
     test_env();
     proxy_set_enabled(true);
-    Arc::new(RemoteHosts::new())
+    Arc::new(RemoteHosts::new(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -675,7 +680,13 @@ fn bootstrap_starts_a_broker_on_the_far_machine_and_says_where_it_listens() {
                 .map(|_| {
                     scope.spawn(|| {
                         ready.wait();
-                        ssh::bootstrap(HOST).expect("failed to bootstrap a broker")
+                        ssh::bootstrap(
+                            HOST,
+                            yinz_runtime::RuntimePaths::from_process()
+                                .unwrap()
+                                .socket_dir(),
+                        )
+                        .expect("failed to bootstrap a broker")
                     })
                 })
                 .collect();
@@ -704,7 +715,7 @@ fn bootstrap_starts_a_broker_on_the_far_machine_and_says_where_it_listens() {
         "unexpected broker socket path: {} (expected it to end with {expected_name})",
         endpoint.socket
     );
-    // The path is the far machine's to decide — `YINZ_SOCK_DIR` resolves
+    // The path is the far machine's to decide — the socket dir resolves
     // differently per platform, which is the whole reason it is reported back
     // rather than computed here.
     assert!(
@@ -753,7 +764,13 @@ fn the_broker_outlives_the_ssh_that_started_it() {
         remote_pids("pty-broker serve").is_empty()
     });
 
-    ssh::bootstrap(HOST).expect("failed to bootstrap a broker");
+    ssh::bootstrap(
+        HOST,
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
+    )
+    .expect("failed to bootstrap a broker");
     let pid = remote_pids("pty-broker serve");
     assert_eq!(pid.len(), 1, "expected exactly one broker, got {pid:?}");
 
@@ -813,7 +830,7 @@ fn two_panes_on_one_host_share_one_ssh_forward() {
 }
 
 /// Sharing is *within* a server, never between two. Two yinz sessions belong
-/// to the same user and so share `YINZ_SOCK_DIR`; on a host-keyed socket name
+/// to the same user and so share the socket dir; on a host-keyed socket name
 /// they would land on the same path, and the second would unlink and rebind the
 /// first's socket — after which the first routes its panes through the second's
 /// ssh, and the first to close deletes the other's socket.
@@ -824,8 +841,18 @@ fn two_servers_on_one_host_keep_their_forwards_to_themselves() {
     proxy_set_enabled(true);
     let before = local_forward_count(env);
 
-    let first_server = Arc::new(RemoteHosts::new());
-    let second_server = Arc::new(RemoteHosts::new());
+    let first_server = Arc::new(RemoteHosts::new(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
+    ));
+    let second_server = Arc::new(RemoteHosts::new(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
+    ));
     assert_ne!(
         first_server.forward_socket_path(HOST),
         second_server.forward_socket_path(HOST),
@@ -1093,7 +1120,7 @@ exit 23"#,
         "/usr/src/yinz/remote-test/{}",
         bin.path().file_name().unwrap().to_str().unwrap()
     );
-    let (command, _) = yinz_runtime::agent::launch::plan(&yinz_runtime::agent::launch::Spec {
+    let (command, _) = yinz_agent_runtime::launch::plan(&yinz_agent_runtime::launch::Spec {
         kind: Some("codex".into()),
         args: vec!["--no-daemon".into(), "--model=model=kept".into()],
         prompt: Some("prompt with spaces".into()),
@@ -1624,7 +1651,12 @@ fn adopt_elsewhere(hosts: &Arc<RemoteHosts>, token: &str, received: u64) -> (Pan
 #[ignore]
 fn a_pane_moves_to_another_server_with_its_process_intact() {
     let first_server = start();
-    let second_server = Arc::new(RemoteHosts::new());
+    let second_server = Arc::new(RemoteHosts::new(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
+    ));
     assert_ne!(
         first_server.forward_socket_path(HOST),
         second_server.forward_socket_path(HOST),
@@ -1709,7 +1741,12 @@ fn a_pane_moves_to_another_server_with_its_process_intact() {
 #[ignore]
 fn a_tabs_panes_can_be_released_together_and_are_all_adoptable() {
     let first_server = start();
-    let second_server = Arc::new(RemoteHosts::new());
+    let second_server = Arc::new(RemoteHosts::new(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
+    ));
 
     let markers: Vec<String> = (0..3).map(|_| marker("warp-tab")).collect();
     let panes: Vec<Pane> = markers
@@ -1803,7 +1840,12 @@ fn a_tabs_panes_can_be_released_together_and_are_all_adoptable() {
 #[ignore]
 fn a_released_pane_is_resumable_immediately() {
     let first_server = start();
-    let second_server = Arc::new(RemoteHosts::new());
+    let second_server = Arc::new(RemoteHosts::new(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
+    ));
 
     let marker = marker("warp-race");
     // A ticking counter rather than an idle pane, because what has to be
@@ -1837,7 +1879,12 @@ fn a_released_pane_is_resumable_immediately() {
 #[ignore]
 fn a_stranded_pane_can_be_found_and_adopted_by_listing_the_host() {
     let first_server = start();
-    let second_server = Arc::new(RemoteHosts::new());
+    let second_server = Arc::new(RemoteHosts::new(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
+    ));
 
     let marker = marker("stranded");
     let cmd = RunCommand {
@@ -1892,11 +1939,17 @@ fn a_stranded_pane_can_be_found_and_adopted_by_listing_the_host() {
         .collect();
     assert_eq!(stranded.argv.as_ref(), Some(&argv));
     assert_eq!(stranded.command, argv.join(" "));
-    let recovered = yinz_process::pty_host::cli::remote_adopt_payload(HOST, &token)
-        .expect("recover the command from the listing")
-        .remote
-        .unwrap()
-        .cmd;
+    let recovered = yinz_process::pty_host::cli::remote_adopt_payload(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
+        HOST,
+        &token,
+    )
+    .expect("recover the command from the listing")
+    .remote
+    .unwrap()
+    .cmd;
     assert_eq!(recovered.command, cmd.command);
     assert_eq!(recovered.args, cmd.args);
     assert_eq!(recovered.target, cmd.target);
@@ -2104,7 +2157,13 @@ fn a_resume_for_an_unknown_token_is_refused() {
 
     // A forward of our own, so this speaks to the broker directly rather than
     // through a `RemoteConn` that would never send this message.
-    let endpoint = ssh::bootstrap(HOST).expect("failed to bootstrap a broker");
+    let endpoint = ssh::bootstrap(
+        HOST,
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
+    )
+    .expect("failed to bootstrap a broker");
     let local = env.sockets.join("direct-resume.sock");
     let _ = std::fs::remove_file(&local);
     let mut forward = Command::new("ssh")
@@ -2744,6 +2803,7 @@ mod session_update_ssh;
 // owned by the executable rather than this SSH test process.
 mod live_update {
     pub(crate) fn recover_operation(
+        _paths: &yinz_runtime::RuntimePaths,
         _data_dir: &std::path::Path,
         _operation: &str,
     ) -> anyhow::Result<()> {

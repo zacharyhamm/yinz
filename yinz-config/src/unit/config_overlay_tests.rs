@@ -749,7 +749,13 @@ fn underline_metrics_invalid_drop_in_discards_preloaded_themes() {
     std::fs::write(themes.join("fixture.kdl"), source).unwrap();
     let base = Config::default();
     let mut preload = base.clone();
-    apply_themes(&mut preload, None, Some(dir.path().to_path_buf())).unwrap();
+    apply_themes(
+        &mut preload,
+        None,
+        Some(dir.path().to_path_buf()),
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert!(preload.themes.get_theme("underline-fixture").is_some());
     let invalid = overlays.join("10-invalid.kdl");
     std::fs::write(
@@ -775,7 +781,8 @@ fn underline_metrics_invalid_drop_in_discards_preloaded_themes() {
     }));
     assert!(loaded.themes.get_theme("underline-fixture").is_none());
     assert_eq!(loaded.terminal.underline_offset, Some(-2));
-    let saved = Config::load_saved(None, Some(dir.path())).unwrap();
+    let saved =
+        Config::load_saved(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
     assert_eq!(saved.terminal.underline_offset, Some(-2));
     assert_eq!(saved.terminal.underline_thickness, None);
 }
@@ -826,13 +833,18 @@ fn underline_metrics_managed_save_preserves_required_layout_fallback() {
             assert_eq!(raw, fallback_text);
         },
     }
-    let preview = || Disk::read(None, Some(root)).unwrap().preview(&[], &[]);
+    let preview = || {
+        Disk::read(None, Some(root), &yinz_runtime::ConfigSearch::empty())
+            .unwrap()
+            .preview(&[], &[])
+    };
     let (_, before, _) = preview().unwrap();
     assert_eq!(before.terminal.underline_offset, None);
     let fragment = "terminal { underline_offset -2; }";
     Config::write_managed_fragment(&overlay, fragment).unwrap();
     let (_, saved, _) = preview().unwrap();
-    let effective = Config::load_saved(None, Some(root)).unwrap();
+    let effective =
+        Config::load_saved(None, Some(root), &yinz_runtime::ConfigSearch::empty()).unwrap();
     for config in [saved, effective] {
         assert_eq!(config.terminal.underline_offset, Some(-2));
         assert_eq!(config.terminal.underline_thickness, Some(3));
@@ -915,12 +927,17 @@ fn underline_metrics_managed_save_accepts_optional_layout_text_fallbacks() {
                 fs::remove_file(path).unwrap();
             }
         }
-        let preview = || Disk::read(None, Some(root)).unwrap().preview(&[], &[]);
+        let preview = || {
+            Disk::read(None, Some(root), &yinz_runtime::ConfigSearch::empty())
+                .unwrap()
+                .preview(&[], &[])
+        };
         let (_, before, _) = preview().unwrap();
         assert_eq!(before.terminal.underline_offset, None);
         Config::write_managed_fragment(&overlay, fragment).unwrap();
         let (_, ordinary, _) = preview().unwrap();
-        let effective = Config::load_saved(None, Some(root)).unwrap();
+        let effective =
+            Config::load_saved(None, Some(root), &yinz_runtime::ConfigSearch::empty()).unwrap();
         for config in [ordinary, effective] {
             assert_eq!(config.terminal.underline_offset, Some(-2));
             assert_eq!(config.terminal.underline_thickness, Some(3));
@@ -1022,7 +1039,13 @@ fn underline_metrics_managed_save_rejects_nonregular_validation_inputs() {
     std::fs::rename(&managed, &regular).unwrap();
     symlink(&regular, &managed).unwrap();
     Config::try_write_managed_fragment_guarded(&overlay, fragment, || Ok(())).unwrap();
-    let loaded = Config::load(None, Some(root), false).unwrap();
+    let loaded = Config::load(
+        None,
+        Some(root),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(loaded.terminal.underline_offset, Some(-2));
     assert_eq!(loaded.terminal.underline_thickness, Some(3));
     assert_eq!(loaded.terminal.padding, Some(4.0));
@@ -1060,7 +1083,8 @@ fn underline_metrics_saved_comparison_rejects_indeterminate_theme_preload() {
         "terminal { underline_offset -2; }",
     )
     .unwrap();
-    let regular = Config::load_saved(None, Some(dir.path())).unwrap();
+    let regular =
+        Config::load_saved(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
     assert_eq!(
         (
             regular.terminal.underline_offset,
@@ -1072,7 +1096,8 @@ fn underline_metrics_saved_comparison_rejects_indeterminate_theme_preload() {
     std::fs::remove_file(&theme).unwrap();
     let fifo = std::ffi::CString::new(theme.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    let error = Config::load_saved(None, Some(dir.path())).unwrap_err();
+    let error = Config::load_saved(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty())
+        .unwrap_err();
     assert!(
         matches!(&error, ConfigError::IoPath(cause, path)
             if path == &theme && cause.to_string().contains("not a regular file")),

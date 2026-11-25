@@ -912,6 +912,8 @@ pub const CANCELLED_BY_HOST: &str = "plugin cancelled by the host";
 pub type WatchGenerations = Arc<Mutex<HashMap<yinz_types::internal_ids::DataWatchId, u64>>>;
 
 pub struct PluginEnv {
+    /// The session's paths: the plugin `/tmp`, the log, caches and config search.
+    pub paths: Arc<yinz_runtime::RuntimePaths>,
     pub(crate) web: crate::web_host::WebHost,
     pub(crate) web_pending: Arc<Mutex<crate::web_host::WebPending>>,
     pub yinz_data_dir: PathBuf,

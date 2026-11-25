@@ -27,14 +27,18 @@ const CLI_STYLES: Styles = Styles::styled()
     .valid(ansi(AnsiColor::Green))
     .invalid(ansi(AnsiColor::Yellow));
 
-fn validate_session(name: &str) -> Result<String, String> {
+/// Refuse a session name whose socket would not fit in `sockaddr_un.sun_path` under `paths`'
+/// socket dir. Checked once the process has resolved its paths, since argument parsing runs
+/// before any path is known.
+pub fn validate_session_socket(
+    name: &str,
+    paths: &yinz_runtime::RuntimePaths,
+) -> Result<(), String> {
     #[cfg(unix)]
     {
         use yinz_runtime::consts::YINZ_SOCK_MAX_LENGTH;
 
-        let mut socket_path = yinz_runtime::consts::YINZ_SOCK_DIR.clone();
-        socket_path.push(name);
-
+        let socket_path = paths.socket_dir().join(name);
         if socket_path.as_os_str().len() >= YINZ_SOCK_MAX_LENGTH {
             // socket path must be less than 108 bytes
             let available_length = YINZ_SOCK_MAX_LENGTH
@@ -48,7 +52,7 @@ fn validate_session(name: &str) -> Result<String, String> {
         };
     };
 
-    Ok(name.to_owned())
+    Ok(())
 }
 
 #[derive(Parser, Default, Debug, Clone, Serialize, Deserialize)]
@@ -91,7 +95,7 @@ pub struct CliArgs {
     pub pty_host: Option<String>,
 
     /// Specify name of a new session
-    #[clap(long, short, overrides_with = "session", value_parser = validate_session)]
+    #[clap(long, short, overrides_with = "session")]
     pub session: Option<String>,
 
     /// Name of a predefined layout inside the layout directory or the path to a layout file
@@ -463,7 +467,7 @@ pub enum Command {
         #[clap(long, requires_all = ["resume_client", "session"], value_parser = clap::value_parser!(u32).range(1..))]
         client: Option<u32>,
         /// Session whose update is being recovered; run this on its server host.
-        #[clap(long, requires_all = ["resume_client", "client"], value_parser = validate_session)]
+        #[clap(long, requires_all = ["resume_client", "client"])]
         session: Option<String>,
     },
     /// Internal versioned remote CLI administration.
@@ -874,9 +878,9 @@ pub enum Agent {
         /// Create this branch, in a worktree by default; collisions get a fresh branch name.
         #[clap(long)]
         branch: Option<String>,
-        #[clap(long, help = format!("Cut --branch from this ref (default: {})", yinz_runtime::agent::launch::DEFAULT_BASE))]
+        #[clap(long, help = format!("Cut --branch from this ref (default: {})", yinz_agent_runtime::launch::DEFAULT_BASE))]
         base: Option<String>,
-        #[clap(long, help = format!("Parent directory for worktrees, relative to the primary checkout (default: {})", yinz_runtime::agent::launch::WORKTREE_PREFIX))]
+        #[clap(long, help = format!("Parent directory for worktrees, relative to the primary checkout (default: {})", yinz_agent_runtime::launch::WORKTREE_PREFIX))]
         worktree_dir: Option<String>,
         /// Provider model ID or an alias supported by the selected agent.
         #[clap(long)]

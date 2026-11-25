@@ -905,7 +905,7 @@ impl Screen {
         ] {
             command(id, label, &[], Builtin::Action(action));
         }
-        let offered_agents = yinz_runtime::agent::launch::offered();
+        let offered_agents = yinz_agent_runtime::launch::offered();
         for kind in &offered_agents {
             for (suffix, label, aliases, action) in [
                 (
@@ -1360,12 +1360,18 @@ impl Screen {
         };
         let destination = self.core.session_name.clone();
         let senders = self.core.bus.senders.clone();
+        let sockets = senders
+            .context()
+            .map(|context| context.paths.socket_dir().to_path_buf());
         self.close_command_palette(client);
         let spawned = std::thread::Builder::new()
             .name("palette_warp".into())
             .spawn(move || {
-                let result = if let WarpTarget::Pane(id) = target {
+                let result = match sockets {
+                    Err(error) => Err(format!("{error:#}")),
+                    Ok(sockets) => if let WarpTarget::Pane(id) = target {
                     warp_pane_from_session(
+                        &sockets,
                         &destination,
                         &source,
                         id,
@@ -1378,7 +1384,7 @@ impl Screen {
                         .into_iter()
                         .enumerate()
                         .try_for_each(|(completed, id)| {
-                            warp_tab_from_session(&destination, &source, id, WARP_PULL_TIMEOUT)
+                            warp_tab_from_session(&sockets, &destination, &source, id, WARP_PULL_TIMEOUT)
                                 .map(|_| ())
                                 .map_err(|error| {
                                     format!(
@@ -1387,6 +1393,7 @@ impl Screen {
                                 })
                         })
                         .map(|()| format!("Brought {total} tab(s) from session '{source}'"))
+                    },
                 };
                 let message = result.unwrap_or_else(|error| error);
                 senders

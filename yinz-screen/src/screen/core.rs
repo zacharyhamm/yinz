@@ -283,6 +283,16 @@ impl AgentHost for ScreenCore {
     fn session_name(&self) -> &str {
         self.session_name.as_str()
     }
+    fn host_id(&self) -> yinz_runtime::errors::prelude::Result<yinz_types::internal_ids::HostId> {
+        Ok(self.bus.senders.context()?.host_id.clone())
+    }
+    fn report_log(&self) -> Option<yinz_agent_runtime::report::ReportLog> {
+        self.bus
+            .senders
+            .context()
+            .ok()
+            .map(|context| context.paths.agent_environment().report_log())
+    }
     fn tab_for_pane(&self, pane: PaneId) -> Option<TabId> {
         self.tab_containing_pane(pane).map(|tab| tab.id)
     }

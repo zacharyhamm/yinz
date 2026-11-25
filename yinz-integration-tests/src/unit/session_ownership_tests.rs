@@ -2,7 +2,6 @@ use super::*;
 use crate::TERMINAL_SIZE;
 use std::sync::Barrier;
 use yinz_ipc::session_ownership::SessionOwnership;
-use yinz_runtime::consts::YINZ_SOCK_DIR;
 
 #[test]
 fn cli_quit_exits_with_an_event_subscriber_still_connected() {
@@ -15,7 +14,11 @@ fn cli_quit_exits_with_an_event_subscriber_still_connected() {
     let (quit, _) = session.spawn_cli_client_with_actions(vec![Action::Quit], None, None);
     session.wait_for_exit();
     assert_eq!(quit.join().expect("quit CLI client panicked"), 0);
-    assert!(!YINZ_SOCK_DIR.join(session.session_name()).exists());
+    assert!(!crate::test_env::paths()
+        .socket_dir()
+        .to_path_buf()
+        .join(session.session_name())
+        .exists());
 }
 
 #[test]
@@ -31,7 +34,7 @@ fn concurrent_creators_attach_without_reinitializing_panes() {
         data_dir: Some(test_env::init().join("data")),
         ..Default::default()
     };
-    let (config, _, options, _, _) = Setup::from_cli_args(&cli_args).unwrap();
+    let (config, _, options, _, _) = Setup::from_cli_args(&cli_args, &test_env::paths()).unwrap();
     let os = FakeServerOsApi::default();
     let barrier = Arc::new(Barrier::new(2));
     let (returned, returns) = mpsc::channel();
@@ -47,7 +50,7 @@ fn concurrent_creators_attach_without_reinitializing_panes() {
         let spawner = Box::new(move |path| {
             barrier.wait();
             let thread = std::thread::spawn(move || {
-                yinz_server::start_server_impl(None, Box::new(os), path, false);
+                yinz_server::start_server_impl(test_env::paths(), None, Box::new(os), path, false);
                 returned.send(()).unwrap();
             });
             *server_thread.lock().unwrap() = Some(thread);
@@ -105,7 +108,10 @@ fn concurrent_creators_attach_without_reinitializing_panes() {
     );
     assert!(os.shared_ptys.read(|ptys| ptys.spawn_queue.is_empty()));
     assert_eq!(os.shared_ptys.read(|ptys| ptys.fake_pty_states.len()), 1);
-    let socket = YINZ_SOCK_DIR.join(&session_name);
+    let socket = crate::test_env::paths()
+        .socket_dir()
+        .to_path_buf()
+        .join(&session_name);
     assert!(SessionOwnership::acquire(&socket).unwrap().is_none());
 
     let (client_os, handle) = FakeClientOsApi::new(TERMINAL_SIZE, None);

@@ -526,28 +526,36 @@ pub fn start_events_client_at(
 }
 
 /// A session on this machine, whose socket directory and path length are checked first.
-fn local_target(session: &SessionName) -> SessionTarget {
+fn local_target(paths: &yinz_runtime::RuntimePaths, session: &SessionName) -> SessionTarget {
     SessionTarget {
         name: session.clone(),
-        socket: crate::ipc_pipe_for_session(session, None),
+        socket: crate::ipc_pipe_for_session(paths, session, None),
     }
 }
 
+/// Run `actions` in the local `session` under `paths`' socket dir.
 pub fn start_cli_client(
     os: Box<dyn CliClientOs>,
+    paths: &yinz_runtime::RuntimePaths,
     session: &SessionName,
     actions: Vec<Action>,
     caller: Option<yinz_types::internal_ids::TerminalId>,
 ) -> i32 {
-    start_cli_client_at(os, &local_target(session), actions, caller)
+    start_cli_client_at(os, &local_target(paths, session), actions, caller)
 }
 pub fn start_subscribe_client(
     os: Box<dyn CliClientOs>,
+    paths: &yinz_runtime::RuntimePaths,
     session: &SessionName,
     options: SubscribeCli,
 ) {
-    start_subscribe_client_at(os, &local_target(session), options);
+    start_subscribe_client_at(os, &local_target(paths, session), options);
 }
-pub fn start_events_client(os: Box<dyn CliClientOs>, session: &SessionName, options: EventsCli) {
-    start_events_client_at(os, &local_target(session), options);
+pub fn start_events_client(
+    os: Box<dyn CliClientOs>,
+    paths: &yinz_runtime::RuntimePaths,
+    session: &SessionName,
+    options: EventsCli,
+) {
+    start_events_client_at(os, &local_target(paths, session), options);
 }

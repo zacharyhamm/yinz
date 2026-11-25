@@ -98,7 +98,7 @@ fn steel_filesystem_roots_are_distinct_and_relative_paths_use_host() {
     let temporary = format!("steel-where-{}.txt", std::process::id());
     let tmp = format!("/tmp/{temporary}");
     // The plugin loader creates this folder; this test has no loader.
-    std::fs::create_dir_all(&*yinz_runtime::consts::YINZ_PLUGIN_TMP_DIR).unwrap();
+    std::fs::create_dir_all(crate::test_env::test_paths().plugin_tmp_dir()).unwrap();
     let result = run(
         &roots,
         permissions(),
@@ -121,7 +121,10 @@ fn steel_filesystem_roots_are_distinct_and_relative_paths_use_host() {
             expected
         );
     }
-    let path = yinz_runtime::consts::YINZ_PLUGIN_TMP_DIR.join(temporary);
+    let path = crate::test_env::test_paths()
+        .plugin_tmp_dir()
+        .to_path_buf()
+        .join(temporary);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "tmp");
     std::fs::remove_file(path).unwrap();
     std::fs::write(roots.host.path().join("relative"), "found").unwrap();
@@ -158,7 +161,7 @@ fn steel_filesystem_rejects_parent_traversal_from_every_root() {
 struct LogSentinel(PathBuf);
 impl LogSentinel {
     fn new(name: &str) -> Self {
-        let log_dir = &*yinz_runtime::consts::YINZ_TMP_LOG_DIR;
+        let log_dir = &crate::test_env::test_paths().log_dir().to_path_buf();
         std::fs::create_dir_all(log_dir).unwrap();
         let path = log_dir.join(format!("steel-{name}-{}.log", std::process::id()));
         std::fs::write(&path, "server log").unwrap();
@@ -180,11 +183,11 @@ fn steel_filesystem_tmp_does_not_reach_the_yinz_temp_folder() {
     let roots = Roots::new();
     let sentinel = LogSentinel::new("tmp-mount");
     let name = sentinel.name();
-    let plugin_tmp = &*yinz_runtime::consts::YINZ_PLUGIN_TMP_DIR;
+    let plugin_tmp = &crate::test_env::test_paths().plugin_tmp_dir().to_path_buf();
     std::fs::create_dir_all(plugin_tmp).unwrap();
     let link = plugin_tmp.join(format!("steel-log-link-{}", std::process::id()));
     let _ = std::fs::remove_file(&link);
-    std::os::unix::fs::symlink(&*yinz_runtime::consts::YINZ_TMP_LOG_DIR, &link).unwrap();
+    std::os::unix::fs::symlink(crate::test_env::test_paths().log_dir(), &link).unwrap();
     let link_name = link.file_name().unwrap().to_str().unwrap().to_owned();
     // Even the permission that reads the log by name does not reach it through `/tmp`.
     let mut grants = permissions();
@@ -212,7 +215,8 @@ fn steel_filesystem_log_folder_needs_author_permission() {
     let sentinel = LogSentinel::new("log-guard");
     let name = sentinel.name();
     // A plugin whose host folder holds yinz's own temp folder reaches the log through `/host`.
-    let host = yinz_runtime::consts::YINZ_TMP_DIR.as_path();
+    let host = crate::test_env::test_paths().tmp_dir().to_path_buf();
+    let host = host.as_path();
     for command in [
         read(format!("/host/yinz-log/{name}")),
         write(format!("/host/yinz-log/{name}"), "forged", false),
@@ -239,7 +243,7 @@ fn steel_filesystem_roots_cannot_be_removed_or_replaced() {
     let roots = Roots::new();
     std::fs::create_dir(roots.host.path().join("sub")).unwrap();
     std::fs::create_dir(roots.host.path().join("empty")).unwrap();
-    std::fs::create_dir_all(&*yinz_runtime::consts::YINZ_PLUGIN_TMP_DIR).unwrap();
+    std::fs::create_dir_all(crate::test_env::test_paths().plugin_tmp_dir()).unwrap();
     for command in [
         remove("/data", true),
         remove("/host/sub/..", true),
@@ -260,7 +264,10 @@ fn steel_filesystem_roots_cannot_be_removed_or_replaced() {
     }
     assert!(roots.host.path().join("empty").is_dir());
     assert!(!roots.host.path().join("moved").exists());
-    assert!(yinz_runtime::consts::YINZ_PLUGIN_TMP_DIR.is_dir());
+    assert!(crate::test_env::test_paths()
+        .plugin_tmp_dir()
+        .to_path_buf()
+        .is_dir());
 }
 
 #[cfg(unix)]

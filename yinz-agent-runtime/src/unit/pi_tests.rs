@@ -60,6 +60,15 @@ fn a_failed_extension_write_returns_an_error() {
 
 #[test]
 fn the_native_generated_path_is_recognizable_without_the_environment() {
-    assert!(is_extension_argument(pi_extension_path().to_str().unwrap()));
+    let data = tempfile::tempdir().unwrap();
+    let path = pi_extension_path(data.path());
+    assert_eq!(
+        path,
+        data.path()
+            .join("pi")
+            .join(EXTENSION_ARGUMENT)
+            .join(PI_EXTENSION_FILE)
+    );
+    assert!(is_extension_argument(path.to_str().unwrap()));
     assert!(!is_extension_argument("/user/pi/yinz-agent-report.ts"));
 }

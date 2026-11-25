@@ -65,8 +65,8 @@ use yinz_types::position::Position;
 use yinz_types::style::Palette;
 use yinz_types::style::Styling;
 
-use yinz_host_protocol::nested_session::NestedSessionMessage;
 use super::scrollback;
+use yinz_host_protocol::nested_session::NestedSessionMessage;
 use yinz_types::data::PaletteColor;
 use yinz_types::input::options::DEFAULT_WORD_SEPARATORS;
 

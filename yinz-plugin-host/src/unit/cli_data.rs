@@ -31,6 +31,7 @@ fn remote_data_changes_use_the_existing_plugin_event_route_once() {
         .unwrap();
     let (send, receive) = unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_plugin: Some(SenderWithContext::new(send)),
         ..Default::default()
     };

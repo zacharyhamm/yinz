@@ -10,8 +10,27 @@ fn registration(root: &Path, pane: &str, launcher_pid: u32) -> Registration {
             ("YINZ_PANE_ID".into(), "terminal_9".into()),
         ]),
         launcher_pid,
+        &test_agent(),
     )
     .unwrap()
+}
+
+/// The agent environment a test process registers under: sockets and logs beneath a scratch
+/// directory, and registry directories created private as a real installation does.
+fn test_agent() -> AgentEnvironment {
+    let root = std::env::temp_dir().join(format!("yinz-muse-test-{}", std::process::id()));
+    AgentEnvironment {
+        socket_dir: root.join("run/cv1"),
+        log_dir: root.join("log"),
+        log_file: root.join("log/yinz.log"),
+        xdg_data_dir: root.join("data"),
+        server_binary: None,
+        ensure_secure_dir: |path| {
+            std::fs::create_dir_all(path).context("create registry directory")?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .context("protect registry directory")
+        },
+    }
 }
 
 fn ancestors_of(pid: u32) -> HashSet<u32> {
@@ -116,6 +135,7 @@ fn reports_reach_the_bound_pane_and_nothing_else() {
                 ("YINZ_PANE_ID".into(), "terminal_9".into()),
             ]),
             std::process::id(),
+            &test_agent(),
         )
         .unwrap();
         let session = uuid::Uuid::new_v4().to_string();
@@ -207,7 +227,7 @@ fn reports_reach_the_bound_pane_and_nothing_else() {
         return;
     }
     // The reporting child: stdin carries the hook, the fake yinz takes the report.
-    report(Path::new(&std::env::var(CHILD_ENV).unwrap())).unwrap();
+    report(Path::new(&std::env::var(CHILD_ENV).unwrap()), &test_agent()).unwrap();
 }
 
 #[test]
@@ -263,9 +283,9 @@ fn the_launcher_registers_a_pane_and_runs_the_program() {
             snapshot.display()
         ),
     );
-    assert_eq!(launch(&program, &[]).unwrap(), code);
+    assert_eq!(launch(&program, &[], &test_agent()).unwrap(), code);
     let seen = std::fs::read_to_string(&snapshot).unwrap();
-    let error = launch(&scratch.path().join("missing-program"), &[]).unwrap_err();
+    let error = launch(&scratch.path().join("missing-program"), &[], &test_agent()).unwrap_err();
     assert_eq!(error.to_string(), "run Muse");
     if pane.is_empty() {
         assert!(seen.is_empty(), "no registration outside a pane");
@@ -459,6 +479,7 @@ fn startup_announcement_reports_verification_before_the_first_turn() {
             ("YINZ_PANE_ID".into(), "terminal_9".into()),
         ]),
         std::process::id(),
+        &test_agent(),
     )
     .unwrap();
     live.announce(Path::new(fake));

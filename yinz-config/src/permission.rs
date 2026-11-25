@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use {yinz_runtime::consts::YINZ_PLUGIN_PERMISSIONS_CACHE, yinz_types::data::PermissionType};
+use yinz_types::data::PermissionType;
 
 pub type GrantedPermission = HashMap<String, Vec<PermissionType>>;
 
@@ -105,9 +105,9 @@ impl PermissionCache {
         false
     }
 
-    pub fn from_path_or_default(cache_path: Option<PathBuf>) -> Self {
-        let cache_path = cache_path.unwrap_or(YINZ_PLUGIN_PERMISSIONS_CACHE.to_path_buf());
-
+    /// Load the cache at `cache_path`, normally `RuntimePaths::permissions_cache`. A missing or
+    /// unreadable file is an empty cache.
+    pub fn from_path(cache_path: PathBuf) -> Self {
         let granted = match fs::read_to_string(cache_path.clone()) {
             Ok(raw_string) => PermissionCache::from_string(raw_string).unwrap_or_default(),
             Err(e) => {

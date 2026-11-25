@@ -2,15 +2,20 @@ use yinz_cli::args::CliArgs;
 use yinz_runtime::errors::prelude::*;
 use yinz_steel::{repl::Evaluator, EvalOutput};
 
-pub(crate) fn run(options: &CliArgs, expression: Option<&str>) -> Result<()> {
+pub(crate) fn run(
+    paths: &yinz_runtime::RuntimePaths,
+    options: &CliArgs,
+    expression: Option<&str>,
+) -> Result<()> {
     use std::io::IsTerminal;
     let (session, caller) = crate::commands::resolve_session_for_command(
+        paths,
         options.session.clone(),
         "connect the REPL to",
     );
     let mut runtime = SessionEvaluator {
         client: yinz_client::repl::Client::connect_target(
-            &crate::remote_commands::target(&session),
+            &crate::remote_commands::target(paths, &session),
             caller,
         )?,
         output: String::new(),

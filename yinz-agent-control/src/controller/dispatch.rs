@@ -231,8 +231,11 @@ pub fn apply_queued_agent_report(
     }
     tick(session, Instant::now());
     let (agents, host) = session.agents_and_host();
-    let trace =
-        yinz_runtime::agent::report::report_diagnostics(report, &host.session_name().into());
+    let trace = yinz_agent_runtime::report::report_diagnostics(
+        report,
+        &host.session_name().into(),
+        host.report_log(),
+    );
     trace.record("screen_queue", accepted_at.elapsed(), "ok");
     let started = std::time::Instant::now();
     trace.record("state", Duration::ZERO, "enter");

@@ -114,6 +114,7 @@ impl Discovery {
                 }
             });
             run_with_channel(
+                &yinz_runtime::RuntimePaths::from_process().unwrap(),
                 &self.socket,
                 self.root.path(),
                 &self.operation,

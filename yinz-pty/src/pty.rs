@@ -227,6 +227,12 @@ struct PendingPlacement {
     cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Delete a scrollback dump under the session's tmp dir.
+fn remove_dump(senders: &ThreadSenders, path: &std::path::Path) -> Result<()> {
+    let context = senders.context().context("delete scrollback dump")?;
+    yinz_bus::scrollback_dump::remove_scrollback_dump(context.paths.tmp_dir(), path)
+}
+
 /// A coding agent's hook event from a remote pane, arrived on the pane's
 /// broker channel. Queue state, lifecycle observation, and plugin delivery
 /// together, the way `agent-report` does for a local pane.
@@ -236,7 +242,7 @@ fn handle_remote_agent_report(
     kind: &str,
     json: String,
 ) -> Result<()> {
-    use yinz_runtime::agent::report::ReportTrace;
+    use yinz_agent_runtime::report::ReportTrace;
     use yinz_types::agent::report::{AgentReport, AgentReportState};
     use {yinz_types::agent, yinz_types::agent::HookEvent, yinz_types::agent::HookOutcome};
     let accepted_at = Instant::now();
@@ -249,7 +255,10 @@ fn handle_remote_agent_report(
         HookOutcome::Reported(agent) => AgentReportState::Set(agent),
         HookOutcome::Nothing => AgentReportState::Unchanged,
     };
-    let trace = ReportTrace::new(accepted_at);
+    let trace = ReportTrace::new(
+        accepted_at,
+        Some(senders.context()?.paths.agent_environment().report_log()),
+    );
     senders
         .send_to_screen(ScreenInstruction::AgentReport(
             AgentReport {
@@ -1672,13 +1681,23 @@ impl Pty {
     /// rerun after being stranded) names its own dump; from here this session deletes it when
     /// the pane closes. The session it came from forgot it when it let the pane go.
     pub(crate) fn claim_scrollback_dump(&mut self, terminal_id: TerminalId, command: &RunCommand) {
-        if let Some(dump) = yinz_bus::scrollback_dump::scrollback_dump_in_command(command) {
+        let tmp_dir = match self.bus.senders.context() {
+            Ok(context) => context.paths.tmp_dir().to_path_buf(),
+            Err(error) => {
+                Err::<(), _>(error)
+                    .context("claim scrollback dump")
+                    .non_fatal();
+                return;
+            },
+        };
+        if let Some(dump) = yinz_bus::scrollback_dump::scrollback_dump_in_command(&tmp_dir, command)
+        {
             // A pane rerun on another dump no longer shows the one it had, and nothing else
             // would delete that one now that its entry is replaced.
             if let Some(previous) = self.scrollback_dumps.insert(terminal_id, dump.clone())
                 && previous != dump
             {
-                yinz_bus::scrollback_dump::remove_scrollback_dump(&previous).non_fatal();
+                yinz_bus::scrollback_dump::remove_scrollback_dump(&tmp_dir, &previous).non_fatal();
             }
         }
     }
@@ -1751,7 +1770,7 @@ impl Pty {
         let terminal_id = match self.reserve_terminal_id() {
             Ok(terminal_id) => terminal_id,
             Err(error) => {
-                yinz_bus::scrollback_dump::remove_scrollback_dump(&scrollback_dump).non_fatal();
+                remove_dump(&self.bus.senders, &scrollback_dump).non_fatal();
                 return Err(error).with_context(err_context);
             },
         };
@@ -1784,7 +1803,7 @@ impl Pty {
     /// Delete the scrollback dump the editor in this pane was opened on, if it has one.
     fn remove_scrollback_dump(&mut self, terminal_id: TerminalId) {
         if let Some(path) = self.scrollback_dumps.remove(&terminal_id) {
-            yinz_bus::scrollback_dump::remove_scrollback_dump(&path).non_fatal();
+            remove_dump(&self.bus.senders, &path).non_fatal();
         }
     }
 
@@ -2115,7 +2134,7 @@ impl Drop for Pty {
         }
         // Editors whose process this session no longer tracks still leave no dump behind.
         for path in std::mem::take(&mut self.scrollback_dumps).into_values() {
-            yinz_bus::scrollback_dump::remove_scrollback_dump(&path).non_fatal();
+            remove_dump(&self.bus.senders, &path).non_fatal();
         }
     }
 }

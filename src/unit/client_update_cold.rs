@@ -29,11 +29,14 @@ fn cold_recovery_worker() {
     )
     .unwrap();
     let installation: Installation = serde_json::from_value(
-        crate::live_update::participate(yinz_types::update_client::ParticipantInvocation {
-            executable: request.binary.clone(),
-            data_dir: Some(request.data.clone()),
-            request: ParticipantRequest::Inventory,
-        })
+        crate::live_update::participate(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
+            yinz_types::update_client::ParticipantInvocation {
+                executable: request.binary.clone(),
+                data_dir: Some(request.data.clone()),
+                request: ParticipantRequest::Inventory,
+            },
+        )
         .unwrap(),
     )
     .unwrap();
@@ -118,6 +121,7 @@ fn cold_recovery_worker() {
     drop(store);
     if request.uncertain_adoption {
         let error = crate::live_update::coordinator::run(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
             &request.socket,
             &request.data,
             &request.operation,
@@ -137,11 +141,21 @@ fn cold_recovery_worker() {
         document.ownership[0].1 = yinz_types::session_migration::MigrationOwnership::Released;
         crate::live_update::journal::atomic_json(&snapshot, &document).unwrap();
     }
-    crate::live_update::coordinator::run(&request.socket, &request.data, &request.operation)
-        .unwrap();
+    crate::live_update::coordinator::run(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        &request.socket,
+        &request.data,
+        &request.operation,
+    )
+    .unwrap();
     // A lost caller acknowledgement does not re-adopt or replay an active source.
-    crate::live_update::coordinator::run(&request.socket, &request.data, &request.operation)
-        .unwrap();
+    crate::live_update::coordinator::run(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        &request.socket,
+        &request.data,
+        &request.operation,
+    )
+    .unwrap();
 }
 
 fn cold_recovery(uncertain_adoption: bool) {

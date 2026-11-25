@@ -438,7 +438,12 @@ fn publication_skips_disconnected_shared_client_but_acknowledges_connected_clien
     })
     .collect();
     let mut source = Connection::connect(&fixture.socket()).unwrap();
-    coordinator::publish_participants(&mut store, &mut source).unwrap();
+    coordinator::publish_participants(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        &mut store,
+        &mut source,
+    )
+    .unwrap();
     assert!(store
         .journal
         .participants
@@ -474,7 +479,12 @@ fn publication_skips_disconnected_shared_client_but_acknowledges_connected_clien
         route: Route::Client(departed),
         state: "prepared".into(),
     });
-    assert!(coordinator::publish_participants(&mut store, &mut source).is_err());
+    assert!(coordinator::publish_participants(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        &mut store,
+        &mut source
+    )
+    .is_err());
     assert_eq!(
         store.journal.participants.last().unwrap().state,
         "publishing"
@@ -905,6 +915,7 @@ fn coordinator_test_worker() {
     }
     eprintln!("coordinator stage: execute release");
     crate::live_update::coordinator::execute_release(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
         &mut store,
         &mut source,
         inventory,

@@ -13,7 +13,11 @@ fn from_cli_args(cli_args: &CliArgs) -> (Config, Option<LayoutInfo>, Options, Co
     cli_args
         .config_dir
         .get_or_insert_with(|| config_dir.path().to_path_buf());
-    let mut result = Setup::from_cli_args(&cli_args).unwrap();
+    let mut result = Setup::from_cli_args(
+        &cli_args,
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+    )
+    .unwrap();
     // Config is now a dependency, so builtin themes are loaded here as in production.
     // Keep these precedence snapshots focused on the config and layout theme declarations.
     for config in [&mut result.0, &mut result.3] {
@@ -182,7 +186,10 @@ fn layout_repository_aliases_resolve_after_cli_merges() {
             layout_string: string_layout.then(|| source.to_owned()),
             ..Default::default()
         };
-        let config = Setup::from_cli_args(&args).unwrap().0;
+        let config =
+            Setup::from_cli_args(&args, &yinz_runtime::RuntimePaths::from_process().unwrap())
+                .unwrap()
+                .0;
         let RunPluginLocation::Git(plugin) = &config.plugins.aliases["panel"].location else {
             panic!("Git alias")
         };
@@ -193,7 +200,11 @@ fn layout_repository_aliases_resolve_after_cli_merges() {
         assert_eq!(
             config
                 .clone()
-                .resolve_plugin_repositories(args.config.as_deref(), args.config_dir.as_deref())
+                .resolve_plugin_repositories(
+                    args.config.as_deref(),
+                    args.config_dir.as_deref(),
+                    &yinz_runtime::ConfigSearch::empty()
+                )
                 .unwrap(),
             config
         );

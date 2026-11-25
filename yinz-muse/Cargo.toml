@@ -9,7 +9,8 @@ description = "Binds a Muse session to its Yinz pane by session id, which its ho
 workspace = true
 
 [dependencies]
-yinz-runtime = { workspace = true }
+yinz-agent-runtime = { workspace = true }
+yinz-errors = { workspace = true }
 yinz-types = { workspace = true }
 anyhow = { workspace = true }
 nix = { workspace = true, features = ["fs", "process", "user"] }

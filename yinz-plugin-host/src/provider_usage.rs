@@ -312,7 +312,7 @@ fn claude(metadata: &mut FetchMetadata) -> ProviderUsage {
         Ok((status, body))
     };
     let config_override = std::env::var_os("CLAUDE_CONFIG_DIR");
-    let root = yinz_runtime::agent::paths::config_root(
+    let root = yinz_agent_runtime::paths::config_root(
         "claude",
         config_override.clone(),
         None,

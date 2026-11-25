@@ -16,7 +16,6 @@ use yinz_bus::ServerInstruction;
 use yinz_ipc::consts::ipc_connect;
 use yinz_ipc::ipc::{ClientToServerMsg, IpcSenderWithContext};
 use yinz_routing::wait_for_action_completion;
-use yinz_runtime::consts::{YINZ_SESSION_INFO_CACHE_DIR, YINZ_SOCK_DIR};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{LayoutInfo, OrphanedPane, SessionConnection, WarpPlacement};
 use yinz_types::input::actions::Action;
@@ -98,14 +97,17 @@ pub(super) fn switch_session(
     Ok(())
 }
 
-pub(super) fn delete_dead_session(session_name: &SessionName) -> Result<()> {
-    yinz_session::sessions::delete_session(session_name, false)
+pub(super) fn delete_dead_session(
+    paths: &yinz_runtime::RuntimePaths,
+    session_name: &SessionName,
+) -> Result<()> {
+    yinz_session::sessions::delete_session(paths, session_name, false)
         .with_context(|| format!("Failed to delete dead session: {:?}", session_name))
 }
 
-pub(super) fn delete_all_dead_sessions() -> Result<()> {
-    for session in dead_sessions(&YINZ_SOCK_DIR, &YINZ_SESSION_INFO_CACHE_DIR)? {
-        delete_dead_session(&session)?;
+pub(super) fn delete_all_dead_sessions(paths: &yinz_runtime::RuntimePaths) -> Result<()> {
+    for session in dead_sessions(paths.socket_dir(), paths.session_info_dir())? {
+        delete_dead_session(paths, &session)?;
     }
     Ok(())
 }
@@ -175,9 +177,9 @@ pub(super) fn disconnect_other_clients(env: &PluginEnv) {
         .context("failed to send disconnect other clients instruction");
 }
 
-pub(super) fn kill_sessions(session_names: Vec<SessionName>) {
+pub(super) fn kill_sessions(env: &PluginEnv, session_names: Vec<SessionName>) {
     for session_name in session_names {
-        let path = &*YINZ_SOCK_DIR.join(&session_name);
+        let path = &env.paths.socket_dir().join(&session_name);
         match ipc_connect(path) {
             Ok(stream) => {
                 let _ = IpcSenderWithContext::<ClientToServerMsg>::new(stream)
@@ -199,7 +201,7 @@ pub(super) fn kill_sessions(session_names: Vec<SessionName>) {
 const KILL_WEDGE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(super) fn kill_sessions_and_reply(
-    _env: &mut PluginEnv,
+    env: &mut PluginEnv,
     session_names: Vec<SessionName>,
 ) -> Result<DecodedResponse> {
     use tokio::task::JoinSet;
@@ -207,7 +209,7 @@ pub(super) fn kill_sessions_and_reply(
     let result: Result<(), String> = runtime.block_on(async {
         let mut set: JoinSet<(SessionName, std::io::Result<()>)> = JoinSet::new();
         for name in session_names {
-            let path = YINZ_SOCK_DIR.join(&name);
+            let path = env.paths.socket_dir().join(&name);
             set.spawn(async move {
                 let res = yinz_ipc::ipc::async_send_kill_and_await(&path).await;
                 (name, res)
@@ -289,6 +291,7 @@ pub(super) fn warp_pane_from_session(
     placement: WarpPlacement,
 ) -> Result<DecodedResponse> {
     let result = yinz_bus::warp::warp_pane_from_session(
+        env.paths.socket_dir(),
         &env.server_session.current(),
         &from_session,
         pane_id,
@@ -322,6 +325,7 @@ pub(super) fn warp_tab_from_session(
     from_session: SessionName,
 ) -> Result<DecodedResponse> {
     let result = yinz_bus::warp::warp_tab_from_session(
+        env.paths.socket_dir(),
         &env.server_session.current(),
         &from_session,
         tab_id,
@@ -336,7 +340,7 @@ pub(super) fn adopt_orphaned_pane(
     host_id: SupervisorId,
     placement: WarpPlacement,
 ) -> Result<DecodedResponse> {
-    let result = crate::pty_host::cli::adopt_payload(host_id.as_str())
+    let result = crate::pty_host::cli::adopt_payload(env.paths.socket_dir(), host_id.as_str())
         .map_err(|e| format!("{e:#}"))
         .and_then(|payload| {
             yinz_bus::warp::adopt_pane_here(
@@ -361,8 +365,8 @@ pub(super) fn adopt_orphaned_pane(
 }
 
 #[cfg(unix)]
-pub(super) fn list_orphaned_panes(_env: &mut PluginEnv) -> Result<DecodedResponse> {
-    match crate::pty_host::cli::statuses() {
+pub(super) fn list_orphaned_panes(env: &mut PluginEnv) -> Result<DecodedResponse> {
+    match crate::pty_host::cli::statuses(env.paths.socket_dir()) {
         Ok(statuses) => value(
             statuses
                 .iter()
@@ -400,19 +404,20 @@ pub(super) fn list_orphaned_panes(env: &PluginEnv) -> Result<DecodedResponse> {
 const NO_DETACHABLE_PANES: &str = "detachable panes are not supported on this platform";
 
 pub(super) fn delete_dead_session_and_reply(
-    _env: &mut PluginEnv,
+    env: &mut PluginEnv,
     session_name: SessionName,
 ) -> Result<DecodedResponse> {
-    delete_dead_session(&session_name)?;
+    delete_dead_session(&env.paths, &session_name)?;
     value(true)
 }
 
-pub(super) fn delete_all_dead_sessions_and_reply(_env: &mut PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn delete_all_dead_sessions_and_reply(env: &mut PluginEnv) -> Result<DecodedResponse> {
     // Same budget as kill-all so the UX of "y to confirm" is consistent: the
     // host-side fs work for many dead sessions is bounded in wall time.
     let runtime = get_tokio_runtime();
     let result: Result<(), String> = runtime.block_on(async {
-        let fs_task = tokio::task::spawn_blocking(delete_all_dead_sessions);
+        let paths = env.paths.clone();
+        let fs_task = tokio::task::spawn_blocking(move || delete_all_dead_sessions(&paths));
         match tokio::time::timeout(KILL_WEDGE_TIMEOUT, fs_task).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(e))) => Err(format!("Failed to delete dead sessions: {}", e)),
@@ -565,6 +570,7 @@ pub(crate) fn session_list_snapshot(
 
             let (mut live_sessions_map, mut resurrectable_sessions_map) =
                 scan_session_list_default_dirs(
+                    &env.paths,
                     &session_name,
                     &current.available_layouts,
                     &plugin_list,

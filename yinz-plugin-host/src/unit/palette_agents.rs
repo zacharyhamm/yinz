@@ -168,6 +168,7 @@ fn run(request: &AgentRequest, data: &DataAccess) -> (Result<AgentReply, String>
     let (screen_tx, screen_rx) = unbounded();
     let (pty_tx, pty_rx) = unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_screen: Some(SenderWithContext::new(screen_tx)),
         to_pty: Some(SenderWithContext::new(pty_tx)),
         ..Default::default()
@@ -377,7 +378,7 @@ fn palette_create_project_offers_agents_and_a_terminal_in_a_new_repository() {
 
     assert_eq!(
         choices.len(),
-        yinz_runtime::agent::launch::offered().len() + 1
+        yinz_agent_runtime::launch::offered().len() + 1
     );
     assert!(
         matches!(&choices.last().unwrap().action, AgentAction::OpenTerminal { cwd } if *cwd == destination)
@@ -704,6 +705,7 @@ fn web_agent_launch_rechecks_the_repository_after_reserving_a_pane() {
         let host = Host::new(false, true, false);
         let (tx, rx) = unbounded();
         let senders = ThreadSenders {
+            context: Some(crate::test_env::test_context()),
             to_pty: Some(SenderWithContext::new(tx)),
             ..host.senders.clone()
         };
@@ -823,7 +825,9 @@ fn palette_current_directory_and_fresh_duplicate_targets() {
     let storage = tempfile::tempdir().unwrap();
     // FIXME: Audit that the environment access only happens in single-threaded code.
     unsafe { std::env::set_var("XDG_DATA_HOME", storage.path()) };
-    let metadata = yinz_runtime::home::xdg_data_dir()
+    let metadata = crate::test_env::test_paths()
+        .xdg_data_dir()
+        .to_path_buf()
         .join("bubblewrap/environments")
         .join(yinz_config::project_config::root_key(
             &repo.path().canonicalize().unwrap(),
@@ -900,7 +904,7 @@ fn recorded_run(root: &Path) -> agent_proto::agents::AgentRun {
         id: "codex:archived".into(),
         pane_id: 7,
         yinz_session_name: "old-session".into(),
-        host_id: yinz_runtime::host_identity::host_id(),
+        host_id: yinz_types::internal_ids::HostId::new("test-host"),
         origin_run_id: None,
         previous_run_id: Some("previous".into()),
         session_id: "archived".into(),
@@ -1005,6 +1009,7 @@ fn live_agent_last_reply_selects_assistant_prose_and_bounds_literal_previews() {
     // The asynchronous enrichment includes replies even without a known checkout.
     let (tx, rx) = unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_screen: Some(SenderWithContext::new(tx)),
         ..Default::default()
     };
@@ -2249,6 +2254,7 @@ fn palette_prompt_rejects_unpinned_conversations_before_local_or_peer_dispatch()
     let (temp, data) = repository();
     let (tx, rx) = unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_screen: Some(SenderWithContext::new(tx)),
         ..Default::default()
     };
@@ -2290,6 +2296,7 @@ fn palette_prompt_routes_guarded_text_without_launching_an_agent() {
     request.values = vec!["continue\nwith tests".into()];
     let (tx, rx) = unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_screen: Some(SenderWithContext::new(tx)),
         ..Default::default()
     };
@@ -2312,13 +2319,16 @@ fn palette_prompt_peer_uses_owning_session_socket_and_submission_identity() {
     use interprocess::local_socket::prelude::*;
     use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
     use yinz_types::agent::control::{AgentOutcome, AgentRequest as ControlRequest, AgentResponse};
-    fs::create_dir_all(&*yinz_runtime::consts::YINZ_SOCK_DIR).unwrap();
-    let directory = tempfile::tempdir_in(&*yinz_runtime::consts::YINZ_SOCK_DIR).unwrap();
+    fs::create_dir_all(crate::test_env::test_paths().socket_dir()).unwrap();
+    let directory = tempfile::tempdir_in(crate::test_env::test_paths().socket_dir()).unwrap();
     let name = format!(
         "{}-prompt",
         directory.path().file_name().unwrap().to_str().unwrap()
     );
-    let socket = yinz_runtime::consts::YINZ_SOCK_DIR.join(&name);
+    let socket = crate::test_env::test_paths()
+        .socket_dir()
+        .to_path_buf()
+        .join(&name);
     let listener = yinz_ipc::consts::ipc_bind(&socket).unwrap();
     let request = ControlRequest::Prompt {
         pane_id: PaneId::Terminal(TerminalId::new(7)),
@@ -2341,7 +2351,13 @@ fn palette_prompt_peer_uses_owning_session_socket_and_submission_identity() {
             assert!(matches!(receiver.recv_client_msg(), IpcRecv::Msg(ClientToServerMsg::ClientExited, _)));
         });
         assert_eq!(
-            prompt_peer(&name.into(), request).unwrap().outcome,
+            prompt_peer(
+                crate::test_env::test_paths().socket_dir(),
+                &name.into(),
+                request
+            )
+            .unwrap()
+            .outcome,
             AgentOutcome::Ok
         );
     });
@@ -2356,13 +2372,16 @@ fn palette_prompt_peer_bounds_sending_and_cleanup_when_peer_does_not_read() {
     use std::time::Instant;
     use yinz_types::agent::control::AgentRequest as ControlRequest;
 
-    fs::create_dir_all(&*yinz_runtime::consts::YINZ_SOCK_DIR).unwrap();
-    let directory = tempfile::tempdir_in(&*yinz_runtime::consts::YINZ_SOCK_DIR).unwrap();
+    fs::create_dir_all(crate::test_env::test_paths().socket_dir()).unwrap();
+    let directory = tempfile::tempdir_in(crate::test_env::test_paths().socket_dir()).unwrap();
     let name = format!(
         "{}-blocked-prompt",
         directory.path().file_name().unwrap().to_str().unwrap()
     );
-    let socket = yinz_runtime::consts::YINZ_SOCK_DIR.join(&name);
+    let socket = crate::test_env::test_paths()
+        .socket_dir()
+        .to_path_buf()
+        .join(&name);
     let listener = yinz_ipc::consts::ipc_bind(&socket).unwrap();
     let request = ControlRequest::Prompt {
         pane_id: PaneId::Terminal(TerminalId::new(7)),
@@ -2379,7 +2398,12 @@ fn palette_prompt_peer_bounds_sending_and_cleanup_when_peer_does_not_read() {
         scope.spawn(move || {
             let budget = Duration::from_millis(500);
             let started = Instant::now();
-            let response = control_peer(&name.into(), request, started + budget);
+            let response = control_peer(
+                crate::test_env::test_paths().socket_dir(),
+                &name.into(),
+                request,
+                started + budget,
+            );
             done.send((response, started.elapsed(), budget)).unwrap();
         });
         let connection = listener.accept().unwrap();
@@ -2436,6 +2460,7 @@ fn palette_prompt_library_replies_with_described_prompts_from_a_real_store() {
         .unwrap();
     let (tx, rx) = unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_screen: Some(SenderWithContext::new(tx)),
         should_silently_fail: true,
         ..Default::default()

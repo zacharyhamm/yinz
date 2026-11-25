@@ -276,8 +276,17 @@ pub(super) mod sequential_ssh {
             std::collections::HashMap::from([("PATH".into(), path)]),
         );
         let cancelled = std::sync::atomic::AtomicBool::new(false);
-        let forward =
-            yinz_client::remote_sessions::connect(HOST, &session, false, &cancelled, &env).unwrap();
+        let forward = yinz_client::remote_sessions::connect(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir(),
+            HOST,
+            &session,
+            false,
+            &cancelled,
+            &env,
+        )
+        .unwrap();
         let socket = forward.socket().to_owned();
         let _pixels = pixel_viewer(&socket);
         let local = tempfile::tempdir().unwrap();
@@ -297,6 +306,7 @@ pub(super) mod sequential_ssh {
             let stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
             std::thread::spawn(move || {
                 yinz_native_terminal::run_forwarded(
+                    std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process().unwrap()),
                     args,
                     opts,
                     Stream::from(stream).into(),

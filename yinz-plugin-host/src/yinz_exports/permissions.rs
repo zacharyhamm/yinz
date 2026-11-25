@@ -53,7 +53,7 @@ pub(super) fn request_permission(env: &PluginEnv, permissions: Vec<PermissionTyp
         ),
         (location, _) => location.clone(),
     };
-    if PermissionCache::from_path_or_default(None)
+    if PermissionCache::from_path(env.paths.permissions_cache().to_path_buf())
         .check_permissions(location.to_string(), &permissions)
     {
         env.permissions

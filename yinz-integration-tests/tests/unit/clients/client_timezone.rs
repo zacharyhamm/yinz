@@ -64,7 +64,11 @@ fn client_timezone_prepared_session_switch_uses_the_switching_clients_report() {
         );
         // An ordinary fake send override cannot intercept this prepared AttachClient.
         // Observing the report here verifies capture before the direct preparation socket write.
-        yinz_session::sessions::kill_session(&source.session_name().into()).unwrap();
+        yinz_session::sessions::kill_session(
+            &yinz_integration_tests::test_env::paths(),
+            &source.session_name().into(),
+        )
+        .unwrap();
         source.quit();
         destination.wait_for_exit();
     }

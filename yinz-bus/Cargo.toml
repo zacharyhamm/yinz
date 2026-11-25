@@ -13,6 +13,7 @@ yinz-config = { workspace = true }
 yinz-ipc = { workspace = true }
 yinz-session = { workspace = true }
 yinz-runtime = { workspace = true }
+yinz-agent-runtime = { workspace = true }
 yinz-types = { workspace = true }
 yinz-host-protocol = { workspace = true }
 yinz-process-api = { workspace = true }

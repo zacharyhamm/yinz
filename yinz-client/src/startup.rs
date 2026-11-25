@@ -29,6 +29,7 @@ const DETACHED_WINDOW_SIZE: Size = Size { cols: 50, rows: 50 };
 /// Everything the two entry points share while working out their first
 /// message to the server.
 pub(crate) struct StartupContext<'a> {
+    pub paths: &'a yinz_runtime::RuntimePaths,
     pub cli_args: &'a CliArgs,
     pub config_options: &'a Options,
     pub env: &'a EnvironmentVariables,
@@ -42,6 +43,7 @@ pub(crate) struct StartupContext<'a> {
 impl<'a> StartupContext<'a> {
     /// Context for a client that owns a controlling terminal.
     pub fn attached(
+        paths: &'a yinz_runtime::RuntimePaths,
         cli_args: &'a CliArgs,
         config_options: &'a Options,
         env: &'a EnvironmentVariables,
@@ -49,6 +51,7 @@ impl<'a> StartupContext<'a> {
         teardown: ClientTeardown,
     ) -> Self {
         Self {
+            paths,
             cli_args,
             config_options,
             env,
@@ -59,11 +62,13 @@ impl<'a> StartupContext<'a> {
 
     /// Context for spawning a server with no client attached to it.
     pub fn detached(
+        paths: &'a yinz_runtime::RuntimePaths,
         cli_args: &'a CliArgs,
         config_options: &'a Options,
         env: &'a EnvironmentVariables,
     ) -> Self {
         Self {
+            paths,
             cli_args,
             config_options,
             env,
@@ -114,6 +119,7 @@ impl<'a> StartupContext<'a> {
             config_file_path: Config::config_file_path(
                 self.cli_args.config.as_deref(),
                 self.cli_args.config_dir.as_deref(),
+                self.paths.config(),
             ),
             config_dir: self.cli_args.config_dir.clone(),
             should_ignore_config: self.cli_args.is_setup_clean(),
@@ -202,7 +208,7 @@ impl<'a> StartupContext<'a> {
                 )
             },
             ClientInfo::Attach(name, config_options) => {
-                let ipc_pipe = ipc_pipe_for_session(&name, self.teardown);
+                let ipc_pipe = ipc_pipe_for_session(self.paths, &name, self.teardown);
                 os_input.update_session_name(name);
 
                 // Attach uses the options carried on the variant rather than
@@ -234,7 +240,7 @@ impl<'a> StartupContext<'a> {
                 )
             },
             ClientInfo::Watch(name, _config_options) => {
-                let ipc_pipe = ipc_pipe_for_session(&name, self.teardown);
+                let ipc_pipe = ipc_pipe_for_session(self.paths, &name, self.teardown);
                 os_input.update_session_name(name);
 
                 (
@@ -255,7 +261,7 @@ impl<'a> StartupContext<'a> {
                     cwd,
                 );
 
-                let ipc_pipe = ipc_pipe_for_session(&name, self.teardown);
+                let ipc_pipe = ipc_pipe_for_session(self.paths, &name, self.teardown);
                 os_input.update_session_name(name.clone());
                 self.spawn_server(&**os_input, &ipc_pipe, &name);
 
@@ -272,7 +278,7 @@ impl<'a> StartupContext<'a> {
                     layout_cwd,
                 );
 
-                let ipc_pipe = ipc_pipe_for_session(&name, self.teardown);
+                let ipc_pipe = ipc_pipe_for_session(self.paths, &name, self.teardown);
                 os_input.update_session_name(name.clone());
                 self.spawn_server(&**os_input, &ipc_pipe, &name);
 
@@ -295,6 +301,7 @@ pub(crate) struct AttachFocus {
 
 /// Build the normal session handshake without acquiring a controlling terminal.
 pub fn native_first_message(
+    paths: &yinz_runtime::RuntimePaths,
     args: &CliArgs,
     options: &Options,
     env: &EnvironmentVariables,
@@ -305,7 +312,7 @@ pub fn native_first_message(
     graphical: bool,
     cwd: Option<PathBuf>,
 ) -> ClientToServerMsg {
-    let mut context = StartupContext::detached(args, options, env);
+    let mut context = StartupContext::detached(paths, args, options, env);
     context.terminal_window_size = size;
     let checked_native_layout = new_session && resurrection.is_none();
     let mut cli_assets = context.build_cli_assets(options, resurrection.or(layout), false, cwd);

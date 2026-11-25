@@ -73,7 +73,10 @@ fn acknowledged_kill_replies_after_the_orphan_sweep() {
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
             yinz_ipc::ipc::async_kill_session_with_completion(
-                &yinz_runtime::consts::YINZ_SOCK_DIR.join(&name),
+                &yinz_integration_tests::test_env::paths()
+                    .socket_dir()
+                    .to_path_buf()
+                    .join(&name),
             ),
         )
         .await
@@ -97,7 +100,10 @@ fn acknowledged_kill_reports_orphan_cleanup_failure() {
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
             yinz_ipc::ipc::async_kill_session_with_completion(
-                &yinz_runtime::consts::YINZ_SOCK_DIR.join(yinz.session_name()),
+                &yinz_integration_tests::test_env::paths()
+                    .socket_dir()
+                    .to_path_buf()
+                    .join(yinz.session_name()),
             ),
         )
         .await
@@ -115,7 +121,10 @@ fn check_progress_opt_in(report_progress: bool) {
     let mut yinz = start_yinz();
     let _pane = claim_first_terminal_and_wait_for_prompt(&yinz);
     let stream = yinz_ipc::consts::ipc_connect(
-        &yinz_runtime::consts::YINZ_SOCK_DIR.join(yinz.session_name()),
+        &yinz_integration_tests::test_env::paths()
+            .socket_dir()
+            .to_path_buf()
+            .join(yinz.session_name()),
     )
     .unwrap();
     stream
@@ -168,7 +177,10 @@ fn a_disconnected_progress_client_does_not_cancel_cleanup() {
     let mut yinz = start_yinz();
     let _pane = claim_first_terminal_and_wait_for_prompt(&yinz);
     let stream = yinz_ipc::consts::ipc_connect(
-        &yinz_runtime::consts::YINZ_SOCK_DIR.join(yinz.session_name()),
+        &yinz_integration_tests::test_env::paths()
+            .socket_dir()
+            .to_path_buf()
+            .join(yinz.session_name()),
     )
     .unwrap();
     let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(stream);

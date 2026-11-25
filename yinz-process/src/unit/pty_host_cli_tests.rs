@@ -2,9 +2,9 @@
 //! directory scan underneath it.
 //!
 //! `list`, `kill` and `kill_all` are deliberately **not** tested here: they all
-//! enumerate the real `$YINZ_SOCK_DIR/pty`, which is shared with whatever
+//! enumerate the real the socket dir/pty`, which is shared with whatever
 //! yinz sessions the developer running the suite happens to have open, and
-//! `kill_all()` would terminate their live detached panes. `YINZ_SOCK_DIR` is
+//! `kill_all()` would terminate their live detached panes. the socket dir is
 //! a `lazy_static` resolved once per process, so there is no way to point them
 //! somewhere safe from inside a test. `collect_from` takes its directory as an
 //! argument precisely so the scan itself can be covered without that risk.

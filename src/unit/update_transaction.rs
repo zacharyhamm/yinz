@@ -292,7 +292,12 @@ fn update_transaction_standalone_retry_recovers_but_refuses_session_journal() {
     let installation = Installation::new(true);
     let transaction = installation.prepare();
     drop(transaction);
-    assert!(recover_standalone(&installation.binary, &installation.data).is_err());
+    assert!(recover_standalone(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        &installation.binary,
+        &installation.data
+    )
+    .is_err());
     installation.open().rollback().unwrap();
     let mut transaction = Transaction::prepare(
         &installation.source,
@@ -304,7 +309,12 @@ fn update_transaction_standalone_retry_recovers_but_refuses_session_journal() {
     transaction.set_status(Status::Publishing).unwrap();
     transaction.publish_builtins().unwrap();
     drop(transaction);
-    recover_standalone(&installation.binary, &installation.data).unwrap();
+    recover_standalone(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        &installation.binary,
+        &installation.data,
+    )
+    .unwrap();
     installation.assert_old();
 }
 

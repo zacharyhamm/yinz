@@ -425,6 +425,7 @@ async fn reconnect_replays_a_report_cancelled_before_acknowledgement_in_order() 
                 received.to_str().unwrap().into(),
             ),
         ]),
+        &crate::tests::test_agent(),
     )
     .unwrap();
     registration.reporter = Some(stalled);

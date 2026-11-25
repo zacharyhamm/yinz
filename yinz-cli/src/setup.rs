@@ -16,8 +16,8 @@ use {
     crate::args::CliArgs, crate::args::Command, crate::args::SessionCommand, crate::args::Sessions,
     yinz_config::config::Config, yinz_config::config::ConfigError, yinz_config::consts::FEATURES,
     yinz_config::consts::YINZ_DEFAULT_THEMES, yinz_runtime::consts::VERSION,
-    yinz_runtime::consts::YINZ_CACHE_DIR, yinz_runtime::errors::prelude::*, yinz_runtime::home::*,
-    yinz_types::data::LayoutInfo, yinz_types::input::layout::Layout,
+    yinz_runtime::errors::prelude::*, yinz_runtime::home::*, yinz_runtime::ConfigSearch,
+    yinz_runtime::RuntimePaths, yinz_types::data::LayoutInfo, yinz_types::input::layout::Layout,
     yinz_types::input::options::Options,
 };
 
@@ -69,7 +69,7 @@ pub fn dump_default_config() -> std::io::Result<()> {
     dump_asset(DEFAULT_CONFIG)
 }
 
-pub fn dump_specified_layout(layout: &str) -> std::io::Result<()> {
+pub fn dump_specified_layout(layout: &str, search: &ConfigSearch) -> std::io::Result<()> {
     match layout {
         "strider" => dump_asset(STRIDER_LAYOUT),
         "default" => dump_asset(DEFAULT_LAYOUT),
@@ -79,7 +79,7 @@ pub fn dump_specified_layout(layout: &str) -> std::io::Result<()> {
         custom => {
             info!("Dump {custom} layout");
             let custom = add_layout_ext(custom);
-            let home = default_layout_dir();
+            let home = search.default_layout_dir();
             let path = home.map(|h| h.join(&custom));
             let layout_exists = path.as_ref().map(|p| p.exists()).unwrap_or_default();
 
@@ -142,21 +142,30 @@ pub struct Setup {
     #[clap(long, value_name = "SHELL", value_parser)]
     pub generate_auto_start: Option<String>,
 }
-pub fn load_config(args: &CliArgs) -> Result<Config, ConfigError> {
-    load_config_with(args, Config::load)
+/// Load the configuration `args` select; without `--config-dir`, `paths`' search finds the
+/// config dir. Every loader here takes the process's paths the same way.
+pub fn load_config(args: &CliArgs, paths: &RuntimePaths) -> Result<Config, ConfigError> {
+    load_config_with(args, Config::load, paths.config())
 }
 
 fn load_config_with(
     args: &CliArgs,
-    load: impl FnOnce(Option<&Path>, Option<&Path>, bool) -> Result<Config, ConfigError>,
+    load: impl FnOnce(Option<&Path>, Option<&Path>, bool, &ConfigSearch) -> Result<Config, ConfigError>,
+    search: &ConfigSearch,
 ) -> Result<Config, ConfigError> {
     let clean = matches!(&args.command, Some(Command::Setup(setup)) if setup.clean);
-    load(args.config.as_deref(), args.config_dir.as_deref(), clean)
+    load(
+        args.config.as_deref(),
+        args.config_dir.as_deref(),
+        clean,
+        search,
+    )
 }
 
 fn theme_loader(
     checked: bool,
-) -> impl Fn(&mut Config, Option<Options>, Option<PathBuf>) -> Result<Options, ConfigError> {
+) -> impl Fn(&mut Config, Option<Options>, Option<PathBuf>, &ConfigSearch) -> Result<Options, ConfigError>
+{
     if checked {
         yinz_config::config::apply_checked_themes
     } else {
@@ -166,29 +175,37 @@ fn theme_loader(
 
 impl Setup {
     /// Load terminal configuration and CLI overrides without reading a session layout.
-    pub fn config_without_layout(cli_args: &CliArgs) -> Result<(Config, Options), ConfigError> {
-        Self::config_without_layout_with(cli_args, false)
+    pub fn config_without_layout(
+        cli_args: &CliArgs,
+        paths: &RuntimePaths,
+    ) -> Result<(Config, Options), ConfigError> {
+        Self::config_without_layout_with(cli_args, false, paths)
     }
 
     /// Load native window settings through checked file reads without applying a session layout.
-    pub fn native_window_config(cli_args: &CliArgs) -> Result<(Config, Options), ConfigError> {
-        Self::config_without_layout_with(cli_args, true)
+    pub fn native_window_config(
+        cli_args: &CliArgs,
+        paths: &RuntimePaths,
+    ) -> Result<(Config, Options), ConfigError> {
+        Self::config_without_layout_with(cli_args, true, paths)
     }
 
     fn config_without_layout_with(
         cli_args: &CliArgs,
         checked: bool,
+        paths: &RuntimePaths,
     ) -> Result<(Config, Options), ConfigError> {
         let load = if checked {
             Config::load_checked
         } else {
             Config::load
         };
-        let mut config = load_config_with(cli_args, load)?;
+        let mut config = load_config_with(cli_args, load, paths.config())?;
         let options = theme_loader(checked)(
             &mut config,
             merge_attach_command_options(cli_args.options(), cli_args),
             cli_args.config_dir.clone(),
+            paths.config(),
         )?;
         Ok((config, options))
     }
@@ -203,23 +220,27 @@ impl Setup {
     /// 3. config options (`config.kdl`)
     pub fn from_cli_args(
         cli_args: &CliArgs,
+        paths: &RuntimePaths,
     ) -> Result<(Config, Option<LayoutInfo>, Options, Config, Options), ConfigError> {
         // note that this can potentially exit the process
-        Setup::handle_setup_commands(cli_args);
-        Self::from_cli_args_with(cli_args, false)
+        Setup::handle_setup_commands(cli_args, paths);
+        Self::from_cli_args_with(cli_args, false, paths)
     }
 
     /// Prepare a native connection with the same checked runtime reads as its window.
     pub fn native_connection_config(
         cli_args: &CliArgs,
+        paths: &RuntimePaths,
     ) -> Result<(Config, Option<LayoutInfo>, Options, Config, Options), ConfigError> {
-        Self::from_cli_args_with(cli_args, true)
+        Self::from_cli_args_with(cli_args, true, paths)
     }
 
     fn from_cli_args_with(
         cli_args: &CliArgs,
         checked: bool,
+        paths: &RuntimePaths,
     ) -> Result<(Config, Option<LayoutInfo>, Options, Config, Options), ConfigError> {
+        let search = paths.config();
         let load = if checked {
             Config::load_checked
         } else {
@@ -231,7 +252,7 @@ impl Setup {
             yinz_config::config::load_layout_and_config
         };
         let apply_themes = theme_loader(checked);
-        let config = startup_stage("cli.config", || load_config_with(cli_args, load))?;
+        let config = startup_stage("cli.config", || load_config_with(cli_args, load, search))?;
         let cli_config_options = merge_attach_command_options(cli_args.options(), cli_args);
 
         let mut config_without_layout = config.clone();
@@ -244,6 +265,7 @@ impl Setup {
                 cli_args.layout_string.as_deref(),
                 cli_args.layout.as_deref(),
                 std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                search,
             )
         })?;
 
@@ -252,6 +274,7 @@ impl Setup {
                 &mut config,
                 cli_config_options.clone(),
                 cli_args.config_dir.clone(),
+                search,
             )
         })?;
         let config_options_without_layout = startup_stage("cli.themes_without_layout", || {
@@ -259,12 +282,13 @@ impl Setup {
                 &mut config_without_layout,
                 cli_config_options,
                 cli_args.config_dir.clone(),
+                search,
             )
         })?;
 
         if let Some(Command::Setup(setup)) = &cli_args.command {
             setup
-                .from_cli_with_options(cli_args, &config_options)
+                .from_cli_with_options(cli_args, &config_options, paths)
                 .map_or_else(
                     |e| {
                         eprintln!("{:?}", e);
@@ -283,7 +307,7 @@ impl Setup {
     }
 
     /// General setup helpers
-    pub fn from_cli(&self) -> Result<()> {
+    pub fn from_cli(&self, search: &ConfigSearch) -> Result<()> {
         if self.clean {
             return Ok(());
         }
@@ -304,7 +328,7 @@ impl Setup {
         }
 
         if let Some(layout) = &self.dump_layout {
-            dump_specified_layout(layout)?;
+            dump_specified_layout(layout, search)?;
             std::process::exit(0);
         }
 
@@ -317,18 +341,34 @@ impl Setup {
     }
 
     /// Checks the merged configuration
-    pub fn from_cli_with_options(&self, opts: &CliArgs, config_options: &Options) -> Result<()> {
+    pub fn from_cli_with_options(
+        &self,
+        opts: &CliArgs,
+        config_options: &Options,
+        paths: &RuntimePaths,
+    ) -> Result<()> {
         if self.check {
-            Setup::check_defaults_config(opts, config_options)?;
+            Setup::check_defaults_config(opts, config_options, paths)?;
             std::process::exit(0);
         }
 
         Ok(())
     }
 
-    pub fn check_defaults_config(opts: &CliArgs, config_options: &Options) -> std::io::Result<()> {
-        let data_dir = opts.data_dir.clone().unwrap_or_else(get_default_data_dir);
-        let config_dir = opts.config_dir.clone().or_else(find_default_config_dir);
+    pub fn check_defaults_config(
+        opts: &CliArgs,
+        config_options: &Options,
+        paths: &RuntimePaths,
+    ) -> std::io::Result<()> {
+        let search = paths.config();
+        let data_dir = opts
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| paths.data_dir().to_path_buf());
+        let config_dir = opts
+            .config_dir
+            .clone()
+            .or_else(|| search.find_default_config_dir());
         let layout_dir = config_options
             .layout_dir
             .clone()
@@ -336,10 +376,12 @@ impl Setup {
         // The same helper the session uses, so this reports the folder plugins are actually
         // loaded from - absolutized included.
         let user_plugin_dir =
-            user_plugin_dir_or_default(config_options.user_plugin_dir.clone(), config_dir.clone());
-        let system_data_dir = system_data_dir();
+            user_plugin_dir_for(config_options.user_plugin_dir.clone(), config_dir.clone());
+        let system_data_dir =
+            std::path::Path::new(yinz_runtime::consts::SYSTEM_DEFAULT_DATA_DIR_PREFIX)
+                .join("share/yinz");
         let config_file =
-            Config::config_file_path(opts.config.as_deref(), opts.config_dir.as_deref());
+            Config::config_file_path(opts.config.as_deref(), opts.config_dir.as_deref(), search);
 
         let mut message = String::new();
 
@@ -348,7 +390,8 @@ impl Setup {
             writeln!(&mut message, "[CONFIG DIR]: \"{}\"", config_dir.display()).unwrap();
         } else {
             message.push_str("[CONFIG DIR]: Not Found\n");
-            let mut default_config_dirs = default_config_dirs()
+            let mut default_config_dirs = search
+                .default_config_dirs()
                 .iter()
                 .filter_map(|p| p.clone())
                 .collect::<Vec<PathBuf>>();
@@ -385,7 +428,7 @@ impl Setup {
             )
             .unwrap();
         }
-        writeln!(&mut message, "[CACHE DIR]: {}", YINZ_CACHE_DIR.display()).unwrap();
+        writeln!(&mut message, "[CACHE DIR]: {}", paths.cache_dir().display()).unwrap();
         writeln!(&mut message, "[DATA DIR]: \"{}\"", data_dir.display()).unwrap();
         message.push_str("[BUILTIN PLUGINS]: Embedded Scheme sources\n");
         if let Some(layout_dir) = layout_dir {
@@ -482,9 +525,9 @@ impl Setup {
             _ => {},
         }
     }
-    fn handle_setup_commands(cli_args: &CliArgs) {
+    fn handle_setup_commands(cli_args: &CliArgs, paths: &RuntimePaths) {
         if let Some(Command::Setup(setup)) = &cli_args.command {
-            setup.from_cli().map_or_else(
+            setup.from_cli(paths.config()).map_or_else(
                 |e| {
                     eprintln!("{:?}", e);
                     process::exit(1);

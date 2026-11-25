@@ -101,7 +101,11 @@ fn loading_context_uses_canonical_file_identity_for_storage_and_cache() {
     std::os::unix::fs::symlink(&absolute, &link).unwrap();
     let location = RunPluginLocation::File(absolute.clone());
     let owner = Url::from(&location);
-    let cache = YINZ_CACHE_DIR.join(owner.to_string()).join("plugin_cache");
+    let cache = crate::test_env::test_paths()
+        .cache_dir()
+        .to_path_buf()
+        .join(owner.to_string())
+        .join("plugin_cache");
 
     assert!(relative.is_relative());
     for (id, path) in [(1, relative), (2, absolute), (3, link)] {
@@ -945,7 +949,7 @@ fn request_while_initializing(
     if let Some(cache) = cache {
         let run = test.bridge.run_plugin_of_plugin_id(id).unwrap();
         let location = test.bridge.loaded_plugin_identity(id, run).location;
-        let mut granted = PermissionCache::from_path_or_default(Some(cache.to_path_buf()));
+        let mut granted = PermissionCache::from_path(cache.to_path_buf());
         granted.grant(location.to_string(), vec![PermissionType::RunCommands]);
         granted.write_to_file().unwrap();
     }

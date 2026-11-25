@@ -36,6 +36,7 @@ fn plugin_recovery_worker() {
         .unwrap();
         inventory.running_version = "0.0.0".into();
         let error = crate::live_update::coordinator::execute_release(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
             &mut store,
             &mut source,
             inventory,
@@ -55,6 +56,7 @@ fn plugin_recovery_worker() {
         );
     } else {
         crate::live_update::coordinator::run(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
             &request_ref.socket,
             &request_ref.data,
             &request_ref.operation,

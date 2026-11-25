@@ -189,7 +189,13 @@ fn a_cli_action_acts_for_an_attached_client_whenever_there_is_one() {
 fn a_change_for_no_client_leaves_no_client_configuration() {
     let mut configuration = SessionConfiguration::default();
     let (config, changed) = configuration
-        .reconfigure_runtime_config(&ClientId::NONE, "mouse_mode false".to_owned(), None, None)
+        .reconfigure_runtime_config(
+            &ClientId::NONE,
+            "mouse_mode false".to_owned(),
+            None,
+            None,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
         .unwrap();
     assert!(changed);
     assert_eq!(config.unwrap().options.mouse_mode, Some(false));

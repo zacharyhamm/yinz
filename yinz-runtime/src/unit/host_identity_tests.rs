@@ -1,12 +1,10 @@
 use super::*;
 use tempfile::TempDir;
 
-/// `resolve_from` rather than `host_id` throughout, for two reasons. The public function caches
-/// in a process-wide `OnceLock`, so only the first call in a test binary would decide anything
-/// and every test after it would assert against the first one's data dir. And the environment is
-/// process-global too: a test that set `YINZ_HOST_ID` would be seen by every test running
-/// beside it under a plain `cargo test`, which shares one process. `resolve_from` takes both out
-/// of the picture and is the whole of the behaviour otherwise.
+/// The environment arrives as an argument, never from the process: a test that set
+/// `YINZ_HOST_ID` would be seen by every test running beside it under a plain `cargo test`,
+/// which shares one process. `resolve_host_id` wraps `resolve_from` and is covered by the
+/// runtime context tests.
 #[test]
 fn an_id_is_minted_and_persisted_when_the_data_dir_has_none() {
     let dir = TempDir::new().unwrap();

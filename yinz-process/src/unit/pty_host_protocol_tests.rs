@@ -225,7 +225,12 @@ fn host_ids_are_short_and_distinct() {
 
 #[test]
 fn socket_paths_fit_in_sun_path() {
-    let path = socket_path(&new_host_id());
+    let path = socket_path(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
+        &new_host_id(),
+    );
     check_socket_path_length(&path, 0).expect("pty-host socket path does not fit in sockaddr_un");
 }
 

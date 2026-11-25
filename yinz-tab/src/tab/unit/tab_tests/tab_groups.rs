@@ -40,7 +40,11 @@ fn tab_group_toggle_reclaims_a_row_and_restores_declared_height() {
     for alias in [false, true] {
         for initially_enabled in [false, true] {
             let (sender, _receiver) = unbounded();
-            let mut senders = ThreadSenders::default().silently_fail_on_send();
+            let mut senders = ThreadSenders {
+                context: Some(crate::test_context()),
+                ..Default::default()
+            }
+            .silently_fail_on_send();
             senders.replace_to_plugin(SenderWithContext::new(sender));
             let mut tab = create_new_tab_with_senders(
                 Size {
@@ -172,7 +176,11 @@ fn tab_group_toggle_reclaims_a_row_and_restores_declared_height() {
 fn tab_group_toggle_preserves_floating_fullscreen() {
     for covers_ui in [false, true] {
         let (sender, _receiver) = unbounded();
-        let mut senders = ThreadSenders::default().silently_fail_on_send();
+        let mut senders = ThreadSenders {
+            context: Some(crate::test_context()),
+            ..Default::default()
+        }
+        .silently_fail_on_send();
         senders.replace_to_plugin(SenderWithContext::new(sender));
         let mut tab = create_new_tab_with_senders(
             Size {

@@ -19,9 +19,7 @@ use yinz_client::{start_client, ClientInfo};
 use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
 use yinz_ipc::probe::SessionProbe;
 use yinz_process::ssh;
-use yinz_runtime::consts::{
-    CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION, YINZ_SOCK_DIR,
-};
+use yinz_runtime::consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION};
 use yinz_runtime::errors::prelude::*;
 use yinz_runtime::termios::WireTermios;
 use yinz_session::sessions::{resurrection_layout, session_status};
@@ -42,6 +40,7 @@ const GENERATED_NAME_ATTEMPTS: usize = 3;
 /// Compatibility is checked before any local or remote startup side effects. `new` creates a
 /// session under an untaken name, generating one when `name` is absent.
 pub(crate) fn bootstrap(
+    paths: &yinz_runtime::RuntimePaths,
     name: Option<&str>,
     create: bool,
     new: bool,
@@ -74,10 +73,11 @@ pub(crate) fn bootstrap(
         .transpose()
         .context("decode terminal window size")?
         .unwrap_or(Size { rows: 24, cols: 80 });
-    yinz_runtime::logging::configure_logger();
-    yinz_runtime::consts::create_config_and_cache_folders();
-    yinz_runtime::shared::ensure_secure_dir(&YINZ_SOCK_DIR)?;
-    let sock_dir = YINZ_SOCK_DIR
+    yinz_runtime::logging::configure_logger(paths);
+    paths.create_config_and_cache_folders();
+    yinz_runtime::shared::ensure_secure_dir(paths.socket_dir())?;
+    let sock_dir = paths
+        .socket_dir()
         .canonicalize()
         .context("resolve remote socket directory")?;
     let requested = name;
@@ -87,7 +87,7 @@ pub(crate) fn bootstrap(
     let (name, socket, status, resurrectable, _creation) = loop {
         let name = match requested {
             Some(name) => SessionName::new(name),
-            None => yinz_session::sessions::generate_unique_session_name()
+            None => yinz_session::sessions::generate_unique_session_name(paths)
                 .map_err(std::io::Error::from)
                 .context("list remote sessions")?
                 .context("failed to generate a unique remote session name")?,
@@ -104,13 +104,13 @@ pub(crate) fn bootstrap(
             })
             .transpose()
             .context("wait for concurrent remote session creation")?;
-        let status = session_status(&name)
+        let status = session_status(paths, &name)
             .map_err(std::io::Error::from)
             .context("probe remote session")?;
         // Read once, so the name `new` refuses and the session `create_session` starts agree.
         let resurrectable = status == SessionProbe::Absent
             && (create || new)
-            && resurrection_layout(&name)
+            && resurrection_layout(paths, &name)
                 .map_err(anyhow::Error::msg)
                 .context("read remote session checkpoint")?
                 .is_some();
@@ -143,6 +143,7 @@ pub(crate) fn bootstrap(
     match status {
         SessionProbe::Alive => wait_until_ready(&socket)?,
         SessionProbe::Absent if create || new => create_session(
+            paths,
             &name,
             &socket,
             resurrectable,
@@ -257,6 +258,7 @@ fn wait_until_ready(socket: &Path) -> Result<()> {
 
 /// `resurrect` restores the session from its checkpoint instead of the configured layout.
 fn create_session(
+    paths: &yinz_runtime::RuntimePaths,
     name: &SessionName,
     socket: &Path,
     resurrect: bool,
@@ -266,18 +268,16 @@ fn create_session(
     terminal_window_size: Size,
 ) -> Result<()> {
     let (config, layout, options) = if resurrect {
-        let (config, options) = Setup::config_without_layout(opts)
+        let (config, options) = Setup::config_without_layout(opts, paths)
             .map_err(|e| anyhow!("{e}"))
             .context("load remote configuration without a session layout")?;
         let layout = Some(LayoutInfo::File(
-            yinz_runtime::consts::session_layout_cache_file_name(name)
-                .display()
-                .to_string(),
+            paths.session_layout_cache_file(name).display().to_string(),
             LayoutMetadata::default(),
         ));
         (config, layout, options)
     } else {
-        let (config, layout, options, _, _) = Setup::from_cli_args(opts)
+        let (config, layout, options, _, _) = Setup::from_cli_args(opts, paths)
             .map_err(|e| anyhow!("{e}"))
             .context("load remote configuration and layout")?;
         (config, layout, options)
@@ -303,6 +303,7 @@ fn create_session(
                 config_file_path: yinz_config::config::Config::config_file_path(
                     opts.config.as_deref(),
                     opts.config_dir.as_deref(),
+                    paths.config(),
                 ),
                 config_dir: opts.config_dir.clone(),
                 data_dir: opts.data_dir.clone(),
@@ -489,9 +490,9 @@ fn prepare(opts: &CliArgs, host: &str, name: Option<&str>) -> Result<StartupCanc
 }
 
 /// `yinz --remote HOST`: a new session on the host, named by `--session` or by the host.
-pub(crate) fn start(opts: &CliArgs, host: &str) -> Result<i32> {
+pub(crate) fn start(paths: &yinz_runtime::RuntimePaths, opts: &CliArgs, host: &str) -> Result<i32> {
     let cancellation = prepare(opts, host, opts.session.as_deref())?;
-    let local = load_local_config(opts)?;
+    let local = load_local_config(paths, opts)?;
     let target = if opts.session.is_none() {
         let Some(target) = recovery_target(host, &cancellation, &local.0.env, false)? else {
             return Ok(0);
@@ -500,13 +501,19 @@ pub(crate) fn start(opts: &CliArgs, host: &str) -> Result<i32> {
     } else {
         Target::New(opts.session.clone())
     };
-    run(opts, host, target, &cancellation, local)
+    run(paths, opts, host, target, &cancellation, local)
 }
 
-pub(crate) fn attach(opts: &CliArgs, host: &str, name: Option<&str>, create: bool) -> Result<i32> {
+pub(crate) fn attach(
+    paths: &yinz_runtime::RuntimePaths,
+    opts: &CliArgs,
+    host: &str,
+    name: Option<&str>,
+    create: bool,
+) -> Result<i32> {
     let cancellation = prepare(opts, host, name)?;
     // Discovery and attachment run the same SSH, so both use the configured environment.
-    let local = load_local_config(opts)?;
+    let local = load_local_config(paths, opts)?;
     let target = match name {
         Some(name) => Target::Named {
             name: name.to_owned(),
@@ -535,26 +542,43 @@ pub(crate) fn attach(opts: &CliArgs, host: &str, name: Option<&str>, create: boo
             }
         },
     };
-    run(opts, host, target, &cancellation, local)
+    run(paths, opts, host, target, &cancellation, local)
 }
 
 /// The local configuration file alone, for commands that only need its SSH environment.
-pub(crate) fn read_local_config(opts: &CliArgs) -> Result<yinz_config::config::Config> {
-    yinz_config::config::Config::load(opts.config.as_deref(), opts.config_dir.as_deref(), false)
-        .map_err(|e| anyhow!("{e}"))
-        .context("load local terminal configuration")
+pub(crate) fn read_local_config(
+    paths: &yinz_runtime::RuntimePaths,
+    opts: &CliArgs,
+) -> Result<yinz_config::config::Config> {
+    yinz_config::config::Config::load(
+        opts.config.as_deref(),
+        opts.config_dir.as_deref(),
+        false,
+        paths.config(),
+    )
+    .map_err(|e| anyhow!("{e}"))
+    .context("load local terminal configuration")
 }
 
 /// The local configuration whose environment every SSH invocation for this attach uses.
-pub(crate) fn load_local_config(opts: &CliArgs) -> Result<(yinz_config::config::Config, Options)> {
-    let mut config = read_local_config(opts).context("read local configuration")?;
-    let options = yinz_config::config::apply_themes(&mut config, None, opts.config_dir.clone())
-        .map_err(|e| anyhow!("{e}"))
-        .context("load local terminal theme")?;
+pub(crate) fn load_local_config(
+    paths: &yinz_runtime::RuntimePaths,
+    opts: &CliArgs,
+) -> Result<(yinz_config::config::Config, Options)> {
+    let mut config = read_local_config(paths, opts).context("read local configuration")?;
+    let options = yinz_config::config::apply_themes(
+        &mut config,
+        None,
+        opts.config_dir.clone(),
+        paths.config(),
+    )
+    .map_err(|e| anyhow!("{e}"))
+    .context("load local terminal theme")?;
     Ok((config, options))
 }
 
 fn run(
+    paths: &yinz_runtime::RuntimePaths,
     opts: &CliArgs,
     host: &str,
     mut target: Target,
@@ -566,13 +590,22 @@ fn run(
     let mut pane = None;
     loop {
         let connected = match target {
-            Target::Named { name, create } => {
-                connect(host, &name, create, &cancellation.cancelled, &config.env)
-                    .map(|forward| (forward, name))
-            },
-            Target::New(name) => {
-                connect_new(host, name.as_deref(), &cancellation.cancelled, &config.env)
-            },
+            Target::Named { name, create } => connect(
+                paths.socket_dir(),
+                host,
+                &name,
+                create,
+                &cancellation.cancelled,
+                &config.env,
+            )
+            .map(|forward| (forward, name)),
+            Target::New(name) => connect_new(
+                paths.socket_dir(),
+                host,
+                name.as_deref(),
+                &cancellation.cancelled,
+                &config.env,
+            ),
         };
         if cancellation.is_cancelled() {
             return Ok(yinz_client::INTERRUPTED_EXIT_STATUS);
@@ -582,6 +615,7 @@ fn run(
         // The client's startup signal guard can exit immediately, so publish ownership first.
         yinz_client::remote_sessions::set_forward(Some(forward));
         let outcome = start_client(
+            std::sync::Arc::new(paths.clone()),
             Box::new(os.clone()),
             opts.clone(),
             config.clone(),
@@ -625,6 +659,7 @@ struct SessionList {
 }
 
 pub(crate) fn list(
+    paths: &yinz_runtime::RuntimePaths,
     client_version: &str,
     contract: usize,
     bootstrap: usize,
@@ -636,18 +671,18 @@ pub(crate) fn list(
         let candidates =
             serde_json::from_str::<Vec<yinz_runtime::session_recovery::Candidate>>(dismiss)
                 .context("decode recovery dismissal")?;
-        yinz_session::sessions::dismiss_recovery(&candidates)?;
+        yinz_session::sessions::dismiss_recovery(paths, &candidates)?;
         return Ok(());
     }
     if recovery {
         println!(
             "{}",
-            serde_json::to_string(&yinz_session::sessions::recovery_candidates()?)
+            serde_json::to_string(&yinz_session::sessions::recovery_candidates(paths)?)
                 .context("encode recovery candidates")?
         );
         return Ok(());
     }
-    let mut sessions = yinz_cli::sessions::collect_sessions(false)
+    let mut sessions = yinz_cli::sessions::collect_sessions(paths, false)
         .map_err(std::io::Error::from)
         .context("collect remote sessions")?;
     yinz_cli::sessions::sort_sessions(&mut sessions, true);

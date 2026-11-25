@@ -73,6 +73,7 @@ fn failed_readiness_worker() {
     });
     inventory.running_version = "0.0.0".into();
     let error = crate::live_update::coordinator::execute_release(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
         &mut store,
         &mut source,
         inventory,
@@ -100,6 +101,7 @@ fn failed_readiness_worker() {
     // The original attachment is now gone. Repeating the update must not treat
     // that disappearance as permission to commit the unacknowledged handoff.
     let error = crate::live_update::coordinator::run(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
         &coordinator.socket,
         &coordinator.data,
         &coordinator.operation,
@@ -178,6 +180,7 @@ fn failed_readiness_worker() {
         .expect("source server death before committed recovery");
     });
     let error = crate::live_update::coordinator::run(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
         &coordinator.socket,
         &coordinator.data,
         &coordinator.operation,

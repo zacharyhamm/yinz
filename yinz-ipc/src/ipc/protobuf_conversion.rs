@@ -390,7 +390,7 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                     process_id: ProcessId::new(msg.process_id),
                     kind: msg.kind,
                 };
-                yinz_runtime::agent::report::validate_report(&report)?;
+                yinz_agent_runtime::report::validate_report(&report)?;
                 Ok(ClientToServerMsg::AgentReport(report))
             },
             Some(client_to_server_msg::Message::DetachSession(detach)) => {

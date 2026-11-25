@@ -219,7 +219,14 @@ impl Tab {
         target: ClientTabIndexOrPaneId,
         completion_tx: Option<NotificationEnd>,
     ) -> Result<()> {
-        let file = new_scrollback_dump_path();
+        let tmp_dir = self
+            .senders
+            .context()
+            .context("failed to locate the scrollback dump folder")?
+            .paths
+            .tmp_dir()
+            .to_path_buf();
+        let file = new_scrollback_dump_path(&tmp_dir);
         if let Err(error) = self
             .os_api
             .write_private_file(dump, &file)
@@ -242,7 +249,7 @@ impl Tab {
             ))
             .context("failed to ask for a scrollback editor");
         if sent.is_err() {
-            remove_scrollback_dump(&file).non_fatal();
+            remove_scrollback_dump(&tmp_dir, &file).non_fatal();
         }
         sent
     }

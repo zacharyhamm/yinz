@@ -1,9 +1,9 @@
 //! The most recently selected project, shared by sessions using a data directory.
 
-use crate::errors::prelude::*;
 use crossbeam::channel::{bounded, Receiver, Sender};
 use std::path::PathBuf;
 use std::thread::JoinHandle;
+use yinz_runtime::errors::prelude::*;
 
 #[derive(Default)]
 pub struct LastProject {

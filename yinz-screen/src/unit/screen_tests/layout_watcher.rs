@@ -190,7 +190,7 @@ fn layout_watcher_reload_uses_the_default_directory_when_unset() {
     screen.core.layout_dir = Some(dir.path().to_owned());
     let config = test_screen_config();
     let expected = yinz_config::layout::list_available_layouts(
-        yinz_runtime::home::default_layout_dir(),
+        test_context().paths.config().default_layout_dir(),
         &config.default_layout_name,
     );
     screen

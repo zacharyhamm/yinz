@@ -470,7 +470,7 @@ interactive-mode equivalence, or reconnect behavior.
   Oversized broadcasts discard `tool_response`. The new pruning
   characterization proves that a nested launch's success and revived ID vanish
   while its causal tool ID survives. Typed enrichment must happen before pruning.
-- `yinz-runtime/src/agent/report.rs` and `src/agent_report.rs`: the local reporter
+- `yinz-agent-runtime/src/report.rs` and `src/agent_report.rs`: the local reporter
   has a one-second watchdog and per-invocation report UUIDs. It has no durable
   operation receipt/retry journal. Those UUIDs do not identify provider calls.
 - `yinz-server/src/client_router.rs`: AgentReportAccepted means successful

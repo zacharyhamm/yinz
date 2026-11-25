@@ -478,6 +478,11 @@ fn create_new_screen_with_capture(
     session_is_mirrored: bool,
 ) -> (Screen, TtyStdinBytes, ServerReceiver) {
     let mut bus: Bus<ScreenInstruction> = Bus::empty();
+    bus.senders.context = Some(test_context());
+    bus.senders.session_checkpoint =
+        std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
+            test_context().paths.session_info_dir().to_path_buf(),
+        ));
     let fake_os_input = FakeInputOutput::default();
     let tty_stdin_bytes = fake_os_input.tty_stdin_bytes.clone();
     bus.os_input = Some(Box::new(fake_os_input));
@@ -624,6 +629,11 @@ impl MockScreen {
             Some(Box::new(self.os_input.clone())),
         )
         .should_silently_fail();
+        screen_bus.senders.context = Some(test_context());
+        screen_bus.senders.session_checkpoint =
+            std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
+                test_context().paths.session_info_dir().to_path_buf(),
+            ));
         screen_bus.senders.session = self.session_metadata.senders.session.clone();
         let debug = false;
         let config_file_path = self.session_metadata.config_file_path.clone();
@@ -726,6 +736,11 @@ impl MockScreen {
             Some(Box::new(self.os_input.clone())),
         )
         .should_silently_fail();
+        screen_bus.senders.context = Some(test_context());
+        screen_bus.senders.session_checkpoint =
+            std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
+                test_context().paths.session_info_dir().to_path_buf(),
+            ));
         screen_bus.senders.session = self.session_metadata.senders.session.clone();
         let debug = false;
         let config_file_path = self.session_metadata.config_file_path.clone();
@@ -984,8 +999,13 @@ impl MockScreen {
                 to_background_jobs: Some(to_background_jobs.clone()),
                 to_server: Some(to_server.clone()),
                 session: yinz_runtime::envs::SessionState::new("yinz-test".into()),
-                session_checkpoint: Default::default(),
+                session_checkpoint: std::sync::Arc::new(
+                    yinz_bus::background_jobs::SessionCheckpointWriter::new(
+                        test_context().paths.session_info_dir().to_path_buf(),
+                    ),
+                ),
                 session_ownership: None,
+                context: Some(test_context()),
                 should_silently_fail: true,
             },
             config_file_path: None,
@@ -1144,6 +1164,11 @@ fn create_fixed_size_screen() -> Screen {
 
 fn create_new_screen_with_message_capture(size: Size) -> (Screen, CapturedClientMessages) {
     let mut bus: Bus<ScreenInstruction> = Bus::empty();
+    bus.senders.context = Some(test_context());
+    bus.senders.session_checkpoint =
+        std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
+            test_context().paths.session_info_dir().to_path_buf(),
+        ));
     let fake_os_input = FakeInputOutput::default();
     let messages = fake_os_input.server_to_client_messages.clone();
     bus.os_input = Some(Box::new(fake_os_input));
@@ -1244,6 +1269,11 @@ fn create_new_screen_with_forward_capture(size: Size) -> (Screen, ForwardCapture
         channels::unbounded::<(PtyWriteInstruction, ErrorContext)>();
 
     let mut bus: Bus<ScreenInstruction> = Bus::empty();
+    bus.senders.context = Some(test_context());
+    bus.senders.session_checkpoint =
+        std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
+            test_context().paths.session_info_dir().to_path_buf(),
+        ));
     bus.senders.to_server = Some(SenderWithContext::new(server_tx));
     bus.senders.to_pty_writer = Some(SenderWithContext::new(pty_writer_tx));
     let fake_os_input = FakeInputOutput::default();
@@ -1404,6 +1434,11 @@ fn create_new_screen_with_theme_capture(size: Size) -> (Screen, ThemeCapture) {
         channels::unbounded::<(PtyWriteInstruction, ErrorContext)>();
 
     let mut bus: Bus<ScreenInstruction> = Bus::empty();
+    bus.senders.context = Some(test_context());
+    bus.senders.session_checkpoint =
+        std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
+            test_context().paths.session_info_dir().to_path_buf(),
+        ));
     bus.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
     bus.senders.to_pty_writer = Some(SenderWithContext::new(pty_writer_tx));
     let fake_os_input = FakeInputOutput::default();
@@ -1510,6 +1545,11 @@ fn drain_background_jobs(receiver: &Receiver<(BackgroundJob, ErrorContext)>) -> 
 
 fn create_non_mirrored_screen(size: Size) -> Screen {
     let mut bus: Bus<ScreenInstruction> = Bus::empty();
+    bus.senders.context = Some(test_context());
+    bus.senders.session_checkpoint =
+        std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
+            test_context().paths.session_info_dir().to_path_buf(),
+        ));
     let fake_os_input = FakeInputOutput::default();
     bus.os_input = Some(Box::new(fake_os_input));
     let client_attributes = ClientAttributes {
@@ -2194,3 +2234,17 @@ mod theme;
 mod waiting_pulse;
 
 mod migration;
+
+/// The runtime context screen test buses carry: paths under one scratch root for the test
+/// process, and the fixed host id the tests compare written rows against.
+pub(crate) fn test_context() -> std::sync::Arc<yinz_runtime::RuntimeContext> {
+    static ROOT: std::sync::LazyLock<tempfile::TempDir> =
+        std::sync::LazyLock::new(|| tempfile::tempdir().expect("create test path root"));
+    std::sync::Arc::new(yinz_runtime::RuntimeContext::new(
+        std::sync::Arc::new(
+            yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(ROOT.path()))
+                .expect("resolve test paths"),
+        ),
+        yinz_types::internal_ids::HostId::new("test-host"),
+    ))
+}

@@ -61,9 +61,10 @@ pub fn install(sh: &Shell, flags: flags::Install) -> anyhow::Result<()> {
     } else {
         destination
     };
-    let data_dir = flags
-        .data_dir
-        .unwrap_or_else(yinz_runtime::home::get_default_data_dir);
+    let data_dir = match flags.data_dir {
+        Some(data_dir) => data_dir,
+        None => default_data_dir()?,
+    };
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir)?;
     let binary = crate::target_dir()
         .join(build::profile_dir(&profile))
@@ -73,6 +74,14 @@ pub fn install(sh: &Shell, flags: flags::Install) -> anyhow::Result<()> {
     sh.copy_file(&binary, &staged)
         .context("stage installed binary")?;
     std::fs::rename(staged, destination).context("install native binary")
+}
+
+/// The data dir a Yinz started from this environment without `--data-dir` would use.
+fn default_data_dir() -> anyhow::Result<std::path::PathBuf> {
+    Ok(yinz_runtime::RuntimePaths::from_process()
+        .context("resolve the default data directory")?
+        .data_dir()
+        .to_path_buf())
 }
 
 fn install_profile(flags: &flags::Install) -> anyhow::Result<&str> {
@@ -106,7 +115,10 @@ pub fn run(sh: &Shell, flags: flags::Run) -> anyhow::Result<()> {
             .as_ref()
             .map(|data_dir| sh.current_dir().join(data_dir))
     };
-    let data_dir = data_dir.unwrap_or_else(yinz_runtime::home::get_default_data_dir);
+    let data_dir = match data_dir {
+        Some(data_dir) => data_dir,
+        None => default_data_dir()?,
+    };
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir)?;
     build::run_proto_codegen(sh, false);
 

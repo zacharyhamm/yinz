@@ -233,7 +233,7 @@ fn broker_on_a_pair() -> (UnixStream, std::thread::JoinHandle<Result<()>>) {
     let handle = std::thread::spawn(move || {
         // No pane is ever spawned in these tests, so the path is never used.
         let registry = Arc::new(PaneRegistry::new());
-        serve_connection(theirs, &PathBuf::from("/nonexistent"), &registry)
+        serve_connection(theirs, &PathBuf::from("/nonexistent"), &registry, None)
     });
     (ours, handle)
 }
@@ -341,7 +341,11 @@ fn a_version_mismatch_is_acknowledged_before_it_is_refused() {
 /// path is what keeps the two apart.
 #[test]
 fn the_broker_socket_is_named_for_the_protocol_it_speaks() {
-    let path = broker_socket_path();
+    let path = broker_socket_path(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
+    );
     let name = path
         .file_name()
         .expect("no file name")
@@ -622,12 +626,23 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
     let broker = std::thread::spawn(move || {
         for _ in 0..13 {
             let (stream, _) = listener.accept().expect("accept failed");
-            let _ = serve_connection(stream, std::path::Path::new("/bin/false"), &broker_registry);
+            let _ = serve_connection(
+                stream,
+                std::path::Path::new("/bin/false"),
+                &broker_registry,
+                None,
+            );
         }
     });
 
-    report_agent_hook_to(&socket, "token", "claude", r#"{"hook_event_name":"Stop"}"#)
-        .expect("a report for an attached pane is delivered");
+    report_agent_hook_to(
+        &socket,
+        "token",
+        "claude",
+        r#"{"hook_event_name":"Stop"}"#,
+        None,
+    )
+    .expect("a report for an attached pane is delivered");
     server_side
         .set_read_timeout(Some(std::time::Duration::from_secs(1)))
         .expect("timeout failed");
@@ -665,6 +680,7 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
         },
         "claude",
         &confirmation,
+        &crate::claude_turn::tests::test_paths(),
     )
     .unwrap();
     let BrokerToServerMsg::AgentReport { kind, json } = protocol::read_frame(&mut server_side)
@@ -696,6 +712,7 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
         },
         "claude",
         &background_idle,
+        &crate::claude_turn::tests::test_paths(),
     )
     .unwrap();
     let BrokerToServerMsg::AgentReport { json, .. } = protocol::read_frame(&mut server_side)
@@ -723,7 +740,7 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
             "tool_input": {"question": "x".repeat(80_000)}
         })
         .to_string();
-        report_agent_hook_to(&socket, "token", "claude", &payload).unwrap();
+        report_agent_hook_to(&socket, "token", "claude", &payload, None).unwrap();
         let BrokerToServerMsg::AgentReport { json, .. } = protocol::read_frame(&mut server_side)
             .unwrap()
             .unwrap()
@@ -783,8 +800,8 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
             "future_field": "preserved"
         }).to_string();
         let (local, local_raw) =
-            yinz_runtime::agent::hooks::parse_hook_event("claude", payload.clone()).unwrap();
-        report_agent_hook_to(&socket, "token", "claude", &payload).unwrap();
+            yinz_agent_runtime::hooks::parse_hook_event("claude", payload.clone()).unwrap();
+        report_agent_hook_to(&socket, "token", "claude", &payload, None).unwrap();
         let BrokerToServerMsg::AgentReport { kind, json } = protocol::read_frame(&mut server_side)
             .unwrap()
             .unwrap()
@@ -823,7 +840,7 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
         "turn_id": "remote-turn", "transcript_path": transcript,
         "permission_mode": "default", "future_field": "preserved"
     });
-    report_agent_hook_to(&socket, "token", "codex", &hook.to_string()).unwrap();
+    report_agent_hook_to(&socket, "token", "codex", &hook.to_string(), None).unwrap();
     let report = protocol::read_frame(&mut server_side)
         .unwrap()
         .unwrap()
@@ -857,6 +874,7 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
         "no-such-token",
         "claude",
         r#"{"hook_event_name":"Stop"}"#,
+        None,
     )
     .expect_err("a report for an unknown pane is refused");
     assert!(
@@ -887,7 +905,7 @@ fn oversized_native_hooks_are_read_for_pruning_not_rejected_at_intake() {
     .to_string();
     let bytes = read_native_hook(&mut Cursor::new(submit.as_bytes())).unwrap();
     assert_eq!(bytes, submit.as_bytes());
-    let (event, json) = yinz_runtime::agent::hooks::parse_hook_event("muse", submit).unwrap();
+    let (event, json) = yinz_agent_runtime::hooks::parse_hook_event("muse", submit).unwrap();
     let pruned = event.broadcast_json(json);
     assert!(pruned.len() <= HOOK_BROADCAST_MAX_BYTES);
     let event: yinz_types::agent::HookEvent = serde_json::from_str(&pruned).unwrap();
@@ -907,7 +925,7 @@ fn oversized_native_hooks_are_read_for_pruning_not_rejected_at_intake() {
     })
     .to_string();
     let bytes = read_native_hook(&mut Cursor::new(stop.as_bytes())).unwrap();
-    let (event, json) = yinz_runtime::agent::hooks::parse_hook_event("muse", stop).unwrap();
+    let (event, json) = yinz_agent_runtime::hooks::parse_hook_event("muse", stop).unwrap();
     assert_eq!(bytes.len(), json.len());
     let pruned = event.broadcast_json(json);
     assert!(pruned.len() <= HOOK_BROADCAST_MAX_BYTES);

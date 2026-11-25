@@ -421,7 +421,7 @@ fn ctrl_r_recalls_a_past_prompt_from_the_archive_into_the_draft() {
         id: "codex:past-prompts".into(),
         pane_id: 1,
         yinz_session_name: "archived-session".into(),
-        host_id: yinz_runtime::host_identity::host_id(),
+        host_id: yinz_integration_tests::test_env::host_id(),
         origin_run_id: None,
         previous_run_id: None,
         session_id: "past-prompts".into(),
@@ -822,9 +822,10 @@ fn command_palette_switches_to_a_live_session() {
         bytes == b"destination input"
     });
     // These in-process servers share one scanner, so the destination cannot offer a return trip.
-    yinz_session::sessions::kill_session(&yinz_types::internal_ids::SessionName::new(
-        source.session_name(),
-    ))
+    yinz_session::sessions::kill_session(
+        &yinz_integration_tests::test_env::paths(),
+        &yinz_types::internal_ids::SessionName::new(source.session_name()),
+    )
     .unwrap();
     source.quit();
     destination.wait_for_exit();
@@ -887,12 +888,20 @@ fn command_palette_detaches_only_its_client() {
 
 #[test]
 fn command_palette_offers_saved_sessions_and_keeps_source_when_resurrection_fails() {
-    use yinz_runtime::consts::YINZ_SESSION_INFO_CACHE_DIR;
     use yinz_runtime::session_checkpoint::write_checkpoint;
-    std::fs::create_dir_all(&*YINZ_SESSION_INFO_CACHE_DIR).unwrap();
+    std::fs::create_dir_all(
+        &yinz_integration_tests::test_env::paths()
+            .session_info_dir()
+            .to_path_buf(),
+    )
+    .unwrap();
     let saved = tempfile::Builder::new()
         .prefix("exited-")
-        .tempdir_in(&*YINZ_SESSION_INFO_CACHE_DIR)
+        .tempdir_in(
+            &yinz_integration_tests::test_env::paths()
+                .session_info_dir()
+                .to_path_buf(),
+        )
         .unwrap();
     let name = saved.path().file_name().unwrap().to_str().unwrap();
     write_checkpoint(
@@ -1216,7 +1225,7 @@ fn command_palette_agent_history_event_back_focus_and_archive_resume() {
         id: "codex:palette-history".into(),
         pane_id: 1,
         yinz_session_name: "archived-session".into(),
-        host_id: yinz_runtime::host_identity::host_id(),
+        host_id: yinz_integration_tests::test_env::host_id(),
         origin_run_id: None,
         previous_run_id: None,
         session_id: "palette-history".into(),
@@ -1504,7 +1513,13 @@ fn theme_picker_preview_cancel_save_and_reload() {
     assert_terminal_background(&shell, (0x28, 0x2a, 0x36));
     let saved = std::fs::read_to_string(&managed).unwrap();
     assert!(saved.contains("theme \"dracula\""), "{saved}");
-    let loaded = yinz_config::config::Config::load(None, Some(directory.path()), false).unwrap();
+    let loaded = yinz_config::config::Config::load(
+        None,
+        Some(directory.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert!(loaded.options.theme_dark.is_none(), "{saved}");
     assert!(loaded.options.theme_light.is_none(), "{saved}");
     yinz.quit();
@@ -2038,7 +2053,10 @@ fn session_palette_confirms_killing_others_and_deleting_their_saved_state() {
     });
     assert!(!shell.is_exited(), "bulk kill excludes the current session");
 
-    let saved = yinz_runtime::consts::YINZ_SESSION_INFO_CACHE_DIR.join(destination.session_name());
+    let saved = yinz_integration_tests::test_env::paths()
+        .session_info_dir()
+        .to_path_buf()
+        .join(destination.session_name());
     assert!(saved.exists());
     palette_query(&source, "Delete all saved sessions…");
     source.wait_until("delete targets and consequences", |s| {
@@ -2196,7 +2214,13 @@ fn configuration_palette_session_draft_can_be_saved_unchanged_permanently() {
     yinz.wait_until("unchanged override saved", |screen| {
         screen.contains("Saved permanently")
     });
-    let saved = yinz_config::config::Config::load(None, Some(config_dir.path()), false).unwrap();
+    let saved = yinz_config::config::Config::load(
+        None,
+        Some(config_dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(saved.options.pane_frames, Some(false));
     assert_eq!(
         saved.options.pane_animations,

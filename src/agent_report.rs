@@ -5,10 +5,10 @@ use std::{
 };
 use yinz_runtime::errors::prelude::*;
 use {
-    yinz_cli::args::CliAction, yinz_ipc::ipc::ClientToServerMsg, yinz_ipc::ipc::IpcRecv,
-    yinz_ipc::ipc::IpcSenderWithContext, yinz_ipc::ipc::ServerToClientMsg,
-    yinz_runtime::agent::report::reporting_watchdog, yinz_runtime::agent::report::ReportTrace,
-    yinz_runtime::agent::report::REPORT_DEADLINE, yinz_types::agent::report::AgentReport,
+    yinz_agent_runtime::report::reporting_watchdog, yinz_agent_runtime::report::ReportTrace,
+    yinz_agent_runtime::report::REPORT_DEADLINE, yinz_cli::args::CliAction,
+    yinz_ipc::ipc::ClientToServerMsg, yinz_ipc::ipc::IpcRecv, yinz_ipc::ipc::IpcSenderWithContext,
+    yinz_ipc::ipc::ServerToClientMsg, yinz_types::agent::report::AgentReport,
     yinz_types::agent::report::AgentReportState, yinz_types::data::PaneId,
     yinz_types::input::actions::Action,
 };
@@ -23,12 +23,16 @@ const UPDATE_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis
 const UPDATE_RETRY_MARGIN: std::time::Duration = std::time::Duration::from_millis(100);
 
 pub fn run(
+    paths: &yinz_runtime::RuntimePaths,
     mut action: CliAction,
     session: Option<String>,
     data_dir: Option<&std::path::Path>,
     started: Instant,
 ) -> Result<()> {
-    let trace = Arc::new(Mutex::new(ReportTrace::new(started)));
+    let trace = Arc::new(Mutex::new(ReportTrace::new(
+        started,
+        Some(paths.agent_environment().report_log()),
+    )));
     let remote = crate::remote_commands::selected().is_some();
     // The watchdog keeps a hook from stalling its agent. Its `_exit` also skips the atexit handler
     // that tears down an SSH forward, and no local agent is waiting on a remote report.
@@ -45,7 +49,8 @@ pub fn run(
             .lock()
             .map_err(|_| anyhow!("report trace poisoned"))?
             .enter("pane_owner");
-        let (session, caller) = crate::remote_commands::pane_target(session.map(Into::into))?;
+        let (session, caller) =
+            crate::remote_commands::pane_target(paths, session.map(Into::into))?;
         crate::commands::fill_caller_pane(&mut action, caller);
         {
             let mut t = trace.lock().map_err(|_| anyhow!("report trace poisoned"))?;
@@ -109,7 +114,7 @@ pub fn run(
         let session = match session {
             Some(session) => session,
             None => {
-                let sessions = yinz_session::sessions::get_sessions()
+                let sessions = yinz_session::sessions::get_sessions(paths)
                     .map_err(|_| anyhow!("cannot discover sessions"))?;
                 if sessions.len() != 1 {
                     return Err(anyhow!("specify a session for the report"));
@@ -118,7 +123,7 @@ pub fn run(
             },
         };
         yinz_session::sessions::validate_session_name(session.as_str()).map_err(|e| anyhow!(e))?;
-        yinz_runtime::agent::report::validate_report(&report)?;
+        yinz_agent_runtime::report::validate_report(&report)?;
         trace
             .lock()
             .map_err(|_| anyhow!("report trace poisoned"))?
@@ -148,7 +153,7 @@ pub fn run(
                 pane: pane_id.to_string(),
             }
         };
-        let target = crate::remote_commands::target(&session).socket;
+        let target = crate::remote_commands::target(paths, &session).socket;
         let deadline = started
             + if remote {
                 REMOTE_REPORT_DEADLINE
@@ -172,7 +177,7 @@ pub fn run(
                 Err(error) => {
                     if !remote
                         && may_retry()
-                        && (sealed_source || session_name_moving(data_dir, &target))
+                        && (sealed_source || session_name_moving(paths, data_dir, &target))
                     {
                         if !std::mem::replace(&mut connect_retried, true) {
                             let t = trace.lock().map_err(|_| anyhow!("report trace poisoned"))?;
@@ -217,8 +222,13 @@ pub fn run(
                     if let Some(hook) =
                         observation.filter(|_| crate::remote_commands::selected().is_none())
                     {
-                        yinz_process::claude_turn::start(&kind, &hook, observer_route)
-                            .with_context(|| format!("observe {kind} turn completion"))?;
+                        yinz_process::claude_turn::start(
+                            &kind,
+                            &hook,
+                            observer_route,
+                            &yinz_process::claude_turn::ObserverPaths::new(paths),
+                        )
+                        .with_context(|| format!("observe {kind} turn completion"))?;
                     }
                     return Ok(());
                 },
@@ -267,8 +277,13 @@ pub fn run(
 
 /// Whether a live update coordinator is moving this session's name between servers, so a
 /// missing endpoint is about to reappear. A dead session still fails at once.
-fn session_name_moving(data_dir: Option<&std::path::Path>, socket: &std::path::Path) -> bool {
+fn session_name_moving(
+    paths: &yinz_runtime::RuntimePaths,
+    data_dir: Option<&std::path::Path>,
+    socket: &std::path::Path,
+) -> bool {
     let data_dir = journal_data_dir(
+        paths,
         data_dir,
         std::env::var_os(yinz_runtime::envs::SESSION_DATA_DIR_ENV_KEY),
     );
@@ -284,6 +299,7 @@ fn session_name_moving(data_dir: Option<&std::path::Path>, socket: &std::path::P
 /// installed without `--data-dir`, so the pane's server names its own; anything else falls
 /// back to the default.
 fn journal_data_dir(
+    paths: &yinz_runtime::RuntimePaths,
     explicit: Option<&std::path::Path>,
     session: Option<std::ffi::OsString>,
 ) -> std::path::PathBuf {
@@ -294,7 +310,7 @@ fn journal_data_dir(
                 .map(std::path::PathBuf::from)
                 .filter(|dir| dir.is_absolute())
         })
-        .unwrap_or_else(yinz_runtime::home::get_default_data_dir)
+        .unwrap_or_else(|| paths.data_dir().to_path_buf())
 }
 
 fn report_parts(

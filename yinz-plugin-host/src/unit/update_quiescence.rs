@@ -109,6 +109,7 @@ fn web_agents_native_snapshot_blocks_quiescence_and_paused_calls_never_dispatch(
     let (to_screen, screen) = channels::unbounded();
     let (to_plugin, plugin) = channels::unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_screen: Some(SenderWithContext::new(to_screen)),
         to_plugin: Some(SenderWithContext::new(to_plugin)),
         ..Default::default()

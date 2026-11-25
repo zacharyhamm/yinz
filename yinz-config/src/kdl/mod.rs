@@ -26,7 +26,6 @@ use {crate::permission::GrantedPermission, crate::permission::PermissionCache};
 use {
     crate::theme::FrameConfig, crate::theme::Theme, crate::theme::Themes, crate::theme::UiConfig,
 };
-use {yinz_runtime::home::find_default_config_dir, yinz_runtime::home::get_layout_dir};
 use {
     yinz_types::data::InputMode, yinz_types::data::NewPanePlacement,
     yinz_types::data::PaletteColor, yinz_types::data::PermissionType,
@@ -1129,26 +1128,50 @@ impl Config {
         terminal_settings(&fragment.parse()?)
     }
 
+    /// Parse a configuration with no layout dir: a layout named by an action resolves only
+    /// against a configured `layout_dir`, else to a builtin.
     pub fn from_kdl(kdl_config: &str, base_config: Option<Config>) -> Result<Config, ConfigError> {
-        Self::from_kdl_with(kdl_config, base_config, ConfigRead::Ordinary)
+        Self::from_kdl_with(kdl_config, base_config, ConfigRead::Ordinary, None)
+    }
+
+    /// Parse a configuration whose relative layout names resolve against `layout_dir` when it
+    /// configures none itself. Loaders pass the session's layout dir: the `layouts` folder of
+    /// its explicit or discovered config dir.
+    pub fn from_kdl_in(
+        kdl_config: &str,
+        base_config: Option<Config>,
+        layout_dir: Option<&Path>,
+    ) -> Result<Config, ConfigError> {
+        Self::from_kdl_with(kdl_config, base_config, ConfigRead::Ordinary, layout_dir)
     }
 
     pub(crate) fn from_kdl_with(
         kdl_config: &str,
         base_config: Option<Config>,
         mode: ConfigRead,
+        layout_dir: Option<&Path>,
     ) -> Result<Config, ConfigError> {
         let mut config = base_config.unwrap_or_default();
         let kdl_config: KdlDocument = kdl_config.parse()?;
 
         let config_options = crate::kdl::options::from_kdl(&kdl_config)?;
         config.options = config.options.merge(config_options);
+        // Actions resolve a named layout while they parse. Without a configured layout dir they
+        // use the session's, which only the loader knows; the stored options keep `None`.
+        let parse_options = Options {
+            layout_dir: config
+                .options
+                .layout_dir
+                .clone()
+                .or_else(|| layout_dir.map(Path::to_path_buf)),
+            ..config.options.clone()
+        };
 
         if let Some(kdl_keybinds) = single_top_level_block(&kdl_config, "keybinds")? {
             config.keybinds = crate::kdl::keybinds::from_kdl_with(
                 kdl_keybinds,
                 config.keybinds,
-                &config.options,
+                &parse_options,
                 mode,
             )?;
         }
@@ -1179,7 +1202,7 @@ impl Config {
                 .extend(load_plugins_from_kdl(kdl_load_plugins)?);
         }
         if let Some(kdl_context_menu) = single_top_level_block(&kdl_config, "context_menu")? {
-            config.context_menu = context_menu_from_kdl(kdl_context_menu, &config.options, mode)?;
+            config.context_menu = context_menu_from_kdl(kdl_context_menu, &parse_options, mode)?;
         }
         if let Some(kdl_hooks) = single_top_level_block(&kdl_config, "hooks")? {
             let parsed_hooks = hooks_from_kdl(kdl_hooks, &mut config.hooks)?;

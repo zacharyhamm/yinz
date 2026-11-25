@@ -1,5 +1,4 @@
 //! Leased pane registrations shared by provider-specific conversation routers.
-use crate::errors::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -7,6 +6,7 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::SystemTime;
+use yinz_errors::prelude::*;
 
 pub struct Registration {
     pub dir: tempfile::TempDir,
@@ -15,19 +15,26 @@ pub struct Registration {
 }
 
 impl Registration {
-    pub fn new(root: &Path, prefix: &str, mut env: HashMap<String, String>) -> Result<Self> {
-        let sockets = std::path::absolute(&*crate::consts::YINZ_SOCK_DIR)
-            .context("resolve pane socket directory")?;
-        // YINZ_SOCKET_DIR takes the base; YINZ_SOCK_DIR appends the contract version.
+    /// Register a pane under `root`, routing reports to the sessions under `socket_dir` (the
+    /// local socket dir, including its contract suffix).
+    pub fn new(
+        root: &Path,
+        prefix: &str,
+        mut env: HashMap<String, String>,
+        socket_dir: &Path,
+        ensure_secure_dir: fn(&Path) -> Result<()>,
+    ) -> Result<Self> {
+        let sockets = std::path::absolute(socket_dir).context("resolve pane socket directory")?;
+        // YINZ_SOCKET_DIR takes the base; the socket dir appends the contract version.
         env.insert(
-            crate::envs::SOCKET_DIR_ENV_KEY.into(),
+            yinz_types::envs::SOCKET_DIR_ENV_KEY.into(),
             sockets
                 .parent()
                 .and_then(Path::to_str)
                 .context("encode pane socket directory")?
                 .into(),
         );
-        crate::shared::ensure_secure_dir(root).context("protect pane registry")?;
+        ensure_secure_dir(root).context("protect pane registry")?;
         let dir = tempfile::Builder::new()
             .prefix(prefix)
             .tempdir_in(root)
@@ -119,5 +126,5 @@ pub fn latest_binding<T: DeserializeOwned>(
 }
 
 #[cfg(test)]
-#[path = "../unit/agent_registry_tests.rs"]
+#[path = "unit/agent_registry_tests.rs"]
 mod tests;

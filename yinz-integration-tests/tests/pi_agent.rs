@@ -38,7 +38,10 @@ fn exercise_pi_launch(suppressed: bool) {
         snapshot.contains("shell$")
     });
     let socket = yinz_ipc::consts::ipc_connect(
-        &yinz_runtime::consts::YINZ_SOCK_DIR.join(yinz.session_name()),
+        &yinz_integration_tests::test_env::paths()
+            .socket_dir()
+            .to_path_buf()
+            .join(yinz.session_name()),
     )
     .unwrap();
     let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);
@@ -89,7 +92,7 @@ fn exercise_pi_launch(suppressed: bool) {
         .windows(2)
         .find(|args| args[0] == "--extension")
         .unwrap();
-    assert_ne!(extension[1], yinz_runtime::agent::pi::EXTENSION_ARGUMENT);
+    assert_ne!(extension[1], yinz_agent_runtime::pi::EXTENSION_ARGUMENT);
     assert!(std::fs::read_to_string(&extension[1])
         .unwrap()
         .contains("yinz-pi-agent-report"));
@@ -116,7 +119,10 @@ fn exercise_pi_launch(suppressed: bool) {
         };
         let raw = serde_json::to_string(&hook).unwrap();
         let socket = yinz_ipc::consts::ipc_connect(
-            &yinz_runtime::consts::YINZ_SOCK_DIR.join(yinz.session_name()),
+            &yinz_integration_tests::test_env::paths()
+                .socket_dir()
+                .to_path_buf()
+                .join(yinz.session_name()),
         )
         .unwrap();
         let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);
@@ -124,7 +130,7 @@ fn exercise_pi_launch(suppressed: bool) {
         receiver
             .set_recv_timeout(Some(Duration::from_secs(30)))
             .unwrap();
-        let trace = yinz_runtime::agent::report::ReportTrace::new(std::time::Instant::now());
+        let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
         sender
             .send_client_msg(ClientToServerMsg::AgentReport(AgentReport {
                 report_id: trace.report_id,

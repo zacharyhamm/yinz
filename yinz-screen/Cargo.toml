@@ -19,6 +19,7 @@ yinz-config = { workspace = true }
 yinz-host-protocol = { workspace = true }
 yinz-ipc = { workspace = true }
 yinz-runtime = { workspace = true }
+yinz-agent-runtime = { workspace = true }
 yinz-session = { workspace = true }
 yinz-types = { workspace = true }
 # For `ellipsize`, shared with the tab bars so the two ends of a lent pane title agree on how a
@@ -30,6 +31,8 @@ humantime = { workspace = true }
 log = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
+# The last-project file is replaced atomically through a temporary file.
+tempfile = { workspace = true }
 tokio = { workspace = true }
 unicode-width = { workspace = true }
 uuid = { workspace = true }

@@ -129,8 +129,14 @@ impl TerminalBytes {
                 Ok(n_bytes) => {
                     self.activity_flag.store(true, Ordering::Relaxed);
                     let bytes = &buf[..n_bytes];
-                    if self.debug {
-                        let _ = debug_to_file(bytes, self.terminal_id.get() as i32);
+                    if self.debug
+                        && let Ok(context) = self.senders.context()
+                    {
+                        let _ = debug_to_file(
+                            context.paths.log_dir(),
+                            bytes,
+                            self.terminal_id.get() as i32,
+                        );
                     }
                     self.async_send_to_screen(ScreenInstruction::PtyBytes(
                         self.terminal_id,

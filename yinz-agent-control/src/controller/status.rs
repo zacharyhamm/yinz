@@ -71,7 +71,11 @@ impl super::AgentController {
         Some(AgentStatus {
             pane_id,
             session: host.session_name().to_owned(),
-            host_id: yinz_runtime::host_identity::host_id(),
+            host_id: host
+                .host_id()
+                .context("agent status needs the host id")
+                .to_log()
+                .ok()?,
             tab_id: host.tab_for_pane(pane_id),
             is_suppressed: info.is_suppressed,
             program_status: info.program_status.clone(),
@@ -166,7 +170,11 @@ impl super::AgentController {
         Some(AgentStatus {
             pane_id,
             session: host.session_name().to_owned(),
-            host_id: yinz_runtime::host_identity::host_id(),
+            host_id: host
+                .host_id()
+                .context("agent status needs the host id")
+                .to_log()
+                .ok()?,
             tab_id: host.tab_for_pane(pane_id),
             is_suppressed: info.is_suppressed,
             program_status: info.program_status.clone(),

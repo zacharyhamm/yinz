@@ -111,7 +111,8 @@ impl TestRunner {
             ..Default::default()
         };
         let (config, default_layout_info, config_options, _, _) =
-            Setup::from_cli_args(&cli_args).expect("failed to load harness config");
+            Setup::from_cli_args(&cli_args, &test_env::paths())
+                .expect("failed to load harness config");
 
         let concurrency_slot = if self.skip_concurrency_slot {
             None
@@ -177,6 +178,7 @@ fn in_process_server_spawner(
             .name("in_process_yinz_server".to_string())
             .spawn(move || {
                 yinz_server::start_server_impl(
+                    test_env::paths(),
                     observer,
                     Box::new(fake_server_os_api),
                     socket_path,
@@ -259,6 +261,7 @@ fn spawn_client_thread(
             let is_a_reconnect = false;
             let start_detached_and_exit = false;
             yinz_client::start_client(
+                test_env::paths(),
                 Box::new(fake_client_os_api),
                 cli_args,
                 config,
@@ -869,6 +872,7 @@ impl TestSession {
             .spawn(move || {
                 yinz_client::cli_client::start_cli_client(
                     Box::new(fake_client_os_api),
+                    &test_env::paths(),
                     &yinz_types::internal_ids::SessionName::new(&session_name),
                     actions,
                     caller,
@@ -883,7 +887,7 @@ impl TestSession {
     }
 
     pub fn wait_for_serialized_session(&self) {
-        let session_dir = yinz_runtime::consts::session_info_folder_for_session(
+        let session_dir = test_env::paths().session_info_folder(
             &yinz_types::internal_ids::SessionName::new(&self.session_name),
         );
         let deadline = std::time::Instant::now() + crate::default_timeout();
@@ -916,7 +920,7 @@ impl TestSession {
         what: &str,
         predicate: impl Fn(&str) -> bool,
     ) -> String {
-        let session_dir = yinz_runtime::consts::session_info_folder_for_session(
+        let session_dir = test_env::paths().session_info_folder(
             &yinz_types::internal_ids::SessionName::new(&self.session_name),
         );
         let deadline = std::time::Instant::now() + crate::default_timeout();
@@ -939,7 +943,7 @@ impl TestSession {
     }
 
     pub fn resurrect(&mut self, size: Size) {
-        let layout_path = yinz_runtime::consts::session_layout_cache_file_name(
+        let layout_path = test_env::paths().session_layout_cache_file(
             &yinz_types::internal_ids::SessionName::new(&self.session_name),
         );
         {
@@ -1071,6 +1075,7 @@ impl TestSession {
             .spawn(move || {
                 yinz_client::cli_client::start_events_client(
                     Box::new(fake_client_os_api),
+                    &test_env::paths(),
                     &yinz_types::internal_ids::SessionName::new(&session_name),
                     events_cli,
                 )
@@ -1124,9 +1129,10 @@ impl TestSession {
         if self.main_client.thread.is_some() {
             self.main_client.fake_client_handle.kill_session();
         } else {
-            yinz_session::sessions::kill_session(&yinz_types::internal_ids::SessionName::new(
-                &self.session_name,
-            ))
+            yinz_session::sessions::kill_session(
+                &test_env::paths(),
+                &yinz_types::internal_ids::SessionName::new(&self.session_name),
+            )
             .expect("failed to deliver the integration-test server shutdown request");
         }
         self.wait_for_exit();

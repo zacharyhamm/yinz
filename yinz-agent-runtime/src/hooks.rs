@@ -449,5 +449,5 @@ fn extract_agy_last_assistant_message(tail: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
-#[path = "../unit/agent_hooks_tests.rs"]
+#[path = "unit/agent_hooks_tests.rs"]
 mod tests;

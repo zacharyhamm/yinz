@@ -8,26 +8,26 @@ pub mod consts;
 pub mod envs;
 pub mod errors;
 pub mod home;
-mod home_unix;
 pub mod host_identity;
-pub mod last_project;
 pub mod logging;
 pub mod own_binary;
 #[cfg(unix)]
 pub mod owned_dir;
+pub mod paths;
 pub mod session_checkpoint;
 pub mod session_recovery;
 pub mod shared;
 
 pub mod host_terminal_env;
 
-pub mod agent;
 #[cfg(unix)]
 pub mod termios;
 
 // Its own crate so the plugin wire API can parse plugin URLs without depending on the host
 // runtime; re-exported so the `yinz_runtime::plugin_location::` paths keep working.
 pub use yinz_plugin_location as plugin_location;
+
+pub use paths::{ConfigSearch, PathInputs, RuntimeContext, RuntimePaths};
 
 #[cfg(target_os = "windows")]
 compile_error!("Yinz does not support Windows");

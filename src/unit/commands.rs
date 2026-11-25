@@ -88,7 +88,13 @@ fn session_killing_includes_every_non_absent_socket() {
 fn a_kill_requires_completion_and_always_cleans_up_unconfirmed_shutdowns() {
     use std::cell::Cell;
     for probe in [SessionProbe::Alive, SessionProbe::Unresponsive] {
-        assert!(kill_outcome(Ok(probe), || Ok(()), || panic!("already complete")).is_ok());
+        assert!(kill_outcome(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
+            Ok(probe),
+            || Ok(()),
+            || panic!("already complete")
+        )
+        .is_ok());
         for kind in [
             io::ErrorKind::TimedOut,
             io::ErrorKind::UnexpectedEof,
@@ -99,6 +105,7 @@ fn a_kill_requires_completion_and_always_cleans_up_unconfirmed_shutdowns() {
         ] {
             let swept = Cell::new(false);
             let result = kill_outcome(
+                &yinz_runtime::RuntimePaths::from_process().unwrap(),
                 Ok(probe),
                 || Err(kind.into()),
                 || {
@@ -110,13 +117,26 @@ fn a_kill_requires_completion_and_always_cleans_up_unconfirmed_shutdowns() {
             assert!(result.is_err(), "fallback must not confirm server shutdown");
         }
     }
-    assert!(kill_outcome(Ok(SessionProbe::Absent), || panic!("absent"), || Ok(1)).is_ok());
-    assert!(kill_outcome(Ok(SessionProbe::Absent), || panic!("absent"), || Ok(0)).is_err());
+    assert!(kill_outcome(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        Ok(SessionProbe::Absent),
+        || panic!("absent"),
+        || Ok(1)
+    )
+    .is_ok());
+    assert!(kill_outcome(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        Ok(SessionProbe::Absent),
+        || panic!("absent"),
+        || Ok(0)
+    )
+    .is_err());
     for probe in [
         Ok(SessionProbe::Absent),
         Err(io::ErrorKind::PermissionDenied),
     ] {
         let result = kill_outcome(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
             probe,
             || panic!("not deliverable"),
             || Err("cleanup failed".into()),
@@ -128,8 +148,12 @@ fn a_kill_requires_completion_and_always_cleans_up_unconfirmed_shutdowns() {
 #[test]
 fn only_an_absent_named_session_allows_creation() {
     let creation_allowed = |probe| {
-        named_session_exists_or_error(&yinz_types::internal_ids::SessionName::new("named"), probe)
-            .map(|session_exists| !session_exists)
+        named_session_exists_or_error(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
+            &yinz_types::internal_ids::SessionName::new("named"),
+            probe,
+        )
+        .map(|session_exists| !session_exists)
     };
 
     assert_eq!(creation_allowed(Ok(SessionProbe::Alive)), Ok(false));
@@ -141,6 +165,7 @@ fn only_an_absent_named_session_allows_creation() {
     assert_eq!(
         creation_allowed(Err(io::ErrorKind::PermissionDenied)),
         Err(session_listing_error_message(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
             io::ErrorKind::PermissionDenied
         ))
     );

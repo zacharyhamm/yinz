@@ -4,7 +4,10 @@ use super::*;
 fn launch_transaction_journal_scopes_and_guards_the_authors_revision() {
     let directory = tempfile::tempdir().unwrap();
     let data = DataAccess::sqlite(directory.path());
-    let senders = ThreadSenders::default();
+    let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
+        ..Default::default()
+    };
     let journal = Journal::new(&data, &senders, "test").unwrap();
     journal.ensure().unwrap();
     let receipt = fresh("test", "digest".into());
@@ -22,7 +25,10 @@ fn launch_transaction_journal_scopes_and_guards_the_authors_revision() {
 fn launch_transaction_unknown_observation_has_no_side_effects_or_exec_permission() {
     let directory = tempfile::tempdir().unwrap();
     let data = DataAccess::sqlite(directory.path());
-    let senders = ThreadSenders::default();
+    let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
+        ..Default::default()
+    };
     let response = status("lost", &senders, &data);
     let receipt = response.launch.unwrap();
     assert_eq!(receipt.outcome, LaunchOutcome::Unknown);
@@ -34,7 +40,10 @@ fn launch_transaction_unknown_observation_has_no_side_effects_or_exec_permission
 fn launch_transaction_restart_and_conflict_never_replay_preparation() {
     let directory = tempfile::tempdir().unwrap();
     let data = DataAccess::sqlite(directory.path());
-    let senders = ThreadSenders::default();
+    let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
+        ..Default::default()
+    };
     let request = LaunchRequest {
         placement: Default::default(),
         spec: Default::default(),
@@ -129,6 +138,7 @@ impl Host {
         let (screen_tx, screen) = channels::unbounded();
         let (pty_tx, pty) = channels::unbounded();
         let senders = ThreadSenders {
+            context: Some(crate::test_env::test_context()),
             to_screen: Some(SenderWithContext::new(screen_tx)),
             to_pty: Some(SenderWithContext::new(pty_tx)),
             ..Default::default()
@@ -798,6 +808,7 @@ fn launch_transaction_revoked_launch_stays_pending_until_preparation_resources_a
                         entered_tx.send(()).unwrap();
                         release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                         prepare_automation_agent(
+                            &crate::test_env::test_paths(),
                             spec,
                             cwd,
                             None,
@@ -905,6 +916,7 @@ fn launch_transaction_concurrent_identical_requests_observe_the_original_prepara
                     entered.wait();
                     release.wait();
                     prepare_automation_agent(
+                        &crate::test_env::test_paths(),
                         spec,
                         cwd,
                         None,

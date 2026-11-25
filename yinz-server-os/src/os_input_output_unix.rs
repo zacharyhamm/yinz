@@ -542,12 +542,14 @@ impl UnixPtyBackend {
         }
     }
 
+    /// Relabel this session's supervisors under `sockets`, the local socket dir.
     pub fn rename_pty_host_session(
         &self,
+        sockets: &std::path::Path,
         old: &yinz_types::internal_ids::SessionName,
         new: &yinz_types::internal_ids::SessionName,
     ) -> Result<()> {
-        self.rename_pty_host_session_in(&crate::pty_host::protocol::socket_dir(), old, new)
+        self.rename_pty_host_session_in(&crate::pty_host::protocol::socket_dir(sockets), old, new)
     }
 
     fn rename_pty_host_session_in(

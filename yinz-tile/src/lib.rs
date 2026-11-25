@@ -4,6 +4,7 @@ pub mod prelude;
 pub mod text;
 pub mod ui_components;
 
+pub use yinz_agent_runtime as agent;
 /// Scheme plugin naming and editing utilities.
 ///
 /// ```
@@ -15,4 +16,3 @@ pub mod ui_components;
 /// ```
 pub use yinz_plugin_authoring::authoring as plugin_authoring;
 pub use yinz_project_config as project_config;
-pub use yinz_runtime::agent;

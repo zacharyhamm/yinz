@@ -11,8 +11,11 @@ pub fn exercise_live_switch(opts: CliArgs, cli_switch: impl FnOnce()) -> Result<
         ..Default::default()
     };
     let (wake, wakes) = mpsc::channel();
-    let config = load_native_config(&opts)?;
+    // The live fixture isolates the socket and cache dirs through the environment.
+    let paths = std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process()?);
+    let config = load_native_config(&opts, &paths)?;
     let mut app = App::new(
+        paths,
         args,
         opts,
         config,

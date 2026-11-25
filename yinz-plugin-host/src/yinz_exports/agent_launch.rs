@@ -61,7 +61,7 @@ pub(super) fn spawn_agent(
             }
         });
         let kind =
-            yinz_runtime::agent::launch::kind_for_spec(&spec).unwrap_or_else(|| "true".into());
+            yinz_agent_runtime::launch::kind_for_spec(&spec).unwrap_or_else(|| "true".into());
         context.insert(AGENT_PANE_CONTEXT.to_owned(), kind);
         let origin = env.originating_plugin(context);
         let request = yinz_types::agent::launch::LaunchRequest {
@@ -76,6 +76,7 @@ pub(super) fn spawn_agent(
             remote_host: None,
             new_project: None,
         };
+        let paths = env.paths.clone();
         let response = super::launch_transaction::launch_with_prepare(
             format!(
                 "{}.{}",
@@ -91,6 +92,7 @@ pub(super) fn spawn_agent(
             name,
             Some(Box::new(|spec| {
                 prepare_agent(
+                    &paths,
                     spec,
                     source,
                     cwd,
@@ -185,6 +187,7 @@ impl std::fmt::Display for AgentSpawnError {
 
 /// Shared checkout preparation for plugin and direct CLI launches. Paths are already host paths.
 pub(super) fn prepare_agent(
+    paths: &yinz_runtime::RuntimePaths,
     spec: &AgentSpawnSpec,
     source: PathBuf,
     cwd: Option<PathBuf>,
@@ -192,16 +195,18 @@ pub(super) fn prepare_agent(
     session_name: &SessionName,
 ) -> Result<PreparedAgent, AgentSpawnError> {
     prepare_agent_with_plan(
+        paths,
         spec,
         source,
         cwd,
         data_access,
         session_name,
-        yinz_runtime::agent::launch::plan,
+        yinz_agent_runtime::launch::plan,
     )
 }
 
 pub(super) fn prepare_agent_with_plan(
+    paths: &yinz_runtime::RuntimePaths,
     spec: &AgentSpawnSpec,
     source: PathBuf,
     cwd: Option<PathBuf>,
@@ -220,9 +225,11 @@ pub(super) fn prepare_agent_with_plan(
         }
         .canonicalize()
         .map_err(|error| format!("resolve Bubblewrap launch directory: {error}"))?;
-        let environment =
-            yinz_config::project_config::bubblewrap::Environment::for_project(&validated_cwd)
-                .map_err(|error| format!("{error:#}"))?;
+        let environment = yinz_config::project_config::bubblewrap::Environment::for_project(
+            &validated_cwd,
+            paths,
+        )
+        .map_err(|error| format!("{error:#}"))?;
         environment
             .preflight()
             .map_err(|error| format!("{error:#}"))?;
@@ -257,7 +264,7 @@ pub(super) fn prepare_agent_with_plan(
     };
     // Resolve reporting assets before Git changes, so an unwritable data directory cannot
     // strand a fresh checkout. A reused opening prompt only changes the final command text.
-    yinz_runtime::agent::pi::prepare_command(&mut command)?;
+    yinz_agent_runtime::pi::prepare_command(&mut command, &paths.agent_environment())?;
     let mut attempted = None;
     let prepared = agent_folder_tracked(
         checkout,
@@ -289,7 +296,7 @@ pub(super) fn prepare_agent_with_plan(
         command = prepared
             .agent_command(spec, plan)
             .map_err(|error| AgentSpawnError::failed(error, Some(resources.clone())))?;
-        yinz_runtime::agent::pi::prepare_command(&mut command)
+        yinz_agent_runtime::pi::prepare_command(&mut command, &paths.agent_environment())
             .map_err(|error| AgentSpawnError::failed(error, Some(resources.clone())))?;
     }
     use yinz_types::agent::launch::{GitResource, GitResourceKind, ResourceOwnership};
@@ -358,7 +365,7 @@ fn agent_pane_title(spec: &AgentSpawnSpec) -> Option<String> {
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
     };
-    let kind = yinz_runtime::agent::launch::kind_for_spec(spec)?;
+    let kind = yinz_agent_runtime::launch::kind_for_spec(spec)?;
     Some(match nonblank(&spec.model) {
         Some(model) => format!("{kind} ({model})"),
         None => kind,
@@ -449,7 +456,7 @@ pub(super) fn spawn_agent_prepared_with_gate(
     // follow an acknowledged placeholder. A held command never executes a provider.
     let planned = match placeholder {
         Some(command) => command,
-        None => yinz_runtime::agent::launch::plan(&spec)?.0,
+        None => yinz_agent_runtime::launch::plan(&spec)?.0,
     };
     let start_suppressed = matches!(placement, AgentPlacement::Suppressed(_));
     let destination = if matches!(placement, AgentPlacement::Automatic) {
@@ -735,7 +742,7 @@ pub(super) fn apply_project_worktree_dir(
         if dir.contains('\0') {
             return Err("worktree_dir must not contain NUL bytes".to_owned());
         }
-        *path = yinz_runtime::agent::launch::worktree_path_in(Some(dir), branch).into();
+        *path = yinz_agent_runtime::launch::worktree_path_in(Some(dir), branch).into();
     }
     Ok(())
 }

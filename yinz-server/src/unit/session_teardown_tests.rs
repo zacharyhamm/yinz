@@ -12,6 +12,7 @@ fn session_with(
     to_plugin: SenderWithContext<PluginInstruction>,
 ) -> SessionMetaData {
     let senders = ThreadSenders {
+        context: Some(crate::test_context()),
         to_screen: Some(to_screen),
         to_plugin: Some(to_plugin),
         should_silently_fail: false,

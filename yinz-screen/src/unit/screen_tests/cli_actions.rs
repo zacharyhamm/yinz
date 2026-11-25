@@ -735,7 +735,10 @@ pub fn send_cli_edit_scrollback_action() {
         {
             assert_eq!(scrollback_contents_file, &PathBuf::from(&dumped_file_name));
             assert!(
-                yinz_bus::scrollback_dump::is_scrollback_dump(scrollback_contents_file),
+                yinz_bus::scrollback_dump::is_scrollback_dump(
+                    test_context().paths.tmp_dir(),
+                    scrollback_contents_file
+                ),
                 "the dump must live in Yinz's private folder: {}",
                 scrollback_contents_file.display()
             );

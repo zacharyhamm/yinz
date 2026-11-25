@@ -43,6 +43,7 @@ impl Watching {
             watch_config_file_changes_inner(
                 main,
                 Some(&config_dir),
+                yinz_runtime::ConfigSearch::empty(),
                 move |config| {
                     received.lock().push(Publication {
                         config: config.config,
@@ -642,10 +643,14 @@ keybinds {{ normal {{ bind "Ctrl Alt y" {{ SwitchSession {{ name "other"; layout
         wait_for_refusal(&swap);
         save(4);
         assert_eq!(
-            Config::load_saved(Some(&main), drop_ins.parent())
-                .unwrap()
-                .terminal
-                .underline_thickness,
+            Config::load_saved(
+                Some(&main),
+                drop_ins.parent(),
+                &yinz_runtime::ConfigSearch::empty()
+            )
+            .unwrap()
+            .terminal
+            .underline_thickness,
             Some(4)
         );
         // Move the failure to another selected input before a retry can publish.
@@ -759,10 +764,15 @@ fn watcher_recovers_after_swap_parse_error(io_failure_first: bool) {
         }
         wait_for_diagnostic("Swap layouts should not have their own layout node");
         assert_eq!(
-            Config::load_checked(Some(&main), Some(&root), false)
-                .unwrap()
-                .terminal
-                .underline_thickness,
+            Config::load_checked(
+                Some(&main),
+                Some(&root),
+                false,
+                &yinz_runtime::ConfigSearch::empty()
+            )
+            .unwrap()
+            .terminal
+            .underline_thickness,
             Some(4)
         );
         assert!(watching.changes.lock().is_empty());

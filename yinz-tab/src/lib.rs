@@ -18,3 +18,18 @@ pub(crate) use yinz_types::internal_ids::ClientId;
 
 #[cfg(test)]
 pub(crate) use yinz_types::internal_ids::{PluginId, TerminalId};
+
+/// The runtime context tab test senders carry: paths under one scratch root for the test
+/// process, and the fixed host id the tests compare written rows against.
+#[cfg(test)]
+pub(crate) fn test_context() -> std::sync::Arc<yinz_runtime::RuntimeContext> {
+    static ROOT: std::sync::LazyLock<tempfile::TempDir> =
+        std::sync::LazyLock::new(|| tempfile::tempdir().expect("create test path root"));
+    std::sync::Arc::new(yinz_runtime::RuntimeContext::new(
+        std::sync::Arc::new(
+            yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(ROOT.path()))
+                .expect("resolve test paths"),
+        ),
+        yinz_types::internal_ids::HostId::new("test-host"),
+    ))
+}

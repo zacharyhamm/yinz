@@ -13,9 +13,9 @@ use std::time::Duration;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::thread_bus::ThreadSenders;
 use yinz_bus::ServerInstruction;
-use yinz_runtime::consts::{VERSION, YINZ_SOCK_DIR};
+use yinz_runtime::consts::VERSION;
 use yinz_runtime::errors::prelude::*;
-use yinz_runtime::home::{absolute_lexical, default_user_plugin_dir};
+use yinz_runtime::home::absolute_lexical;
 use yinz_session::sessions::generate_random_name as generate_random_name_impl;
 use yinz_types::data::{
     Event, EventType, InputMode, MessageToPlugin, PermissionType, PluginIds, PluginMessage,
@@ -211,16 +211,14 @@ pub(super) fn get_plugin_ids(env: &mut PluginEnv) -> Result<DecodedResponse> {
         initial_cwd: env.plugin_cwd.display().to_string().into(),
         client_id: env.client_id,
         hostname: yinz_runtime::host_identity::host_display_name(),
-        host_id: yinz_runtime::host_identity::host_id(),
-        max_session_name_bytes: Some(max_session_name_bytes(&YINZ_SOCK_DIR)),
+        host_id: env.senders.context()?.host_id.clone(),
+        max_session_name_bytes: Some(max_session_name_bytes(env.paths.socket_dir())),
     };
     value(ids)
 }
 
 pub(super) fn max_session_name_bytes(socket_dir: &Path) -> usize {
-    // Joining a one-byte name accounts for both the separator and the terminating NUL.
-    yinz_runtime::consts::YINZ_SOCK_MAX_LENGTH
-        .saturating_sub(socket_dir.join("x").as_os_str().len())
+    yinz_runtime::paths::max_session_name_bytes(socket_dir)
 }
 
 pub(super) fn get_yinz_version() -> Result<DecodedResponse> {
@@ -243,7 +241,7 @@ pub(super) fn get_user_plugin_dir(env: &mut PluginEnv) -> Result<DecodedResponse
     let user_plugin_dir = env
         .user_plugin_dir
         .clone()
-        .or_else(default_user_plugin_dir)
+        .or_else(|| env.paths.config().default_user_plugin_dir())
         .map(|dir| absolute_lexical(&dir));
 
     let user_plugin_dir_string = user_plugin_dir
@@ -291,7 +289,7 @@ pub(super) fn check_plugin(
     let dir = env
         .user_plugin_dir
         .clone()
-        .or_else(default_user_plugin_dir)
+        .or_else(|| env.paths.config().default_user_plugin_dir())
         .context("no plugin folder is configured; set user_plugin_dir")?;
     let path = yinz_plugin_authoring::authoring::resolve_plugin_file(&dir, &name)
         .map_err(|e| anyhow!(e))?;
@@ -301,7 +299,7 @@ pub(super) fn check_plugin(
             "plugin file or folder is a symlink; refusing to check"
         ));
     }
-    let report = crate::plugin_authoring::check_source(&path, &source, mode);
+    let report = crate::plugin_authoring::check_source(&path, &source, mode, env.paths.cache_dir());
     value(report)
 }
 
@@ -377,7 +375,10 @@ pub(super) fn plugin_log_lines(
     lines: usize,
     log_file: &Path,
 ) -> Result<String> {
-    let dir = env.user_plugin_dir.clone().or_else(default_user_plugin_dir);
+    let dir = env
+        .user_plugin_dir
+        .clone()
+        .or_else(|| env.paths.config().default_user_plugin_dir());
     crate::plugin_authoring::resolve_log_target(
         name,
         dir.as_deref(),
@@ -393,7 +394,7 @@ pub(super) fn read_plugin_log(
     name: String,
     lines: usize,
 ) -> Result<DecodedResponse> {
-    let result = plugin_log_lines(env, &name, lines, &yinz_runtime::consts::YINZ_TMP_LOG_FILE);
+    let result = plugin_log_lines(env, &name, lines, env.paths.log_file());
     value(result?)
 }
 

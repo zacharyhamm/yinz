@@ -94,6 +94,12 @@ impl AgentHost for RecordingHost {
     fn session_name(&self) -> &str {
         "test"
     }
+    fn host_id(&self) -> yinz_runtime::errors::prelude::Result<yinz_types::internal_ids::HostId> {
+        Ok(yinz_types::internal_ids::HostId::new("test-host"))
+    }
+    fn report_log(&self) -> Option<yinz_agent_runtime::report::ReportLog> {
+        None
+    }
     fn tab_for_pane(&self, pane: PaneId) -> Option<TabId> {
         (self.live_input && pane == self.pane).then_some(TabId::new(0))
     }

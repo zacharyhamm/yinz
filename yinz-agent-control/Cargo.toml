@@ -13,6 +13,7 @@ base64 = { version = "0.22", default-features = false, features = ["std"] }
 log = { workspace = true }
 yinz-bus = { path = "../yinz-bus", version = "0.1.2-alpha.28" }
 yinz-runtime = { workspace = true }
+yinz-agent-runtime = { workspace = true }
 yinz-ipc = { workspace = true }
 yinz-types = { workspace = true }
 serde_json = { workspace = true }

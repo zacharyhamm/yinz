@@ -583,6 +583,7 @@ fn client_loop_never_waits_on_a_stalled_input_thread_and_its_messages_still_arri
                 recovery: &mut None,
                 send_client_instructions: None,
                 sessions: &mut crate::session_switch::Sessions::new(
+                    crate::test_support::test_paths(),
                     None,
                     "test".into(),
                     &Default::default(),

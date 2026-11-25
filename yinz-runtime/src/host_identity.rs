@@ -5,7 +5,7 @@
 //! Servers share `plugin-data.db` within a data directory. Rows carry both session and
 //! installation identity because pane ids and session names are not globally unique.
 //!
-//! [`host_id`] is what makes those rows distinguishable. It identifies an *installation* — a data
+//! The host id is what makes those rows distinguishable. It identifies an *installation* — a data
 //! dir on a machine — rather than a host in the network sense, which is the granularity that
 //! matters: two servers sharing a data dir share pane ids and session names and really are one
 //! system, while two data dirs on one machine are as separate as two machines.
@@ -112,11 +112,11 @@ fn persist_id(data_dir: &Path, id: &str) -> std::io::Result<String> {
     Ok(id.to_owned())
 }
 
-/// Resolve the id without consulting or filling the cache, and without reading the environment.
+/// Resolve the id without reading the environment.
 ///
 /// The environment arrives as an argument rather than being read here so that the precedence
 /// rules can be tested without any test mutating a process-global that every other test in the
-/// binary can see. See [`resolve`].
+/// binary can see. See [`resolve_host_id`].
 fn resolve_from(env: Option<&str>, data_dir: &Path, configured: Option<&str>) -> String {
     if let Some(id) = env.filter(|id| is_valid_host_id(id)) {
         return id.to_owned();
@@ -142,46 +142,20 @@ fn resolve_from(env: Option<&str>, data_dir: &Path, configured: Option<&str>) ->
     })
 }
 
-/// [`resolve_from`] against the real environment.
-fn resolve(data_dir: &Path, configured: Option<&str>) -> String {
-    resolve_from(
-        std::env::var(HOST_ID_ENV).ok().as_deref(),
+/// Resolve this installation's host id.
+///
+/// Resolution order: `env` (the `YINZ_HOST_ID` captured with the process's path inputs), then
+/// the `host_id` config option, then `<data_dir>/host-id`, then a newly minted id written there.
+///
+/// Each owner calls this once, where its data dir and options are both in hand: the server at
+/// session startup through [`crate::paths::RuntimeContext::open`]. The resolved id is then
+/// carried to every reader, so no write path reads the identity file.
+pub fn resolve_host_id(env: Option<&str>, data_dir: &Path, configured: Option<&HostId>) -> HostId {
+    HostId::new(resolve_from(
+        env,
         data_dir,
-        configured,
-    )
-}
-
-/// The process-wide cache behind [`init_host_id`] and [`host_id`].
-///
-/// Cached because none of the inputs can change under a running server, and because the id ends
-/// up in the uid of every row a session-scoped entity writes — resolving it per write would mean
-/// a filesystem round trip on a hot path.
-static HOST_ID: OnceLock<HostId> = OnceLock::new();
-
-/// Resolve this installation's host id and cache it, returning what was cached.
-///
-/// Resolution order: `YINZ_HOST_ID`, then the `host_id` config option, then
-/// `<data_dir>/host-id`, then a newly minted id written there.
-///
-/// Called once by the server at startup, where the data dir and the options are both in hand.
-/// The first call decides; a later one returns what the first cached and ignores its arguments,
-/// which is why this is the server's job rather than something each reader repeats.
-pub fn init_host_id(data_dir: &Path, configured: Option<&HostId>) -> HostId {
-    HOST_ID
-        .get_or_init(|| HostId::new(resolve(data_dir, configured.map(|id| id.as_str()))))
-        .clone()
-}
-
-/// This installation's host id.
-///
-/// Normally this is what [`init_host_id`] already cached. When nothing has initialized it — a
-/// test, or a binary that is not the server — it resolves against the default data dir, which is
-/// the one a server with no `--data-dir` would have used, so a reader and a server that never
-/// spoke still agree.
-pub fn host_id() -> HostId {
-    HOST_ID
-        .get_or_init(|| HostId::new(resolve(&crate::home::get_default_data_dir(), None)))
-        .clone()
+        configured.map(|id| id.as_str()),
+    ))
 }
 
 /// The environment variable that overrides [`host_display_name`].

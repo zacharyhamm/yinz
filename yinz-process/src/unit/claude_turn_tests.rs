@@ -219,6 +219,7 @@ fn missing_transcripts_and_exited_processes_are_unavailable() {
         claude_status: None,
         recovery: false,
         permissions: false,
+        paths: test_paths(),
     };
     assert!(follow_with_limits(
         &observation,
@@ -313,6 +314,7 @@ fn observation(path: &std::path::Path, marker: Option<PathBuf>) -> Observation {
         claude_status: None,
         recovery: false,
         permissions: false,
+        paths: test_paths(),
     }
 }
 
@@ -1318,7 +1320,7 @@ fn queued_prompt_observer_inherits_process_route_and_marker_after_acceptance() {
         Some("Second task finished.")
     );
     // A reporter child must not initialize a marker or spawn more observers.
-    start("claude", &reports[0], original.route).unwrap();
+    start("claude", &reports[0], original.route, &original.paths).unwrap();
 }
 
 #[test]
@@ -2352,4 +2354,13 @@ fn restored_claude_poll_loads_only_the_observed_process() {
     );
     assert_eq!(start_token(system.process(pid).unwrap()), Some(started));
     assert!(restored_observation(u32::MAX).is_none());
+}
+
+pub(crate) fn test_paths() -> ObserverPaths {
+    let tmp = std::env::temp_dir();
+    ObserverPaths {
+        log_dir: tmp.join("yinz-claude-turn-test-log"),
+        log_file: tmp.join("yinz-claude-turn-test-log/yinz.log"),
+        tmp_dir: tmp,
+    }
 }

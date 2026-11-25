@@ -2166,10 +2166,11 @@ fn underline_metrics_saved_reload_updates_only_solids_and_survives_skipped_draws
             config_dir: Some(dir.path().to_path_buf()),
             ..Default::default()
         };
-        let mut settings = yinz_cli::setup::Setup::config_without_layout(&opts)
-            .unwrap()
-            .0
-            .terminal;
+        let mut settings =
+            yinz_cli::setup::Setup::config_without_layout(&opts, &crate::testing::paths())
+                .unwrap()
+                .0
+                .terminal;
         let mut paints = Paints::default();
         let (zoom, scale) = (1.15, 1.25);
         let mut active = effective_font_options(&settings, zoom, scale);
@@ -2244,7 +2245,7 @@ fn underline_metrics_saved_reload_updates_only_solids_and_survives_skipped_draws
             ("underline_offset -4; underline_thickness 1;", -4),
         ] {
             write(fragment);
-            PreparedReload::load(&opts, &active, zoom, scale)
+            PreparedReload::load(&crate::testing::paths(), &opts, &active, zoom, scale)
                 .unwrap()
                 .apply(
                     &mut active,
@@ -2294,7 +2295,7 @@ fn underline_metrics_saved_reload_updates_only_solids_and_survives_skipped_draws
         .damage;
         retained.mark(&damage);
         write("underline_offset -7; underline_thickness 2;");
-        PreparedReload::load(&opts, &active, zoom, scale)
+        PreparedReload::load(&crate::testing::paths(), &opts, &active, zoom, scale)
             .unwrap()
             .apply(
                 &mut active,

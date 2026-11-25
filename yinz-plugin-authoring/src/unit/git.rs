@@ -261,7 +261,15 @@ fn git_install_update_pinning_offline_and_failed_update() {
     assert!(status(data.path(), &default).unwrap().is_none());
     assert!(!data.path().join("plugin-repositories").exists());
     let first = resolve(data.path(), &default, &[], &cancel).unwrap();
-    assert!(crate::write(&first.root, "main.scm", "(define value 1)", true, false).is_err());
+    assert!(crate::write(
+        &first.root,
+        "main.scm",
+        "(define value 1)",
+        true,
+        false,
+        &std::env::temp_dir()
+    )
+    .is_err());
     assert!(!first.root.join("main.bak.scm").exists());
     let branch = remote.plugin(Some(GitRevision::Branch("main".into())));
     let tag = remote.plugin(Some(GitRevision::Tag("v1".into())));

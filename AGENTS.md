@@ -172,7 +172,9 @@ first attempt.
 | `yinz-terminal/` | Terminal emulation (`Grid`) and output serialization; drives the graphics engine and emits host queries |
 | `yinz-terminal-graphics/` | Kitty graphics and Sixel protocol engine; re-exported as `yinz_terminal::panes::{kitty_graphics, sixel}` |
 | `yinz-client/` | Input handling and terminal I/O |
-| `yinz-types/`, `yinz-runtime/`, `yinz-storage/` | Shared models, host services, persistence |
+| `yinz-types/`, `yinz-runtime/`, `yinz-storage/` | Shared models, host services (`RuntimePaths`, `RuntimeContext`), persistence |
+| `yinz-errors/` | Error prelude, `YinzError` and loggable-error helpers, free of host services |
+| `yinz-agent-runtime/` | Agent launch, hooks, reports and registry; paths arrive through `AgentEnvironment` |
 | `yinz-plugin-location/` | Plugin URL parsing; re-exported as `yinz_runtime::plugin_location` |
 | `yinz-key-codec/` | Kitty and legacy key encoding and decoding, vendored termwiz input parser |
 | `yinz-host-protocol/` | Host-query and desktop-notification (OSC 9/99/777) types shared by terminal, bus and screen |
@@ -193,8 +195,13 @@ first attempt.
 ## Conventions
 
 - Return `Result` instead of unwrapping. Import
-  `yinz_runtime::errors::prelude::*`, add `.context(...)` to every `Result`,
+  `yinz_runtime::errors::prelude::*` (or `yinz_errors::prelude::*` in crates
+  that must not depend on `yinz-runtime`), add `.context(...)` to every `Result`,
   use `anyhow!()` for ad-hoc errors, and log with `.non_fatal()`.
+- Resolve paths and host identity once, at the composition root, as
+  `RuntimePaths` and `RuntimeContext`, and pass them down. Session threads read
+  them with `senders.context()?`. Library code does not read path environment
+  variables or process-wide path statics.
 - Fix lint warnings or use `#[expect(lint, reason = "…")]` on the affected item.
   `cargo x lint` rejects file-level `allow`/`expect`, including through
   `cfg_attr`, unless `FILE_LEVEL_ALLOWS` in `xtask/src/lint.rs` records a reason.

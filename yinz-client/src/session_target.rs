@@ -13,14 +13,16 @@ pub trait SessionEndpoint {
     fn socket(&self) -> PathBuf;
 }
 
-impl SessionEndpoint for SessionName {
-    fn name(&self) -> &SessionName {
-        self
-    }
-    fn socket(&self) -> PathBuf {
-        yinz_runtime::consts::YINZ_SOCK_DIR.join(self)
+impl SessionTarget {
+    /// A session on this machine, under `paths`' socket dir.
+    pub fn local(paths: &yinz_runtime::RuntimePaths, name: &SessionName) -> Self {
+        Self {
+            name: name.clone(),
+            socket: paths.socket_dir().join(name),
+        }
     }
 }
+
 impl SessionEndpoint for SessionTarget {
     fn name(&self) -> &SessionName {
         &self.name

@@ -858,12 +858,17 @@ fn exchange(left: &Path, right: &Path) -> Result<()> {
 
 /// Participant retries for the same operation are handled by its coordinator.
 /// A different operation must recover the previous owner before staging.
-pub(crate) fn recover_previous(executable: &Path, data_dir: &Path, operation: &str) -> Result<()> {
+pub(crate) fn recover_previous(
+    paths: &yinz_runtime::RuntimePaths,
+    executable: &Path,
+    data_dir: &Path,
+    operation: &str,
+) -> Result<()> {
     let location = Location::lock(executable, data_dir)?;
     let previous = location.read_journal()?;
     drop(location);
     if previous.is_some_and(|journal| journal.operation != operation) {
-        recover_standalone(executable, data_dir)?;
+        recover_standalone(paths, executable, data_dir)?;
     }
     Ok(())
 }
@@ -871,7 +876,11 @@ pub(crate) fn recover_previous(executable: &Path, data_dir: &Path, operation: &s
 /// A standalone update owns no pane migration, so an interrupted installation
 /// can be restored before trying again. Session-owned journals require their
 /// coordinator to decide commit versus recovery from actual pane ownership.
-pub(crate) fn recover_standalone(executable: &Path, data_dir: &Path) -> Result<()> {
+pub(crate) fn recover_standalone(
+    paths: &yinz_runtime::RuntimePaths,
+    executable: &Path,
+    data_dir: &Path,
+) -> Result<()> {
     let location = Location::lock(executable, data_dir)?;
     let Some(journal) = location.read_journal()? else {
         return Ok(());
@@ -880,7 +889,7 @@ pub(crate) fn recover_standalone(executable: &Path, data_dir: &Path) -> Result<(
         let operation = journal.operation.clone();
         // The coordinator invokes participant helpers which acquire these locks.
         drop(location);
-        crate::live_update::recover_operation(data_dir, &operation)
+        crate::live_update::recover_operation(paths, data_dir, &operation)
             .context("recover interrupted session update; retry with `yinz update --recover` (using the original --data-dir)")?;
         let location = Location::lock(executable, data_dir)?;
         let Some(journal) = location.read_journal()? else {

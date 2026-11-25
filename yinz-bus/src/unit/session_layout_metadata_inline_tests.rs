@@ -454,7 +454,13 @@ fn shell_launched_cursor_metadata_restores_conversation() {
         assert_eq!(command.command, PathBuf::from("cursor-agent"));
         assert_eq!(command.cwd, expected_cwd);
         assert_eq!(command.resume_agent, Some(agent.clone()));
-        yinz_runtime::agent::restart::restore_command(&mut command).unwrap();
+        yinz_agent_runtime::restart::restore_command(
+            &mut command,
+            &yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .agent_environment(),
+        )
+        .unwrap();
         assert_eq!(command.args, ["--resume", "conversation"]);
     }
 }

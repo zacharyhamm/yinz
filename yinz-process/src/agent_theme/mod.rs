@@ -131,10 +131,12 @@ pub fn resolve(provider: &str, context: &LaunchContext) -> Option<AgentThemeSnap
 
 /// Starts only on a terminal: even probing a provider is inappropriate for piped output.
 /// Drop runs on spawn/setup errors too, before the launcher reports an error to its shell.
-pub struct LaunchGuard(Option<String>);
+///
+/// `sockets` is the local socket dir, where the pane's supervisor retains the theme.
+pub struct LaunchGuard(Option<(String, PathBuf)>);
 
 impl LaunchGuard {
-    pub fn start(provider: &str, executable: &Path, arguments: &[String]) -> Self {
+    pub fn start(provider: &str, executable: &Path, arguments: &[String], sockets: &Path) -> Self {
         if !std::io::stdout().is_terminal()
             || !["YINZ_PANE_REF", "YINZ_REMOTE_PANE_TOKEN", "YINZ_PANE_ID"]
                 .iter()
@@ -157,15 +159,18 @@ impl LaunchGuard {
                 );
             }
             let launch_id = uuid::Uuid::new_v4().to_string();
-            emit(&AgentThemeEvent {
-                version: EVENT_VERSION,
-                launch_id: launch_id.clone(),
-                snapshot: Some(snapshot),
-            })?;
+            emit(
+                &AgentThemeEvent {
+                    version: EVENT_VERSION,
+                    launch_id: launch_id.clone(),
+                    snapshot: Some(snapshot),
+                },
+                sockets,
+            )?;
             Ok(Some(launch_id))
         })();
         match result {
-            Ok(id) => Self(id),
+            Ok(id) => Self(id.map(|id| (id, sockets.to_path_buf()))),
             Err(error) => {
                 log::warn!("agent theme unavailable: {error:#}");
                 Self(None)
@@ -176,19 +181,22 @@ impl LaunchGuard {
 
 impl Drop for LaunchGuard {
     fn drop(&mut self) {
-        if let Some(launch_id) = self.0.take() {
-            emit(&AgentThemeEvent {
-                version: EVENT_VERSION,
-                launch_id,
-                snapshot: None,
-            })
+        if let Some((launch_id, sockets)) = self.0.take() {
+            emit(
+                &AgentThemeEvent {
+                    version: EVENT_VERSION,
+                    launch_id,
+                    snapshot: None,
+                },
+                &sockets,
+            )
             .context("end agent theme launch")
             .non_fatal();
         }
     }
 }
 
-fn emit(event: &AgentThemeEvent) -> Result<()> {
+fn emit(event: &AgentThemeEvent, sockets: &Path) -> Result<()> {
     let bytes = serde_json::to_vec(event).context("encode agent theme event")?;
     if bytes.len() > MAX_SNAPSHOT_BYTES {
         bail!("agent theme event exceeds metadata limit");
@@ -199,13 +207,13 @@ fn emit(event: &AgentThemeEvent) -> Result<()> {
     write!(output, "\x1b]777;yinz-agent-theme;{encoded}\x1b\\")
         .context("attach agent theme event to pane")?;
     output.flush().context("flush agent theme event")?;
-    retain(event)
+    retain(event, sockets)
         .context("retain agent theme event")
         .non_fatal();
     Ok(())
 }
 
-fn retain(event: &AgentThemeEvent) -> Result<()> {
+fn retain(event: &AgentThemeEvent, sockets: &Path) -> Result<()> {
     use crate::pty_host::protocol::{self, HostToServerMsg, ServerToHostMsg};
     let reference = std::env::var("YINZ_AGENT_THEME_REF")
         .or_else(|_| std::env::var("YINZ_PANE_REF"))
@@ -214,7 +222,7 @@ fn retain(event: &AgentThemeEvent) -> Result<()> {
         bail!("invalid supervisor reference");
     }
     let mut stream =
-        std::os::unix::net::UnixStream::connect(protocol::socket_path(&reference.into()))
+        std::os::unix::net::UnixStream::connect(protocol::socket_path(sockets, &reference.into()))
             .context("connect theme supervisor")?;
     stream
         .set_read_timeout(Some(Duration::from_secs(1)))
@@ -367,9 +375,9 @@ fn color(value: &str) -> Option<SourceColor> {
 mod tests;
 
 /// Preserve provider stdio and arguments, with palette lifetime tied to the child.
-pub fn launch(provider: &str, program: &Path, arguments: &[String]) -> Result<i32> {
+pub fn launch(provider: &str, program: &Path, arguments: &[String], sockets: &Path) -> Result<i32> {
     let status = {
-        let _theme = LaunchGuard::start(provider, program, arguments);
+        let _theme = LaunchGuard::start(provider, program, arguments, sockets);
         // A named child drops before the theme guard. A tail-expression temporary
         // would restore the terminal only after the guard had written its end.
         let mut child = AgentChild::spawn(Command::new(program).args(arguments))?;

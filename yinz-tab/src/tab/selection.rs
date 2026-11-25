@@ -330,7 +330,12 @@ impl Tab {
                     .as_millis(),
             )
             .unwrap_or(i64::MAX),
-            host_id: yinz_runtime::host_identity::host_id(),
+            host_id: self
+                .senders
+                .context()
+                .with_context(err_context)?
+                .host_id
+                .clone(),
             yinz_session_name: self.senders.session.current(),
             destination: self.clipboard_provider.as_copy_destination(),
         };

@@ -31,7 +31,11 @@ fn server_startup_loads_the_checkpoint_after_a_session_rename() {
         )),
         ..Default::default()
     };
-    let (_, loaded) = yinz_config::cli_assets::load_config_and_layout(&assets).unwrap();
+    let (_, loaded) = yinz_config::cli_assets::load_config_and_layout(
+        &assets,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(
         loaded.tabs()[0].1.children[0]
             .pane_initial_contents
@@ -43,7 +47,11 @@ fn server_startup_loads_the_checkpoint_after_a_session_rename() {
     fs::remove_file(renamed.join(CURRENT)).unwrap();
     std::os::unix::fs::symlink(".checkpoint-missing", renamed.join(CURRENT)).unwrap();
     assert!(SessionCheckpoint::read(&renamed).is_err());
-    assert!(yinz_config::cli_assets::load_config_and_layout(&assets).is_err());
+    assert!(yinz_config::cli_assets::load_config_and_layout(
+        &assets,
+        &yinz_runtime::ConfigSearch::empty()
+    )
+    .is_err());
 }
 
 #[test]

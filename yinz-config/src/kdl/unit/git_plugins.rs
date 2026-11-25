@@ -60,7 +60,11 @@ fn local_repositories_and_drop_ins_use_the_active_config_directory() {
     };
     assert_eq!(source.repo, "tools");
     let resolved = parsed
-        .resolve_plugin_repositories(None, Some(directory.path()))
+        .resolve_plugin_repositories(
+            None,
+            Some(directory.path()),
+            &yinz_runtime::ConfigSearch::empty(),
+        )
         .unwrap();
     let RunPluginLocation::Git(source) = &resolved.plugins.aliases["tools"].location else {
         panic!("Git alias")
@@ -80,7 +84,13 @@ fn local_repositories_and_drop_ins_use_the_active_config_directory() {
         "plugins { tools repo=\"file:tools\"; }",
     )
     .unwrap();
-    let config = Config::load(None, Some(directory.path()), false).unwrap();
+    let config = Config::load(
+        None,
+        Some(directory.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     for alias in ["base", "plain", "tools"] {
         let RunPluginLocation::Git(source) = &config.plugins.aliases[alias].location else {
             panic!("Git alias")
@@ -95,7 +105,13 @@ fn local_repositories_and_drop_ins_use_the_active_config_directory() {
         "plugins { tools repo=\"file:next\"; }",
     )
     .unwrap();
-    let reloaded = Config::load(None, Some(directory.path()), false).unwrap();
+    let reloaded = Config::load(
+        None,
+        Some(directory.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     let RunPluginLocation::Git(source) = &reloaded.plugins.aliases["tools"].location else {
         panic!("Git alias")
     };
@@ -108,7 +124,12 @@ fn local_repositories_and_drop_ins_use_the_active_config_directory() {
         "plugins { bad repo=1; }",
     )
     .unwrap();
-    assert!(Config::validate_plugin_overlays(None, Some(directory.path())).is_err());
+    assert!(Config::validate_plugin_overlays(
+        None,
+        Some(directory.path()),
+        &yinz_runtime::ConfigSearch::empty()
+    )
+    .is_err());
 }
 
 #[test]
@@ -138,9 +159,12 @@ fn server_assets_resolve_config_and_layout_repository_aliases() {
             layout: Some(layout),
             ..Default::default()
         };
-        let config = crate::cli_assets::load_config_and_layout(&assets)
-            .unwrap()
-            .0;
+        let config = crate::cli_assets::load_config_and_layout(
+            &assets,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap()
+        .0;
         for (name, repository) in [("base", "base"), ("panel", "tools")] {
             let RunPluginLocation::Git(plugin) = &config.plugins.aliases[name].location else {
                 panic!("Git alias")
@@ -153,7 +177,11 @@ fn server_assets_resolve_config_and_layout_repository_aliases() {
         assert_eq!(
             config
                 .clone()
-                .resolve_plugin_repositories(Some(&config_path), Some(directory.path()))
+                .resolve_plugin_repositories(
+                    Some(&config_path),
+                    Some(directory.path()),
+                    &yinz_runtime::ConfigSearch::empty()
+                )
                 .unwrap(),
             config
         );

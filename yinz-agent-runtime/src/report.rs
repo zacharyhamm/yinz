@@ -1,11 +1,11 @@
 //! Local hook reports and privacy-safe, monotonic diagnostics shared with the remote reporter.
-use crate::errors::prelude::*;
 use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::{
     io::Write,
     sync::{Arc, Mutex},
 };
+use yinz_errors::prelude::*;
 use yinz_types::agent::report::{AgentReport, AgentReportState};
 use yinz_types::internal_ids::{ProcessId, SessionName};
 use yinz_types::pane_id::PaneId;
@@ -16,10 +16,10 @@ pub const SLOW_REPORT: Duration = Duration::from_millis(100);
 pub const ROUTE_ENV: &[&str] = &[
     "YINZ_PANE_REF",
     "YINZ_PANE_ID",
-    crate::envs::SESSION_NAME_ENV_KEY,
+    yinz_types::envs::SESSION_NAME_ENV_KEY,
     super::pi::PANE_TOKEN_ENV,
-    crate::envs::SOCKET_DIR_ENV_KEY,
-    crate::envs::SESSION_DATA_DIR_ENV_KEY,
+    yinz_types::envs::SOCKET_DIR_ENV_KEY,
+    yinz_types::envs::SESSION_DATA_DIR_ENV_KEY,
 ];
 
 /// The routing variables this process inherited from its pane.
@@ -68,8 +68,12 @@ pub fn validate_report(report: &AgentReport) -> Result<()> {
     Ok(())
 }
 
-pub fn report_diagnostics(report: &AgentReport, session_name: &SessionName) -> ReportTrace {
-    let mut trace = ReportTrace::new(Instant::now());
+pub fn report_diagnostics(
+    report: &AgentReport,
+    session_name: &SessionName,
+    log: Option<ReportLog>,
+) -> ReportTrace {
+    let mut trace = ReportTrace::new(Instant::now(), log);
     trace.report_id = report.report_id.clone();
     trace.process_id = report.process_id;
     trace.enabled = report.trace;
@@ -85,6 +89,14 @@ pub fn report_diagnostics(report: &AgentReport, session_name: &SessionName) -> R
         trace.payload_bytes = event.raw.len();
     }
     trace
+}
+
+/// Where a [`ReportTrace`] appends its diagnostics: the installation's log dir and file.
+#[derive(Clone, Debug)]
+pub struct ReportLog {
+    pub dir: std::path::PathBuf,
+    pub file: std::path::PathBuf,
+    pub ensure_secure_dir: fn(&std::path::Path) -> Result<()>,
 }
 
 /// Contains identifiers only: never put hook bodies, cwd, errors, or remote tokens here.
@@ -103,10 +115,13 @@ pub struct ReportTrace {
     stage: &'static str,
     completed: Vec<(&'static str, Duration)>,
     finished: bool,
+    log: Option<ReportLog>,
 }
 
 impl ReportTrace {
-    pub fn new(started: Instant) -> Self {
+    /// A trace that appends its diagnostics to `log`. None writes nothing, for in-process tests
+    /// that must not touch the installation's log.
+    pub fn new(started: Instant, log: Option<ReportLog>) -> Self {
         Self {
             report_id: uuid::Uuid::new_v4().to_string(),
             process_id: ProcessId::new(std::process::id()),
@@ -121,6 +136,7 @@ impl ReportTrace {
             stage: "startup",
             completed: vec![],
             finished: false,
+            log,
         }
     }
 
@@ -173,17 +189,19 @@ impl ReportTrace {
         let line = format!("hook report={} pid={} reporter_pid={} kind={} event={} session={} pane={} bytes={} stage={} duration_us={} outcome={}\n",
             label(&self.report_id), std::process::id(), self.process_id, label(&self.kind), label(&self.event),
             label(&self.session), label(&self.pane), self.payload_bytes, stage, duration.as_micros(), outcome);
-        append_diagnostic(&line);
+        if let Some(log) = &self.log {
+            append_diagnostic(log, &line);
+        }
     }
 }
 
 #[cfg(not(unix))]
-fn append_diagnostic(_line: &str) {}
+fn append_diagnostic(_log: &ReportLog, _line: &str) {}
 
 #[cfg(unix)]
-fn append_diagnostic(line: &str) {
+fn append_diagnostic(log: &ReportLog, line: &str) {
     use std::os::unix::fs::OpenOptionsExt;
-    if crate::shared::ensure_secure_dir(&crate::consts::YINZ_TMP_LOG_DIR).is_err() {
+    if (log.ensure_secure_dir)(&log.dir).is_err() {
         return;
     }
     // O_NONBLOCK prevents opening a substituted FIFO from hanging. The watchdog also bounds
@@ -193,7 +211,7 @@ fn append_diagnostic(line: &str) {
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(&*crate::consts::YINZ_TMP_LOG_FILE)
+        .open(&log.file)
         && file.metadata().map(|m| m.is_file()).unwrap_or(false)
     {
         let _ = file.write_all(line.as_bytes());
@@ -206,9 +224,10 @@ fn append_diagnostic(line: &str) {
 #[cfg(unix)]
 pub fn traced_report(
     kind: &str,
+    log: ReportLog,
     report: impl FnOnce(&Mutex<ReportTrace>) -> Result<()>,
 ) -> Result<()> {
-    let trace = Arc::new(Mutex::new(ReportTrace::new(Instant::now())));
+    let trace = Arc::new(Mutex::new(ReportTrace::new(Instant::now(), Some(log))));
     if let Ok(mut trace) = trace.lock() {
         trace.kind = kind.to_owned();
     }
@@ -272,5 +291,5 @@ pub fn reporting_watchdog(trace: Arc<Mutex<ReportTrace>>) -> Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../unit/agent_report_tests.rs"]
+#[path = "unit/agent_report_tests.rs"]
 mod tests;

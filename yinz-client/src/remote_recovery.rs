@@ -330,9 +330,11 @@ impl Recovery {
         }
     }
     /// Called after queued server instructions, so an explicit exit or handoff wins over EOF.
+    /// `paths` locate the local socket dir a reconnection forwards under.
     pub fn poll(
         &mut self,
         os: &dyn ClientOsApi,
+        paths: &std::sync::Arc<yinz_runtime::RuntimePaths>,
         name: &str,
         now: Instant,
     ) -> Result<Option<PreparedConnection>> {
@@ -423,14 +425,16 @@ impl Recovery {
                 ..Default::default()
             };
             let env = self.env.clone();
+            let paths = paths.clone();
             let deadline = now + ATTEMPT_TIMEOUT;
             let (sender, result) = mpsc::channel();
             let worker = std::thread::Builder::new()
                 .name("remote-reconnect".into())
                 .spawn(move || {
-                    let prepared =
-                        session_switch::prepare_recovery(host, name, assets, &stop, deadline, &env)
-                            .map_err(|error| ConnectionFailure::classify(error, &stop));
+                    let prepared = session_switch::prepare_recovery(
+                        &paths, host, name, assets, &stop, deadline, &env,
+                    )
+                    .map_err(|error| ConnectionFailure::classify(error, &stop));
                     let _ = sender.send(prepared);
                 })
                 .context("start remote reconnection worker")?;

@@ -11,9 +11,7 @@ use {
     yinz_ipc::consts::is_ipc_socket, yinz_ipc::consts::is_session_socket_name,
     yinz_ipc::ipc::ClientToServerMsg, yinz_ipc::ipc::IpcReceiverWithContext,
     yinz_ipc::ipc::IpcSenderWithContext, yinz_ipc::ipc::ServerToClientMsg,
-    yinz_runtime::consts::session_info_folder_for_session,
-    yinz_runtime::consts::YINZ_SESSION_INFO_CACHE_DIR, yinz_runtime::consts::YINZ_SOCK_DIR,
-    yinz_types::data::SessionInfo, yinz_types::input::layout::Layout,
+    yinz_runtime::RuntimePaths, yinz_types::data::SessionInfo, yinz_types::input::layout::Layout,
 };
 use {yinz_runtime::errors::prelude::Context, yinz_runtime::errors::prelude::LoggableError};
 
@@ -27,13 +25,16 @@ use {yinz_runtime::errors::prelude::Context, yinz_runtime::errors::prelude::Logg
 /// costs one timeout instead of N.
 ///
 /// Order is not preserved; both callers below impose their own.
-fn probe_sockets<T: Send + 'static>(candidates: Vec<(SessionName, T)>) -> Vec<(SessionName, T)> {
+fn probe_sockets<T: Send + 'static>(
+    paths: &RuntimePaths,
+    candidates: Vec<(SessionName, T)>,
+) -> Vec<(SessionName, T)> {
     // Only a server that answers is listed. An unresponsive one is not offered
     // for attaching — attaching to it would hang — but it is not forgotten
     // either: `session_status` still reports it, so nothing creates a new
     // session over its socket, and `probe_sockets_with_status` below still
     // shows it to a person running `yinz ls`.
-    probe_sockets_with_status(candidates)
+    probe_sockets_with_status(paths, candidates)
         .into_iter()
         .filter(|(_, _, status)| matches!(status, SessionProbe::Alive))
         .map(|(name, extra, _)| (name, extra))
@@ -47,9 +48,11 @@ fn probe_sockets<T: Send + 'static>(candidates: Vec<(SessionName, T)>) -> Vec<(S
 /// a session to attach to or a name to create, where "answered" is the only
 /// useful answer.
 fn probe_sockets_with_status<T: Send + 'static>(
+    paths: &RuntimePaths,
     candidates: Vec<(SessionName, T)>,
 ) -> Vec<(SessionName, T, SessionProbe)> {
-    probe_sockets_with(candidates, session_status)
+    let paths = paths.clone();
+    probe_sockets_with(candidates, move |name| session_status(&paths, name))
 }
 
 fn probe_sockets_with<T: Send + 'static>(
@@ -79,8 +82,10 @@ fn probe_sockets_with<T: Send + 'static>(
 ///
 /// Unprobed: this is the candidate list the probe sweeps, shared by the two
 /// entry points below so that they cannot disagree about what a session is.
-fn session_socket_candidates() -> Result<Vec<(SessionName, Duration)>, io::ErrorKind> {
-    session_socket_candidates_in(&YINZ_SOCK_DIR)
+fn session_socket_candidates(
+    paths: &RuntimePaths,
+) -> Result<Vec<(SessionName, Duration)>, io::ErrorKind> {
+    session_socket_candidates_in(paths.socket_dir())
 }
 
 fn session_socket_candidates_in(
@@ -117,8 +122,8 @@ fn session_socket_candidates_in(
     }
 }
 
-pub fn get_sessions() -> Result<Vec<(SessionName, Duration)>, io::ErrorKind> {
-    Ok(probe_sockets(session_socket_candidates()?))
+pub fn get_sessions(paths: &RuntimePaths) -> Result<Vec<(SessionName, Duration)>, io::ErrorKind> {
+    Ok(probe_sockets(paths, session_socket_candidates(paths)?))
 }
 
 /// Every session with a socket, answering or not.
@@ -129,12 +134,16 @@ pub fn get_sessions() -> Result<Vec<(SessionName, Duration)>, io::ErrorKind> {
 /// on top of a live server. Listing and kill-all are the callers that need the
 /// whole picture.
 pub fn get_sessions_with_status(
+    paths: &RuntimePaths,
 ) -> Result<Vec<(SessionName, Duration, SessionProbe)>, io::ErrorKind> {
-    Ok(probe_sockets_with_status(session_socket_candidates()?))
+    Ok(probe_sockets_with_status(
+        paths,
+        session_socket_candidates(paths)?,
+    ))
 }
 
-pub fn get_resurrectable_sessions() -> Vec<(SessionName, Duration)> {
-    match fs::read_dir(&*YINZ_SESSION_INFO_CACHE_DIR) {
+pub fn get_resurrectable_sessions(paths: &RuntimePaths) -> Vec<(SessionName, Duration)> {
+    match fs::read_dir(paths.session_info_dir()) {
         Ok(files_in_session_info_folder) => {
             let files_that_are_folders = files_in_session_info_folder
                 .filter_map(|f| f.ok().map(|f| f.path()))
@@ -168,7 +177,7 @@ pub fn get_resurrectable_sessions() -> Vec<(SessionName, Duration)> {
         Err(e) => {
             log::error!(
                 "Failed to read session_info cache folder: \"{:?}\": {:?}",
-                *YINZ_SESSION_INFO_CACHE_DIR,
+                paths.session_info_dir(),
                 e
             );
             vec![]
@@ -176,8 +185,8 @@ pub fn get_resurrectable_sessions() -> Vec<(SessionName, Duration)> {
     }
 }
 
-pub fn get_resurrectable_session_names() -> Vec<SessionName> {
-    match fs::read_dir(&*YINZ_SESSION_INFO_CACHE_DIR) {
+pub fn get_resurrectable_session_names(paths: &RuntimePaths) -> Vec<SessionName> {
+    match fs::read_dir(paths.session_info_dir()) {
         Ok(files_in_session_info_folder) => {
             let files_that_are_folders = files_in_session_info_folder
                 .filter_map(|f| f.ok().map(|f| f.path()))
@@ -199,7 +208,7 @@ pub fn get_resurrectable_session_names() -> Vec<SessionName> {
         Err(e) => {
             log::error!(
                 "Failed to read session_info cache folder: \"{:?}\": {:?}",
-                *YINZ_SESSION_INFO_CACHE_DIR,
+                paths.session_info_dir(),
                 e
             );
             vec![]
@@ -207,8 +216,8 @@ pub fn get_resurrectable_session_names() -> Vec<SessionName> {
     }
 }
 
-pub fn get_sessions_sorted_by_mtime() -> anyhow::Result<Vec<SessionName>> {
-    match fs::read_dir(&*YINZ_SOCK_DIR) {
+pub fn get_sessions_sorted_by_mtime(paths: &RuntimePaths) -> anyhow::Result<Vec<SessionName>> {
+    match fs::read_dir(paths.socket_dir()) {
         Ok(files) => {
             let mut candidates: Vec<(SessionName, SystemTime)> = Vec::new();
             for file in files {
@@ -221,7 +230,7 @@ pub fn get_sessions_sorted_by_mtime() -> anyhow::Result<Vec<SessionName>> {
                     candidates.push((SessionName::new(file_name), file_modified_at));
                 }
             }
-            let mut sessions_with_mtime = probe_sockets(candidates);
+            let mut sessions_with_mtime = probe_sockets(paths, candidates);
             sessions_with_mtime.sort_by_key(|x| x.1); // the oldest one will be the first
 
             let sessions = sessions_with_mtime.iter().map(|x| x.0.clone()).collect();
@@ -251,10 +260,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 /// "Alive" here means *answering*, which is the property callers actually need —
 /// a server that cannot reply to `ConnStatus` cannot accept a client either.
 #[cfg(unix)]
-fn assert_socket(name: &SessionName) -> Result<SessionProbe, io::ErrorKind> {
+fn assert_socket(paths: &RuntimePaths, name: &SessionName) -> Result<SessionProbe, io::ErrorKind> {
     use interprocess::local_socket::prelude::*;
     use yinz_ipc::consts::ipc_connect;
-    let path = &*YINZ_SOCK_DIR.join(name);
+    let path = &paths.socket_dir().join(name);
     let started_at = Instant::now();
     log::info!("attach trace: probe {name:?} connect begin");
     match ipc_connect(path) {
@@ -296,7 +305,10 @@ fn assert_socket(name: &SessionName) -> Result<SessionProbe, io::ErrorKind> {
 }
 
 #[cfg(not(unix))]
-fn assert_socket(_name: &SessionName) -> Result<SessionProbe, io::ErrorKind> {
+fn assert_socket(
+    _paths: &RuntimePaths,
+    _name: &SessionName,
+) -> Result<SessionProbe, io::ErrorKind> {
     Ok(SessionProbe::Alive)
 }
 
@@ -306,10 +318,13 @@ fn assert_socket(_name: &SessionName) -> Result<SessionProbe, io::ErrorKind> {
 /// the only one that can say `Unresponsive`: `get_sessions` and everything
 /// built on it list answering servers only, so through them a wedged session
 /// is indistinguishable from no session at all.
-pub fn session_status(name: &SessionName) -> Result<SessionProbe, io::ErrorKind> {
-    let path = YINZ_SOCK_DIR.join(name);
+pub fn session_status(
+    paths: &RuntimePaths,
+    name: &SessionName,
+) -> Result<SessionProbe, io::ErrorKind> {
+    let path = paths.socket_dir().join(name);
     match fs::metadata(&path) {
-        Ok(metadata) if is_ipc_socket(&metadata.file_type()) => assert_socket(name),
+        Ok(metadata) if is_ipc_socket(&metadata.file_type()) => assert_socket(paths, name),
         Ok(_) => Ok(SessionProbe::Absent),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SessionProbe::Absent),
         Err(e) => Err(e.kind()),
@@ -324,9 +339,9 @@ pub fn session_status(name: &SessionName) -> Result<SessionProbe, io::ErrorKind>
 /// `IPC_CONNECT_TIMEOUT`. Reporting that rather than exiting here lets the
 /// caller say something useful about a server that has to be killed from
 /// outside.
-pub fn kill_session(name: &SessionName) -> io::Result<()> {
+pub fn kill_session(paths: &RuntimePaths, name: &SessionName) -> io::Result<()> {
     use yinz_ipc::consts::ipc_connect;
-    let path = &*YINZ_SOCK_DIR.join(name);
+    let path = &paths.socket_dir().join(name);
     let stream = ipc_connect(path)?;
     IpcSenderWithContext::<ClientToServerMsg>::new(stream)
         .send_client_msg(ClientToServerMsg::KillSession)
@@ -349,10 +364,14 @@ pub const KILL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
 /// silence made the probe say so. The server unlinks its socket on the way
 /// out, so the socket going is the shutdown having happened, and its staying
 /// is the request sitting in a queue nobody is draining.
-pub fn session_left(name: &SessionName, within: Duration) -> Result<bool, io::ErrorKind> {
+pub fn session_left(
+    paths: &RuntimePaths,
+    name: &SessionName,
+    within: Duration,
+) -> Result<bool, io::ErrorKind> {
     let deadline = Instant::now() + within;
     loop {
-        if session_status(name)? == SessionProbe::Absent {
+        if session_status(paths, name)? == SessionProbe::Absent {
             return Ok(true);
         }
         if Instant::now() >= deadline {
@@ -362,13 +381,13 @@ pub fn session_left(name: &SessionName, within: Duration) -> Result<bool, io::Er
     }
 }
 
-pub fn delete_session(name: &SessionName, force: bool) -> io::Result<()> {
+pub fn delete_session(paths: &RuntimePaths, name: &SessionName, force: bool) -> io::Result<()> {
     validate_session_name(name.as_str())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let folder = session_info_folder_for_session(name);
-    let socket = YINZ_SOCK_DIR.join(name);
+    let folder = paths.session_info_folder(name);
+    let socket = paths.socket_dir().join(name);
     if force {
-        delete_session_after_shutdown(&folder, &socket, session_status(name), || {
+        delete_session_after_shutdown(&folder, &socket, session_status(paths, name), || {
             yinz_ipc::ipc::kill_session_with_completion(&socket)
         })
     } else {
@@ -437,8 +456,11 @@ pub enum SessionNameMatch {
     None,
 }
 
-pub fn match_session_name(prefix: &str) -> Result<SessionNameMatch, io::ErrorKind> {
-    let sessions = get_sessions()?;
+pub fn match_session_name(
+    paths: &RuntimePaths,
+    prefix: &str,
+) -> Result<SessionNameMatch, io::ErrorKind> {
+    let sessions = get_sessions(paths)?;
 
     let filtered_sessions: Vec<_> = sessions
         .iter()
@@ -465,17 +487,17 @@ pub fn match_session_name(prefix: &str) -> Result<SessionNameMatch, io::ErrorKin
 /// `false` covers both an absent server and an unresponsive one; a caller about
 /// to create or resurrect a session must use `session_status` and refuse on
 /// `Unresponsive`, or it will spawn a second server over a live socket.
-pub fn session_exists(name: &SessionName) -> Result<bool, io::ErrorKind> {
-    session_status(name).map(|status| status == SessionProbe::Alive)
+pub fn session_exists(paths: &RuntimePaths, name: &SessionName) -> Result<bool, io::ErrorKind> {
+    session_status(paths, name).map(|status| status == SessionProbe::Alive)
 }
 
 // if the session is resurrecable, the returned layout is the one to be used to resurrect it
 pub fn resurrection_layout(
+    paths: &RuntimePaths,
     session_name_to_resurrect: &SessionName,
 ) -> Result<Option<Layout>, String> {
-    let checkpoint =
-        SessionCheckpoint::read(&session_info_folder_for_session(session_name_to_resurrect))
-            .map_err(|error| format!("{error:#}"))?;
+    let checkpoint = SessionCheckpoint::read(&paths.session_info_folder(session_name_to_resurrect))
+        .map_err(|error| format!("{error:#}"))?;
     let layout_file_name = checkpoint.layout_path();
     let raw_layout = match std::fs::read_to_string(&layout_file_name) {
         Ok(raw_layout) => raw_layout,
@@ -600,24 +622,30 @@ pub fn read_live_session_states(
 }
 
 pub fn read_live_session_states_default_dirs(
+    paths: &RuntimePaths,
     current_session_name: &SessionName,
 ) -> BTreeMap<SessionName, SessionInfo> {
     read_live_session_states(
         current_session_name,
-        &YINZ_SOCK_DIR,
-        &YINZ_SESSION_INFO_CACHE_DIR,
+        paths.socket_dir(),
+        paths.session_info_dir(),
     )
 }
 
-pub fn generate_unique_session_name() -> Result<Option<SessionName>, io::ErrorKind> {
+pub fn generate_unique_session_name(
+    paths: &RuntimePaths,
+) -> Result<Option<SessionName>, io::ErrorKind> {
     use yinz_runtime::logging::startup_stage;
-    let sessions = startup_stage("session.probe_existing", get_sessions).map(|sessions| {
-        sessions
-            .iter()
-            .map(|s| s.0.clone())
-            .collect::<Vec<SessionName>>()
+    let sessions =
+        startup_stage("session.probe_existing", || get_sessions(paths)).map(|sessions| {
+            sessions
+                .iter()
+                .map(|s| s.0.clone())
+                .collect::<Vec<SessionName>>()
+        });
+    let dead_sessions = startup_stage("session.read_checkpoints", || {
+        get_resurrectable_session_names(paths)
     });
-    let dead_sessions = startup_stage("session.read_checkpoints", get_resurrectable_session_names);
     let sessions = sessions?;
 
     let name = get_name_generator()
@@ -789,15 +817,17 @@ const NOUNS: &[&str] = &[
 mod tests;
 
 /// Interrupted sessions that can safely be offered for resurrection.
-pub fn recovery_candidates() -> anyhow::Result<Vec<yinz_runtime::session_recovery::Candidate>> {
+pub fn recovery_candidates(
+    paths: &RuntimePaths,
+) -> anyhow::Result<Vec<yinz_runtime::session_recovery::Candidate>> {
     let mut candidates = Vec::new();
-    for (name, age, status) in probe_sockets_with_status(get_resurrectable_sessions()) {
+    for (name, age, status) in probe_sockets_with_status(paths, get_resurrectable_sessions(paths)) {
         if status != SessionProbe::Absent {
             continue;
         }
-        let directory = session_info_folder_for_session(&name);
+        let directory = paths.session_info_folder(&name);
         if let Some(run) = yinz_runtime::session_recovery::pending(&directory)?
-            && resurrection_layout(&name).is_ok_and(|layout| layout.is_some())
+            && resurrection_layout(paths, &name).is_ok_and(|layout| layout.is_some())
         {
             candidates.push(yinz_runtime::session_recovery::Candidate {
                 name: name.to_string(),
@@ -811,6 +841,7 @@ pub fn recovery_candidates() -> anyhow::Result<Vec<yinz_runtime::session_recover
 }
 
 pub fn dismiss_recovery(
+    paths: &RuntimePaths,
     candidates: &[yinz_runtime::session_recovery::Candidate],
 ) -> anyhow::Result<()> {
     for candidate in candidates {
@@ -823,7 +854,7 @@ pub fn dismiss_recovery(
             anyhow::bail!("invalid recovery session name");
         }
         yinz_runtime::session_recovery::acknowledge(
-            &session_info_folder_for_session(&name),
+            &paths.session_info_folder(&name),
             &candidate.run,
         )?;
     }

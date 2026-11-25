@@ -14,6 +14,7 @@ yinz-process = { path = "../yinz-process", version = "0.1.2-alpha.28" }
 yinz-ipc = { workspace = true }
 yinz-project-config = { workspace = true }
 yinz-runtime = { workspace = true }
+yinz-agent-runtime = { workspace = true }
 yinz-types = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { version = "0.1.50", default-features = false }

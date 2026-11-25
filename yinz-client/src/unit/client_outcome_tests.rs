@@ -67,7 +67,9 @@ fn legacy_reconnect_retains_options_when_configuration_on_disk_is_invalid() {
         config_dir: Some(dir.path().into()),
         ..Default::default()
     };
-    let (config, mut options) = yinz_cli::setup::Setup::config_without_layout(&args).unwrap();
+    let (config, mut options) =
+        yinz_cli::setup::Setup::config_without_layout(&args, &crate::test_support::test_paths())
+            .unwrap();
     options.scroll_buffer_size = Some(42);
     std::fs::write(&config_path, "{").unwrap();
     let os = FakeClientOsApi::new().capturing_stdout();
@@ -78,6 +80,7 @@ fn legacy_reconnect_retains_options_when_configuration_on_disk_is_invalid() {
         exit_reason: ExitReason::Normal,
     });
     let outcome = start_client(
+        crate::test_support::test_paths(),
         Box::new(os.clone()),
         args,
         config,
@@ -118,6 +121,7 @@ fn check_outcome(error: Option<ErrorKind>, reconnect: Option<SessionConnection>)
     let (done, completion) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         let outcome = start_client(
+            crate::test_support::test_paths(),
             Box::new(os_input),
             Default::default(),
             Default::default(),
@@ -174,6 +178,7 @@ fn interactive_startup_respects_splash_option_and_detached_startup_stays_quiet()
                 exit_reason: ExitReason::Normal,
             });
             let outcome = start_client(
+                crate::test_support::test_paths(),
                 Box::new(os.clone()),
                 Default::default(),
                 Default::default(),
@@ -201,6 +206,7 @@ fn interactive_startup_respects_splash_option_and_detached_startup_stays_quiet()
     }
     let os = FakeClientOsApi::new().capturing_stdout();
     let outcome = start_client(
+        crate::test_support::test_paths(),
         Box::new(os.clone()),
         Default::default(),
         Default::default(),
@@ -244,6 +250,7 @@ fn remote_attach_sends_only_terminal_assets_and_restores_before_switching() {
         ..Default::default()
     };
     let outcome = start_client(
+        crate::test_support::test_paths(),
         Box::new(os.clone()),
         opts,
         Default::default(),
@@ -286,6 +293,7 @@ fn remote_attach_sends_only_terminal_assets_and_restores_before_switching() {
 fn cancelled_remote_handoff_does_not_claim_the_terminal_or_connect() {
     let os = FakeClientOsApi::new().capturing_stdout();
     let outcome = start_client(
+        crate::test_support::test_paths(),
         Box::new(os.clone()),
         Default::default(),
         Default::default(),
@@ -319,6 +327,7 @@ fn cancelled_remote_watch_handoff_does_not_claim_the_terminal_or_connect() {
     assert!(cancellation.is_cancelled());
     let os = FakeClientOsApi::new().capturing_stdout();
     let outcome = start_client(
+        crate::test_support::test_paths(),
         Box::new(os.clone()),
         Default::default(),
         Default::default(),
@@ -353,6 +362,7 @@ fn startup_cancellation_stays_armed_until_the_regular_signal_listener_registers(
             signal_hook::low_level::raise(signal_hook::consts::SIGINT).unwrap();
         });
     let outcome = start_client(
+        crate::test_support::test_paths(),
         Box::new(os.clone()),
         Default::default(),
         Default::default(),
@@ -403,6 +413,7 @@ fn remote_hosts_are_remembered_only_after_a_successful_render() {
             exit_reason: ExitReason::Normal,
         });
         let outcome = start_client(
+            crate::test_support::test_paths(),
             Box::new(os),
             Default::default(),
             Default::default(),
@@ -422,7 +433,7 @@ fn remote_hosts_are_remembered_only_after_a_successful_render() {
         assert_eq!(outcome.exit_status, i32::from(fail));
     }
     assert_eq!(
-        yinz_runtime::remote_hosts::load(&yinz_runtime::consts::YINZ_CACHE_DIR).unwrap(),
+        yinz_runtime::remote_hosts::load(crate::test_support::test_paths().cache_dir()).unwrap(),
         ["user@alias"]
     );
 }
@@ -449,6 +460,7 @@ fn refused_destination_keeps_rendering_the_source_until_it_exits() {
         exit_reason: ExitReason::Normal,
     });
     let outcome = start_client(
+        crate::test_support::test_paths(),
         Box::new(os.clone()),
         Default::default(),
         Default::default(),
@@ -545,6 +557,7 @@ fn run_client(
     options: yinz_types::input::options::Options,
 ) -> crate::ClientOutcome {
     start_client(
+        crate::test_support::test_paths(),
         Box::new(os),
         Default::default(),
         Default::default(),
@@ -765,6 +778,7 @@ fn a_stopped_remote_supervisor_cannot_suppress_the_next_attachment() {
             exit_reason: ExitReason::Normal,
         });
         let outcome = start_client(
+            crate::test_support::test_paths(),
             Box::new(os.clone()),
             Default::default(),
             Default::default(),

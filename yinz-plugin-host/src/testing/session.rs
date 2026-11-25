@@ -478,7 +478,7 @@ impl Controller {
             .join("cache/permissions.kdl");
         fs::create_dir_all(path.parent().context("permission cache directory")?)
             .context("create test permission cache")?;
-        let mut cache = yinz_config::permission::PermissionCache::from_path_or_default(Some(path));
+        let mut cache = yinz_config::permission::PermissionCache::from_path(path);
         let key = yinz_runtime::plugin_location::parse_plugin_location(location, None)
             .map_err(|error| anyhow!(error))?
             .to_string();
@@ -901,7 +901,7 @@ impl Controller {
                     process_id: ProcessId::new(std::process::id()),
                     kind: kind.into(),
                 };
-                yinz_runtime::agent::report::validate_report(&report)?;
+                yinz_agent_runtime::report::validate_report(&report)?;
                 return exchange(
                     &session_socket(&self.root),
                     ClientMsg::AgentReport(report),

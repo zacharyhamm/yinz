@@ -2,96 +2,21 @@
 //! # This module contain everything you'll need to access local system paths
 //! containing configuration and layouts
 
-use crate::consts::{SYSTEM_DEFAULT_CONFIG_DIR, YINZ_PROJ_DIR};
+//! Config discovery itself, which depends on the home, XDG and system dirs, is
+//! [`crate::paths::ConfigSearch`]. What remains here computes paths from a config dir the caller
+//! already has.
 
 use std::{path::Component, path::Path, path::PathBuf};
-
-use crate::home_unix as platform;
-
-#[cfg(not(test))]
-/// Goes through a predefined list and checks for an already
-/// existing config directory, returns the first match
-pub fn find_default_config_dir() -> Option<PathBuf> {
-    default_config_dirs()
-        .into_iter()
-        .filter(|p| p.is_some())
-        .find(|p| p.clone().unwrap().exists())
-        .flatten()
-}
-
-#[cfg(test)]
-pub fn find_default_config_dir() -> Option<PathBuf> {
-    None
-}
-
-/// Order in which config directories are checked
-pub fn default_config_dirs() -> Vec<Option<PathBuf>> {
-    vec![
-        home_config_dir(),
-        Some(xdg_config_dir()),
-        Some(Path::new(SYSTEM_DEFAULT_CONFIG_DIR).to_path_buf()),
-    ]
-}
-
-/// Looks for an existing dir, uses that, else returns a
-/// dir matching the config spec.
-pub fn get_default_data_dir() -> PathBuf {
-    [xdg_data_dir(), platform::system_data_dir()]
-        .into_iter()
-        .find(|p| p.exists())
-        .unwrap_or_else(xdg_data_dir)
-}
-
-pub fn xdg_config_dir() -> PathBuf {
-    YINZ_PROJ_DIR.config_dir().to_owned()
-}
-
-pub fn xdg_data_dir() -> PathBuf {
-    YINZ_PROJ_DIR.data_dir().to_owned()
-}
-
-pub fn home_config_dir() -> Option<PathBuf> {
-    platform::home_config_dir()
-}
-
-pub fn try_create_home_config_dir() {
-    platform::try_create_home_config_dir()
-}
-
-/// The first existing conventional config dir, creating the home one only when none exists.
-///
-/// For a save into `config.d` from a session without a config dir, such as one started with
-/// only `--config <file>`: the loader and the config watcher read `config.d` from
-/// `find_default_config_dir`, so what is written here is what they find, and an existing
-/// conventional dir is never shadowed by a new home one.
-///
-/// `Config::config_file_path` deliberately does not use this: it creates the home dir before
-/// looking, so a first start prefers `~/.config/yinz` over an existing system dir.
-pub fn find_or_create_default_config_dir() -> Option<PathBuf> {
-    find_default_config_dir().or_else(|| {
-        try_create_home_config_dir();
-        find_default_config_dir()
-    })
-}
-
-pub fn system_data_dir() -> PathBuf {
-    platform::system_data_dir()
-}
 
 pub fn get_layout_dir(config_dir: Option<PathBuf>) -> Option<PathBuf> {
     config_dir.map(|dir| dir.join("layouts"))
 }
 
-pub fn default_layout_dir() -> Option<PathBuf> {
-    find_default_config_dir().map(|dir| dir.join("layouts"))
-}
-
-pub fn layout_dir_or_default(
-    configured: Option<PathBuf>,
-    config_dir: Option<PathBuf>,
-) -> Option<PathBuf> {
+/// The configured layout dir, else `config_dir`'s `layouts` folder, made absolute against the cwd.
+/// [`crate::paths::ConfigSearch::layout_dir_or_default`] supplies the discovered config dir.
+pub fn layout_dir_for(configured: Option<PathBuf>, config_dir: Option<PathBuf>) -> Option<PathBuf> {
     configured
-        .or_else(|| get_layout_dir(config_dir.or_else(find_default_config_dir)))
+        .or_else(|| get_layout_dir(config_dir))
         .map(|dir| {
             std::env::current_dir()
                 .map(|cwd| cwd.join(&dir))
@@ -106,16 +31,8 @@ pub fn get_config_overlay_dir(config_dir: Option<PathBuf>) -> Option<PathBuf> {
     config_dir.map(|dir| dir.join(crate::consts::CONFIG_OVERLAY_DIR_NAME))
 }
 
-pub fn default_config_overlay_dir() -> Option<PathBuf> {
-    get_config_overlay_dir(find_default_config_dir())
-}
-
 pub fn get_theme_dir(config_dir: Option<PathBuf>) -> Option<PathBuf> {
     config_dir.map(|dir| dir.join("themes"))
-}
-
-pub fn default_theme_dir() -> Option<PathBuf> {
-    find_default_config_dir().map(|dir| dir.join("themes"))
 }
 
 /// The folder holding the user's own plugins.
@@ -124,10 +41,6 @@ pub fn default_theme_dir() -> Option<PathBuf> {
 /// one more thing to explain for a feature most sessions never touch.
 pub fn get_user_plugin_dir(config_dir: Option<PathBuf>) -> Option<PathBuf> {
     config_dir.map(|dir| dir.join("plugins"))
-}
-
-pub fn default_user_plugin_dir() -> Option<PathBuf> {
-    find_default_config_dir().map(|dir| dir.join("plugins"))
 }
 
 /// An absolute path, without touching the filesystem: a relative one is joined onto the process's
@@ -164,7 +77,8 @@ pub fn absolute_lexical(path: &Path) -> PathBuf {
 
 /// The user's plugin folder for a session: the configured `user_plugin_dir` when there is one, and
 /// otherwise the `plugins` folder of the session's config dir - the `--config-dir` or
-/// `YINZ_CONFIG_DIR` value when there is one, and the first conventional config dir otherwise.
+/// `YINZ_CONFIG_DIR` value when there is one, and the first conventional config dir otherwise
+/// (which [`crate::paths::ConfigSearch::user_plugin_dir_or_default`] discovers and passes in).
 ///
 /// This precedence, rather than the bare `default_user_plugin_dir`, is what `yinz setup --check`
 /// reports (see `setup.rs`), so anything that tells a plugin where its folder is has to use it
@@ -174,12 +88,12 @@ pub fn absolute_lexical(path: &Path) -> PathBuf {
 /// The answer is always absolute. Neither option is normalized when it is parsed - and must not be,
 /// since a config write-back would then rewrite the user's own relative path - but a *relative*
 /// folder is resolved by the server so every plugin receives the same absolute path.
-pub fn user_plugin_dir_or_default(
+pub fn user_plugin_dir_for(
     configured: Option<PathBuf>,
     config_dir: Option<PathBuf>,
 ) -> Option<PathBuf> {
     configured
-        .or_else(|| get_user_plugin_dir(config_dir.or_else(find_default_config_dir)))
+        .or_else(|| get_user_plugin_dir(config_dir))
         .map(|dir| absolute_lexical(&dir))
 }
 

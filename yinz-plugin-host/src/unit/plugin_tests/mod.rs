@@ -653,7 +653,7 @@ fn create_plugin_thread_with_services_and_update(
         channels::unbounded();
     let to_background_jobs = SenderWithContext::new(to_background_jobs);
 
-    let plugin_bus = Bus::new(
+    let mut plugin_bus = Bus::new(
         vec![plugin_receiver],
         Some(&to_screen),
         Some(&to_pty),
@@ -664,6 +664,7 @@ fn create_plugin_thread_with_services_and_update(
         None,
     )
     .should_silently_fail();
+    plugin_bus.senders.context = Some(crate::test_env::test_context());
     let data_dir = repository_data_dir.unwrap_or_else(|| PathBuf::from(tempdir().unwrap().path()));
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir).unwrap();
     let data_access = Arc::new(data_access.unwrap_or_else(|| DataAccess::sqlite(&data_dir)));
@@ -763,7 +764,7 @@ fn create_plugin_thread_with_server_receiver(
         channels::unbounded();
     let to_background_jobs = SenderWithContext::new(to_background_jobs);
 
-    let plugin_bus = Bus::new(
+    let mut plugin_bus = Bus::new(
         vec![plugin_receiver],
         Some(&to_screen),
         Some(&to_pty),
@@ -774,6 +775,7 @@ fn create_plugin_thread_with_server_receiver(
         None,
     )
     .should_silently_fail();
+    plugin_bus.senders.context = Some(crate::test_env::test_context());
     let data_dir = PathBuf::from(tempdir().unwrap().path());
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir).unwrap();
     let data_access = Arc::new(DataAccess::sqlite(&data_dir));
@@ -871,7 +873,7 @@ fn create_plugin_thread_with_pty_receiver_and_layout(
         channels::unbounded();
     let to_background_jobs = SenderWithContext::new(to_background_jobs);
 
-    let plugin_bus = Bus::new(
+    let mut plugin_bus = Bus::new(
         vec![plugin_receiver],
         Some(&to_screen),
         Some(&to_pty),
@@ -882,6 +884,7 @@ fn create_plugin_thread_with_pty_receiver_and_layout(
         None,
     )
     .should_silently_fail();
+    plugin_bus.senders.context = Some(crate::test_env::test_context());
     let data_dir = PathBuf::from(tempdir().unwrap().path());
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir).unwrap();
     let data_access = Arc::new(DataAccess::sqlite(&data_dir));
@@ -961,7 +964,7 @@ fn create_plugin_thread_with_background_jobs_receiver(
         channels::unbounded();
     let to_background_jobs = SenderWithContext::new(to_background_jobs);
 
-    let plugin_bus = Bus::new(
+    let mut plugin_bus = Bus::new(
         vec![plugin_receiver],
         Some(&to_screen),
         Some(&to_pty),
@@ -972,6 +975,7 @@ fn create_plugin_thread_with_background_jobs_receiver(
         None,
     )
     .should_silently_fail();
+    plugin_bus.senders.context = Some(crate::test_env::test_context());
     let data_dir = PathBuf::from(tempdir().unwrap().path());
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir).unwrap();
     let data_access = Arc::new(DataAccess::sqlite(&data_dir));

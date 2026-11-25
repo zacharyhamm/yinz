@@ -2,13 +2,15 @@
 use super::*;
 
 pub(super) fn run(observation: &Observation) -> Result<()> {
-    let directory = &*yinz_runtime::consts::YINZ_TMP_DIR;
+    let directory = &observation.paths.tmp_dir;
     yinz_runtime::shared::ensure_secure_dir(directory)
         .context("secure prompt recovery directory")?;
     let Some(_lock) = lock(observation, directory)? else {
         return Ok(());
     };
-    follow(observation, |hook| send(&observation.route, "claude", hook))
+    follow(observation, |hook| {
+        send(&observation.route, "claude", hook, &observation.paths)
+    })
 }
 
 pub(super) fn lock(observation: &Observation, directory: &Path) -> Result<Option<std::fs::File>> {

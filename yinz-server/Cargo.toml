@@ -21,6 +21,7 @@ yinz-config = { workspace = true }
 yinz-ipc = { workspace = true }
 yinz-storage = { workspace = true }
 yinz-runtime = { workspace = true }
+yinz-agent-runtime = { workspace = true }
 yinz-types = { workspace = true }
 yinz-bus = { path = "../yinz-bus", version = "0.1.2-alpha.28" }
 yinz-panes = { path = "../yinz-panes", version = "0.1.2-alpha.28" }

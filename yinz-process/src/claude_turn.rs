@@ -197,6 +197,36 @@ struct Observation {
     recovery: bool,
     #[serde(default)]
     permissions: bool,
+    paths: ObserverPaths,
+}
+
+/// The reporting installation's directories an observer uses, carried to the detached observer
+/// process with its observation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ObserverPaths {
+    /// Conversation markers and observer locks.
+    pub tmp_dir: PathBuf,
+    pub log_dir: PathBuf,
+    pub log_file: PathBuf,
+}
+
+impl ObserverPaths {
+    pub fn new(paths: &yinz_runtime::RuntimePaths) -> Self {
+        Self {
+            tmp_dir: paths.tmp_dir().to_path_buf(),
+            log_dir: paths.log_dir().to_path_buf(),
+            log_file: paths.log_file().to_path_buf(),
+        }
+    }
+
+    /// Where hook-report diagnostics go.
+    pub fn report_log(&self) -> yinz_agent_runtime::report::ReportLog {
+        yinz_agent_runtime::report::ReportLog {
+            dir: self.log_dir.clone(),
+            file: self.log_file.clone(),
+            ensure_secure_dir: yinz_runtime::shared::ensure_secure_dir,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -358,9 +388,11 @@ fn working(status: &str) -> Option<bool> {
 
 /// Start only after the prompt report is delivered, so confirmation cannot overtake it.
 /// Each installed reporter may start one; the screen deduplicates by prompt identity.
-pub fn start(kind: &str, hook: &HookEvent, route: Route) -> Result<()> {
+/// Start the observers a hook needs, with the reporting installation's directories.
+pub fn start(kind: &str, hook: &HookEvent, route: Route, paths: &ObserverPaths) -> Result<()> {
+    let tmp_dir = paths.tmp_dir.as_path();
     if kind == "claude" {
-        permissions::start(hook, &route)
+        permissions::start(hook, &route, paths)
             .context("start Claude permission observation")
             .non_fatal();
     }
@@ -383,9 +415,8 @@ pub fn start(kind: &str, hook: &HookEvent, route: Route) -> Result<()> {
             .or_else(|| agent_ancestor(kind));
         // A clear/resume can leave the old transcript intact. Host-side lifecycle hooks
         // replace this process's conversation marker so its detached observers stop too.
-        let conversation_file = process.map(|(pid, started)| {
-            yinz_runtime::consts::YINZ_TMP_DIR.join(format!("{kind}-conversation-{pid}-{started}"))
-        });
+        let conversation_file = process
+            .map(|(pid, started)| tmp_dir.join(format!("{kind}-conversation-{pid}-{started}")));
         if let Some(path) = &conversation_file {
             update_conversation_marker(path, kind, hook)?;
         }
@@ -400,6 +431,7 @@ pub fn start(kind: &str, hook: &HookEvent, route: Route) -> Result<()> {
             claude_status: process
                 .filter(|_| kind == "claude")
                 .and_then(|(pid, _)| ClaudeStatusObservation::new(pid)),
+            paths: paths.clone(),
         };
         if hook.hook_event_name != "UserPromptSubmit" {
             return Ok(());
@@ -435,7 +467,7 @@ pub fn start(kind: &str, hook: &HookEvent, route: Route) -> Result<()> {
             unavailable.agy_turn_complete = Some(false);
         }
         unavailable.last_assistant_message = None;
-        return send(&route, kind, &unavailable);
+        return send(&route, kind, &unavailable, paths);
     }
     result
 }
@@ -595,7 +627,12 @@ pub fn run() -> Result<()> {
     {
         if turn.background {
             return watch_background(&observation, |hook| {
-                send(&observation.route, &observation.kind, hook)
+                send(
+                    &observation.route,
+                    &observation.kind,
+                    hook,
+                    &observation.paths,
+                )
             });
         }
         return Ok(());
@@ -620,7 +657,12 @@ pub fn run() -> Result<()> {
     } else {
         observation.hook.last_assistant_message = None;
     }
-    send(&observation.route, &observation.kind, &observation.hook)
+    send(
+        &observation.route,
+        &observation.kind,
+        &observation.hook,
+        &observation.paths,
+    )
 }
 
 fn conversation_marker(kind: &str, hook: &HookEvent) -> String {
@@ -698,7 +740,12 @@ fn follow(observation: &Observation) -> Result<Turn> {
 
 fn follow_with_api(observation: &Observation, api: Option<AgyApi>) -> Result<Turn> {
     follow_with_api_reporting(observation, api, |hook| {
-        send(&observation.route, &observation.kind, hook)
+        send(
+            &observation.route,
+            &observation.kind,
+            hook,
+            &observation.paths,
+        )
     })
 }
 
@@ -1344,14 +1391,25 @@ impl AgyApi {
     }
 }
 
-pub(crate) fn send(route: &Route, kind: &str, hook: &HookEvent) -> Result<()> {
+pub(crate) fn send(
+    route: &Route,
+    kind: &str,
+    hook: &HookEvent,
+    paths: &ObserverPaths,
+) -> Result<()> {
     let json = hook.broadcast_json(
         serde_json::to_string(hook)
             .with_context(|| format!("serialize {kind} turn confirmation"))?,
     );
     match route {
         Route::Remote { socket, pane_token } => {
-            crate::pty_host::remote::broker::report_agent_hook_to(socket, pane_token, kind, &json)
+            crate::pty_host::remote::broker::report_agent_hook_to(
+                socket,
+                pane_token,
+                kind,
+                &json,
+                Some(paths.report_log()),
+            )
         },
         Route::Local { .. } | Route::Pane { .. } => {
             let mut command = Command::new(observer_executable()?);
@@ -1403,4 +1461,4 @@ pub(crate) fn send(route: &Route, kind: &str, hook: &HookEvent) -> Result<()> {
 
 #[cfg(test)]
 #[path = "unit/claude_turn_tests.rs"]
-mod tests;
+pub(crate) mod tests;

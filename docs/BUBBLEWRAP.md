@@ -108,7 +108,7 @@ The sandbox contains read-only system tools, libraries, DNS settings, and certif
 `/home/yinz` as its home, and `nobody`. Host account files are not mounted.
 Each launch has its own `/tmp`, runtime directories, devices, and process namespace.
 Yinz exposes its executable, reporting assets, and shared control directory.
-The host's `YINZ_SOCK_DIR` is mounted read-only at `/run/yinz-control/<contract-directory>`.
+The session's resolved socket directory (`RuntimePaths::socket_dir`) is mounted read-only at `/run/yinz-control/<contract-directory>`.
 The sandbox uses `YINZ_SOCKET_DIR=/run/yinz-control`.
 This mount exposes other local Yinz control sockets and supervisor metadata, including entries created after launch.
 It permits socket connections but prevents file creation and deletion through the mount.

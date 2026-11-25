@@ -26,9 +26,10 @@ use yinz_ipc::session_ownership::SessionOwnership;
 use yinz_types::internal_ids::ProcessId;
 use yinz_types::internal_ids::TerminalId;
 
+use yinz_agent_runtime::report::ReportLog;
+use yinz_runtime::consts::VERSION;
 use yinz_runtime::errors::prelude::*;
 use yinz_runtime::shared::ensure_secure_dir;
-use {yinz_runtime::consts::VERSION, yinz_runtime::consts::YINZ_SOCK_DIR};
 
 use super::protocol::{
     self, BrokerToServerMsg, ChildSignal, Frame, ResumeRefusal, ServerToBrokerMsg,
@@ -181,6 +182,7 @@ pub fn serve_connection(
     socket: UnixStream,
     host_bin: &std::path::Path,
     registry: &Arc<PaneRegistry>,
+    report_log: Option<&ReportLog>,
 ) -> Result<()> {
     socket
         .set_nonblocking(false)
@@ -232,7 +234,7 @@ pub fn serve_connection(
             kind,
             json,
         } => {
-            let delivered = relay_agent_report(registry, &pane_token, kind, json);
+            let delivered = relay_agent_report(registry, &pane_token, kind, json, report_log);
             send(&wire, &BrokerToServerMsg::AgentReported { delivered })?;
             return Ok(());
         },
@@ -1158,8 +1160,12 @@ fn relay_agent_report(
     pane_token: &str,
     kind: String,
     json: String,
+    report_log: Option<&ReportLog>,
 ) -> bool {
-    let mut trace = yinz_runtime::agent::report::ReportTrace::new(std::time::Instant::now());
+    let mut trace = yinz_agent_runtime::report::ReportTrace::new(
+        std::time::Instant::now(),
+        report_log.cloned(),
+    );
     trace.kind = kind.clone();
     trace.payload_bytes = json.len();
     if let Ok(event) = serde_json::from_str::<yinz_types::agent::HookEvent>(&json) {
@@ -1213,8 +1219,14 @@ fn read_native_hook(reader: &mut impl Read) -> Result<Vec<u8>> {
     Ok(json)
 }
 
-pub fn report_agent_hook(started: std::time::Instant) -> Result<()> {
-    let mut trace = yinz_runtime::agent::report::ReportTrace::new(started);
+/// `yinz --pty-broker report`, with this machine's paths resolved by the process.
+pub fn report_agent_hook(
+    started: std::time::Instant,
+    paths: &yinz_runtime::RuntimePaths,
+) -> Result<()> {
+    let observer = crate::claude_turn::ObserverPaths::new(paths);
+    let mut trace =
+        yinz_agent_runtime::report::ReportTrace::new(started, Some(observer.report_log()));
     let result = (|| {
         let kind = std::env::args()
             .nth(3)
@@ -1231,16 +1243,17 @@ pub fn report_agent_hook(started: std::time::Instant) -> Result<()> {
             .context("agent hook JSON is not UTF-8")?;
         // Validated through the same reading the report itself uses, so an opencode event
         // written in opencode's own shape is accepted here rather than only further on.
-        let (event, _) = yinz_runtime::agent::hooks::parse_hook_event(&kind, json.clone())
+        let (event, _) = yinz_agent_runtime::hooks::parse_hook_event(&kind, json.clone())
             .context("invalid agent hook JSON")?;
         trace.event = event.hook_event_name.clone();
         trace.payload_bytes = json.len();
-        let socket = broker_socket_path();
+        let socket = broker_socket_path(paths.socket_dir());
         report_agent_hook_to_traced(&socket, &pane_token, &kind, &json, &mut trace)?;
         crate::claude_turn::start(
             &kind,
             &event,
             crate::claude_turn::Route::Remote { socket, pane_token },
+            &observer,
         )
     })();
     trace.finish(result.is_ok());
@@ -1253,13 +1266,16 @@ pub fn report_agent_hook(started: std::time::Instant) -> Result<()> {
 ///
 /// Every step is bounded by [`AGENT_REPORT_TIMEOUT`]: an agent is waiting on this, and a
 /// broker that has stopped answering must not be able to hold up the pane's work.
+/// `report_log` receives the report's diagnostics, as the local reporter's do.
 pub fn report_agent_hook_to(
     socket: &std::path::Path,
     pane_token: &str,
     kind: &str,
     json: &str,
+    report_log: Option<ReportLog>,
 ) -> Result<()> {
-    let mut trace = yinz_runtime::agent::report::ReportTrace::new(std::time::Instant::now());
+    let mut trace =
+        yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), report_log);
     trace.kind = kind.to_owned();
     trace.payload_bytes = json.len();
     let result = report_agent_hook_to_traced(socket, pane_token, kind, json, &mut trace);
@@ -1272,9 +1288,9 @@ fn report_agent_hook_to_traced(
     pane_token: &str,
     kind: &str,
     json: &str,
-    trace: &mut yinz_runtime::agent::report::ReportTrace,
+    trace: &mut yinz_agent_runtime::report::ReportTrace,
 ) -> Result<()> {
-    let (event, json) = yinz_runtime::agent::hooks::parse_hook_event(kind, json.to_owned())
+    let (event, json) = yinz_agent_runtime::hooks::parse_hook_event(kind, json.to_owned())
         .context("invalid agent hook JSON")?;
     let json = event.broadcast_json(json);
     trace.enter("connect");
@@ -1343,7 +1359,7 @@ fn broker_invocation_from_args<I: IntoIterator<Item = String>>(args: I) -> Optio
 
 /// Where this machine's broker listens.
 ///
-/// Computed here and never on the connecting side: `YINZ_SOCK_DIR` resolves
+/// Computed here and never on the connecting side: the socket dir resolves
 /// differently per platform, and the connecting machine cannot know which
 /// applies. `ensure` prints this back over ssh for exactly that reason.
 ///
@@ -1353,8 +1369,8 @@ fn broker_invocation_from_args<I: IntoIterator<Item = String>>(args: I) -> Optio
 /// answer a handshake it does not understand. A version in the path means a new
 /// binary simply starts its own broker alongside the old one, which keeps
 /// serving the panes it already has until they exit.
-pub fn broker_socket_path() -> std::path::PathBuf {
-    YINZ_SOCK_DIR.join(yinz_ipc::consts::pty_broker_socket_name(
+pub fn broker_socket_path(sockets: &std::path::Path) -> std::path::PathBuf {
+    sockets.join(yinz_ipc::consts::pty_broker_socket_name(
         REMOTE_PROTOCOL_VERSION,
     ))
 }
@@ -1363,8 +1379,8 @@ pub fn broker_socket_path() -> std::path::PathBuf {
 ///
 /// Prints one JSON line and exits. Output is the contract with `ssh::bootstrap`,
 /// so it goes to stdout and nothing else may.
-pub fn ensure() -> Result<()> {
-    let socket = broker_socket_path();
+pub fn ensure(paths: &yinz_runtime::RuntimePaths) -> Result<()> {
+    let socket = broker_socket_path(paths.socket_dir());
     ensure_socket(&socket, spawn_detached_broker)?;
 
     println!(
@@ -1446,13 +1462,14 @@ fn await_socket(socket: &std::path::Path) -> Result<()> {
 }
 
 /// `yinz --pty-broker serve` — the daemon itself.
-pub fn serve_forever() -> Result<()> {
-    let socket = broker_socket_path();
+pub fn serve_forever(paths: &yinz_runtime::RuntimePaths) -> Result<()> {
+    let socket = broker_socket_path(paths.socket_dir());
     let Some((_ownership, listener)) = bind_broker(&socket)? else {
         return Ok(());
     };
     let host_bin = std::env::current_exe().context("could not resolve our own binary")?;
-    serve(listener, host_bin)
+    let log = crate::claude_turn::ObserverPaths::new(paths).report_log();
+    serve(listener, host_bin, Some(log))
 }
 
 fn bind_broker(socket: &std::path::Path) -> Result<Option<(SessionOwnership, UnixListener)>> {
@@ -1475,7 +1492,13 @@ fn bind_broker(socket: &std::path::Path) -> Result<Option<(SessionOwnership, Uni
 }
 
 /// Accept panes until the listener dies.
-pub fn serve(listener: UnixListener, host_bin: std::path::PathBuf) -> Result<()> {
+///
+/// `report_log` receives relayed hook reports' diagnostics; in-process tests pass `None`.
+pub fn serve(
+    listener: UnixListener,
+    host_bin: std::path::PathBuf,
+    report_log: Option<ReportLog>,
+) -> Result<()> {
     let registry = Arc::new(PaneRegistry::new());
 
     let reaper_registry = registry.clone();
@@ -1503,10 +1526,12 @@ pub fn serve(listener: UnixListener, host_bin: std::path::PathBuf) -> Result<()>
         };
         let host_bin = host_bin.clone();
         let registry = registry.clone();
+        let report_log = report_log.clone();
         thread::Builder::new()
             .name("remote-pane".to_owned())
             .spawn(move || {
-                if let Err(e) = serve_connection(stream, &host_bin, &registry) {
+                if let Err(e) = serve_connection(stream, &host_bin, &registry, report_log.as_ref())
+                {
                     log::warn!("remote pane connection ended: {e:#}");
                 }
             })

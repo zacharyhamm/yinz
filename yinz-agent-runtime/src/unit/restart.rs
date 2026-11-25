@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent::launch::{plan, Spec};
+use crate::launch::{plan, Spec};
 
 #[test]
 fn restart_replaces_prompt_and_session_inside_wrappers_preserving_flags() {
@@ -52,7 +52,7 @@ fn restart_replaces_prompt_and_session_inside_wrappers_preserving_flags() {
 
 #[test]
 fn restart_distinguishes_option_values_from_separators() {
-    crate::agent::provider_fixture::register_opencode();
+    crate::provider_fixture::register_opencode();
     for (kind, options, tail, retained, resume, prompt) in [
         (
             "claude",
@@ -126,7 +126,7 @@ fn restart_distinguishes_option_values_from_separators() {
 #[test]
 fn managed_codex_restart_rejects_preserved_permission_overrides() {
     for mode in std::iter::once(None).chain(
-        crate::agent::launch::CODEX_PERMISSION_MODES
+        crate::launch::CODEX_PERMISSION_MODES
             .iter()
             .copied()
             .map(Some),
@@ -297,7 +297,7 @@ fn codex_restart_validates_options_only_inside_managed_wrappers() {
 
 #[test]
 fn restart_uses_provider_resume_and_prompt_grammar() {
-    crate::agent::provider_fixture::register_opencode();
+    crate::provider_fixture::register_opencode();
     for (program, original, expected) in [
         (
             "codex",
@@ -365,8 +365,8 @@ fn restart_uses_provider_resume_and_prompt_grammar() {
 
 #[test]
 fn provider_restart_keeps_existing_defaults_once_and_positions_resume_first() {
-    use crate::agent::provider::{provider, register};
-    crate::agent::provider_fixture::register_opencode();
+    use crate::provider::{provider, register};
+    crate::provider_fixture::register_opencode();
     let mut custom = (*provider("opencode").unwrap()).clone();
     custom.kind = "restart-fixture".into();
     custom.executable = "restart-fixture".into();
@@ -457,7 +457,7 @@ fn strings(args: &[&str]) -> Vec<String> {
 
 #[test]
 fn restart_preserves_planned_options_and_environment_without_prompt_or_resume() {
-    crate::agent::provider_fixture::register_opencode();
+    crate::provider_fixture::register_opencode();
     for (kind, mode) in [
         ("claude", "skip"),
         ("codex", "full-auto"),
@@ -497,7 +497,7 @@ fn restart_preserves_planned_options_and_environment_without_prompt_or_resume() 
 
 #[test]
 fn restart_obeys_agent_argument_arity() {
-    crate::agent::provider_fixture::register_opencode();
+    crate::provider_fixture::register_opencode();
     for (program, input, expected) in [
         (
             "claude",
@@ -798,7 +798,7 @@ fn restart_refuses_print_mode_including_env_wrappers() {
 
 #[test]
 fn restart_refuses_unknown_or_ambiguous_commands() {
-    crate::agent::provider_fixture::register_opencode();
+    crate::provider_fixture::register_opencode();
     for (program, input) in [
         ("gemini", vec!["work"]),
         ("sh", vec!["-c", "claude work"]),
@@ -846,7 +846,7 @@ fn resurrection_resumes_exact_session_and_rejects_missing_context() {
         resume_agent: Some(agent.clone()),
         ..Default::default()
     };
-    crate::agent::restart::restore_command(&mut command).unwrap();
+    crate::restart::restore_command(&mut command, &test_env()).unwrap();
     assert!(command.args.contains(&"saved-session".to_owned()));
     assert!(!command.args.contains(&"old-session".to_owned()));
     assert!(!command.args.contains(&"original task".to_owned()));
@@ -857,12 +857,12 @@ fn resurrection_resumes_exact_session_and_rejects_missing_context() {
     );
 
     command.resume_agent.as_mut().unwrap().session_id = None;
-    assert!(crate::agent::restart::restore_command(&mut command)
+    assert!(crate::restart::restore_command(&mut command, &test_env())
         .unwrap_err()
         .contains("no session ID"));
     command.resume_agent = Some(agent);
     command.resume_agent.as_mut().unwrap().cwd = Some("/nonexistent-yinz-resurrection-test".into());
-    assert!(crate::agent::restart::restore_command(&mut command)
+    assert!(crate::restart::restore_command(&mut command, &test_env())
         .unwrap_err()
         .contains("working directory does not exist"));
 }
@@ -884,7 +884,7 @@ fn resurrection_of_shell_agent_uses_provider_and_preserves_target() {
         ),
         ..Default::default()
     };
-    crate::agent::restart::restore_command(&mut command).unwrap();
+    crate::restart::restore_command(&mut command, &test_env()).unwrap();
     assert!(command.args.contains(&"saved".to_owned()));
     assert_eq!(
         command.cwd.as_deref(),
@@ -897,22 +897,22 @@ fn resurrection_of_shell_agent_uses_provider_and_preserves_target() {
         }
     );
     let args = command.args.clone();
-    crate::agent::restart::restore_command(&mut command).unwrap();
+    crate::restart::restore_command(&mut command, &test_env()).unwrap();
     assert_eq!(
         command.args, args,
         "retry must not accumulate resume arguments"
     );
     command.command = "unknown-wrapper".into();
-    assert!(crate::agent::restart::restore_command(&mut command)
+    assert!(crate::restart::restore_command(&mut command, &test_env())
         .unwrap_err()
         .contains("unsupported"));
 }
 
 #[test]
 fn resurrection_of_bare_provider_executable_restores_launch_defaults() {
-    use crate::agent::provider::{provider, register};
+    use crate::provider::{provider, register};
     use yinz_types::input::command::RunCommand;
-    crate::agent::provider_fixture::register_opencode();
+    crate::provider_fixture::register_opencode();
     let mut custom = (*provider("opencode").unwrap()).clone();
     custom.kind = "resurrect-fixture".into();
     custom.executable = "resurrect-fixture".into();
@@ -928,39 +928,18 @@ fn resurrection_of_bare_provider_executable_restores_launch_defaults() {
         ),
         ..Default::default()
     };
-    crate::agent::restart::restore_command(&mut command).unwrap();
+    crate::restart::restore_command(&mut command, &test_env()).unwrap();
     assert_eq!(command.args, strings(&["--auto", "--session", "sid"]));
 }
 
 #[test]
 fn resurrection_of_builtins_prepares_reporting_before_resume() {
-    use crate::agent::pi;
+    use crate::pi;
     use yinz_types::{command::PaneTarget, input::command::RunCommand};
 
-    // Run with isolated home/data directories before lazy platform paths initialize.
-    // A child process avoids changing environment variables in parallel unit tests.
-    const PROBE: &str = "YINZ_RESURRECTION_REPORTING_PROBE";
-    if std::env::var_os(PROBE).is_none() {
-        let temp = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "agent::restart::tests::resurrection_of_builtins_prepares_reporting_before_resume",
-            ])
-            .env(PROBE, temp.path())
-            .env("HOME", temp.path())
-            .env("XDG_DATA_HOME", temp.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-        return;
-    }
+    // An isolated XDG data dir, passed in rather than read from the environment.
+    let isolated = tempfile::tempdir().unwrap();
+    let env = crate::test_environment(isolated.path());
 
     for (kind, executable) in [
         ("codex", "codex"),
@@ -987,7 +966,7 @@ fn resurrection_of_builtins_prepares_reporting_before_resume() {
                 ),
                 ..Default::default()
             };
-            restore_command(&mut command).unwrap();
+            restore_command(&mut command, &env).unwrap();
             assert_eq!(command.target, target);
             assert!(command.args.contains(&"saved-session".to_owned()));
             if !remote {
@@ -1013,12 +992,11 @@ fn resurrection_of_builtins_prepares_reporting_before_resume() {
                             .find(|pair| pair[0] == "--extension")
                             .unwrap();
                         let path = Path::new(&extension[1]);
-                        assert_eq!(path, pi::pi_extension_path());
-                        let isolated = std::env::var_os(PROBE).unwrap();
+                        assert_eq!(path, pi::pi_extension_path(&env.xdg_data_dir));
                         assert!(path
                             .canonicalize()
                             .unwrap()
-                            .starts_with(Path::new(&isolated).canonicalize().unwrap()));
+                            .starts_with(isolated.path().canonicalize().unwrap()));
                         assert!(std::fs::read_to_string(path)
                             .unwrap()
                             .contains(pi::PI_EXTENSION_MARKER));
@@ -1030,8 +1008,13 @@ fn resurrection_of_builtins_prepares_reporting_before_resume() {
             }
             assert!(!command.args.iter().any(|arg| arg == pi::EXTENSION_ARGUMENT));
             let restored = command.clone();
-            restore_command(&mut command).unwrap();
+            restore_command(&mut command, &env).unwrap();
             assert_eq!(command, restored, "retries must preserve launch wiring");
         }
     }
+}
+
+/// An environment for resumes that never install the pi extension.
+fn test_env() -> crate::AgentEnvironment {
+    crate::test_environment(Path::new("/nonexistent-yinz-test-root"))
 }

@@ -79,7 +79,14 @@ fn each_host_gets_its_own_socket_path_whatever_it_is_called() {
     ];
     let mut seen = std::collections::HashSet::new();
     for host in awkward {
-        let path = local_socket_path("server", host, &SshOptions::default());
+        let path = local_socket_path(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir(),
+            "server",
+            host,
+            &SshOptions::default(),
+        );
         let name = path.file_name().expect("no file name").to_string_lossy();
         assert!(
             !name.contains('/') && !name.contains('@') && !name.contains(':'),
@@ -90,8 +97,22 @@ fn each_host_gets_its_own_socket_path_whatever_it_is_called() {
     // Stable across calls, or a reconnect would bind a different socket than the
     // one the forward is on.
     assert_eq!(
-        local_socket_path("server", "build-box", &SshOptions::default()),
-        local_socket_path("server", "build-box", &SshOptions::default())
+        local_socket_path(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir(),
+            "server",
+            "build-box",
+            &SshOptions::default()
+        ),
+        local_socket_path(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir(),
+            "server",
+            "build-box",
+            &SshOptions::default()
+        )
     );
 }
 
@@ -100,8 +121,20 @@ fn hosts_that_collided_in_the_old_32_bit_key_have_distinct_control_sockets() {
     // Both host + default-options strings hashed to fa970eb9 under the old key.
     let options = SshOptions::default();
     assert_ne!(
-        control_path("host-9374", &options),
-        control_path("host-98072", &options)
+        control_path(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir(),
+            "host-9374",
+            &options
+        ),
+        control_path(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir(),
+            "host-98072",
+            &options
+        )
     );
     // Keep room for OpenSSH's temporary suffix in short Unix socket paths.
     assert_eq!(socket_key("host-9374").len(), 16);
@@ -131,7 +164,13 @@ fn home_fallback_control_path_fits_macos_with_ssh_rename_margin() {
         );
         return;
     }
-    let args = ssh_common_args("build-box", &SshOptions::default());
+    let args = ssh_common_args(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
+        "build-box",
+        &SshOptions::default(),
+    );
     let path = args
         .iter()
         .find_map(|arg| arg.strip_prefix("ControlPath=\""))
@@ -154,7 +193,7 @@ fn home_fallback_control_path_fits_macos_with_ssh_rename_margin() {
     check_socket_path_length(path, SSH_CONTROL_PATH_RENAME_MARGIN).unwrap();
 }
 
-/// `YINZ_SOCK_DIR` is per user, not per session, so a host-only name puts two
+/// the socket dir is per user, not per session, so a host-only name puts two
 /// of one person's sessions on the same socket. Then the second session's
 /// forward unlinks and rebinds the first's, the first silently routes its panes
 /// through the second's ssh, and whichever closes first deletes the other's
@@ -162,8 +201,22 @@ fn home_fallback_control_path_fits_macos_with_ssh_rename_margin() {
 #[test]
 fn two_servers_do_not_share_a_forward_socket_for_the_same_host() {
     assert_ne!(
-        local_socket_path("server-a", "build-box", &SshOptions::default()),
-        local_socket_path("server-b", "build-box", &SshOptions::default()),
+        local_socket_path(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir(),
+            "server-a",
+            "build-box",
+            &SshOptions::default()
+        ),
+        local_socket_path(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir(),
+            "server-b",
+            "build-box",
+            &SshOptions::default()
+        ),
         "two servers would fight over one forward to the same host"
     );
 }
@@ -187,10 +240,29 @@ fn one_endpoint_with_different_ssh_options_gets_distinct_state() {
 
     assert_ne!(first, second);
     assert_ne!(
-        local_socket_path("server", &first.host, &first.options),
-        local_socket_path("server", &second.host, &second.options)
+        local_socket_path(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir(),
+            "server",
+            &first.host,
+            &first.options
+        ),
+        local_socket_path(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir(),
+            "server",
+            &second.host,
+            &second.options
+        )
     );
-    let hosts = Arc::new(RemoteHosts::new());
+    let hosts = Arc::new(RemoteHosts::new(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
+    ));
     let reconnect = SshReconnector {
         hosts,
         target: first.clone(),
@@ -246,8 +318,18 @@ fn validate_ssh_host_rejects_option_lookalikes_and_junk_but_allows_real_hosts() 
 /// quietly restore the collision.
 #[test]
 fn each_remote_hosts_gets_its_own_identity() {
-    let a = RemoteHosts::new();
-    let b = RemoteHosts::new();
+    let a = RemoteHosts::new(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
+    );
+    let b = RemoteHosts::new(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
+    );
     assert_ne!(
         a.forward_socket_path("build-box"),
         b.forward_socket_path("build-box"),
@@ -529,7 +611,12 @@ fn a_pane_whose_forward_has_gone_stale_is_retried_through_a_fresh_one() {
         .spawn()
         .expect("could not stand in for the forward's ssh");
 
-    let hosts = Arc::new(RemoteHosts::new());
+    let hosts = Arc::new(RemoteHosts::new(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
+    ));
     let target = SshTarget::new(host, SshOptions::default());
     hosts.forwards.lock().unwrap().insert(
         target.clone(),
@@ -606,7 +693,12 @@ fn a_resume_through_a_forward_that_never_answers_gives_up_and_rebuilds() {
         .spawn()
         .expect("could not stand in for the forward's ssh");
 
-    let hosts = Arc::new(RemoteHosts::new());
+    let hosts = Arc::new(RemoteHosts::new(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
+    ));
     let target = SshTarget::new(host, SshOptions::default());
     hosts.forwards.lock().unwrap().insert(
         target.clone(),
@@ -745,7 +837,13 @@ fn known_hosts_and_control_paths_reach_ssh_quoted() {
     let key = args.iter().position(|arg| arg == "-i").unwrap();
     assert_eq!(args[key + 1], "/home/a user/key");
 
-    let common = ssh_common_args("build-box", &options);
+    let common = ssh_common_args(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
+        "build-box",
+        &options,
+    );
     let control_path = common
         .iter()
         .find_map(|arg| arg.strip_prefix("ControlPath="))

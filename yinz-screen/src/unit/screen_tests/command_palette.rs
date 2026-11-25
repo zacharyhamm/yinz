@@ -2384,7 +2384,7 @@ fn vanished_project_selection_stays_open_with_an_error() {
 
 #[test]
 fn remembered_project_survives_empty_startup_and_explicit_switching() {
-    use yinz_runtime::last_project::LastProject;
+    use crate::last_project::LastProject;
     let dir = tempfile::tempdir().unwrap();
     LastProject::load(dir.path().into()).remember("beta");
     let mut first = screen();
@@ -2446,7 +2446,7 @@ fn remembered_project_survives_empty_startup_and_explicit_switching() {
 
 #[test]
 fn remembered_project_yields_to_focus_and_late_discovery_without_repeated_writes() {
-    use yinz_runtime::last_project::LastProject;
+    use crate::last_project::LastProject;
     let dir = tempfile::tempdir().unwrap();
     LastProject::load(dir.path().into()).remember("beta");
     let mut screen = screen();
@@ -2514,7 +2514,7 @@ fn remembered_project_yields_to_focus_and_late_discovery_without_repeated_writes
 
 #[test]
 fn remembered_project_fallbacks_do_not_replace_the_saved_preference() {
-    use yinz_runtime::last_project::LastProject;
+    use crate::last_project::LastProject;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("last-project.json");
     for contents in [None, Some("malformed"), Some("\"deleted\"")] {
@@ -3766,12 +3766,12 @@ fn warp_palette_worker_captures_ordered_ids_and_stops_after_failure() {
     use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions};
     use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
     for mode in ["batch", "tab", "pane"] {
-        std::fs::create_dir_all(&*yinz_runtime::consts::YINZ_SOCK_DIR).unwrap();
-        let directory = tempfile::tempdir_in(&*yinz_runtime::consts::YINZ_SOCK_DIR).unwrap();
+        std::fs::create_dir_all(test_context().paths.socket_dir()).unwrap();
+        let directory = tempfile::tempdir_in(test_context().paths.socket_dir()).unwrap();
         let name = directory.path().file_name().unwrap().to_str().unwrap();
         // A unique sibling path is a session socket, while the directory reserves its name.
         let name = format!("{name}-warp");
-        let path = yinz_runtime::consts::YINZ_SOCK_DIR.join(&name);
+        let path = test_context().paths.socket_dir().to_path_buf().join(&name);
         let listener = ListenerOptions::new()
             .name(path.to_fs_name::<GenericFilePath>().unwrap())
             .create_sync()
@@ -4499,7 +4499,7 @@ fn live_agent_last_replies_refresh_coalesce_and_reject_old_openings_and_runs() {
             .sources
             .iter()
             .all(|source| source.run.as_ref().unwrap().host_id
-                == yinz_runtime::host_identity::host_id()));
+                == yinz_types::internal_ids::HostId::new("test-host")));
         let local_id = first
             .sources
             .iter()

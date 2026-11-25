@@ -52,7 +52,7 @@ fn session_layer_survives_reload_and_later_clients() {
 #[test]
 fn revisions_cover_other_clients_and_external_writes() {
     let dir = tempfile::tempdir().unwrap();
-    let disk = Disk::read(None, Some(dir.path())).unwrap();
+    let disk = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
     let mut state = SessionConfiguration::default();
     let revision = state.editor_revision(&disk);
     state.set_client_runtime_configuration(ClientId::new(1), Config::default());
@@ -61,7 +61,9 @@ fn revisions_cover_other_clients_and_external_writes() {
     std::fs::write(dir.path().join("config.kdl"), "mouse_mode false").unwrap();
     assert_ne!(
         revision,
-        state.editor_revision(&Disk::read(None, Some(dir.path())).unwrap())
+        state.editor_revision(
+            &Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap()
+        )
     );
 }
 
@@ -74,7 +76,13 @@ fn configuration_transactions_preserve_temporary_edits_and_reject_failed_or_stal
     )
     .unwrap();
     let (mut session, screen_rx) = session(dir.path());
-    let base = Config::load(None, Some(dir.path()), false).unwrap();
+    let base = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     session
         .session_configuration
         .set_saved_configuration(base.clone());
@@ -101,7 +109,13 @@ fn configuration_transactions_preserve_temporary_edits_and_reject_failed_or_stal
     frames.path[0] = "pane_frames".into();
     frames.node.as_mut().unwrap().name = "pane_frames".into();
     submit(&mut session, Destination::Permanent, vec![frames], vec![]).unwrap();
-    let saved = Config::load(None, Some(dir.path()), false).unwrap();
+    let saved = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(saved.options.mouse_mode, Some(true));
     assert_eq!(saved.options.pane_frames, Some(false));
     assert_eq!(
@@ -200,7 +214,13 @@ fn session_splash_edits_are_rejected_without_changing_state_or_disk() {
     let contents = "mouse_mode true\ndisable_splash_screen false\n";
     std::fs::write(&path, contents).unwrap();
     let (mut session, screen_rx) = session(dir.path());
-    let base = Config::load(None, Some(dir.path()), false).unwrap();
+    let base = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     session
         .session_configuration
         .set_saved_configuration(base.clone());
@@ -239,7 +259,13 @@ fn permanent_splash_edits_report_next_client_start() {
     )
     .unwrap();
     let (mut session, _screen_rx) = session(dir.path());
-    let base = Config::load(None, Some(dir.path()), false).unwrap();
+    let base = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     session
         .session_configuration
         .set_saved_configuration(base.clone());
@@ -259,10 +285,15 @@ fn permanent_splash_edits_report_next_client_start() {
             "Saved permanently; startup settings take effect on next client start"
         );
         assert_eq!(
-            Config::load(None, Some(dir.path()), false)
-                .unwrap()
-                .options
-                .disable_splash_screen,
+            Config::load(
+                None,
+                Some(dir.path()),
+                false,
+                &yinz_runtime::ConfigSearch::empty()
+            )
+            .unwrap()
+            .options
+            .disable_splash_screen,
             Some(expected)
         );
         assert!(session.session_configuration.editor_overrides.is_empty());
@@ -278,7 +309,13 @@ fn legacy_reconfigure_does_not_copy_the_session_layer_into_client_base() {
     state.editor_overrides.push(mouse(false));
     state.recompute_effective_keybinds();
     state
-        .reconfigure_runtime_config(&ClientId::new(1), "pane_frames false".into(), None, None)
+        .reconfigure_runtime_config(
+            &ClientId::new(1),
+            "pane_frames false".into(),
+            None,
+            None,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
         .unwrap();
     state.editor_overrides.clear();
     state.recompute_effective_keybinds();
@@ -297,6 +334,7 @@ fn session(
     let session = SessionMetaData {
         shutdown: Default::default(),
         senders: ThreadSenders {
+            context: Some(crate::test_context()),
             to_screen: Some(SenderWithContext::new(screen_tx)),
             should_silently_fail: true,
             ..Default::default()
@@ -328,7 +366,13 @@ fn session(
 fn permanent_binding_reconciliation_keeps_both_modes() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.kdl"), "keybinds clear-defaults=true { normal { bind \"Ctrl a\" { Quit; }; }; locked { bind \"Ctrl a\" { Copy; }; }; }").unwrap();
-    let base = Config::load(None, Some(dir.path()), false).unwrap();
+    let base = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     let (mut session, _) = session(dir.path());
     session
         .session_configuration
@@ -358,7 +402,7 @@ fn permanent_binding_reconciliation_keeps_both_modes() {
         }))
         .unwrap();
     assert_eq!(result["notice"], "Saved permanently");
-    let disk = Disk::read(None, Some(dir.path()))
+    let disk = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty())
         .unwrap()
         .preview(&[], &[])
         .unwrap()
@@ -394,7 +438,7 @@ fn permanent_binding_reconciliation_keeps_both_modes() {
         assert!(config.keybinds.0[&InputMode::Normal].is_empty());
         assert_eq!(config.keybinds.0[&InputMode::Locked].len(), 1);
     }
-    let disk = Disk::read(None, Some(dir.path()))
+    let disk = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty())
         .unwrap()
         .preview(&[], &[])
         .unwrap()
@@ -417,7 +461,7 @@ fn permanent_preview_matches_watcher_layout_precedence_and_preserves_client_valu
         "mouse_mode true\npane_frames false\nlayout { pane; }\n",
     )
     .unwrap();
-    let disk = Disk::read(None, Some(dir.path())).unwrap();
+    let disk = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
     let (_, base, underlay) = disk.preview(&[], &[]).unwrap();
     assert_eq!(underlay.options.pane_frames, Some(true));
     assert_eq!(base.options.pane_frames, Some(false));
@@ -446,7 +490,13 @@ fn permanent_preview_matches_watcher_layout_precedence_and_preserves_client_valu
         .as_str()
         .unwrap()
         .contains("another configuration layer"));
-    let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+    let loaded = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(loaded.options.mouse_mode, Some(false));
     let (_, mut watched) = yinz_config::config::load_layout_and_config(
         None,
@@ -456,10 +506,17 @@ fn permanent_preview_matches_watcher_layout_precedence_and_preserves_client_valu
         None,
         None,
         ".".into(),
+        &yinz_runtime::ConfigSearch::empty(),
     )
     .unwrap();
-    yinz_config::config::apply_themes(&mut watched, None, Some(dir.path().into())).unwrap();
-    let preview = Disk::read(None, Some(dir.path()))
+    yinz_config::config::apply_themes(
+        &mut watched,
+        None,
+        Some(dir.path().into()),
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
+    let preview = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty())
         .unwrap()
         .preview(&[], &[])
         .unwrap()
@@ -500,7 +557,13 @@ fn captured_key_spellings_survive_save_remove_and_reset() {
         "keybinds clear-defaults=true { normal { bind \"esc\" { Quit; }; }; }",
     )
     .unwrap();
-    let base = Config::load(None, Some(dir.path()), false).unwrap();
+    let base = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     let (mut session, _) = session(dir.path());
     session
         .session_configuration
@@ -543,7 +606,13 @@ fn captured_key_spellings_survive_save_remove_and_reset() {
             }))
             .unwrap();
         assert_eq!(result["notice"], "Saved permanently");
-        let saved = Config::load(None, Some(dir.path()), false).unwrap();
+        let saved = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         for config in [
             saved,
             session
@@ -598,7 +667,13 @@ fn saving_disk_scalar_clears_conflicting_session_override() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.kdl"), "mouse_mode true").unwrap();
     let (mut session, _) = session(dir.path());
-    let base = Config::load(None, Some(dir.path()), false).unwrap();
+    let base = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     session
         .session_configuration
         .set_saved_configuration(base.clone());
@@ -641,7 +716,13 @@ fn combined_binding_save_reconciles_each_key_and_clears_overrides() {
     }"#,
     )
     .unwrap();
-    let base = Config::load(None, Some(dir.path()), false).unwrap();
+    let base = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     let (mut session, _) = session(dir.path());
     session
         .session_configuration
@@ -688,7 +769,13 @@ fn combined_binding_save_reconciles_each_key_and_clears_overrides() {
     let live = session
         .session_configuration
         .get_client_configuration(&ClientId::new(1));
-    let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+    let loaded = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     for config in [&live, &loaded] {
         let nodes = editor::document(config).unwrap();
         for (mode, key, action) in [
@@ -791,7 +878,13 @@ fn legacy_shared_binding_reset_restores_underlay_live_and_on_disk() {
     }"#,
     )
     .unwrap();
-    let base = Config::load(None, Some(dir.path()), false).unwrap();
+    let base = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     let (mut session, _) = session(dir.path());
     session
         .session_configuration
@@ -811,7 +904,13 @@ fn legacy_shared_binding_reset_restores_underlay_live_and_on_disk() {
     )
     .unwrap();
     for config in [
-        Config::load(None, Some(dir.path()), false).unwrap(),
+        Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap(),
         session
             .session_configuration
             .get_client_configuration(&ClientId::new(1)),
@@ -839,7 +938,12 @@ fn bundled_theme_edits_survive_startup_loading_and_directory_precedence() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.kdl");
     std::fs::write(&config_path, "theme \"dracula\"\n").unwrap();
-    let disk = Disk::read(Some(&config_path), Some(dir.path())).unwrap();
+    let disk = Disk::read(
+        Some(&config_path),
+        Some(dir.path()),
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     let (fragment, _, underlay) = disk
         .preview(
             &[Patch {
@@ -866,7 +970,11 @@ fn bundled_theme_edits_survive_startup_loading_and_directory_precedence() {
         config_dir: Some(dir.path().into()),
         ..Default::default()
     };
-    let (loaded, _) = yinz_config::cli_assets::load_config_and_layout(&assets).unwrap();
+    let (loaded, _) = yinz_config::cli_assets::load_config_and_layout(
+        &assets,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(
         loaded
             .themes
@@ -887,7 +995,11 @@ fn bundled_theme_edits_survive_startup_loading_and_directory_precedence() {
         external.to_string(false).unwrap(),
     )
     .unwrap();
-    let (loaded, _) = yinz_config::cli_assets::load_config_and_layout(&assets).unwrap();
+    let (loaded, _) = yinz_config::cli_assets::load_config_and_layout(
+        &assets,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(
         loaded
             .themes
@@ -904,7 +1016,7 @@ fn bundled_theme_edits_survive_startup_loading_and_directory_precedence() {
 fn detached_configuration_participates_in_editor_revisions_and_permanent_edits() {
     let dir = tempfile::tempdir().unwrap();
     let (mut session, screen_rx) = session(dir.path());
-    let disk = Disk::read(None, Some(dir.path())).unwrap();
+    let disk = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
     let revision = session.session_configuration.editor_revision(&disk);
     session
         .session_configuration
@@ -913,6 +1025,7 @@ fn detached_configuration_participates_in_editor_revisions_and_permanent_edits()
             "mouse_mode false\npane_frames false".into(),
             None,
             None,
+            &yinz_runtime::ConfigSearch::empty(),
         )
         .unwrap();
     assert_ne!(
@@ -941,11 +1054,14 @@ fn detached_configuration_participates_in_editor_revisions_and_permanent_edits()
 }
 
 fn loaded_theme_config(dir: &Path) -> Config {
-    yinz_config::cli_assets::load_config_and_layout(&yinz_types::input::cli_assets::CliAssets {
-        config_file_path: Some(dir.join("config.kdl")),
-        config_dir: Some(dir.into()),
-        ..Default::default()
-    })
+    yinz_config::cli_assets::load_config_and_layout(
+        &yinz_types::input::cli_assets::CliAssets {
+            config_file_path: Some(dir.join("config.kdl")),
+            config_dir: Some(dir.into()),
+            ..Default::default()
+        },
+        &yinz_runtime::ConfigSearch::empty(),
+    )
     .unwrap()
     .0
 }
@@ -1118,7 +1234,7 @@ fn palette_theme_transaction_cancellation_and_failed_write_leave_state_unchanged
     session
         .session_configuration
         .set_client_runtime_configuration(ClientId::new(1), base.clone());
-    let disk = Disk::read(None, Some(dir.path())).unwrap();
+    let disk = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
     let revision = session.session_configuration.editor_revision(&disk);
     for permanent in [false, true] {
         let error = session
@@ -1170,11 +1286,16 @@ fn palette_theme_transaction_cancellation_and_failed_write_leave_state_unchanged
         )
         .unwrap();
     assert_eq!(
-        Config::load(None, Some(dir.path()), false)
-            .unwrap()
-            .options
-            .theme
-            .as_deref(),
+        Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty()
+        )
+        .unwrap()
+        .options
+        .theme
+        .as_deref(),
         Some("dracula")
     );
 }
@@ -1198,7 +1319,7 @@ fn attachment_generation_queued_theme_save_checks_preview_owner() {
     session
         .session_configuration
         .set_client_runtime_configuration(new, base.clone());
-    let disk = Disk::read(None, Some(dir.path())).unwrap();
+    let disk = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
     let revision = session.session_configuration.editor_revision(&disk);
     for permanent in [false, true] {
         assert!(session
@@ -1281,11 +1402,16 @@ fn palette_theme_permanent_save_respects_later_layers_and_clears_theme_override(
     assert!(session.session_configuration.editor_overrides.is_empty());
     std::fs::remove_file(dir.path().join("config.d/zz-theme.kdl")).unwrap();
     assert_eq!(
-        Config::load(None, Some(dir.path()), false)
-            .unwrap()
-            .options
-            .theme
-            .as_deref(),
+        Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty()
+        )
+        .unwrap()
+        .options
+        .theme
+        .as_deref(),
         Some("dayfox")
     );
 }
@@ -1296,14 +1422,20 @@ fn configuration_transaction_rechecks_disk_before_writing_without_a_snapshot() {
     let path = dir.path().join("config.kdl");
     std::fs::write(&path, "mouse_mode true\n").unwrap();
     let (mut session, screen_rx) = session(dir.path());
-    let base = Config::load(None, Some(dir.path()), false).unwrap();
+    let base = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     session
         .session_configuration
         .set_saved_configuration(base.clone());
     session
         .session_configuration
         .set_client_runtime_configuration(ClientId::new(1), base);
-    let disk = Disk::read(None, Some(dir.path())).unwrap();
+    let disk = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
     let revision = session.session_configuration.editor_revision(&disk);
     let changed = "mouse_mode true\n// external change\n";
     std::fs::write(&path, changed).unwrap();
@@ -1343,7 +1475,8 @@ fn editor_rejects_stale_draft_after_theme_confirmation() {
         session
             .session_configuration
             .set_client_runtime_configuration(ClientId::new(1), base);
-        let disk = Disk::read(None, Some(dir.path())).unwrap();
+        let disk =
+            Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
         let revision = session.session_configuration.editor_revision(&disk);
         session
             .apply_palette_theme(

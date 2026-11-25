@@ -34,6 +34,7 @@ yinz-ipc = { workspace = true }
 yinz-session = { workspace = true }
 yinz-types = { workspace = true }
 yinz-runtime = { workspace = true }
+yinz-agent-runtime = { workspace = true }
 yinz-storage = { workspace = true }
 yinz-process = { path = "yinz-process", version = "0.1.2-alpha.28" }
 yinz-codex = { workspace = true }
@@ -122,6 +123,7 @@ members = [
     "yinz-types",
     "yinz-runtime",
     "yinz-errors",
+    "yinz-agent-runtime",
     "yinz-plugin-location",
     "yinz-key-codec",
     "yinz-host-protocol",
@@ -181,6 +183,7 @@ yinz-types = { path = "yinz-types", version = "0.1.2-alpha.28" }
 yinz-process-api = { path = "yinz-process-api", version = "0.1.2-alpha.28" }
 yinz-runtime = { path = "yinz-runtime", version = "0.1.2-alpha.28" }
 yinz-errors = { path = "yinz-errors", version = "0.1.2-alpha.28" }
+yinz-agent-runtime = { path = "yinz-agent-runtime", version = "0.1.2-alpha.28" }
 yinz-plugin-location = { path = "yinz-plugin-location", version = "0.1.2-alpha.28" }
 yinz-key-codec = { path = "yinz-key-codec", version = "0.1.2-alpha.28" }
 yinz-host-protocol = { path = "yinz-host-protocol", version = "0.1.2-alpha.28" }

@@ -1,0 +1,19 @@
+[package]
+name = "yinz-agent-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-side agent launch, restart, hook reporting and registry services for Yinz"
+
+[lints]
+workspace = true
+
+[dependencies]
+yinz-errors = { workspace = true }
+yinz-types = { workspace = true }
+jiff = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+uuid = { workspace = true }

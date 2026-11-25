@@ -12,7 +12,6 @@ use std::path::{Component, Path, PathBuf};
 use yinz_config::config::ConfigError;
 use yinz_routing::route_action;
 use yinz_runtime::errors::prelude::*;
-use yinz_runtime::home::default_layout_dir;
 use yinz_types::data::{
     FileToOpen, LayoutInfo, LayoutMetadata, LayoutParsingError, NewPanePlacement, NewTabResponse,
     NewTabUnfocusedResponse, NewTiledPaneInTabResponse, PermissionType, TabMetadata,
@@ -25,7 +24,10 @@ use yinz_types::internal_ids::{TabId, TabPosition};
 pub(super) fn dump_layout(env: &mut PluginEnv, layout_name: String) -> Result<DecodedResponse> {
     let layout_path = PathBuf::from(&layout_name);
 
-    let layout_dir = env.layout_dir.clone().or_else(default_layout_dir);
+    let layout_dir = env
+        .layout_dir
+        .clone()
+        .or_else(|| env.paths.config().default_layout_dir());
     let result = validate_plugin_layout_path(&layout_name, layout_dir.as_ref())
         .map_err(|e| e.to_string())
         .and_then(|_| {
@@ -37,7 +39,10 @@ pub(super) fn dump_layout(env: &mut PluginEnv, layout_name: String) -> Result<De
 
 pub(super) fn get_layout_dir(env: &mut PluginEnv) -> Result<DecodedResponse> {
     // Get layout dir from env or fall back to default
-    let layout_dir = env.layout_dir.clone().or_else(default_layout_dir);
+    let layout_dir = env
+        .layout_dir
+        .clone()
+        .or_else(|| env.paths.config().default_layout_dir());
 
     // Convert PathBuf to String
     let layout_dir_string = layout_dir
@@ -173,7 +178,8 @@ pub(super) fn validate_plugin_layout_path(
         ));
     }
 
-    let Some(layout_dir) = layout_dir.cloned().or_else(default_layout_dir) else {
+    // Callers pass the effective layout dir, configured or discovered.
+    let Some(layout_dir) = layout_dir.cloned() else {
         return Ok(());
     };
     let requested = layout_dir.join(requested);
@@ -215,7 +221,13 @@ pub(super) fn ensure_layout_info_permissions(
 ) -> Result<()> {
     match layout_info {
         LayoutInfo::File(layout_name, _) => {
-            validate_plugin_layout_path(layout_name, env.layout_dir.as_ref())?;
+            validate_plugin_layout_path(
+                layout_name,
+                env.layout_dir
+                    .clone()
+                    .or_else(|| env.paths.config().default_layout_dir())
+                    .as_ref(),
+            )?;
             ensure_plugin_permissions(env, LAYOUT_FILE_PERMISSIONS)
         },
         LayoutInfo::BuiltIn(_) | LayoutInfo::Stringified(_) => {
@@ -432,7 +444,7 @@ pub(super) fn try_save_layout(
     let layout_dir = env
         .layout_dir
         .clone()
-        .or_else(default_layout_dir)
+        .or_else(|| env.paths.config().default_layout_dir())
         .ok_or_else(|| "Layout directory not found".to_string())?;
 
     let file_path = layout_dir.join(format!("{}.kdl", safe_name));
@@ -492,7 +504,7 @@ fn try_delete_layout(env: &PluginEnv, layout_name: &str) -> Result<(), String> {
     let layout_dir = env
         .layout_dir
         .clone()
-        .or_else(default_layout_dir)
+        .or_else(|| env.paths.config().default_layout_dir())
         .ok_or_else(|| "Layout directory not found".to_string())?;
 
     // Construct the full file path
@@ -525,7 +537,7 @@ pub(super) fn try_rename_layout(
     let layout_dir = env
         .layout_dir
         .clone()
-        .or_else(default_layout_dir)
+        .or_else(|| env.paths.config().default_layout_dir())
         .ok_or_else(|| "Layout directory not found".to_string())?;
 
     // Step 3: Construct file paths
@@ -614,7 +626,7 @@ pub(super) fn try_edit_layout(
     let layout_dir = env
         .layout_dir
         .clone()
-        .or_else(default_layout_dir)
+        .or_else(|| env.paths.config().default_layout_dir())
         .ok_or_else(|| "Layout directory not found".to_string())?;
 
     // Construct the full file path

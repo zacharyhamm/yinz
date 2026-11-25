@@ -632,7 +632,7 @@ impl PaneLayoutMetadata {
                 },
             };
             if command.command.as_os_str().is_empty() {
-                command.command = yinz_runtime::agent::launch::binary_for(&agent.kind).into();
+                command.command = yinz_agent_runtime::launch::binary_for(&agent.kind).into();
                 // Otherwise the serializer would still omit the command just chosen.
                 command.remote_default_shell = false;
             }

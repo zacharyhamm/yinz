@@ -6,6 +6,7 @@
 //! plugin runtime or the session bootstrap.
 
 pub(crate) use yinz_host_protocol::notifications;
+pub(crate) mod last_project;
 mod screen;
 
 pub use screen::screen_thread_main;

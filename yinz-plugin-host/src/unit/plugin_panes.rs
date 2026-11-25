@@ -931,6 +931,7 @@ fn plugin_panes_effects_are_sent_in_order_to_their_threads() {
     let (to_plugin, plugin_rx) = yinz_runtime::channels::unbounded();
     let (to_background, background_rx) = yinz_runtime::channels::unbounded();
     let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_screen: Some(yinz_runtime::channels::SenderWithContext::new(to_screen)),
         to_plugin: Some(yinz_runtime::channels::SenderWithContext::new(to_plugin)),
         to_background_jobs: Some(yinz_runtime::channels::SenderWithContext::new(

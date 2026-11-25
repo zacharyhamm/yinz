@@ -14899,7 +14899,7 @@ fn unrelated_answer_pruning_preserves_reordered_cancellation_and_run_guards() {
     report_kind(&mut screen, "claude", sourced_stop("cancel", "CANCELLED"));
     assert!(screen.agent_status_for_test().background);
     // A reordered positive cancellation joins the retained confirmed answer.
-    let (mut cancel, _) = yinz_runtime::agent::hooks::parse_hook_event(
+    let (mut cancel, _) = yinz_agent_runtime::hooks::parse_hook_event(
         "claude",
         serde_json::json!({
             "hook_event_name":"PostToolUse","session_id":"conversation","prompt_id":"cancel",
@@ -14994,7 +14994,7 @@ fn native_background_launch(task: &str, tool: &str, kind: &str) -> HookEvent {
             serde_json::json!({"backgroundTaskId":task})
         } else { serde_json::json!({"isAsync":true,"status":"async_launched","agentId":task}) }});
     let (mut event, _) =
-        yinz_runtime::agent::hooks::parse_hook_event("claude", raw.to_string()).unwrap();
+        yinz_agent_runtime::hooks::parse_hook_event("claude", raw.to_string()).unwrap();
     event.claude_notifications.as_mut().unwrap().source = Some(notification_source());
     event
 }
@@ -15129,7 +15129,7 @@ fn exact_local_cancellation_waits_for_cancelling_answer_and_budget_loss_is_not_s
                 "tool_use_id":"cancel-tool","tool_name":"TaskStop","tool_input":{"task_id":"bash"},
                 "tool_response":{"task_id":"bash","task_type":"local_bash","command":"private"}});
             let (mut post, _) =
-                yinz_runtime::agent::hooks::parse_hook_event("claude", raw.to_string()).unwrap();
+                yinz_agent_runtime::hooks::parse_hook_event("claude", raw.to_string()).unwrap();
             post.claude_notifications.as_mut().unwrap().source = Some(notification_source());
             report_kind(&mut screen, "claude", post);
             assert!(replies(&messages, CLIENT).is_empty());
@@ -15256,7 +15256,7 @@ fn unsupported_cancellation_degrades_only_unbound_observation_without_settling()
                 identified_notice("notice", "agent", "tool", "run"),
             );
         }
-        let (mut unsupported,_)=yinz_runtime::agent::hooks::parse_hook_event("claude",serde_json::json!({
+        let (mut unsupported,_)=yinz_agent_runtime::hooks::parse_hook_event("claude",serde_json::json!({
             "hook_event_name":"PostToolUse","session_id":"conversation","prompt_id":"cancel","tool_use_id":"cancel-tool",
             "tool_name":"TaskStop","tool_input":{"task_id":"agent"},"tool_response":{"task_id":"agent","task_type":"local_agent","command":"private"}
         }).to_string()).unwrap();
@@ -15285,7 +15285,7 @@ fn replacement_source() -> yinz_types::agent::claude_notifications::Source {
 }
 
 fn provider_resume(source: yinz_types::agent::claude_notifications::Source) -> HookEvent {
-    let (event, _) = yinz_runtime::agent::hooks::parse_hook_event(
+    let (event, _) = yinz_agent_runtime::hooks::parse_hook_event(
         "claude",
         serde_json::json!({
             "hook_event_name": "SessionStart", "session_id": "conversation", "source": "resume"
@@ -18206,7 +18206,6 @@ fn web_agents_snapshot_matches_palette_and_supports_detached_peers_and_exited_ex
 #[test]
 fn web_agents_snapshot_excludes_the_serving_sessions_former_self_after_rename() {
     use yinz_ipc::session_ownership::SessionOwnership;
-    use yinz_runtime::consts::YINZ_SOCK_DIR;
     use yinz_types::internal_ids::SessionName;
 
     let (mut screen, _, _) = setup("codex");
@@ -18241,9 +18240,9 @@ fn web_agents_snapshot_excludes_the_serving_sessions_former_self_after_rename() 
             .unwrap(),
     );
 
-    std::fs::create_dir_all(&*YINZ_SOCK_DIR).unwrap();
+    std::fs::create_dir_all(test_context().paths.socket_dir()).unwrap();
     let ownership = std::sync::Arc::new(
-        SessionOwnership::acquire(&YINZ_SOCK_DIR.join(&old))
+        SessionOwnership::acquire(&test_context().paths.socket_dir().to_path_buf().join(&old))
             .unwrap()
             .unwrap(),
     );
@@ -20943,7 +20942,7 @@ fn native_stop(prompt: &str, tasks: &[&str]) -> HookEvent {
     let raw = serde_json::json!({"hook_event_name":"Stop", "session_id":"conversation",
         "prompt_id":prompt, "background_tasks":tasks});
     let (mut event, _) =
-        yinz_runtime::agent::hooks::parse_hook_event("claude", raw.to_string()).unwrap();
+        yinz_agent_runtime::hooks::parse_hook_event("claude", raw.to_string()).unwrap();
     let evidence = event.claude_notifications.as_mut().unwrap();
     assert!(evidence.snapshot);
     evidence.source = Some(notification_source());

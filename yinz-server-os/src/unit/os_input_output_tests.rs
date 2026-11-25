@@ -5,8 +5,15 @@ use yinz_types::command::PaneTarget;
 use yinz_types::input::command::RunCommand;
 use yinz_types::internal_ids::ProcessId;
 
+/// A real backend with the runtime context a session attaches at init: the process's paths,
+/// as the test environment isolates them, and a fixed host id.
 fn make_server() -> ServerOsInputOutput {
-    get_server_os_input().expect("failed to create server os input")
+    let server = get_server_os_input().expect("failed to create server os input");
+    server.set_runtime_context(Arc::new(yinz_runtime::RuntimeContext::new(
+        Arc::new(yinz_runtime::RuntimePaths::from_process().expect("resolve test paths")),
+        yinz_types::internal_ids::HostId::new("test-host"),
+    )));
+    server
 }
 
 /// The real backend must not inherit the trait's capturing default: a scrollback dump is
@@ -49,7 +56,7 @@ fn command_discovery_hook_receives_current_session_identity() {
 }
 
 fn codex_command(with_env: bool) -> RunCommand {
-    let (command, _) = yinz_runtime::agent::launch::plan(&yinz_runtime::agent::launch::Spec {
+    let (command, _) = yinz_agent_runtime::launch::plan(&yinz_agent_runtime::launch::Spec {
         kind: Some("codex".into()),
         env: if with_env {
             BTreeMap::from([("SETTING".into(), "value".into())])

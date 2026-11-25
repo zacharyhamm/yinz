@@ -1,6 +1,6 @@
 //! Shared agent configuration roots used by hook installation.
-use crate::errors::prelude::*;
 use std::{ffi::OsString, path::PathBuf};
+use yinz_errors::prelude::*;
 
 fn non_empty(value: Option<OsString>) -> Option<PathBuf> {
     value.filter(|value| !value.is_empty()).map(PathBuf::from)

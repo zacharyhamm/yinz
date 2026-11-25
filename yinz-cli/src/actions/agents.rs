@@ -38,7 +38,7 @@ pub(super) fn agent_report(
         if json.len() > yinz_types::agent::NATIVE_HOOK_MAX_BYTES {
             return Err("hook input exceeds 2097152 bytes".into());
         }
-        let (event, json) = yinz_runtime::agent::hooks::parse_hook_event(&kind, json)
+        let (event, json) = yinz_agent_runtime::hooks::parse_hook_event(&kind, json)
             .map_err(|e| format!("the hook event is not valid agent hook JSON: {e}"))?;
         return Ok(hook_report_actions(&kind, pane_id, &event, json));
     }

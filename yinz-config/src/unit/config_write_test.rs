@@ -30,7 +30,13 @@ fn managed_overlay_tab_plugins_replace_persisted_lists_and_root_edits() {
             ("overlay_tab_plugins {}", "overlay_tab_plugins {}"),
         ] {
             let path = Config::write_managed_fragment(&overlay_dir, fragment).unwrap();
-            let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+            let loaded = Config::load(
+                None,
+                Some(dir.path()),
+                false,
+                &yinz_runtime::ConfigSearch::empty(),
+            )
+            .unwrap();
             assert_eq!(
                 loaded.overlay_tab_plugins,
                 Config::from_kdl(expected_list, None)
@@ -239,7 +245,13 @@ fn underline_metrics_managed_save_rejects_nonregular_lock() {
         fs::read_to_string(regular_lock).unwrap(),
         "keep this lock file"
     );
-    let loaded = Config::load(None, Some(dir.path()), false).unwrap();
+    let loaded = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(loaded.terminal.underline_offset, Some(-2));
     assert_eq!(loaded.terminal.underline_thickness, Some(3));
 }
@@ -401,12 +413,22 @@ mod first_run {
             FIRST_RUN_CONFIG.to_owned(),
             &Some(config_file.clone())
         ));
-        let plain = Config::load(None, Some(dir.path()), false).unwrap();
+        let plain = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         assert_eq!(
             plain,
             Config::from_default_assets()
                 .unwrap()
-                .resolve_plugin_repositories(None, Some(dir.path()))
+                .resolve_plugin_repositories(
+                    None,
+                    Some(dir.path()),
+                    &yinz_runtime::ConfigSearch::empty()
+                )
                 .unwrap()
         );
         let fragment =
@@ -415,11 +437,23 @@ mod first_run {
         let expected = Config::from_kdl(fragment, Some(plain.clone())).unwrap();
         assert_ne!(expected, plain);
         assert_eq!(
-            Config::load(None, Some(dir.path()), false).unwrap(),
+            Config::load(
+                None,
+                Some(dir.path()),
+                false,
+                &yinz_runtime::ConfigSearch::empty()
+            )
+            .unwrap(),
             expected
         );
         assert_eq!(
-            Config::load(Some(&config_file), Some(dir.path()), false).unwrap(),
+            Config::load(
+                Some(&config_file),
+                Some(dir.path()),
+                false,
+                &yinz_runtime::ConfigSearch::empty()
+            )
+            .unwrap(),
             expected
         );
         assert_eq!(fs::read_to_string(&config_file).unwrap(), FIRST_RUN_CONFIG);
@@ -453,7 +487,13 @@ mod first_run {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join("config.kdl"), &user_config).unwrap();
             Config::write_managed_fragment(&dir.path().join("config.d"), managed).unwrap();
-            Config::load(None, Some(dir.path()), false).unwrap()
+            Config::load(
+                None,
+                Some(dir.path()),
+                false,
+                &yinz_runtime::ConfigSearch::empty(),
+            )
+            .unwrap()
         };
         let binds_ctrl_y = |config: &Config| {
             config

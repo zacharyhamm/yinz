@@ -959,6 +959,7 @@ fn a_headless_plugin_in_a_tab_hears_events_through_the_registry_and_acts_from_no
     let mut env = headless_env();
     assert!(env.tab_index.is_some());
     env.senders = yinz_bus::thread_bus::ThreadSenders {
+        context: Some(crate::test_env::test_context()),
         to_plugin: Some(SenderWithContext::new(to_plugin)),
         ..Default::default()
     }
@@ -1454,6 +1455,7 @@ fn a_headless_plugin_opens_panes_against_its_client() {
             PermissionType::RunActionsAsUser,
         ]));
         env.senders = yinz_bus::thread_bus::ThreadSenders {
+            context: Some(crate::test_env::test_context()),
             to_pty: Some(SenderWithContext::new(to_pty)),
             ..Default::default()
         }

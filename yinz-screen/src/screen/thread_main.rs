@@ -81,10 +81,12 @@ pub fn screen_thread_main(
     default_layout: Box<Layout>,
 ) -> Result<()> {
     let mut screen_config = ScreenConfig::from_config(&config);
-    screen_config.layout_dir = yinz_runtime::home::layout_dir_or_default(
-        config.options.layout_dir.clone(),
-        config_dir.clone(),
-    );
+    screen_config.layout_dir = bus
+        .senders
+        .context()?
+        .paths
+        .config()
+        .layout_dir_or_default(config.options.layout_dir.clone(), config_dir.clone());
     let explicit_theme_hue = screen_config.explicit_theme_hue;
     let default_mode = screen_config.default_mode;
     let mode_info = get_mode_info(
@@ -114,7 +116,7 @@ pub fn screen_thread_main(
     screen.core.config_file_path = config_file_path;
     screen.core.config_dir = config_dir;
     if let Some(data_dir) = data_dir {
-        screen.core.last_project = yinz_runtime::last_project::LastProject::load(data_dir);
+        screen.core.last_project = crate::last_project::LastProject::load(data_dir);
     }
     if screen.core.config_file_path.is_some() {
         screen.restart_layout_watcher();

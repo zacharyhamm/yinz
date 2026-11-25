@@ -39,7 +39,13 @@ fn configured_local_forward_allows_pane_creation_and_reconnection() {
     }
     proxy_set_enabled(true);
     drop(listener);
-    ssh::bootstrap(HOST).expect("bootstrap must own the configured listener first");
+    ssh::bootstrap(
+        HOST,
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir(),
+    )
+    .expect("bootstrap must own the configured listener first");
     assert!(TcpStream::connect(configured_address).is_ok());
 
     assert_pane_forward_lifecycle(Some(configured_address));
@@ -57,7 +63,7 @@ fn relative_socket_directory_allows_pane_creation_and_reconnection() {
         .tempdir_in("/tmp")
         .unwrap();
     std::env::set_current_dir(root.path()).unwrap();
-    // Set before YINZ_SOCK_DIR initializes, in this isolated test process.
+    // Set before the socket dir initializes, in this isolated test process.
     unsafe { std::env::set_var("YINZ_SOCKET_DIR", "./sockets") };
 
     assert_pane_forward_lifecycle(None);

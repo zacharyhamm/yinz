@@ -8,3 +8,10 @@
 pub mod fake_os_api;
 
 pub use fake_os_api::FakeClientOsApi;
+
+/// The paths a client test resolves: the process's own, read when called, so a test that
+/// isolates its socket dir through the environment sees that dir.
+#[cfg(test)]
+pub fn test_paths() -> std::sync::Arc<yinz_runtime::RuntimePaths> {
+    std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process().expect("resolve test paths"))
+}

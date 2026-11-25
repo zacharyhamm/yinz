@@ -14,7 +14,7 @@ use std::{
 use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
 use yinz_process::ssh::{self, HostForward, SshOptions};
 use yinz_runtime::{
-    consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION, YINZ_SOCK_DIR},
+    consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION},
     errors::prelude::*,
 };
 use yinz_session::sessions::validate_session_name;
@@ -225,7 +225,10 @@ fn probe_until(socket: &Path, cancelled: &AtomicBool, deadline: Instant) -> Resu
 /// One budget for a first attachment's bootstrap, forwarding and probing.
 const CONNECT_BUDGET: Duration = Duration::from_secs(85);
 
+/// `sockets` is the local socket dir, under which the forward to the remote session listens;
+/// every bootstrap here takes it.
 pub fn connect(
+    sockets: &Path,
     host: &str,
     name: &str,
     create: bool,
@@ -233,6 +236,7 @@ pub fn connect(
     env: &EnvironmentVariables,
 ) -> Result<HostForward> {
     connect_until(
+        sockets,
         host,
         name,
         create,
@@ -245,12 +249,14 @@ pub fn connect(
 /// Create a new session on `host`, named by the remote when `name` is absent, and return
 /// its forward with the session's name.
 pub fn connect_new(
+    sockets: &Path,
     host: &str,
     name: Option<&str>,
     cancelled: &AtomicBool,
     env: &EnvironmentVariables,
 ) -> Result<(HostForward, String)> {
     bootstrap_until(
+        sockets,
         host,
         Request::New(name),
         cancelled,
@@ -261,6 +267,7 @@ pub fn connect_new(
 
 /// One budget covers bootstrap, forwarding and probing during recovery.
 pub(crate) fn connect_until(
+    sockets: &Path,
     host: &str,
     name: &str,
     create: bool,
@@ -273,7 +280,7 @@ pub(crate) fn connect_until(
     } else {
         Request::Attach(name)
     };
-    bootstrap_until(host, request, cancelled, deadline, env).map(|(forward, _)| forward)
+    bootstrap_until(sockets, host, request, cancelled, deadline, env).map(|(forward, _)| forward)
 }
 
 /// What the remote bootstrap is asked to do with the session.
@@ -443,6 +450,7 @@ fn legacy_build_identity(bytes: &[u8]) -> Result<&str> {
 }
 
 fn bootstrap_until(
+    sockets: &Path,
     host: &str,
     request: Request,
     cancelled: &AtomicBool,
@@ -490,7 +498,7 @@ fn bootstrap_until(
         })
         .with_context(|| format!("read endpoint from {host}"))?;
     let name = endpoint.session_name;
-    let socket = client_socket(&YINZ_SOCK_DIR)?;
+    let socket = client_socket(sockets)?;
     let mut forward = HostForward::start_until(
         host,
         &options,

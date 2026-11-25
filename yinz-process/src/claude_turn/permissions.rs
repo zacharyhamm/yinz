@@ -5,7 +5,7 @@ use yinz_types::agent::{
     claude_permissions::{Sample, Status, EVENT},
 };
 
-pub(super) fn start(hook: &HookEvent, route: &Route) -> Result<()> {
+pub(super) fn start(hook: &HookEvent, route: &Route, paths: &ObserverPaths) -> Result<()> {
     if matches!(route, Route::Remote { .. })
         || hook.archive_only
         || hook.claude_recovered_after.is_some()
@@ -24,7 +24,7 @@ pub(super) fn start(hook: &HookEvent, route: &Route) -> Result<()> {
     else {
         return Ok(());
     };
-    let marker = yinz_runtime::consts::YINZ_TMP_DIR.join(format!(
+    let marker = paths.tmp_dir.join(format!(
         "claude-conversation-{}-{}",
         source.pid, source.started
     ));
@@ -61,6 +61,7 @@ pub(super) fn start(hook: &HookEvent, route: &Route) -> Result<()> {
         claude_status: ClaudeStatusObservation::new(source.pid),
         recovery: false,
         permissions: true,
+        paths: paths.clone(),
     };
     spawn_observer(&observation)?;
     Ok(())
@@ -136,7 +137,7 @@ impl Watch {
 }
 
 pub(super) fn run(observation: &Observation) -> Result<()> {
-    let directory = &*yinz_runtime::consts::YINZ_TMP_DIR;
+    let directory = &observation.paths.tmp_dir;
     yinz_runtime::shared::ensure_secure_dir(directory)
         .context("secure permission observer directory")?;
     let Some(_lock) = lock(observation, directory)? else {
@@ -157,7 +158,7 @@ pub(super) fn run(observation: &Observation) -> Result<()> {
             hook.claude_permission = Some(sample.clone());
             // A bounded transport failure does not abandon a published wait. Retry while
             // the provider lives; the screen lease also covers observer death or a dead route.
-            if send(&observation.route, "claude", &hook).is_ok() {
+            if send(&observation.route, "claude", &hook, &observation.paths).is_ok() {
                 watch.accepted(sample, start.elapsed());
             }
         }
@@ -167,7 +168,7 @@ pub(super) fn run(observation: &Observation) -> Result<()> {
         sample.status = Status::Unavailable;
         let mut hook = observation.hook.clone();
         hook.claude_permission = Some(sample);
-        send(&observation.route, "claude", &hook)
+        send(&observation.route, "claude", &hook, &observation.paths)
             .context("invalidate stopped permission observer")
             .non_fatal();
     }

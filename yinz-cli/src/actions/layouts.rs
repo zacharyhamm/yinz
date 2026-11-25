@@ -3,7 +3,6 @@ use super::parse_pane_id;
 use miette::{NamedSource, Report};
 use std::path::PathBuf;
 use yinz_config::config::{Config, ConfigError};
-use yinz_runtime::home::{find_default_config_dir, get_layout_dir};
 use yinz_types::data::{CommandOrPlugin, LayoutInfo, UnblockCondition};
 use yinz_types::input::actions::Action;
 use yinz_types::input::command::RunCommandAction;
@@ -83,8 +82,8 @@ pub(super) fn new_tab(
             .map_err(|e| layout_error_report(e, None))?
     } else if let Some(layout_path) = layout {
         let layout_dir = layout_dir
-            .or_else(|| config.and_then(|c| c.options.layout_dir))
-            .or_else(|| get_layout_dir(find_default_config_dir()));
+            // The caller fills in the discovered layout dir; see `actions_from_cli`.
+            .or_else(|| config.and_then(|c| c.options.layout_dir));
 
         let layout_source_name = layout_path
             .as_path()
@@ -209,8 +208,8 @@ pub(super) fn override_layout(
 ) -> Result<Vec<Action>, String> {
     // Determine layout_dir: CLI arg > config > default
     let layout_dir = layout_dir
-        .or_else(|| config.and_then(|c| c.options.layout_dir))
-        .or_else(|| get_layout_dir(find_default_config_dir()));
+        // The caller fills in the discovered layout dir; see `actions_from_cli`.
+        .or_else(|| config.and_then(|c| c.options.layout_dir));
 
     // Load layout from string or file path
     let layout_source_name;
@@ -307,8 +306,8 @@ pub(super) fn switch_session(
         Some(LayoutInfo::Stringified(layout_string))
     } else if let Some(layout_path) = layout {
         let layout_dir = layout_dir
-            .or_else(|| config.and_then(|c| c.options.layout_dir.clone()))
-            .or_else(|| get_layout_dir(find_default_config_dir()));
+            // The caller fills in the discovered layout dir; see `actions_from_cli`.
+            .or_else(|| config.and_then(|c| c.options.layout_dir.clone()));
         // validate the layout file before sending it to the target session
         yinz_config::layout::from_path_or_default_without_config(
             Some(&layout_path),

@@ -1335,10 +1335,8 @@ pub(crate) fn from_kdl_with(
                 kdl_get_string_property_or_child_value!(kdl_action, "layout")
             {
                 let layout_path = PathBuf::from(layout_str);
-                let layout_dir = config_options
-                    .layout_dir
-                    .clone()
-                    .or_else(|| get_layout_dir(find_default_config_dir()));
+                // The config loader fills in the discovered layout dir for parsing.
+                let layout_dir = config_options.layout_dir.clone();
                 let metadata_mode = match mode {
                     ConfigRead::Ordinary | ConfigRead::Checked => ConfigRead::Checked,
                     ConfigRead::Saved => ConfigRead::Saved,
@@ -1457,10 +1455,8 @@ pub(crate) fn from_kdl_with(
                 .and_then(|c_m| kdl_child_string_value_for_entry(c_m, "name"))
                 .map(|name_string| name_string.to_string());
 
-            let layout_dir = config_options
-                .layout_dir
-                .clone()
-                .or_else(|| get_layout_dir(find_default_config_dir()));
+            // The config loader fills in the discovered layout dir for parsing.
+            let layout_dir = config_options.layout_dir.clone();
             let (path_to_raw_layout, raw_layout, swap_layouts) =
                 crate::layout::stringified_from_path_or_default_with(
                     layout.as_ref(),
@@ -1565,10 +1561,8 @@ pub(crate) fn from_kdl_with(
                 .and_then(|c_m| kdl_child_bool_value_for_entry(c_m, "apply_only_to_active_tab"))
                 .unwrap_or(false);
 
-            let layout_dir = config_options
-                .layout_dir
-                .clone()
-                .or_else(|| get_layout_dir(find_default_config_dir()));
+            // The config loader fills in the discovered layout dir for parsing.
+            let layout_dir = config_options.layout_dir.clone();
             let (path_to_raw_layout, raw_layout, swap_layouts) =
                 crate::layout::stringified_from_path_or_default_with(
                     layout.as_ref(),

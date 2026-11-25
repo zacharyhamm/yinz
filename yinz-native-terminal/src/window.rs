@@ -106,6 +106,7 @@ struct App {
     handshake: session::Handshake,
     surfaces: Option<Surfaces>,
     wake_reader: ReaderWake,
+    paths: Arc<yinz_runtime::RuntimePaths>,
     args: TerminalArgs,
     opts: CliArgs,
     settings: TerminalConfig,
@@ -242,6 +243,7 @@ impl PendingSwitch {
         let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
         let (opened_tx, opened_rx) = mpsc::sync_channel(1);
         let (tx, messages) = mpsc::sync_channel(2);
+        let paths = app.paths.clone();
         let args = app.args.clone();
         let opts = app.opts.clone();
         let size = app.switch_grid(app.live_geometry()?);
@@ -250,7 +252,8 @@ impl PendingSwitch {
             .name("native-switch-reader".into())
             .spawn(move || {
                 let wake = || wake_reader(id);
-                match session::connect_to(&args, &opts, size, Some(&target), Some(deadline)) {
+                match session::connect_to(&paths, &args, &opts, size, Some(&target), Some(deadline))
+                {
                     Ok(connection) => {
                         let opened = Ok((connection.name, AttachedSender(connection.sender)));
                         if opened_tx.send(opened).is_ok() && wake() {
@@ -413,8 +416,11 @@ fn switch_notice(destination: &str, error: &anyhow::Error) -> String {
     format!("Could not switch to {destination}. Esc dismisses.\n{error:#}")
 }
 
-fn load_native_config(opts: &CliArgs) -> Result<(Config, Options)> {
-    yinz_cli::setup::Setup::native_window_config(opts).map_err(|error| {
+fn load_native_config(
+    opts: &CliArgs,
+    paths: &yinz_runtime::RuntimePaths,
+) -> Result<(Config, Options)> {
+    yinz_cli::setup::Setup::native_window_config(opts, paths).map_err(|error| {
         let detail = error.diagnostic_message();
         if matches!(error, yinz_config::config::ConfigError::IoPath(..)) {
             anyhow!("{detail}. Restore a readable regular file at the reported path.")
@@ -425,11 +431,12 @@ fn load_native_config(opts: &CliArgs) -> Result<(Config, Options)> {
 }
 
 pub fn run(
+    paths: Arc<yinz_runtime::RuntimePaths>,
     args: TerminalArgs,
     opts: CliArgs,
     connection: Option<session::Connection>,
 ) -> Result<()> {
-    let config = load_native_config(&opts).context("load native settings")?;
+    let config = load_native_config(&opts, &paths).context("load native settings")?;
     if connection.is_none()
         && let Some(path) = &args.record
     {
@@ -441,6 +448,7 @@ pub fn run(
         .context("initialize native event loop")?;
     let proxy = event_loop.create_proxy();
     let mut app = App::new(
+        paths,
         args,
         opts,
         config,
@@ -741,13 +749,14 @@ pub(crate) struct PreparedReload {
 
 impl PreparedReload {
     pub(crate) fn load(
+        paths: &yinz_runtime::RuntimePaths,
         opts: &CliArgs,
         active: &FontOptions,
         zoom: f32,
         scale: f64,
     ) -> Result<Self> {
         let (config, options) =
-            load_native_config(opts).context("reload native terminal configuration")?;
+            load_native_config(opts, paths).context("reload native terminal configuration")?;
         let requested = effective_font_options(&config.terminal, zoom, scale);
         let update = prepare_fonts(active, &requested)?;
         Ok(Self {
@@ -1421,6 +1430,7 @@ fn receive_message(
 
 impl App {
     fn new(
+        paths: Arc<yinz_runtime::RuntimePaths>,
         args: TerminalArgs,
         opts: CliArgs,
         (config, options): (Config, Options),
@@ -1442,6 +1452,7 @@ impl App {
             surfaces: None,
             wake_reader,
             state: TerminalState::new(opening_size.rows, opening_size.cols),
+            paths,
             args,
             opts,
             settings: config.terminal,
@@ -1498,7 +1509,12 @@ impl App {
     fn open_connection(&mut self, connection: Option<session::Connection>) -> Result<()> {
         let connection = match connection {
             Some(connection) => connection,
-            None => session::connect(&self.args, &self.opts, self.connection_geometry.seed)?,
+            None => session::connect(
+                &self.paths,
+                &self.args,
+                &self.opts,
+                self.connection_geometry.seed,
+            )?,
         };
         self.endpoint = connection.endpoint;
         let (tx, rx) = mpsc::sync_channel(2);
@@ -1531,7 +1547,7 @@ impl App {
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let metrics = self.cache.metrics();
         let startup = self.startup_mode;
-        let remembered = remembered_size(startup, &window_state_path());
+        let remembered = remembered_size(startup, &window_state_path(&self.paths));
         let target = StartupSize::resolve(&self.args, &self.settings, remembered);
         #[cfg(target_os = "linux")]
         let backend = if winit::platform::x11::ActiveEventLoopExtX11::is_x11(event_loop) {
@@ -2071,14 +2087,19 @@ impl App {
         })
     }
     fn reload(&mut self) -> Result<()> {
-        let reload =
-            match PreparedReload::load(&self.opts, &self.active_fonts, self.zoom, self.scale) {
-                Ok(reload) => reload,
-                Err(error) => {
-                    log::error!("retaining working native configuration: {error:#}");
-                    return Ok(());
-                },
-            };
+        let reload = match PreparedReload::load(
+            &self.paths,
+            &self.opts,
+            &self.active_fonts,
+            self.zoom,
+            self.scale,
+        ) {
+            Ok(reload) => reload,
+            Err(error) => {
+                log::error!("retaining working native configuration: {error:#}");
+                return Ok(());
+            },
+        };
         let previous_metrics = self.cache.metrics();
         let had_trail = self.cursor_trail.is_active();
         let previous_cursor = self.cursor_options();
@@ -2606,14 +2627,14 @@ impl App {
             WindowEvent::CloseRequested => {
                 if let Some(surfaces) = &self.surfaces {
                     let size = surfaces.window.inner_size();
-                    if let Some(parent) = window_state_path().parent() {
+                    if let Some(parent) = window_state_path(&self.paths).parent() {
                         std::fs::create_dir_all(parent)
                             .context("create native window state directory")
                             .non_fatal();
                     }
                     let bytes = serde_json::to_vec(&(size.width, size.height))
                         .context("encode native window size")?;
-                    std::fs::write(window_state_path(), bytes)
+                    std::fs::write(window_state_path(&self.paths), bytes)
                         .context("remember native window size")
                         .non_fatal();
                 }
@@ -3081,8 +3102,8 @@ impl ApplicationHandler<u64> for App {
         self.sender.take();
     }
 }
-fn window_state_path() -> std::path::PathBuf {
-    yinz_runtime::consts::YINZ_CACHE_DIR.join("native-terminal-window.json")
+fn window_state_path(paths: &yinz_runtime::RuntimePaths) -> std::path::PathBuf {
+    paths.cache_dir().join("native-terminal-window.json")
 }
 fn paints_for(config: &Config, options: &Options) -> Paints {
     options

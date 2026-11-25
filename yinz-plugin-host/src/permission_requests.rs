@@ -9,6 +9,21 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+impl crate::plugin_bridge::PluginBridge {
+    /// `explicit`, or the session's permissions cache when it is `None`.
+    pub(crate) fn permission_cache_path(&self, explicit: Option<PathBuf>) -> Result<PathBuf> {
+        match explicit {
+            Some(path) => Ok(path),
+            None => Ok(self
+                .senders
+                .context()?
+                .paths
+                .permissions_cache()
+                .to_path_buf()),
+        }
+    }
+}
+
 /// The cache a new request consults before it asks a person; `None` is the user's own.
 fn request_permission_cache_path() -> Option<PathBuf> {
     #[cfg(test)]
@@ -118,7 +133,7 @@ impl PluginBridge {
         self.cache_plugin_events(plugin_id);
         let caller = self.plugin_callers.remove(&plugin_id);
         let cache_path = request_permission_cache_path();
-        if PermissionCache::from_path_or_default(cache_path.clone())
+        if PermissionCache::from_path(self.permission_cache_path(cache_path.clone())?)
             .check_permissions(run.location.to_string(), &permissions)
         {
             return self.answer_permissions(
@@ -261,7 +276,9 @@ impl PluginBridge {
                 if status == PermissionStatus::Granted {
                     if !granted {
                         // Save before callbacks can issue synchronous queries to this thread.
-                        let mut cache = PermissionCache::from_path_or_default(cache_path.clone());
+                        let mut cache = PermissionCache::from_path(
+                            self.permission_cache_path(cache_path.clone())?,
+                        );
                         cache.grant(
                             pending.identity.location.to_string(),
                             pending.permissions.clone(),

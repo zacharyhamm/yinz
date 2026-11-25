@@ -14,9 +14,10 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 pub use usage::provider_usage;
-use yinz_runtime::agent::codex::bridge_options;
-use yinz_runtime::agent::registry;
-use yinz_runtime::agent::report::route_env_from_process;
+use yinz_agent_runtime::codex::bridge_options;
+use yinz_agent_runtime::registry;
+use yinz_agent_runtime::report::route_env_from_process;
+use yinz_agent_runtime::AgentEnvironment;
 use yinz_runtime::errors::prelude::*;
 
 // Both peers are trusted local Codex processes, and Codex's own UI accepts the daemon's
@@ -52,9 +53,16 @@ struct Registration {
 }
 
 impl Registration {
-    fn new(root: &Path, env: HashMap<String, String>) -> Result<Self> {
+    fn new(root: &Path, env: HashMap<String, String>, agent: &AgentEnvironment) -> Result<Self> {
         Ok(Self {
-            registry: registry::Registration::new(root, "ui-", env).context("register Codex UI")?,
+            registry: registry::Registration::new(
+                root,
+                "ui-",
+                env,
+                &agent.socket_dir,
+                agent.ensure_secure_dir,
+            )
+            .context("register Codex UI")?,
             reporter: None,
             backend_socket: sandboxed().then(|| PathBuf::from(PRIVATE_BACKEND)),
             conversations: RefCell::default(),
@@ -1141,12 +1149,16 @@ async fn private_backend(
 }
 
 /// Run the ordinary Codex UI through a pane-aware connection to its backend.
-pub fn launch(program: &Path, args: &[String]) -> Result<i32> {
-    let result = launch_inner(program, args);
+pub fn launch(program: &Path, args: &[String], agent: &AgentEnvironment) -> Result<i32> {
+    let result = launch_inner(program, args, agent);
     result.map(yinz_process::agent_theme::exit_status)
 }
 
-fn launch_inner(program: &Path, args: &[String]) -> Result<std::process::ExitStatus> {
+fn launch_inner(
+    program: &Path,
+    args: &[String],
+    agent: &AgentEnvironment,
+) -> Result<std::process::ExitStatus> {
     let env = route_env_from_process();
     let options = bridge_options(args).filter(|_| {
         ["YINZ_PANE_REF", "YINZ_REMOTE_PANE_TOKEN"]
@@ -1154,7 +1166,12 @@ fn launch_inner(program: &Path, args: &[String]) -> Result<std::process::ExitSta
             .any(|key| env.get(*key).is_some_and(|value| !value.is_empty()))
     });
     let Some(options) = options else {
-        let _theme = yinz_process::agent_theme::LaunchGuard::start("codex", program, args);
+        let _theme = yinz_process::agent_theme::LaunchGuard::start(
+            "codex",
+            program,
+            args,
+            &agent.socket_dir,
+        );
         let mut ui =
             yinz_process::agent_theme::AgentChild::spawn(Command::new(program).args(args))?;
         return ui.wait();
@@ -1165,7 +1182,7 @@ fn launch_inner(program: &Path, args: &[String]) -> Result<std::process::ExitSta
     }
     .context("resolve Codex launcher working directory")?;
     let worktree = worktree_roots(&cwd);
-    let mut registration = Registration::new(&directory(), env)?;
+    let mut registration = Registration::new(&directory(), env, agent)?;
     registration.reporter = Some(std::env::current_exe().context("find this yinz binary")?);
     // Remote UIs read trust from the backend before their thread config overrides take effect.
     if !options.project_overrides.is_empty() && registration.backend_socket.is_none() {
@@ -1222,7 +1239,12 @@ fn launch_inner(program: &Path, args: &[String]) -> Result<std::process::ExitSta
             if options.cd.is_none() {
                 command.arg("--cd").arg(&cwd);
             }
-            let _theme = yinz_process::agent_theme::LaunchGuard::start("codex", program, args);
+            let _theme = yinz_process::agent_theme::LaunchGuard::start(
+                "codex",
+                program,
+                args,
+                &agent.socket_dir,
+            );
             let mut ui = yinz_process::agent_theme::AgentChild::spawn(command.args(args))?;
             tokio::select! {
                 status = async {
@@ -1461,8 +1483,8 @@ async fn inherit_worktree_trust<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Dispatch a hook by its conversation, never by the shared daemon's inherited pane.
-pub fn report(yinz: &Path) -> Result<()> {
-    yinz_runtime::agent::report::traced_report("codex", |trace| {
+pub fn report(yinz: &Path, agent: &AgentEnvironment) -> Result<()> {
+    yinz_agent_runtime::report::traced_report("codex", agent.report_log(), |trace| {
         if let Ok(mut trace) = trace.lock() {
             trace.enter("codex_route");
         }
@@ -1487,7 +1509,7 @@ pub fn report(yinz: &Path) -> Result<()> {
                 // Standalone Codex still runs underneath its pane's original process. A daemon
                 // is detached from that ancestry, so an unregistered daemon hook must be ignored.
                 let env = route_env_from_process();
-                if !owned_by_ancestor(&env) {
+                if !owned_by_ancestor(&env, &agent.socket_dir) {
                     if let Ok(trace) = trace.lock() {
                         trace.record("codex_route", trace.started.elapsed(), "unbound");
                     }
@@ -1506,12 +1528,12 @@ pub fn report(yinz: &Path) -> Result<()> {
 }
 
 fn prune_for_forward(raw: String) -> Result<String> {
-    yinz_runtime::agent::hooks::prune_for_forward("codex", raw).context("invalid Codex hook JSON")
+    yinz_agent_runtime::hooks::prune_for_forward("codex", raw).context("invalid Codex hook JSON")
 }
 
 /// Deliver one raw Codex hook to the pane that `env` identifies.
 async fn forward(yinz: &Path, env: &HashMap<String, String>, raw: &[u8]) -> Result<()> {
-    let mut child = tokio::process::Command::from(yinz_runtime::agent::report::forwarding_command(
+    let mut child = tokio::process::Command::from(yinz_agent_runtime::report::forwarding_command(
         yinz, "codex", env,
     ))
     .kill_on_drop(true)
@@ -1555,7 +1577,7 @@ async fn forward(yinz: &Path, env: &HashMap<String, String>, raw: &[u8]) -> Resu
     result
 }
 
-fn owned_by_ancestor(env: &HashMap<String, String>) -> bool {
+fn owned_by_ancestor(env: &HashMap<String, String>, sockets: &Path) -> bool {
     let remote = env
         .get("YINZ_REMOTE_PANE_TOKEN")
         .is_some_and(|token| !token.is_empty());
@@ -1567,6 +1589,7 @@ fn owned_by_ancestor(env: &HashMap<String, String>) -> bool {
         }
         let Ok(status) =
             yinz_process::pty_host::client::query(&yinz_process::pty_host::protocol::socket_path(
+                sockets,
                 &yinz_types::internal_ids::SupervisorId::new(reference.clone()),
             ))
         else {

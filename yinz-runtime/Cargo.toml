@@ -19,6 +19,7 @@ shellexpand = { version = "3.0.0", default-features = false, features = ["base-0
 miette = { workspace = true }
 yinz-types = { workspace = true }
 yinz-errors = { workspace = true }
+yinz-agent-runtime = { workspace = true }
 yinz-plugin-location = { workspace = true }
 tempfile = { workspace = true }
 anyhow = { workspace = true }

@@ -250,10 +250,11 @@ fn write_guard_plugin(name: &str) -> String {
     let key = yinz_runtime::plugin_location::parse_plugin_location(&url, None)
         .unwrap()
         .to_string();
-    let cache_path = yinz_runtime::consts::YINZ_PLUGIN_PERMISSIONS_CACHE.clone();
+    let cache_path = yinz_integration_tests::test_env::paths()
+        .permissions_cache()
+        .to_path_buf();
     fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache =
-        yinz_config::permission::PermissionCache::from_path_or_default(Some(cache_path));
+    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
     cache.cache(
         key,
         vec![yinz_types::data::PermissionType::ChangeApplicationState],

@@ -559,7 +559,12 @@ fn previous_release_remote_broker_keeps_pid_through_release_resume_and_return() 
     let pids = remote_pids(&marker);
     assert_eq!(pids.len(), 1);
     let (token, received) = release_for_warp(pane);
-    let second = Arc::new(RemoteHosts::new());
+    let second = Arc::new(RemoteHosts::new(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .socket_dir()
+            .to_path_buf(),
+    ));
     let (adopted, dropped) = adopt_elsewhere(&second, &token, received);
     assert_eq!(dropped, 0);
     adopted.send_line("AFTER_UPDATE");

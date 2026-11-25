@@ -49,32 +49,37 @@ pub fn action(sender: &Sender, action: Action) -> Result<()> {
         },
     )
 }
-pub fn connect(args: &TerminalArgs, opts: &CliArgs, size: Size) -> Result<Connection> {
-    connect_to(args, opts, size, None, None)
+pub fn connect(
+    paths: &yinz_runtime::RuntimePaths,
+    args: &TerminalArgs,
+    opts: &CliArgs,
+    size: Size,
+) -> Result<Connection> {
+    connect_to(paths, args, opts, size, None, None)
 }
 pub fn connect_to(
+    paths: &yinz_runtime::RuntimePaths,
     args: &TerminalArgs,
     original_opts: &CliArgs,
     size: Size,
     target: Option<&yinz_types::data::SessionConnection>,
     deadline: Option<Instant>,
 ) -> Result<Connection> {
-    let sessions = yinz_session::sessions::get_sessions()
+    let sessions = yinz_session::sessions::get_sessions(paths)
         .map_err(|error| anyhow!("list local sessions: {error:?}"))?;
     let PreparedConnection {
         name,
         new,
         env,
         opening,
-    } = prepare_connection(args, original_opts, size, target, &sessions)?;
+    } = prepare_connection(paths, args, original_opts, size, target, &sessions)?;
     anyhow::ensure!(
         deadline.is_none_or(|deadline| Instant::now() < deadline),
         "timed out preparing session {name:?}"
     );
-    let path = yinz_runtime::consts::YINZ_SOCK_DIR.join(&name);
+    let path = paths.socket_dir().join(&name);
     let stream = if new {
-        std::fs::create_dir_all(&*yinz_runtime::consts::YINZ_SOCK_DIR)
-            .context("create session socket directory")?;
+        std::fs::create_dir_all(paths.socket_dir()).context("create session socket directory")?;
         yinz_client::spawn_server_with_termios(
             &path,
             original_opts.debug,
@@ -304,6 +309,7 @@ pub(crate) struct PreparedConnection {
 
 // Resolve and validate the handshake before spawning a server for a new or resurrected session.
 pub(crate) fn prepare_connection(
+    paths: &yinz_runtime::RuntimePaths,
     args: &TerminalArgs,
     original_opts: &CliArgs,
     size: Size,
@@ -333,12 +339,13 @@ pub(crate) fn prepare_connection(
     );
     let resurrection = if new && named {
         let session_name = SessionName::new(&name);
-        yinz_session::sessions::resurrection_layout(&session_name)
+        yinz_session::sessions::resurrection_layout(paths, &session_name)
             .map_err(anyhow::Error::msg)
             .context("load native session checkpoint")?
             .map(|_| {
                 LayoutInfo::File(
-                    yinz_runtime::consts::session_layout_cache_file_name(&session_name)
+                    paths
+                        .session_layout_cache_file(&session_name)
                         .display()
                         .to_string(),
                     Default::default(),
@@ -354,22 +361,26 @@ pub(crate) fn prepare_connection(
             || args.session_name.is_none(),
         "session {name:?} does not exist; use --create"
     );
-    let (config, layout, options, _, _) = yinz_cli::setup::Setup::native_connection_config(opts)
-        .map_err(|error| {
-            let detail = error.diagnostic_message();
-            if matches!(error, ConfigError::IoPath(..)) {
-                anyhow!("{detail}. Restore a readable regular file at the reported path and retry.")
-            } else {
-                anyhow!("{detail}")
-            }
-        })
-        .context("load native client configuration")?;
+    let (config, layout, options, _, _) =
+        yinz_cli::setup::Setup::native_connection_config(opts, paths)
+            .map_err(|error| {
+                let detail = error.diagnostic_message();
+                if matches!(error, ConfigError::IoPath(..)) {
+                    anyhow!(
+                        "{detail}. Restore a readable regular file at the reported path and retry."
+                    )
+                } else {
+                    anyhow!("{detail}")
+                }
+            })
+            .context("load native client configuration")?;
     let cwd = args
         .working_directory
         .as_ref()
         .map(|path| std::fs::canonicalize(path).context("resolve native working directory"))
         .transpose()?;
     let mut opening = yinz_client::native_first_message(
+        paths,
         opts,
         &options,
         &config.env,

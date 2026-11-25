@@ -336,43 +336,25 @@ fn grant_every_filesystem_permission(env: &PluginEnv) {
     ]));
 }
 
-/// The process's cache folder, after checking that it is a test folder and not the user's.
-///
-/// The permission cache lives at a process-wide path, so a test of its guard aims real writes,
-/// renames and recursive removes at that folder. A regressed guard must not reach the user's
-/// real cache, so this fails before any of them unless `cargo x test` (or an explicit
-/// `YINZ_TEST_CACHE_DIR`) put the cache in a test folder.
+/// The permission cache of the test env's paths: a scratch folder that belongs to this test
+/// process, so the guard's real writes, renames and removes can never reach the user's cache.
 fn test_owned_cache_dir() -> &'static Path {
-    use yinz_runtime::consts::YINZ_CACHE_DIR;
-    use yinz_runtime::owned_dir::TEST_CACHE_ROOT_ENV;
-    let test_folder = std::env::var_os("YINZ_TEST_CACHE_DIR")
-        .or_else(|| std::env::var_os(TEST_CACHE_ROOT_ENV))
-        .filter(|folder| !folder.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            panic!(
-                "this test aims destructive writes at the permission cache; run it through \
-                 `cargo x test`, which gives it a test cache folder via {TEST_CACHE_ROOT_ENV}"
-            )
-        });
-    let cache = YINZ_CACHE_DIR.as_path();
-    let real_home_cache = yinz_runtime::consts::YINZ_PROJ_DIR.cache_dir();
-    assert!(
-        cache.starts_with(&test_folder) && !cache.starts_with(real_home_cache),
-        "{cache:?} is not a test cache folder under {test_folder:?}"
-    );
-    cache
+    static CACHE: std::sync::LazyLock<PathBuf> =
+        std::sync::LazyLock::new(|| crate::test_env::test_paths().cache_dir().to_path_buf());
+    &CACHE
 }
 
 #[test]
 fn plugins_cannot_write_the_permission_cache_or_its_lock() {
-    use yinz_runtime::consts::{YINZ_PLUGIN_PERMISSIONS_CACHE, YINZ_PLUGIN_TMP_DIR};
     // Fails before any write unless the cache folder belongs to this test run. Nothing below
     // writes into it: every write aimed at the cache is refused, and the allowed writes land
     // in temp folders.
     let cache_root = test_owned_cache_dir();
     fs::create_dir_all(cache_root).unwrap();
-    let cache = YINZ_PLUGIN_PERMISSIONS_CACHE.clone();
+    let cache = crate::test_env::test_paths()
+        .permissions_cache()
+        .to_path_buf()
+        .clone();
     let lock = cache.with_added_extension("lock");
     let before = (fs::read(&cache).ok(), fs::read(&lock).ok());
     // `/host` holds the cache folder, as it does when the plugin runs in `$HOME`. The test cache
@@ -463,8 +445,8 @@ fn plugins_cannot_write_the_permission_cache_or_its_lock() {
         .unwrap();
         assert!(error.contains(PROTECTED_STATE), "{path:?}: {error}");
     }
-    fs::create_dir_all(&*YINZ_PLUGIN_TMP_DIR).unwrap();
-    let plugin_tmp = tempfile::tempdir_in(&*YINZ_PLUGIN_TMP_DIR).unwrap();
+    fs::create_dir_all(crate::test_env::test_paths().plugin_tmp_dir()).unwrap();
+    let plugin_tmp = tempfile::tempdir_in(crate::test_env::test_paths().plugin_tmp_dir()).unwrap();
     let staged = plugin_tmp.path().join("staged.kdl");
     fs::write(&staged, &grants).unwrap();
     let virtual_tmp = PathBuf::from("/tmp").join(plugin_tmp.path().file_name().unwrap());
@@ -535,6 +517,14 @@ fn plugins_cannot_change_the_session_config_layout_or_data_folders() {
     env.plugin_cwd = root.to_owned();
     env.user_plugin_dir = Some(plugin_dir.clone());
     env.layout_dir = Some(root.join("layouts"));
+    // Conventional config folders outside the plugin's `/tmp`: a test root under the system
+    // temp dir would map onto that root rather than name a host folder.
+    env.paths = std::sync::Arc::new(
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(Path::new(
+            "/yinz-permission-test-root",
+        )))
+        .unwrap(),
+    );
     env.yinz_data_dir = data.clone();
     env.session_env_vars = BTreeMap::from([
         (
@@ -581,7 +571,10 @@ fn plugins_cannot_change_the_session_config_layout_or_data_folders() {
     .collect::<Vec<_>>();
     // The conventional config folders too, existing or not: creating one picks the config of
     // the next session.
-    for folder in yinz_runtime::home::default_config_dirs()
+    for folder in env
+        .paths
+        .config()
+        .default_config_dirs()
         .into_iter()
         .flatten()
     {
@@ -1152,7 +1145,6 @@ fn case_variant_paths_to_protected_state_are_refused_on_macos() {
 
 #[test]
 fn the_plugins_own_folders_inside_protected_state_stay_writable() {
-    use yinz_runtime::consts::YINZ_PLUGIN_TMP_DIR;
     // The plugin's `/data` and `/cache` live inside yinz's data and cache folders. Both are
     // protected, but the plugin's own folders inside them stay the plugin's, existing or not.
     let temp = tempfile::tempdir().unwrap();
@@ -1168,8 +1160,8 @@ fn the_plugins_own_folders_inside_protected_state_stay_writable() {
     // Not created yet, as before the plugin's first cache write.
     env.plugin_own_cache_dir = data.join("cache/plugin");
     grant_every_filesystem_permission(&env);
-    fs::create_dir_all(&*YINZ_PLUGIN_TMP_DIR).unwrap();
-    let plugin_tmp = tempfile::tempdir_in(&*YINZ_PLUGIN_TMP_DIR).unwrap();
+    fs::create_dir_all(crate::test_env::test_paths().plugin_tmp_dir()).unwrap();
+    let plugin_tmp = tempfile::tempdir_in(crate::test_env::test_paths().plugin_tmp_dir()).unwrap();
     let virtual_tmp = PathBuf::from("/tmp").join(plugin_tmp.path().file_name().unwrap());
     let tmp_file = virtual_tmp.join("scratch.txt");
 
@@ -2314,7 +2306,7 @@ fn a_worktree_that_already_exists_at_the_path_is_reused_as_it_stands() {
 
 #[test]
 fn triage_prompts_follow_each_actual_worktree_outcome() {
-    use yinz_runtime::agent::launch::plan;
+    use yinz_agent_runtime::launch::plan;
 
     let first = repository();
     let second = repository();

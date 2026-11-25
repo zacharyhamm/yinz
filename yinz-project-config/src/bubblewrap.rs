@@ -78,6 +78,10 @@ pub struct Environment {
     root: PathBuf,
     metadata: PathBuf,
     home: PathBuf,
+    /// The session socket dir mounted for a runtime launch.
+    socket_dir: PathBuf,
+    /// The generated pi extension, mounted when present.
+    pi_extension: PathBuf,
 }
 
 fn yinz_binary() -> Result<&'static PathBuf> {
@@ -463,31 +467,38 @@ impl Environment {
         &self.root
     }
 
-    fn at(root: PathBuf, data: &Path) -> Self {
+    fn at(root: PathBuf, data: &Path, socket_dir: PathBuf, pi_extension: PathBuf) -> Self {
         let key = crate::root_key(&root);
         let data = resolved_path(data).unwrap_or_else(|_| data.to_path_buf());
         Self {
             root,
             metadata: data.join("environments").join(&key),
             home: data.join("homes").join(key),
+            socket_dir,
+            pi_extension,
         }
     }
 
-    pub fn for_project(project: &Path) -> Result<Self> {
+    pub fn for_project(project: &Path, paths: &yinz_runtime::RuntimePaths) -> Result<Self> {
         let root = crate::root(project).map_err(|error| anyhow!(error))?;
-        let env = Self::at_root(&root);
+        let env = Self::at_root(&root, paths);
         env.validate_cwd(project)?;
         Ok(env)
     }
 
     /// The environment of a primary checkout.
     /// Nothing is trusted from `root` itself: a launch still requires its accepted record.
-    pub fn at_root(root: &Path) -> Self {
+    ///
+    /// Its records live under the XDG data dir, never the session data dir, so `--data-dir`
+    /// does not hide accepted environments.
+    pub fn at_root(root: &Path, paths: &yinz_runtime::RuntimePaths) -> Self {
         // Environments are keyed by canonical path. One that does not resolve keeps its
         // spelling and finds no accepted record.
         Self::at(
             root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
-            &yinz_runtime::home::xdg_data_dir().join("bubblewrap"),
+            &paths.xdg_data_dir().join("bubblewrap"),
+            paths.socket_dir().to_path_buf(),
+            yinz_agent_runtime::pi::pi_extension_path(paths.xdg_data_dir()),
         )
     }
 
@@ -739,7 +750,7 @@ impl Environment {
                 .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR);
             command
                 .arg("--ro-bind")
-                .arg(&*yinz_runtime::consts::YINZ_SOCK_DIR)
+                .arg(&self.socket_dir)
                 .arg(destination);
             setenv("YINZ_SOCKET_DIR", "/run/yinz-control")?;
             if let Ok(reference) = std::env::var("YINZ_PANE_REF")
@@ -760,9 +771,9 @@ impl Environment {
                     setenv(name, &value)?;
                 }
             }
-            let pi = yinz_runtime::agent::pi::pi_extension_path();
+            let pi = &self.pi_extension;
             if pi.exists() {
-                command.arg("--ro-bind").arg(&pi).arg(&pi);
+                command.arg("--ro-bind").arg(pi).arg(pi);
             }
         }
         // Retain private arguments and pinned mount sources until exec, inheriting them only in the child.

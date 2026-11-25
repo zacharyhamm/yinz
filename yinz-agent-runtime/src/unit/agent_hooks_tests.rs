@@ -979,7 +979,7 @@ fn supplied_tool_captures_are_bounded_and_sanitized_before_broadcast() {
             process_id: ProcessId::new(1),
             kind: provider.into(),
         };
-        crate::agent::report::validate_report(&report).unwrap();
+        crate::report::validate_report(&report).unwrap();
     }
 }
 

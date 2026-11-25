@@ -280,8 +280,13 @@ fn native_headless_creates_and_reattaches_with_structured_content() {
                 .spawn(move || {
                     let cli = yinz_cli::args::CliArgs::try_parse_from(argv).unwrap();
                     let (config, layout, options, _, _) =
-                        yinz_cli::setup::Setup::native_connection_config(&cli).unwrap();
+                        yinz_cli::setup::Setup::native_connection_config(
+                            &cli,
+                            &yinz_runtime::RuntimePaths::from_process().unwrap(),
+                        )
+                        .unwrap();
                     let message = yinz_client::native_first_message(
+                        &yinz_runtime::RuntimePaths::from_process().unwrap(),
                         &cli,
                         &options,
                         &config.env,
@@ -302,8 +307,11 @@ fn native_headless_creates_and_reattaches_with_structured_content() {
                     };
                     assert!(cli_assets.checked_native_layout);
                     assert!(!cli_assets.retains_source_on_switch);
-                    let (_, layout) =
-                        yinz_config::cli_assets::load_config_and_layout(&cli_assets).unwrap();
+                    let (_, layout) = yinz_config::cli_assets::load_config_and_layout(
+                        &cli_assets,
+                        &yinz_runtime::ConfigSearch::empty(),
+                    )
+                    .unwrap();
                     assert!(format!("{layout:?}").contains(CONTENT), "{layout:?}");
                 })
                 .unwrap()
@@ -528,9 +536,13 @@ fn native_startup_reports_config_source_location() {
         )),
         "{log}"
     );
-    let loaded =
-        yinz_config::config::Config::load(Some(&fixture.config), Some(&fixture.config_dir), false)
-            .unwrap();
+    let loaded = yinz_config::config::Config::load(
+        Some(&fixture.config),
+        Some(&fixture.config_dir),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(
         (
             loaded.terminal.initial_columns,

@@ -246,7 +246,15 @@ pub(crate) fn execute(
                 timeout_ms: 30_000,
             };
             let response = if let Some(session) = target_session {
-                prompt_peer(session, prompt_request)?
+                prompt_peer(
+                    senders
+                        .context()
+                        .map_err(|error| format!("{error:#}"))?
+                        .paths
+                        .socket_dir(),
+                    session,
+                    prompt_request,
+                )?
             } else {
                 agent_control::control_agent(prompt_request, request.client, senders, data)
             };
@@ -295,7 +303,7 @@ pub(crate) fn execute(
             };
             still_wanted(request)?;
             let (name, root) = agent_control::create_project(&name, &destination, senders, data)?;
-            let mut entries: Vec<_> = yinz_runtime::agent::launch::offered()
+            let mut entries: Vec<_> = yinz_agent_runtime::launch::offered()
                 .into_iter()
                 .map(|kind| {
                     choice(
@@ -488,7 +496,14 @@ pub(crate) fn execute(
         } => {
             let (spec, cwd) = project_launch(kind, project, path.as_deref(), branch.clone(), data)?;
             launch(request, senders, data, spec, |spec| {
-                prepare_agent(spec, cwd, None, data, &senders.session.current())
+                prepare_agent(
+                    &*agent_control::session_paths(senders)?,
+                    spec,
+                    cwd,
+                    None,
+                    data,
+                    &senders.session.current(),
+                )
             })
         },
         Current { kind } => {
@@ -504,12 +519,12 @@ pub(crate) fn execute(
                 ..Default::default()
             };
             launch(request, senders, data, spec, |_| {
-                existing_command(kind, cwd, target)
+                existing_command(&*agent_control::session_paths(senders)?, kind, cwd, target)
             })
         },
         Fork => choices(
             "Fork focused agent · Choose agent".into(),
-            yinz_runtime::agent::launch::offered()
+            yinz_agent_runtime::launch::offered()
                 .into_iter()
                 .map(|kind| choice(kind.clone(), String::new(), Duplicate { kind: Some(kind) }))
                 .collect(),
@@ -531,7 +546,12 @@ pub(crate) fn execute(
                 ..Default::default()
             };
             launch(request, senders, data, spec, |_| {
-                existing_command(kind, cwd, source.target.clone())
+                existing_command(
+                    &*agent_control::session_paths(senders)?,
+                    kind,
+                    cwd,
+                    source.target.clone(),
+                )
             })
         },
     }
@@ -554,7 +574,7 @@ pub(super) fn project_launch(
         kind: Some(kind.to_owned()),
         branch: branch.clone(),
         base: branch.as_ref().map(|_| {
-            let default = yinz_runtime::agent::launch::DEFAULT_BASE;
+            let default = yinz_agent_runtime::launch::DEFAULT_BASE;
             if branch_exists(&cwd, default) {
                 default.into()
             } else {
@@ -574,6 +594,7 @@ pub(super) fn project_launch(
 }
 
 fn existing_command(
+    paths: &yinz_runtime::RuntimePaths,
     kind: &str,
     cwd: &str,
     target: PaneTarget,
@@ -582,8 +603,8 @@ fn existing_command(
         return Err("Agent directory no longer exists".into());
     }
     let mut command =
-        yinz_runtime::agent::launch::command_in_context(kind, Some(cwd.into()), target)?;
-    yinz_runtime::agent::pi::prepare_command(&mut command)?;
+        yinz_agent_runtime::launch::command_in_context(kind, Some(cwd.into()), target)?;
+    yinz_agent_runtime::pi::prepare_command(&mut command, &paths.agent_environment())?;
     Ok(PreparedAgent {
         git: Vec::new(),
         command,
@@ -654,17 +675,21 @@ pub(super) fn launch_prepared(
 // A peer pane id is meaningful only inside its owning session. Send one guarded request
 // there, with the same submission identity on a retry after an uncertain reply.
 fn prompt_peer(
+    sockets: &std::path::Path,
     session: &yinz_types::internal_ids::SessionName,
     request: yinz_types::agent::control::AgentRequest,
 ) -> Result<yinz_types::agent::control::AgentResponse, String> {
     control_peer(
+        sockets,
         session,
         request,
         std::time::Instant::now() + Duration::from_secs(32),
     )
 }
 
+/// `sockets` is the local socket dir the peer session listens under.
 pub(crate) fn control_peer(
+    sockets: &std::path::Path,
     session: &yinz_types::internal_ids::SessionName,
     request: yinz_types::agent::control::AgentRequest,
     deadline: std::time::Instant,
@@ -683,9 +708,8 @@ pub(crate) fn control_peer(
     } else {
         "Agent request outcome unknown; inspect agent before retrying"
     };
-    let socket =
-        yinz_ipc::consts::ipc_connect(&yinz_runtime::consts::YINZ_SOCK_DIR.join(session.as_str()))
-            .map_err(|e| format!("Cannot connect to agent session: {e}"))?;
+    let socket = yinz_ipc::consts::ipc_connect(&sockets.join(session.as_str()))
+        .map_err(|e| format!("Cannot connect to agent session: {e}"))?;
     let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);
     let mut receiver = sender
         .get_receiver::<ServerToClientMsg>()

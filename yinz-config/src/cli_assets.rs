@@ -1,7 +1,7 @@
 use yinz_types::data::LayoutInfo;
 use {
     crate::assets::get_default_themes, crate::config::Config, crate::theme::Themes,
-    yinz_runtime::errors::prelude::*, yinz_runtime::home::find_default_config_dir,
+    yinz_runtime::errors::prelude::*, yinz_runtime::ConfigSearch,
     yinz_types::input::layout::Layout,
 };
 
@@ -12,11 +12,12 @@ use yinz_types::input::cli_assets::CliAssets;
 ///
 /// Serialized configuration omits file-sourced themes, so a configuration rebuilt from its own
 /// KDL - as an in-place update's replacement server does - needs this to regain them.
-pub fn attach_themes(config: &mut Config, assets: &CliAssets) {
+pub fn attach_themes(config: &mut Config, assets: &CliAssets, search: &ConfigSearch) {
     crate::config::apply_themes(
         config,
         assets.configuration_options.clone(),
         assets.config_dir.clone(),
+        search,
     )
     .map_err(|error| anyhow!("{error}"))
     .context("load the user's theme directory")
@@ -45,9 +46,10 @@ pub fn restore_themes(
     config: &mut Config,
     carried: Option<&str>,
     assets: &CliAssets,
+    search: &ConfigSearch,
 ) -> anyhow::Result<()> {
     let Some(carried) = carried else {
-        attach_themes(config, assets);
+        attach_themes(config, assets, search);
         return Ok(());
     };
     config.themes = get_default_themes().merge(std::mem::take(&mut config.themes));
@@ -61,20 +63,22 @@ pub fn restore_themes(
     Ok(())
 }
 
-pub fn load_config_and_layout(assets: &CliAssets) -> anyhow::Result<(Config, Layout)> {
+/// The configuration and layout a client's assets select. Without an explicit config dir in the
+/// assets, `search` finds the first existing conventional one.
+pub fn load_config_and_layout(
+    assets: &CliAssets,
+    search: &ConfigSearch,
+) -> anyhow::Result<(Config, Layout)> {
+    let config_dir = crate::config::resolve_config_dir(assets.config_dir.as_deref(), search);
     let config = {
         if assets.should_ignore_config {
             Config::from_default_assets().unwrap_or_else(|_| Default::default())
         } else if let Some(ref path) = assets.config_file_path {
             let default_config =
                 Config::from_default_assets().unwrap_or_else(|_| Default::default());
-            let overlay_dir = yinz_runtime::home::get_config_overlay_dir(
-                assets
-                    .config_dir
-                    .clone()
-                    .or_else(yinz_runtime::home::find_default_config_dir),
-            );
-            Config::from_path(path, Some(default_config.clone()))
+            let overlay_dir = yinz_runtime::home::get_config_overlay_dir(config_dir.clone());
+            let layout_dir = yinz_runtime::home::get_layout_dir(config_dir.clone());
+            Config::from_path_in(path, Some(default_config.clone()), layout_dir.as_deref())
                 .unwrap_or(default_config)
                 .with_overlay_dir(overlay_dir.as_deref())
         } else {
@@ -88,13 +92,7 @@ pub fn load_config_and_layout(assets: &CliAssets) -> anyhow::Result<(Config, Lay
             .as_ref()
             .and_then(|e| e.layout_dir.clone())
             .or_else(|| config.options.layout_dir.clone())
-            .or_else(|| {
-                assets
-                    .config_dir
-                    .clone()
-                    .or_else(find_default_config_dir)
-                    .map(|dir| dir.join("layouts"))
-            });
+            .or_else(|| config_dir.as_ref().map(|dir| dir.join("layouts")));
         // Resurrection uses the existing checkpoint handoff. A checked native
         // layout carries a selected file, even if it has the checkpoint's basename.
         let checkpoint = match assets.layout.as_ref() {
@@ -149,13 +147,18 @@ pub fn load_config_and_layout(assets: &CliAssets) -> anyhow::Result<(Config, Lay
         layout.recursively_add_start_suspended(Some(false));
     }
 
-    attach_themes(&mut config_with_merged_layout_opts, assets);
+    crate::config::apply_themes_with(
+        &mut config_with_merged_layout_opts,
+        assets.configuration_options.clone(),
+        config_dir.clone(),
+        crate::config::ConfigRead::Ordinary,
+    )
+    .map_err(|error| anyhow!("{error}"))
+    .context("load the user's theme directory")
+    .non_fatal();
 
     let config = config_with_merged_layout_opts
-        .resolve_plugin_repositories(
-            assets.config_file_path.as_deref(),
-            assets.config_dir.as_deref(),
-        )
+        .resolve_repositories_in(assets.config_file_path.as_deref(), config_dir.as_deref())
         .map_err(|error| anyhow::anyhow!("failed to resolve plugin repositories: {error}"))?;
     Ok((config, layout))
 }

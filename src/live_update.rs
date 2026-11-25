@@ -18,7 +18,11 @@ mod source_build;
 mod transport;
 pub(crate) use coordinator::run_with_channel as coordinator_main;
 
-pub(crate) fn recover_operation(data_dir: &Path, operation: &str) -> Result<()> {
+pub(crate) fn recover_operation(
+    paths: &yinz_runtime::RuntimePaths,
+    data_dir: &Path,
+    operation: &str,
+) -> Result<()> {
     uuid::Uuid::parse_str(operation).context("invalid interrupted update identity")?;
     let path = data_dir
         .join("updates")
@@ -41,10 +45,11 @@ pub(crate) fn recover_operation(data_dir: &Path, operation: &str) -> Result<()> 
             .context("recorded session socket has no parent")?,
     )
     .context("restore interrupted update socket directory")?;
-    coordinator::run(&journal.source_socket, data_dir, operation)
+    coordinator::run(paths, &journal.source_socket, data_dir, operation)
 }
 
 pub(crate) fn resume_client_update(
+    paths: &yinz_runtime::RuntimePaths,
     session: &str,
     data_dir: Option<&Path>,
     original: u32,
@@ -53,9 +58,10 @@ pub(crate) fn resume_client_update(
     yinz_client::remote_sessions::validate_name(session)?;
     let data_dir = data_dir
         .map(Path::to_path_buf)
-        .unwrap_or_else(yinz_runtime::home::get_default_data_dir);
+        .unwrap_or_else(|| paths.data_dir().to_path_buf());
     coordinator::resume_client(
-        &yinz_runtime::consts::YINZ_SOCK_DIR.join(session),
+        paths,
+        &paths.socket_dir().join(session),
         &data_dir,
         yinz_types::data::ClientId::new(original),
         yinz_types::data::ClientId::new(current),
@@ -197,10 +203,13 @@ fn inventory(executable: &Path, data_dir: &Path) -> Result<Installation> {
     })
 }
 
-pub(crate) fn participate(invocation: ParticipantInvocation) -> Result<serde_json::Value> {
+pub(crate) fn participate(
+    paths: &yinz_runtime::RuntimePaths,
+    invocation: ParticipantInvocation,
+) -> Result<serde_json::Value> {
     let data_dir = invocation
         .data_dir
-        .unwrap_or_else(yinz_runtime::home::get_default_data_dir);
+        .unwrap_or_else(|| paths.data_dir().to_path_buf());
     let executable = invocation.executable;
     match invocation.request {
         ParticipantRequest::Inventory => serde_json::to_value(inventory(&executable, &data_dir)?)
@@ -213,8 +222,8 @@ pub(crate) fn participate(invocation: ParticipantInvocation) -> Result<serde_jso
         } => artifacts::receive(&data_dir, &operation, &artifact, offset, &bytes),
         ParticipantRequest::Prepare { operation, release } => {
             uuid::Uuid::parse_str(&operation).context("invalid update operation id")?;
-            update::transaction::recover_previous(&executable, &data_dir, &operation)?;
-            transport::preflight_local_sessions()?;
+            update::transaction::recover_previous(paths, &executable, &data_dir, &operation)?;
+            transport::preflight_local_sessions(paths)?;
             let canonical_executable = executable
                 .canonicalize()
                 .context("resolve prepared installation")?;
@@ -358,7 +367,7 @@ pub(crate) fn participate(invocation: ParticipantInvocation) -> Result<serde_jso
     }
 }
 
-pub(crate) fn participant_main() -> Result<()> {
+pub(crate) fn participant_main(paths: &yinz_runtime::RuntimePaths) -> Result<()> {
     const REQUEST_LIMIT: u64 = 2 * 1024 * 1024;
     let mut input = Vec::new();
     std::io::stdin()
@@ -370,7 +379,7 @@ pub(crate) fn participant_main() -> Result<()> {
         "update participant request is too large"
     );
     let invocation = serde_json::from_slice(&input).context("decode update participant request")?;
-    let result = participate(invocation).map_err(|error| format!("{error:#}"));
+    let result = participate(paths, invocation).map_err(|error| format!("{error:#}"));
     serde_json::to_writer(std::io::stdout().lock(), &result)
         .context("write update participant reply")?;
     Ok(())

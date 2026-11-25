@@ -16,10 +16,9 @@ use yinz_runtime::errors::prelude::*;
 use yinz_storage::data_access::DataAccess;
 use yinz_types::{internal_ids::TabId, pane_size::Size};
 use {
-    yinz_config::plugins::PluginConfig, yinz_runtime::consts::YINZ_PLUGIN_TMP_DIR,
-    yinz_types::data::InputMode, yinz_types::input::command::TerminalAction,
-    yinz_types::input::keybinds::Keybinds, yinz_types::input::layout::RunPluginLocation,
-    yinz_types::input::plugins::PluginAliases,
+    yinz_config::plugins::PluginConfig, yinz_types::data::InputMode,
+    yinz_types::input::command::TerminalAction, yinz_types::input::keybinds::Keybinds,
+    yinz_types::input::layout::RunPluginLocation, yinz_types::input::plugins::PluginAliases,
 };
 
 fn create_plugin_fs_entries(plugin_own_data_dir: &PathBuf, plugin_own_cache_dir: &PathBuf) {
@@ -112,6 +111,7 @@ fn pane_declaration_changed(loaded: bool, declared: bool) -> String {
 }
 
 pub struct PluginLoader {
+    paths: Arc<yinz_runtime::RuntimePaths>,
     web: crate::web_host::WebHost,
     panes: crate::plugin_panes::PluginPanes,
     /// The entry source the prepare step read for the pane declaration, so the module
@@ -175,6 +175,7 @@ impl PluginLoader {
             &loading_context.plugin_own_cache_dir,
         );
         Self {
+            paths: loading_context.paths.clone(),
             web: loading_context.web.clone(),
             yinz_data_dir: loading_context.yinz_data_dir.clone(),
             panes: loading_context.panes,
@@ -281,7 +282,7 @@ impl PluginLoader {
             None => source_generation_guard(&self.plugin_config, &self.yinz_data_dir)?,
         };
         // `/tmp` is shared by every plugin of this user, and by no one else.
-        yinz_runtime::shared::ensure_secure_dir(&YINZ_PLUGIN_TMP_DIR)
+        yinz_runtime::shared::ensure_secure_dir(self.paths.plugin_tmp_dir())
             .context("failed to secure plugin tmp dir")?;
         if self.script_client_disconnected() {
             return self.clone_instance_for_other_clients();
@@ -531,6 +532,7 @@ impl PluginLoader {
         let background = self.panes.lock().unwrap().background(self.plugin_id);
         let surface = self.surface();
         PluginEnv {
+            paths: self.paths.clone(),
             issued_actors: Default::default(),
             web: self.web.clone(),
             web_pending: Default::default(),

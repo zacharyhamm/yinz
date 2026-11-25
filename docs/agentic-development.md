@@ -8,7 +8,7 @@ The implementation has four main parts:
 
 | Part | Role | Source |
 | --- | --- | --- |
-| Agent launcher | Select an agent, project, branch, worktree, and execution environment | `yinz-steel-builtins/assets/plugins/new-agent.scm`, `yinz-runtime/src/agent/launch.rs` |
+| Agent launcher | Select an agent, project, branch, worktree, and execution environment | `yinz-steel-builtins/assets/plugins/new-agent.scm`, `yinz-agent-runtime/src/launch.rs` |
 | State and history | Receive agent hooks, track panes, record runs, and produce summaries | `yinz-steel-builtins/assets/plugins/agent-service.scm`, `default-plugins/agent-proto/src/agents.rs` |
 | Agent panel | Browse live agents and archived runs, read transcripts, and resume conversations | `yinz-steel-builtins/assets/plugins/agents.scm`, `yinz-steel-builtins/assets/plugins/agents/` |
 | Projects | Remember projects and manage their configuration through the CLI | `yinz-steel-builtins/assets/plugins/project-store.scm`, `default-plugins/project-data/src/projects.rs`, `yinz-cli/src/projects.rs` |

@@ -1,11 +1,14 @@
 //! Layout loading and parsing. Pure layout models live in yinz-types.
+//!
+//! Every `layout_dir` argument is the effective layout dir: the configured one, or the
+//! `layouts` folder of the session's config dir as `ConfigSearch::layout_dir_or_default`
+//! discovers it. Nothing here searches for a config dir on its own; `None` means there is no
+//! layout dir and only builtin layouts are found by name.
 use {
     crate::config::{
         layout_open_can_fall_back, open_config_input, require_regular_file, Config, ConfigError,
         ConfigRead,
     },
-    yinz_runtime::home::default_layout_dir,
-    yinz_runtime::home::find_default_config_dir,
     yinz_types::data::LayoutInfo,
     yinz_types::data::LayoutMetadata,
     yinz_types::data::LayoutParsingError,
@@ -27,7 +30,6 @@ pub fn list_available_layouts(
 ) -> (Vec<LayoutInfo>, Vec<LayoutWithError>) {
     let (mut available_layouts, layouts_with_errors) = layout_dir
         .clone()
-        .or_else(default_layout_dir)
         .and_then(|layout_dir| match std::fs::read_dir(&layout_dir) {
             Ok(layout_files) => Some((layout_files, layout_dir)),
             Err(_) => None,
@@ -107,7 +109,7 @@ pub fn from_layout_info(
 ) -> Result<Layout, ConfigError> {
     let (path_to_raw_layout, raw_layout, raw_swap_layouts) = match layout_info {
         LayoutInfo::File(layout_name_without_extension, _layout_metadata) => {
-            let layout_dir = layout_dir.clone().or_else(default_layout_dir);
+            let layout_dir = layout_dir.clone();
             let (path_to_layout, stringified_layout, swap_layouts) =
                 crate::layout::stringified_from_dir(
                     &PathBuf::from(layout_name_without_extension),
@@ -139,7 +141,7 @@ pub fn from_layout_info_with_config(
 ) -> Result<(Layout, Config), ConfigError> {
     let (path_to_raw_layout, raw_layout, raw_swap_layouts) = match layout_info {
         LayoutInfo::File(layout_name_without_extension, _layout_metadata) => {
-            let layout_dir = layout_dir.clone().or_else(default_layout_dir);
+            let layout_dir = layout_dir.clone();
             let (path_to_layout, stringified_layout, swap_layouts) =
                 crate::layout::stringified_from_dir(
                     &PathBuf::from(layout_name_without_extension),
@@ -162,7 +164,7 @@ pub fn from_layout_info_with_config(
             .map(|(r, f)| (r.as_str(), f.as_str())),
         None,
     );
-    let config = Config::from_kdl(&raw_layout, config)?; // this merges the two config, with
+    let config = Config::from_kdl_in(&raw_layout, config, layout_dir.as_deref())?; // this merges the two config, with
     layout.map(|l| (l, config))
 }
 /// A layout file read to a string: `(layout path, layout text, Some((swap layout path, swap layout text)))`.
@@ -246,18 +248,21 @@ pub(crate) fn from_path_or_default_with(
     mode: ConfigRead,
 ) -> Result<(Layout, Config), ConfigError> {
     let (path_to_raw_layout, raw_layout, raw_swap_layouts) =
-        stringified_from_path_or_default_with(layout_path, layout_dir, mode)?;
+        stringified_from_path_or_default_with(layout_path, layout_dir.clone(), mode)?;
     parse_layout_and_config(
         (path_to_raw_layout, raw_layout, raw_swap_layouts),
         config,
         mode,
+        layout_dir.as_deref(),
     )
 }
 
+/// `layout_dir` is where layouts named by the layout's own actions resolve.
 fn parse_layout_and_config(
     (path_to_raw_layout, raw_layout, raw_swap_layouts): StringifiedLayout,
     config: Config,
     mode: ConfigRead,
+    layout_dir: Option<&Path>,
 ) -> Result<(Layout, Config), ConfigError> {
     let layout = crate::kdl::layout::from_kdl_with(
         &raw_layout,
@@ -274,9 +279,10 @@ fn parse_layout_and_config(
             raw_layout,
             Some(config),
             mode,
+            layout_dir,
         )?
     } else {
-        Config::from_kdl(&raw_layout, Some(config))?
+        Config::from_kdl_in(&raw_layout, Some(config), layout_dir)?
     };
     Ok((layout, config))
 }
@@ -304,7 +310,12 @@ pub(crate) fn checked_native_layout(
     };
     let raw = source.read(ConfigRead::Checked)?;
     let resolved_path = PathBuf::from(&raw.0);
-    let (layout, config) = parse_layout_and_config(raw, config, ConfigRead::Checked)?;
+    let (layout, config) = parse_layout_and_config(
+        raw,
+        config,
+        ConfigRead::Checked,
+        layout_dir.map(PathBuf::as_path),
+    )?;
     let identity = match source {
         LayoutSource::BuiltIn(name) => LayoutInfo::BuiltIn(name.display().to_string()),
         LayoutSource::File(_) => LayoutInfo::File(
@@ -337,7 +348,9 @@ pub(crate) fn reopen_checked_native_layout(
             checked_layout_text(path, raw, mode)?
         },
     };
-    parse_layout_and_config(raw, config, mode)
+    // A reopened layout's actions resolve against the configured layout dir only.
+    let layout_dir = config.options.layout_dir.clone();
+    parse_layout_and_config(raw, config, mode, layout_dir.as_deref())
 }
 pub fn from_stringified_layout(
     stringified_layout: &str,
@@ -352,7 +365,9 @@ pub(crate) fn from_stringified_layout_with(
     mode: ConfigRead,
 ) -> Result<(Layout, Config), ConfigError> {
     let layout = crate::kdl::layout::from_kdl_with(stringified_layout, None, None, None, mode)?;
-    let config = Config::from_kdl_with(stringified_layout, Some(config), mode)?;
+    // A layout given as text has no folder: its actions resolve against the configured
+    // layout dir only.
+    let config = Config::from_kdl_with(stringified_layout, Some(config), mode, None)?;
     Ok((layout, config))
 }
 pub fn from_path_or_default_without_config(
@@ -446,14 +461,9 @@ fn layout_source_from_dir(
                 Ok(LayoutSource::BuiltIn(layout.into()))
             }
         },
-        None => {
-            let home = find_default_config_dir();
-            let Some(home) = home else {
-                return Ok(LayoutSource::BuiltIn(layout.into()));
-            };
-
-            Ok(LayoutSource::File(home.join(layout)))
-        },
+        // Callers pass the effective layout dir, the configured or discovered one; with none
+        // there is no user layout to find.
+        None => Ok(LayoutSource::BuiltIn(layout.into())),
     }
 }
 /// Layouts are never downloaded. A url reaches the loaders as a path, often joined onto a
@@ -771,7 +781,7 @@ pub(crate) fn layout_info_from_cli_with(
     } else {
         // Attempt to interpret the layout as bare layout name from the layout application
         // directory.
-        if let Some(layout_dir) = layout_dir.clone().or_else(default_layout_dir) {
+        if let Some(layout_dir) = layout_dir.clone() {
             let file_path = layout_dir.join(&layout_path);
             if file_path.exists() {
                 return Some(LayoutInfo::File(
@@ -831,14 +841,18 @@ pub(crate) fn layout_info_from_config_with(
         }
     };
     if layout_path.extension().is_some() || layout_path.components().count() > 1 {
-        Ok(layout_dir
-            .clone()
-            .or_else(default_layout_dir)
-            .and_then(|dir| file_info(dir.join(layout_path))))
+        // An absolute path names its file wherever the layout dir is, including when there is
+        // none; `dir.join` of an absolute path is that path anyway.
+        let path = if layout_path.is_absolute() {
+            Some(layout_path)
+        } else {
+            layout_dir.clone().map(|dir| dir.join(layout_path))
+        };
+        Ok(path.and_then(file_info))
     } else {
         // Attempt to interpret the layout as bare layout name from the layout application
         // directory.
-        if let Some(layout_dir) = layout_dir.clone().or_else(default_layout_dir) {
+        if let Some(layout_dir) = layout_dir.clone() {
             let file_path = layout_dir.join(&layout_path);
             if exists(&file_path)? {
                 return Ok(file_info(file_path));

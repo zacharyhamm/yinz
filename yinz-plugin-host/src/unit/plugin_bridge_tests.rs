@@ -344,6 +344,7 @@ impl TestBridge {
         let (to_pty_writer, receive_pty_writer) = channels::unbounded();
         let (to_background_jobs, receive_background_jobs) = channels::unbounded();
         let senders = ThreadSenders {
+            context: Some(crate::test_env::test_context()),
             launches: Default::default(),
             to_pty: Some(SenderWithContext::new(to_pty)),
             to_screen: Some(SenderWithContext::new(to_screen)),
@@ -3448,7 +3449,9 @@ fn assert_reload_recovers(absolute: bool, by_url: bool) {
         BTreeMap::from([("setting".to_owned(), "preserved".to_owned())]),
     );
     let mut config = context.plugin_config.clone();
-    let cache = YINZ_CACHE_DIR
+    let cache = crate::test_env::test_paths()
+        .cache_dir()
+        .to_path_buf()
         .join(Url::from(&config.location).to_string())
         .join("plugin_cache");
     context.plugin_own_cache_dir = cache.clone();
@@ -7085,7 +7088,7 @@ fn background_reload_tracks_repointed_source_per_plugin() {
             sibling_id,
             a.canonicalize().unwrap().to_string_lossy().into_owned()
         )));
-        let cache = PermissionCache::from_path_or_default(Some(cache_path));
+        let cache = PermissionCache::from_path(cache_path);
         assert!(cache.check_permissions(
             a.canonicalize().unwrap().to_string_lossy().into_owned(),
             &vec![PermissionType::RunCommands]
@@ -8556,6 +8559,7 @@ fn pane_preparation_publishes_before_a_newer_reload_or_retirement() {
         panes.lock().unwrap().reload(plugin, 1);
         let (to_screen, screen) = channels::bounded(0);
         let senders = ThreadSenders {
+            context: Some(crate::test_env::test_context()),
             launches: Default::default(),
             to_screen: Some(SenderWithContext::new(to_screen)),
             ..test.bridge.senders.clone()
@@ -9859,7 +9863,11 @@ fn permission_web_fixture_with_prerequisites(
   (yinz-catch (yinz-then (yinz-wait-for-permissions '("ReadFiles")) done) done))
 (define (render rows cols) (string-append "size answers=" (number->string answers) ";"))
 "#).unwrap();
-    let mut cache = PermissionCache::from_path_or_default(None);
+    let mut cache = PermissionCache::from_path(
+        crate::test_env::test_paths()
+            .permissions_cache()
+            .to_path_buf(),
+    );
     if granted {
         cache.grant(
             source.to_string_lossy().into_owned(),

@@ -137,7 +137,10 @@ fn the_driver_never_has_a_pane_and_a_second_press_keeps_one_instance() {
         |bytes| bytes.contains(&b'q'),
     );
     let drivers: Vec<_> = yinz_client::store_client::plugin_request(
-        &yinz.session_name().into(),
+        &yinz_client::session_target::SessionTarget::local(
+            &yinz_integration_tests::test_env::paths(),
+            &yinz.session_name().into(),
+        ),
         yinz_types::cli::PluginRequest {
             operation: yinz_types::cli::PluginOperation::List,
             target: None,

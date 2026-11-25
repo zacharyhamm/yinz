@@ -340,7 +340,10 @@ fn web_plugin_operation(
     operation: yinz_types::cli::PluginOperation,
 ) {
     let response = yinz_client::store_client::plugin_request(
-        &session.session_name().into(),
+        &yinz_client::session_target::SessionTarget::local(
+            &yinz_integration_tests::test_env::paths(),
+            &session.session_name().into(),
+        ),
         yinz_types::cli::PluginRequest {
             operation,
             target: Some(source.display().to_string()),
@@ -391,10 +394,11 @@ fn web_transport_authenticated_steel_and_native_frozen_site() {
     [else (send-result)]))
 "#).unwrap();
     let url = format!("file:{}", source.display());
-    let cache_path = yinz_runtime::consts::YINZ_PLUGIN_PERMISSIONS_CACHE.clone();
+    let cache_path = yinz_integration_tests::test_env::paths()
+        .permissions_cache()
+        .to_path_buf();
     std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache =
-        yinz_config::permission::PermissionCache::from_path_or_default(Some(cache_path));
+    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
     cache.cache(
         yinz_runtime::plugin_location::parse_plugin_location(&url, None)
             .unwrap()
@@ -530,7 +534,12 @@ fn web_agents_call(
     assert!(
         response.starts_with("HTTP/1.1 200"),
         "{operation}: {response}\n{}",
-        std::fs::read_to_string(&*yinz_runtime::consts::YINZ_TMP_LOG_FILE).unwrap_or_default()
+        std::fs::read_to_string(
+            &yinz_integration_tests::test_env::paths()
+                .log_file()
+                .to_path_buf()
+        )
+        .unwrap_or_default()
     );
     serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
@@ -556,7 +565,7 @@ fn seed_retained_run(
         id: "codex:web-native".into(),
         pane_id,
         yinz_session_name: session_name.into(),
-        host_id: yinz_runtime::host_identity::host_id(),
+        host_id: yinz_integration_tests::test_env::host_id(),
         origin_run_id: None,
         previous_run_id: Some("previous".into()),
         session_id: "web-native".into(),
@@ -615,9 +624,12 @@ fn report_session_start(
         source: Some("startup".into()),
         ..Default::default()
     };
-    let trace = yinz_runtime::agent::report::ReportTrace::new(std::time::Instant::now());
+    let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
     let socket = yinz_ipc::consts::ipc_connect(
-        &yinz_runtime::consts::YINZ_SOCK_DIR.join(session.session_name()),
+        &yinz_integration_tests::test_env::paths()
+            .socket_dir()
+            .to_path_buf()
+            .join(session.session_name()),
     )
     .unwrap();
     let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);
@@ -658,10 +670,11 @@ fn web_agents_configured_steel_native_list_history_guarded_screen_and_detached_f
     let source = plugin_dir.path().join("web-agents.scm");
     std::fs::write(&source, WEB_AGENTS_HANDLER).unwrap();
     let url = format!("file:{}", source.display());
-    let cache_path = yinz_runtime::consts::YINZ_PLUGIN_PERMISSIONS_CACHE.clone();
+    let cache_path = yinz_integration_tests::test_env::paths()
+        .permissions_cache()
+        .to_path_buf();
     std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache =
-        yinz_config::permission::PermissionCache::from_path_or_default(Some(cache_path));
+    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
     cache.cache(
         yinz_runtime::plugin_location::parse_plugin_location(&url, None)
             .unwrap()
@@ -796,10 +809,11 @@ document.querySelector('form').addEventListener('submit', async (event) => {
       (yinz-web-route "POST" "/api/republish" (lambda (_) (yinz-web-hook-wrap! "title" (lambda (next) "updated")) (yinz-web-text "ok")))
     "#).unwrap();
     let url = format!("file:{}", source.display());
-    let cache_path = yinz_runtime::consts::YINZ_PLUGIN_PERMISSIONS_CACHE.clone();
+    let cache_path = yinz_integration_tests::test_env::paths()
+        .permissions_cache()
+        .to_path_buf();
     std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache =
-        yinz_config::permission::PermissionCache::from_path_or_default(Some(cache_path));
+    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
     cache.cache(
         yinz_runtime::plugin_location::parse_plugin_location(&url, None)
             .unwrap()
@@ -894,7 +908,12 @@ fn call_ok(
         reply.status,
         200,
         "{method} {path}: {reply}\n{}",
-        std::fs::read_to_string(&*yinz_runtime::consts::YINZ_TMP_LOG_FILE).unwrap_or_default()
+        std::fs::read_to_string(
+            &yinz_integration_tests::test_env::paths()
+                .log_file()
+                .to_path_buf()
+        )
+        .unwrap_or_default()
     );
     reply.json()
 }
@@ -2068,7 +2087,10 @@ fn web_startup_recovery_preserves_existing_bearer_and_push_subscription() {
     std::fs::write(&entry, r#"(define (load config) (yinz-command (hash "HttpPublish" (hash "path" "/api/private" "content_type" "text/plain; charset=utf-8" "body" "private fixture"))))"#).unwrap();
     // Explicit reload induces the failure, after creating the sign-in. It does not repair it.
     yinz_client::store_client::plugin_request(
-        &session.session_name().into(),
+        &yinz_client::session_target::SessionTarget::local(
+            &yinz_integration_tests::test_env::paths(),
+            &session.session_name().into(),
+        ),
         PluginRequest {
             operation: PluginOperation::Reload,
             target: Some(format!("plugin_{}", ready.target.unwrap())),
@@ -2113,7 +2135,10 @@ fn configured_operation(
     target: &str,
 ) {
     yinz_client::store_client::plugin_request(
-        &session.session_name().into(),
+        &yinz_client::session_target::SessionTarget::local(
+            &yinz_integration_tests::test_env::paths(),
+            &session.session_name().into(),
+        ),
         yinz_types::cli::PluginRequest {
             operation,
             target: Some(target.into()),
@@ -2271,10 +2296,11 @@ fn permission_app(dir: &Path, selected_denial: bool) -> String {
     let url = format!("file:{}", source.display());
     // This process's xtask test environment owns its cache. Only prerequisites are granted;
     // ReadFiles is deliberately absent for this unique source identity.
-    let cache_path = yinz_runtime::consts::YINZ_PLUGIN_PERMISSIONS_CACHE.clone();
+    let cache_path = yinz_integration_tests::test_env::paths()
+        .permissions_cache()
+        .to_path_buf();
     std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-    let mut cache =
-        yinz_config::permission::PermissionCache::from_path_or_default(Some(cache_path));
+    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
     cache.cache(
         yinz_runtime::plugin_location::parse_plugin_location(&url, None)
             .unwrap()

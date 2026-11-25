@@ -29,8 +29,8 @@ struct Entry {
 ///
 /// A stale socket is the normal residue of a `SIGKILL`'d supervisor, so garbage
 /// collecting here rather than reporting it keeps the listing honest.
-fn collect() -> Result<Vec<Entry>> {
-    collect_from(&protocol::socket_dir())
+fn collect(sockets: &Path) -> Result<Vec<Entry>> {
+    collect_from(&protocol::socket_dir(sockets))
 }
 
 /// The directory is a parameter so this is reachable from a test without
@@ -85,12 +85,17 @@ fn collect_from_checked(dir: &Path, strict: bool) -> Result<Vec<Entry>> {
 
 /// Every live supervisor's status, for callers that want the data rather than
 /// the table `list` prints.
-pub fn statuses() -> Result<Vec<HostStatus>> {
-    Ok(collect()?.into_iter().map(|entry| entry.status).collect())
+/// Every supervisor under `sockets`, the local socket dir. The other commands here take the
+/// same directory.
+pub fn statuses(sockets: &Path) -> Result<Vec<HostStatus>> {
+    Ok(collect(sockets)?
+        .into_iter()
+        .map(|entry| entry.status)
+        .collect())
 }
 
-pub fn list(as_json: bool) -> Result<()> {
-    let entries = collect()?;
+pub fn list(sockets: &Path, as_json: bool) -> Result<()> {
+    let entries = collect(sockets)?;
 
     if as_json {
         let statuses: Vec<&HostStatus> = entries.iter().map(|e| &e.status).collect();
@@ -214,8 +219,8 @@ fn human_bytes(bytes: usize) -> String {
 ///
 /// Shared by `kill` and `adopt` so the two agree on what counts as a match and
 /// word the ambiguity the same way.
-fn resolve(host_id: &str) -> Result<Entry> {
-    let entries = collect()?;
+fn resolve(sockets: &Path, host_id: &str) -> Result<Entry> {
+    let entries = collect(sockets)?;
     let mut matches: Vec<Entry> = entries
         .into_iter()
         .filter(|e| e.status.host_id.as_str().starts_with(host_id))
@@ -234,8 +239,8 @@ fn resolve(host_id: &str) -> Result<Entry> {
     }
 }
 
-pub fn kill(host_id: &str) -> Result<()> {
-    let entry = resolve(host_id)?;
+pub fn kill(sockets: &Path, host_id: &str) -> Result<()> {
+    let entry = resolve(sockets, host_id)?;
     client::terminate_via_socket(&entry.path)
         .with_context(|| format!("failed to terminate {}", entry.status.host_id))?;
     println!(
@@ -251,9 +256,13 @@ pub fn kill(host_id: &str) -> Result<()> {
 /// the supervisor here — failing fast and legibly if it is gone or already
 /// spoken for — and leaves the actual adoption to the session, which is the only
 /// thing that can give the pane a home.
-pub fn adopt_request(host_id: &str, session: Option<String>) -> Result<(String, WarpedPane)> {
-    let payload = adopt_payload(host_id)?;
-    let session = match crate::pane_context::target(session.map(Into::into))?
+pub fn adopt_request(
+    sockets: &Path,
+    host_id: &str,
+    session: Option<String>,
+) -> Result<(String, WarpedPane)> {
+    let payload = adopt_payload(sockets, host_id)?;
+    let session = match crate::pane_context::target(session.map(Into::into), sockets)?
         .0
         .map(|name| name.into_string())
     {
@@ -272,8 +281,8 @@ pub fn adopt_request(host_id: &str, session: Option<String>) -> Result<(String, 
 /// Split out of `adopt_request` for callers that already know which session the
 /// pane is going to — a session adopting into itself has no `--session` to
 /// resolve and no environment to read it from.
-pub fn adopt_payload(host_id: &str) -> Result<WarpedPane> {
-    let entry = resolve(host_id)?;
+pub fn adopt_payload(sockets: &Path, host_id: &str) -> Result<WarpedPane> {
+    let entry = resolve(sockets, host_id)?;
     if entry.status.attached {
         return Err(anyhow!(
             "{} is already attached to session '{}'; there is nothing to recover",
@@ -325,8 +334,8 @@ pub fn adopt_payload(host_id: &str) -> Result<WarpedPane> {
 /// this one's runtime directory for `collect` to find. The broker's registry is
 /// the only record, and asking it is the only way to see a pane that a failed
 /// handoff left with no server.
-pub fn remote_list(host: &str, as_json: bool) -> Result<()> {
-    let entries = remote_entries(host)?;
+pub fn remote_list(sockets: &Path, host: &str, as_json: bool) -> Result<()> {
+    let entries = remote_entries(sockets, host)?;
 
     if as_json {
         println!(
@@ -377,11 +386,14 @@ fn human_duration(secs: u64) -> String {
 /// Builds a `RemoteHosts` of its own rather than borrowing a session's: this
 /// runs as a plain CLI command, and the whole point is to work when the session
 /// that had the pane is gone.
-fn remote_entries(host: &str) -> Result<Vec<super::remote::protocol::RemotePaneEntry>> {
+fn remote_entries(
+    sockets: &Path,
+    host: &str,
+) -> Result<Vec<super::remote::protocol::RemotePaneEntry>> {
     use super::remote::ssh::RemoteHosts;
     use std::sync::Arc;
 
-    Arc::new(RemoteHosts::new())
+    Arc::new(RemoteHosts::new(sockets.to_path_buf()))
         .list_panes(host)
         .with_context(|| format!("failed to ask {host} what panes it is holding"))
 }
@@ -393,12 +405,13 @@ fn remote_entries(host: &str) -> Result<Vec<super::remote::protocol::RemotePaneE
 /// a token that names nothing, or a pane someone else is already watching,
 /// should fail before a session is involved.
 pub fn remote_adopt_request(
+    sockets: &Path,
     host: &str,
     pane_token: &str,
     session: Option<String>,
 ) -> Result<(String, WarpedPane)> {
-    let payload = remote_adopt_payload(host, pane_token)?;
-    let session = match crate::pane_context::target(session.map(Into::into))?
+    let payload = remote_adopt_payload(sockets, host, pane_token)?;
+    let session = match crate::pane_context::target(session.map(Into::into), sockets)?
         .0
         .map(|name| name.into_string())
     {
@@ -413,8 +426,8 @@ pub fn remote_adopt_request(
 }
 
 /// The remote pane a token names, ready to be adopted.
-pub fn remote_adopt_payload(host: &str, pane_token: &str) -> Result<WarpedPane> {
-    let entry = remote_entries(host)?
+pub fn remote_adopt_payload(sockets: &Path, host: &str, pane_token: &str) -> Result<WarpedPane> {
+    let entry = remote_entries(sockets, host)?
         .into_iter()
         .find(|entry| entry.pane_token == pane_token)
         .ok_or_else(|| {
@@ -495,8 +508,8 @@ fn warped_pane_from_entry(
     })
 }
 
-pub fn kill_all() -> Result<()> {
-    let entries = collect()?;
+pub fn kill_all(sockets: &Path) -> Result<()> {
+    let entries = collect(sockets)?;
     if entries.is_empty() {
         println!("No pane supervisors are running.");
         return Ok(());
@@ -586,15 +599,16 @@ pub fn relabel_session_in(
 /// killing the session by name is the user saying those panes are done too. The
 /// `attached` check is the whole safety of it — a supervisor another live server
 /// holds is never touched, whatever it is called.
-pub fn terminate_orphans_of_session(session: &str) -> Result<Vec<HostStatus>> {
-    terminate_orphans_of_session_in(&protocol::socket_dir(), session)
+pub fn terminate_orphans_of_session(sockets: &Path, session: &str) -> Result<Vec<HostStatus>> {
+    terminate_orphans_of_session_in(&protocol::socket_dir(sockets), session)
 }
 
 pub fn terminate_orphans_of_session_with_progress(
+    sockets: &Path,
     session: &str,
     progress: &mut dyn FnMut(),
 ) -> Result<Vec<HostStatus>> {
-    terminate_orphans_of_session_in_with_progress(&protocol::socket_dir(), session, progress)
+    terminate_orphans_of_session_in_with_progress(&protocol::socket_dir(sockets), session, progress)
 }
 
 /// Reclaim detached supervisors in an explicitly owned socket namespace.

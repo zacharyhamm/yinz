@@ -614,10 +614,20 @@ impl ServerEnvironment for MockOsApi {
     }
 }
 
+/// The process's own paths, which the tests' scrollback dumps are created under, and a fixed
+/// host id.
+fn test_context() -> std::sync::Arc<yinz_runtime::RuntimeContext> {
+    std::sync::Arc::new(yinz_runtime::RuntimeContext::new(
+        std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process().unwrap()),
+        yinz_types::internal_ids::HostId::new("test-host"),
+    ))
+}
+
 fn make_pty_with_plugin_receiver(mock: MockOsApi) -> (Pty, PluginReceiver) {
     let (plugin_tx, plugin_rx) = channels::unbounded();
     let plugin_sender = SenderWithContext::new(plugin_tx);
     let mut bus: Bus<PtyInstruction> = Bus::empty().should_silently_fail();
+    bus.senders.context = Some(test_context());
     bus.os_input = Some(Box::new(mock));
     bus.senders.to_plugin = Some(plugin_sender);
     let pty = Pty::new(bus, false, None, None, |states| {
@@ -630,6 +640,7 @@ fn make_pty_with_screen_receiver(mock: MockOsApi) -> (Pty, PluginReceiver, Scree
     let (plugin_tx, plugin_rx) = channels::unbounded();
     let (screen_tx, screen_rx) = channels::unbounded();
     let mut bus: Bus<PtyInstruction> = Bus::empty().should_silently_fail();
+    bus.senders.context = Some(test_context());
     bus.os_input = Some(Box::new(mock));
     bus.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
     bus.senders.to_screen = Some(SenderWithContext::new(screen_tx));
@@ -2068,7 +2079,7 @@ fn remote_agent_hooks_queue_state_and_event_together() {
                 panic!("expected a queued agent report");
             };
             assert!(received_at <= accepted_at && accepted_at <= Instant::now());
-            yinz_runtime::agent::report::validate_report(&report).unwrap();
+            yinz_agent_runtime::report::validate_report(&report).unwrap();
             assert_eq!(report.pane_id, PaneId::Terminal(TerminalId::new(7)));
             assert_eq!(report.kind, kind);
             assert_eq!(report.process_id, ProcessId::new(std::process::id()));
@@ -6047,7 +6058,11 @@ fn migration_preparation_reports_pending_spawn_without_blocking_completion() {
 
 /// Write a real scrollback dump, as the tab does before asking for an editor.
 fn write_scrollback_dump() -> PathBuf {
-    let path = yinz_bus::scrollback_dump::new_scrollback_dump_path();
+    let path = yinz_bus::scrollback_dump::new_scrollback_dump_path(
+        yinz_runtime::RuntimePaths::from_process()
+            .unwrap()
+            .tmp_dir(),
+    );
     yinz_bus::scrollback_dump::write_private_file(&path, b"scrollback").unwrap();
     path
 }

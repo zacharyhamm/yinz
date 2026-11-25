@@ -175,7 +175,10 @@ fn one_shot_steel_image_reaches_host_without_a_recovery_redraw() {
         );
         let instance_id = || {
             let response = yinz_client::store_client::plugin_request(
-                &yinz.session_name().into(),
+                &yinz_client::session_target::SessionTarget::local(
+                    &yinz_integration_tests::test_env::paths(),
+                    &yinz.session_name().into(),
+                ),
                 yinz_types::cli::PluginRequest {
                     operation: yinz_types::cli::PluginOperation::Inspect,
                     target: Some(plugin.display().to_string()),

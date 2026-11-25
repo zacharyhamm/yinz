@@ -12,12 +12,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::{fs, thread};
-use yinz_runtime::consts::{
-    YINZ_CONFIG_DIR_ENV, YINZ_CONFIG_FILE_ENV, YINZ_PLUGIN_PERMISSIONS_CACHE, YINZ_PLUGIN_TMP_DIR,
-    YINZ_TMP_LOG_DIR,
-};
+use yinz_runtime::consts::{YINZ_CONFIG_DIR_ENV, YINZ_CONFIG_FILE_ENV};
 use yinz_runtime::errors::prelude::*;
-use yinz_runtime::home::default_config_dirs;
 use yinz_types::data::{Event, FileMetadata, PermissionType};
 
 /// The maximum number of bytes an `FsRead` will return, whatever the plugin asks for.
@@ -42,7 +38,7 @@ fn fs_roots(env: &PluginEnv) -> Vec<(&'static str, PathBuf)> {
         ("/host", env.plugin_cwd.clone()),
         ("/data", env.plugin_own_data_dir.clone()),
         ("/cache", env.plugin_own_cache_dir.clone()),
-        ("/tmp", YINZ_PLUGIN_TMP_DIR.to_path_buf()),
+        ("/tmp", env.paths.plugin_tmp_dir().to_path_buf()),
     ];
     if let Some(user_plugin_dir) = env.user_plugin_dir.as_ref() {
         roots.push((PLUGINS_FS_ROOT, user_plugin_dir.clone()));
@@ -228,8 +224,8 @@ pub(super) fn resolve_fs_path_with_permission(
     // The server log and `--debug` pane dumps are what `ReadPluginLog` guards with
     // `AuthorPlugins`. No root maps onto them, but `/host` or an absolute path can still reach.
     if !has_permission(env, PermissionType::AuthorPlugins) {
-        let log_dir =
-            resolve_fs_ancestors(&YINZ_TMP_LOG_DIR).unwrap_or_else(|_| YINZ_TMP_LOG_DIR.clone());
+        let log_dir = resolve_fs_ancestors(env.paths.log_dir())
+            .unwrap_or_else(|_| env.paths.log_dir().to_path_buf());
         if reaches_folder(&resolved.real, &log_dir, intent, resolution) {
             return Err(anyhow!(
                 "'{}' reaches the yinz log folder, which needs the 'AuthorPlugins' permission",
@@ -427,7 +423,13 @@ fn protected_host_folders(env: &PluginEnv) -> Vec<PathBuf> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
     session_config
-        .chain(default_config_dirs().into_iter().flatten())
+        .chain(
+            env.paths
+                .config()
+                .default_config_dirs()
+                .into_iter()
+                .flatten(),
+        )
         .chain(env.layout_dir.clone())
         .chain(Some(env.yinz_data_dir.clone()))
         .filter(|folder| !folder.as_os_str().is_empty())
@@ -492,7 +494,7 @@ struct ProtectedState {
 impl ProtectedState {
     fn gather(env: &PluginEnv) -> Self {
         let mut state = Self::default();
-        let cache = YINZ_PLUGIN_PERMISSIONS_CACHE.as_path();
+        let cache = env.paths.permissions_cache();
         // The cache is saved under a lock beside its real path, which a symlink can move, and
         // staged in a temporary file in its real folder before being renamed over it, so the
         // whole folder is protected, both as configured and where the cache really is.

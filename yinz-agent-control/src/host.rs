@@ -36,6 +36,10 @@ pub type RestoredObserverRegistration = (
 pub trait AgentHost {
     fn pane_info(&self, pane: PaneId) -> Option<PaneInfo>;
     fn session_name(&self) -> &str;
+    /// This installation's host id, carried from the session's runtime context.
+    fn host_id(&self) -> yinz_runtime::errors::prelude::Result<yinz_types::internal_ids::HostId>;
+    /// Where hook-report diagnostics go, or `None` to write none.
+    fn report_log(&self) -> Option<yinz_agent_runtime::report::ReportLog>;
     fn tab_for_pane(&self, pane: PaneId) -> Option<TabId>;
     fn terminal_cwd(&self, pane: PaneId) -> Option<String>;
     fn foreground_command(&self, id: TerminalId) -> Option<&[String]>;

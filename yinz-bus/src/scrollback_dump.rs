@@ -6,24 +6,24 @@
 
 use std::path::{Path, PathBuf};
 
-use yinz_runtime::consts::YINZ_TMP_DIR;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::input::command::RunCommand;
 
-/// The private folder that holds every scrollback dump.
-pub fn scrollback_dump_dir() -> PathBuf {
-    YINZ_TMP_DIR.join("scrollback-dumps")
+/// The private folder that holds every scrollback dump, under the session's tmp dir
+/// (`RuntimePaths::tmp_dir`). Every function here takes that dir.
+pub fn scrollback_dump_dir(tmp_dir: &Path) -> PathBuf {
+    tmp_dir.join("scrollback-dumps")
 }
 
 /// A fresh, unique path for one dump inside [`scrollback_dump_dir`]. The folder itself is
 /// secured when the dump is written.
-pub fn new_scrollback_dump_path() -> PathBuf {
-    scrollback_dump_dir().join(format!("{}.dump", uuid::Uuid::new_v4()))
+pub fn new_scrollback_dump_path(tmp_dir: &Path) -> PathBuf {
+    scrollback_dump_dir(tmp_dir).join(format!("{}.dump", uuid::Uuid::new_v4()))
 }
 
 /// Whether `path` names a dump this module handed out, and so one Yinz may delete.
-pub fn is_scrollback_dump(path: &Path) -> bool {
-    path.parent() == Some(scrollback_dump_dir().as_path())
+pub fn is_scrollback_dump(tmp_dir: &Path, path: &Path) -> bool {
+    path.parent() == Some(scrollback_dump_dir(tmp_dir).as_path())
         && path
             .extension()
             .is_some_and(|extension| extension == "dump")
@@ -35,7 +35,7 @@ pub fn is_scrollback_dump(path: &Path) -> bool {
 /// `pty-host adopt`, so the session that ends up holding the pane learns from it that the dump
 /// is now its to delete. Most editors take the path as an argument of its own; Helix is passed
 /// `path:line` (see `build_command`), so a trailing `:<digits>` is also tried without it.
-pub fn scrollback_dump_in_command(command: &RunCommand) -> Option<PathBuf> {
+pub fn scrollback_dump_in_command(tmp_dir: &Path, command: &RunCommand) -> Option<PathBuf> {
     command.args.iter().find_map(|arg| {
         let without_line = arg
             .rsplit_once(':')
@@ -45,7 +45,7 @@ pub fn scrollback_dump_in_command(command: &RunCommand) -> Option<PathBuf> {
             .into_iter()
             .flatten()
             .map(Path::new)
-            .find(|path| is_scrollback_dump(path))
+            .find(|path| is_scrollback_dump(tmp_dir, path))
             .map(Path::to_path_buf)
     })
 }
@@ -73,8 +73,8 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
 
 /// Delete a dump. A path outside [`scrollback_dump_dir`] is left alone, and a dump that is
 /// already gone (or that a test backend never wrote) is not an error.
-pub fn remove_scrollback_dump(path: &Path) -> Result<()> {
-    if !is_scrollback_dump(path) {
+pub fn remove_scrollback_dump(tmp_dir: &Path, path: &Path) -> Result<()> {
+    if !is_scrollback_dump(tmp_dir, path) {
         log::warn!(
             "refusing to delete {}: not a scrollback dump",
             path.display()

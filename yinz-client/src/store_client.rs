@@ -70,7 +70,7 @@ impl std::error::Error for PluginRequestRejected {}
 
 /// Plugin lifecycle commands run on the machine hosting the session, so this is always local.
 pub fn plugin_request(
-    session: &SessionName,
+    session: &impl SessionEndpoint,
     request: yinz_types::cli::PluginRequest,
 ) -> Result<yinz_types::cli::PluginResponse> {
     let request_id = uuid::Uuid::new_v4().to_string();

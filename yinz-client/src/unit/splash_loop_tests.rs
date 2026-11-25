@@ -244,6 +244,7 @@ fn run_with_saver(
         recovery: &mut None,
         send_client_instructions: None,
         sessions: &mut crate::session_switch::Sessions::new(
+            crate::test_support::test_paths(),
             None,
             "test".into(),
             &Default::default(),

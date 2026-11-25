@@ -107,6 +107,7 @@ async fn reconnect_recovery_delivers_only_proven_current_outcomes() {
                 "YINZ_TEST_RECOVERY_REPORT".into(),
                 output.to_str().unwrap().into(),
             )]),
+            &crate::tests::test_agent(),
         )
         .unwrap();
         registration.reporter = Some(reporter.clone());

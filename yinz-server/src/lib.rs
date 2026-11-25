@@ -139,22 +139,19 @@ use yinz_runtime::channels::ChannelWithContext;
 use yinz_runtime::channels::{SenderWithContext, Shutdown};
 use yinz_runtime::errors::prelude::*;
 use yinz_runtime::errors::FatalError;
-use yinz_runtime::home::get_default_data_dir;
-use yinz_runtime::home::layout_dir_or_default;
-use yinz_runtime::home::user_plugin_dir_or_default;
+use yinz_runtime::{RuntimeContext, RuntimePaths};
 use yinz_screen::screen_thread_main;
 use yinz_types::diagnostics::ContextType;
 use yinz_types::style::Style;
 use {
     yinz_config::config::Config, yinz_ipc::ipc::ClientAttributes, yinz_ipc::ipc::ExitReason,
     yinz_ipc::ipc::ServerToClientMsg, yinz_runtime::consts::DEFAULT_SCROLL_BUFFER_SIZE,
-    yinz_types::data::InputMode,
-    yinz_types::input::actions::Action, yinz_types::input::command::RunCommand,
-    yinz_types::input::command::TerminalAction, yinz_types::input::keybinds::Keybinds,
-    yinz_types::input::layout::FloatingPaneLayout, yinz_types::input::layout::Layout,
-    yinz_types::input::layout::PluginAlias, yinz_types::input::layout::Run,
-    yinz_types::input::layout::RunPluginOrAlias, yinz_types::input::options::Options,
-    yinz_types::input::plugins::PluginAliases,
+    yinz_types::data::InputMode, yinz_types::input::actions::Action,
+    yinz_types::input::command::RunCommand, yinz_types::input::command::TerminalAction,
+    yinz_types::input::keybinds::Keybinds, yinz_types::input::layout::FloatingPaneLayout,
+    yinz_types::input::layout::Layout, yinz_types::input::layout::PluginAlias,
+    yinz_types::input::layout::Run, yinz_types::input::layout::RunPluginOrAlias,
+    yinz_types::input::options::Options, yinz_types::input::plugins::PluginAliases,
 };
 
 pub use yinz_types::internal_ids::{ClientId, PluginId, TerminalId};
@@ -1264,6 +1261,7 @@ impl SessionState {
 pub use yinz_screen::RestoredAgentObserver;
 
 pub fn start_server(
+    paths: Arc<RuntimePaths>,
     observer: Option<RestoredAgentObserver>,
     os_input: Box<dyn ServerOsApi>,
     socket_path: PathBuf,
@@ -1281,11 +1279,14 @@ pub fn start_server(
     })
     .context("daemonize the server process")?;
 
-    start_server_impl(observer, os_input, socket_path, true);
+    start_server_impl(paths, observer, os_input, socket_path, true);
     Ok(())
 }
 
+/// `paths` are the process's resolved paths; the session's data dir and host id are layered
+/// over them when its first client connects.
 pub fn start_server_impl(
+    paths: Arc<RuntimePaths>,
     observer: Option<RestoredAgentObserver>,
     mut os_input: Box<dyn ServerOsApi>,
     socket_path: PathBuf,
@@ -1330,9 +1331,11 @@ pub fn start_server_impl(
             return;
         },
     };
-    let session_checkpoint = Arc::new(background_jobs::SessionCheckpointWriter::default());
+    let session_checkpoint = Arc::new(background_jobs::SessionCheckpointWriter::new(
+        paths.session_info_dir().to_path_buf(),
+    ));
     let recovery_run = yinz_runtime::session_recovery::begin(
-        &yinz_runtime::consts::session_info_folder_for_session(&session_identity.current()),
+        &paths.session_info_folder(&session_identity.current()),
     )
     .to_log()
     .ok();
@@ -1366,7 +1369,7 @@ pub fn start_server_impl(
         HashMap::new();
 
     if install_panic_hook {
-        install_server_panic_hook(to_panic.clone());
+        install_server_panic_hook(to_panic.clone(), paths.log_file().to_path_buf());
     }
 
     let listener_thread = thread::Builder::new()
@@ -1705,12 +1708,13 @@ pub fn start_server_impl(
                                 &mut config,
                                 cli_assets.update_themes.as_deref(),
                                 &cli_assets,
+                                paths.config(),
                             )
                             .context("restore replacement themes")?;
                             let layout = update::replacement_layout(&cli_assets)?;
                             return Ok((config, layout));
                         }
-                        yinz_config::cli_assets::load_config_and_layout(&cli_assets)
+                        yinz_config::cli_assets::load_config_and_layout(&cli_assets, paths.config())
                     }) {
                         Ok(config_and_layout) => config_and_layout,
                         Err(error) => {
@@ -1765,6 +1769,7 @@ pub fn start_server_impl(
                     info!("FirstClientConnected: client={client_id} initializing session");
                     startup_stage("server.init_session", || {
                         init_session(
+                            paths.clone(),
                             observer.clone(),
                             &mut starting_session,
                             os_input.clone(),
@@ -2800,14 +2805,17 @@ pub fn start_server_impl(
                         log::error!("Cannot attach to same session");
                     } else {
                         let layout_dir = with_session(&session_data, |session| {
-                            layout_dir_or_default(
-                                session
-                                    .session_configuration
-                                    .get_client_configuration(&client_id)
-                                    .options
-                                    .layout_dir,
-                                session.config_dir.clone(),
-                            )
+                            let configured = session
+                                .session_configuration
+                                .get_client_configuration(&client_id)
+                                .options
+                                .layout_dir;
+                            session.senders.context().ok().and_then(|context| {
+                                context
+                                    .paths
+                                    .config()
+                                    .layout_dir_or_default(configured, session.config_dir.clone())
+                            })
                         })?
                         .flatten();
                         if let Some(layout_dir) = layout_dir {
@@ -3246,9 +3254,12 @@ fn session_start_cwd(client_cwd: Option<&Path>, options: &Options) -> Option<Pat
         .or_else(|| options.default_cwd.clone())
 }
 
-fn install_server_panic_hook(to_panic: SenderWithContext<ServerInstruction>) {
+fn install_server_panic_hook(
+    to_panic: SenderWithContext<ServerInstruction>,
+    log_file: std::path::PathBuf,
+) {
     std::panic::set_hook(Box::new(move |info| {
-        yinz_runtime::errors::handle_panic(info, Some(&to_panic));
+        yinz_runtime::errors::handle_panic(info, Some(&to_panic), &log_file);
     }));
 }
 
@@ -3331,6 +3342,7 @@ fn take_session_for_shutdown(
 }
 
 fn init_session(
+    paths: Arc<RuntimePaths>,
     observer: Option<RestoredAgentObserver>,
     starting_session: &mut Option<SessionMetaData>,
     os_input: Box<dyn ServerOsApi>,
@@ -3379,7 +3391,9 @@ fn init_session(
     let startup_started = std::time::Instant::now();
     log::info!("startup: host identity initialization starting");
     // Determine and initialize the data directory
-    let data_dir = cli_assets.data_dir.unwrap_or_else(get_default_data_dir);
+    let data_dir = cli_assets
+        .data_dir
+        .unwrap_or_else(|| paths.data_dir().to_path_buf());
     // Panes run in their own working directories, so a relative `--data-dir` is resolved
     // here, against the server's. No pane exists yet, as for `set_pty_host_enabled` below.
     os_input.set_session_data_dir(
@@ -3391,9 +3405,15 @@ fn init_session(
     // Before anything can write to the plugin data store: this is the one place that holds both
     // the data dir and the options the id is resolved from, and every later reader takes what is
     // cached here. See `yinz_runtime::host_identity`.
-    startup_stage("server.host_identity", || {
-        yinz_runtime::host_identity::init_host_id(&data_dir, config.options.host_id.as_ref())
+    // The session's one runtime context: its paths with the session data dir, and the host id
+    // resolved once from them and the configured id. Every bus and the server OS carry it.
+    let context = startup_stage("server.host_identity", || {
+        Arc::new(RuntimeContext::open(
+            Arc::new(paths.as_ref().clone().with_data_dir(data_dir.clone())),
+            config.options.host_id.as_ref(),
+        ))
     });
+    os_input.set_runtime_context(context.clone());
     log::info!(
         "startup: host identity initialized at {:?}",
         startup_started.elapsed()
@@ -3433,7 +3453,7 @@ fn init_session(
     let default_keybinds = config.keybinds.clone();
 
     let launches = Arc::new(yinz_bus::agent_launch::LaunchRuntime {
-        host_id: yinz_runtime::host_identity::host_id(),
+        host_id: context.host_id.clone(),
         ..Default::default()
     });
     let web_configuration = web::configure(&config, &data_dir)
@@ -3467,6 +3487,7 @@ fn init_session(
             to_server: Some(to_server.clone()),
             session_checkpoint: session_checkpoint.clone(),
             session_ownership: Some(Arc::downgrade(&ownership)),
+            context: Some(context.clone()),
             should_silently_fail: false,
         },
         default_shell: default_shell.clone(),
@@ -3507,6 +3528,9 @@ fn init_session(
         bus.senders.session = session_identity.clone();
         bus.senders.session_update_quiesced = session_update_quiesced.clone();
         bus.senders.session_checkpoint = session_checkpoint.clone();
+        bus.senders.context = Some(context.clone());
+        #[cfg(test)]
+        session_context_tests::record_worker_bus("pty", &bus.senders);
         let pty = Pty::new(
             bus,
             cli_assets.is_debug,
@@ -3541,6 +3565,9 @@ fn init_session(
         screen_bus.senders.session_update_quiesced = session_update_quiesced.clone();
         screen_bus.senders.agent_reports_sealed = agent_reports_sealed.clone();
         screen_bus.senders.session_checkpoint = session_checkpoint.clone();
+        screen_bus.senders.context = Some(context.clone());
+        #[cfg(test)]
+        session_context_tests::record_worker_bus("screen", &screen_bus.senders);
         screen_bus.senders.session_ownership = Some(Arc::downgrade(&ownership));
         let max_panes = cli_assets.max_panes;
 
@@ -3594,7 +3621,7 @@ fn init_session(
         .default_layout
         .as_ref()
         .map(|layout| layout.display().to_string());
-    let layout_dir = layout_dir_or_default(
+    let layout_dir = context.paths.config().layout_dir_or_default(
         config_options.layout_dir.clone(),
         cli_assets.config_dir.clone(),
     );
@@ -3619,6 +3646,9 @@ fn init_session(
             None,
         );
         plugin_bus.senders.launches = launches.clone();
+        plugin_bus.senders.context = Some(context.clone());
+        #[cfg(test)]
+        session_context_tests::record_worker_bus("plugins", &plugin_bus.senders);
         plugin_bus.senders.session = session_identity.clone();
         plugin_bus.senders.session_update_quiesced = session_update_quiesced.clone();
         let plugin_session = plugins::ServerSession::Shared(session_identity.clone());
@@ -3630,7 +3660,7 @@ fn init_session(
         // The session's *active* config dir, not whichever conventional one happens to exist:
         // a session started with `--config-dir` must load plugins from the folder
         // `yinz setup --check` names for it.
-        let user_plugin_dir = user_plugin_dir_or_default(
+        let user_plugin_dir = context.paths.config().user_plugin_dir_or_default(
             config_options.user_plugin_dir.clone(),
             cli_assets.config_dir.clone(),
         );
@@ -3700,6 +3730,9 @@ fn init_session(
             Some(os_input.clone()),
         );
         pty_writer_bus.senders.session_update_quiesced = session_update_quiesced.clone();
+        pty_writer_bus.senders.context = Some(context.clone());
+        #[cfg(test)]
+        session_context_tests::record_worker_bus("pty_writer", &pty_writer_bus.senders);
         || pty_writer_main(pty_writer_bus).fatal()
     })?);
 
@@ -3723,6 +3756,9 @@ fn init_session(
         background_jobs_bus.senders.session = session_identity.clone();
         background_jobs_bus.senders.session_update_quiesced = session_update_quiesced.clone();
         background_jobs_bus.senders.session_checkpoint = session_checkpoint.clone();
+        background_jobs_bus.senders.context = Some(context.clone());
+        #[cfg(test)]
+        session_context_tests::record_worker_bus("background_jobs", &background_jobs_bus.senders);
         move || {
             background_jobs_main(
                 background_jobs_bus,
@@ -3748,6 +3784,7 @@ fn init_session(
             report_changes_in_config_file(
                 config_file_path,
                 cli_assets.config_dir.as_deref(),
+                context.paths.config().clone(),
                 to_server.clone(),
             )
         });
@@ -3813,6 +3850,9 @@ mod capturing_os;
 mod first_run_config_tests;
 
 #[cfg(test)]
+#[path = "unit/session_context_tests.rs"]
+mod session_context_tests;
+#[cfg(test)]
 #[path = "unit/session_shutdown_tests.rs"]
 mod session_shutdown_tests;
 
@@ -3835,3 +3875,18 @@ mod session_request_tests;
 #[cfg(test)]
 #[path = "unit/ansi_publication.rs"]
 mod ansi_publication;
+
+/// The runtime context server test senders carry: paths under one scratch root for the test
+/// process, so no test reads the developer's own config dirs, and a fixed host id.
+#[cfg(test)]
+pub(crate) fn test_context() -> Arc<RuntimeContext> {
+    static ROOT: std::sync::LazyLock<tempfile::TempDir> =
+        std::sync::LazyLock::new(|| tempfile::tempdir().expect("create test path root"));
+    Arc::new(RuntimeContext::new(
+        Arc::new(
+            RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(ROOT.path()))
+                .expect("resolve test paths"),
+        ),
+        yinz_types::internal_ids::HostId::new("test-host"),
+    ))
+}

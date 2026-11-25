@@ -11,7 +11,6 @@ use yinz_config::screen_config::ScreenConfig;
 use yinz_runtime::channels;
 use yinz_runtime::channels::SenderWithContext;
 use yinz_runtime::errors::prelude::*;
-use yinz_runtime::home::{layout_dir_or_default, user_plugin_dir_or_default};
 use yinz_types::diagnostics::ErrorContext;
 use yinz_types::input::command::{RunCommand, TerminalAction};
 use yinz_types::input::options::Options;
@@ -111,12 +110,23 @@ pub struct ThreadSenders {
     // Detached tasks holding senders must not extend the server's session claim.
     pub session_ownership: Option<std::sync::Weak<yinz_ipc::session_ownership::SessionOwnership>>,
     pub session_checkpoint: std::sync::Arc<crate::background_jobs::SessionCheckpointWriter>,
+    /// The session's paths and host identity. Read it through [`ThreadSenders::context`]: a
+    /// default `ThreadSenders` has none, and a reader then fails rather than falling back to
+    /// some other installation's paths or id.
+    pub context: Option<std::sync::Arc<yinz_runtime::RuntimeContext>>,
     // this is a convenience for the unit tests
     // it's not advisable to set it to true in production code
     pub should_silently_fail: bool,
 }
 
 impl ThreadSenders {
+    /// The session's runtime context, or an error when these senders carry none.
+    pub fn context(&self) -> Result<&std::sync::Arc<yinz_runtime::RuntimeContext>> {
+        self.context
+            .as_ref()
+            .ok_or_else(|| anyhow!("thread senders carry no session runtime context"))
+    }
+
     pub fn send_to_screen(&self, instruction: ScreenInstruction) -> Result<()> {
         if self.should_silently_fail {
             let _ = self
@@ -295,10 +305,17 @@ impl ThreadSenders {
             .first()
             .map(|(client, config)| (*client, config.background_plugins.clone()));
         let mut new_plugin_config = None;
+        // Without a context nothing is discovered: only explicit directories are re-derived.
+        let search = self
+            .context()
+            .map(|context| context.paths.config().clone())
+            .context("re-deriving configured directories")
+            .to_log()
+            .unwrap_or_default();
         for (client_id, new_config) in config_changes {
             new_plugin_config.get_or_insert_with(|| new_config.plugins.clone());
             let default_shell = default_shell_action(&new_config.options);
-            let layout_dir = layout_dir_or_default(
+            let layout_dir = search.layout_dir_or_default(
                 new_config.options.layout_dir.clone(),
                 config_dir.map(Path::to_path_buf),
             );
@@ -322,7 +339,7 @@ impl ThreadSenders {
                 // this verbatim, so a config that does not name the option explicitly would
                 // otherwise wipe the folder derived at session start. The server's cwd has
                 // not moved since then, so a relative folder resolves to the same place.
-                user_plugin_dir: user_plugin_dir_or_default(
+                user_plugin_dir: search.user_plugin_dir_or_default(
                     new_config.options.user_plugin_dir,
                     config_dir.map(Path::to_path_buf),
                 ),
@@ -446,6 +463,7 @@ impl<T> Bus<T> {
                 to_pty_writer: to_pty_writer.cloned(),
                 to_background_jobs: to_background_jobs.cloned(),
                 session_checkpoint: Default::default(),
+                context: None,
                 session_ownership: None,
                 should_silently_fail: false,
             },
@@ -475,6 +493,7 @@ impl<T> Bus<T> {
                 to_pty_writer: None,
                 to_background_jobs: None,
                 session_checkpoint: Default::default(),
+                context: None,
                 session_ownership: None,
                 should_silently_fail: true,
             },

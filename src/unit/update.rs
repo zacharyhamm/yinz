@@ -157,6 +157,7 @@ fn update_fetch_failures_and_current_versions_do_not_install() {
     let original = fs::read(&binary).unwrap();
     let data = temp.path().join("data");
     let error = run_with(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
         Some(&data),
         &binary,
         "test",
@@ -166,6 +167,7 @@ fn update_fetch_failures_and_current_versions_do_not_install() {
     .unwrap_err();
     assert!(error.to_string().contains("403"));
     run_with(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
         Some(&data),
         &binary,
         "test",
@@ -180,6 +182,7 @@ fn update_fetch_failures_and_current_versions_do_not_install() {
     )
     .unwrap();
     assert!(run_with(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
         Some(&data),
         &binary,
         "test",
@@ -223,7 +226,7 @@ fn update_fixture_release_installs_after_verification() {
         let binary = temp.path().join("installed");
         yinz_test_support::write_warm_script(&binary, "#!/bin/sh\necho 'yinz 0.0.1'\n");
         let data = temp.path().join("data");
-        run_with(Some(&data), &binary, "test", channel, |url, output| {
+        run_with(&yinz_runtime::RuntimePaths::from_process().unwrap(), Some(&data), &binary, "test", channel, |url, output| {
         let metadata = serde_json::json!({"tag_name":format!("v{selected}"),"assets":[{"name":"yinz-test.tar.gz","browser_download_url":"archive"},{"name":"SHA256SUMS","browser_download_url":"sums"}]});
         let content = match url {
             RELEASE_URL => serde_json::to_vec(&metadata).unwrap(),
@@ -433,6 +436,7 @@ fn standalone_update_recovers_before_the_up_to_date_return() {
         let (binary_root, data_root) = transaction.backup_roots_for_test();
         drop(transaction);
         run_with(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
             Some(&installation.data),
             &installation.binary,
             "test",
@@ -478,6 +482,7 @@ fn standalone_update_compares_the_generation_restored_by_recovery() {
     // The running updater's version and the published executable would both skip this
     // release. Recovery restores 0.0.0, so preparation must be attempted instead.
     let error = run_with(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
         Some(&installation.data),
         &installation.binary,
         "test",
@@ -596,6 +601,7 @@ fn prerelease_installation_rechecks_downgrades_under_lock() {
     );
     let original = fs::read(&installation.binary).unwrap();
     let error = install_with_target(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
         &installation.source,
         &installation.binary,
         &installation.data,

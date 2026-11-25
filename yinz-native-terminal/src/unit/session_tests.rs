@@ -203,7 +203,10 @@ fn explicit_names_are_validated_for_initial_launch_and_reconnect() {
 }
 
 fn checkpoint_fixture(layout: Option<&str>) -> (tempfile::TempDir, TerminalArgs, CliArgs) {
-    let cache = &*yinz_runtime::consts::YINZ_SESSION_INFO_CACHE_DIR;
+    let cache = &yinz_runtime::RuntimePaths::from_process()
+        .unwrap()
+        .session_info_dir()
+        .to_path_buf();
     std::fs::create_dir_all(cache).unwrap();
     let directory = tempfile::Builder::new()
         .prefix("native-checkpoint-")
@@ -255,9 +258,15 @@ fn dead_named_sessions_prepare_a_resurrection_handshake_before_spawning() {
                 args.session_name = None;
                 opts.session = Some(name.to_string());
             }
-            let prepared =
-                prepare_connection(&args, &opts, SIZE, (source == 2).then_some(&target), &[])
-                    .unwrap();
+            let prepared = prepare_connection(
+                &crate::testing::paths(),
+                &args,
+                &opts,
+                SIZE,
+                (source == 2).then_some(&target),
+                &[],
+            )
+            .unwrap();
             assert_eq!(prepared.name, name.as_str());
             assert!(prepared.new);
             let ClientToServerMsg::FirstClientConnected { cli_assets } = prepared.opening else {
@@ -266,7 +275,9 @@ fn dead_named_sessions_prepare_a_resurrection_handshake_before_spawning() {
             assert_eq!(
                 cli_assets.layout,
                 Some(LayoutInfo::File(
-                    yinz_runtime::consts::session_layout_cache_file_name(&name)
+                    yinz_runtime::RuntimePaths::from_process()
+                        .unwrap()
+                        .session_layout_cache_file(&name)
                         .display()
                         .to_string(),
                     Default::default(),
@@ -275,7 +286,11 @@ fn dead_named_sessions_prepare_a_resurrection_handshake_before_spawning() {
             assert!(!cli_assets.force_run_layout_commands);
             assert!(!cli_assets.checked_native_layout);
             // The logical path must resolve the published checkpoint, not a flat layout file.
-            let (_, layout) = yinz_config::cli_assets::load_config_and_layout(&cli_assets).unwrap();
+            let (_, layout) = yinz_config::cli_assets::load_config_and_layout(
+                &cli_assets,
+                &yinz_runtime::ConfigSearch::empty(),
+            )
+            .unwrap();
             assert!(format!("{layout:?}").contains("hold_on_start: true"));
         }
     }
@@ -284,14 +299,15 @@ fn dead_named_sessions_prepare_a_resurrection_handshake_before_spawning() {
 #[test]
 fn missing_checkpoints_keep_normal_new_session_behavior() {
     let (_directory, mut args, mut opts) = checkpoint_fixture(None);
-    let error = prepare_connection(&args, &opts, SIZE, None, &[])
+    let error = prepare_connection(&crate::testing::paths(), &args, &opts, SIZE, None, &[])
         .err()
         .unwrap();
     assert!(error.to_string().contains("use --create"));
     args.create = true;
     for supplied in [None, Some(SUPPLIED_LAYOUT)] {
         opts.layout_string = supplied.map(str::to_owned);
-        let prepared = prepare_connection(&args, &opts, SIZE, None, &[]).unwrap();
+        let prepared =
+            prepare_connection(&crate::testing::paths(), &args, &opts, SIZE, None, &[]).unwrap();
         assert!(prepared.new);
         let ClientToServerMsg::FirstClientConnected { cli_assets } = prepared.opening else {
             panic!("expected new-session handshake");
@@ -311,7 +327,7 @@ fn missing_checkpoints_keep_normal_new_session_behavior() {
 fn invalid_checkpoints_fail_preparation_even_with_a_supplied_layout() {
     let (_directory, args, mut opts) = checkpoint_fixture(Some("layout { invalid"));
     opts.layout_string = Some(SUPPLIED_LAYOUT.into());
-    let error = prepare_connection(&args, &opts, SIZE, None, &[])
+    let error = prepare_connection(&crate::testing::paths(), &args, &opts, SIZE, None, &[])
         .err()
         .unwrap();
     let error = format!("{error:#}");
@@ -327,7 +343,7 @@ fn invalid_checkpoints_fail_preparation_even_with_a_supplied_layout() {
 fn broken_checkpoint_pointers_fail_preparation() {
     let (directory, args, opts) = checkpoint_fixture(None);
     std::os::unix::fs::symlink(".checkpoint-missing", directory.path().join("current")).unwrap();
-    let error = prepare_connection(&args, &opts, SIZE, None, &[])
+    let error = prepare_connection(&crate::testing::paths(), &args, &opts, SIZE, None, &[])
         .err()
         .unwrap();
     assert!(format!("{error:#}").contains("current pointer but no lock file"));
@@ -346,8 +362,15 @@ fn running_sessions_attach_without_reading_the_checkpoint_and_keep_focus() {
         layout: Some(LayoutInfo::Stringified(SUPPLIED_LAYOUT.into())),
         ..Default::default()
     };
-    let prepared =
-        prepare_connection(&args, &opts, SIZE, Some(&target), &sessions(&[name])).unwrap();
+    let prepared = prepare_connection(
+        &crate::testing::paths(),
+        &args,
+        &opts,
+        SIZE,
+        Some(&target),
+        &sessions(&[name]),
+    )
+    .unwrap();
     assert!(!prepared.new);
     let ClientToServerMsg::AttachClient {
         cli_assets,
@@ -371,7 +394,15 @@ fn unnamed_switches_start_fresh_and_ignore_startup_names_layouts_and_checkpoints
         layout: Some(LayoutInfo::Stringified(SUPPLIED_LAYOUT.into())),
         ..Default::default()
     };
-    let prepared = prepare_connection(&args, &opts, SIZE, Some(&target), &[]).unwrap();
+    let prepared = prepare_connection(
+        &crate::testing::paths(),
+        &args,
+        &opts,
+        SIZE,
+        Some(&target),
+        &[],
+    )
+    .unwrap();
     assert!(prepared.new);
     assert_ne!(Some(prepared.name), args.session_name);
     let ClientToServerMsg::FirstClientConnected { cli_assets } = prepared.opening else {
@@ -449,7 +480,15 @@ fn underline_metrics_native_connection_prepares_with_unused_switch_swap() {
             (None, "startup", &startup_layout),
             (Some(&target), "target", &target_layout),
         ] {
-            let prepared = prepare_connection(&args, &opts, SIZE, switch, &sessions).unwrap();
+            let prepared = prepare_connection(
+                &crate::testing::paths(),
+                &args,
+                &opts,
+                SIZE,
+                switch,
+                &sessions,
+            )
+            .unwrap();
             assert_eq!(prepared.name, name);
             assert!(!prepared.new);
             let ClientToServerMsg::AttachClient {
@@ -519,7 +558,9 @@ fn underline_metrics_native_connection_refuses_unusable_selected_layout_inputs()
         ..Default::default()
     };
     let sessions = sessions(&["selected"]);
-    let prepare = |opts: &CliArgs| prepare_connection(&args, opts, SIZE, None, &sessions);
+    let prepare = |opts: &CliArgs| {
+        prepare_connection(&crate::testing::paths(), &args, opts, SIZE, None, &sessions)
+    };
     let assert_refused = |opts: &CliArgs, path: &Path| {
         let Err(error) = prepare(opts) else {
             panic!("expected preparation to refuse {}", path.display());
@@ -588,7 +629,8 @@ fn checked_native_preparation_and_server_loader_agree_on_bare_default() {
         layout,
         ..Default::default()
     };
-    let prepare = |opts: &CliArgs| prepare_connection(&args, opts, SIZE, None, &[]);
+    let prepare =
+        |opts: &CliArgs| prepare_connection(&crate::testing::paths(), &args, opts, SIZE, None, &[]);
     let check = |layout, expected_file: Option<(&Path, &str, i32)>| {
         let ClientToServerMsg::FirstClientConnected { cli_assets } =
             prepare(&opts(layout)).unwrap().opening
@@ -597,8 +639,11 @@ fn checked_native_preparation_and_server_loader_agree_on_bare_default() {
         };
         assert!(cli_assets.checked_native_layout);
         assert!(cli_assets.retains_source_on_switch);
-        let (config, layout) =
-            yinz_config::cli_assets::load_config_and_layout(&cli_assets).unwrap();
+        let (config, layout) = yinz_config::cli_assets::load_config_and_layout(
+            &cli_assets,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
         let options = cli_assets.configuration_options.unwrap();
         if let Some((expected_path, tab, thickness)) = expected_file {
             let Some(LayoutInfo::File(path, metadata)) = cli_assets.layout else {

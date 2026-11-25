@@ -12,21 +12,30 @@ use std::{
 };
 
 /// Check a source file in the supervised compilation worker.
-pub fn check_plugin(path: &Path) -> anyhow::Result<()> {
-    check_plugin_report(path).map(|_| ())
+///
+/// `cache_dir` (`RuntimePaths::cache_dir`) holds the scratch copy checked when the file's
+/// folder does not exist yet; every function here that checks a source takes it.
+pub fn check_plugin(path: &Path, cache_dir: &Path) -> anyhow::Result<()> {
+    check_plugin_report(path, cache_dir).map(|_| ())
 }
 
 /// Return diagnostics, warnings, inferred permissions and an outline for a source file.
 pub fn check_plugin_report(
     path: &Path,
+    cache_dir: &Path,
 ) -> anyhow::Result<yinz_types::authoring::PluginCheckReport> {
     let _source_generation = yinz_runtime::builtin_generation::source_read_guard(path)?;
     if !is_script_plugin(path) {
         anyhow::bail!(
             "{}",
-            check_source(path, "", yinz_types::authoring::PluginCheckMode::Syntax)
-                .diagnostics
-                .join("\n")
+            check_source(
+                path,
+                "",
+                yinz_types::authoring::PluginCheckMode::Syntax,
+                cache_dir,
+            )
+            .diagnostics
+            .join("\n")
         );
     }
     let source = crate::limits::read_source(path)?;
@@ -34,6 +43,7 @@ pub fn check_plugin_report(
         path,
         &source,
         yinz_types::authoring::PluginCheckMode::Semantic,
+        cache_dir,
     );
     if !report.diagnostics.is_empty() {
         anyhow::bail!("{}", report.diagnostics.join("\n"));
@@ -46,6 +56,7 @@ pub fn check_source(
     path: &Path,
     source: &str,
     mode: yinz_types::authoring::PluginCheckMode,
+    cache_dir: &Path,
 ) -> yinz_types::authoring::PluginCheckReport {
     if !is_script_plugin(path) {
         return yinz_types::authoring::PluginCheckReport {
@@ -65,9 +76,7 @@ pub fn check_source(
         .unwrap_or(Path::new("."));
     if mode != yinz_types::authoring::PluginCheckMode::Syntax && !parent.exists() {
         let checked = (|| -> anyhow::Result<_> {
-            let scratch = yinz_runtime::owned_dir::OwnedDir::new(
-                &yinz_runtime::consts::YINZ_CACHE_DIR.join("authoring-tmp"),
-            )?;
+            let scratch = yinz_runtime::owned_dir::OwnedDir::new(&cache_dir.join("authoring-tmp"))?;
             let staged = scratch.path().join(
                 path.file_name()
                     .ok_or_else(|| anyhow::anyhow!("missing plugin filename"))?,
@@ -123,6 +132,7 @@ pub fn write(
     source: &str,
     overwrite: bool,
     check: bool,
+    cache_dir: &Path,
 ) -> anyhow::Result<Written> {
     let path = crate::authoring::resolve_plugin_file(dir, name).map_err(|e| anyhow::anyhow!(e))?;
     if source.trim().is_empty() {
@@ -134,6 +144,7 @@ pub fn write(
             &path,
             source,
             yinz_types::authoring::PluginCheckMode::Prepare,
+            cache_dir,
         );
         if !report.diagnostics.is_empty() {
             anyhow::bail!(
@@ -184,6 +195,7 @@ pub fn edit(
     dir: &Path,
     name: &str,
     edits: &[crate::authoring::edits::EditPair],
+    cache_dir: &Path,
 ) -> anyhow::Result<Written> {
     let path = crate::authoring::resolve_plugin_file(dir, name).map_err(anyhow::Error::msg)?;
     let original = crate::limits::read_source(&path)?;
@@ -193,6 +205,7 @@ pub fn edit(
         &path,
         &edited.source,
         yinz_types::authoring::PluginCheckMode::Prepare,
+        cache_dir,
     );
     anyhow::ensure!(
         report.diagnostics.is_empty(),
@@ -206,12 +219,12 @@ pub fn edit(
         crate::limits::read_source(&path)? == original,
         "plugin changed during checks; read it again before editing"
     );
-    write(dir, name, &source, true, false)
+    write(dir, name, &source, true, false, cache_dir)
 }
 
 /// Format only the named file. Read-only verification never creates backups. Returns the
 /// checker's warnings, such as a malformed pane declaration, which do not stop formatting.
-pub fn format_file(path: &Path, check: bool) -> anyhow::Result<Vec<String>> {
+pub fn format_file(path: &Path, check: bool, cache_dir: &Path) -> anyhow::Result<Vec<String>> {
     if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
         anyhow::bail!("refusing to format through a symlink");
     }
@@ -220,6 +233,7 @@ pub fn format_file(path: &Path, check: bool) -> anyhow::Result<Vec<String>> {
         path,
         &source,
         yinz_types::authoring::PluginCheckMode::Format,
+        cache_dir,
     );
     if !report.diagnostics.is_empty() {
         anyhow::bail!("{}", report.diagnostics.join("\n"));

@@ -15,7 +15,6 @@ use yinz_bus::pty::{ClientTabIndexOrPaneId, PtyInstruction, ReplacedPane};
 use yinz_bus::route::NotificationEnd;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_routing::{route_action, wait_for_action_completion};
-use yinz_runtime::consts::YINZ_PLUGIN_TMP_DIR;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::agent::AgentLaunchResources;
 use yinz_types::command::{CommandToRun, GitCheckout};
@@ -46,7 +45,7 @@ pub(super) fn translate_plugin_path(env: &PluginEnv, path: PathBuf) -> PathBuf {
     } else if let Ok(stripped) = path.strip_prefix("/cache") {
         env.plugin_own_cache_dir.join(stripped)
     } else if let Ok(stripped) = path.strip_prefix("/tmp") {
-        YINZ_PLUGIN_TMP_DIR.join(stripped)
+        env.paths.plugin_tmp_dir().join(stripped)
     } else if path.is_relative() {
         env.plugin_cwd.join(path)
     } else {
@@ -85,7 +84,9 @@ fn command_action_with_resolved_cwd(
     mut command_to_run: CommandToRun,
     context: BTreeMap<String, String>,
 ) -> Option<RunCommandAction> {
-    if let Err(error) = yinz_runtime::agent::pi::prepare_command(&mut command_to_run) {
+    if let Err(error) =
+        yinz_agent_runtime::pi::prepare_command(&mut command_to_run, &env.paths.agent_environment())
+    {
         log::error!("cannot prepare agent command: {error}");
         notify(env, error, None, None);
         return None;

@@ -45,7 +45,7 @@ fn reattaching_themes_restores_file_themes_lost_by_serialization() {
         config_dir: Some(dir.path().into()),
         ..Default::default()
     };
-    attach_themes(&mut running, &assets);
+    attach_themes(&mut running, &assets, &yinz_runtime::ConfigSearch::empty());
     assert_eq!(
         base(&running, "from-dir"),
         Some(theme(true, 1).palette.text_unselected.base)
@@ -61,7 +61,11 @@ fn reattaching_themes_restores_file_themes_lost_by_serialization() {
         None,
         "serialization drops file themes"
     );
-    attach_themes(&mut replacement, &assets);
+    attach_themes(
+        &mut replacement,
+        &assets,
+        &yinz_runtime::ConfigSearch::empty(),
+    );
     assert_eq!(replacement.themes, running.themes);
     assert_eq!(
         base(&replacement, "inline"),
@@ -96,7 +100,13 @@ fn carried_file_themes_restore_without_reading_the_theme_directory() {
     let text = running.to_string(false).unwrap();
 
     let mut replacement = Config::from_kdl(&text, None).unwrap();
-    restore_themes(&mut replacement, Some(&carried), &assets).unwrap();
+    restore_themes(
+        &mut replacement,
+        Some(&carried),
+        &assets,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(replacement.themes, running.themes);
     assert_eq!(replacement.to_string(false).unwrap(), text);
 
@@ -107,7 +117,13 @@ fn carried_file_themes_restore_without_reading_the_theme_directory() {
     let carried = file_themes_to_string(&without_file_themes);
     assert_eq!(carried, "");
     let mut replacement = Config::from_kdl(&text, None).unwrap();
-    restore_themes(&mut replacement, Some(&carried), &assets).unwrap();
+    restore_themes(
+        &mut replacement,
+        Some(&carried),
+        &assets,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
     assert_eq!(base(&replacement, "from-dir"), None);
 }
 
@@ -130,13 +146,16 @@ fn checked_native_first_client_uses_resolved_layout() {
         ..Default::default()
     };
     assert_eq!(
-        load_config_and_layout(&assets).unwrap().1,
+        load_config_and_layout(&assets, &yinz_runtime::ConfigSearch::empty())
+            .unwrap()
+            .1,
         crate::layout::default_layout_asset()
     );
     assets.layout = Some(LayoutInfo::Stringified(
         "layout { tab name=\"Inline\" { pane; }; }\nterminal { underline_thickness 4; }".into(),
     ));
-    let (config, layout) = load_config_and_layout(&assets).unwrap();
+    let (config, layout) =
+        load_config_and_layout(&assets, &yinz_runtime::ConfigSearch::empty()).unwrap();
     assert_eq!(layout.tabs()[0].0.as_deref(), Some("Inline"));
     assert_eq!(config.terminal.underline_thickness, Some(4));
 
@@ -155,10 +174,12 @@ fn checked_native_first_client_uses_resolved_layout() {
         None,
         Some(&requested),
         dir.path().into(),
+        &yinz_runtime::ConfigSearch::empty(),
     )
     .unwrap();
     assets.layout = identity;
-    let (_, layout) = load_config_and_layout(&assets).unwrap();
+    let (_, layout) =
+        load_config_and_layout(&assets, &yinz_runtime::ConfigSearch::empty()).unwrap();
     assert_eq!(layout.tabs()[0].0.as_deref(), Some("User layout"));
 }
 
@@ -181,6 +202,7 @@ fn checked_native_first_client_refuses_replaced_layout() {
         None,
         Some(&primary),
         dir.path().into(),
+        &yinz_runtime::ConfigSearch::empty(),
     )
     .unwrap();
     let mut assets = CliAssets {
@@ -189,11 +211,13 @@ fn checked_native_first_client_refuses_replaced_layout() {
         ..Default::default()
     };
     fs::remove_file(&primary).unwrap();
-    let error = load_config_and_layout(&assets).unwrap_err().to_string();
+    let error = load_config_and_layout(&assets, &yinz_runtime::ConfigSearch::empty())
+        .unwrap_err()
+        .to_string();
     assert!(error.contains(primary.to_str().unwrap()), "{error}");
     // The ordinary loader still permits the extension fallback.
     assets.checked_native_layout = false;
-    assert!(load_config_and_layout(&assets).is_ok());
+    assert!(load_config_and_layout(&assets, &yinz_runtime::ConfigSearch::empty()).is_ok());
 
     assets.checked_native_layout = true;
     let pipe = dir.path().join("pipe");
@@ -201,7 +225,9 @@ fn checked_native_first_client_refuses_replaced_layout() {
     assert_eq!(unsafe { libc::mkfifo(pipe_name.as_ptr(), 0o600) }, 0);
     symlink(&pipe, &primary).unwrap();
     let assert_refusal = |path: &std::path::Path| {
-        let error = load_config_and_layout(&assets).unwrap_err().to_string();
+        let error = load_config_and_layout(&assets, &yinz_runtime::ConfigSearch::empty())
+            .unwrap_err()
+            .to_string();
         assert!(error.contains(path.to_str().unwrap()), "{error}");
         assert!(error.contains("not a regular file"), "{error}");
     };
@@ -227,7 +253,8 @@ fn checked_native_first_client_refuses_replaced_layout() {
     .unwrap();
     fs::remove_file(&primary).unwrap();
     symlink(elsewhere.join("source.kdl"), &primary).unwrap();
-    let (_, layout) = load_config_and_layout(&assets).unwrap();
+    let (_, layout) =
+        load_config_and_layout(&assets, &yinz_runtime::ConfigSearch::empty()).unwrap();
     let tab = &layout.tabs()[0];
     assert_eq!(tab.0.as_deref(), Some("Symlink"));
     assert!(format!("{:?}", tab.1).contains("beside the symlink"));

@@ -26,8 +26,16 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn connect(session: &SessionName, caller: Option<TerminalId>) -> Result<Self> {
-        Self::connect_target(session, caller)
+    /// Connect to the local `session` under `paths`' socket dir.
+    pub fn connect(
+        paths: &yinz_runtime::RuntimePaths,
+        session: &SessionName,
+        caller: Option<TerminalId>,
+    ) -> Result<Self> {
+        Self::connect_target(
+            &crate::session_target::SessionTarget::local(paths, session),
+            caller,
+        )
     }
     pub fn connect_target(
         session: &impl crate::session_target::SessionEndpoint,

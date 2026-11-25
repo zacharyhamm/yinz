@@ -15,11 +15,7 @@ use std::{
 use yinz_ipc::ipc::{
     ClientToServerMsg, IpcReceiverWithContext, IpcRecv, IpcSenderWithContext, ServerToClientMsg,
 };
-use yinz_runtime::{
-    consts::{YINZ_CACHE_DIR, YINZ_SOCK_DIR},
-    errors::prelude::*,
-    termios::WireTermios,
-};
+use yinz_runtime::{errors::prelude::*, termios::WireTermios, RuntimePaths};
 use yinz_types::envs::EnvironmentVariables;
 use yinz_types::{diagnostics::ErrorContext, input::cli_assets::CliAssets, session_destination::*};
 
@@ -41,15 +37,15 @@ pub(crate) struct LocalConfig {
 }
 
 impl LocalConfig {
-    pub fn load(args: &yinz_cli::args::CliArgs) -> Result<Self> {
-        let (config, options) = yinz_cli::setup::Setup::config_without_layout(args)
+    pub fn load(args: &yinz_cli::args::CliArgs, paths: &RuntimePaths) -> Result<Self> {
+        let (config, options) = yinz_cli::setup::Setup::config_without_layout(args, paths)
             .map_err(|error| anyhow!("{error}"))
             .context("load local configuration without a session layout")?;
         Ok(Self { config, options })
     }
 
-    pub fn reload(&mut self, args: &yinz_cli::args::CliArgs) {
-        match Self::load(args) {
+    pub fn reload(&mut self, args: &yinz_cli::args::CliArgs, paths: &RuntimePaths) {
+        match Self::load(args, paths) {
             Ok(config) => *self = config,
             Err(error) => log::error!("Failed to reload local config: {error:#}"),
         }
@@ -107,6 +103,7 @@ impl Drop for Preparation {
 }
 
 pub(crate) struct Sessions<'a> {
+    paths: Arc<RuntimePaths>,
     machine: Destination,
     name: String,
     cli_args: &'a yinz_cli::args::CliArgs,
@@ -122,12 +119,14 @@ pub(crate) struct Sessions<'a> {
 }
 impl<'a> Sessions<'a> {
     pub fn new(
+        paths: Arc<RuntimePaths>,
         host: Option<String>,
         name: String,
         cli_args: &'a yinz_cli::args::CliArgs,
         local_config: &'a mut LocalConfig,
     ) -> Self {
         Self {
+            paths,
             machine: host.map(Destination::Remote).unwrap_or(Destination::Local),
             name,
             cli_args,
@@ -266,6 +265,11 @@ impl<'a> Sessions<'a> {
         }
     }
 
+    /// This client's resolved paths.
+    pub fn paths(&self) -> &Arc<RuntimePaths> {
+        &self.paths
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -275,10 +279,11 @@ impl<'a> Sessions<'a> {
     }
 
     fn hosts(&self) -> Vec<String> {
-        let mut hosts = yinz_runtime::remote_hosts::load(&YINZ_CACHE_DIR).unwrap_or_else(|error| {
-            log::warn!("read remembered SSH hosts: {error:#}");
-            Vec::new()
-        });
+        let mut hosts =
+            yinz_runtime::remote_hosts::load(self.paths.cache_dir()).unwrap_or_else(|error| {
+                log::warn!("read remembered SSH hosts: {error:#}");
+                Vec::new()
+            });
         if let Destination::Remote(host) = &self.machine {
             hosts.push(host.clone());
         }
@@ -298,13 +303,14 @@ impl<'a> Sessions<'a> {
             let mut hosts = self.hosts();
             hosts.insert(0, String::new());
             let env = self.local_config.config.env.clone();
+            let paths = self.paths.clone();
             self.inventory = Some((
                 id,
                 Discovery::start_with(hosts, move |host, cancelled| {
                     if !host.is_empty() {
                         return remote_sessions::discover(host, cancelled, &env);
                     }
-                    yinz_cli::sessions::collect_sessions(false)
+                    yinz_cli::sessions::collect_sessions(&paths, false)
                         .map_err(std::io::Error::from)
                         .context("scan client-local sessions")
                         .map(|rows| {
@@ -438,13 +444,14 @@ impl<'a> Sessions<'a> {
                     "Already attached to this session"
                 );
                 if machine == Destination::Local {
-                    check_local_parent(&target.name)?;
+                    check_local_parent(&self.paths, &target.name)?;
                 }
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let stop = cancelled.clone();
                 let mut assets = if machine == Destination::Local {
-                    self.local_config.reload(self.cli_args);
+                    self.local_config.reload(self.cli_args, &self.paths);
                     crate::startup::StartupContext::detached(
+                        &self.paths,
                         self.cli_args,
                         &self.local_config.options,
                         &self.local_config.config.env,
@@ -472,11 +479,13 @@ impl<'a> Sessions<'a> {
                 let config = self.cli_args.config.clone();
                 let termios = os.original_termios();
                 let env = self.local_config.config.env.clone();
+                let paths = self.paths.clone();
                 let (sender, receiver) = mpsc::channel();
                 let worker = std::thread::Builder::new()
                     .name("session-prepare".into())
                     .spawn(move || {
                         let result = prepare(
+                            &paths,
                             machine,
                             target.name,
                             target.saved,
@@ -583,6 +592,7 @@ fn join_worker(worker: JoinHandle<()>) {
 }
 
 fn prepare(
+    paths: &RuntimePaths,
     machine: Destination,
     name: String,
     saved: bool,
@@ -594,7 +604,12 @@ fn prepare(
 ) -> Result<PreparedConnection> {
     let forward = if let Destination::Remote(host) = &machine {
         Some(remote_sessions::own_forward(remote_sessions::connect(
-            host, &name, saved, cancelled, env,
+            paths.socket_dir(),
+            host,
+            &name,
+            saved,
+            cancelled,
+            env,
         )?))
     } else {
         None
@@ -602,7 +617,7 @@ fn prepare(
     let socket = if let Some(forward) = &forward {
         forward.socket().to_owned()
     } else {
-        let socket = YINZ_SOCK_DIR.join(&name);
+        let socket = paths.socket_dir().join(&name);
         if saved {
             let output = yinz_process::ssh::bootstrap_output(
                 resurrection_command(&name, &assets, config, &termios)?.envs(env.inner()),
@@ -680,6 +695,7 @@ fn resurrection_command(
 }
 
 pub(crate) fn prepare_recovery(
+    paths: &RuntimePaths,
     host: String,
     name: String,
     assets: CliAssets,
@@ -689,7 +705,13 @@ pub(crate) fn prepare_recovery(
 ) -> Result<PreparedConnection> {
     // Recovery never creates or resurrects, including after an original --create.
     let forward = remote_sessions::own_forward(remote_sessions::connect_until(
-        &host, &name, false, cancelled, deadline, env,
+        paths.socket_dir(),
+        &host,
+        &name,
+        false,
+        cancelled,
+        deadline,
+        env,
     )?);
     let socket = forward.socket().to_owned();
     attach_socket(
@@ -821,7 +843,9 @@ pub fn with_test_session_requests(
         ..Default::default()
     };
     let mut config = LocalConfig::default();
-    let mut sessions = Sessions::new(None, "source".into(), &args, &mut config);
+    // The caller isolates the socket dir through the environment, as a real client does.
+    let paths = Arc::new(RuntimePaths::from_process().context("resolve fixture paths")?);
+    let mut sessions = Sessions::new(paths, None, "source".into(), &args, &mut config);
     let os = crate::os_input_output::get_cli_client_os_input().context("create fixture client")?;
     exercise(&mut |request| {
         let (reply, _handoff) = sessions.dispatch(request, &os);
@@ -831,6 +855,7 @@ pub fn with_test_session_requests(
 }
 
 pub(crate) fn legacy_reconnect(
+    paths: &RuntimePaths,
     target: yinz_types::data::SessionConnection,
     host: Option<String>,
     options: &yinz_types::input::options::Options,
@@ -855,7 +880,7 @@ pub(crate) fn legacy_reconnect(
         } else {
             Arc::new(AtomicBool::new(false))
         };
-        legacy_target(target, host, options, cancelled, env)
+        legacy_target(paths, target, host, options, cancelled, env)
     })();
     match next {
         Ok(info) => Ok((info, cancellation)),
@@ -890,6 +915,7 @@ pub(crate) fn legacy_reconnect(
 }
 
 fn legacy_target(
+    paths: &RuntimePaths,
     target: yinz_types::data::SessionConnection,
     host: Option<String>,
     options: &yinz_types::input::options::Options,
@@ -905,7 +931,14 @@ fn legacy_target(
         let name = target
             .name
             .context("Remote switching requires a session name")?;
-        let forward = remote_sessions::connect(&host, name.as_str(), true, &cancelled, env)?;
+        let forward = remote_sessions::connect(
+            paths.socket_dir(),
+            &host,
+            name.as_str(),
+            true,
+            &cancelled,
+            env,
+        )?;
         let socket = forward.socket().to_owned();
         remote_sessions::set_forward(Some(forward));
         return Ok(crate::ClientInfo::Remote {
@@ -918,11 +951,11 @@ fn legacy_target(
     remote_sessions::set_forward(None);
     let name = target
         .name
-        .or_else(yinz_cli::sessions::generate_unique_session_name)
+        .or_else(|| yinz_cli::sessions::generate_unique_session_name(paths))
         .context("No unique session name is available")?;
     remote_sessions::validate_name(name.as_str())?;
-    check_local_parent(name.as_str())?;
-    match yinz_session::sessions::session_status(&name)
+    check_local_parent(paths, name.as_str())?;
+    match yinz_session::sessions::session_status(paths, &name)
         .map_err(std::io::Error::from)
         .context("probe session")?
     {
@@ -930,11 +963,11 @@ fn legacy_target(
             Ok(crate::ClientInfo::Attach(name, options.clone()))
         },
         yinz_ipc::probe::SessionProbe::Absent => {
-            if yinz_session::sessions::resurrection_layout(&name)
+            if yinz_session::sessions::resurrection_layout(paths, &name)
                 .map_err(anyhow::Error::msg)?
                 .is_some()
             {
-                let path = yinz_runtime::consts::session_layout_cache_file_name(&name);
+                let path = paths.session_layout_cache_file(&name);
                 Ok(crate::ClientInfo::Resurrect(name, path, false, target.cwd))
             } else {
                 Ok(crate::ClientInfo::New(
@@ -948,8 +981,11 @@ fn legacy_target(
     }
 }
 
-fn check_local_parent(name: &str) -> Result<()> {
-    if let Some((owner, _)) = yinz_process::pane_context::current_pane().ok().flatten() {
+fn check_local_parent(paths: &RuntimePaths, name: &str) -> Result<()> {
+    if let Some((owner, _)) = yinz_process::pane_context::current_pane(paths.socket_dir())
+        .ok()
+        .flatten()
+    {
         ensure!(
             owner.as_str() != name,
             "Yinz does not support nesting a session in itself"

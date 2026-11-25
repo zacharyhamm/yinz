@@ -113,7 +113,10 @@ fn default_background_plugins_add_no_pane_beside_the_layout_bars() {
     let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
     let running = loop {
         let plugins = yinz_client::store_client::plugin_request(
-            &yinz.session_name().into(),
+            &yinz_client::session_target::SessionTarget::local(
+                &yinz_integration_tests::test_env::paths(),
+                &yinz.session_name().into(),
+            ),
             yinz_types::cli::PluginRequest {
                 operation: yinz_types::cli::PluginOperation::List,
                 target: None,

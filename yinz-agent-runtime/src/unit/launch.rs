@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 fn spec(kind: &str) -> Spec {
     if kind == "opencode" {
-        crate::agent::provider_fixture::register_opencode();
+        crate::provider_fixture::register_opencode();
     }
     Spec {
         kind: Some(kind.to_owned()),
@@ -267,10 +267,10 @@ fn claude_spawns_carry_the_hook_settings() {
     );
     let settings: serde_json::Value = serde_json::from_str(&command.args[8]).unwrap();
     let hooks = settings["hooks"].as_object().unwrap();
-    for event in crate::agent::CLAUDE_HOOK_EVENTS {
+    for event in crate::CLAUDE_HOOK_EVENTS {
         assert_eq!(
             hooks[*event][0]["hooks"][0]["command"],
-            crate::agent::CLAUDE_HOOK_REPORT_COMMAND,
+            crate::CLAUDE_HOOK_REPORT_COMMAND,
             "{event}"
         );
     }
@@ -296,7 +296,7 @@ fn claude_spawns_carry_the_hook_settings() {
     assert_eq!(command.path, PathBuf::from("yinz"));
     assert_eq!(command.args, ["agent", "codex", "--command", "codex", "--"]);
     assert_eq!(
-        crate::agent::agent_kind_of(&command.path, &command.args).as_deref(),
+        crate::agent_kind_of(&command.path, &command.args).as_deref(),
         Some("codex")
     );
     let (command, _) = plan(&Spec {
@@ -355,7 +355,7 @@ fn env_wraps_the_command_and_keeps_the_prompt_last() {
         ]
     );
     assert_eq!(
-        crate::agent::agent_kind_of(&command.path, &command.args).as_deref(),
+        crate::agent_kind_of(&command.path, &command.args).as_deref(),
         Some("claude"),
         "the record is named for the agent, not the wrapper"
     );

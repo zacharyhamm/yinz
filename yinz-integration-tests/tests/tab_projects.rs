@@ -685,7 +685,10 @@ fn non_git_provider_labels_discovers_and_filters_agents() {
         },
     );
     let socket = yinz_ipc::consts::ipc_connect(
-        &yinz_runtime::consts::YINZ_SOCK_DIR.join(yinz.session_name()),
+        &yinz_integration_tests::test_env::paths()
+            .socket_dir()
+            .to_path_buf()
+            .join(yinz.session_name()),
     )
     .unwrap();
     let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);

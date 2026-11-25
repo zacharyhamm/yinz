@@ -20,6 +20,7 @@ yinz-ipc = { workspace = true }
 yinz-session = { workspace = true }
 yinz-types = { workspace = true }
 yinz-runtime = { workspace = true }
+yinz-agent-runtime = { workspace = true }
 # The kitty conformance suite's command builders and reply grammar, for `kitty_protocol`.
 yinz-terminal-graphics = { workspace = true }
 yinz-client = { path = "../yinz-client", version = "0.1.2-alpha.28" }

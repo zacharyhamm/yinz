@@ -544,7 +544,9 @@ fn bus_with(instructions: Vec<PluginInstruction>) -> Bus<PluginInstruction> {
     for instruction in instructions {
         sender.send(instruction).unwrap();
     }
-    Bus::new(vec![receiver], None, None, None, None, None, None, None)
+    let mut bus = Bus::new(vec![receiver], None, None, None, None, None, None, None);
+    bus.senders.context = Some(crate::test_env::test_context());
+    bus
 }
 
 #[test]

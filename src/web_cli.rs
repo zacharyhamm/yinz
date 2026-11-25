@@ -262,12 +262,16 @@ fn describe_application(
     }
     text
 }
-pub(crate) fn run(opts: &CliArgs, https_port: Option<u16>) -> Result<i32> {
+pub(crate) fn run(
+    paths: &yinz_runtime::RuntimePaths,
+    opts: &CliArgs,
+    https_port: Option<u16>,
+) -> Result<i32> {
     let data = opts
         .data_dir
         .clone()
-        .unwrap_or_else(yinz_runtime::home::get_default_data_dir);
-    let config = match yinz_cli::setup::load_config(opts) {
+        .unwrap_or_else(|| paths.data_dir().to_path_buf());
+    let config = match yinz_cli::setup::load_config(opts, paths) {
         Ok(c) => c.web,
         Err(_) => {
             println!(

@@ -872,7 +872,14 @@ impl Screen {
                             .as_ref()
                             .and_then(std::sync::Weak::upgrade)
                             .context("missing migration session ownership")?;
-                        let destination = yinz_runtime::consts::YINZ_SOCK_DIR.join(&name);
+                        let destination = self
+                            .core
+                            .bus
+                            .senders
+                            .context()?
+                            .paths
+                            .socket_dir()
+                            .join(&name);
                         if ownership.socket_path() != destination {
                             ownership
                                 .relocate(&destination)

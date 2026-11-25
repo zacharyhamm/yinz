@@ -887,7 +887,15 @@ pub(crate) fn apply_with(
             overlay_tab_plugins: Some(vec![]),
             ..Default::default()
         });
-        let parsed = Config::from_kdl_with(&document.to_string(), base, mode).map_err(|error| {
+        // Named layouts in the patched sections resolve against the edited configuration's
+        // own layout dir; the patch carries no config dir of its own.
+        let parsed = Config::from_kdl_with(
+            &document.to_string(),
+            base,
+            mode,
+            config.options.layout_dir.as_deref(),
+        )
+        .map_err(|error| {
             if mode != ConfigRead::Ordinary && matches!(error, ConfigError::IoPath(..)) {
                 error
             } else {
@@ -1250,13 +1258,18 @@ pub struct Disk {
 }
 
 impl Disk {
+    /// Read the configuration files of `config_dir`, else of the first existing conventional
+    /// config dir `search` finds.
     pub fn read(
         config_path: Option<&std::path::Path>,
         config_dir: Option<&std::path::Path>,
+        search: &yinz_runtime::ConfigSearch,
     ) -> Result<Self, String> {
-        Self::read_with(config_path, config_dir, ConfigRead::Ordinary)
+        let dir = crate::config::resolve_config_dir(config_dir, search);
+        Self::read_with(config_path, dir.as_deref(), ConfigRead::Ordinary)
     }
 
+    /// `config_dir` is already resolved; `None` means there is no config dir.
     pub(crate) fn read_with(
         config_path: Option<&std::path::Path>,
         config_dir: Option<&std::path::Path>,
@@ -1265,7 +1278,6 @@ impl Disk {
         let read = mode.reader();
         let dir = config_dir
             .map(std::path::Path::to_path_buf)
-            .or_else(yinz_runtime::home::find_default_config_dir)
             .ok_or("No configuration directory is available")?;
         let overlay = yinz_runtime::home::get_config_overlay_dir(Some(dir.clone()))
             .ok_or("No overlay directory")?;
@@ -1301,12 +1313,14 @@ impl Disk {
             };
             files.insert(path, text);
         }
+        // The dir is explicit, so the search is never consulted.
+        let search = yinz_runtime::ConfigSearch::empty();
         let configured = match mode {
             ConfigRead::Ordinary => {
-                Config::load(config_path, Some(&dir), false).map_err(validation_error)
+                Config::load(config_path, Some(&dir), false, &search).map_err(validation_error)
             },
             ConfigRead::Checked | ConfigRead::Saved => {
-                Config::load_with(config_path, Some(&dir), false, mode)
+                Config::load_with(config_path, Some(&dir), false, mode, &search)
                     .map_err(|error| error.diagnostic_message())
             },
         }?;
@@ -1378,18 +1392,19 @@ impl Disk {
         fragment.nodes_mut().push(edits);
         crate::config::merge_kdl_fragment(&mut managed, &fragment);
         let mut config = Config::from_default_assets().map_err(|e| e.to_string())?;
+        let config_dir = self.overlay.parent().map(std::path::Path::to_path_buf);
+        let layout_dir = yinz_runtime::home::get_layout_dir(config_dir.clone());
         if let Some(path) = &self.primary
             && let Some(Some(source)) = self.files.get(path)
         {
-            config =
-                Config::from_kdl_with(source, Some(config), mode).map_err(|error| match mode {
+            config = Config::from_kdl_with(source, Some(config), mode, layout_dir.as_deref())
+                .map_err(|error| match mode {
                     ConfigRead::Ordinary => validation_error(error),
                     ConfigRead::Checked | ConfigRead::Saved => {
                         error.diagnostic_message_for_file(path)
                     },
                 })?;
         }
-        let config_dir = self.overlay.parent().map(std::path::Path::to_path_buf);
         crate::config::apply_themes_with(&mut config, None, config_dir.clone(), mode)
             .map_err(|error| error.diagnostic_message())?;
         let mut underlay = config.clone();
@@ -1406,11 +1421,12 @@ impl Disk {
                 source.as_ref()
             };
             if let Some(source) = source {
-                config = Config::from_kdl_with(source, Some(config), mode)
+                config = Config::from_kdl_with(source, Some(config), mode, layout_dir.as_deref())
                     .map_err(|error| error.diagnostic_message_for_file(path))?;
             }
         }
         let mut config = match mode {
+            // The config dir is the overlay's parent, so the search is never consulted.
             ConfigRead::Ordinary => crate::config::load_layout_and_config(
                 None,
                 config,
@@ -1419,6 +1435,7 @@ impl Disk {
                 None,
                 None,
                 std::path::PathBuf::from("."),
+                &yinz_runtime::ConfigSearch::empty(),
             )
             .map(|(_, config)| config)
             .map_err(validation_error),

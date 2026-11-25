@@ -27,7 +27,7 @@ pub fn init() -> &'static Path {
             .unwrap();
             isolate_process_environment(&test_root);
             record_background_thread_panics();
-            yinz_runtime::logging::configure_logger();
+            yinz_runtime::logging::configure_logger(&paths_from_environment());
             test_root
         })
         .as_path()
@@ -398,8 +398,29 @@ fn defaults_overridden_by(extra_config_kdl: &str) -> String {
 }
 
 pub fn log_file_path() -> PathBuf {
+    paths().log_file().to_path_buf()
+}
+
+/// Resolve paths from the isolated test environment, exactly as a spawned server or client
+/// in it does.
+fn paths_from_environment() -> yinz_runtime::RuntimePaths {
+    yinz_runtime::RuntimePaths::from_process().expect("resolve integration-test paths")
+}
+
+/// The harness's paths, resolved once from the isolated environment `init` sets up.
+pub fn paths() -> std::sync::Arc<yinz_runtime::RuntimePaths> {
+    static PATHS: OnceLock<std::sync::Arc<yinz_runtime::RuntimePaths>> = OnceLock::new();
     init();
-    yinz_runtime::consts::YINZ_TMP_LOG_FILE.clone()
+    PATHS
+        .get_or_init(|| std::sync::Arc::new(paths_from_environment()))
+        .clone()
+}
+
+/// The host id an in-process server in this environment resolves: the `YINZ_HOST_ID` the
+/// harness sets, ahead of any configured or stored id.
+pub fn host_id() -> yinz_types::internal_ids::HostId {
+    let paths = paths();
+    yinz_runtime::host_identity::resolve_host_id(paths.host_id_env(), paths.data_dir(), None)
 }
 
 pub fn log_tail(max_lines: usize) -> String {

@@ -168,7 +168,11 @@ fn create_new_tab(size: Size, stacked_resize: bool) -> Tab {
     create_new_tab_with_senders(
         size,
         stacked_resize,
-        ThreadSenders::default().silently_fail_on_send(),
+        ThreadSenders {
+            context: Some(crate::test_context()),
+            ..Default::default()
+        }
+        .silently_fail_on_send(),
     )
 }
 
@@ -194,7 +198,10 @@ fn create_new_tab_with_senders(size: Size, stacked_resize: bool, senders: Thread
     let copy_options = CopyOptions::default();
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let current_pane_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders::default())));
+    let current_pane_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    })));
     let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
     let debug = false;
     let arrow_fonts = true;
@@ -262,7 +269,11 @@ fn create_new_tab_with_layout(size: Size, layout: TiledPaneLayout) -> Tab {
     let position = 0;
     let name = String::new();
     let os_api = Box::new(FakeInputOutput {});
-    let senders = ThreadSenders::default().silently_fail_on_send();
+    let senders = ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    }
+    .silently_fail_on_send();
     let max_panes = None;
     let mode_info = ModeInfo::default();
     let style = Style::default();
@@ -279,7 +290,10 @@ fn create_new_tab_with_layout(size: Size, layout: TiledPaneLayout) -> Tab {
     let copy_options = CopyOptions::default();
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let current_pane_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders::default())));
+    let current_pane_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    })));
     let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
     let debug = false;
     let arrow_fonts = true;
@@ -354,7 +368,11 @@ fn create_new_tab_with_cell_size(
     let position = 0;
     let name = String::new();
     let os_api = Box::new(FakeInputOutput {});
-    let senders = ThreadSenders::default().silently_fail_on_send();
+    let senders = ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    }
+    .silently_fail_on_send();
     let max_panes = None;
     let mode_info = ModeInfo::default();
     let style = Style::default();
@@ -370,7 +388,10 @@ fn create_new_tab_with_cell_size(
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
     let stacked_resize = Rc::new(RefCell::new(true));
-    let current_pane_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders::default())));
+    let current_pane_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
+        context: Some(crate::test_context()),
+        ..Default::default()
+    })));
     let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
     let debug = false;
     let arrow_fonts = true;

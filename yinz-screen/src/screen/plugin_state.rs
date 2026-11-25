@@ -12,7 +12,6 @@ use crate::tab::Tab;
 use crate::ClientId;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
-use yinz_runtime::consts::YINZ_SOCK_DIR;
 use {
     yinz_types::data::Event, yinz_types::data::EventType, yinz_types::data::LayoutInfo,
     yinz_types::data::LayoutWithError, yinz_types::data::ListPanesResponse,
@@ -426,6 +425,14 @@ impl Screen {
     }
 
     pub(super) fn log_and_report_session_state(&mut self) -> Result<()> {
+        let sockets = self
+            .core
+            .bus
+            .senders
+            .context()?
+            .paths
+            .socket_dir()
+            .to_path_buf();
         #[cfg(test)]
         if let Some(observe) = self.core.publication_observer.as_mut() {
             observe("report");
@@ -456,7 +463,7 @@ impl Screen {
         }
         let available_layouts = self.core.cached_layouts.clone();
         let creation_time = {
-            let sock_path = YINZ_SOCK_DIR.join(&self.core.session_name);
+            let sock_path = sockets.join(&self.core.session_name);
             std::fs::metadata(&sock_path)
                 .ok()
                 .and_then(|f| f.created().ok().or_else(|| f.modified().ok()))
@@ -594,12 +601,16 @@ impl Screen {
         if self.core.config_file_path.is_none() {
             return;
         }
-        let Some(layout_dir) = self
-            .core
-            .layout_dir
-            .clone()
-            .or_else(yinz_runtime::home::default_layout_dir)
-        else {
+        let Some(layout_dir) = self.core.layout_dir.clone().or_else(|| {
+            self.core
+                .bus
+                .senders
+                .context()
+                .ok()?
+                .paths
+                .config()
+                .default_layout_dir()
+        }) else {
             return;
         };
         let Some(to_screen) = self.core.bus.senders.to_screen.clone() else {

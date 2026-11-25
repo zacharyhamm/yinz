@@ -269,7 +269,15 @@ fn live(session: &str, state: AgentState, current_session: bool) -> WebLiveAgent
     }
 }
 fn with_snapshot(input: Value, agents: Vec<WebLiveAgent>, data: &DataAccess) -> Value {
-    with_snapshot_from(input, agents, data, ThreadSenders::default())
+    with_snapshot_from(
+        input,
+        agents,
+        data,
+        ThreadSenders {
+            context: Some(crate::test_env::test_context()),
+            ..Default::default()
+        },
+    )
 }
 fn with_snapshot_from(
     input: Value,
@@ -344,7 +352,10 @@ fn web_agents_validation_rejects_bad_operations_and_bounds_without_dispatch() {
             handle(
                 &request.to_string(),
                 ClientId::new(1),
-                &ThreadSenders::default(),
+                &ThreadSenders {
+                    context: Some(crate::test_env::test_context()),
+                    ..Default::default()
+                },
                 &data
             )["error"]["code"],
             "invalid",
@@ -462,7 +473,7 @@ fn web_agents_list_isolates_peer_labels_for_aliased_rows() {
         agent.label_source.cwd = Some(path.into());
         agent.label_source.run = Some(palette::AgentRunSource {
             id: run.into(),
-            host_id: yinz_runtime::host_identity::host_id(),
+            host_id: yinz_types::internal_ids::HostId::new("test-host"),
             session: owner.into(),
         });
         agent.run = Some(run.into());
@@ -547,6 +558,7 @@ fn web_agents_controls_keep_complete_guard_and_uncertain_submission_and_sanitize
         }
         let (tx, rx) = channels::unbounded();
         let senders = ThreadSenders {
+            context: Some(crate::test_env::test_context()),
             to_screen: Some(SenderWithContext::new(tx)),
             ..Default::default()
         };
@@ -688,14 +700,20 @@ fn web_agents_stored_history_without_live_snapshot_and_missing_event_error() {
     let reply = handle(
         r#"{"op":"history","run":"old"}"#,
         ClientId::new(1),
-        &ThreadSenders::default(),
+        &ThreadSenders {
+            context: Some(crate::test_env::test_context()),
+            ..Default::default()
+        },
         &data,
     );
     assert_eq!(reply["ok"]["run"], "old");
     let reply = handle(
         r#"{"op":"event","run":"old","revision":1}"#,
         ClientId::new(1),
-        &ThreadSenders::default(),
+        &ThreadSenders {
+            context: Some(crate::test_env::test_context()),
+            ..Default::default()
+        },
         &data,
     );
     assert_eq!(reply["error"]["code"], "not_found");
@@ -729,7 +747,7 @@ fn history_navigation_data() -> (tempfile::TempDir, DataAccess) {
             id: id.into(),
             pane_id: 7,
             yinz_session_name: "stored".into(),
-            host_id: yinz_runtime::host_identity::host_id(),
+            host_id: yinz_types::internal_ids::HostId::new("test-host"),
             origin_run_id: (id == "run").then(|| "original".into()),
             previous_run_id: (id == "run").then(|| "previous".into()),
             session_id: "conversation".into(),
@@ -790,7 +808,10 @@ fn history_navigation_page(
         None => handle(
             &request.to_string(),
             ClientId::new(1),
-            &ThreadSenders::default(),
+            &ThreadSenders {
+                context: Some(crate::test_env::test_context()),
+                ..Default::default()
+            },
             data,
         ),
     };
@@ -811,7 +832,7 @@ fn siri_archive_reads_exclude_worker_messages() {
     let (_dir, data) = history_navigation_data();
     let source = palette::AgentRunSource {
         id: "run".into(),
-        host_id: yinz_runtime::host_identity::host_id(),
+        host_id: yinz_types::internal_ids::HostId::new("test-host"),
         session: "stored".into(),
     };
     for (filter, revision) in [
@@ -857,7 +878,7 @@ fn web_agents_refresh_reports_legacy_completion_repaired_since_last_visit() {
                 project_data::store::SHARED,
                 &[rows::entry_mutation(
                     "replacement",
-                    &yinz_runtime::host_identity::host_id(),
+                    &yinz_types::internal_ids::HostId::new("test-host"),
                     e,
                 )],
             )
@@ -1216,9 +1237,15 @@ fn web_agents_peer_controls_keep_wire_guard_and_retry_id_on_disconnect() {
     let dir = tempfile::tempdir().unwrap();
     let session = format!("web-{}", dir.path().file_name().unwrap().to_str().unwrap());
     let renamed_session = format!("{session}-new");
-    std::fs::create_dir_all(&*yinz_runtime::consts::YINZ_SOCK_DIR).unwrap();
-    let socket = yinz_runtime::consts::YINZ_SOCK_DIR.join(&session);
-    let renamed_socket = yinz_runtime::consts::YINZ_SOCK_DIR.join(&renamed_session);
+    std::fs::create_dir_all(crate::test_env::test_paths().socket_dir()).unwrap();
+    let socket = crate::test_env::test_paths()
+        .socket_dir()
+        .to_path_buf()
+        .join(&session);
+    let renamed_socket = crate::test_env::test_paths()
+        .socket_dir()
+        .to_path_buf()
+        .join(&renamed_session);
     let listener = UnixListener::bind(&socket).unwrap();
     let renamed_listener = UnixListener::bind(&renamed_socket).unwrap();
     let mut original = live(&session, AgentState::Idle, false);
@@ -1285,6 +1312,7 @@ fn web_agents_peer_controls_keep_wire_guard_and_retry_id_on_disconnect() {
         }
         let (tx, rx) = channels::unbounded();
         let senders = ThreadSenders {
+            context: Some(crate::test_env::test_context()),
             to_screen: Some(SenderWithContext::new(tx)),
             ..Default::default()
         };
@@ -1432,7 +1460,7 @@ fn web_agents_archive_adapter_pages_ties_nulls_workers_search_tools_and_live_del
         id: "archive".into(),
         pane_id: 7,
         yinz_session_name: "stored".into(),
-        host_id: yinz_runtime::host_identity::host_id(),
+        host_id: yinz_types::internal_ids::HostId::new("test-host"),
         origin_run_id: Some("original".into()),
         previous_run_id: Some("previous".into()),
         session_id: "stored".into(),
@@ -1460,7 +1488,10 @@ fn web_agents_archive_adapter_pages_ties_nulls_workers_search_tools_and_live_del
         let response = handle(
             &request.to_string(),
             ClientId::new(1),
-            &ThreadSenders::default(),
+            &ThreadSenders {
+                context: Some(crate::test_env::test_context()),
+                ..Default::default()
+            },
             &data,
         );
         assert!(response.get("ok").is_some(), "{request}: {response}");
@@ -1541,7 +1572,10 @@ fn web_agents_archive_adapter_pages_ties_nulls_workers_search_tools_and_live_del
     let local = handle(
         r#"{"op":"history","run":"archive","tz":"America/Los_Angeles"}"#,
         ClientId::new(1),
-        &ThreadSenders::default(),
+        &ThreadSenders {
+            context: Some(crate::test_env::test_context()),
+            ..Default::default()
+        },
         &data,
     );
     assert_ne!(utc["header"]["started"], local["ok"]["header"]["started"]);
@@ -1559,7 +1593,10 @@ fn web_agents_peer_focus_requires_one_positive_reply_from_the_scanned_socket() {
         "focus-{}",
         directory.path().file_name().unwrap().to_str().unwrap()
     );
-    let socket = yinz_runtime::consts::YINZ_SOCK_DIR.join(&session);
+    let socket = crate::test_env::test_paths()
+        .socket_dir()
+        .to_path_buf()
+        .join(&session);
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let agent = live(&session, AgentState::Waiting, false);
     let reference = WebAgentRef {
@@ -1584,6 +1621,7 @@ fn web_agents_peer_focus_requires_one_positive_reply_from_the_scanned_socket() {
         }
         let (tx, rx) = channels::unbounded();
         let senders = ThreadSenders {
+            context: Some(crate::test_env::test_context()),
             to_screen: Some(SenderWithContext::new(tx)),
             ..Default::default()
         };
@@ -1703,13 +1741,16 @@ fn web_agents_peer_focus_requires_one_positive_reply_from_the_scanned_socket() {
 fn web_agents_peer_receive_deadline_bounds_cleanup_without_retrying() {
     use interprocess::local_socket::prelude::*;
     use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
-    std::fs::create_dir_all(&*yinz_runtime::consts::YINZ_SOCK_DIR).unwrap();
-    let directory = tempfile::tempdir_in(&*yinz_runtime::consts::YINZ_SOCK_DIR).unwrap();
+    std::fs::create_dir_all(crate::test_env::test_paths().socket_dir()).unwrap();
+    let directory = tempfile::tempdir_in(crate::test_env::test_paths().socket_dir()).unwrap();
     let session = format!(
         "{}-read",
         directory.path().file_name().unwrap().to_str().unwrap()
     );
-    let socket = yinz_runtime::consts::YINZ_SOCK_DIR.join(&session);
+    let socket = crate::test_env::test_paths()
+        .socket_dir()
+        .to_path_buf()
+        .join(&session);
     let listener = yinz_ipc::consts::ipc_bind(&socket).unwrap();
     thread::scope(|scope| {
         let (done, result) = crossbeam::channel::bounded(1);
@@ -1724,6 +1765,7 @@ fn web_agents_peer_receive_deadline_bounds_cleanup_without_retrying() {
                 action: WebAgentAction::Read { lines: 80 },
             };
             let response = palette_agents::control_peer(
+                crate::test_env::test_paths().socket_dir(),
                 &session.clone().into(),
                 request,
                 start + Duration::from_millis(250),

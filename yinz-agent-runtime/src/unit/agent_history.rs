@@ -117,8 +117,7 @@ fn native_stop_follows_reply_ancestry_past_a_queued_prompt() {
     stop.turn_id = None;
     stop.prompt_id = None;
     let (parsed, raw) =
-        crate::agent::hooks::parse_hook_event("claude", serde_json::to_string(&stop).unwrap())
-            .unwrap();
+        crate::hooks::parse_hook_event("claude", serde_json::to_string(&stop).unwrap()).unwrap();
     assert_eq!(parsed.prompt_id.as_deref(), Some("prompt-one"));
     assert_eq!(
         serde_json::from_str::<Value>(&raw).unwrap()["prompt_id"],

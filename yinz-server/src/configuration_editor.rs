@@ -66,7 +66,11 @@ impl SessionMetaData {
         if !self.senders.session.owns_attachment(client) {
             return Err("Theme selection was cancelled".into());
         }
-        let disk = Disk::read(self.config_file_path.as_deref(), self.config_dir.as_deref())?;
+        let disk = Disk::read(
+            self.config_file_path.as_deref(),
+            self.config_dir.as_deref(),
+            &self.config_search().map_err(|error| format!("{error:#}"))?,
+        )?;
         let mut current = self.session_configuration.get_client_configuration(&client);
         // A dark/light pair in the session theme outranks the static theme, so saving a
         // theme replaces it too, even when this client's own config has no pair.
@@ -110,7 +114,11 @@ impl SessionMetaData {
         &self,
         theme: Option<&str>,
     ) -> Result<serde_json::Value, String> {
-        let disk = Disk::read(self.config_file_path.as_deref(), self.config_dir.as_deref())?;
+        let disk = Disk::read(
+            self.config_file_path.as_deref(),
+            self.config_dir.as_deref(),
+            &self.config_search().map_err(|error| format!("{error:#}"))?,
+        )?;
         self.session_configuration.editor_snapshot(&disk, "", theme)
     }
 
@@ -118,7 +126,11 @@ impl SessionMetaData {
         &mut self,
         edit: Option<Edit>,
     ) -> Result<serde_json::Value, String> {
-        let disk = Disk::read(self.config_file_path.as_deref(), self.config_dir.as_deref())?;
+        let disk = Disk::read(
+            self.config_file_path.as_deref(),
+            self.config_dir.as_deref(),
+            &self.config_search().map_err(|error| format!("{error:#}"))?,
+        )?;
         let Some(edit) = edit else {
             return self.session_configuration.editor_snapshot(&disk, "", None);
         };
@@ -126,7 +138,11 @@ impl SessionMetaData {
             return Err("Configuration changed. Reload before applying your draft.".into());
         }
         let notice = self.apply_configuration_edit(&disk, edit, None, None)?;
-        let disk = Disk::read(self.config_file_path.as_deref(), self.config_dir.as_deref())?;
+        let disk = Disk::read(
+            self.config_file_path.as_deref(),
+            self.config_dir.as_deref(),
+            &self.config_search().map_err(|error| format!("{error:#}"))?,
+        )?;
         self.session_configuration
             .editor_snapshot(&disk, &notice, None)
     }
@@ -285,6 +301,7 @@ impl SessionMetaData {
                 .resolve_plugin_repositories(
                     self.config_file_path.as_deref(),
                     self.config_dir.as_deref(),
+                    &self.config_search().map_err(|error| format!("{error:#}"))?,
                 )
                 .map_err(|e| e.to_string())?;
             validate_background_plugins(&effective).map_err(|e| format!("{e:#}"))?;
@@ -307,8 +324,11 @@ impl SessionMetaData {
                     if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                         return Err("Theme selection was cancelled".into());
                     }
-                    let now =
-                        Disk::read(self.config_file_path.as_deref(), self.config_dir.as_deref())?;
+                    let now = Disk::read(
+                        self.config_file_path.as_deref(),
+                        self.config_dir.as_deref(),
+                        &self.config_search().map_err(|error| format!("{error:#}"))?,
+                    )?;
                     if now != *disk {
                         Err("Configuration changed on disk. Reload before saving.".into())
                     } else {

@@ -331,7 +331,10 @@ pub fn moving_a_pane_after_the_pty_writer_exited_swaps_it_without_panicking() {
         to_server: Some(SenderWithContext::new(to_server)),
         to_pty_writer: Some(SenderWithContext::new(to_pty_writer)),
         to_background_jobs: Some(SenderWithContext::new(to_background_jobs)),
-        ..ThreadSenders::default()
+        ..ThreadSenders {
+            context: Some(crate::test_context()),
+            ..Default::default()
+        }
     };
     let mut tab = create_new_tab_with_senders(size, stacked_resize, senders);
     let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));

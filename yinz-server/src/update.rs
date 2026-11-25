@@ -185,6 +185,17 @@ pub(crate) fn handle(
     }
 }
 
+/// The session's paths, from its runtime context.
+fn session_paths(data: &Arc<RwLock<Option<SessionMetaData>>>) -> Result<Arc<RuntimePaths>> {
+    with_session(data, |session| {
+        session
+            .senders
+            .context()
+            .map(|context| context.paths.clone())
+    })?
+    .context("session is unavailable")?
+}
+
 fn dispatch(
     request: &session_update::Request,
     client: ClientId,
@@ -271,6 +282,7 @@ fn dispatch(
                     &mut config,
                     client.themes.as_deref(),
                     &assets,
+                    session_paths(data)?.config(),
                 )
                 .context("restore client themes")?;
                 saved.push((client.id, config, client.mode));
@@ -358,8 +370,13 @@ fn dispatch(
                 .write()
                 .to_anyhow()
                 .context("remember preparing update endpoint")?
-                .update_control_socket =
-                Some(yinz_runtime::consts::YINZ_SOCK_DIR.join(senders.session.current().as_str()));
+                .update_control_socket = Some(
+                senders
+                    .context()?
+                    .paths
+                    .socket_dir()
+                    .join(senders.session.current().as_str()),
+            );
             let value = yinz_bus::migration::prepare_update(
                 &senders,
                 &request.operation,
@@ -390,7 +407,11 @@ fn dispatch(
                     .to_anyhow()
                     .context("remember update control endpoint")?
                     .update_control_socket = Some(
-                    yinz_runtime::consts::YINZ_SOCK_DIR.join(senders.session.current().as_str()),
+                    senders
+                        .context()?
+                        .paths
+                        .socket_dir()
+                        .join(senders.session.current().as_str()),
                 );
             }
             let value = yinz_bus::migration::release_session(
@@ -463,12 +484,11 @@ fn dispatch(
         },
         Command::Status => {
             let inventory = inventory(state, data, client)?;
-            let directory = inventory
-                .assets
-                .data_dir
-                .unwrap_or_else(get_default_data_dir)
-                .join("updates")
-                .join(&request.operation);
+            let data_dir = match inventory.assets.data_dir {
+                Some(data_dir) => data_dir,
+                None => session_paths(data)?.data_dir().to_path_buf(),
+            };
+            let directory = data_dir.join("updates").join(&request.operation);
             yinz_runtime::session_update::read_journal(&directory)
         },
     }
@@ -486,7 +506,8 @@ fn start(
         .assets
         .data_dir
         .clone()
-        .unwrap_or_else(get_default_data_dir);
+        .map(Ok)
+        .unwrap_or_else(|| session_paths(data).map(|paths| paths.data_dir().to_path_buf()))?;
     let socket = control_socket(&inventory.session, state, data)?;
     yinz_runtime::shared::ensure_secure_dir(&data_dir.join("updates"))
         .context("secure session update directory")?;
@@ -655,7 +676,7 @@ fn control_socket(
     {
         return Ok(socket);
     }
-    Ok(yinz_runtime::consts::YINZ_SOCK_DIR.join(session))
+    Ok(session_paths(data)?.socket_dir().join(session))
 }
 
 fn source_build_status(active: &serde_json::Value, data_dir: &std::path::Path) -> Result<String> {
@@ -723,7 +744,8 @@ pub(crate) fn active_status(
     let data_dir = inventory
         .assets
         .data_dir
-        .unwrap_or_else(get_default_data_dir);
+        .map(Ok)
+        .unwrap_or_else(|| session_paths(data).map(|paths| paths.data_dir().to_path_buf()))?;
     let socket = control_socket(&inventory.session, state, data)?;
     let Some(active) = yinz_runtime::session_update::read_active(&data_dir, &socket)? else {
         return Ok("No Yinz update has been started for this session".into());

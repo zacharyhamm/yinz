@@ -202,10 +202,10 @@ fn generated_agy_script_preserves_json_and_defaults_only_a_missing_event() {
                 json!([argument, original])
             );
             let (event, normalized) =
-                yinz_runtime::agent::hooks::parse_hook_event("agy", raw).unwrap();
+                yinz_agent_runtime::hooks::parse_hook_event("agy", raw).unwrap();
             assert_eq!(event.hook_event_name, *expected);
             assert_eq!(
-                yinz_runtime::agent::hooks::parse_hook_event("agy", normalized)
+                yinz_agent_runtime::hooks::parse_hook_event("agy", normalized)
                     .unwrap()
                     .0,
                 event
@@ -352,7 +352,7 @@ fn codex_files(temp: &Path) -> Files {
 fn pi_files(temp: &Path) -> Files {
     let extension = temp
         .join("home/.pi/agent/extensions")
-        .join(yinz_runtime::agent::pi::PI_EXTENSION_FILE);
+        .join(yinz_agent_runtime::pi::PI_EXTENSION_FILE);
     Files {
         agent: HookAgent::Pi,
         script: extension.clone(),
@@ -830,8 +830,8 @@ fn a_pi_install_writes_the_shared_extension_and_uninstall_removes_it() {
     assert!(
         extension.contains(&format!(
             "{} v{}",
-            yinz_runtime::agent::pi::PI_EXTENSION_MARKER,
-            yinz_runtime::agent::pi::PI_EXTENSION_VERSION
+            yinz_agent_runtime::pi::PI_EXTENSION_MARKER,
+            yinz_agent_runtime::pi::PI_EXTENSION_VERSION
         )),
         "{extension}"
     );
