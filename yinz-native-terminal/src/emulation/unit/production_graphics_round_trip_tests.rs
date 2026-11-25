@@ -1,0 +1,1083 @@
+//! Production graphics round trips: real pty bytes (Kitty APCs, Sixel DCS, text) go through the
+//! server's `Grid`, an `Output` composed like a tab and the screen (floating panes, popups,
+//! visible panes, geometry, presentations), `Output::serialize_native`, and this crate's live
+//! `TerminalState` and scene image quads. Nothing builds wire records by hand, and every frame
+//! goes through the reader's validation, so a frame the consumer rejects fails the test.
+use crate::emulation::terminal::TerminalState;
+use crate::render::scene::{images_of, ImageKey, ImageQuad};
+use crate::text::font::CellMetrics;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+use yinz_terminal::output::{
+    CharacterChunk, FloatingPanesStack, HostKittyState, NativeRenderState, Output, Presentation,
+};
+use yinz_terminal::panes::kitty_graphics::{InterceptorResult, KittyApcInterceptor};
+use yinz_terminal::panes::sixel::SixelImageStore;
+use yinz_terminal::panes::{kitty_graphics::KittyImageStore, Grid, LinkHandler, PaneId};
+use yinz_terminal::panes::{TerminalCharacter, PLACEHOLDER};
+use yinz_terminal::ui::damage::CellRect;
+use yinz_terminal::ClientId;
+use yinz_types::data::PaletteColor;
+use yinz_types::internal_ids::TerminalId;
+use yinz_types::pane_size::{Dimension, PaneGeom, Size, SizeInPixels};
+use yinz_types::render_negotiation::{Agreement, Offer};
+use yinz_types::structured_render::{
+    GeometryRecord, GraphicsMedium, GraphicsRecord, PaneRect, PANE_FLOATING, PANE_SELECTABLE,
+};
+use yinz_types::style::{Palette, Style};
+
+/// The session cell size, which the consumer shares unless a case says otherwise.
+const CELL: SizeInPixels = SizeInPixels {
+    width: 10,
+    height: 20,
+};
+const TAB: Size = Size { cols: 40, rows: 10 };
+
+fn metrics(width: u32, height: u32) -> CellMetrics {
+    CellMetrics {
+        width,
+        height,
+        baseline: 0,
+        underline_top: 0,
+        strikeout_top: 0,
+        stroke: 1,
+    }
+}
+
+fn rect(x: usize, y: usize, cols: usize, rows: usize) -> CellRect {
+    CellRect { x, y, cols, rows }
+}
+
+/// A pixel rectangle as (left, top, right, bottom).
+type Pixels = (i64, i64, i64, i64);
+
+fn pixels_of(cells: CellRect, metrics: CellMetrics) -> Pixels {
+    let (w, h) = (i64::from(metrics.width), i64::from(metrics.height));
+    (
+        cells.x as i64 * w,
+        cells.y as i64 * h,
+        (cells.x + cells.cols) as i64 * w,
+        (cells.y + cells.rows) as i64 * h,
+    )
+}
+
+fn quad_pixels(quad: &ImageQuad) -> Pixels {
+    (
+        i64::from(quad.x),
+        i64::from(quad.y),
+        i64::from(quad.x) + i64::from(quad.width),
+        i64::from(quad.y) + i64::from(quad.height),
+    )
+}
+
+fn overlaps(a: Pixels, b: Pixels) -> bool {
+    a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+}
+
+/// The painted pixels of a quad, in absolute consumer pixels.
+fn painted(quad: &ImageQuad) -> impl Iterator<Item = (i64, i64)> + '_ {
+    let stride = quad.image.width as usize;
+    (0..quad.height).flat_map(move |dy| {
+        (0..quad.width).filter_map(move |dx| {
+            let sx = (quad.source_x + dx) as usize;
+            let sy = (quad.source_y + dy) as usize;
+            let alpha = quad.image.pixels.get((sy * stride + sx) * 4 + 3)?;
+            (*alpha != 0).then_some((
+                i64::from(quad.x) + i64::from(dx),
+                i64::from(quad.y) + i64::from(dy),
+            ))
+        })
+    })
+}
+
+fn kitty_apc(control: &str, payload: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+    // Chunked as the protocol asks for payloads over 4096 bytes of base64.
+    let chunks: Vec<&[u8]> = encoded.as_bytes().chunks(4096).collect();
+    let mut out = Vec::new();
+    for (index, chunk) in chunks.iter().enumerate() {
+        out.extend_from_slice(b"\x1b_G");
+        if index == 0 {
+            out.extend_from_slice(control.as_bytes());
+            out.push(b',');
+        }
+        out.extend_from_slice(if index + 1 == chunks.len() {
+            b"m=0;"
+        } else {
+            b"m=1;"
+        });
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\x1b\\");
+    }
+    if chunks.is_empty() {
+        out.extend_from_slice(b"\x1b_G");
+        out.extend_from_slice(control.as_bytes());
+        out.extend_from_slice(b";\x1b\\");
+    }
+    out
+}
+
+fn rgb(width: usize, height: usize, value: u8) -> Vec<u8> {
+    vec![value; width * height * 3]
+}
+
+/// A Sixel of `width` x `6 * bands` pixels in register 1's colour, on a transparent background
+/// (P2=1), so pixels the server erases under text stay unpainted when a slice is re-sent.
+fn sixel(width: usize, bands: usize, color: (u8, u8, u8)) -> Vec<u8> {
+    let rows = vec![format!("!{width}~"); bands].join("-");
+    format!(
+        "\x1bP0;1q#1;2;{};{};{}#1{rows}\x1b\\",
+        color.0, color.1, color.2
+    )
+    .into_bytes()
+}
+
+fn cup(row: usize, col: usize) -> Vec<u8> {
+    format!("\x1b[{};{}H", row + 1, col + 1).into_bytes()
+}
+
+/// A Kitty placement's cell and source rect.
+type Placement = ((usize, usize), (u32, u32, u32, u32));
+
+struct Pane {
+    id: PaneId,
+    grid: Grid,
+    rect: CellRect,
+    shown: bool,
+}
+
+struct Float {
+    rect: CellRect,
+    /// Opacity below 100 composes the float translucently over the panes beneath it.
+    opacity: u8,
+}
+
+struct Viewer {
+    client: ClientId,
+    agreement: Agreement,
+    size: Size,
+    presentation: Option<Presentation>,
+    state: TerminalState,
+    metrics: CellMetrics,
+}
+
+impl Viewer {
+    fn new(client: u32, size: Size, agreement: Agreement) -> Self {
+        let mut state = TerminalState::new(size.rows, size.cols);
+        state.set_cell_size(CELL.width as u32, CELL.height as u32);
+        state.negotiate(agreement.clone(), None);
+        Viewer {
+            client: ClientId::new(client),
+            agreement,
+            size,
+            presentation: None,
+            state,
+            metrics: metrics(CELL.width as u32, CELL.height as u32),
+        }
+    }
+
+    fn offset(&self) -> (usize, usize) {
+        self.presentation.map_or((0, 0), |p| p.offset())
+    }
+
+    fn quads(&self) -> Vec<ImageQuad> {
+        images_of(&self.state, self.metrics)
+    }
+
+    fn kitty_quads(&self) -> Vec<ImageQuad> {
+        self.quads()
+            .into_iter()
+            .filter(|quad| matches!(quad.key, ImageKey::Kitty(_)))
+            .collect()
+    }
+
+    fn sixel_quads(&self) -> Vec<ImageQuad> {
+        self.quads()
+            .into_iter()
+            .filter(|quad| matches!(quad.key, ImageKey::Sixel(_)))
+            .collect()
+    }
+
+    /// Tab cells as this viewer's pixels, after its presentation offset.
+    fn pixels(&self, cells: CellRect) -> Pixels {
+        let (dx, dy) = self.offset();
+        pixels_of(
+            rect(cells.x + dx, cells.y + dy, cells.cols, cells.rows),
+            self.metrics,
+        )
+    }
+
+    /// Placements as (cell, source) relative to the viewer's presentation, sorted.
+    fn placements(&self) -> Vec<Placement> {
+        let (dx, dy) = self.offset();
+        let mut placements: Vec<_> = self
+            .state
+            .graphics()
+            .placements()
+            .map(|p| {
+                (
+                    (p.cell_x - dx, p.cell_y - dy),
+                    (p.source_x, p.source_y, p.source_width, p.source_height),
+                )
+            })
+            .collect();
+        placements.sort();
+        placements
+    }
+
+    /// Painted Sixel pixels relative to the presentation, later chunks over earlier ones.
+    fn sixel_canvas(&self) -> BTreeMap<(i64, i64), [u8; 4]> {
+        let (dx, dy) = self.offset();
+        let (ox, oy) = (
+            dx as i64 * i64::from(self.metrics.width),
+            dy as i64 * i64::from(self.metrics.height),
+        );
+        let mut canvas = BTreeMap::new();
+        for quad in self.sixel_quads() {
+            let stride = quad.image.width as usize;
+            for (x, y) in painted(&quad) {
+                let sx = (quad.source_x as i64 + x - i64::from(quad.x)) as usize;
+                let sy = (quad.source_y as i64 + y - i64::from(quad.y)) as usize;
+                let at = (sy * stride + sx) * 4;
+                let mut rgba = [0; 4];
+                rgba.copy_from_slice(&quad.image.pixels[at..at + 4]);
+                canvas.insert((x - ox, y - oy), rgba);
+            }
+        }
+        canvas
+    }
+
+    fn text(&self, row: usize) -> String {
+        (0..self.state.size().cols)
+            .map(|col| self.state.screen().cell(row, col).character())
+            .collect()
+    }
+}
+
+/// Panes of a tab, composed into native frames for every viewer, as a tab and the screen do.
+struct Scene {
+    panes: Vec<Pane>,
+    kitty: Rc<RefCell<KittyImageStore>>,
+    sixels: Rc<RefCell<SixelImageStore>>,
+    cell: Rc<RefCell<Option<SizeInPixels>>>,
+    links: Rc<RefCell<LinkHandler>>,
+    host: Rc<RefCell<HashMap<ClientId, HostKittyState>>>,
+    states: HashMap<ClientId, NativeRenderState>,
+    viewers: Vec<Viewer>,
+    floats: Vec<Float>,
+    /// Screen popups, each for one client, painted with their own cells.
+    popups: Vec<(ClientId, CellRect)>,
+    /// The graphics records each viewer's last frame carried.
+    records: HashMap<ClientId, Vec<GraphicsRecord>>,
+}
+
+impl Scene {
+    /// Two side-by-side panes of `TAB`, shown to one viewer with the production reader agreement.
+    fn new() -> Self {
+        let kitty = Rc::new(RefCell::new(KittyImageStore::default()));
+        let sixels = Rc::new(RefCell::new(SixelImageStore::default()));
+        let cell = Rc::new(RefCell::new(Some(CELL)));
+        let links = Rc::new(RefCell::new(LinkHandler::new()));
+        let half = TAB.cols / 2;
+        let mut scene = Scene {
+            panes: vec![],
+            kitty,
+            sixels,
+            cell,
+            links,
+            host: Rc::new(RefCell::new(HashMap::new())),
+            states: HashMap::new(),
+            viewers: vec![],
+            floats: vec![],
+            popups: vec![],
+            records: HashMap::new(),
+        };
+        for (index, x) in [0, half].into_iter().enumerate() {
+            let grid = scene.grid(TAB.rows, half);
+            scene.panes.push(Pane {
+                id: PaneId::Terminal(TerminalId::new(index as u32)),
+                grid,
+                rect: rect(x, 0, half, TAB.rows),
+                shown: true,
+            });
+        }
+        scene.attach(Viewer::new(1, TAB, portable()));
+        scene
+    }
+
+    fn grid(&self, rows: usize, cols: usize) -> Grid {
+        Grid::new(
+            rows,
+            cols,
+            Rc::new(RefCell::new(Palette::default())),
+            Rc::new(RefCell::new(HashMap::new())),
+            self.links.clone(),
+            self.cell.clone(),
+            self.sixels.clone(),
+            self.kitty.clone(),
+            Style::default(),
+            false,
+            true,
+            true,
+            true,
+            false,
+        )
+    }
+
+    /// A new attachment: its own render state, first frame a full repaint.
+    fn attach(&mut self, viewer: Viewer) {
+        let state = NativeRenderState::negotiated(viewer.agreement.clone(), None, None);
+        self.states.insert(viewer.client, state);
+        self.viewers.push(viewer);
+        for pane in &mut self.panes {
+            pane.grid.render_full_viewport();
+        }
+    }
+
+    fn viewer(&self) -> &Viewer {
+        &self.viewers[0]
+    }
+
+    fn feed(&mut self, pane: usize, bytes: &[u8]) {
+        let mut parser = vte::Parser::new();
+        let mut interceptor = KittyApcInterceptor::new();
+        let grid = &mut self.panes[pane].grid;
+        for byte in bytes {
+            match interceptor.advance(*byte) {
+                InterceptorResult::Forward(forward) => parser.advance(grid, forward.as_slice()),
+                InterceptorResult::Captured(command) => {
+                    grid.handle_kitty_apc(&command);
+                },
+                InterceptorResult::Swallow | InterceptorResult::CaptureStarted => {},
+            }
+        }
+    }
+
+    fn repaint(&mut self, pane: usize) {
+        self.panes[pane].grid.render_full_viewport();
+    }
+
+    fn repaint_all(&mut self) {
+        for pane in &mut self.panes {
+            pane.grid.render_full_viewport();
+        }
+    }
+
+    /// Move and size a pane, as a layout change does.
+    fn place(&mut self, pane: usize, at: CellRect) {
+        let pane = &mut self.panes[pane];
+        if (pane.rect.cols, pane.rect.rows) != (at.cols, at.rows) {
+            pane.grid.change_size(at.rows, at.cols);
+        }
+        pane.rect = at;
+        pane.grid.render_full_viewport();
+    }
+
+    /// Compose and send one frame to every viewer; each must accept it.
+    fn frame(&mut self) {
+        let mut output = Output::new(
+            self.sixels.clone(),
+            self.cell.clone(),
+            true,
+            true,
+            self.kitty.clone(),
+            Rc::new(RefCell::new(HashMap::new())),
+            self.host.clone(),
+            Rc::new(RefCell::new(HashMap::new())),
+            Rc::new(RefCell::new(HashMap::new())),
+        );
+        let clients: HashSet<ClientId> = self.viewers.iter().map(|v| v.client).collect();
+        let translucent: Vec<(usize, CellRect, u8)> = self
+            .floats
+            .iter()
+            .enumerate()
+            .filter(|(_, float)| float.opacity < 100)
+            .map(|(index, float)| (index + 1, float.rect, float.opacity))
+            .collect();
+        output.begin_translucent_composition(
+            &clients,
+            translucent,
+            PaletteColor::EightBit(7),
+            PaletteColor::EightBit(0),
+            PaletteColor::EightBit(0),
+            &HashMap::new(),
+        );
+        let stack = (!self.floats.is_empty()).then(|| FloatingPanesStack {
+            layers: self
+                .floats
+                .iter()
+                .map(|float| PaneGeom {
+                    x: float.rect.x,
+                    y: float.rect.y,
+                    cols: Dimension::fixed(float.rect.cols),
+                    rows: Dimension::fixed(float.rect.rows),
+                    ..Default::default()
+                })
+                .collect(),
+        });
+        output.add_clients(&clients, self.links.clone(), stack);
+        for pane in self.panes.iter_mut().filter(|pane| pane.shown) {
+            let Some((chunks, _, sixels, kitty)) = pane
+                .grid
+                .render(pane.rect.x, pane.rect.y, &Style::default())
+                .unwrap()
+            else {
+                continue;
+            };
+            output
+                .add_character_chunks_to_multiple_clients(chunks, clients.iter().copied(), None)
+                .unwrap();
+            output.add_sixel_image_chunks_to_multiple_clients(
+                sixels,
+                clients.iter().copied(),
+                None,
+            );
+            output.add_kitty_image_chunks_to_multiple_clients(
+                pane.id,
+                kitty,
+                clients.iter().copied(),
+                None,
+            );
+        }
+        for (index, float) in self.floats.iter().enumerate() {
+            output
+                .add_character_chunks_to_multiple_clients(
+                    filled(float.rect, '#'),
+                    clients.iter().copied(),
+                    Some(index + 1),
+                )
+                .unwrap();
+        }
+        output.finish_translucent_composition();
+        // Popups paint over everything, their cells first, then their rects in paint order.
+        for (client, popup) in &self.popups {
+            output
+                .add_character_chunks_to_client(
+                    *client,
+                    filled(*popup, '@'),
+                    Some(self.floats.len()),
+                )
+                .unwrap();
+            output.add_native_popup(*client, *popup, false);
+        }
+        let shown: HashSet<PaneId> = self
+            .panes
+            .iter()
+            .filter(|pane| pane.shown)
+            .map(|pane| pane.id)
+            .collect();
+        let mut geometry: Vec<PaneRect> = self
+            .panes
+            .iter()
+            .filter(|pane| pane.shown)
+            .map(|pane| pane_rect(pane.rect, PANE_SELECTABLE))
+            .collect();
+        geometry.extend(
+            self.floats
+                .iter()
+                .map(|float| pane_rect(float.rect, PANE_FLOATING | PANE_SELECTABLE)),
+        );
+        let mut sizes = HashMap::new();
+        let mut presentations = HashMap::new();
+        for viewer in &self.viewers {
+            // Every pass leaves a native client a frame, as the tab's cursor does.
+            output.add_post_vte_instruction_to_client(viewer.client, "\x1b[?25l");
+            output.set_kitty_visible_panes(viewer.client, shown.clone());
+            output.set_native_geometry(
+                viewer.client,
+                GeometryRecord {
+                    panes: geometry.clone(),
+                },
+                Vec::new(),
+            );
+            sizes.insert(
+                viewer.client,
+                viewer.presentation.map_or(viewer.size, |p| p.terminal),
+            );
+            if let Some(presentation) = viewer.presentation {
+                presentations.insert(viewer.client, presentation);
+            }
+        }
+        let mut frames = output.serialize_native(&mut self.states, &sizes, &presentations);
+        for viewer in &mut self.viewers {
+            let frame = frames
+                .remove(&viewer.client)
+                .expect("every viewer gets a frame");
+            self.records.insert(
+                viewer.client,
+                yinz_types::structured_render::decode(&frame)
+                    .expect("a decodable frame")
+                    .graphics(),
+            );
+            let applied = viewer.state.apply_frame(&frame).unwrap_or_else(|error| {
+                panic!("viewer {} rejected a frame: {error:?}", viewer.client)
+            });
+            // The reader acknowledges what it consumed, releasing media and chunk windows.
+            self.states
+                .get_mut(&viewer.client)
+                .unwrap()
+                .acknowledge(applied.seq);
+        }
+    }
+}
+
+fn pane_rect(cells: CellRect, flags: u8) -> PaneRect {
+    PaneRect {
+        x: cells.x as u16,
+        y: cells.y as u16,
+        cols: cells.cols as u16,
+        rows: cells.rows as u16,
+        flags,
+        ..Default::default()
+    }
+}
+
+fn filled(cells: CellRect, character: char) -> Vec<CharacterChunk> {
+    (cells.y..cells.y + cells.rows)
+        .map(|y| {
+            CharacterChunk::new(
+                vec![TerminalCharacter::new(character); cells.cols],
+                cells.x,
+                y,
+            )
+        })
+        .collect()
+}
+
+/// The production reader agreement: inline and chunked media, every feature.
+fn portable() -> Agreement {
+    Offer::reader(None).select(None).unwrap()
+}
+
+/// The shipped boolean client: inline media only.
+fn inline() -> Agreement {
+    Agreement::default()
+}
+
+/// A 60x40 Kitty image (6 x 2 cells) at pane cell (row, col), placed without moving the cursor.
+fn kitty_image(id: u32, row: usize, col: usize, value: u8) -> Vec<u8> {
+    let mut bytes = cup(row, col);
+    bytes.extend(kitty_apc(
+        &format!("a=T,f=24,s=60,v=40,i={id},C=1,q=2"),
+        &rgb(60, 40, value),
+    ));
+    bytes
+}
+
+#[test]
+fn a_kitty_placement_and_a_sixel_follow_their_pane_when_it_moves_and_resizes() {
+    let mut scene = Scene::new();
+    scene.feed(0, &kitty_image(1, 1, 1, 90));
+    scene.feed(0, &cup(5, 1));
+    scene.feed(0, &sixel(30, 4, (100, 0, 0)));
+    scene.frame();
+    let viewer = scene.viewer();
+    assert_eq!(viewer.placements(), vec![((1, 1), (0, 0, 60, 40))]);
+    let sixel_cells = viewer.sixel_quads();
+    assert_eq!(sixel_cells.len(), 1);
+    assert_eq!((sixel_cells[0].x, sixel_cells[0].y), (10, 100));
+
+    // The panes swap places: both images move with their pane, and nothing stays behind.
+    scene.place(0, rect(20, 0, 20, 10));
+    scene.place(1, rect(0, 0, 20, 10));
+    scene.frame();
+    let viewer = scene.viewer();
+    assert_eq!(viewer.placements(), vec![((21, 1), (0, 0, 60, 40))]);
+    let sixels = viewer.sixel_quads();
+    assert!(!sixels.is_empty());
+    for quad in &sixels {
+        assert!(overlaps(
+            quad_pixels(quad),
+            viewer.pixels(rect(20, 0, 20, 10))
+        ));
+        assert!(!overlaps(
+            quad_pixels(quad),
+            viewer.pixels(rect(0, 0, 20, 10))
+        ));
+    }
+
+    // Narrower than the image: the placement stays anchored, clipped to the pane's content.
+    scene.place(1, rect(0, 0, 36, 10));
+    scene.place(0, rect(36, 0, 4, 10));
+    scene.frame();
+    let viewer = scene.viewer();
+    let quads = viewer.kitty_quads();
+    assert_eq!(quads.len(), 1, "{:?}", viewer.placements());
+    let pane = viewer.pixels(rect(36, 0, 4, 10));
+    let quad = quad_pixels(&quads[0]);
+    assert!(
+        quad.0 >= pane.0 && quad.2 <= pane.2,
+        "{quad:?} within {pane:?}"
+    );
+}
+
+#[test]
+fn a_floating_pane_cuts_images_until_it_moves_away_opaque_or_translucent() {
+    for opacity in [100, 60] {
+        let mut scene = Scene::new();
+        scene.feed(0, &kitty_image(1, 1, 1, 90));
+        scene.feed(0, &cup(5, 1));
+        scene.feed(0, &sixel(60, 6, (0, 100, 0)));
+        scene.frame();
+        let float = rect(3, 0, 6, 9);
+        scene.floats.push(Float {
+            rect: float,
+            opacity,
+        });
+        scene.repaint_all();
+        scene.frame();
+        let viewer = scene.viewer();
+        let under = viewer.pixels(float);
+        assert!(!viewer.kitty_quads().is_empty(), "opacity {opacity}");
+        assert!(!viewer.sixel_quads().is_empty(), "opacity {opacity}");
+        for quad in viewer.quads() {
+            for pixel in painted(&quad) {
+                assert!(
+                    !overlaps((pixel.0, pixel.1, pixel.0 + 1, pixel.1 + 1), under),
+                    "opacity {opacity}: {:?} shows through the float at {pixel:?}",
+                    quad.key
+                );
+            }
+        }
+
+        scene.floats[0].rect = rect(24, 2, 6, 4);
+        scene.repaint_all();
+        scene.frame();
+        let viewer = scene.viewer();
+        assert_eq!(
+            viewer.placements(),
+            vec![((1, 1), (0, 0, 60, 40))],
+            "opacity {opacity}: the float moved off the image"
+        );
+        let covered: usize = viewer
+            .sixel_quads()
+            .iter()
+            .map(|q| painted(q).count())
+            .sum();
+        assert_eq!(covered, 60 * 36, "opacity {opacity}: the whole Sixel shows");
+    }
+}
+
+#[test]
+fn popups_hide_images_whether_or_not_their_pane_renders_and_restore_them() {
+    let client = ClientId::new(1);
+    for pane_renders in [true, false] {
+        let mut scene = Scene::new();
+        scene.feed(0, &kitty_image(1, 1, 1, 90));
+        scene.feed(0, &cup(5, 1));
+        scene.feed(0, &sixel(60, 6, (0, 0, 100)));
+        scene.frame();
+        let menu = rect(4, 2, 8, 5);
+        scene.popups.push((client, menu));
+        if pane_renders {
+            scene.repaint(0);
+        }
+        scene.frame();
+        let viewer = scene.viewer();
+        assert!(viewer.text(2).contains("@@@@@@@@"));
+        let under = viewer.pixels(menu);
+        assert!(!viewer.kitty_quads().is_empty(), "renders {pane_renders}");
+        for quad in viewer.quads() {
+            for pixel in painted(&quad) {
+                assert!(
+                    !overlaps((pixel.0, pixel.1, pixel.0 + 1, pixel.1 + 1), under),
+                    "renders {pane_renders}: {:?} shows through the popup at {pixel:?}",
+                    quad.key
+                );
+            }
+        }
+        // Closing the popup repaints the cells it exposed.
+        scene.popups.clear();
+        scene.repaint(0);
+        scene.frame();
+        let viewer = scene.viewer();
+        assert_eq!(viewer.placements(), vec![((1, 1), (0, 0, 60, 40))]);
+        let covered: usize = viewer
+            .sixel_quads()
+            .iter()
+            .map(|q| painted(q).count())
+            .sum();
+        assert_eq!(
+            covered,
+            60 * 36,
+            "renders {pane_renders}: the Sixel is back"
+        );
+    }
+}
+
+#[test]
+fn a_hidden_pane_retires_its_images_and_shows_them_again() {
+    let mut scene = Scene::new();
+    scene.feed(1, &kitty_image(1, 1, 1, 90));
+    scene.feed(1, &cup(5, 1));
+    scene.feed(1, &sixel(30, 3, (100, 100, 0)));
+    scene.feed(0, b"LEFT");
+    scene.frame();
+    assert_eq!(scene.viewer().placements().len(), 1);
+    assert_eq!(scene.viewer().sixel_quads().len(), 1);
+
+    // The other pane goes fullscreen; this one is hidden and its cells repainted over.
+    scene.panes[1].shown = false;
+    scene.place(0, rect(0, 0, 40, 10));
+    scene.frame();
+    let viewer = scene.viewer();
+    assert!(viewer.placements().is_empty(), "{:?}", viewer.placements());
+    assert!(viewer.sixel_quads().is_empty());
+
+    scene.place(0, rect(0, 0, 20, 10));
+    scene.panes[1].shown = true;
+    scene.repaint(1);
+    scene.frame();
+    let viewer = scene.viewer();
+    assert_eq!(viewer.placements(), vec![((21, 1), (0, 0, 60, 40))]);
+    assert_eq!(viewer.sixel_quads().len(), 1);
+}
+
+#[test]
+fn retransmitting_an_image_replaces_its_raster_and_its_placement() {
+    let mut scene = Scene::new();
+    scene.feed(0, &kitty_image(1, 1, 1, 90));
+    scene.frame();
+    scene.feed(0, &kitty_image(1, 3, 2, 200));
+    scene.frame();
+    let viewer = scene.viewer();
+    assert_eq!(
+        viewer.placements(),
+        vec![((2, 3), (0, 0, 60, 40))],
+        "the stale placement is gone"
+    );
+    let graphics = viewer.state.graphics();
+    assert_eq!(
+        graphics.resident_ids().len(),
+        1,
+        "the old raster is deleted"
+    );
+    let image = graphics.image(graphics.resident_ids()[0]).unwrap();
+    assert_eq!(&image.pixels[..4], &[200, 200, 200, 255]);
+}
+
+#[test]
+fn a_client_driven_frame_switch_replaces_the_raster_and_playback_alone_changes_nothing() {
+    let mut scene = Scene::new();
+    scene.feed(0, &kitty_image(1, 1, 1, 10));
+    scene.feed(
+        0,
+        &kitty_apc("a=f,f=24,s=60,v=40,i=1,q=2", &rgb(60, 40, 250)),
+    );
+    scene.frame();
+    let first = scene.viewer().state.graphics().resident_ids();
+    let pixel = |scene: &Scene| {
+        let graphics = scene.viewer().state.graphics();
+        let placement = graphics.placements().next().expect("one placement");
+        graphics.image(placement.image_id).unwrap().pixels[..3].to_vec()
+    };
+    assert_eq!(pixel(&scene), vec![10, 10, 10]);
+
+    // No playback clock: starting the animation changes nothing on the wire or the screen.
+    scene.feed(0, &kitty_apc("a=a,i=1,s=3,q=2", &[]));
+    scene.frame();
+    assert_eq!(scene.viewer().state.graphics().resident_ids(), first);
+    assert_eq!(pixel(&scene), vec![10, 10, 10]);
+
+    // The client makes frame 2 current: a replacement, with no orphaned placement.
+    scene.feed(0, &kitty_apc("a=a,i=1,c=2,q=2", &[]));
+    scene.frame();
+    let viewer = scene.viewer();
+    assert_eq!(viewer.placements(), vec![((1, 1), (0, 0, 60, 40))]);
+    assert_eq!(viewer.state.graphics().resident_ids().len(), 1);
+    assert_ne!(viewer.state.graphics().resident_ids(), first);
+    assert_eq!(pixel(&scene), vec![250, 250, 250]);
+}
+
+#[test]
+fn scrolling_moves_explicit_placements_and_placeholder_runs_resolve_from_the_viewport() {
+    let mut scene = Scene::new();
+    scene.feed(0, &kitty_image(1, 4, 1, 90));
+    scene.frame();
+    assert_eq!(scene.viewer().placements(), vec![((1, 4), (0, 0, 60, 40))]);
+    // Two lines of output scroll the pane: the placement follows its line.
+    scene.feed(0, &cup(9, 0));
+    scene.feed(0, b"\n\n");
+    scene.frame();
+    assert_eq!(scene.viewer().placements(), vec![((1, 2), (0, 0, 60, 40))]);
+    // Further output scrolls it out of the viewport.
+    scene.feed(0, b"\n\n\n\n\n\n");
+    scene.frame();
+    assert!(scene.viewer().placements().is_empty());
+
+    // A placeholder run in the other pane: it draws while in the viewport...
+    use yinz_terminal::panes::kitty_graphics::test_support::{
+        placeholder_cells, PlaceholderCell, PlaceholderColor,
+    };
+    let mut bytes = kitty_apc("a=T,f=24,s=40,v=40,i=9,U=1,c=4,r=2,q=2", &rgb(40, 40, 60));
+    for row in 0..2 {
+        bytes.extend(cup(row, 1));
+        bytes.extend(
+            placeholder_cells(
+                PlaceholderColor::Indexed(9),
+                None,
+                &(0..4)
+                    .map(|column| PlaceholderCell::at(row, column))
+                    .collect::<Vec<_>>(),
+            )
+            .into_bytes(),
+        );
+    }
+    scene.feed(1, &bytes);
+    scene.frame();
+    let run = scene.viewer().placements();
+    assert!(!run.is_empty());
+    assert!(run.iter().all(|((x, y), _)| *x >= 21 && *y < 2), "{run:?}");
+    // ...stops drawing once scrolled into the scrollback...
+    scene.feed(1, &cup(9, 0));
+    scene.feed(1, b"\n\n\n");
+    scene.frame();
+    assert!(scene.viewer().placements().is_empty());
+    // ...and returns when the viewport scrolls back to it.
+    scene.panes[1].grid.move_viewport_up(3);
+    scene.frame();
+    assert_eq!(scene.viewer().placements(), run);
+}
+
+#[test]
+fn text_cuts_a_sixel_a_new_sixel_replaces_it_and_scrolling_resends_it() {
+    let mut scene = Scene::new();
+    scene.feed(0, &cup(1, 1));
+    scene.feed(0, &sixel(60, 6, (100, 0, 0)));
+    scene.frame();
+    let full: usize = 60 * 36;
+    let painted_now = |scene: &Scene| -> usize {
+        scene
+            .viewer()
+            .sixel_quads()
+            .iter()
+            .map(|q| painted(q).count())
+            .sum()
+    };
+    assert_eq!(painted_now(&scene), full);
+
+    // Text over one cell erases exactly that cell's pixels.
+    scene.feed(0, &cup(2, 2));
+    scene.feed(0, b"X");
+    scene.frame();
+    // The image has 16 of its 36 rows in that cell row.
+    assert_eq!(painted_now(&scene), full - 10 * 16);
+    let hole = scene.viewer().pixels(rect(2, 2, 1, 1));
+    for quad in scene.viewer().sixel_quads() {
+        assert!(painted(&quad).all(|(x, y)| !overlaps((x, y, x + 1, y + 1), hole)));
+    }
+
+    // A new Sixel over the whole old one replaces it.
+    scene.feed(0, &cup(1, 1));
+    scene.feed(0, &sixel(60, 6, (0, 0, 100)));
+    scene.frame();
+    let canvas = scene.viewer().sixel_canvas();
+    assert_eq!(canvas.len(), full);
+    assert!(
+        canvas.values().all(|rgba| rgba[2] > rgba[0]),
+        "only the new colour shows"
+    );
+
+    // Scrolling re-sends the Sixel at its new row; the old position is cut.
+    scene.feed(0, &cup(9, 0));
+    scene.feed(0, b"\n");
+    scene.frame();
+    let viewer = scene.viewer();
+    let canvas = viewer.sixel_canvas();
+    assert_eq!(canvas.len(), full, "the whole image moved up a row");
+    let top = canvas.keys().map(|(_, y)| *y).min().unwrap();
+    assert_eq!(top, 0, "it starts on row 0 now");
+}
+
+#[test]
+fn centered_and_cropped_recipients_offset_or_crop_anchors_without_rejecting_frames() {
+    let mut scene = Scene::new();
+    scene.feed(0, &kitty_image(1, 1, 1, 90));
+    scene.feed(1, &kitty_image(2, 1, 14, 120));
+    scene.feed(0, &cup(5, 1));
+    scene.feed(0, &sixel(30, 3, (100, 0, 0)));
+    // A larger client sees the tab centered; a smaller one sees it cropped.
+    let mut centered = Viewer::new(2, Size { cols: 50, rows: 14 }, portable());
+    centered.presentation = Some(Presentation {
+        terminal: Size { cols: 50, rows: 14 },
+        content: TAB,
+        background: PaletteColor::EightBit(0),
+    });
+    scene.attach(centered);
+    scene.attach(Viewer::new(3, Size { cols: 30, rows: 6 }, inline()));
+    scene.frame();
+    let [first, centered, cropped] = &scene.viewers[..] else {
+        unreachable!()
+    };
+    assert_eq!(centered.offset(), (5, 2));
+    assert_eq!(centered.placements(), first.placements());
+    assert_eq!(centered.sixel_canvas(), first.sixel_canvas());
+    for quad in centered.quads() {
+        assert!(
+            quad.x >= 50 && quad.y >= 40,
+            "offset by the presentation: {quad:?}"
+        );
+    }
+    // Geometry keeps the tab's extent; the image inside the grid shows, the one past its
+    // right edge is clipped or dropped, and every frame was accepted.
+    assert_eq!(cropped.state.geometry().panes[1].x, 20);
+    assert!(cropped.placements().iter().any(|(cell, _)| *cell == (1, 1)));
+    let grid = pixels_of(rect(0, 0, 30, 6), cropped.metrics);
+    for quad in cropped.kitty_quads() {
+        assert!(
+            overlaps(quad_pixels(&quad), grid) || quad.x >= grid.2 as i32,
+            "{quad:?}"
+        );
+    }
+}
+
+#[test]
+fn two_native_clients_of_different_sizes_show_one_image_at_their_own_offsets() {
+    let mut scene = Scene::new();
+    let mut large = Viewer::new(2, Size { cols: 60, rows: 20 }, inline());
+    large.presentation = Some(Presentation {
+        terminal: Size { cols: 60, rows: 20 },
+        content: TAB,
+        background: PaletteColor::EightBit(0),
+    });
+    scene.attach(large);
+    scene.feed(0, &kitty_image(1, 2, 3, 77));
+    scene.frame();
+    let [portable, large] = &scene.viewers[..] else {
+        unreachable!()
+    };
+    assert_eq!(portable.placements(), vec![((3, 2), (0, 0, 60, 40))]);
+    assert_eq!(large.placements(), portable.placements());
+    let (dx, dy) = large.offset();
+    assert_eq!((dx, dy), (10, 5));
+    let at = |viewer: &Viewer| {
+        let quad = &viewer.kitty_quads()[0];
+        (quad.x, quad.y)
+    };
+    assert_eq!(at(portable), (30, 40));
+    assert_eq!(at(large), (30 + 100, 40 + 100));
+}
+
+#[test]
+fn a_large_image_reaches_a_portable_viewer_in_chunks_and_an_inline_viewer_whole() {
+    let mut scene = Scene::new();
+    scene.attach(Viewer::new(2, TAB, inline()));
+    // 256x256 RGBA reaches the shared-media threshold: without a shared root the portable
+    // viewer takes it in transfer chunks, the boolean client inline.
+    let mut bytes = cup(1, 1);
+    bytes.extend(kitty_apc(
+        "a=T,f=32,s=256,v=256,i=4,C=1,q=2",
+        &vec![33; 256 * 256 * 4],
+    ));
+    scene.feed(0, &bytes);
+    scene.frame();
+    let medium = |client: u32| {
+        scene.records[&ClientId::new(client)]
+            .iter()
+            .find_map(|record| match record {
+                GraphicsRecord::Residency { medium, .. } => Some(*medium),
+                _ => None,
+            })
+    };
+    assert_eq!(medium(1), Some(GraphicsMedium::Transfer));
+    assert!(scene.records[&ClientId::new(1)]
+        .iter()
+        .any(|record| matches!(record, GraphicsRecord::TransferChunk { .. })));
+    assert_eq!(medium(2), Some(GraphicsMedium::Inline));
+    for viewer in &scene.viewers {
+        let placements = viewer.placements();
+        assert_eq!(placements.len(), 1, "viewer {}", viewer.client);
+        assert_eq!(placements[0].0, (1, 1));
+        let quads = viewer.kitty_quads();
+        assert_eq!(quads.len(), 1);
+        // Clipped to the 20-column pane's content.
+        assert_eq!(quad_pixels(&quads[0]).2, 200);
+    }
+}
+
+#[test]
+fn a_new_attachment_reconstructs_the_long_running_viewers_images() {
+    let mut scene = Scene::new();
+    scene.feed(0, &kitty_image(1, 1, 1, 90));
+    scene.feed(0, &cup(5, 1));
+    scene.feed(0, &sixel(60, 6, (100, 0, 0)));
+    scene.frame();
+    // History: a popup cut, a float, text over the Sixel, a replacement, all undone or kept.
+    scene.popups.push((ClientId::new(1), rect(2, 1, 4, 4)));
+    scene.frame();
+    scene.popups.clear();
+    scene.repaint(0);
+    scene.frame();
+    scene.floats.push(Float {
+        rect: rect(10, 3, 8, 4),
+        opacity: 100,
+    });
+    scene.repaint_all();
+    scene.frame();
+    scene.feed(0, &cup(6, 3));
+    scene.feed(0, b"text");
+    scene.feed(1, &kitty_image(3, 2, 2, 140));
+    scene.frame();
+
+    // A fresh attachment's first full repaint shows exactly what the long-running viewer shows.
+    scene.attach(Viewer::new(9, TAB, portable()));
+    scene.frame();
+    let long_running = &scene.viewers[0];
+    let fresh = scene.viewers.last().unwrap();
+    assert_eq!(fresh.placements(), long_running.placements());
+    assert_eq!(fresh.sixel_canvas(), long_running.sixel_canvas());
+    assert!(!fresh.placements().is_empty());
+    assert!(!fresh.sixel_canvas().is_empty());
+}
+
+#[test]
+fn a_placeholder_run_shows_its_image_and_no_glyph() {
+    use yinz_terminal::panes::kitty_graphics::test_support::{
+        placeholder_cells, PlaceholderCell, PlaceholderColor,
+    };
+    let mut scene = Scene::new();
+    let mut bytes = kitty_apc("a=T,f=24,s=40,v=40,i=5,U=1,c=4,r=2,q=2", &rgb(40, 40, 60));
+    for row in 0..2 {
+        bytes.extend(cup(row + 3, 2));
+        bytes.extend(
+            placeholder_cells(
+                PlaceholderColor::Indexed(5),
+                None,
+                &(0..4)
+                    .map(|column| PlaceholderCell::at(row, column))
+                    .collect::<Vec<_>>(),
+            )
+            .into_bytes(),
+        );
+    }
+    scene.feed(0, &bytes);
+    scene.frame();
+    let viewer = scene.viewer();
+    assert!(!viewer.kitty_quads().is_empty(), "the run shows its image");
+    for row in 3..5 {
+        let text = viewer.text(row);
+        assert!(!text.contains(PLACEHOLDER), "row {row}: {text:?}");
+        assert_eq!(&text[2..6], "    ", "row {row}");
+    }
+}
+
+#[test]
+fn a_consumer_with_another_cell_size_draws_session_sized_images_clipped_to_their_pane() {
+    let mut scene = Scene::new();
+    // The window's font has 8x16 cells; the session cell size is 10x20.
+    scene.viewers[0].metrics = metrics(8, 16);
+    scene.feed(0, &kitty_image(1, 1, 16, 90));
+    scene.frame();
+    let viewer = scene.viewer();
+    let quads = viewer.kitty_quads();
+    assert_eq!(quads.len(), 1);
+    let quad = quad_pixels(&quads[0]);
+    // Anchored at the window's cell, extended by session-sized pixels, cut at the pane edge.
+    let pane = pixels_of(rect(0, 0, 20, 10), viewer.metrics);
+    assert_eq!((quad.0, quad.1), (16 * 8, 16));
+    assert_eq!(quad.2, pane.2, "clipped to the owning pane: {quad:?}");
+    assert_eq!(quads[0].width, (20 - 16) * 8);
+    assert_eq!(quads[0].height, 40, "session-sized height");
+}

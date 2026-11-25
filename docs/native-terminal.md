@@ -1017,7 +1017,7 @@ images in its own medium.
 |---|---|
 | Geometry (1) | Pane bounds locate graphics and constrain clipping to the owning pane. The record lists the visible scene; see [Pane and overlay composition](#pane-and-overlay-composition). |
 | Links (2) | Hyperlink table and cell references. A full repaint carries every mapping its cells use; deltas carry only new or retargeted entries. See [Unicode cells, clusters and hyperlinks](#unicode-cells-clusters-and-hyperlinks). Disabled clients receive plain cells. |
-| Kitty (4), Sixel (8) | Independently selectable. Both require geometry and inline media. Kitty also follows the server's graphics setting. Text-only clients get cells without graphics placeholders. |
+| Kitty (4), Sixel (8) | Independently selectable. Both require geometry and inline media. Kitty also follows the server's graphics setting. Every native client gets Kitty Unicode placeholder cells as blanks that keep their styles; a Kitty client receives the image they name as placements. See [Graphics composition](#graphics-composition). |
 | Row shifts (16) | Move existing cells within the current grid. When a pane's whole viewport scrolls up (main or alternate screen), the writer moves the pane's rows and sends only the rows that changed; see [Full snapshots and incremental frames](#full-snapshots-and-incremental-frames). It sends ordinary rows instead for partial scroll regions, reverse scrolls, scrollback viewing, panes holding Sixel or Kitty images, a selection, search results, plugin highlights, a command-output flash or a synchronized-output frame, and for recipients the moved rectangle does not fit or that see a floating pane, overlay pane, translucent layer, toast, context menu, command palette or permission modal over it. |
 | Scroll metadata (32) | Signed lines for a pane indexed in the preceding applicable geometry. Requires v3 or later and geometry. The writer reports how far each pane's view moved through its scrollback since the previous frame, only when that frame carried the same geometry, the frame neither clears nor repaints fully, and the pane's scrollback was not reset, resized or swapped in between. The reader accepts the records only under this agreement and resolves each index before animating (see `smooth_scrolling`); unresolved indices are skipped. |
 
@@ -1092,8 +1092,9 @@ hidden.
 
 Popups never own images. A Kitty placement or Sixel anchor beneath a toast or
 the palette belongs to the pane under it. It is clipped to that pane and
-validated against it. Hiding images beneath overlays is a graphics placement
-concern, not an ownership one. Popups coming and going elsewhere leave a local
+validated against it. Hiding images beneath overlays is the writer's job, not
+an ownership one; see [Graphics composition](#graphics-composition). Popups
+coming and going elsewhere leave a local
 selection mapped. A toast or menu painted over the selected text hides the
 highlight but keeps the copy. A sliding toast changes its rect every frame, so
 the viewer rebuilds its scene for the length of the animation.
@@ -1120,6 +1121,67 @@ anchors are validated against them.
 A full repaint carries the complete cells, geometry and cursor. Full repaints
 follow a new attachment, a resize, a presentation change or a display clear.
 Reattaching starts a fresh sequence.
+
+### Graphics composition
+
+Kitty placements and Sixel slices follow the scene the client sees. When a pane
+moves or resizes, its images arrive at the new anchors and the old ones are
+taken down. A hidden pane's placements are retired and come back when it shows
+again. Its Sixel cells are painted over by whatever covers them. Anchors share
+the client's presentation offset. A recipient cropped during a reflow keeps
+its frames valid, and anchors past its grid are clipped or dropped.
+
+Floating panes, overlay panes and translucent layers cut the images beneath
+them, as they do for ANSI hosts. Native frames also cut images under every
+popup the recipient sees: toasts, the notification browser and return cue, the
+context menu, the command palette and the permission modal. Each client is cut
+only by its own popups, so a menu or palette hides images for the client that
+opened it alone. The palette's quota image is cut only by popups painted above
+it, such as a toast over a palette or the permission modal. The cut uses the
+cell size the quota image was drawn with.
+
+A pane does not have to render for its Kitty placements to follow a popup.
+Each viewer keeps the placements of every visible pane as it last rendered
+them. When the viewer's popups appear, move or go away, the writer re-cuts the
+panes that did not render and sends only the fragments that changed. It never
+retransmits pixels for this. A Sixel the frame does not re-send is cut by the
+client: every cell a frame writes, including a popup's, erases the Sixel pixels
+under it.
+
+ANSI Kitty and Sixel hosts keep their existing behaviour. Images are cut by
+floating and overlay panes but not by toasts or menus. An image re-sent while a
+toast or menu is up can draw over it, as before.
+
+Kitty animation is client-driven. Making a frame current (`a=a,c=N`) or
+retransmitting an image replaces its raster: the viewer gets the new pixels and
+the stale placement is taken down. Playback commands such as `s=3` change
+nothing, because the server has no playback clock. Unicode placeholder
+placements resolve from the pane's viewport. Scrolled into the scrollback they
+stop drawing, and they return when the view scrolls back. An explicit placement
+follows its line.
+
+A new attachment, a reattach or any frame that clears rebuilds every visible
+image from the server's state. When an attachment's first pass also repaints it
+for itself, each image is still sent once.
+
+Sixel stays inline, with no residency or acknowledgement. Every render of a
+pane's rows re-sends the visible Sixel slices for those rows. Text written over
+a Sixel erases the covered pixels on the server. A re-sent slice shows those
+pixels as the image's background: transparent when the image asked for one
+(`P2=1`), otherwise the background colour.
+
+Images at z-index 0 and above draw above text, as in Kitty. They cover the
+frame cursor in the cells they occupy. The cursor itself is still hidden under
+floating panes, toasts and menus.
+
+Limitation: one session-wide cell size scales every recipient's images. Kitty
+fitted rasters, Sixel pixel sizes and placement offsets use the cell size the
+most recent client reported. Each client's own cell size is still tracked for
+plugins and pty geometry. A native window with a different font or DPI draws
+images at that session size, so a cell-fitted image under- or overfills its
+cells. It is always clipped to its owning pane. Like Zellij, the server keeps
+one cell size, and per-recipient scaling would need the source cell size on the
+wire.
 
 ### Full snapshots and incremental frames
 
@@ -1171,7 +1233,9 @@ mode (DECSET 2027) off. A combining mark, zero-width joiner, variation selector
 or other zero-width code point from U+0300 on (and the soft hyphen) is attached
 to the cell before it. A cell keeps at most 32 code points, and later marks are
 dropped. A mark with no cell before it on the row is dropped. Kitty placeholder
-diacritics stay image coordinates and never attach to a placeholder cell. Code
+diacritics stay image coordinates and never attach to a placeholder cell. Native
+frames send placeholder cells as blanks with their styles and spend no cluster
+entry on them. ANSI hosts that support Kitty still receive them. Code
 points with their own width, such as skin-tone modifiers, regional indicators
 and the person after a joiner, keep cells of their own. Cell widths, wrapping,
 erasing, insertion, deletion and reflow therefore behave exactly as before.

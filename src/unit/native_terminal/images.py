@@ -44,6 +44,26 @@ if sys.argv[1] == "replace":
         os.write(1, b"\033[5;1H")
         transmit(n, 2048, 2048, "i=1,x=0,y=0,w=64,h=64,")
         print(f"\033[1;1HREPLACED-{n:03}", flush=True)
+if sys.argv[1] == "scene":
+    # A Kitty image with an explicit placement and a Sixel near the pane's top right, where
+    # toasts slide in, then a marker. scene-2 retransmits the Kitty image with another shade.
+    # The column comes from the pane's size when the gate opens, after every viewer that
+    # sizes the session has attached.
+    wait_for(lambda: (root / "scene-1").exists())
+    rows, cols, _, _ = struct.unpack(
+        "HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8)))
+    col = max(cols - 6, 1)
+    os.write(1, f"\033[2;{col}H".encode())
+    transmit(1, 32, 32, "i=1,")
+    # 32x36 pixels on a transparent background (P2=1), 4 x 3 cells of 8x16.
+    os.write(1, f"\033[5;{col}H".encode())
+    os.write(1, b"\033P0;1q#1;2;100;0;0#1" + b"-".join([b"!32~"] * 6) + b"\033\\")
+    print("\033[1;1HSCENE-SENT", flush=True)
+    wait_for(lambda: (root / "scene-2").exists())
+    os.write(1, f"\033[2;{col}H".encode())
+    transmit(2, 32, 32, "i=1,")
+    print("\033[1;1HSCENE-REPLACED", flush=True)
+    wait_for(lambda: False)
 if sys.argv[1] == "large":
     # One 5120x5120 RGBA image, exactly the 100 MiB decode limit, then a text marker
     # that must arrive in order with the chunked frames around it.

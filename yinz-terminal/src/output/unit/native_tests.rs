@@ -817,7 +817,7 @@ fn native_hyperlink_reuse_pins_all_rows_emitted_in_the_frame() {
 }
 
 #[test]
-fn render_negotiation_text_profile_blanks_kitty_placeholders_and_omits_geometry() {
+fn render_negotiation_native_profiles_blank_kitty_placeholders_and_text_omits_geometry() {
     use yinz_types::{render_negotiation::Agreement, structured_render::GeometryRecord};
     let mut output = Output::default();
     let limited = ClientId::new(1);
@@ -853,12 +853,14 @@ fn render_negotiation_text_profile_blanks_kitty_placeholders_and_omits_geometry(
         );
     }
     let frames = output.serialize_native(&mut states, &HashMap::new(), &HashMap::new());
-    for (id, first) in [(limited, ' '), (capable, PLACEHOLDER)] {
+    // Kitty-capable native clients take the image as placements, so neither profile shows the
+    // placeholder code point.
+    for id in [limited, capable] {
         let view = decode(&frames[&id]).unwrap();
         let (_, cells) = view.rows().next().unwrap();
         assert_eq!(
             (cells[0].character(), cells[0].width, cells[1].character()),
-            (first, 1, 'x')
+            (' ', 1, 'x')
         );
         assert_eq!(view.geometry().is_some(), id == capable);
     }
@@ -1485,6 +1487,8 @@ fn native_popups_leave_ansi_output_unchanged() {
     assert_eq!(render(true), without);
     assert!(without[&ansi].contains("popup"));
 }
+
+mod popup_graphics;
 
 mod row_shifts {
     use super::*;

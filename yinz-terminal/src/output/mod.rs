@@ -1022,6 +1022,10 @@ pub struct Output {
     /// Screen overlays each native client sees this frame, in paint order, appended to its
     /// geometry as `PANE_POPUP` rects.
     native_popups: HashMap<ClientId, Vec<yinz_types::structured_render::PaneRect>>,
+    /// Each client's overlay images this frame, so native frames cut them only by the popups
+    /// painted after them and with the cell size they were built with. ANSI output ignores
+    /// these: the images themselves stay in `client_kitty_chunks`.
+    overlay_kitty_tags: HashMap<ClientId, Vec<OverlayKittyTag>>,
     native_scroll: HashMap<ClientId, Vec<NativePaneScroll>>,
     sixel_chunks: HashMap<ClientId, Vec<SixelImageChunk>>,
     client_kitty_chunks: HashMap<ClientId, HashMap<PaneId, Vec<KittyImageChunk>>>,
@@ -1277,15 +1281,7 @@ impl Output {
         outside.extend(composition.finish());
         *chunks = outside;
 
-        let clip = FloatingPanesStack {
-            layers: vec![PaneGeom {
-                x: rect.x,
-                y: rect.y,
-                cols: yinz_types::pane_size::Dimension::fixed(rect.cols),
-                rows: yinz_types::pane_size::Dimension::fixed(rect.rows),
-                ..Default::default()
-            }],
-        };
+        let clip = FloatingPanesStack::occluding([rect]);
         if let Some(cell_size) = *self.character_cell_size.borrow() {
             if let Some(chunks) = self.sixel_chunks.get_mut(&client_id) {
                 *chunks = clip.visible_sixel_image_chunks(std::mem::take(chunks), None, &cell_size);
@@ -1465,21 +1461,22 @@ impl Output {
             .entry(client)
             .or_default()
             .insert((pane, chunk.placement_uid));
-        let clip = FloatingPanesStack {
-            layers: self
-                .notification_rects
+        self.overlay_kitty_tags
+            .entry(client)
+            .or_default()
+            .push(OverlayKittyTag {
+                pane,
+                placement_uid: chunk.placement_uid,
+                popups_before: self.native_popups.get(&client).map_or(0, Vec::len),
+                cell_size,
+            });
+        let clip = FloatingPanesStack::occluding(
+            self.notification_rects
                 .get(&client)
                 .into_iter()
                 .flatten()
-                .map(|rect| PaneGeom {
-                    x: rect.x,
-                    y: rect.y,
-                    cols: yinz_types::pane_size::Dimension::fixed(rect.cols),
-                    rows: yinz_types::pane_size::Dimension::fixed(rect.rows),
-                    ..Default::default()
-                })
-                .collect(),
-        };
+                .copied(),
+        );
         let mut chunks = clip.visible_kitty_image_chunks(vec![chunk], None, &cell_size);
         self.client_kitty_chunks
             .entry(client)
@@ -1574,6 +1571,8 @@ impl Output {
             let kitty_rendered_panes = self.client_rendered_kitty_panes.remove(&client_id);
             let kitty_updated_placements = self.client_updated_kitty_placements.remove(&client_id);
             let kitty_visible_panes = self.client_kitty_visible_panes.remove(&client_id);
+            // Bookkeeping for native frames only; ANSI hosts take the overlay images as is.
+            self.overlay_kitty_tags.remove(&client_id);
             let client_host_is_kitty_capable = self
                 .kitty_host_capabilities
                 .borrow()
@@ -1657,6 +1656,7 @@ impl Output {
 
         for (client_id, client_character_chunks) in self.client_character_chunks.drain() {
             let mut client_serialized_render_instructions = String::new();
+            self.overlay_kitty_tags.remove(&client_id);
 
             // append pre-vte instructions for this client
             if let Some(pre_vte_instructions_for_client) =
@@ -2029,7 +2029,35 @@ impl ImageChunkGeometry {
     }
 }
 
+/// An overlay image in `client_kitty_chunks`, identified by its pane and placement.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OverlayKittyTag {
+    pub pane: PaneId,
+    pub placement_uid: u64,
+    /// How many native popups this client had recorded when the image was added: only the
+    /// popups after them paint above it.
+    pub popups_before: usize,
+    /// The cell size the image's pixel geometry was built with.
+    pub cell_size: SizeInPixels,
+}
+
 impl FloatingPanesStack {
+    /// Occluding layers for cell rectangles that are not panes, such as screen overlays.
+    pub fn occluding(rects: impl IntoIterator<Item = CellRect>) -> Self {
+        FloatingPanesStack {
+            layers: rects
+                .into_iter()
+                .map(|rect| PaneGeom {
+                    x: rect.x,
+                    y: rect.y,
+                    cols: yinz_types::pane_size::Dimension::fixed(rect.cols),
+                    rows: yinz_types::pane_size::Dimension::fixed(rect.rows),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
     pub fn visible_character_chunks(
         &self,
         mut character_chunks: Vec<CharacterChunk>,

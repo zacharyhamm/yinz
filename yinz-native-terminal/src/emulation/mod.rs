@@ -10,3 +10,7 @@ pub mod terminal;
 #[cfg(test)]
 #[path = "unit/production_round_trip_tests.rs"]
 mod production_round_trip_tests;
+
+#[cfg(test)]
+#[path = "unit/production_graphics_round_trip_tests.rs"]
+mod production_graphics_round_trip_tests;

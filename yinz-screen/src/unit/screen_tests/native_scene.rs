@@ -5,16 +5,17 @@
 use super::*;
 use crate::screen::Notification;
 use crate::tab::Tab;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use yinz_types::animation::Tween;
 use yinz_types::input::actions::Action;
 use yinz_types::input::context_menu::ContextMenu;
 use yinz_types::internal_ids::{NotificationId, TabId};
 use yinz_types::pane_size::Viewport;
-use yinz_types::render_negotiation::{Offer, Request};
+use yinz_types::render_negotiation::{self as caps, Offer, Request};
 use yinz_types::structured_render::{
-    decode, GeometryRecord, PaneRect, WireCell, PANE_FLOATING, PANE_FOCUSED, PANE_POPUP,
-    PANE_UNDER_FLOATING,
+    decode, GeometryRecord, GraphicsRecord, PaneRect, WireCell, PANE_FLOATING, PANE_FOCUSED,
+    PANE_POPUP, PANE_UNDER_FLOATING,
 };
 use {yinz_types::data::ContextMenuContext, yinz_types::data::ContextMenuItem};
 
@@ -33,6 +34,38 @@ struct Viewer {
     cursor: Option<(usize, usize)>,
     seq: Option<u64>,
     frames: usize,
+    /// Live Kitty placements by (image id, placement id), as the cells they cover.
+    placements: BTreeMap<(u64, u64), CellCover>,
+    /// The cells each Sixel chunk of the last frame covers.
+    sixels: Vec<CellCover>,
+}
+
+/// The cells an image covers, at the session's 8x16 cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CellCover {
+    x: u32,
+    y: u32,
+    cols: u32,
+    rows: u32,
+}
+
+impl CellCover {
+    fn of(x: u32, y: u32, width: u32, height: u32) -> Self {
+        CellCover {
+            x,
+            y,
+            cols: width.div_ceil(GRAPHICS_CELL.width as u32),
+            rows: height.div_ceil(GRAPHICS_CELL.height as u32),
+        }
+    }
+
+    fn intersects(&self, rect: &PaneRect) -> bool {
+        let (x, y) = (u32::from(rect.x), u32::from(rect.y));
+        self.x < x + u32::from(rect.cols)
+            && x < self.x + self.cols
+            && self.y < y + u32::from(rect.rows)
+            && y < self.y + self.rows
+    }
 }
 
 impl Viewer {
@@ -46,7 +79,59 @@ impl Viewer {
             cursor: None,
             seq: None,
             frames: 0,
+            placements: BTreeMap::new(),
+            sixels: vec![],
         }
+    }
+
+    /// Apply graphics in wire order, deletions before the placements that follow them.
+    fn apply_graphics(&mut self, records: &[GraphicsRecord], cleared: bool) {
+        if cleared {
+            self.placements.clear();
+        }
+        self.sixels.clear();
+        for record in records {
+            match record {
+                GraphicsRecord::Clear => self.placements.clear(),
+                GraphicsRecord::DeleteImage { id } => {
+                    self.placements.retain(|(image, _), _| image != id)
+                },
+                GraphicsRecord::DeletePlacement {
+                    image_id,
+                    placement_id,
+                } => {
+                    self.placements.remove(&(*image_id, *placement_id));
+                },
+                GraphicsRecord::Placement {
+                    image_id,
+                    placement_id,
+                    cell_x,
+                    cell_y,
+                    source_width,
+                    source_height,
+                    ..
+                } => {
+                    self.placements.insert(
+                        (*image_id, *placement_id),
+                        CellCover::of(*cell_x, *cell_y, *source_width, *source_height),
+                    );
+                },
+                GraphicsRecord::SixelChunk {
+                    cell_x,
+                    cell_y,
+                    pixel_width,
+                    pixel_height,
+                    ..
+                } => self
+                    .sixels
+                    .push(CellCover::of(*cell_x, *cell_y, *pixel_width, *pixel_height)),
+                _ => {},
+            }
+        }
+    }
+
+    fn covers(&self) -> Vec<CellCover> {
+        self.placements.values().copied().collect()
     }
 
     fn apply(&mut self, bytes: &[u8]) {
@@ -66,6 +151,7 @@ impl Viewer {
             self.cells = vec![WireCell::BLANK; self.cols * self.rows];
         }
         view.apply(&mut self.cells, self.cols, self.rows);
+        self.apply_graphics(&view.graphics(), header.full_repaint() || header.clear());
         if let Some(geometry) = view.geometry() {
             self.geometry = Some(geometry);
         }
@@ -155,6 +241,8 @@ impl Viewer {
 struct AnsiView {
     client: ClientId,
     grid: Grid,
+    /// The bytes received since the last `take_raw`.
+    raw: String,
 }
 
 impl AnsiView {
@@ -162,7 +250,12 @@ impl AnsiView {
         AnsiView {
             client,
             grid: grid_for_render_snapshot(size),
+            raw: String::new(),
         }
+    }
+
+    fn take_raw(&mut self) -> String {
+        std::mem::take(&mut self.raw)
     }
 
     fn rows(&self) -> Vec<String> {
@@ -209,6 +302,7 @@ fn drain(
                     && let Some(output) = rendered.remove(&ansi.client)
                 {
                     take_snapshot_and_cursor_coordinates(&output, &mut ansi.grid);
+                    ansi.raw.push_str(&output);
                 }
             },
             _ => {},
@@ -832,4 +926,417 @@ fn native_scene_reattach_and_late_negotiation_rebuild_geometry_and_cursor() {
     assert_eq!(late.geometry().len(), 2);
     assert_eq!(late.rows(), ansi.rows());
     late.assert_cursor_in_focused_pane();
+}
+
+/// The cell size every client of a graphics scene reports.
+const GRAPHICS_CELL: SizeInPixels = SizeInPixels {
+    width: 8,
+    height: 16,
+};
+
+/// `two_pane_scene` plus a second native viewer. Before any image is printed, every client
+/// reports an 8x16 cell and the ANSI client answers the Kitty and Sixel probes, as production
+/// clients do: without a cell size no Sixel is composed and no image is cut, and an ANSI host
+/// that never answered receives no graphics at all.
+fn graphics_scene() -> (
+    Screen,
+    channels::Receiver<(ServerInstruction, ErrorContext)>,
+    Viewer,
+    Viewer,
+    AnsiView,
+) {
+    let (mut screen, receiver, mut viewer, mut ansi) = two_pane_scene();
+    screen.add_client(SECOND_NATIVE).expect("TEST");
+    screen.set_client_size(SECOND_NATIVE, SIZE).expect("TEST");
+    negotiate(&mut screen, SECOND_NATIVE);
+    let mut other = Viewer::new(SECOND_NATIVE);
+    for client in [NATIVE, ANSI, SECOND_NATIVE] {
+        screen.update_pixel_dimensions(
+            client,
+            PixelDimensions {
+                text_area_grid_size: None,
+                character_cell_size: Some(GRAPHICS_CELL),
+                text_area_size: None,
+            },
+        );
+    }
+    screen.update_sixel_support(ANSI, true).expect("TEST");
+    screen.update_kitty_graphics_support(ANSI, true);
+    assert_eq!(
+        *screen.core.character_cell_size.borrow(),
+        Some(GRAPHICS_CELL)
+    );
+    assert_eq!(
+        screen.core.kitty_host_capabilities.borrow().get(&ANSI),
+        Some(&true)
+    );
+    assert_eq!(
+        screen.core.sixel_host_capabilities.borrow().get(&ANSI),
+        Some(&true)
+    );
+    for client in [NATIVE, SECOND_NATIVE] {
+        let features = screen.core.native_render_clients[&client]
+            .agreement
+            .features;
+        assert_eq!(
+            features & (caps::KITTY | caps::SIXEL),
+            caps::KITTY | caps::SIXEL
+        );
+    }
+    render(
+        &mut screen,
+        &receiver,
+        &mut [&mut viewer, &mut other],
+        Some(&mut ansi),
+    );
+    ansi.take_raw();
+    (screen, receiver, viewer, other, ansi)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Image {
+    /// 32x32 pixels, 4 x 2 cells, placed without moving the cursor.
+    Kitty,
+    /// 32x36 pixels, 4 x 3 cells.
+    Sixel,
+}
+
+fn image_bytes(image: Image) -> Vec<u8> {
+    match image {
+        Image::Kitty => yinz_terminal::panes::kitty_graphics::test_support::apc_b64(
+            "a=T,f=24,s=32,v=32,i=1,C=1,q=2",
+            &[0x80; 32 * 32 * 3],
+        ),
+        Image::Sixel => {
+            format!("\u{1b}Pq#1;2;100;0;0#1{}\u{1b}\\", ["!32~"; 6].join("-")).into_bytes()
+        },
+    }
+}
+
+/// Print `image` with its top left at tab cell `(x, y)` of terminal `pane`.
+fn print_image(screen: &mut Screen, pane: u32, (x, y): (usize, usize), image: Image) {
+    let (content_x, content_y) = {
+        let pane = tab(screen).get_pane_with_id(terminal(pane)).expect("TEST");
+        (pane.get_content_x(), pane.get_content_y())
+    };
+    let mut bytes = format!("\u{1b}[{};{}H", y - content_y + 1, x - content_x + 1).into_bytes();
+    bytes.extend(image_bytes(image));
+    tab(screen)
+        .handle_pty_bytes(crate::TerminalId::new(pane), bytes)
+        .expect("TEST");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Popup {
+    ContextMenu,
+    PermissionModal,
+    Toast,
+    Palette,
+}
+
+const TOAST_TEXT: &str = "build finished";
+
+fn open_popup(screen: &mut Screen, popup: Popup, now: Instant) {
+    match popup {
+        Popup::ContextMenu => {
+            screen.menus.context_menu = ContextMenu::from_items(vec![
+                ContextMenuItem::new("Copy", vec![Action::Copy]),
+                ContextMenuItem::new("Close pane", vec![Action::CloseFocus]),
+            ]);
+            let request = screen.open_context_menu(
+                ContextMenuContext {
+                    pane_id: terminal(1),
+                    click: (5, 3),
+                    ..Default::default()
+                },
+                NATIVE,
+            );
+            let items = screen.menus.context_menu.items().to_vec();
+            screen.set_context_menu_items(request, items, Some(crate::PluginId::new(7)), NATIVE);
+        },
+        Popup::PermissionModal => screen.open_permission_modal(
+            crate::PluginId::new(7),
+            yinz_types::data::PluginPermission::new(
+                "agents".into(),
+                vec![yinz_types::data::PermissionType::ReadApplicationState],
+            ),
+        ),
+        Popup::Toast => {
+            screen.core.pinned_now = Some(now);
+            let mut notification = Notification::new(
+                NotificationId::new(0),
+                TOAST_TEXT.to_owned(),
+                None,
+                None,
+                now,
+            );
+            notification.reveal = Tween::settled(1.0);
+            notification.y_offset = Tween::settled(0.0);
+            screen.notices.notifications.push(notification);
+        },
+        Popup::Palette => screen.toggle_command_palette(NATIVE),
+    }
+}
+
+fn close_popup(screen: &mut Screen, popup: Popup, now: Instant) {
+    match popup {
+        Popup::ContextMenu => {
+            screen.close_context_menu(NATIVE);
+        },
+        // The scene's only modal holds the first token.
+        Popup::PermissionModal => screen.cancel_permission_modal(0),
+        Popup::Toast => {
+            screen
+                .dismiss_notification(NotificationId::new(0), now)
+                .expect("TEST");
+            let gone = now + Duration::from_secs(1);
+            screen.core.pinned_now = Some(gone);
+            screen.reap_settled_notifications(gone);
+        },
+        Popup::Palette => screen.toggle_command_palette(NATIVE),
+    }
+}
+
+/// Where `popup` paints for the native client, learnt from a scene of its own.
+fn popup_rect(popup: Popup, now: Instant) -> PaneRect {
+    let (mut screen, receiver, mut viewer, mut other, mut ansi) = graphics_scene();
+    open_popup(&mut screen, popup, now);
+    render(
+        &mut screen,
+        &receiver,
+        &mut [&mut viewer, &mut other],
+        Some(&mut ansi),
+    );
+    let popups = viewer.popups();
+    assert_eq!(popups.len(), 1, "{popup:?}: {:?}", viewer.geometry());
+    popups[0]
+}
+
+/// The terminal and tab cell for an image of 4 x 3 cells that `popup` partly covers.
+fn anchor_under(screen: &mut Screen, popup: PaneRect) -> (u32, (usize, usize)) {
+    let (x, y) = (
+        usize::from(popup.x).saturating_sub(2),
+        usize::from(popup.y).saturating_sub(1),
+    );
+    for pane in [1, 2] {
+        let pane_ref = tab(screen).get_pane_with_id(terminal(pane)).expect("TEST");
+        let (left, top) = (pane_ref.get_content_x(), pane_ref.get_content_y());
+        let (cols, rows) = (pane_ref.get_content_columns(), pane_ref.get_content_rows());
+        if (pane_ref.x()..pane_ref.x() + pane_ref.cols()).contains(&usize::from(popup.x)) {
+            return (
+                pane,
+                (x.clamp(left, left + cols - 4), y.clamp(top, top + rows - 3)),
+            );
+        }
+    }
+    panic!("no pane under {popup:?}");
+}
+
+/// The host image ids `viewer` shows placements of.
+fn placed_images(viewer: &Viewer) -> std::collections::BTreeSet<u64> {
+    viewer.placements.keys().map(|(image, _)| *image).collect()
+}
+
+fn covers_of(viewer: &Viewer, images: &std::collections::BTreeSet<u64>) -> Vec<CellCover> {
+    viewer
+        .placements
+        .iter()
+        .filter(|((image, _), _)| images.contains(image))
+        .map(|(_, cover)| *cover)
+        .collect()
+}
+
+/// No placement of `images`, and no Sixel chunk of the last frame, shows through a popup.
+fn assert_nothing_under_popups(
+    viewer: &Viewer,
+    images: &std::collections::BTreeSet<u64>,
+    what: &str,
+) {
+    for popup in viewer.popups() {
+        for cover in covers_of(viewer, images) {
+            assert!(
+                !cover.intersects(&popup),
+                "{what}: placement {cover:?} shows through {popup:?}"
+            );
+        }
+        for cover in &viewer.sixels {
+            assert!(
+                !cover.intersects(&popup),
+                "{what}: Sixel {cover:?} shows through {popup:?}"
+            );
+        }
+    }
+}
+
+/// A clean pane holds `image` where `popup` opens over part of it. The popup's client sees
+/// none of the image through it, a native client without the popup keeps the image whole,
+/// and closing the popup restores the image. Returns the ANSI bytes of the popup's frames.
+fn popup_over_a_clean_image(popup: Popup, image: Image) -> String {
+    let now = Instant::now();
+    let rect = popup_rect(popup, now);
+    let (mut screen, receiver, mut viewer, mut other, mut ansi) = graphics_scene();
+    let (pane, anchor) = anchor_under(&mut screen, rect);
+    print_image(&mut screen, pane, anchor, image);
+    render(
+        &mut screen,
+        &receiver,
+        &mut [&mut viewer, &mut other],
+        Some(&mut ansi),
+    );
+    // Positive controls: the image really reaches every client before the popup opens.
+    let delivered = ansi.take_raw();
+    let images = placed_images(&viewer);
+    let before = covers_of(&viewer, &images);
+    let other_before = other.covers();
+    match image {
+        Image::Kitty => {
+            assert_eq!(before.len(), 1, "{popup:?}: {:?}", viewer.placements);
+            assert!(
+                before[0].intersects(&rect),
+                "{popup:?}: {before:?} {rect:?}"
+            );
+            assert_eq!(other_before, before);
+            assert!(
+                delivered.contains("\u{1b}_G"),
+                "the ANSI host gets the Kitty image"
+            );
+        },
+        Image::Sixel => {
+            assert!(
+                viewer.sixels.iter().any(|cover| cover.intersects(&rect)),
+                "{popup:?}: {:?} {rect:?}",
+                viewer.sixels
+            );
+            assert_eq!(other.sixels, viewer.sixels);
+            assert!(
+                delivered.contains("\u{1b}P"),
+                "the ANSI host gets the Sixel"
+            );
+        },
+    }
+
+    open_popup(&mut screen, popup, now);
+    if popup == Popup::Toast {
+        // Half slid in, then fully revealed: the clean pane is cut at each step.
+        screen.notices.notifications[0].reveal = Tween::settled(0.5);
+        render(
+            &mut screen,
+            &receiver,
+            &mut [&mut viewer, &mut other],
+            Some(&mut ansi),
+        );
+        assert_nothing_under_popups(&viewer, &images, "half-revealed toast");
+        screen.notices.notifications[0].reveal = Tween::settled(1.0);
+    }
+    render(
+        &mut screen,
+        &receiver,
+        &mut [&mut viewer, &mut other],
+        Some(&mut ansi),
+    );
+    let popups = viewer.popups();
+    assert!(
+        popups.iter().any(|shown| bounds(shown) == bounds(&rect)),
+        "{popup:?}: {popups:?}"
+    );
+    assert_nothing_under_popups(&viewer, &images, &format!("{popup:?}"));
+    if image == Image::Kitty {
+        assert!(
+            !covers_of(&viewer, &images).is_empty(),
+            "{popup:?}: the uncovered part of the image stays placed"
+        );
+    }
+    if other.popups().is_empty() {
+        assert_eq!(other.covers(), other_before, "{popup:?}: the other viewer");
+    } else {
+        assert_nothing_under_popups(&other, &images, &format!("{popup:?} (other viewer)"));
+    }
+    let during = ansi.take_raw();
+
+    close_popup(&mut screen, popup, now);
+    render(
+        &mut screen,
+        &receiver,
+        &mut [&mut viewer, &mut other],
+        Some(&mut ansi),
+    );
+    assert!(viewer.popups().is_empty());
+    if image == Image::Kitty {
+        // A popup that repaints the pane on closing may re-send the image under a new id.
+        assert_eq!(
+            viewer.covers(),
+            before,
+            "{popup:?}: closing restores the image: {:?}",
+            viewer.placements
+        );
+    }
+    during
+}
+
+#[test]
+fn native_graphics_context_menu_cuts_a_clean_kitty_placement_until_it_closes() {
+    popup_over_a_clean_image(Popup::ContextMenu, Image::Kitty);
+}
+
+#[test]
+fn native_graphics_permission_modal_cuts_a_clean_kitty_placement_until_it_closes() {
+    popup_over_a_clean_image(Popup::PermissionModal, Image::Kitty);
+}
+
+#[test]
+fn native_graphics_toast_and_palette_cut_a_clean_kitty_placement_until_they_close() {
+    popup_over_a_clean_image(Popup::Toast, Image::Kitty);
+    popup_over_a_clean_image(Popup::Palette, Image::Kitty);
+}
+
+#[test]
+fn native_graphics_clean_sixel_under_a_new_toast_or_menu_is_cut_and_not_re_emitted() {
+    for popup in [Popup::Toast, Popup::ContextMenu] {
+        let during = popup_over_a_clean_image(popup, Image::Sixel);
+        // Sixel and Kitty capable ANSI hosts get no image drawn over the popup.
+        assert!(!during.contains("\u{1b}P"), "{popup:?}: {during:?}");
+        assert!(!during.contains("\u{1b}_G"), "{popup:?}: {during:?}");
+    }
+    // The native frame writes the popup's cells, which cut the client's earlier Sixel.
+    let now = Instant::now();
+    let (mut screen, receiver, mut viewer, mut other, mut ansi) = graphics_scene();
+    open_popup(&mut screen, Popup::Toast, now);
+    render(
+        &mut screen,
+        &receiver,
+        &mut [&mut viewer, &mut other],
+        Some(&mut ansi),
+    );
+    assert!(viewer.text().contains(TOAST_TEXT));
+}
+
+#[test]
+fn native_graphics_ansi_receives_pane_images_after_reporting() {
+    let (mut screen, receiver, mut viewer, mut other, mut ansi) = graphics_scene();
+    print_image(&mut screen, 1, (2, 2), Image::Kitty);
+    print_image(&mut screen, 1, (2, 6), Image::Sixel);
+    render(
+        &mut screen,
+        &receiver,
+        &mut [&mut viewer, &mut other],
+        Some(&mut ansi),
+    );
+    let first = ansi.take_raw();
+    assert!(
+        first.contains("\u{1b}_Ga=T") || first.contains("\u{1b}_Ga=t"),
+        "{first:?}"
+    );
+    assert!(first.contains("\u{1b}P"), "{first:?}");
+    // A forced re-render re-sends the inline Sixel; the Kitty image stays resident.
+    tab(&mut screen).set_force_render();
+    render(
+        &mut screen,
+        &receiver,
+        &mut [&mut viewer, &mut other],
+        Some(&mut ansi),
+    );
+    let again = ansi.take_raw();
+    assert!(again.contains("\u{1b}P"), "{again:?}");
+    assert_eq!(viewer.placements.len(), 1);
+    assert!(!viewer.sixels.is_empty());
 }

@@ -2,6 +2,8 @@
 //! a live `TerminalState` applies them with the agreement the capture negotiated, and the test
 //! drives pane and overlay transitions through `yinz action` while the capture runs.
 use super::*;
+use yinz_native_terminal::render::scene::{images_of, ImageKey, ImageQuad};
+use yinz_native_terminal::text::font::CellMetrics;
 use yinz_types::render_negotiation as caps;
 use yinz_types::structured_render::{PaneRect, PANE_FLOATING, PANE_POPUP, PANE_UNDER_FLOATING};
 
@@ -18,6 +20,9 @@ struct LiveRecording {
     state: Option<TerminalState>,
     frames: usize,
     applied_bytes: usize,
+    /// The consumer's cell size: the session's reported cell, so Sixel slices the server
+    /// cuts by rows land where a fresh full repaint puts them.
+    cell: Option<(u32, u32)>,
 }
 
 impl LiveRecording {
@@ -26,6 +31,15 @@ impl LiveRecording {
             state: None,
             frames: 0,
             applied_bytes: 0,
+            cell: None,
+        }
+    }
+
+    /// A recording whose consumer draws images in cells of the session's reported size.
+    fn with_cell(width: u32, height: u32) -> Self {
+        LiveRecording {
+            cell: Some((width, height)),
+            ..Self::new()
         }
     }
 
@@ -43,6 +57,9 @@ impl LiveRecording {
                 // The headless capture offers `Offer::reader` without a shared media proof.
                 let agreement = caps::Offer::reader(None).select(None).unwrap();
                 state.negotiate(agreement, None);
+                if let Some((width, height)) = self.cell {
+                    state.set_cell_size(width, height);
+                }
                 state
             });
             if let Err(error) = state.apply_frame(frame) {
@@ -149,9 +166,13 @@ fn scene_layout() -> String {
 
 /// The terminal ids of the named tiled panes, from the session itself.
 fn pane_id(fixture: &NativeFixture, title: &str) -> u32 {
+    pane_id_in(fixture, SESSION, title)
+}
+
+fn pane_id_in(fixture: &NativeFixture, session: &str, title: &str) -> u32 {
     let output = fixture
         .command()
-        .args(["--session", SESSION, "action", "list-panes", "--json"])
+        .args(["--session", session, "action", "list-panes", "--json"])
         .output()
         .unwrap();
     let panes: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -362,4 +383,434 @@ fn native_scene_tracks_panes_overlays_and_cursor_across_transitions_and_reattach
     );
     fixture.action(SESSION, &["detach"]);
     assert_success(child.wait_with_output().unwrap());
+}
+
+const GRAPHICS_SESSION: &str = "native-graphics-scene";
+/// The cell every viewer of the graphics scene reports, and its recordings draw with.
+const CELL: (u32, u32) = (8, 16);
+
+fn cell_metrics() -> CellMetrics {
+    CellMetrics {
+        width: CELL.0,
+        height: CELL.1,
+        baseline: 0,
+        underline_top: 0,
+        strikeout_top: 0,
+        stroke: 1,
+    }
+}
+
+/// A Kitty placement's cell and source rect.
+type Placement = ((usize, usize), (u32, u32, u32, u32));
+
+/// Painted pixels and placements, as a recording's consumer would draw them.
+impl LiveRecording {
+    fn quads(&self) -> Vec<ImageQuad> {
+        self.state()
+            .map(|state| images_of(state, cell_metrics()))
+            .unwrap_or_default()
+    }
+
+    /// Kitty placements as (cell, source rect), sorted.
+    fn placements(&self) -> Vec<Placement> {
+        let Some(state) = self.state() else {
+            return vec![];
+        };
+        let mut placements: Vec<_> = state
+            .graphics()
+            .placements()
+            .map(|p| {
+                (
+                    (p.cell_x, p.cell_y),
+                    (p.source_x, p.source_y, p.source_width, p.source_height),
+                )
+            })
+            .collect();
+        placements.sort();
+        placements
+    }
+
+    /// Every painted Sixel pixel, later chunks over earlier ones.
+    fn sixel_canvas(&self) -> std::collections::BTreeMap<(i64, i64), [u8; 4]> {
+        let mut canvas = std::collections::BTreeMap::new();
+        for quad in self.quads() {
+            if !matches!(quad.key, ImageKey::Sixel(_)) {
+                continue;
+            }
+            let stride = quad.image.width as usize;
+            for dy in 0..quad.height {
+                for dx in 0..quad.width {
+                    let at = (((quad.source_y + dy) as usize) * stride
+                        + (quad.source_x + dx) as usize)
+                        * 4;
+                    let mut rgba = [0; 4];
+                    rgba.copy_from_slice(&quad.image.pixels[at..at + 4]);
+                    if rgba[3] != 0 {
+                        canvas.insert(
+                            (
+                                i64::from(quad.x) + i64::from(dx),
+                                i64::from(quad.y) + i64::from(dy),
+                            ),
+                            rgba,
+                        );
+                    }
+                }
+            }
+        }
+        canvas
+    }
+
+    fn shows_both_images(&self) -> bool {
+        self.placements().len() == 1 && !self.sixel_canvas().is_empty()
+    }
+
+    /// Whether any painted image pixel lies under `rect`.
+    fn painted_under(&self, rect: &PaneRect) -> bool {
+        let (w, h) = (i64::from(CELL.0), i64::from(CELL.1));
+        let (left, top) = (i64::from(rect.x) * w, i64::from(rect.y) * h);
+        let (right, bottom) = (
+            left + i64::from(rect.cols) * w,
+            top + i64::from(rect.rows) * h,
+        );
+        self.quads().iter().any(|quad| {
+            let stride = quad.image.width as usize;
+            (0..quad.height).any(|dy| {
+                (0..quad.width).any(|dx| {
+                    let (x, y) = (
+                        i64::from(quad.x) + i64::from(dx),
+                        i64::from(quad.y) + i64::from(dy),
+                    );
+                    let at = (((quad.source_y + dy) as usize) * stride
+                        + (quad.source_x + dx) as usize)
+                        * 4;
+                    (left..right).contains(&x)
+                        && (top..bottom).contains(&y)
+                        && quad.image.pixels[at + 3] != 0
+                })
+            })
+        })
+    }
+
+    /// The cells the images covered, from their quads.
+    fn image_cells(&self) -> Vec<PaneRect> {
+        let (w, h) = (CELL.0 as i32, CELL.1 as i32);
+        self.quads()
+            .iter()
+            .map(|quad| PaneRect {
+                x: (quad.x / w) as u16,
+                y: (quad.y / h) as u16,
+                cols: (quad.width as i32 + w - 1) as u16 / w as u16,
+                rows: (quad.height as i32 + h - 1) as u16 / h as u16,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// The tiled pane owning the Kitty placement.
+    fn image_pane(&self) -> Option<PaneRect> {
+        let ((x, y), _) = *self.placements().first()?;
+        self.state()?
+            .geometry()
+            .image_owner_at(x as u16, y as u16)
+            .copied()
+    }
+}
+
+fn overlap(a: &PaneRect, b: &PaneRect) -> bool {
+    a.x < b.x + b.cols && b.x < a.x + a.cols && a.y < b.y + b.rows && b.y < a.y + a.rows
+}
+
+fn graphics_layout(script: &Path) -> String {
+    format!(
+        r#"layout {{
+    pane split_direction="vertical" {{
+        pane name="left" command="/bin/sh" {{ args "-c" "stty -echo; printf {LEFT}; exec /bin/sh"; }}
+        pane name="right" command="python3" {{ args "{}" "scene"; }}
+    }}
+    floating_panes {{
+        pane name="float" x=88 y=0 width=32 height=12 command="/bin/sh" {{ args "-c" "stty -echo; printf {FLOAT}; exec /bin/sh"; }}
+    }}
+}}
+"#,
+        script.display()
+    )
+}
+
+/// Wait on two recordings at once, reading both on every poll.
+fn wait_both(
+    mut children: [&mut Child; 2],
+    recordings: [&mut LiveRecording; 2],
+    paths: [&Path; 2],
+    what: &str,
+    ready: impl Fn(&LiveRecording, &LiveRecording) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let [first, second] = recordings;
+    loop {
+        first.read(paths[0]);
+        second.read(paths[1]);
+        if ready(first, second) {
+            return;
+        }
+        for child in children.iter_mut() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("native client exited with {status} before {what}");
+            }
+        }
+        if Instant::now() >= deadline {
+            for child in children {
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+            panic!(
+                "timed out waiting for {what}\nfirst: {:?} {} sixel pixels\nsecond: {:?} {} sixel pixels",
+                first.placements(),
+                first.sixel_canvas().len(),
+                second.placements(),
+                second.sixel_canvas().len(),
+            );
+        }
+        std::thread::park_timeout(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn native_scene_graphics_follow_panes_hide_under_overlays_and_reconstruct() {
+    let fixture = NativeFixture::new();
+    let script = fixture.fixture.path().join("images.py");
+    fs::write(&script, include_str!("images.py")).unwrap();
+    fs::write(&fixture.layout, graphics_layout(&script)).unwrap();
+    fs::write(
+        &fixture.config,
+        format!("{}notification_timeout 1\n", native_config(NATIVE_PADDING)),
+    )
+    .unwrap();
+    let path = fixture.fixture.path().join("graphics.frames");
+    let mut child = fixture
+        .terminal(GRAPHICS_SESSION, true, &path)
+        .arg("--headless")
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut recording = LiveRecording::with_cell(CELL.0, CELL.1);
+    wait(&mut child, &mut recording, &path, "the left marker", |r| {
+        r.text().contains(LEFT) && r.tiled().len() == 2
+    });
+    // The headless capture never reports pixels. A text-profile reader reports the 8x16
+    // cell, which becomes the session's: without it no Sixel is composed and no image cut.
+    let _cell_reporter = super::negotiation::text_viewer_in(&fixture, GRAPHICS_SESSION);
+    // Start with the floating layer hidden, whichever way the layout opened it.
+    if !recording.floats().is_empty() {
+        fixture.action(GRAPHICS_SESSION, &["toggle-floating-panes"]);
+        wait(&mut child, &mut recording, &path, "floats hidden", |r| {
+            r.floats().is_empty() && !r.text().contains(FLOAT)
+        });
+    }
+    fs::write(fixture.fixture.path().join("scene-1"), []).unwrap();
+    wait(&mut child, &mut recording, &path, "both images", |r| {
+        r.text().contains("SCENE-SENT") && r.shows_both_images()
+    });
+    let image_pane = recording.image_pane().expect("the placement has an owner");
+    let at_rest = (recording.placements(), recording.sixel_canvas());
+    let cells = recording.image_cells();
+    let relative = |r: &LiveRecording| {
+        let pane = r.image_pane()?;
+        let ((x, y), source) = *r.placements().first()?;
+        Some(((x - usize::from(pane.x), y - usize::from(pane.y)), source))
+    };
+    let at_rest_relative = relative(&recording);
+
+    // Moving the image pane moves both images with it.
+    let right = pane_id_in(&fixture, GRAPHICS_SESSION, "right");
+    let left = pane_id_in(&fixture, GRAPHICS_SESSION, "left");
+    fixture.action(
+        GRAPHICS_SESSION,
+        &["move-pane", "--pane-id", &format!("terminal_{right}")],
+    );
+    wait(
+        &mut child,
+        &mut recording,
+        &path,
+        "images moved with their pane",
+        |r| {
+            r.image_pane().is_some_and(|pane| pane.x != image_pane.x)
+                && relative(r) == at_rest_relative
+                && !r.sixel_canvas().is_empty()
+                && r.image_cells()
+                    .iter()
+                    .all(|cells| r.image_pane().is_some_and(|pane| overlap(cells, &pane)))
+        },
+    );
+    fixture.action(
+        GRAPHICS_SESSION,
+        &["move-pane", "--pane-id", &format!("terminal_{right}")],
+    );
+    wait(
+        &mut child,
+        &mut recording,
+        &path,
+        "images moved back",
+        |r| r.image_pane() == Some(image_pane) && (r.placements(), r.sixel_canvas()) == at_rest,
+    );
+    // Resizing the left pane moves the image pane's left edge; the images stay anchored to it.
+    fixture.action(
+        GRAPHICS_SESSION,
+        &[
+            "resize",
+            "increase",
+            "right",
+            "--pane-id",
+            &format!("terminal_{left}"),
+        ],
+    );
+    wait(
+        &mut child,
+        &mut recording,
+        &path,
+        "images follow a resize",
+        |r| {
+            r.image_pane().is_some_and(|pane| pane.x > image_pane.x)
+                && relative(r).is_some_and(|(cell, _)| cell == at_rest_relative.unwrap().0)
+                && !r.sixel_canvas().is_empty()
+        },
+    );
+    fixture.action(
+        GRAPHICS_SESSION,
+        &[
+            "resize",
+            "decrease",
+            "right",
+            "--pane-id",
+            &format!("terminal_{left}"),
+        ],
+    );
+    wait(
+        &mut child,
+        &mut recording,
+        &path,
+        "the resize undone",
+        |r| r.image_pane() == Some(image_pane) && (r.placements(), r.sixel_canvas()) == at_rest,
+    );
+
+    // The floating pane covers the images: nothing of them shows through it.
+    fixture.action(GRAPHICS_SESSION, &["toggle-floating-panes"]);
+    wait(
+        &mut child,
+        &mut recording,
+        &path,
+        "the float over the images",
+        |r| {
+            r.floats().len() == 1
+                && cells.iter().any(|cells| overlap(cells, &r.floats()[0]))
+                && !r.painted_under(&r.floats()[0])
+        },
+    );
+    fixture.action(GRAPHICS_SESSION, &["toggle-floating-panes"]);
+    wait(&mut child, &mut recording, &path, "the float gone", |r| {
+        r.floats().is_empty() && (r.placements(), r.sixel_canvas()) == at_rest
+    });
+
+    // A toast slides in over the clean image pane and hides what it covers, then expires.
+    fixture.action(GRAPHICS_SESSION, &["notify", TOAST]);
+    wait(
+        &mut child,
+        &mut recording,
+        &path,
+        "the toast over the images",
+        |r| {
+            let popups = r.popups();
+            r.text().contains(TOAST)
+                && popups.len() == 1
+                && cells.iter().any(|cells| overlap(cells, &popups[0]))
+                && !r.painted_under(&popups[0])
+        },
+    );
+    wait(
+        &mut child,
+        &mut recording,
+        &path,
+        "the toast expires",
+        |r| {
+            r.popups().is_empty()
+                && !r.text().contains(TOAST)
+                && (r.placements(), r.sixel_canvas()) == at_rest
+        },
+    );
+
+    // The other pane fullscreen hides the image pane, retiring both images; they return.
+    fixture.action(
+        GRAPHICS_SESSION,
+        &[
+            "toggle-fullscreen",
+            "--pane-id",
+            &format!("terminal_{left}"),
+        ],
+    );
+    wait(&mut child, &mut recording, &path, "images retired", |r| {
+        r.panes().len() == 1 && r.placements().is_empty() && r.sixel_canvas().is_empty()
+    });
+    fixture.action(
+        GRAPHICS_SESSION,
+        &[
+            "toggle-fullscreen",
+            "--pane-id",
+            &format!("terminal_{left}"),
+        ],
+    );
+    wait(
+        &mut child,
+        &mut recording,
+        &path,
+        "images shown again",
+        |r| r.tiled().len() == 2 && (r.placements(), r.sixel_canvas()) == at_rest,
+    );
+
+    // A second capture attaches while the first stays: the server rebuilds the same images
+    // for the new attachment, next to a client that kept its state through every change.
+    let second_path = fixture.fixture.path().join("graphics-second.frames");
+    let mut second = fixture
+        .terminal(GRAPHICS_SESSION, false, &second_path)
+        .arg("--headless")
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut second_recording = LiveRecording::with_cell(CELL.0, CELL.1);
+    wait_both(
+        [&mut child, &mut second],
+        [&mut recording, &mut second_recording],
+        [&path, &second_path],
+        "the new attachment's images",
+        |first, second| {
+            first.shows_both_images()
+                && (second.placements(), second.sixel_canvas())
+                    == (first.placements(), first.sixel_canvas())
+        },
+    );
+    let scene = (recording.placements(), recording.sixel_canvas());
+    assert_eq!(scene, at_rest);
+    // `action detach` ends one client of its choosing; with several attached, end both
+    // captures by disconnecting them.
+    for capture in [&mut child, &mut second] {
+        capture.kill().unwrap();
+        capture.wait().unwrap();
+    }
+
+    // After both leave, a reattached capture reconstructs the images again.
+    let path = fixture.fixture.path().join("graphics-reattach.frames");
+    let mut child = fixture
+        .terminal(GRAPHICS_SESSION, false, &path)
+        .arg("--headless")
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut reattached = LiveRecording::with_cell(CELL.0, CELL.1);
+    wait(
+        &mut child,
+        &mut reattached,
+        &path,
+        "the reattached images",
+        |r| (r.placements(), r.sixel_canvas()) == scene,
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
 }

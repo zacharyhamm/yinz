@@ -623,14 +623,14 @@ mod scene {
             ],
             "the scene arrives with popups last, in paint order"
         );
-        let placements: Vec<_> = scene.viewer.graphics().placements().collect();
+        // The palette covers the whole image, so the writer cuts all of it; the cell under the
+        // palette still belongs to the pane, not to the popup.
         assert_eq!(
-            placements.len(),
-            1,
-            "the image under the palette is accepted"
+            scene.viewer.graphics().placements().count(),
+            0,
+            "the image under the palette is hidden"
         );
-        let (x, y) = (placements[0].cell_x as u16, placements[0].cell_y as u16);
-        assert_eq!((x, y), (0, 1));
+        let (x, y) = (0, 1);
         assert_eq!(
             scene.viewer.geometry().content_pane_at(x, y).unwrap().flags & PANE_POPUP,
             PANE_POPUP
@@ -661,7 +661,13 @@ mod scene {
         assert_eq!(scene.viewer.cursor_position(), (1, 4));
         assert_eq!(scene.viewer.cursor_shape(), CursorShape::Beam);
         assert_eq!(scene.viewer.geometry().panes, vec![pane(0), pane(1)]);
-        assert_eq!(scene.viewer.graphics().placements().count(), 1);
+        let placements: Vec<_> = scene.viewer.graphics().placements().collect();
+        assert_eq!(
+            placements.len(),
+            1,
+            "the image returns when the palette closes"
+        );
+        assert_eq!((placements[0].cell_x, placements[0].cell_y), (0, 1));
     }
 
     #[test]

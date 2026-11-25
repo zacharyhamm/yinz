@@ -2198,3 +2198,90 @@ mod native_shifts {
         assert_matches_a_full_repaint(&mut screen, &receiver, &mut received, &[a, b]);
     }
 }
+
+/// The documented single-cell-size limitation: one session cell size, set by the client that
+/// reported last, scales every recipient's images. Each client's own cell is still tracked.
+#[test]
+fn native_graphics_single_session_cell_size_scales_every_recipient() {
+    use yinz_types::render_negotiation::{Offer, Request};
+    use yinz_types::structured_render::{decode, GraphicsRecord};
+    let size = Size { cols: 80, rows: 20 };
+    let (first, second) = (ClientId::new(1), ClientId::new(3));
+    let mut screen = create_non_mirrored_screen(size);
+    let receiver = screen_wired_to_server(&mut screen);
+    new_tab(&mut screen, 1, TabId::new(0));
+    screen.add_client(second).expect("TEST");
+    screen.set_client_size(second, size).expect("TEST");
+    for client in [first, second] {
+        screen
+            .negotiate_render(client, Request::Offer(Offer::reader(None)))
+            .expect("TEST");
+    }
+    let small = SizeInPixels {
+        width: 8,
+        height: 16,
+    };
+    let large = SizeInPixels {
+        width: 12,
+        height: 24,
+    };
+    for (client, cell) in [(first, small), (second, large)] {
+        screen.update_pixel_dimensions(
+            client,
+            PixelDimensions {
+                text_area_grid_size: None,
+                character_cell_size: Some(cell),
+                text_area_size: None,
+            },
+        );
+    }
+    assert_eq!(*screen.core.character_cell_size.borrow(), Some(large));
+    assert_eq!(screen.core.client_cell_pixel_sizes[&first], Some(small));
+    assert_eq!(screen.core.client_cell_pixel_sizes[&second], Some(large));
+    while receiver.try_recv().is_ok() {}
+
+    // A 32x32 raster fitted to 4 x 2 cells is scaled with the session cell for both clients.
+    screen
+        .get_active_tab_mut(first)
+        .expect("TEST")
+        .handle_pty_bytes(
+            TerminalId::new(1),
+            yinz_terminal::panes::kitty_graphics::test_support::apc_b64(
+                "a=T,f=24,s=32,v=32,i=1,c=4,r=2,C=1,q=2",
+                &[0x40; 32 * 32 * 3],
+            ),
+        )
+        .expect("TEST");
+    screen.render_to_clients().expect("TEST");
+    let mut seen = HashMap::new();
+    while let Ok((instruction, _)) = receiver.try_recv() {
+        if let ServerInstruction::RenderFrames(frames) = instruction {
+            for (client, bytes) in frames {
+                for record in decode(&bytes).expect("TEST").graphics() {
+                    match record {
+                        GraphicsRecord::Residency { width, height, .. } => {
+                            seen.entry(client).or_insert((None, None)).0 = Some((width, height));
+                        },
+                        GraphicsRecord::Placement {
+                            source_width,
+                            source_height,
+                            ..
+                        } => {
+                            seen.entry(client).or_insert((None, None)).1 =
+                                Some((source_width, source_height));
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+    let scaled = (4 * large.width as u32, 2 * large.height as u32);
+    for client in [first, second] {
+        assert_eq!(
+            seen.get(&client),
+            Some(&(Some(scaled), Some(scaled))),
+            "client {client} gets the raster and placement of the session cell size"
+        );
+    }
+}

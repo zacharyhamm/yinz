@@ -102,13 +102,17 @@ fn start_images(mode: &str) -> NativeFixture {
 }
 
 fn server(fixture: &NativeFixture) -> UnixStream {
+    server_in(fixture, SESSION)
+}
+
+fn server_in(fixture: &NativeFixture, session: &str) -> UnixStream {
     bounded(
         UnixStream::connect(
             fixture
                 .fixture
                 .socket_dir()
                 .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR)
-                .join(SESSION),
+                .join(session),
         )
         .unwrap(),
     )
@@ -118,16 +122,27 @@ fn attach(fixture: &NativeFixture) -> UnixStream {
     advertised_attachment(fixture).0
 }
 
+/// The terminal size every attachment here reports unless a test sizes it.
+const ATTACH_SIZE: Size = Size {
+    rows: 40,
+    cols: 120,
+};
+
 fn advertised_attachment(fixture: &NativeFixture) -> (UnixStream, Vec<u8>) {
-    let mut stream = server(fixture);
+    advertised_attachment_in(fixture, SESSION, ATTACH_SIZE)
+}
+
+fn advertised_attachment_in(
+    fixture: &NativeFixture,
+    session: &str,
+    size: Size,
+) -> (UnixStream, Vec<u8>) {
+    let mut stream = server_in(fixture, session);
     send(
         &mut stream,
         Client::AttachClient {
             cli_assets: CliAssets {
-                terminal_window_size: Size {
-                    rows: 40,
-                    cols: 120,
-                },
+                terminal_window_size: size,
                 ..Default::default()
             },
             tab_number_to_focus: None,
@@ -161,7 +176,13 @@ fn advertised_attachment(fixture: &NativeFixture) -> (UnixStream, Vec<u8>) {
 }
 
 fn text_viewer(fixture: &NativeFixture) -> UnixStream {
-    let mut stream = attach(fixture);
+    text_viewer_in(fixture, SESSION)
+}
+
+/// A native text-profile reader (no graphics) that reports an 8x16 cell, which becomes the
+/// session's cell size, and waits for the pane fixture to see it. It is not an ANSI client.
+pub(super) fn text_viewer_in(fixture: &NativeFixture, session: &str) -> UnixStream {
+    let mut stream = advertised_attachment_in(fixture, session, ATTACH_SIZE).0;
     let mut text = caps::Offer::reader(None);
     text.features = 0;
     send(
@@ -2281,11 +2302,16 @@ impl PortableViewer {
     /// Attach, negotiate chunked media without a proof and return the unacknowledged
     /// first full repaint.
     fn attach(fixture: &NativeFixture) -> (Self, Carried) {
-        let (stream, tag) = advertised_attachment(fixture);
+        Self::attach_sized(fixture, ATTACH_SIZE)
+    }
+
+    /// `attach` from a terminal of `size`, larger or smaller than the tab.
+    fn attach_sized(fixture: &NativeFixture, size: Size) -> (Self, Carried) {
+        let (stream, tag) = advertised_attachment_in(fixture, SESSION, size);
         let mut viewer = Self {
             stream,
             tag,
-            state: TerminalState::new(40, 120),
+            state: TerminalState::new(size.rows, size.cols),
             last: 0,
         };
         viewer.send(Client::NativeRenderRequest(caps::Request::Offer(
@@ -2517,9 +2543,61 @@ struct AnsiViewer {
     stream: UnixStream,
     renders: std::sync::mpsc::Receiver<String>,
     reader: std::thread::JoinHandle<()>,
+    /// Every render received by `wait_render_matching`, in order.
+    seen: std::cell::RefCell<String>,
 }
 
 impl AnsiViewer {
+    /// An ANSI attachment that answers the host probes as a Sixel and Kitty capable terminal
+    /// with 8x16 cells does: the production client's replies, on the same stream. The Sixel
+    /// answer reaches the screen directly and the Kitty answer through the server loop, so the
+    /// screen applies them in this order.
+    fn attach_with_graphics(fixture: &NativeFixture) -> Self {
+        let mut viewer = Self::attach(fixture);
+        for message in [
+            Client::TerminalPixelDimensions {
+                pixel_dimensions: PixelDimensions {
+                    character_cell_size: Some(SizeInPixels {
+                        width: 8,
+                        height: 16,
+                    }),
+                    ..Default::default()
+                },
+            },
+            Client::SixelSupport { supported: true },
+            Client::KittyGraphicsSupport { supported: true },
+        ] {
+            send(&mut viewer.stream, message);
+        }
+        viewer
+    }
+
+    /// The length of everything `wait_render_matching` has seen so far.
+    fn seen_len(&self) -> usize {
+        self.seen.borrow().len()
+    }
+
+    /// Wait until the renders received since `from` satisfy `ready`; returns them.
+    fn wait_render_matching(
+        &self,
+        what: &str,
+        from: usize,
+        ready: impl Fn(&str) -> bool,
+    ) -> String {
+        let deadline = Instant::now() + BUDGET;
+        loop {
+            if ready(&self.seen.borrow()[from..]) {
+                return self.seen.borrow()[from..].to_owned();
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let content = self
+                .renders
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("ANSI client did not render {what}"));
+            self.seen.borrow_mut().push_str(&content);
+        }
+    }
+
     fn attach(fixture: &NativeFixture) -> Self {
         let stream = attach(fixture);
         let mut reading = stream.try_clone().unwrap();
@@ -2550,6 +2628,7 @@ impl AnsiViewer {
             stream,
             renders,
             reader,
+            seen: std::cell::RefCell::new(String::new()),
         }
     }
 
@@ -2834,4 +2913,139 @@ fn native_media_reconnect_mid_transfer_fences_delayed_old_generation_events() {
     assert_eq!(new.image_shades(), [1]);
     assert_eq!(grid(&new.state), size);
     replace(&fixture, &mut text, 2);
+}
+
+/// A placement's cell within its pane's content, its source size and the pane's origin.
+type Placed = ((u16, u16), (u32, u32), (u16, u16));
+
+/// The placement's cell relative to its owning pane's content, its source rect, and the
+/// owning pane's origin, as `state` shows them.
+fn placed(state: &TerminalState) -> Vec<Placed> {
+    let geometry = state.geometry();
+    state
+        .graphics()
+        .placements()
+        .filter_map(|p| {
+            let (x, y) = (u16::try_from(p.cell_x).ok()?, u16::try_from(p.cell_y).ok()?);
+            let pane = geometry.image_owner_at(x, y)?;
+            Some((
+                (x - pane.content_x(), y - pane.content_y()),
+                (p.source_width, p.source_height),
+                (pane.x, pane.y),
+            ))
+        })
+        .collect()
+}
+
+fn placed_shade(state: &TerminalState) -> Vec<u8> {
+    state
+        .graphics()
+        .placements()
+        .filter_map(|p| state.graphics().image(p.image_id))
+        .map(|image| image.pixels[0])
+        .collect()
+}
+
+#[test]
+fn render_negotiation_composes_graphics_for_two_native_sizes_and_ansi() {
+    let fixture = start_images("scene");
+    // The text-profile reader fixes the session cell at 8x16 and releases the fixture.
+    let _text = text_viewer(&fixture);
+    let ansi = AnsiViewer::attach_with_graphics(&fixture);
+    // A content barrier: the screen applied the Kitty answer before the images are sent. A
+    // changed answer also re-renders every tab, so a raced gate still converges.
+    // Native viewers take Kitty support from their agreement and log no probe answer.
+    wait_until("the ANSI client's Kitty answer", || {
+        let log = fixture.log_text();
+        log.lines()
+            .any(|line| line.contains("kitty graphics: client") && line.contains("probe=true"))
+            .then_some(())
+    });
+    // The session is as large as its smallest interactive client: a small portable viewer
+    // sizes the tab, and the shared viewer and a larger portable one see it centered.
+    let (mut small, first) = PortableViewer::attach_sized(
+        &fixture,
+        Size {
+            rows: 30,
+            cols: 100,
+        },
+    );
+    small.state.set_cell_size(8, 16);
+    small.ack(first.seq);
+    let (mut local, first) = SharedViewer::attach(&fixture);
+    local.state.set_cell_size(8, 16);
+    local.ack(first.seq);
+    let (mut large, first) = PortableViewer::attach_sized(
+        &fixture,
+        Size {
+            rows: 50,
+            cols: 140,
+        },
+    );
+    large.state.set_cell_size(8, 16);
+    large.ack(first.seq);
+    let from = ansi.seen_len();
+    trigger(&fixture, "scene-1");
+    small.frames_until("SCENE-SENT");
+    small.ack(small.last);
+    local.frames_until("SCENE-SENT");
+    local.ack(local.last);
+    large.frames_until("SCENE-SENT");
+    large.ack(large.last);
+
+    // Each native viewer shows the image at the same place in its pane, wherever its
+    // presentation puts the pane, and the Sixel beside it.
+    let at_small = placed(&small.state);
+    assert_eq!(at_small.len(), 1, "{at_small:?}");
+    let (cell, source, small_pane) = at_small[0];
+    assert_eq!(source, (32, 32));
+    for (name, state, offset) in [
+        ("shared", &local.state, ((120 - 100) / 2, (40 - 30) / 2)),
+        (
+            "large portable",
+            &large.state,
+            ((140 - 100) / 2, (50 - 30) / 2),
+        ),
+    ] {
+        let at = placed(state);
+        assert_eq!(at.len(), 1, "{name}: {at:?}");
+        assert_eq!((at[0].0, at[0].1), (cell, source), "{name}");
+        assert_eq!(
+            at[0].2,
+            (small_pane.0 + offset.0, small_pane.1 + offset.1),
+            "{name}: the pane is offset by the centered presentation"
+        );
+    }
+    for state in [&small.state, &local.state, &large.state] {
+        assert!(state.sixels().chunks().next().is_some());
+    }
+
+    // The ANSI host gets the Kitty transmit and placement and the Sixel.
+    ansi.wait_render_matching("the Kitty image and the Sixel", from, |content| {
+        content.contains("\u{1b}_Ga=t")
+            && content.contains("\u{1b}_Ga=p")
+            && content.contains("\u{1b}P")
+    });
+
+    // A replacement: each native viewer drops the stale placement and shows the new raster;
+    // the ANSI host deletes the old image before the new transmit.
+    let from = ansi.seen_len();
+    trigger(&fixture, "scene-2");
+    small.frames_until("SCENE-REPLACED");
+    small.ack(small.last);
+    local.frames_until("SCENE-REPLACED");
+    local.ack(local.last);
+    large.frames_until("SCENE-REPLACED");
+    large.ack(large.last);
+    for state in [&small.state, &local.state, &large.state] {
+        assert_eq!(placed_shade(state), [2], "one placement, the new raster");
+        assert_eq!(placed(state).len(), 1);
+    }
+    let replaced = ansi.wait_render_matching("the replacement", from, |content| {
+        content
+            .find("\u{1b}_Ga=d")
+            .is_some_and(|delete| content[delete..].contains("\u{1b}_Ga=t"))
+    });
+    assert!(replaced.contains("\u{1b}_Ga=p"), "{replaced:?}");
+    ansi.finish();
 }

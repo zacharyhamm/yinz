@@ -54,6 +54,166 @@ pub struct NativeRenderState {
     last_geometry: Option<GeometryRecord>,
     /// Each pane's scrollback viewing offset as of the last frame with geometry.
     scroll_offsets: HashMap<PaneId, TrackedScroll>,
+    /// Each visible pane's Kitty chunks from its last render, before the popup cut, so a
+    /// popup that appears, moves or leaves re-cuts a pane that did not render.
+    retained_kitty: HashMap<PaneId, Vec<RetainedKittyChunk>>,
+    /// The popup rects the last frame cut images with, in tab coordinates.
+    last_popups: Vec<CellRect>,
+}
+
+/// A pane's Kitty chunk as it last rendered, with the raster it showed.
+struct RetainedKittyChunk {
+    chunk: KittyImageChunk,
+    raster_revision: Option<u64>,
+}
+
+/// `items` without exact repeats, in order. A client that one pass renders and then repaints
+/// for itself (an attachment's targeted repaint into the same output) receives each shown
+/// pane's images twice, as identical chunks; a native frame carries each once.
+fn without_repeats<T>(items: Vec<T>, same: impl Fn(&T, &T) -> bool) -> Vec<T> {
+    let mut kept: Vec<T> = Vec::with_capacity(items.len());
+    for item in items {
+        if !kept.iter().any(|seen| same(seen, &item)) {
+            kept.push(item);
+        }
+    }
+    kept
+}
+
+fn same_sixel_chunk(a: &SixelImageChunk, b: &SixelImageChunk) -> bool {
+    (
+        a.sixel_image_id,
+        a.cell_x,
+        a.cell_y,
+        a.sixel_image_pixel_x,
+        a.sixel_image_pixel_y,
+        a.sixel_image_pixel_width,
+        a.sixel_image_pixel_height,
+    ) == (
+        b.sixel_image_id,
+        b.cell_x,
+        b.cell_y,
+        b.sixel_image_pixel_x,
+        b.sixel_image_pixel_y,
+        b.sixel_image_pixel_width,
+        b.sixel_image_pixel_height,
+    )
+}
+
+/// Cut image chunks under `rects`, painted above them in cells of `cell_size`. Without a
+/// cell size nothing is cut, as with the floating-pane cut.
+fn cut_kitty_under(
+    chunks: Vec<KittyImageChunk>,
+    rects: &[CellRect],
+    cell_size: Option<SizeInPixels>,
+) -> Vec<KittyImageChunk> {
+    match cell_size {
+        Some(cell_size) if !rects.is_empty() && !chunks.is_empty() => {
+            FloatingPanesStack::occluding(rects.iter().copied())
+                .visible_kitty_image_chunks(chunks, None, &cell_size)
+        },
+        _ => chunks,
+    }
+}
+
+/// One native client's Kitty chunks this frame, before the popup cut.
+struct PopupCut<'a> {
+    chunks_by_pane: &'a mut HashMap<PaneId, Vec<KittyImageChunk>>,
+    rendered_panes: &'a mut HashSet<PaneId>,
+    visible_panes: Option<&'a HashSet<PaneId>>,
+    popups: &'a [CellRect],
+    overlay_tags: &'a [OverlayKittyTag],
+    cell_size: Option<SizeInPixels>,
+    cleared: bool,
+}
+
+impl NativeRenderState {
+    /// Cut this frame's Kitty chunks under the client's popups, in paint order. Pane chunks
+    /// are cut by every popup at the session cell size they were built with. An overlay image
+    /// is cut only by the popups painted after it, at its own cell size. A pane that did not
+    /// render is re-cut from its retained chunks when the popups changed, so its placements
+    /// follow a popup that opens, moves or closes over it.
+    fn cut_kitty_under_popups(&mut self, cut: PopupCut<'_>, store: &KittyImageStore) {
+        let PopupCut {
+            chunks_by_pane,
+            rendered_panes,
+            visible_panes,
+            popups,
+            overlay_tags,
+            cell_size,
+            cleared,
+        } = cut;
+        let tag_of = |pane: PaneId, chunk: &KittyImageChunk| {
+            overlay_tags
+                .iter()
+                .find(|tag| tag.pane == pane && tag.placement_uid == chunk.placement_uid)
+        };
+        // A clear erases every placement, so only panes that render again keep chunks.
+        self.retained_kitty.retain(|pane, _| {
+            visible_panes.is_none_or(|visible| visible.contains(pane))
+                && (!cleared || rendered_panes.contains(pane))
+        });
+        for pane in rendered_panes.iter() {
+            let retained = chunks_by_pane
+                .get(pane)
+                .into_iter()
+                .flatten()
+                .filter(|chunk| tag_of(*pane, chunk).is_none())
+                .map(|chunk| RetainedKittyChunk {
+                    chunk: *chunk,
+                    raster_revision: store.raster_revision(chunk.internal_image_id),
+                })
+                .collect();
+            self.retained_kitty.insert(*pane, retained);
+        }
+        for (pane, chunks) in chunks_by_pane.iter_mut() {
+            let (tagged, untagged): (Vec<_>, Vec<_>) = std::mem::take(chunks)
+                .into_iter()
+                .partition(|chunk| tag_of(*pane, chunk).is_some());
+            *chunks = cut_kitty_under(untagged, popups, cell_size);
+            for chunk in tagged {
+                let Some(tag) = tag_of(*pane, &chunk) else {
+                    continue;
+                };
+                let above = &popups[tag.popups_before.min(popups.len())..];
+                chunks.extend(cut_kitty_under(vec![chunk], above, Some(tag.cell_size)));
+            }
+        }
+        let changed = self.last_popups.as_slice() != popups;
+        self.last_popups = popups.to_vec();
+        if !changed || cell_size.is_none() {
+            return;
+        }
+        let mut clean: Vec<PaneId> = self
+            .retained_kitty
+            .keys()
+            .filter(|pane| !rendered_panes.contains(pane))
+            .copied()
+            .collect();
+        clean.sort_by_key(|pane| pane_sort_key(*pane));
+        for pane in clean {
+            // A chunk of a replaced or freed raster is not re-placed: the pane renders again
+            // when its raster changes.
+            let live: Vec<KittyImageChunk> = self.retained_kitty[&pane]
+                .iter()
+                .filter(|retained| {
+                    retained.raster_revision.is_some()
+                        && store.raster_revision(retained.chunk.internal_image_id)
+                            == retained.raster_revision
+                })
+                .map(|retained| retained.chunk)
+                .collect();
+            if live.is_empty() {
+                continue;
+            }
+            // Merged with this frame's overlay images of the pane, which stay placed.
+            chunks_by_pane
+                .entry(pane)
+                .or_default()
+                .extend(cut_kitty_under(live, popups, cell_size));
+            rendered_panes.insert(pane);
+        }
+    }
 }
 
 /// A pane's scrollback viewing state, listed in the order of the geometry record's panes.
@@ -730,6 +890,9 @@ impl Output {
         let mut frames = HashMap::new();
         for (client, state) in clients {
             let Some(chunks) = self.client_character_chunks.remove(client) else {
+                // Nothing of this pass reaches the client, so nothing of it is compared later.
+                self.native_popups.remove(client);
+                self.overlay_kitty_tags.remove(client);
                 continue;
             };
             let size = sizes.get(client).copied().unwrap_or(Size {
@@ -892,7 +1055,11 @@ impl Output {
                         if default_background && WireColor::unpack(cell.bg) != WireColor::Default {
                             cell.attrs |= ATTR_THEME_BACKGROUND;
                         }
-                        if character.has_attached() {
+                        if character.character == PLACEHOLDER {
+                            // Native clients take the image as placements; the cell, and its
+                            // diacritics, would only draw a fallback glyph.
+                            cell.ch = ' ' as u32;
+                        } else if character.has_attached() {
                             member_text.clear();
                             character.push_text_to(&mut member_text);
                             // A narrow cell keeps its text presentation, as on ANSI hosts.
@@ -909,9 +1076,6 @@ impl Output {
                                 },
                                 (None, _) => ' ' as u32,
                             };
-                        }
-                        if !kitty && character.character == PLACEHOLDER {
-                            cell.ch = ' ' as u32;
                         }
                         if offset > 0 {
                             cell.attrs |= ATTR_GROUP_CONTINUE;
@@ -983,6 +1147,17 @@ impl Output {
                     .collect(),
             });
             let popups = self.native_popups.remove(client).unwrap_or_default();
+            // Images are cut under the popups this client sees, in tab coordinates.
+            let popup_rects: Vec<CellRect> = popups
+                .iter()
+                .map(|popup| CellRect {
+                    x: popup.x.into(),
+                    y: popup.y.into(),
+                    cols: popup.cols.into(),
+                    rows: popup.rows.into(),
+                })
+                .collect();
+            let cell_size = *self.character_cell_size.borrow();
             // A client without tab geometry this frame keeps the absent-geometry meaning, so
             // popups alone never stand in for the scene.
             if let Some(mut geometry) = self
@@ -1029,13 +1204,27 @@ impl Output {
             }
             builder.set_cursor(cursor);
             self.post_vte_instructions.remove(client);
-            // Sixel already has cropped, occluded slices at this stage.
+            // Sixel already has cropped slices, occluded by floating panes, at this stage. The
+            // popups cut them here; a Sixel the frame does not re-send is cut by the client
+            // under the popup's written cells.
             if let Some(chunks) = self
                 .sixel_chunks
                 .remove(client)
                 .filter(|_| state.agreement.features & caps::SIXEL != 0)
             {
-                for chunk in chunks {
+                let chunks = without_repeats(chunks, same_sixel_chunk);
+                let chunks = match cell_size {
+                    Some(cell_size) if !popup_rects.is_empty() => {
+                        FloatingPanesStack::occluding(popup_rects.iter().copied())
+                            .visible_sixel_image_chunks(chunks, None, &cell_size)
+                    },
+                    _ => chunks,
+                };
+                // An occlusion cut can leave an empty slice, as when a popup covers an image's
+                // last row: it has no raster, and a reader rejects an empty one.
+                for chunk in chunks.into_iter().filter(|chunk| {
+                    chunk.sixel_image_pixel_width > 0 && chunk.sixel_image_pixel_height > 0
+                }) {
                     if let Some(payload) = self.sixel_image_store.borrow_mut().serialize_image(
                         chunk.sixel_image_id,
                         chunk.sixel_image_pixel_x,
@@ -1055,11 +1244,18 @@ impl Output {
                     }
                 }
             }
-            let chunks_by_pane = self.client_kitty_chunks.remove(client).unwrap_or_default();
-            let rendered_panes = self
+            let mut chunks_by_pane: HashMap<PaneId, Vec<KittyImageChunk>> = self
+                .client_kitty_chunks
+                .remove(client)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(pane, chunks)| (pane, without_repeats(chunks, |a, b| a == b)))
+                .collect();
+            let mut rendered_panes = self
                 .client_rendered_kitty_panes
                 .remove(client)
                 .unwrap_or_default();
+            let overlay_tags = self.overlay_kitty_tags.remove(client).unwrap_or_default();
             let updated_placements = self
                 .client_updated_kitty_placements
                 .remove(client)
@@ -1069,6 +1265,23 @@ impl Output {
             // The frame's clear is final here, and the client discards incomplete transfers
             // on exactly the frames whose header clears.
             state.prune_frame_transfers(cleared, kitty, &mut records);
+            if kitty {
+                state.cut_kitty_under_popups(
+                    PopupCut {
+                        chunks_by_pane: &mut chunks_by_pane,
+                        rendered_panes: &mut rendered_panes,
+                        visible_panes: visible.as_ref(),
+                        popups: &popup_rects,
+                        overlay_tags: &overlay_tags,
+                        cell_size,
+                        cleared,
+                    },
+                    &self.kitty_image_store.borrow(),
+                );
+            } else {
+                state.retained_kitty.clear();
+                state.last_popups = popup_rects;
+            }
             if kitty {
                 flatten_kitty_frame(
                     KittyFrameInput {
