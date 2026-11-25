@@ -606,6 +606,7 @@ impl App {
     /// so its queued renames and terminal results take effect before deciding whether to retry.
     fn take_failed_switch(&mut self) -> Option<PendingSwitch> {
         let pending = self.pending_switch.take()?;
+        self.retire_updates(pending.id);
         if pending.attempt.is_some()
             && let Some(outcome) =
                 queued_attachment_end(&pending.messages, &mut self.args.session_name)

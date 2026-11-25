@@ -22,7 +22,7 @@ pub fn exercise_live_switch(opts: CliArgs, cli_switch: impl FnOnce()) -> Result<
         Arc::new(move |id| wake.send(id).is_ok()),
         Clipboard::in_memory,
     )?;
-    app.open_connection(None)?;
+    app.open_connection(None, Host::Embedding)?;
     let until =
         |app: &mut App, what: &str, promote: bool, done: &dyn Fn(&App) -> bool| -> Result<()> {
             let limit = Instant::now() + Duration::from_secs(15);

@@ -69,7 +69,7 @@ impl ForwardedWindow {
             Arc::new(move |id| wake.send(id).is_ok()),
             Clipboard::in_memory,
         )?;
-        app.start_session(Some(connection))?;
+        app.start_session(Some(connection), crate::Host::Embedding)?;
         let surface = Self::surface_for(&app, app.connection_geometry.seed);
         Ok(Self {
             app,

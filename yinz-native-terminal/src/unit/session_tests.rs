@@ -1119,3 +1119,52 @@ fn forwarded_writes_keep_the_bound_their_opener_chose() {
         );
     }
 }
+
+#[test]
+fn native_update_advertisement_stays_disabled_for_all_graphical_openings() {
+    use interprocess::os::unix::uds_local_socket::Stream;
+    let args = TerminalArgs::default();
+    let (local, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let _connection = forwarded(
+        Stream::from(local).into(),
+        None,
+        "remote".into(),
+        &args,
+        &Default::default(),
+        args.opening_size(),
+        Limits::default(),
+    )
+    .unwrap();
+    let mut peer = IpcReceiverWithContext::<ClientToServerMsg>::new(Stream::from(peer).into());
+    peer.set_recv_timeout(Some(Duration::from_secs(3))).unwrap();
+    let (
+        ClientToServerMsg::AttachClient {
+            cli_assets: forwarded,
+            ..
+        },
+        _,
+    ) = peer.recv_client_msg().msg().unwrap()
+    else {
+        panic!("expected forwarded AttachClient");
+    };
+    assert!(!forwarded.supports_in_place_update && !forwarded.supports_source_update);
+    for new in [false, true] {
+        let opening = yinz_client::native_first_message(
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            None,
+            None,
+            args.opening_size(),
+            new,
+            true,
+            None,
+        );
+        let assets = match opening {
+            ClientToServerMsg::FirstClientConnected { cli_assets } if new => cli_assets,
+            ClientToServerMsg::AttachClient { cli_assets, .. } if !new => cli_assets,
+            _ => panic!("unexpected native opening"),
+        };
+        assert!(!assets.supports_in_place_update && !assets.supports_source_update);
+    }
+}

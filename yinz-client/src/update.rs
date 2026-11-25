@@ -32,23 +32,85 @@ const MAX_HELPER_BYTES: u64 = 1024 * 1024;
 const MAX_RESUME_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_REQUESTS: usize = 64;
 
+type JobKey = (u64, String);
+
+#[derive(PartialEq, Eq)]
+enum Replay {
+    AwaitingDelivery,
+    Delivered,
+    Evictable,
+    Retired,
+}
+
 struct Job {
     request: ParticipantRequest,
     result: Option<Result<serde_json::Value, String>>,
-    applied: bool,
+    replay: Replay,
     receiver: Receiver<Result<serde_json::Value, String>>,
 }
 
+impl Job {
+    fn reply(&self) -> Result<ClientReply> {
+        match &self.result {
+            Some(result) => result
+                .clone()
+                .map(ClientReply::Participant)
+                .map_err(anyhow::Error::msg),
+            None => Ok(ClientReply::Pending),
+        }
+    }
+
+    // Apply the result exactly once, whether collected for a reply or to admit later work.
+    fn collect(&mut self, published: &mut Option<String>) {
+        if self.result.is_some() {
+            return;
+        }
+        let result = match self.receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(
+                "update helper worker disconnected; inspect the operation journal before retrying"
+                    .into(),
+            ),
+        };
+        if result.is_ok() {
+            match &self.request {
+                ParticipantRequest::Publish { operation } => *published = Some(operation.clone()),
+                ParticipantRequest::Rollback { operation, .. }
+                    if published.as_ref() == Some(operation) =>
+                {
+                    *published = None
+                },
+                _ => {},
+            }
+        }
+        self.result = Some(result);
+    }
+}
+
 /// Captured once before installation replaces the on-disk executable.
-pub(crate) struct Updates {
+pub struct Updates {
     executable: Result<PathBuf, String>,
     data_dir: Option<PathBuf>,
-    jobs: BTreeMap<String, Job>,
+    jobs: BTreeMap<JobKey, Job>,
     published: Option<String>,
 }
 
+#[cfg(any(test, feature = "attachment-test-support"))]
+thread_local! {
+    // Count construction and successful launches on this dispatching thread.
+    static TEST_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 impl Updates {
+    #[cfg(any(test, feature = "attachment-test-support"))]
+    pub fn test_counts() -> (usize, usize) {
+        TEST_COUNTS.get()
+    }
+
     pub fn new(data_dir: Option<PathBuf>) -> Self {
+        #[cfg(any(test, feature = "attachment-test-support"))]
+        TEST_COUNTS.update(|(instances, jobs)| (instances + 1, jobs));
         Self {
             executable: installation_path(&INSTALLATION_PATH, std::env::current_exe),
             data_dir,
@@ -57,147 +119,172 @@ impl Updates {
         }
     }
 
-    fn poll(&mut self, token: &str) -> Result<ClientReply> {
-        let job = self
-            .jobs
-            .get_mut(token)
-            .context("unknown update request token")?;
-        if job.result.is_none() {
-            match job.receiver.try_recv() {
-                Ok(result) => job.result = Some(result),
-                Err(TryRecvError::Empty) => return Ok(ClientReply::Pending),
-                Err(TryRecvError::Disconnected) => {
-                    job.result = Some(Err("update helper worker disconnected; inspect the operation journal before retrying".into()));
-                },
-            }
-        }
-        let result = job
-            .result
-            .as_ref()
-            .context("update helper result unavailable")?
-            .clone();
-        if !job.applied && result.is_ok() {
-            match &job.request {
-                ParticipantRequest::Publish { operation } => {
-                    self.published = Some(operation.clone())
-                },
-                ParticipantRequest::Rollback { operation, .. }
-                    if self.published.as_deref() == Some(operation) =>
-                {
-                    self.published = None
-                },
-                _ => {},
-            }
-        }
-        // An observed failure is acknowledged too. It cannot publish an
-        // installation, but must not permanently block a later recovered update.
-        job.applied = true;
-        result
-            .map(ClientReply::Participant)
-            .map_err(anyhow::Error::msg)
+    #[cfg(feature = "attachment-test-support")]
+    pub fn set_test_executable(&mut self, executable: PathBuf) {
+        self.executable = Ok(executable);
     }
 
     fn settle_previous(&mut self) -> Result<()> {
-        let mut completed = Vec::new();
-        for (token, job) in &mut self.jobs {
-            if job.result.is_none() {
-                match job.receiver.try_recv() {
-                    Ok(result) => job.result = Some(result),
-                    Err(TryRecvError::Empty) => {
-                        bail!("another client update request is still running")
-                    },
-                    Err(TryRecvError::Disconnected) => {
-                        job.result = Some(Err("update helper worker disconnected".into()));
-                    },
-                }
-            }
-            if !job.applied {
-                completed.push(token.clone());
-            }
+        for job in self.jobs.values_mut() {
+            job.collect(&mut self.published);
+            anyhow::ensure!(
+                job.result.is_some(),
+                "another client update request is still running"
+            );
         }
-        // A coordinator may lose its poll or reply. Apply completed outcomes
-        // before starting the next helper so a later old Publish reply cannot
-        // overtake Rollback, and failed old work cannot block future restarts.
-        // poll retains each result, including errors, for idempotent replies.
-        for token in completed {
-            let _ = self.poll(&token);
+        self.jobs.retain(|_, job| job.replay != Replay::Retired);
+        Ok(())
+    }
+
+    /// Stop retaining replies for a closed connection. Its running helper still owns
+    /// the installation until the next admission collects and applies its result.
+    pub fn retire(&mut self, owner: u64) {
+        self.jobs.retain(|(id, _), job| {
+            if *id != owner {
+                return true;
+            }
+            job.collect(&mut self.published);
+            job.replay = Replay::Retired;
+            job.result.is_none()
+        });
+    }
+
+    /// Write one correlated native reply. Only successful delivery of a terminal job
+    /// result can release the owner's right to its first observation.
+    pub fn reply_to(
+        &mut self,
+        owner: u64,
+        request: Request,
+        send: impl FnOnce(Reply) -> Result<()>,
+    ) -> Result<()> {
+        let dispatch = self.dispatch(
+            owner,
+            &request.token,
+            request.request,
+            Replay::AwaitingDelivery,
+        );
+        let result = match &dispatch {
+            Ok(job) => job.reply().map_err(|error| format!("{error:#}")),
+            Err(error) => Err(format!("{error:#}")),
+        };
+        send(Reply {
+            token: request.token,
+            result,
+        })?;
+        if let Ok(job) = dispatch
+            && job.result.is_some()
+            && job.replay == Replay::AwaitingDelivery
+        {
+            job.replay = Replay::Delivered;
         }
         Ok(())
     }
 
-    pub fn handle(&mut self, token: &str, request: ClientRequest) -> Result<ClientReply> {
+    pub(crate) fn handle(&mut self, token: &str, request: ClientRequest) -> Result<ClientReply> {
+        self.dispatch(0, token, request, Replay::Evictable)?.reply()
+    }
+
+    fn dispatch(
+        &mut self,
+        owner: u64,
+        token: &str,
+        request: ClientRequest,
+        replay: Replay,
+    ) -> Result<&mut Job> {
         anyhow::ensure!(
             !token.is_empty() && token.len() <= 256,
             "invalid update request token"
         );
-        match request {
-            ClientRequest::Poll { token } => self.poll(&token),
+        let key = match request {
+            ClientRequest::Poll { token } => (owner, token),
             ClientRequest::Participant(request) => {
-                if let Some(job) = self.jobs.get(token) {
+                let key = (owner, token.to_owned());
+                if let Some(job) = self.jobs.get(&key) {
                     anyhow::ensure!(
                         job.request == request,
                         "update token reused with a different request"
                     );
-                    return self.poll(token);
+                } else {
+                    return self.start(key, request, replay);
                 }
-                if self.jobs.len() >= MAX_REQUESTS {
-                    // Up-to-date checks and failed updates never exec this client.
-                    // Their coordinators already observed these results, so drop
-                    // them rather than refusing every later update.
-                    self.jobs
-                        .retain(|_, job| job.result.is_none() || !job.applied);
-                }
-                anyhow::ensure!(
-                    self.jobs.len() < MAX_REQUESTS,
-                    "too many client update requests; reconnect before retrying"
-                );
-                self.settle_previous()?;
-                let executable = self
-                    .executable
-                    .as_ref()
-                    .map_err(|error| anyhow!(error.clone()))?
-                    .clone();
-                let invocation = ParticipantInvocation {
-                    data_dir: self.data_dir.clone(),
-                    executable: executable.clone(),
-                    request: request.clone(),
-                };
-                let (sender, receiver) = mpsc::channel();
-                std::thread::Builder::new()
-                    .name("client-update".into())
-                    .spawn(move || {
-                        let result = participant(&executable, invocation)
-                            .map_err(|error| format!("{error:#}"));
-                        let _ = sender.send(result);
-                    })
-                    .context("start client update helper")?;
-                self.jobs.insert(
-                    token.into(),
-                    Job {
-                        request,
-                        result: None,
-                        applied: false,
-                        receiver,
-                    },
-                );
-                Ok(ClientReply::Pending)
+                key
             },
             ClientRequest::Restart { .. } | ClientRequest::Ready { .. } => {
                 bail!("restart readiness must pass through the client render loop")
             },
-        }
+        };
+        let job = self
+            .jobs
+            .get_mut(&key)
+            .context("unknown update request token")?;
+        job.collect(&mut self.published);
+        Ok(job)
     }
 
-    pub fn validate_restart(
+    fn start(
+        &mut self,
+        key: JobKey,
+        request: ParticipantRequest,
+        replay: Replay,
+    ) -> Result<&mut Job> {
+        self.settle_previous()?;
+        let at_capacity = self.jobs.len() >= MAX_REQUESTS;
+        if at_capacity {
+            anyhow::ensure!(
+                self.jobs
+                    .iter()
+                    .any(|((owner, _), job)| job.replay == Replay::Evictable
+                        || (*owner == key.0 && job.replay == Replay::Delivered)),
+                "too many client update requests; reconnect before retrying"
+            );
+        }
+
+        let executable = self
+            .executable
+            .as_ref()
+            .map_err(|error| anyhow!(error.clone()))?
+            .clone();
+        let invocation = ParticipantInvocation {
+            data_dir: self.data_dir.clone(),
+            executable: executable.clone(),
+            request: request.clone(),
+        };
+        let (sender, receiver) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("client-update".into())
+            .spawn(move || {
+                let result =
+                    participant(&executable, invocation).map_err(|error| format!("{error:#}"));
+                let _ = sender.send(result);
+            })
+            .context("start client update helper")?;
+
+        #[cfg(any(test, feature = "attachment-test-support"))]
+        TEST_COUNTS.update(|(instances, jobs)| (instances, jobs + 1));
+
+        // A refusal (including a failed spawn) must preserve the owner's replay rights.
+        self.jobs.retain(|(owner, _), job| {
+            if *owner == key.0 && job.replay == Replay::Delivered {
+                job.replay = Replay::Evictable;
+            }
+            !(at_capacity && job.replay == Replay::Evictable)
+        });
+        Ok(self.jobs.entry(key).or_insert(Job {
+            request,
+            result: None,
+            replay,
+            receiver,
+        }))
+    }
+
+    pub(crate) fn validate_restart(
         &self,
         operation: &str,
         executable: &Path,
         target: &SessionConnection,
     ) -> Result<()> {
         anyhow::ensure!(
-            self.jobs
-                .values()
-                .all(|job| job.result.is_some() && job.applied),
+            self.jobs.values().all(|job| job.result.is_some()),
             "client still has an unacknowledged update operation"
         );
         anyhow::ensure!(

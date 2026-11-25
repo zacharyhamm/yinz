@@ -18,6 +18,7 @@ use crate::render::scene::{
 use crate::render::scroll_animation::{ScrollAnimations, ScrollLayer, ScrollSettings};
 use crate::session::{self, Recorder, Sender};
 use crate::text::font::{points_to_pixels, CellChange, FontOptions};
+use crate::Host;
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::PossiblyCurrentContext;
 use glutin::display::GetGlDisplay;
@@ -38,6 +39,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 use yinz_cli::args::{CliArgs, TerminalArgs};
+use yinz_client::update::Updates;
 use yinz_config::config::Config;
 use yinz_ipc::ipc::{ClientToServerMsg, ExitReason, PixelDimensions, ServerToClientMsg};
 use yinz_runtime::errors::prelude::*;
@@ -48,6 +50,7 @@ use yinz_types::input::options::Options;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::{Size, SizeInPixels};
 use yinz_types::position::Position;
+use yinz_types::update_client::{Reply, Request};
 
 mod blur;
 use blur::BlurState;
@@ -125,6 +128,7 @@ struct App {
     requests: session_requests::Requests,
     inventory_source: session_requests::Source,
     inventory_env: Arc<yinz_types::envs::EnvironmentVariables>,
+    updates: Option<Updates>,
     endpoint: session::Endpoint,
     handshake: session::Handshake,
     surfaces: Option<Surfaces>,
@@ -380,6 +384,38 @@ struct SwitchFrame {
     applied: FrameApplied,
 }
 
+fn reply_to_update(
+    updates: Option<&mut Updates>,
+    owner: u64,
+    request: Request,
+    sender: &Sender,
+    deadline: Option<Instant>,
+    write_timeout: Option<Duration>,
+) -> Result<()> {
+    let send = |reply| {
+        let mut sender = sender
+            .lock()
+            .map_err(|_| anyhow!("native IPC sender lock poisoned"))?;
+        let limit = Instant::now() + Duration::from_millis(250);
+        sender
+            .send_client_msg_until(
+                ClientToServerMsg::UpdateReply(reply),
+                deadline.map_or(limit, |end| limit.min(end)),
+            )
+            .context("send native update reply")?;
+        sender
+            .set_send_timeout(write_timeout)
+            .context("restore native IPC timeout")
+    };
+    match updates {
+        Some(updates) => updates.reply_to(owner, request, send),
+        None => send(Reply {
+            token: request.token,
+            result: Err("update participation is disabled for this attachment".into()),
+        }),
+    }
+}
+
 impl PendingSwitch {
     fn stage(app: &App, id: u64, target: SessionConnection, destination: String) -> Result<Self> {
         let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
@@ -444,6 +480,7 @@ impl PendingSwitch {
         size: Size,
         cell: crate::text::font::CellMetrics,
         paints: &Paints,
+        updates: Option<&mut Updates>,
     ) -> Result<StagedUpdate> {
         if let Some(opening) = &self.opening {
             match opening.try_recv() {
@@ -480,6 +517,10 @@ impl PendingSwitch {
             return Ok(StagedUpdate::Waiting);
         }
         match message {
+            ServerToClientMsg::UpdateRequest(request) => {
+                reply_to_update(updates, self.id, request, sender, Some(self.deadline), self.write_timeout())?;
+                Ok(StagedUpdate::Waiting)
+            },
             ServerToClientMsg::RenderFrame { frame } => {
                 let mut state = TerminalState::new(size.rows, size.cols);
                 state.set_cell_size(cell.width, cell.height);
@@ -681,6 +722,11 @@ pub fn run(
     forwarded: Option<Result<session::Connection>>,
     cli_exit: Option<crate::remote::RemoteExit>,
 ) -> Result<()> {
+    let host = if cli_exit.is_some() {
+        Host::YinzCli
+    } else {
+        Host::Embedding
+    };
     use std::io::IsTerminal;
     let show_errors = shows_startup_errors(&args, std::io::stderr().is_terminal());
     let Startup {
@@ -731,7 +777,7 @@ pub fn run(
     }
     // A bounded queue holds at most two messages between IPC and the window thread.
     // The event proxy only wakes the loop; frames remain in this bounded queue.
-    app.start_session(forwarded)?;
+    app.start_session(forwarded, host)?;
     event_loop
         .run_app(&mut app)
         .context("run native event loop")?;
@@ -1859,6 +1905,7 @@ impl App {
                 yinz_types::session_destination::Destination::Local,
             ),
             inventory_env: Arc::new(config.env),
+            updates: None,
             surfaces: None,
             wake_reader,
             state: TerminalState::new(opening_size.rows, opening_size.cols),
@@ -1934,13 +1981,17 @@ impl App {
 
     /// Connect the window to its session. When the window shows startup errors, a failure enters
     /// the error state instead of returning, and nothing connects after an earlier startup error.
-    fn start_session(&mut self, forwarded: Option<Result<session::Connection>>) -> Result<()> {
+    fn start_session(
+        &mut self,
+        forwarded: Option<Result<session::Connection>>,
+        host: Host,
+    ) -> Result<()> {
         if self.startup_error.is_some() {
             return Ok(());
         }
         match forwarded
             .transpose()
-            .and_then(|connection| self.open_connection(connection))
+            .and_then(|connection| self.open_connection(connection, host))
         {
             Err(error) if self.show_errors => {
                 self.enter_startup_error(error);
@@ -2089,7 +2140,7 @@ impl App {
         }
         self.prepared = Some(prepared);
         let opened = self
-            .open_connection(Some(connection))
+            .open_connection(Some(connection), Host::Embedding)
             .and_then(|()| self.publish_palette());
         // The session's first repaint is due from now, not from when the window opened.
         self.connection_geometry.first_frame_deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
@@ -2170,6 +2221,7 @@ impl App {
     /// Drop what an error window no longer uses: the connection, its forward and its notices.
     fn release_error_window_state(&mut self) {
         self.requests.detach();
+        self.updates = None;
         self.pending_switch = None;
         self.messages = None;
         self.sender = None;
@@ -2188,7 +2240,11 @@ impl App {
         self.pacer.schedule();
     }
 
-    fn open_connection(&mut self, connection: Option<session::Connection>) -> Result<()> {
+    fn open_connection(
+        &mut self,
+        connection: Option<session::Connection>,
+        host: Host,
+    ) -> Result<()> {
         let connection = match connection {
             Some(connection) => connection,
             None => session::connect(
@@ -2200,6 +2256,12 @@ impl App {
         };
         self.endpoint = connection.endpoint;
         self.write_timeout = connection.write_timeout;
+        self.updates = match (host, &self.endpoint) {
+            (Host::YinzCli, session::Endpoint::Local) => {
+                Some(Updates::new(self.opts.data_dir.clone()))
+            },
+            _ => None,
+        };
         let (tx, rx) = reader_queue();
         let sender = AttachedSender(connection.sender);
         self.requests.shutdown.install(&sender.0)?;
@@ -2936,6 +2998,16 @@ impl App {
                     }
                 }
             },
+            ServerToClientMsg::UpdateRequest(request) => {
+                reply_to_update(
+                    self.updates.as_mut(),
+                    self.connection_id,
+                    request,
+                    &self.sender.as_ref().context("missing active sender")?.0,
+                    None,
+                    self.write_timeout,
+                )?;
+            },
             ServerToClientMsg::RenderFrame { frame } => self.handle_frame(&frame, Instant::now)?,
             ServerToClientMsg::Exit { exit_reason } => {
                 if self.recovery.is_some() && self.connection_geometry.received_frame {
@@ -3209,6 +3281,12 @@ impl App {
         had_notice
     }
 
+    fn retire_updates(&mut self, id: u64) {
+        if let Some(updates) = &mut self.updates {
+            updates.retire(id);
+        }
+    }
+
     fn receive_switch(&mut self, id: u64, now: Instant) -> Result<()> {
         let Some(recovering) = self
             .pending_switch
@@ -3238,7 +3316,7 @@ impl App {
             .as_mut()
             .context("poll pending native switch")?;
         let was_opening = pending.opening.is_some();
-        let first = match pending.poll(size, cell, &self.paints) {
+        let first = match pending.poll(size, cell, &self.paints, self.updates.as_mut()) {
             Ok(StagedUpdate::Frame(first)) => *first,
             Ok(StagedUpdate::Renamed(name)) => {
                 pending.destination.clone_from(&name);
@@ -3311,7 +3389,11 @@ impl App {
         size: Size,
         now: Instant,
     ) -> Result<()> {
-        self.recorder.frame(&first.frame)?;
+        if let Err(error) = self.recorder.frame(&first.frame) {
+            self.retire_updates(pending.id);
+            return Err(error);
+        }
+        self.retire_updates(self.connection_id);
         self.requests.cancel();
         self.connection_id = pending.id;
         self.endpoint = pending.endpoint();
@@ -3848,7 +3930,10 @@ impl App {
             }
             if !repeat {
                 self.canceled_switch_escape = false;
-                if press.modifiers.is_empty() && self.pending_switch.take().is_some() {
+                if press.modifiers.is_empty()
+                    && let Some(pending) = self.pending_switch.take()
+                {
+                    self.retire_updates(pending.id);
                     self.canceled_switch_escape = true;
                     self.pacer.schedule();
                     return Ok(());

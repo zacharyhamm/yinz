@@ -46,7 +46,14 @@ mod remote;
 mod session;
 mod window;
 pub use remote::{run_remote, Ended, Prepare, Reattach, RemoteExit};
-/// Open a native window, or a headless connection, with the process's resolved `paths`.
+
+#[derive(Clone, Copy)]
+pub(crate) enum Host {
+    Embedding,
+    YinzCli,
+}
+
+/// Open a local viewer using the host application's resolved runtime paths.
 pub fn run(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     args: yinz_cli::args::TerminalArgs,
@@ -65,7 +72,7 @@ pub fn run(
     }
 }
 
-/// The local graphical CLI owns process signals through its exit handler.
+/// Open a local window in the Yinz CLI, which owns process signals and implements the update helper.
 pub fn run_graphical_cli(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     args: yinz_cli::args::TerminalArgs,

@@ -7416,7 +7416,7 @@ fn startup_error_window_policy_needs_an_interactive_graphical_run_without_a_term
 fn startup_error_session_failure_enters_error_state() {
     let (_directory, mut app) = startup_error_app(true);
     let name = app.args.session_name.clone().unwrap();
-    app.start_session(None).unwrap();
+    app.start_session(None, Host::Embedding).unwrap();
     let error = format!(
         "{:#}",
         app.error.as_ref().expect("the session failure is kept")
@@ -7436,7 +7436,7 @@ fn startup_error_session_failure_enters_error_state() {
 fn startup_error_session_failure_without_window_returns_error() {
     let (_directory, mut app) = startup_error_app(false);
     let name = app.args.session_name.clone().unwrap();
-    let error = app.start_session(None).unwrap_err();
+    let error = app.start_session(None, Host::Embedding).unwrap_err();
     assert_eq!(
         format!("{error:#}"),
         session::missing_session_message(&name, &[])
@@ -7454,7 +7454,7 @@ fn startup_error_skips_connecting_after_an_earlier_failure() {
     app.enter_startup_error(anyhow!(
         "cannot record native frames to /missing/capture.frames"
     ));
-    app.start_session(None).unwrap();
+    app.start_session(None, Host::Embedding).unwrap();
     assert!(app.sender.is_none() && app.messages.is_none());
     assert!(!app.paths.socket_dir().join(&name).try_exists().unwrap());
     assert_eq!(
@@ -7593,7 +7593,7 @@ fn start_indexed_graphical_app(
                     .unwrap();
             }
         });
-        app.start_session(None).unwrap();
+        app.start_session(None, Host::Embedding).unwrap();
     });
     (root, app, ready)
 }
@@ -7928,7 +7928,7 @@ fn startup_error_config_failure_is_shown_with_default_settings() {
     .unwrap();
     app.show_errors = true;
     app.enter_startup_error(error);
-    app.start_session(None).unwrap();
+    app.start_session(None, Host::Embedding).unwrap();
     assert!(app.sender.is_none());
     assert!(app
         .startup_error
@@ -11573,3 +11573,5 @@ fn remote_recovery_retries_when_the_opener_has_yet_to_publish_at_expiry() {
 #[cfg(all(unix, feature = "attachment-test-support"))]
 #[path = "session_inventory.rs"]
 mod session_inventory;
+#[path = "window_tests/updates.rs"]
+mod updates;

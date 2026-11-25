@@ -1,16 +1,25 @@
 use super::*;
 
+fn poll(updates: &mut Updates, token: &str) -> Result<ClientReply> {
+    updates.handle(
+        "poll",
+        ClientRequest::Poll {
+            token: token.into(),
+        },
+    )
+}
+
 fn finished(updates: &mut Updates, token: &str, request: ParticipantRequest) {
     let (sender, receiver) = mpsc::channel();
     sender
         .send(Ok(serde_json::json!({"phase": "published"})))
         .unwrap();
     updates.jobs.insert(
-        token.into(),
+        (0, token.into()),
         Job {
             request,
             result: None,
-            applied: false,
+            replay: Replay::Evictable,
             receiver,
         },
     );
@@ -51,23 +60,22 @@ fn polling_a_disconnected_worker_preserves_uncertain_ownership() {
     let (_sender, receiver) = mpsc::channel();
     drop(_sender);
     updates.jobs.insert(
-        "publish".into(),
+        (0, "publish".into()),
         Job {
             request: ParticipantRequest::Publish {
                 operation: "operation-1".into(),
             },
             result: None,
-            applied: false,
+            replay: Replay::Evictable,
             receiver,
         },
     );
-    assert!(updates
-        .poll("publish")
+    assert!(poll(&mut updates, "publish")
         .unwrap_err()
         .to_string()
         .contains("journal"));
     assert!(updates.published.is_none());
-    assert!(updates.poll("unknown").is_err());
+    assert!(poll(&mut updates, "unknown").is_err());
 }
 
 #[test]
@@ -213,7 +221,7 @@ fn old_publication_reply_cannot_rearm_restart_after_rollback() {
             operation: "op".into(),
         },
     );
-    updates.poll("publish").unwrap();
+    poll(&mut updates, "publish").unwrap();
     finished(
         &mut updates,
         "rollback",
@@ -222,8 +230,8 @@ fn old_publication_reply_cannot_rearm_restart_after_rollback() {
             prepare_unconfirmed: false,
         },
     );
-    updates.poll("rollback").unwrap();
-    updates.poll("publish").unwrap();
+    poll(&mut updates, "rollback").unwrap();
+    poll(&mut updates, "publish").unwrap();
     assert!(updates.published.is_none());
 }
 
@@ -250,8 +258,8 @@ fn lost_helper_acknowledgement_is_settled_before_later_rollback() {
             prepare_unconfirmed: false,
         },
     );
-    updates.poll("rollback").unwrap();
-    updates.poll("publish").unwrap();
+    poll(&mut updates, "rollback").unwrap();
+    poll(&mut updates, "publish").unwrap();
     assert!(updates.published.is_none());
     finished(
         &mut updates,
@@ -260,7 +268,7 @@ fn lost_helper_acknowledgement_is_settled_before_later_rollback() {
             operation: "new".into(),
         },
     );
-    updates.poll("new").unwrap();
+    poll(&mut updates, "new").unwrap();
     assert!(updates
         .validate_restart(
             "new",
@@ -283,18 +291,18 @@ fn acknowledged_failure_does_not_block_a_later_successfully_published_operation(
         .send(Err("prepare failed before publication".into()))
         .unwrap();
     updates.jobs.insert(
-        "failed".into(),
+        (0, "failed".into()),
         Job {
             request: ParticipantRequest::Prepare {
                 operation: "old".into(),
                 release: serde_json::Value::Null,
             },
             result: None,
-            applied: false,
+            replay: Replay::Evictable,
             receiver,
         },
     );
-    assert!(updates.poll("failed").is_err());
+    assert!(poll(&mut updates, "failed").is_err());
     assert!(updates.published.is_none());
     finished(
         &mut updates,
@@ -303,7 +311,7 @@ fn acknowledged_failure_does_not_block_a_later_successfully_published_operation(
             operation: "new".into(),
         },
     );
-    updates.poll("new").unwrap();
+    poll(&mut updates, "new").unwrap();
     assert!(updates
         .validate_restart(
             "new",
@@ -461,4 +469,154 @@ fn participant_input_flush_failure_is_reported_before_launch() {
     };
     let error = write_participant_input(BrokenFlush, &invocation).unwrap_err();
     assert!(format!("{error:#}").contains("fixture flush failure"));
+}
+
+fn scoped_reply(
+    updates: &mut Updates,
+    owner: u64,
+    token: &str,
+    request: ClientRequest,
+) -> Result<ClientReply, String> {
+    let mut reply = None;
+    updates
+        .reply_to(
+            owner,
+            Request {
+                token: token.into(),
+                request,
+            },
+            |wire| {
+                assert_eq!(wire.token, token);
+                reply = Some(wire.result);
+                Ok(())
+            },
+        )
+        .unwrap();
+    reply.unwrap()
+}
+
+#[test]
+fn capacity_preserves_undelivered_results_and_replay_after_failed_admission() {
+    let mut updates = Updates::new(None);
+    let request = ParticipantRequest::Publish {
+        operation: "original".into(),
+    };
+    let mut workers = Vec::new();
+    for id in 0..MAX_REQUESTS {
+        let (tx, receiver) = mpsc::channel();
+        updates.jobs.insert(
+            (id as u64, "job".into()),
+            Job {
+                request: request.clone(),
+                receiver,
+                result: None,
+                replay: Replay::AwaitingDelivery,
+            },
+        );
+        workers.push(tx);
+    }
+    let pending_worker = workers.pop().unwrap();
+    for (index, worker) in workers.into_iter().enumerate() {
+        worker
+            .send(if index == 1 {
+                Err("fixture failure".into())
+            } else {
+                Ok(serde_json::json!(index))
+            })
+            .unwrap();
+    }
+    let poll = || ClientRequest::Poll {
+        token: "job".into(),
+    };
+    let retry = || ClientRequest::Participant(request.clone());
+    let next = || {
+        ClientRequest::Participant(ParticipantRequest::Status {
+            operation: "next".into(),
+        })
+    };
+    let (_, launches) = Updates::test_counts();
+    let observed = scoped_reply(&mut updates, 0, "first-poll", poll());
+    assert_eq!(observed, Ok(ClientReply::Participant(serde_json::json!(0))));
+    assert!(scoped_reply(&mut updates, 0, "next", next())
+        .unwrap_err()
+        .contains("still running"));
+    assert_eq!(
+        scoped_reply(&mut updates, 0, "poll-again", poll()),
+        observed
+    );
+    assert_eq!(scoped_reply(&mut updates, 0, "job", retry()), observed);
+
+    pending_worker.send(Ok(serde_json::Value::Null)).unwrap();
+    let new_owner = MAX_REQUESTS as u64;
+    assert!(scoped_reply(&mut updates, new_owner, "new", next())
+        .unwrap_err()
+        .contains("too many"));
+    // Neither a conflicting payload nor a failed terminal write observes owner 1's result.
+    assert!(scoped_reply(&mut updates, 1, "job", next())
+        .unwrap_err()
+        .contains("different request"));
+    updates
+        .reply_to(
+            1,
+            Request {
+                token: "first".into(),
+                request: poll(),
+            },
+            |reply| {
+                assert_eq!(reply.result.unwrap_err(), "fixture failure");
+                Err(anyhow!("closed"))
+            },
+        )
+        .unwrap_err();
+    assert!(scoped_reply(&mut updates, 1, "next", next())
+        .unwrap_err()
+        .contains("too many"));
+    assert_eq!(
+        scoped_reply(&mut updates, 1, "job", retry()).unwrap_err(),
+        "fixture failure"
+    );
+    assert!(scoped_reply(&mut updates, 1, "job", next())
+        .unwrap_err()
+        .contains("different request"));
+    assert_eq!(updates.jobs.len(), MAX_REQUESTS);
+    assert_eq!(Updates::test_counts().1, launches);
+
+    // A delivered failure frees a slot only for its owner's next accepted job.
+    updates.executable = Ok("/usr/bin/true".into());
+    assert_eq!(
+        scoped_reply(&mut updates, 1, "next", next()),
+        Ok(ClientReply::Pending)
+    );
+    assert_eq!(updates.jobs.len(), MAX_REQUESTS);
+    assert!(scoped_reply(&mut updates, 1, "expired", poll())
+        .unwrap_err()
+        .contains("unknown"));
+    assert_eq!(scoped_reply(&mut updates, 0, "job", retry()), observed);
+    assert_eq!(Updates::test_counts().1, launches + 1);
+}
+
+#[test]
+fn retiring_an_owner_keeps_its_running_publication_until_applied() {
+    let mut updates = Updates::new(None);
+    let (tx, receiver) = mpsc::channel();
+    updates.jobs.insert(
+        (8, "publish".into()),
+        Job {
+            request: ParticipantRequest::Publish {
+                operation: "orphan".into(),
+            },
+            receiver,
+            result: None,
+            replay: Replay::AwaitingDelivery,
+        },
+    );
+    updates.retire(8);
+    assert!(updates.settle_previous().is_err());
+    tx.send(Ok(serde_json::Value::Null)).unwrap();
+    updates.settle_previous().unwrap();
+    assert_eq!(updates.published.as_deref(), Some("orphan"));
+    assert!(updates.jobs.is_empty());
+    updates.published = None;
+    updates.settle_previous().unwrap();
+    assert!(updates.published.is_none());
 }

@@ -1,0 +1,702 @@
+use super::*;
+use interprocess::os::unix::uds_local_socket::Stream;
+use std::fs;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use yinz_ipc::ipc::{IpcReceiverWithContext, IpcSenderWithContext};
+use yinz_types::update_client::{
+    ClientReply, ClientRequest, ParticipantRequest as Work, SourceArtifact,
+};
+
+type Outcome = Result<ClientReply, String>;
+
+struct Peer {
+    rx: IpcReceiverWithContext<ClientToServerMsg>,
+    staged: Option<(u64, mpsc::Sender<ServerToClientMsg>)>,
+}
+
+impl Peer {
+    fn receive(&mut self) -> ClientToServerMsg {
+        self.rx.recv_client_msg().msg().expect("native IPC reply").0
+    }
+
+    fn message(&self, app: &mut App, message: ServerToClientMsg) {
+        if let Some((id, tx)) = &self.staged
+            && *id != app.connection_id
+        {
+            tx.send(message).unwrap();
+            app.receive_switch(*id, Instant::now()).unwrap();
+        } else {
+            app.handle_message(message, || panic!("unexpected exit"))
+                .unwrap();
+        }
+    }
+
+    fn request(&mut self, app: &mut App, token: &str, request: ClientRequest) -> Outcome {
+        self.message(
+            app,
+            ServerToClientMsg::UpdateRequest(Request {
+                token: token.into(),
+                request,
+            }),
+        );
+        let ClientToServerMsg::UpdateReply(reply) = self.receive() else {
+            panic!("expected UpdateReply")
+        };
+        assert_eq!(reply.token, token);
+        reply.result
+    }
+
+    fn complete(&mut self, app: &mut App, job: &str) -> Outcome {
+        let mut sequence = 0;
+        until("terminal participant result", || {
+            sequence += 1;
+            let result = self.request(app, &format!("poll-{sequence}"), poll(job));
+            (result != Ok(ClientReply::Pending)).then_some(result)
+        })
+    }
+
+    fn start(&mut self, app: &mut App, token: &str, work: Work) {
+        assert_eq!(
+            self.request(app, token, ClientRequest::Participant(work)),
+            Ok(ClientReply::Pending)
+        );
+    }
+
+    fn frame(&mut self, app: &mut App) {
+        use yinz_types::structured_render::{FrameBuilder, WireCell};
+        let mut frame = FrameBuilder::new(18, 2, 10);
+        frame.set_full_repaint(true);
+        frame.push_row(
+            0,
+            0,
+            &[WireCell {
+                ch: 'F' as u32,
+                ..WireCell::BLANK
+            }],
+        );
+        self.message(
+            app,
+            ServerToClientMsg::RenderFrame {
+                frame: frame.finish(),
+            },
+        );
+        assert_eq!(app.state.screen().cell(0, 0).character(), 'F');
+        assert_eq!(
+            self.receive(),
+            ClientToServerMsg::RenderFrameAck { seq: 10 }
+        );
+    }
+
+    fn promote(&mut self, app: &mut App) {
+        self.message(app, destination_frame());
+        assert_eq!(app.connection_id, self.staged.as_ref().unwrap().0);
+        assert!(matches!(
+            self.receive(),
+            ClientToServerMsg::HostTerminalFocusChanged { .. }
+        ));
+        assert_eq!(self.receive(), ClientToServerMsg::RenderFrameAck { seq: 9 });
+    }
+}
+
+fn open(opts: CliArgs, host: Host, endpoint: session::Endpoint) -> (App, Peer) {
+    let mut app = switch_app(opts);
+    let (local, remote) = UnixStream::pair().unwrap();
+    let stream = Stream::from(local).into();
+    let mut peer = Peer {
+        rx: IpcReceiverWithContext::new(Stream::from(remote).into()),
+        staged: None,
+    };
+    peer.rx
+        .set_recv_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let connection = match endpoint {
+        session::Endpoint::Forwarded(label) => {
+            let conn = session::forwarded(
+                stream,
+                label,
+                "forwarded".into(),
+                &app.args,
+                &Default::default(),
+            )
+            .unwrap();
+            assert!(matches!(
+                peer.receive(),
+                ClientToServerMsg::AttachClient { .. }
+            ));
+            conn
+        },
+        session::Endpoint::Local => {
+            let sender = IpcSenderWithContext::new(stream);
+            session::Connection {
+                receiver: sender.get_receiver().unwrap(),
+                sender: Arc::new(Mutex::new(sender)),
+                endpoint,
+                name: "local".into(),
+            }
+        },
+    };
+    app.open_connection(Some(connection), host).unwrap();
+    (app, peer)
+}
+
+fn stage(app: &mut App) -> Peer {
+    let (opened, tx) = begin_test_switch(app, Some("peer"), Instant::now());
+    let (sender, rx) = switch_peer();
+    opened.send(Ok(("peer".into(), sender))).unwrap();
+    let pending = app.pending_switch.as_mut().unwrap();
+    // This fixture may run hundreds of serialized helpers while holding a staged connection.
+    pending.deadline = Instant::now() + Duration::from_secs(50);
+    let id = pending.id;
+    app.receive_switch(id, Instant::now()).unwrap();
+    Peer {
+        staged: Some((id, tx)),
+        rx,
+    }
+}
+
+fn cancel(app: &mut App) {
+    let escape = keyboard::Press::new(Key::Named(NamedKey::Escape), ModifiersState::empty());
+    app.key_pressed(&escape, false).unwrap();
+    assert!(app.pending_switch.is_none());
+}
+
+// IPC polls and filesystem signals come from a separate executable without an in-process notifier.
+fn until<T>(what: &str, mut observe: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(result) = observe() {
+            return result;
+        }
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::park_timeout(Duration::from_millis(2));
+    }
+}
+
+fn poll(job: &str) -> ClientRequest {
+    ClientRequest::Poll { token: job.into() }
+}
+fn prepare() -> Work {
+    Work::Prepare {
+        operation: "update".into(),
+        release: serde_json::Value::Null,
+    }
+}
+fn rollback() -> Work {
+    Work::Rollback {
+        operation: "update".into(),
+        prepare_unconfirmed: false,
+    }
+}
+fn publish() -> Work {
+    Work::Publish {
+        operation: "update".into(),
+    }
+}
+fn status() -> Work {
+    Work::Status {
+        operation: "update".into(),
+    }
+}
+fn value(phase: &str) -> Outcome {
+    Ok(ClientReply::Participant(serde_json::json!(phase)))
+}
+
+struct Helper(tempfile::TempDir);
+impl Helper {
+    fn new() -> (Self, App, Peer) {
+        let helper = Self(tempfile::tempdir().unwrap());
+        let path = helper.path("helper");
+        yinz_test_support::write_warm_script(
+            &path,
+            r#"
+cd "$(dirname "$0")" || exit 1
+input=$(cat)
+case "$input" in
+    *'"Prepare"'*) phase=prepare ;;
+    *'"Publish"'*) phase=publish ;;
+    *'"Rollback"'*) phase=rollback ;;
+    *'"Status"'*) phase=status ;;
+    *) exit 2 ;;
+esac
+echo "$phase" >> launches
+if [ "$phase" = prepare ]; then
+    touch started
+    count=0
+    while [ -f hold ] && [ ! -f release ]; do
+        count=$((count + 1))
+        [ "$count" -lt 1000 ] || { echo 'prepare release timed out' >&2; exit 1; }
+        sleep 0.02
+    done
+    touch finished
+    if [ -f fail ]; then echo 'fixture prepare diagnostic' >&2; exit 1; fi
+fi
+printf '{"Ok":"%s"}\n' "$phase"
+"#,
+        );
+        let (mut app, peer) = open(CliArgs::default(), Host::YinzCli, session::Endpoint::Local);
+        app.updates.as_mut().unwrap().set_test_executable(path);
+        (helper, app, peer)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+    fn signal(&self, name: &str) {
+        fs::write(self.path(name), "").unwrap();
+    }
+    fn wait(&self, name: &str) {
+        until(name, || self.path(name).exists().then_some(()));
+    }
+    fn launches(&self) -> String {
+        fs::read_to_string(self.path("launches")).unwrap()
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = fs::write(self.path("release"), "");
+    }
+}
+
+fn restart_ready() -> [ClientRequest; 2] {
+    let source_client = yinz_types::data::ClientId::new(1);
+    [
+        ClientRequest::Restart {
+            operation: "update".into(),
+            source_client,
+            executable: "/unused".into(),
+            target: Default::default(),
+        },
+        ClientRequest::Ready {
+            operation: "update".into(),
+            source_client,
+        },
+    ]
+}
+
+#[test]
+fn native_update_route_verbs_errors_and_connection_tokens() {
+    let (helper, mut app, mut source) = Helper::new();
+    let key = "a".repeat(256);
+    source.start(&mut app, &key, publish());
+    assert_eq!(source.complete(&mut app, &key), value("publish"));
+    let mut destination = stage(&mut app);
+    assert!(destination
+        .request(&mut app, "poll-source", poll(&key))
+        .unwrap_err()
+        .contains("unknown"));
+    destination.start(&mut app, &key, rollback());
+    assert_eq!(destination.complete(&mut app, &key), value("rollback"));
+    assert_eq!(
+        source.request(&mut app, &key, ClientRequest::Participant(publish())),
+        value("publish")
+    );
+    cancel(&mut app);
+    assert_eq!(
+        source.request(&mut app, "after-cancel", poll(&key)),
+        value("publish")
+    );
+    let mut destination = stage(&mut app);
+    destination.start(&mut app, &key, prepare());
+    destination.promote(&mut app);
+    assert_eq!(destination.complete(&mut app, &key), value("prepare"));
+    for token in ["", &"b".repeat(257)] {
+        assert!(destination
+            .request(&mut app, token, poll(&key))
+            .unwrap_err()
+            .contains("invalid"));
+    }
+    for request in restart_ready() {
+        assert!(destination
+            .request(&mut app, "unsupported", request)
+            .unwrap_err()
+            .contains("restart readiness"));
+    }
+    destination.frame(&mut app);
+    assert_eq!(helper.launches(), "publish\nrollback\nprepare\n");
+}
+
+#[test]
+fn native_update_route_forwarded_and_embedded_windows_decline_before_dispatch() {
+    for (endpoint, host) in [
+        (
+            session::Endpoint::Forwarded(Some("label".into())),
+            Host::YinzCli,
+        ),
+        (session::Endpoint::Forwarded(None), Host::Embedding),
+        (session::Endpoint::Local, Host::Embedding),
+    ] {
+        let local = matches!(endpoint, session::Endpoint::Local);
+        let before = Updates::test_counts();
+        let (mut app, mut peer) = open(CliArgs::default(), host, endpoint);
+        app.connection_geometry.received_frame = false;
+        let disabled = |outcome: Outcome| {
+            assert_eq!(
+                outcome.unwrap_err(),
+                "update participation is disabled for this attachment"
+            )
+        };
+        for established in [false, true] {
+            if established {
+                app.handshake = session::Handshake::Selected(Default::default(), None);
+                peer.frame(&mut app);
+            }
+            let chunk = Work::SourceChunk {
+                operation: "op".into(),
+                artifact: SourceArtifact {
+                    target: "target".into(),
+                    sha256: "a".into(),
+                    binary_sha256: "b".into(),
+                    size: 1,
+                },
+                offset: 0,
+                bytes: vec![0],
+            };
+            for work in [
+                Work::Inventory,
+                chunk,
+                prepare(),
+                publish(),
+                rollback(),
+                status(),
+                Work::Commit {
+                    operation: "op".into(),
+                },
+            ] {
+                disabled(peer.request(&mut app, "disabled", ClientRequest::Participant(work)));
+            }
+            for request in restart_ready().into_iter().chain([poll("unknown")]) {
+                disabled(peer.request(&mut app, "envelope", request));
+            }
+        }
+        if local {
+            let mut destination = stage(&mut app);
+            disabled(destination.request(
+                &mut app,
+                "staged",
+                ClientRequest::Participant(prepare()),
+            ));
+            destination.promote(&mut app);
+            disabled(destination.request(
+                &mut app,
+                "active",
+                ClientRequest::Participant(prepare()),
+            ));
+            destination.frame(&mut app);
+        }
+        assert!(app.updates.is_none());
+        assert_eq!(Updates::test_counts(), before);
+    }
+}
+
+fn pressure(failure: bool) {
+    let (helper, mut app, mut source) = Helper::new();
+    for i in 0..62 {
+        let key = i.to_string();
+        source.start(&mut app, &key, status());
+        assert_eq!(source.complete(&mut app, &key), value("status"));
+    }
+    if failure {
+        helper.signal("fail");
+    }
+    source.start(&mut app, "held", prepare());
+    helper.wait("finished");
+    let mut peer = stage(&mut app);
+    for i in 0..67 {
+        let token = format!("peer-{i}");
+        until("peer admission", || {
+            match peer.request(&mut app, &token, ClientRequest::Participant(status())) {
+                Err(error) if error.contains("still running") => None,
+                result => {
+                    assert_eq!(result, Ok(ClientReply::Pending));
+                    Some(())
+                },
+            }
+        });
+        assert_eq!(peer.complete(&mut app, &token), value("status"));
+        if i == 1 {
+            let result = if failure {
+                source.request(&mut app, "held", ClientRequest::Participant(prepare()))
+            } else {
+                source.request(&mut app, "delayed-poll", poll("held"))
+            };
+            let expected = if failure {
+                Err("participant helper failed: fixture prepare diagnostic".into())
+            } else {
+                value("prepare")
+            };
+            assert_eq!(result, expected);
+            assert!(source
+                .request(&mut app, "held", ClientRequest::Participant(rollback()))
+                .unwrap_err()
+                .contains("different request"));
+        }
+    }
+    let replay = source.request(&mut app, "held", ClientRequest::Participant(prepare()));
+    if failure {
+        assert_eq!(
+            replay.unwrap_err(),
+            "participant helper failed: fixture prepare diagnostic"
+        );
+    } else {
+        assert_eq!(replay, value("prepare"));
+    }
+    assert_eq!(
+        helper
+            .launches()
+            .lines()
+            .filter(|s| *s == "prepare")
+            .count(),
+        1
+    );
+    assert_eq!(helper.launches().lines().count(), 130);
+}
+
+#[test]
+fn native_update_route_delayed_poll_survives_peer_cache_pressure() {
+    pressure(false);
+}
+#[test]
+fn native_update_route_failed_prepare_retransmission_survives_peer_cache_pressure() {
+    pressure(true);
+}
+
+#[test]
+fn native_update_progress_prepare_keeps_frames_and_polls_responsive() {
+    let (helper, mut app, mut peer) = Helper::new();
+    helper.signal("hold");
+    peer.start(&mut app, "prepare", prepare());
+    helper.wait("started");
+    assert_eq!(
+        peer.request(&mut app, "while-held", poll("prepare")),
+        Ok(ClientReply::Pending)
+    );
+    assert_eq!(
+        peer.request(&mut app, "prepare", ClientRequest::Participant(prepare())),
+        Ok(ClientReply::Pending)
+    );
+    peer.frame(&mut app);
+    assert!(!helper.path("finished").exists());
+    helper.signal("release");
+    assert_eq!(peer.complete(&mut app, "prepare"), value("prepare"));
+    assert_eq!(helper.launches(), "prepare\n");
+}
+
+fn assert_busy(app: &mut App, peer: &mut Peer) {
+    assert!(peer
+        .request(app, "rollback", ClientRequest::Participant(rollback()))
+        .unwrap_err()
+        .contains("still running"));
+}
+
+fn finish_rollback(helper: &Helper, app: &mut App, peer: &mut Peer) {
+    assert_eq!(helper.launches(), "prepare\n");
+    helper.signal("release");
+    helper.wait("finished");
+    until("rollback after abandoned prepare", || {
+        let result = peer.request(app, "rollback", ClientRequest::Participant(rollback()));
+        if let Err(error) = result {
+            assert!(error.contains("still running"), "{error}");
+            return None;
+        }
+        assert_eq!(result, Ok(ClientReply::Pending));
+        Some(())
+    });
+    assert_eq!(peer.complete(app, "rollback"), value("rollback"));
+    assert_eq!(helper.launches(), "prepare\nrollback\n");
+}
+
+#[test]
+fn native_update_progress_promoted_peer_waits_for_retired_source() {
+    let (helper, mut app, mut source) = Helper::new();
+    helper.signal("hold");
+    source.start(&mut app, "prepare", prepare());
+    helper.wait("started");
+    let mut dest = stage(&mut app);
+    assert_busy(&mut app, &mut dest);
+    dest.promote(&mut app);
+    assert_busy(&mut app, &mut dest);
+    finish_rollback(&helper, &mut app, &mut dest);
+}
+
+#[test]
+fn native_update_progress_source_waits_for_cancelled_or_failed_destination() {
+    for failed in [false, true] {
+        let (helper, mut app, mut source) = Helper::new();
+        let mut dest = stage(&mut app);
+        helper.signal("hold");
+        dest.start(&mut app, "prepare", prepare());
+        helper.wait("started");
+        if failed {
+            // The destination can send its repaint and disappear before accepting report_ready.
+            let (id, events) = dest.staged.take().unwrap();
+            drop(dest);
+            events.send(destination_frame()).unwrap();
+            app.receive_switch(id, Instant::now()).unwrap();
+            assert!(app
+                .switch_notice
+                .as_deref()
+                .unwrap()
+                .contains("confirm destination"));
+        } else {
+            cancel(&mut app);
+        }
+        assert_eq!(app.connection_id, 0);
+        assert_busy(&mut app, &mut source);
+        finish_rollback(&helper, &mut app, &mut source);
+    }
+}
+
+#[test]
+fn native_update_progress_unread_active_reply_has_a_bounded_write() {
+    use std::io::{ErrorKind, Write};
+    let mut app = switch_app(Default::default());
+    let (mut raw, remote) = UnixStream::pair().unwrap();
+    let sender = IpcSenderWithContext::new(Stream::from(raw.try_clone().unwrap()).into());
+    app.sender = Some(AttachedSender(Arc::new(Mutex::new(sender))));
+    let mut peer = Peer {
+        rx: IpcReceiverWithContext::new(Stream::from(remote.try_clone().unwrap()).into()),
+        staged: None,
+    };
+    peer.rx
+        .set_recv_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    assert!(peer.request(&mut app, "first", poll("missing")).is_err());
+    assert_eq!(raw.write_timeout().unwrap(), None);
+    raw.set_nonblocking(true).unwrap();
+    for block in [&[0u8; 8192][..], &[0][..]] {
+        loop {
+            match raw.write(block) {
+                Ok(n) => assert_ne!(n, 0),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("fill send buffer: {error}"),
+            }
+        }
+    }
+    raw.set_nonblocking(false).unwrap();
+    let (done, completed) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if completed.recv_timeout(Duration::from_secs(8)).is_err() {
+                remote.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+        });
+        let started = Instant::now();
+        let error = app
+            .handle_message(
+                ServerToClientMsg::UpdateRequest(Request {
+                    token: "blocked".into(),
+                    request: poll("missing"),
+                }),
+                || panic!(),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("send native update reply"),
+            "{error:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        done.send(()).unwrap();
+    });
+}
+
+#[test]
+fn native_update_inventory_reports_running_image_and_selected_installation() {
+    // Set home paths before any project-directory lazy statics can be initialized.
+    const ROOT: &str = "YINZ_NATIVE_UPDATE_INVENTORY_ROOT";
+    let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(ROOT, &root)
+            .env("HOME", &root)
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        return;
+    };
+    let default_dir = yinz_runtime::home::xdg_data_dir();
+    assert!(default_dir.starts_with(&root));
+    fs::create_dir_all(&default_dir).unwrap();
+    assert_eq!(yinz_runtime::home::get_default_data_dir(), default_dir);
+    let selected = root.join("explicit");
+    assert_ne!(selected, default_dir);
+    let executable = Path::new(
+        &std::env::var_os("YINZ_COMPILATION_WORKER")
+            .expect("cargo x test provides the worktree helper"),
+    )
+    .canonicalize()
+    .unwrap();
+    assert_ne!(
+        executable,
+        std::env::current_exe().unwrap().canonicalize().unwrap()
+    );
+    let opts = CliArgs {
+        data_dir: Some(selected.clone()),
+        ..Default::default()
+    };
+    let (mut app, mut peer) = open(opts, Host::YinzCli, session::Endpoint::Local);
+    app.updates
+        .as_mut()
+        .unwrap()
+        .set_test_executable(executable.clone());
+    peer.start(&mut app, "identity", Work::Inventory);
+    let result = peer.complete(&mut app, "identity");
+    assert_eq!(fs::read_dir(&default_dir).unwrap().count(), 0);
+    use yinz_types::session_update::{Capabilities, Installation, CAPABILITIES_ARG};
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        (os, arch) => {
+            assert!(result
+                .unwrap_err()
+                .contains(&format!("no Yinz release available for {os}/{arch}")));
+            return;
+        },
+    };
+    let ClientReply::Participant(value) = result.unwrap() else {
+        panic!("expected inventory")
+    };
+    let inventory: Installation = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        inventory.host,
+        fs::read_to_string(selected.join(".update-host-id")).unwrap()
+    );
+    assert_eq!(inventory.data_dir, selected.canonicalize().unwrap());
+    assert_eq!(inventory.executable, executable);
+    assert_eq!(inventory.target, target);
+    assert_eq!(inventory.running_version, yinz_runtime::consts::VERSION);
+    let output = std::process::Command::new(&executable)
+        .arg(CAPABILITIES_ARG)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let installed: Capabilities = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(inventory.installed_version, installed.build_version);
+    if cfg!(target_os = "linux") {
+        let running = yinz_runtime::session_update::running_executable_digest().unwrap();
+        assert_eq!(
+            inventory.capabilities.source_binary_sha256.as_ref(),
+            Some(&running)
+        );
+        assert_ne!(installed.source_binary_sha256.unwrap(), running);
+    } else {
+        assert_eq!(inventory.capabilities.source_binary_sha256, None);
+    }
+}
