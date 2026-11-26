@@ -5,11 +5,37 @@ mod client_update_real;
 #[path = "live_update_journal.rs"]
 mod journal_tests;
 
+fn reply_to_session_probe(stream: interprocess::local_socket::Stream, protocol: u32) {
+    use yinz_ipc::ipc::{ClientToServerMsg, IpcReceiverWithContext, IpcRecv, ServerToClientMsg};
+    let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(stream);
+    receiver
+        .set_recv_timeout(Some(yinz_test_support::default_timeout()))
+        .unwrap();
+    assert!(matches!(
+        receiver.recv_client_msg(),
+        IpcRecv::Msg(ClientToServerMsg::ConnStatus, _)
+    ));
+    receiver
+        .get_sender::<ServerToClientMsg>()
+        .unwrap()
+        .send_server_msg(ServerToClientMsg::Connected {
+            native_render_revision: None,
+            warp_companions: false,
+            warp_held_terminals: false,
+            warp_agent_tracking: false,
+            warp_terminal_state: 0,
+            signal_quit: false,
+            update_protocol: protocol,
+            server_version: String::new(),
+            server_host: String::new(),
+        })
+        .unwrap();
+}
+
 #[test]
 fn session_preflight_ignores_pty_broker_and_checks_session_capabilities() {
     use interprocess::local_socket::traits::Listener;
     use std::os::unix::net::UnixListener;
-    use yinz_ipc::ipc::{ClientToServerMsg, IpcReceiverWithContext, IpcRecv, ServerToClientMsg};
     for protocol in [yinz_types::session_update::PROTOCOL_VERSION, 0] {
         let directory = tempfile::tempdir().unwrap();
         let broker = UnixListener::bind(
@@ -25,29 +51,7 @@ fn session_preflight_ignores_pty_broker_and_checks_session_capabilities() {
             let probed = &probed;
             scope.spawn(move || {
                 let stream = session.accept().unwrap();
-                let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(stream);
-                receiver
-                    .set_recv_timeout(Some(yinz_test_support::default_timeout()))
-                    .unwrap();
-                assert!(matches!(
-                    receiver.recv_client_msg(),
-                    IpcRecv::Msg(ClientToServerMsg::ConnStatus, _)
-                ));
-                receiver
-                    .get_sender::<ServerToClientMsg>()
-                    .unwrap()
-                    .send_server_msg(ServerToClientMsg::Connected {
-                        native_render_revision: None,
-                        warp_companions: false,
-                        warp_held_terminals: false,
-                        warp_agent_tracking: false,
-                        warp_terminal_state: 0,
-                        signal_quit: false,
-                        update_protocol: protocol,
-                        server_version: String::new(),
-                        server_host: String::new(),
-                    })
-                    .unwrap();
+                reply_to_session_probe(stream, protocol);
                 *probed.lock() = true;
             });
             let result = transport::preflight_sessions_in(directory.path());

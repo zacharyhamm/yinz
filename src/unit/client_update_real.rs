@@ -31,6 +31,9 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 #[path = "source_build_real.rs"]
 mod source_build_real;
 
+#[path = "participant_recovery.rs"]
+mod participant_recovery;
+
 #[path = "client_update_cold.rs"]
 mod cold;
 
@@ -67,10 +70,7 @@ impl Fixture {
         for name in ["home", "config", "data", "cache", "tmp", "runtime"] {
             fs::create_dir(root.path().join(name)).unwrap();
         }
-        // cargo x test builds this checkout's production binary before testing.
-        let built = std::env::var_os("YINZ_COMPILATION_WORKER")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/yinz"));
+        let built = Self::built_binary();
         assert!(
             built.is_file(),
             "build the worktree binary before running this test"
@@ -88,10 +88,15 @@ impl Fixture {
         .unwrap();
         Self { root, binary, data }
     }
+    fn built_binary() -> PathBuf {
+        std::env::var_os("YINZ_COMPILATION_WORKER")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/yinz"))
+    }
     fn command(&self) -> Command {
         self.command_for(&self.binary, &self.data)
     }
-    fn command_for(&self, binary: &Path, data: &Path) -> Command {
+    fn isolated_command(&self, binary: &Path) -> Command {
         let mut command = Command::new(binary);
         self.root.inherit(&mut command);
         command
@@ -111,7 +116,12 @@ impl Fixture {
             .env("YINZ_SOCKET_DIR", self.root.socket_dir())
             .env("SHELL", "/bin/sh")
             .env("TERM", "xterm-256color")
-            .current_dir(self.root.path().join("home"))
+            .current_dir(self.root.path().join("home"));
+        command
+    }
+    fn command_for(&self, binary: &Path, data: &Path) -> Command {
+        let mut command = self.isolated_command(binary);
+        command
             .arg("--config")
             .arg(self.root.path().join("config.kdl"))
             .arg("--config-dir")

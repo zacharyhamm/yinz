@@ -368,14 +368,16 @@ fn update_transaction_unconfirmed_rollback_leaves_another_operations_claim() {
         &other_binary,
         &installation.data,
         "operation-2",
-        false
+        false,
+        Ok
     )
     .is_err());
     assert!(Transaction::lookup_for_rollback(
         &other_binary,
         &installation.data,
         "operation-2",
-        true
+        true,
+        Ok
     )
     .unwrap()
     .is_none());

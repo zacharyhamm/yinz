@@ -2,8 +2,10 @@
 use crate::update;
 use isahc::{config::RedirectPolicy, prelude::*, HttpClient};
 use std::{
+    fs::{File, OpenOptions},
     io::{Read, Write},
-    path::Path,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use yinz_runtime::errors::prelude::*;
@@ -210,6 +212,93 @@ fn inventory(executable: &Path, data_dir: &Path) -> Result<Installation> {
     })
 }
 
+// Raw release objects are the original on-disk format. Older helpers also
+// refuse to prepare when this value differs from the release they were given.
+const ROLLED_BACK_RECEIPT: &str = "rolled_back";
+
+struct ParticipantReceipt {
+    path: PathBuf,
+}
+
+impl ParticipantReceipt {
+    fn new(executable: &Path, data_dir: &Path, operation: &str) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        uuid::Uuid::parse_str(operation).context("invalid update operation id")?;
+        let executable = executable
+            .canonicalize()
+            .context("resolve participant installation")?;
+        let key = update::hex(&Sha256::digest(executable.as_os_str().as_encoded_bytes()));
+        let path = data_dir
+            .join("updates")
+            .join(operation)
+            .join("participants")
+            .join(format!("{key}.json"));
+        Ok(Self { path })
+    }
+
+    fn lock(&self, operation: &str) -> Result<File> {
+        let directory = self
+            .path
+            .parent()
+            .context("participant receipt has no parent")?;
+        yinz_runtime::shared::ensure_secure_dir(directory)
+            .context("secure participant receipts")?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(self.path.with_extension("lock"))
+            .context("open participant receipt lock")?;
+        lock.try_lock().with_context(|| {
+            format!("participant for operation {operation} is busy; retry recovery")
+        })?;
+        Ok(lock)
+    }
+
+    fn pinned_release(&self) -> Result<Option<serde_json::Value>> {
+        let pinned: Option<serde_json::Value> = update::transaction::read_json(&self.path)?;
+        anyhow::ensure!(
+            pinned.as_ref().and_then(serde_json::Value::as_str) != Some(ROLLED_BACK_RECEIPT),
+            "this operation was rolled back; begin a new update"
+        );
+        Ok(pinned)
+    }
+
+    fn record_rollback(&self) -> Result<()> {
+        journal::atomic_json(&self.path, &ROLLED_BACK_RECEIPT)?;
+        // atomic_json synced the participants directory. Its own entry and
+        // ancestors can still be new, even if a previous attempt made them.
+        let directory = self
+            .path
+            .parent()
+            .context("participant receipt has no parent")?
+            .canonicalize()
+            .context("resolve participant receipt directory")?;
+        sync_receipt_parents(&directory, |parent| File::open(parent)?.sync_all())
+    }
+}
+
+fn sync_receipt_parents(
+    directory: &Path,
+    mut sync: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    use nix::unistd::{access, AccessFlags};
+    for parent in directory.ancestors().skip(1) {
+        // No entry could have been created by this participant beyond the
+        // first pre-existing, non-writable ancestor (e.g. /home).
+        match access(parent, AccessFlags::W_OK) {
+            Ok(()) => {},
+            Err(nix::errno::Errno::EACCES | nix::errno::Errno::EROFS) => break,
+            Err(error) => return Err(error).context("check participant directory access"),
+        }
+        sync(parent).with_context(|| format!("sync participant directory {}", parent.display()))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn participate(
     paths: &yinz_runtime::RuntimePaths,
     invocation: ParticipantInvocation,
@@ -228,36 +317,14 @@ pub(crate) fn participate(
             bytes,
         } => artifacts::receive(&data_dir, &operation, &artifact, offset, &bytes),
         ParticipantRequest::Prepare { operation, release } => {
-            uuid::Uuid::parse_str(&operation).context("invalid update operation id")?;
-            update::transaction::recover_previous(paths, &executable, &data_dir, &operation)?;
+            let receipt = ParticipantReceipt::new(&executable, &data_dir, &operation)?;
+            update::transaction::recover_previous(paths, &executable, &data_dir, &operation, || {
+                receipt.pinned_release().map(|_| ())
+            })?;
             transport::preflight_local_sessions(paths)?;
-            let canonical_executable = executable
-                .canonicalize()
-                .context("resolve prepared installation")?;
-            let receipt_dir = data_dir
-                .join("updates")
-                .join(&operation)
-                .join("participants");
-            yinz_runtime::shared::ensure_secure_dir(&receipt_dir)
-                .context("secure participant receipts")?;
-            use sha2::{Digest, Sha256};
-            let key = update::hex(&Sha256::digest(
-                canonical_executable.as_os_str().as_encoded_bytes(),
-            ));
-            let receipt_path = receipt_dir.join(format!("{key}.json"));
-            let lock = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(receipt_dir.join(format!("{key}.lock")))
-                .context("open participant preparation lock")?;
-            lock.try_lock()
-                .context("this participant preparation is already running")?;
-            match std::fs::read(&receipt_path) {
-                Ok(bytes) => {
-                    let pinned: serde_json::Value = serde_json::from_slice(&bytes)
-                        .context("decode pinned participant release")?;
+            let _guard = receipt.lock(&operation)?;
+            match receipt.pinned_release()? {
+                Some(pinned) => {
                     anyhow::ensure!(
                         pinned == release,
                         "operation id reused with different release metadata"
@@ -281,10 +348,10 @@ pub(crate) fn participate(
                             .context("encode existing participant status");
                     }
                 },
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    journal::atomic_json(&receipt_path, &release)?
+                None => {
+                    anyhow::ensure!(release.is_object(), "invalid participant release metadata");
+                    journal::atomic_json(&receipt.path, &release)?;
                 },
-                Err(error) => return Err(error).context("read pinned participant release"),
             }
             let release: update::Release =
                 serde_json::from_value(release).context("decode pinned release")?;
@@ -334,37 +401,41 @@ pub(crate) fn participate(
             serde_json::to_value(transaction.status())
                 .context("encode prepared installation status")
         },
+        ParticipantRequest::Rollback {
+            operation,
+            prepare_unconfirmed,
+        } => {
+            let receipt = ParticipantReceipt::new(&executable, &data_dir, &operation)?;
+            let _guard = receipt.lock(&operation)?;
+            update::transaction::Transaction::lookup_for_rollback(
+                &executable,
+                &data_dir,
+                &operation,
+                prepare_unconfirmed,
+                |mut transaction| {
+                    if let Some(transaction) = &mut transaction {
+                        transaction.rollback()?;
+                    }
+                    receipt.record_rollback()
+                },
+            )
+            .context("roll back participant installation")?;
+            serde_json::to_value(update::transaction::Status::RolledBack)
+                .context("encode rollback status")
+        },
         request => {
             let operation = request
                 .operation()
                 .context("participant operation is missing")?;
-            let mut transaction = if let ParticipantRequest::Rollback {
-                prepare_unconfirmed,
-                ..
-            } = request
-            {
-                let Some(transaction) = update::transaction::Transaction::lookup_for_rollback(
-                    &executable,
-                    &data_dir,
-                    operation,
-                    prepare_unconfirmed,
-                )
-                .context("look up installation journal for rollback")?
-                else {
-                    return serde_json::to_value(update::transaction::Status::RolledBack)
-                        .context("encode untouched installation status");
-                };
-                transaction
-            } else {
-                update::transaction::Transaction::open(&executable, &data_dir, operation)?
-            };
+            let mut transaction =
+                update::transaction::Transaction::open(&executable, &data_dir, operation)?;
             match request {
                 ParticipantRequest::Publish { .. } => transaction.publish()?,
-                ParticipantRequest::Rollback { .. } => transaction.rollback()?,
                 ParticipantRequest::Commit { .. } => transaction.commit()?,
                 ParticipantRequest::Status { .. } => {},
                 ParticipantRequest::Inventory
                 | ParticipantRequest::SourceChunk { .. }
+                | ParticipantRequest::Rollback { .. }
                 | ParticipantRequest::Prepare { .. } => {
                     unreachable!()
                 },

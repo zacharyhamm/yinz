@@ -1,0 +1,498 @@
+//! Exercise the on-disk ordering contract through fresh production helpers.
+use super::*;
+use crate::live_update::{transport::command_output, ParticipantReceipt};
+use serde_json::{json, Value};
+use yinz_types::update_client::{ParticipantInvocation, PARTICIPANT_ARG};
+
+type Reply = Result<Value, String>;
+
+fn operation() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn prepare(operation: &str, release: &Value) -> ParticipantRequest {
+    ParticipantRequest::Prepare {
+        operation: operation.into(),
+        release: release.clone(),
+    }
+}
+
+fn rollback(operation: &str, prepare_unconfirmed: bool) -> ParticipantRequest {
+    ParticipantRequest::Rollback {
+        operation: operation.into(),
+        prepare_unconfirmed,
+    }
+}
+
+fn invocation(
+    fixture: &Fixture,
+    executable: &Path,
+    request: ParticipantRequest,
+) -> ParticipantInvocation {
+    ParticipantInvocation {
+        executable: executable.into(),
+        data_dir: Some(fixture.data.clone()),
+        request,
+    }
+}
+
+fn invoke(fixture: &Fixture, executable: &Path, request: ParticipantRequest) -> Reply {
+    use std::io::{Seek, SeekFrom};
+    let mut input = tempfile::tempfile().unwrap();
+    serde_json::to_writer(&mut input, &invocation(fixture, executable, request)).unwrap();
+    input.seek(SeekFrom::Start(0)).unwrap();
+    let mut helper = fixture.isolated_command(&Fixture::built_binary());
+    let output = command_output(helper.arg(PARTICIPANT_ARG), input, TIMEOUT).unwrap();
+    serde_json::from_slice(&output).unwrap()
+}
+
+fn refused(reply: Reply, expected: &str) {
+    let error = reply.expect_err("helper should have refused this operation");
+    assert!(
+        error.contains(expected),
+        "expected {expected:?} in {error:?}"
+    );
+}
+
+#[test]
+fn participant_recovery_order_legacy_lock_alias_and_receipt_write_retry() {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new();
+    let op = operation();
+    let alias = fixture.root.path().join("alias");
+    std::os::unix::fs::symlink(&fixture.binary, &alias).unwrap();
+    // Reproduce the shipped Prepare lock path independently of ParticipantReceipt.
+    let key = crate::update::hex(&Sha256::digest(
+        fixture
+            .binary
+            .canonicalize()
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+    ));
+    let directory = fixture.data.join("updates").join(&op).join("participants");
+    fs::create_dir_all(&directory).unwrap();
+    let pin = directory.join(format!("{key}.json"));
+    let lock_path = pin.with_extension("lock");
+    let legacy = File::create(&lock_path).unwrap();
+    legacy.try_lock().unwrap();
+    for flag in [true, false] {
+        let error = invoke(&fixture, &alias, rollback(&op, flag)).unwrap_err();
+        assert!(
+            error.contains(&op) && error.contains("retry recovery"),
+            "{error}"
+        );
+        assert!(!pin.exists());
+    }
+    drop(legacy);
+    fs::create_dir(&pin).unwrap();
+    refused(
+        invoke(&fixture, &alias, rollback(&op, true)),
+        "publish update journal",
+    );
+    fs::remove_dir(&pin).unwrap();
+    for flag in [true, false] {
+        assert_eq!(
+            invoke(&fixture, &alias, rollback(&op, flag)).unwrap(),
+            "rolled_back"
+        );
+    }
+    let marker = fs::read(&pin).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&marker).unwrap(),
+        "rolled_back"
+    );
+    refused(
+        invoke(
+            &fixture,
+            &fixture.binary,
+            prepare(&op, &json!({"tag_name":"1.0.0","assets":[]})),
+        ),
+        "was rolled back",
+    );
+    assert_eq!(fs::read(&pin).unwrap(), marker);
+    assert!(!fixture.root.path().join(".yinz.yinz-update.json").exists());
+    refused(
+        invoke(&fixture, &alias, rollback("../invalid", true)),
+        "invalid update operation id",
+    );
+}
+
+#[test]
+fn participant_recovery_order_legacy_pin_and_committed_rollback() {
+    let fixture = Fixture::new();
+    let op = operation();
+    fixture.prepare(&op);
+    let receipt = ParticipantReceipt::new(&fixture.binary, &fixture.data, &op)
+        .unwrap()
+        .path;
+    fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+    let release = json!({"tag_name":"1.0.0","assets":[]});
+    let original = serde_json::to_vec(&release).unwrap();
+    fs::write(&receipt, &original).unwrap();
+    let call = |request| invoke(&fixture, &fixture.binary, request);
+    assert_eq!(call(prepare(&op, &release)).unwrap(), "prepared");
+    refused(
+        call(prepare(&op, &json!({"tag_name":"2.0.0","assets":[]}))),
+        "different release metadata",
+    );
+    assert_eq!(
+        call(ParticipantRequest::Publish {
+            operation: op.clone()
+        })
+        .unwrap(),
+        "published"
+    );
+    assert_eq!(
+        call(ParticipantRequest::Commit {
+            operation: op.clone()
+        })
+        .unwrap(),
+        "committed"
+    );
+    refused(call(rollback(&op, true)), "already committed");
+    assert_eq!(fs::read(&receipt).unwrap(), original);
+    fs::write(&receipt, br#""rolled_back""#).unwrap();
+    refused(call(rollback(&op, false)), "already committed");
+}
+
+#[test]
+fn participant_recovery_order_missing_pin_resumes_cleanup_before_acknowledging() {
+    let fixture = Fixture::new();
+    let op = operation();
+    fixture.prepare(&op);
+    let pin = ParticipantReceipt::new(&fixture.binary, &fixture.data, &op)
+        .unwrap()
+        .path;
+    let record = fixture.root.path().join(".yinz.yinz-update.json");
+    let mut journal: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    // A participant that lost power after persisting its decision but before
+    // cleanup can have its old generation and claim, without any release pin.
+    journal["status"] = json!("rolled_back");
+    fs::write(&record, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let generation = Path::new(journal["binary_root"].as_str().unwrap());
+    let moved = fixture.root.path().join("saved-generation");
+    fs::rename(generation, &moved).unwrap();
+    fs::create_dir(generation).unwrap();
+    let call = || invoke(&fixture, &fixture.binary, rollback(&op, false));
+    refused(call(), "refusing to remove replaced staging directory");
+    let claim = fixture.data.join("plugins/.yinz-update-active.json");
+    assert!(claim.exists() && !pin.exists());
+    fs::remove_dir(generation).unwrap();
+    fs::rename(moved, generation).unwrap();
+    assert_eq!(call().unwrap(), "rolled_back");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(pin).unwrap()).unwrap(),
+        "rolled_back"
+    );
+    assert!(!claim.exists() && !generation.exists());
+}
+
+#[test]
+fn participant_recovery_order_cancelled_prepare_preserves_foreign_installation() {
+    let fixture = Fixture::new();
+    let foreign = "standalone-foreign";
+    fixture.prepare(foreign);
+    let mut transaction = Transaction::open(&fixture.binary, &fixture.data, foreign).unwrap();
+    transaction.publish().unwrap();
+    drop(transaction);
+    let op = operation();
+    let call = |request| invoke(&fixture, &fixture.binary, request);
+    let journal = fixture.root.path().join(".yinz.yinz-update.json");
+    let claim = fixture.data.join("plugins/.yinz-update-active.json");
+    let original = (fs::read(&journal).unwrap(), fs::read(&claim).unwrap());
+    let inodes = || {
+        (
+            fs::metadata(&fixture.binary).unwrap().ino(),
+            fs::metadata(fixture.data.join("plugins/builtins"))
+                .unwrap()
+                .ino(),
+        )
+    };
+    let published = inodes();
+    assert_eq!(call(rollback(&op, true)).unwrap(), "rolled_back");
+    refused(call(rollback(&op, false)), foreign);
+    refused(
+        call(prepare(&op, &json!({"tag_name":"1.0.0","assets":[]}))),
+        "was rolled back",
+    );
+    assert_eq!(
+        (fs::read(journal).unwrap(), fs::read(claim).unwrap()),
+        original
+    );
+    assert_eq!(inodes(), published);
+}
+
+#[test]
+fn participant_recovery_order_retries_sync_of_existing_ancestors() {
+    let root = tempfile::tempdir().unwrap();
+    let updates = root.path().join("data/updates");
+    let operation = updates.join(operation());
+    let participants = operation.join("participants");
+    fs::create_dir_all(&participants).unwrap();
+    let attempt = |fail| {
+        let mut visited = Vec::new();
+        let result = crate::live_update::sync_receipt_parents(&participants, |path| {
+            visited.push(path.to_owned());
+            if fail && path == updates {
+                return Err(std::io::Error::other("injected sync failure"));
+            }
+            Ok(())
+        });
+        (result, visited)
+    };
+    let (failed, first) = attempt(true);
+    assert!(failed.is_err());
+    assert_eq!(first, [operation.clone(), updates.clone()]);
+    let (retried, synced) = attempt(false);
+    retried.unwrap();
+    assert!(synced.starts_with(&[
+        operation,
+        updates,
+        root.path().join("data"),
+        root.path().to_owned()
+    ]));
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn participant_recovery_order_prepare_survives_launcher_exit_and_cannot_restage_after_rollback() {
+    use nix::{
+        errno::Errno,
+        poll::{poll, PollFd, PollFlags},
+        sys::{
+            prctl,
+            signal::{kill, Signal},
+            stat::Mode,
+            wait::{waitpid, WaitPidFlag, WaitStatus},
+        },
+        unistd::{mkfifo, Pid},
+    };
+    use std::os::fd::AsFd;
+
+    // The test adopts the actual helper after its launcher exits. Release the
+    // version probe and reap this exact helper even if an assertion unwinds.
+    struct Orphan {
+        pid: Option<Pid>,
+        release: File,
+        was_subreaper: bool,
+    }
+    impl Orphan {
+        fn finish(&mut self) -> WaitStatus {
+            let pid = self.pid.expect("prepare helper");
+            writeln!(self.release, "continue").unwrap();
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+                    Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {},
+                    result => {
+                        self.pid = None;
+                        return result.unwrap();
+                    },
+                }
+                if Instant::now() >= deadline {
+                    kill(pid, Signal::SIGKILL).unwrap();
+                    self.pid = None;
+                    return waitpid(pid, None).unwrap();
+                }
+                std::thread::park_timeout(Duration::from_millis(20));
+            }
+        }
+    }
+    impl Drop for Orphan {
+        fn drop(&mut self) {
+            if self.pid.is_some() {
+                self.finish();
+            }
+            prctl::set_child_subreaper(self.was_subreaper).unwrap();
+        }
+    }
+
+    let fixture = Fixture::new();
+    let op = operation();
+    let release = source_fixture_release(&fixture, &op);
+    let target = &release.source.as_ref().unwrap().artifacts[0].target;
+    let archive = crate::live_update::artifacts::archive_path(&fixture.data, &op, target).unwrap();
+    let release = serde_json::to_value(&release).unwrap();
+    let home = fixture.root.path().join("home");
+    let fifo = |name: &str| {
+        let path = home.join(name);
+        mkfifo(&path, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap()
+    };
+    let entered = fifo("entered");
+    let release_probe = fifo("release");
+    yinz_test_support::write_warm_script(
+        &fixture.binary,
+        &format!(
+            r#"[ "$1" = --version ] || exit 1
+if [ ! -e "$HOME/probed" ]; then
+    : > "$HOME/probed"
+    echo entered > "$HOME/entered"
+    read -r release < "$HOME/release" || exit 1
+fi
+echo 'yinz {}'"#,
+            yinz_runtime::consts::VERSION
+        ),
+    );
+    let original = fs::read(&fixture.binary).unwrap();
+    let builtins = fixture.data.join("plugins/builtins");
+    let builtin_inode = fs::metadata(&builtins).unwrap().ino();
+    fs::write(
+        home.join("input"),
+        serde_json::to_vec(&invocation(
+            &fixture,
+            &fixture.binary,
+            prepare(&op, &release),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut orphan = Orphan {
+        pid: None,
+        release: release_probe,
+        was_subreaper: prctl::get_child_subreaper().unwrap(),
+    };
+    prctl::set_child_subreaper(true).unwrap();
+    let mut launcher = fixture.isolated_command(Path::new("/bin/sh"));
+    launcher
+        .args([
+            "-c",
+            r#""$1" "$2" <input >reply 2>diagnostics & echo "$!""#,
+            "launch-prepare",
+        ])
+        .arg(Fixture::built_binary())
+        .arg(PARTICIPANT_ARG);
+    let pid = command_output(&mut launcher, tempfile::tempfile().unwrap(), TIMEOUT).unwrap();
+    let pid = Pid::from_raw(std::str::from_utf8(&pid).unwrap().trim().parse().unwrap());
+    orphan.pid = Some(pid);
+    let mut signal = [PollFd::new(entered.as_fd(), PollFlags::POLLIN)];
+    assert_eq!(
+        poll(
+            &mut signal,
+            nix::poll::PollTimeout::try_from(TIMEOUT).unwrap()
+        )
+        .unwrap(),
+        1,
+        "prepare did not reach its locked version probe"
+    );
+    let call = |request| invoke(&fixture, &fixture.binary, request);
+    let busy = call(rollback(&op, true)).unwrap_err();
+    assert!(
+        busy.contains(&op) && busy.contains("retry recovery"),
+        "{busy}"
+    );
+    let pin = ParticipantReceipt::new(&fixture.binary, &fixture.data, &op)
+        .unwrap()
+        .path;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&pin).unwrap()).unwrap(),
+        release
+    );
+    let journal = fixture.root.path().join(".yinz.yinz-update.json");
+    assert!(!journal.exists());
+    assert_eq!(orphan.finish(), WaitStatus::Exited(pid, 0));
+    let reply: Reply = serde_json::from_slice(&fs::read(home.join("reply")).unwrap()).unwrap();
+    assert_eq!(reply.unwrap(), "prepared");
+    let prepared: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    let assert_clean = || {
+        assert_eq!(fs::read(&fixture.binary).unwrap(), original);
+        assert_eq!(fs::metadata(&builtins).unwrap().ino(), builtin_inode);
+        assert!(!fixture
+            .data
+            .join("plugins/.yinz-update-active.json")
+            .exists());
+        for key in ["binary_root", "data_root"] {
+            assert!(!Path::new(prepared[key].as_str().unwrap()).exists());
+        }
+    };
+    assert_eq!(call(rollback(&op, true)).unwrap(), "rolled_back");
+    assert_clean();
+    refused(call(prepare(&op, &release)), "was rolled back");
+    assert_clean();
+
+    // Rollback-first, with no pin or journal for this UUID. A third UUID
+    // replaces the installation journal, but both prior decisions must survive.
+    let cancelled = operation();
+    assert_eq!(call(rollback(&cancelled, true)).unwrap(), "rolled_back");
+    assert_eq!(call(rollback(&cancelled, false)).unwrap(), "rolled_back");
+    let fresh = operation();
+    let target = release["source"]["artifacts"][0]["target"]
+        .as_str()
+        .unwrap();
+    for id in [&cancelled, &fresh] {
+        let dest = crate::live_update::artifacts::archive_path(&fixture.data, id, target).unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(&archive, dest).unwrap();
+    }
+    refused(call(prepare(&cancelled, &release)), "was rolled back");
+    assert_eq!(call(prepare(&fresh, &release)).unwrap(), "prepared");
+    for id in [&op, &cancelled] {
+        refused(call(prepare(id, &release)), "was rolled back");
+    }
+    assert_eq!(
+        call(ParticipantRequest::Status {
+            operation: fresh.clone()
+        })
+        .unwrap(),
+        "prepared"
+    );
+    assert_eq!(call(rollback(&fresh, false)).unwrap(), "rolled_back");
+    assert_clean();
+}
+
+#[test]
+fn participant_recovery_order_preflight_refusal_and_rollback_during_preflight() {
+    use interprocess::local_socket::{traits::Listener, ListenerNonblockingMode};
+    let fixture = Fixture::new();
+    let socket = fixture.socket();
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = yinz_ipc::consts::ipc_bind(&socket).unwrap();
+    listener
+        .set_nonblocking(ListenerNonblockingMode::Accept)
+        .unwrap();
+    for protocol in [0, yinz_types::session_update::PROTOCOL_VERSION] {
+        let op = operation();
+        let release = json!({"tag_name": "1.0.0", "assets": []});
+        std::thread::scope(|scope| {
+            let helper = scope.spawn(|| invoke(&fixture, &fixture.binary, prepare(&op, &release)));
+            let deadline = Instant::now() + TIMEOUT;
+            let stream = loop {
+                match listener.accept() {
+                    Ok(stream) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {},
+                    Err(error) => panic!("accept preflight probe: {error}"),
+                }
+                assert!(
+                    Instant::now() < deadline && !helper.is_finished(),
+                    "missing capability probe"
+                );
+                std::thread::park_timeout(Duration::from_millis(10));
+            };
+            assert!(!fixture.data.join("updates").join(&op).exists());
+            if protocol != 0 {
+                // Prepare passed its early cancellation check but has no receipt lock yet.
+                assert_eq!(
+                    invoke(&fixture, &fixture.binary, rollback(&op, true)).unwrap(),
+                    "rolled_back"
+                );
+            }
+            super::super::reply_to_session_probe(stream, protocol);
+            let outcome = helper.join().unwrap();
+            if protocol == 0 {
+                refused(outcome, "uses an older server");
+                assert!(!fixture.data.join("updates").join(&op).exists());
+            } else {
+                refused(outcome, "was rolled back");
+                assert!(!fixture.root.path().join(".yinz.yinz-update.json").exists());
+            }
+        });
+    }
+}

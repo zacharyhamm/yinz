@@ -396,14 +396,14 @@ impl Transaction {
             .context("no installation update journal for this operation")
     }
 
-    /// Absence means this operation never staged an installation. A different
+    /// Absence means this operation currently has no matching journal. A different
     /// active operation is an error, never permission to roll its files back.
     pub(crate) fn lookup(
         executable: &Path,
         data_dir: &Path,
         operation: &str,
     ) -> Result<Option<Self>> {
-        Self::lookup_for_rollback(executable, data_dir, operation, false)
+        Self::lookup_for_rollback(executable, data_dir, operation, false, Ok)
     }
 
     /// Like [`Self::lookup`], but when `prepare_unconfirmed` (this operation's preparation
@@ -412,22 +412,25 @@ impl Transaction {
     /// another operation's active journal or data-directory claim. Without this operation's
     /// journal it can own nothing here, and the other operation's journal, claim and files are
     /// left exactly as they are.
-    pub(crate) fn lookup_for_rollback(
+    pub(crate) fn lookup_for_rollback<T>(
         executable: &Path,
         data_dir: &Path,
         operation: &str,
         prepare_unconfirmed: bool,
-    ) -> Result<Option<Self>> {
+        // Keep the installation locks through the decision even on absence:
+        // a Prepare inspecting a foreign journal must see the rollback receipt.
+        finish: impl FnOnce(Option<Self>) -> Result<T>,
+    ) -> Result<T> {
         let location = Location::lock(executable, data_dir)?;
         let Some(journal) = location.read_journal()? else {
             if !prepare_unconfirmed {
                 location.check_claim(operation)?;
             }
-            return Ok(None);
+            return finish(None);
         };
         if journal.operation != operation {
             if prepare_unconfirmed {
-                return Ok(None);
+                return finish(None);
             }
             anyhow::ensure!(
                 journal.status.terminal(),
@@ -435,12 +438,12 @@ impl Transaction {
                 journal.operation
             );
             location.check_claim(operation)?;
-            return Ok(None);
+            return finish(None);
         }
         if !journal.status.terminal() {
             location.claim(operation)?;
         }
-        Ok(Some(Self { location, journal }))
+        finish(Some(Self { location, journal }))
     }
 
     pub(crate) fn status(&self) -> Status {
@@ -630,8 +633,11 @@ impl Transaction {
         {
             fs::remove_file(&self.location.claim)
                 .context("release persistent builtin installation claim")?;
-            sync_dir(&self.location.plugins)?;
         }
+        // On retry the claim or data generation may already be absent after
+        // unlink succeeded but syncing its parent failed. The journal write
+        // above likewise synced the parent of the binary generation.
+        sync_dir(&self.location.plugins)?;
         // Keep a small terminal receipt so retried Commit/Rollback/Status requests
         // remain idempotent even after all generation backups have been removed.
         Ok(())
@@ -686,7 +692,7 @@ fn transition(
     sync_dir(staged.parent().context("staging has no parent")?)
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -863,12 +869,16 @@ pub(crate) fn recover_previous(
     executable: &Path,
     data_dir: &Path,
     operation: &str,
+    check_cancellation: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let location = Location::lock(executable, data_dir)?;
-    let previous = location.read_journal()?;
-    drop(location);
-    if previous.is_some_and(|journal| journal.operation != operation) {
-        recover_standalone(paths, executable, data_dir)?;
+    // Rollback records cancellation under these same installation locks. Test
+    // it here, before we can initiate recovery on behalf of this Prepare.
+    check_cancellation()?;
+    if let Some(journal) = location.read_journal()?
+        && journal.operation != operation
+    {
+        recover_journal(paths, location, journal, executable, data_dir)?;
     }
     Ok(())
 }
@@ -885,6 +895,16 @@ pub(crate) fn recover_standalone(
     let Some(journal) = location.read_journal()? else {
         return Ok(());
     };
+    recover_journal(paths, location, journal, executable, data_dir)
+}
+
+fn recover_journal(
+    paths: &yinz_runtime::RuntimePaths,
+    location: Location,
+    journal: Journal,
+    executable: &Path,
+    data_dir: &Path,
+) -> Result<()> {
     if !journal.status.terminal() && !journal.operation.starts_with("standalone-") {
         let operation = journal.operation.clone();
         // The coordinator invokes participant helpers which acquire these locks.
