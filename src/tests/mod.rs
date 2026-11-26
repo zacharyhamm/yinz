@@ -8,3 +8,8 @@ pub mod e2e;
 #[cfg(feature = "native-terminal")]
 #[path = "../unit/native_media_ssh.rs"]
 mod native_media_ssh;
+/// Native remote preparation and per-attachment forwards over real SSH, run by
+/// `cargo x remote-test`.
+#[cfg(feature = "native-terminal")]
+#[path = "../unit/native_remote_prepare_ssh.rs"]
+mod native_remote_prepare_ssh;

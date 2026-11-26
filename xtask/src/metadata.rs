@@ -33,6 +33,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-session",
             "yinz-key-codec",
             "yinz-terminal",
+            "yinz-test-support",
         ],
     ),
     ("yinz-types", &[]),
@@ -342,11 +343,15 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
 /// Config watcher tests wait on effective configuration content with test-support.
 /// The native terminal's production round trips feed PTY bytes through the server's real grid
 /// and native producer into its consumer; the client itself never links the server emulator.
+/// Its prepared-attachment tests drive a stub SSH forward with test-support's warm scripts and waits.
 /// Routing's production code needs only the error prelude; its tests build thread channels.
 const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-routing", &["yinz-runtime"]),
     ("yinz-muse", &["yinz-test-support"]),
-    ("yinz-native-terminal", &["yinz-terminal"]),
+    (
+        "yinz-native-terminal",
+        &["yinz-terminal", "yinz-test-support"],
+    ),
     ("yinz-project-config", &["yinz-test-support"]),
     ("yinz-config", &["yinz-test-support"]),
     ("yinz-plugin-authoring", &["yinz-test-support"]),

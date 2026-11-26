@@ -83,5 +83,33 @@ pub fn run_forwarded(
     }
 }
 
+/// Attach through a prepared remote forward, which lives exactly as long as this attachment:
+/// it is released once the headless capture or window ends, whether it succeeded or failed.
+pub fn run_prepared(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
+    args: yinz_cli::args::TerminalArgs,
+    opts: yinz_cli::args::CliArgs,
+    prepared: yinz_client::remote_sessions::PreparedRemote,
+    focus: &yinz_types::data::SessionConnection,
+) -> anyhow::Result<()> {
+    let attached = prepared.connect().and_then(|stream| {
+        run_forwarded(
+            paths,
+            args,
+            opts,
+            stream,
+            Some(prepared.host().to_owned()),
+            prepared.session().as_str().to_owned(),
+            focus,
+        )
+    });
+    drop(prepared);
+    attached
+}
+
+#[cfg(test)]
+#[path = "unit/prepared_tests.rs"]
+mod prepared_tests;
+
 #[cfg(feature = "attachment-test-support")]
 pub use window::live_window::exercise_live_switch;

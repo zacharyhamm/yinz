@@ -1,7 +1,9 @@
 # Remote sessions over SSH
 
-The native library accepts an already-established SSH-forwarded IPC stream. It
-negotiates portable media, inline or in ACK-paced chunks, and never relies on a
+The native library accepts an already-established SSH-forwarded IPC stream, or
+prepares a session and its forward itself with the same SSH options, environment and
+compatibility checks as the terminal client, owning that forward for one attachment.
+It negotiates portable media, inline or in ACK-paced chunks, and never relies on a
 path on the remote host. It uses the remote server's session settings.
 See [native attachment and recovery](native-terminal.md#structured-rendering-protocol)
 for the wire contract and the current CLI boundary.

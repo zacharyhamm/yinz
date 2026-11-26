@@ -110,6 +110,70 @@ fn fatal_exit_reaps_owned_forwards_with_inherited_stderr() {
         replacing.join().unwrap();
         assert!(!root.join("concurrent-old.sock").exists());
         assert!(!root.join("concurrent-new.sock").exists());
+        // Prepared attachments own their forwards apart from the terminal client's slot and
+        // from each other.
+        let prepare = |name: &str| {
+            let socket = root.join(name).with_extension("sock");
+            let env = yinz_types::envs::EnvironmentVariables::from_data(
+                [
+                    ("PATH".into(), root.to_str().unwrap().into()),
+                    (ROLE.into(), "ssh".into()),
+                    (SOCKET.into(), socket.to_str().unwrap().into()),
+                ]
+                .into(),
+            );
+            let prepared = PreparedRemote::forward_for_test(
+                &socket,
+                "host",
+                name.into(),
+                &env,
+                Instant::now() + yinz_test_support::default_timeout(),
+            )
+            .unwrap();
+            let pid = Pid::from_raw(
+                std::fs::read_to_string(socket.with_extension("pid"))
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            );
+            CHILDREN.lock().unwrap().push((pid, socket));
+            (prepared, pid)
+        };
+        let alive = |pid: Pid| {
+            waitpid(pid, Some(WaitPidFlag::WNOHANG)) == Ok(nix::sys::wait::WaitStatus::StillAlive)
+        };
+        let (first, first_pid) = prepare("prepared-first");
+        let (second, second_pid) = prepare("prepared-second");
+        assert_eq!(first.socket(), root.join("prepared-first.sock"));
+        assert_eq!(first.session().as_str(), "prepared-first");
+        set_owned_forward(Some(start("slot-replaced")));
+        set_owned_forward(Some(start("slot-released")));
+        release_forward();
+        set_forward(None);
+        assert!(!root.join("slot-replaced.sock").exists());
+        assert!(!root.join("slot-released.sock").exists());
+        for (prepared, pid) in [(&first, first_pid), (&second, second_pid)] {
+            assert!(prepared.socket().exists());
+            assert!(alive(pid));
+        }
+        drop(first);
+        assert_eq!(
+            waitpid(first_pid, Some(WaitPidFlag::WNOHANG)),
+            Err(nix::errno::Errno::ECHILD)
+        );
+        assert!(!root.join("prepared-first.sock").exists());
+        assert!(second.socket().exists());
+        assert!(alive(second_pid));
+        let (third, third_pid) = prepare("prepared-released");
+        third.release();
+        assert_eq!(
+            waitpid(third_pid, Some(WaitPidFlag::WNOHANG)),
+            Err(nix::errno::Errno::ECHILD)
+        );
+        assert!(!root.join("prepared-released.sock").exists());
+        assert!(alive(second_pid));
+        // The fatal exit below skips destructors, so only the exit cleanup can reap `second`.
+        let _second = second;
         set_owned_forward(Some(start("active")));
         let _prepared = start("prepared");
         std::process::exit(23);

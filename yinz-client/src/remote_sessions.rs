@@ -559,11 +559,25 @@ struct SessionList {
     sessions: Vec<(SessionName, Duration, yinz_cli::sessions::SessionListing)>,
 }
 
+/// How long a discovery without a caller deadline may take.
+const DISCOVERY_BUDGET: Duration = Duration::from_secs(10);
+
 pub fn discover(
     host: &str,
     cancelled: &AtomicBool,
     env: &EnvironmentVariables,
 ) -> Result<Vec<yinz_cli::session_picker::PickerRow>> {
+    discover_until(host, cancelled, Instant::now() + DISCOVERY_BUDGET, env)
+}
+
+/// List the sessions on `host` within the caller's `deadline`. An expired deadline starts no SSH.
+pub fn discover_until(
+    host: &str,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    env: &EnvironmentVariables,
+) -> Result<Vec<yinz_cli::session_picker::PickerRow>> {
+    remaining(deadline).with_context(|| format!("discover sessions on {host}"))?;
     let args = [
         "yinz",
         "remote-sessions",
@@ -574,14 +588,8 @@ pub fn discover(
         "--bootstrap-version",
         &REMOTE_BOOTSTRAP_VERSION.to_string(),
     ];
-    let output = compatible_bootstrap(
-        host,
-        &args,
-        env,
-        cancelled,
-        Instant::now() + Duration::from_secs(10),
-    )
-    .with_context(|| format!("discover sessions on {host}"))?;
+    let output = compatible_bootstrap(host, &args, env, cancelled, deadline)
+        .with_context(|| format!("discover sessions on {host}"))?;
     if !output.status.success()
         && let Some(error) = bootstrap_failure(host, &output.stderr)
     {
@@ -628,6 +636,52 @@ pub fn parse_sessions(
             })
         })
         .collect()
+}
+
+/// What discovery leaves to decide without asking anyone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Discovered {
+    /// The host's only running session.
+    Only(SessionName),
+    /// The host has no sessions at all.
+    Empty,
+    /// None or several of the listed sessions are running; someone has to choose.
+    Choose(Vec<yinz_cli::session_picker::PickerRow>),
+}
+
+/// The selection every caller shares: the only running session is chosen, and nothing else is.
+pub fn select_discovered(rows: Vec<yinz_cli::session_picker::PickerRow>) -> Discovered {
+    use yinz_cli::session_picker::Destination;
+    if rows.is_empty() {
+        return Discovered::Empty;
+    }
+    let mut candidates = rows
+        .iter()
+        .filter(|row| row.listing == yinz_cli::sessions::SessionListing::Running)
+        .filter_map(|row| row.destination.as_ref());
+    if let (Some(Destination::Remote { name, .. }), None) = (candidates.next(), candidates.next()) {
+        return Discovered::Only(name.clone());
+    }
+    Discovered::Choose(rows)
+}
+
+/// Discovery found nothing to attach to, and no one can be asked whether to create a session.
+pub fn no_sessions_error(host: &str) -> anyhow::Error {
+    anyhow!("No active yinz sessions found on {host}. Start one with `yinz --remote {host}`.")
+}
+
+/// Discovery found no single session to attach to, and no one can be asked to choose.
+pub fn session_choice_error(
+    host: &str,
+    rows: &[yinz_cli::session_picker::PickerRow],
+) -> anyhow::Error {
+    anyhow!(
+        "Specify a session name with `yinz attach --remote {host} SESSION`, or use a terminal to choose. Sessions on {host}: {}",
+        rows.iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 // Fatal terminal exits skip destructors, so keep weak references to every owned tunnel.
@@ -705,6 +759,168 @@ pub(crate) fn release_forward() -> String {
         })
         .unwrap_or_default()
 }
+
+/// The session a prepared remote attachment reaches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteTarget {
+    /// An existing session.
+    Attach(String),
+    /// A session, created or resurrected when it is absent.
+    Create(String),
+    /// A session under an untaken name, which the remote picks when none is given.
+    New(Option<String>),
+    /// The host's only running session; anything else is reported without creating one.
+    Discover,
+}
+
+/// Bootstrap, forward and probe a remote session without a terminal: no prompts, no signal
+/// handlers. `host` is an OpenSSH destination, such as an `ssh_config` alias, which ssh itself
+/// resolves under the same options, configured environment and compatibility checks as every
+/// other remote entry point. `deadline` bounds every stage, `cancelled` is checked between
+/// and during them, and whatever an error interrupts is released before it returns. A session
+/// the remote created for `Create` or `New` stays on the remote.
+pub fn prepare_remote(
+    sockets: &Path,
+    host: &str,
+    target: RemoteTarget,
+    env: &EnvironmentVariables,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<PreparedRemote> {
+    ssh::check_cancelled(Some(cancelled))?;
+    ssh::validate_ssh_host(host).context("validate SSH host")?;
+    let name = match &target {
+        RemoteTarget::Attach(name) | RemoteTarget::Create(name) | RemoteTarget::New(Some(name)) => {
+            Some(name.as_str())
+        },
+        RemoteTarget::New(None) | RemoteTarget::Discover => None,
+    };
+    if let Some(name) = name {
+        validate_name(name).context("validate remote session name")?;
+    }
+    remaining(deadline)?;
+    let discovered;
+    let request = match &target {
+        RemoteTarget::Attach(name) => Request::Attach(name),
+        RemoteTarget::Create(name) => Request::Create(name),
+        RemoteTarget::New(name) => Request::New(name.as_deref()),
+        RemoteTarget::Discover => {
+            let rows = discover_until(
+                host,
+                cancelled,
+                deadline.min(Instant::now() + DISCOVERY_BUDGET),
+                env,
+            )?;
+            ssh::check_cancelled(Some(cancelled))?;
+            discovered = match select_discovered(rows) {
+                Discovered::Only(name) => name,
+                Discovered::Empty => return Err(no_sessions_error(host)),
+                Discovered::Choose(rows) => return Err(session_choice_error(host, &rows)),
+            };
+            Request::Attach(discovered.as_str())
+        },
+    };
+    let (forward, session) = bootstrap_until(sockets, host, request, cancelled, deadline, env)?;
+    Ok(PreparedRemote::owning(
+        host,
+        SessionName::new(session),
+        forward,
+    ))
+}
+
+/// A remote session ready to attach to through a forward this value alone owns. Dropping it
+/// kills and reaps the forward's ssh and removes its local socket, leaving every other
+/// attachment's forward, and the terminal client's own, untouched.
+pub struct PreparedRemote {
+    host: String,
+    session: SessionName,
+    forward: ClientForward,
+}
+
+impl std::fmt::Debug for PreparedRemote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedRemote")
+            .field("host", &self.host)
+            .field("session", &self.session)
+            .field("socket", &self.socket())
+            .finish()
+    }
+}
+
+impl PreparedRemote {
+    fn owning(host: &str, session: SessionName, forward: HostForward) -> Self {
+        Self {
+            host: host.to_owned(),
+            session,
+            forward: own_forward(forward),
+        }
+    }
+
+    /// The SSH destination as the caller gave it.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn session(&self) -> &SessionName {
+        &self.session
+    }
+
+    /// The forward's local socket, under the canonical client tunnel directory.
+    pub fn socket(&self) -> &Path {
+        self.forward.socket()
+    }
+
+    /// A new connection to the session through this forward.
+    pub fn connect(&self) -> Result<interprocess::local_socket::Stream> {
+        yinz_ipc::consts::ipc_connect(self.socket()).with_context(|| {
+            format!(
+                "connect to remote session {:?} on {} through its forward",
+                self.session.as_str(),
+                self.host
+            )
+        })
+    }
+
+    /// Release the forward, returning what its ssh reported.
+    pub fn release(self) -> String {
+        let owned = self
+            .forward
+            ._forward
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        owned
+            .and_then(|mut owned| owned.diagnostics().ok())
+            .unwrap_or_default()
+    }
+
+    /// A prepared attachment over a forward that the `ssh` on `env`'s `PATH` serves at
+    /// `local_socket`, owned exactly as [`prepare_remote`] owns one.
+    #[cfg(any(test, feature = "attachment-test-support"))]
+    pub fn forward_for_test(
+        local_socket: &Path,
+        host: &str,
+        session: SessionName,
+        env: &EnvironmentVariables,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let forward = HostForward::start_until(
+            host,
+            &SshOptions::default(),
+            local_socket,
+            "/remote/socket",
+            None,
+            deadline,
+            env,
+        )
+        .context("start test forward")?;
+        Ok(Self::owning(host, session, forward))
+    }
+}
+
+#[cfg(test)]
+#[path = "unit/remote_prepare.rs"]
+mod prepare_tests;
 
 #[cfg(test)]
 #[path = "unit/remote_forward_cleanup.rs"]

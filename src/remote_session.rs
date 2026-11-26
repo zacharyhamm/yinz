@@ -10,8 +10,8 @@ use yinz_cli::session_picker::{Destination, Outcome, PickerRow};
 use yinz_cli::setup::Setup;
 use yinz_client::os_input_output::{connect_with_deadline, get_client_os_input};
 use yinz_client::remote_sessions::{
-    check_versions, connect, connect_new, discover, probe, validate_name, Endpoint,
-    StartupCancellation,
+    check_versions, connect, connect_new, discover, no_sessions_error, probe, select_discovered,
+    session_choice_error, validate_name, Discovered, Endpoint, StartupCancellation,
 };
 #[cfg(test)]
 use yinz_client::remote_sessions::{client_socket, parse_endpoint, parse_sessions};
@@ -407,30 +407,20 @@ fn select_discovered_session(
     rows: Vec<PickerRow>,
     interactive: bool,
 ) -> Result<Option<Outcome>> {
-    if rows.is_empty() {
-        anyhow::ensure!(
-            interactive,
-            "No active yinz sessions found on {host}. Start one with `yinz --remote {host}`."
-        );
-        return Ok(None);
+    match select_discovered(rows) {
+        Discovered::Only(name) => Ok(Some(Outcome::Picked(Destination::Remote {
+            host: host.to_owned(),
+            name,
+        }))),
+        Discovered::Empty if interactive => Ok(None),
+        Discovered::Empty => Err(no_sessions_error(host)),
+        Discovered::Choose(rows) if interactive => {
+            crate::session_menu::run(rows, "attach", Vec::new(), Default::default())
+                .map(Some)
+                .context("choose a remote session")
+        },
+        Discovered::Choose(rows) => Err(session_choice_error(host, &rows)),
     }
-    let mut candidates = rows
-        .iter()
-        .filter(|row| row.listing == yinz_cli::sessions::SessionListing::Running)
-        .filter_map(|row| row.destination.as_ref());
-    if let Some(destination) = candidates.next()
-        && candidates.next().is_none()
-    {
-        return Ok(Some(Outcome::Picked(destination.clone())));
-    }
-    anyhow::ensure!(
-        interactive,
-        "Specify a session name with `yinz attach --remote {host} SESSION`, or use a terminal to choose. Sessions on {host}: {}",
-        rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>().join(", ")
-    );
-    crate::session_menu::run(rows, "attach", Vec::new(), Default::default())
-        .map(Some)
-        .context("choose a remote session")
 }
 
 fn confirm_new_session(host: &str) -> Result<Option<bool>> {

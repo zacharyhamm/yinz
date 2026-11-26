@@ -1033,8 +1033,15 @@ diagnostic. The session stays available to reattach from a fresh terminal.
 
 Use `yinz attach NAME` locally or `yinz attach --remote HOST NAME` for SSH.
 If the forward has no host label, substitute the host used to establish it.
-The native library can consume an already-established forward. The native CLI
-opens local sessions. Opening another remote destination requires a fresh forward,
+The native library can consume an already-established forward through
+`run_forwarded`, or prepare its own. `yinz_client::remote_sessions::prepare_remote`
+takes an OpenSSH destination (an `ssh_config` alias or `user@host`), discovers the
+only running session or attaches to, explicitly creates, or newly starts a named one,
+and stops at the caller's deadline or cancellation token without prompting or
+installing signal handlers. `run_prepared` attaches through the returned forward and
+releases it, killing its ssh and removing its local socket, when that attachment ends
+or fails. Each prepared attachment owns its forward apart from every other. The native
+CLI opens local sessions. Opening another remote destination requires a fresh forward,
 including when a local session happens to have the requested name. The source
 remains available for input and subsequent frames.
 

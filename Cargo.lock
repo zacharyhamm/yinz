@@ -7340,6 +7340,7 @@ dependencies = [
  "yinz-runtime",
  "yinz-session",
  "yinz-terminal",
+ "yinz-test-support",
  "yinz-types",
 ]
 
