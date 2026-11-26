@@ -854,6 +854,33 @@ fn empty_first_drop_in_directory_is_watched_before_a_later_file_write() {
     watching.expect(Some(false), 6.0, None);
 }
 
+// The session loaded its configuration before the watcher started. A drop-in directory created
+// while the watcher reads its own baseline is in that baseline, so only the directory's discovery
+// after registration can publish it.
+#[test]
+fn drop_in_created_while_the_baseline_loads_is_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let main = root.join("config.kdl");
+    std::fs::write(&main, "terminal { padding 7; }").unwrap();
+    let drop_ins = root.join("config.d");
+    let watching = Watching::start_with_main_read(main, root, {
+        let drop_ins = drop_ins.clone();
+        move |_| {
+            if !drop_ins.exists() {
+                std::fs::create_dir(&drop_ins).unwrap();
+                std::fs::write(
+                    drop_ins.join("10-axes.kdl"),
+                    "terminal { ligatures false; opacity 0.4; }",
+                )
+                .unwrap();
+            }
+        }
+    });
+    assert!(drop_ins.exists(), "the baseline read creates the drop-in");
+    watching.expect(Some(false), 7.0, Some(0.4));
+}
+
 #[test]
 fn startup_axes_disk_observations_use_host_values_and_canonical_live_remainder() {
     let dir = tempfile::tempdir().unwrap();

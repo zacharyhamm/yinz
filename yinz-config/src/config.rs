@@ -1756,6 +1756,38 @@ async fn watch_config_file_changes_inner<F, Fut>(
                 result => break result,
             }
         };
+        // Register the drop-in directory before reading the baseline. The session loaded its
+        // configuration before this watcher started, so a drop-in created during the baseline
+        // read is already in the baseline: only its discovery after registration publishes it.
+        let mut watched_overlay_dir = existing_overlay_dir(config_dir, &search);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut watcher = match PollWatcher::new(
+            move |res: Result<Event, notify::Error>| {
+                let _ = tx.send(res);
+            },
+            // A newly discovered drop-in can be edited again in the same second.
+            // PollWatcher's default mtime comparison rounds to whole seconds.
+            WatcherConfig::default()
+                .with_poll_interval(Duration::from_secs(1))
+                .with_compare_contents(true),
+        ) {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                log::error!("Failed to create config watcher: {error}");
+                break;
+            },
+        };
+        let mut overlay_watch_failed = false;
+        if let Some(directory) = &watched_overlay_dir
+            && let Err(error) = watcher.watch(directory, RecursiveMode::NonRecursive)
+        {
+            log::error!("Failed to watch config drop-in dir {directory:?}: {error}");
+            watched_overlay_dir = None;
+            overlay_watch_failed = true;
+        }
+        if let Ok(main) = &initial_main {
+            on_main_read(&main.text);
+        }
         let watched_theme_dir = initial_main.as_ref().ok().and_then(|main| {
             match load_config_and_theme_dir(&config_file_path, config_dir, &main.text, &search) {
                 Ok((observation, theme_dir)) => {
@@ -1781,37 +1813,10 @@ async fn watch_config_file_changes_inner<F, Fut>(
             }
             last_main = Some(initial_main);
         }
-        let mut watched_overlay_dir = existing_overlay_dir(config_dir, &search);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut watcher = match PollWatcher::new(
-            move |res: Result<Event, notify::Error>| {
-                let _ = tx.send(res);
-            },
-            // A newly discovered drop-in can be edited again in the same second.
-            // PollWatcher's default mtime comparison rounds to whole seconds.
-            WatcherConfig::default()
-                .with_poll_interval(Duration::from_secs(1))
-                .with_compare_contents(true),
-        ) {
-            Ok(watcher) => watcher,
-            Err(error) => {
-                log::error!("Failed to create config watcher: {error}");
-                break;
-            },
-        };
-
         if let Some(directory) = &watched_theme_dir
             && let Err(error) = watcher.watch(directory, RecursiveMode::NonRecursive)
         {
             log::error!("Failed to watch theme dir {directory:?}, continuing without it: {error}");
-        }
-        let mut overlay_watch_failed = false;
-        if let Some(directory) = &watched_overlay_dir
-            && let Err(error) = watcher.watch(directory, RecursiveMode::NonRecursive)
-        {
-            log::error!("Failed to watch config drop-in dir {directory:?}: {error}");
-            watched_overlay_dir = None;
-            overlay_watch_failed = true;
         }
         if let Some(on_ready) = on_ready.take() {
             on_ready();

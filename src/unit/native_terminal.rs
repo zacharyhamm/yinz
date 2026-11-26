@@ -575,14 +575,16 @@ fn native_startup_axes_save_preserves_live_frame() {
     let session = "live-frame";
     let mut child = fixture
         .terminal(session, true, &path)
-        .args(["--headless", "--duration-secs", "12"])
+        // The test ends the session itself. The duration only bounds a stuck client, below
+        // nextest's 60 s kill, so a slow config reload under load still finishes.
+        .args(["--headless", "--duration-secs", "55"])
         .spawn()
         .unwrap();
     let mut recording = Recording::default();
     while_running(
         &mut child,
         "initial pane marker",
-        Duration::from_secs(5),
+        yinz_test_support::default_timeout(),
         || {
             recording.read(&path);
             recording.grid_and_marker(CONTENT)
@@ -604,7 +606,7 @@ fn native_startup_axes_save_preserves_live_frame() {
     while_running(
         &mut child,
         "watched axes edit notification",
-        Duration::from_secs(4),
+        yinz_test_support::default_timeout(),
         || (notifications() > 0).then_some(()),
     );
     let original = fs::read_to_string(&fixture.config).unwrap();
@@ -616,7 +618,7 @@ fn native_startup_axes_save_preserves_live_frame() {
     while_running(
         &mut child,
         "watcher to diagnose invalid startup axis",
-        Duration::from_secs(4),
+        yinz_test_support::default_timeout(),
         || {
             fixture
                 .log_text()
@@ -641,7 +643,7 @@ fn native_startup_axes_save_preserves_live_frame() {
     while_running(
         &mut child,
         "managed axes save notification",
-        Duration::from_secs(4),
+        yinz_test_support::default_timeout(),
         || (notifications() > before_saved).then_some(()),
     );
     fixture.action(
@@ -652,7 +654,7 @@ fn native_startup_axes_save_preserves_live_frame() {
         while_running(
             &mut child,
             "post-save pane marker",
-            Duration::from_secs(4),
+            yinz_test_support::default_timeout(),
             || {
                 recording.read(&path);
                 recording.grid_and_marker("post-save-marker")
