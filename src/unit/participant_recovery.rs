@@ -212,6 +212,18 @@ fn participant_recovery_order_cancelled_prepare_preserves_foreign_installation()
     let published = inodes();
     assert_eq!(call(rollback(&op, true)).unwrap(), "rolled_back");
     refused(call(rollback(&op, false)), foreign);
+    let receipt = ParticipantReceipt::new(&fixture.binary, &fixture.data, &op).unwrap();
+    let cancelled =
+        crate::update::transaction::recover_previous(&fixture.binary, &fixture.data, &op, || {
+            // Probe from a fresh helper at the cancellation check itself. Moving
+            // the check ahead of Location::lock would let this rollback succeed.
+            refused(call(rollback(&op, true)), "installation is busy");
+            receipt.pinned_release().map(|_| ())
+        });
+    assert!(cancelled
+        .unwrap_err()
+        .to_string()
+        .contains("was rolled back"));
     refused(
         call(prepare(&op, &json!({"tag_name":"1.0.0","assets":[]}))),
         "was rolled back",
@@ -223,6 +235,34 @@ fn participant_recovery_order_cancelled_prepare_preserves_foreign_installation()
     assert_eq!(inodes(), published);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn participant_recovery_order_rollback_through_search_only_ancestor() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut fixture = Fixture::new();
+    let ancestor = fixture.root.path().join("search-only");
+    let parent = ancestor.join("existing");
+    fixture.data = parent.join("data");
+    fs::create_dir_all(&fixture.data).unwrap();
+    for dir in [parent.as_path(), ancestor.as_path(), fixture.root.path()] {
+        File::open(dir).unwrap().sync_all().unwrap();
+    }
+    let op = operation();
+    let receipt = ParticipantReceipt::new(&fixture.binary, &fixture.data, &op).unwrap();
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o300)).unwrap();
+    let replies = [true, false].map(|flag| invoke(&fixture, &fixture.binary, rollback(&op, flag)));
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+
+    for reply in replies {
+        assert_eq!(reply.unwrap(), "rolled_back");
+    }
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(receipt.path).unwrap()).unwrap(),
+        "rolled_back"
+    );
+}
+
 #[test]
 fn participant_recovery_order_retries_sync_of_existing_ancestors() {
     let root = tempfile::tempdir().unwrap();
@@ -232,7 +272,7 @@ fn participant_recovery_order_retries_sync_of_existing_ancestors() {
     fs::create_dir_all(&participants).unwrap();
     let attempt = |fail| {
         let mut visited = Vec::new();
-        let result = crate::live_update::sync_receipt_parents(&participants, |path| {
+        let result = crate::live_update::sync_receipt_parents(&participants, |path, _| {
             visited.push(path.to_owned());
             if fail && path == updates {
                 return Err(std::io::Error::other("injected sync failure"));

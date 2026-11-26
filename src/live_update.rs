@@ -277,13 +277,13 @@ impl ParticipantReceipt {
             .context("participant receipt has no parent")?
             .canonicalize()
             .context("resolve participant receipt directory")?;
-        sync_receipt_parents(&directory, |parent| File::open(parent)?.sync_all())
+        sync_receipt_parents(&directory, |_, parent| parent.sync_all())
     }
 }
 
 fn sync_receipt_parents(
     directory: &Path,
-    mut sync: impl FnMut(&Path) -> std::io::Result<()>,
+    mut sync: impl FnMut(&Path, &File) -> std::io::Result<()>,
 ) -> Result<()> {
     use nix::unistd::{access, AccessFlags};
     for parent in directory.ancestors().skip(1) {
@@ -294,7 +294,26 @@ fn sync_receipt_parents(
             Err(nix::errno::Errno::EACCES | nix::errno::Errno::EROFS) => break,
             Err(error) => return Err(error).context("check participant directory access"),
         }
-        sync(parent).with_context(|| format!("sync participant directory {}", parent.display()))?;
+        let file = match File::open(parent) {
+            #[cfg(target_os = "macos")]
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(nix::libc::O_SEARCH)
+                    .open(parent)
+            },
+            #[cfg(target_os = "linux")]
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Linux O_PATH descriptors cannot be fsynced. Flushing the
+                // receipt's filesystem covers every entry up to its mount root.
+                let receipt_dir = File::open(directory).context("open participant receipts")?;
+                return nix::unistd::syncfs(receipt_dir).context("sync participant filesystem");
+            },
+            result => result,
+        }
+        .with_context(|| format!("open participant directory {}", parent.display()))?;
+        sync(parent, &file)
+            .with_context(|| format!("sync participant directory {}", parent.display()))?;
     }
     Ok(())
 }
