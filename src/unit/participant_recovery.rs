@@ -265,13 +265,18 @@ fn participant_recovery_order_cancelled_prepare_preserves_foreign_installation()
     assert_eq!(call(rollback(&op, true)).unwrap(), "rolled_back");
     refused(call(rollback(&op, false)), foreign);
     let receipt = ParticipantReceipt::new(&fixture.binary, &fixture.data, &op).unwrap();
-    let cancelled =
-        crate::update::transaction::recover_previous(&yinz_runtime::RuntimePaths::from_process().unwrap(), &fixture.binary, &fixture.data, &op, || {
+    let cancelled = crate::update::transaction::recover_previous(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        &fixture.binary,
+        &fixture.data,
+        &op,
+        || {
             // Probe from a fresh helper at the cancellation check itself. Moving
             // the check ahead of Location::lock would let this rollback succeed.
             refused(call(rollback(&op, true)), "installation is busy");
             receipt.pinned_release().map(|_| ())
-        });
+        },
+    );
     assert!(cancelled
         .unwrap_err()
         .to_string()

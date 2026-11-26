@@ -345,9 +345,13 @@ pub(crate) fn participate(
         } => artifacts::receive(&data_dir, &operation, &artifact, offset, &bytes),
         ParticipantRequest::Prepare { operation, release } => {
             let receipt = ParticipantReceipt::new(&executable, &data_dir, &operation)?;
-            update::transaction::recover_previous(paths, &executable, &data_dir, &operation, || {
-                receipt.pinned_release().map(|_| ())
-            })?;
+            update::transaction::recover_previous(
+                paths,
+                &executable,
+                &data_dir,
+                &operation,
+                || receipt.pinned_release().map(|_| ()),
+            )?;
             transport::preflight_local_sessions(paths)?;
             let _guard = receipt.lock(&operation)?;
             match receipt.pinned_release()? {

@@ -412,7 +412,8 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
                 request => panic!("unexpected client request: {request:?}"),
             }
         });
-        let error = format!("{:#}", run_store(store).unwrap_err());
+        let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
+        let error = format!("{:#}", run_store(&paths, store).unwrap_err());
         for command in server.commands.lock().iter() {
             if let Command::Client { client, request } = command {
                 assert_eq!(*client, live_client, "destination for {request:?}");

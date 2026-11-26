@@ -106,10 +106,18 @@ fn cli_window(paths: Arc<yinz_runtime::RuntimePaths>, args: TerminalArgs, opts: 
     })
 }
 
-fn open_local(opts: CliArgs, entry: fn(Arc<yinz_runtime::RuntimePaths>, TerminalArgs, CliArgs) -> Result<()>) -> (App, Peer) {
-    let host =
-        crate::local_entry_test::capture_host(|| entry(crate::testing::paths(), TerminalArgs::default(), opts.clone()))
-            .unwrap();
+fn open_local(
+    opts: CliArgs,
+    entry: fn(Arc<yinz_runtime::RuntimePaths>, TerminalArgs, CliArgs) -> Result<()>,
+) -> (App, Peer) {
+    let host = crate::local_entry_test::capture_host(|| {
+        entry(
+            crate::testing::paths(),
+            TerminalArgs::default(),
+            opts.clone(),
+        )
+    })
+    .unwrap();
     open(opts, host, session::Endpoint::Local)
 }
 
