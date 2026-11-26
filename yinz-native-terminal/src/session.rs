@@ -100,7 +100,7 @@ pub fn connect_to(
             }),
             CONNECT_TO_SERVER_RETRY_INTERVAL,
         )
-        .map_err(|error| connect_error(&name, &path, error.last_error()))?
+        .map_err(|error| spawned_server_connect_error(&name, &path, &error, paths.log_file()))?
     } else {
         yinz_ipc::consts::ipc_connect(&path).map_err(|error| connect_error(&name, &path, &error))?
     };
@@ -120,6 +120,29 @@ pub(crate) fn connect_error(name: &str, path: &Path, error: &std::io::Error) -> 
     anyhow!(
         "could not connect to session {name:?} at {}: {error}{busy}",
         path.display()
+    )
+}
+
+/// Why a server this client just spawned never accepted the connection.
+///
+/// The connect loop ends on its deadline whatever the last attempt's error was: usually
+/// `NotFound` (the server never bound its socket) or `ConnectionRefused` (it bound, then
+/// died). Either way the user waited the whole deadline, so the message says so and points
+/// at the log, where the server records why it did not start.
+pub(crate) fn spawned_server_connect_error(
+    name: &str,
+    path: &Path,
+    error: &yinz_client::os_input_output::ConnectToServerError,
+    log_file: &Path,
+) -> anyhow::Error {
+    anyhow!(
+        "session {name:?} did not start: its new server did not accept connections at {} \
+         within {:.0?} (last error: {}); it may have failed to start or be overloaded; check \
+         the log at {}, then retry, or check `yinz list-sessions`",
+        path.display(),
+        error.waited(),
+        error.last_error(),
+        log_file.display()
     )
 }
 

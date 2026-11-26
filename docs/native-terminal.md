@@ -60,7 +60,8 @@ Each cause has its own message and suggested action:
 | Incompatible server | It did not advertise native negotiation; update the server or use `yinz attach -- <session>` |
 | Session discovery failed | The socket directory and reason; set a usable `YINZ_SOCKET_DIR` |
 | Server could not start | The reason, with socket-directory guidance |
-| Connection or handshake timeout | Names the session; its server may be busy or wedged; retry, check `yinz list-sessions`, or use `yinz attach -- <session>` |
+| New session's server never accepts connections | Names the session, the socket and how long the client waited; check the client log, then retry |
+| Connection or handshake timeout with a running session | Names the session; its server may be busy or wedged; retry, check `yinz list-sessions`, or use `yinz attach -- <session>` |
 
 A named session that has exited but left a checkpoint is resurrected, as with
 `yinz attach`.

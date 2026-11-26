@@ -258,6 +258,36 @@ fn connection_failures_name_the_session_and_what_to_retry() {
 }
 
 #[test]
+fn spawned_server_that_never_binds_reports_the_timeout_and_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo");
+    // A real deadline expiry: no server ever binds, so the last attempt fails with NotFound.
+    let error = connect_with_deadline(&path, Duration::ZERO, Duration::from_millis(1))
+        .expect_err("nothing listens on the socket path");
+    assert_eq!(error.last_error().kind(), std::io::ErrorKind::NotFound);
+    let message = spawned_server_connect_error(
+        "demo",
+        &path,
+        &error,
+        Path::new("/tmp/yinz-1000/yinz-log/yinz.log"),
+    )
+    .to_string();
+    assert!(
+        message.starts_with(&format!(
+            "session \"demo\" did not start: its new server did not accept connections at {} \
+             within 0ns (last error: ",
+            path.display()
+        )),
+        "{message}"
+    );
+    assert!(
+        message.contains("check the log at /tmp/yinz-1000/yinz-log/yinz.log, then retry"),
+        "{message}"
+    );
+    assert!(message.contains("`yinz list-sessions`"), "{message}");
+}
+
+#[test]
 fn explicit_names_are_validated_for_initial_launch_and_reconnect() {
     let args = TerminalArgs {
         session_name: Some("invalid/name".into()),

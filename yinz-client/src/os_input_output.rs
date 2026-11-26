@@ -289,6 +289,11 @@ impl ConnectToServerError {
     pub fn last_error(&self) -> &io::Error {
         &self.last_error
     }
+
+    /// How long the client kept retrying before giving up.
+    pub fn waited(&self) -> std::time::Duration {
+        self.waited
+    }
 }
 
 impl std::fmt::Display for ConnectToServerError {
