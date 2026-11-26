@@ -8,7 +8,10 @@ use crate::render::scene::{images_of, ImageKey, ImageQuad};
 use crate::text::font::CellMetrics;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use yinz_runtime::native_media::{self, MediaBudget, MediaRoot, Probe};
 use yinz_terminal::output::{
     CharacterChunk, FloatingPanesStack, HostKittyState, NativeRenderState, Output, Presentation,
 };
@@ -21,7 +24,7 @@ use yinz_terminal::ClientId;
 use yinz_types::data::PaletteColor;
 use yinz_types::internal_ids::TerminalId;
 use yinz_types::pane_size::{Dimension, PaneGeom, Size, SizeInPixels};
-use yinz_types::render_negotiation::{Agreement, Offer};
+use yinz_types::render_negotiation::{self as caps, Agreement, Offer};
 use yinz_types::structured_render::{
     GeometryRecord, GraphicsMedium, GraphicsRecord, PaneRect, PANE_FLOATING, PANE_SELECTABLE,
 };
@@ -154,6 +157,29 @@ struct Float {
     opacity: u8,
 }
 
+/// A local attachment's proven shared-media directory: a private temporary directory, never
+/// the system one live sessions use, kept until the scene drops the writer's staged files.
+struct SharedMedia {
+    dir: tempfile::TempDir,
+    /// The server's pinned root, as the screen opens it for an offer with a proof.
+    root: MediaRoot,
+}
+
+impl SharedMedia {
+    fn path(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+
+    /// Image files the writer staged here and has not yet removed.
+    fn staged(&self) -> Vec<String> {
+        std::fs::read_dir(self.dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(native_media::IMAGE_PREFIX))
+            .collect()
+    }
+}
+
 struct Viewer {
     client: ClientId,
     agreement: Agreement,
@@ -161,6 +187,7 @@ struct Viewer {
     presentation: Option<Presentation>,
     state: TerminalState,
     metrics: CellMetrics,
+    media: Option<SharedMedia>,
 }
 
 impl Viewer {
@@ -175,6 +202,36 @@ impl Viewer {
             presentation: None,
             state,
             metrics: metrics(CELL.width as u32, CELL.height as u32),
+            media: None,
+        }
+    }
+
+    /// A local viewer that proved a shared directory, negotiated as the production reader and
+    /// screen do: the probe answered under the server's pinned root, the agreement accepted
+    /// against the probe's expected token, and the reader reading beneath the probe's root.
+    fn shared(client: u32, size: Size) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Probe::create(dir.path()).unwrap();
+        let root = MediaRoot::open(dir.path()).unwrap();
+        let response = root.answer(&probe.offer).unwrap();
+        let offer = Offer::reader(Some(probe.offer.clone()));
+        let agreement = offer.select(Some(response)).unwrap();
+        assert_eq!(
+            agreement.media & (caps::SHARED | caps::CHUNKED),
+            caps::SHARED | caps::CHUNKED
+        );
+        assert!(offer.accepts(&agreement, Some(&probe.expected)));
+        let mut state = TerminalState::new(size.rows, size.cols);
+        state.set_cell_size(CELL.width as u32, CELL.height as u32);
+        state.negotiate(agreement.clone(), Some(Arc::new(probe.root.clone())));
+        Viewer {
+            client: ClientId::new(client),
+            agreement,
+            size,
+            presentation: None,
+            state,
+            metrics: metrics(CELL.width as u32, CELL.height as u32),
+            media: Some(SharedMedia { dir, root }),
         }
     }
 
@@ -328,7 +385,15 @@ impl Scene {
 
     /// A new attachment: its own render state, first frame a full repaint.
     fn attach(&mut self, viewer: Viewer) {
-        let state = NativeRenderState::negotiated(viewer.agreement.clone(), None, None);
+        // A shared viewer gets the production writer state: its pinned root and own budget.
+        let state = match &viewer.media {
+            Some(media) => NativeRenderState::negotiated(
+                viewer.agreement.clone(),
+                Some(media.root.clone()),
+                Some(MediaBudget::viewer()),
+            ),
+            None => NativeRenderState::negotiated(viewer.agreement.clone(), None, None),
+        };
         self.states.insert(viewer.client, state);
         self.viewers.push(viewer);
         for pane in &mut self.panes {
@@ -1080,4 +1145,168 @@ fn a_consumer_with_another_cell_size_draws_session_sized_images_clipped_to_their
     assert_eq!(quad.2, pane.2, "clipped to the owning pane: {quad:?}");
     assert_eq!(quads[0].width, (20 - 16) * 8);
     assert_eq!(quads[0].height, 40, "session-sized height");
+}
+
+/// Send a frame, then check every shared viewer's media: each residency it carried names a
+/// file directly beneath that viewer's own directory, no transfer reaches it, and its
+/// acknowledgement removed every staged file. Returns the paths each shared viewer was sent.
+fn shared_frame(scene: &mut Scene) -> HashMap<ClientId, Vec<PathBuf>> {
+    scene.frame();
+    let mut sent = HashMap::new();
+    for viewer in &scene.viewers {
+        let Some(media) = &viewer.media else {
+            continue;
+        };
+        let mut paths = Vec::new();
+        for record in &scene.records[&viewer.client] {
+            match record {
+                GraphicsRecord::Residency { medium, data, .. } => {
+                    assert_eq!(
+                        *medium,
+                        GraphicsMedium::SharedFile,
+                        "viewer {}",
+                        viewer.client
+                    );
+                    let path = PathBuf::from(std::str::from_utf8(data).unwrap());
+                    assert_eq!(path.parent(), Some(media.path().as_path()));
+                    paths.push(path);
+                },
+                GraphicsRecord::TransferChunk { .. } | GraphicsRecord::TransferCancel { .. } => {
+                    panic!("viewer {} was sent a transfer: {record:?}", viewer.client)
+                },
+                _ => {},
+            }
+        }
+        assert_eq!(
+            media.staged(),
+            Vec::<String>::new(),
+            "viewer {} consumed its staged files",
+            viewer.client
+        );
+        assert!(paths.iter().all(|path| !path.exists()));
+        sent.insert(viewer.client, paths);
+    }
+    sent
+}
+
+/// Every viewer shows `expected`, and the same single Kitty quad within `pane`.
+fn composed_alike(scene: &Scene, expected: &[Placement], pane: CellRect) -> Pixels {
+    let first = scene.viewer();
+    let quads = first.kitty_quads();
+    assert_eq!(quads.len(), 1, "{:?}", first.placements());
+    let first_quad = &quads[0];
+    let quad = quad_pixels(first_quad);
+    let bounds = first.pixels(pane);
+    assert!(
+        quad.0 >= bounds.0 && quad.1 >= bounds.1 && quad.2 <= bounds.2 && quad.3 <= bounds.3,
+        "{quad:?} within {bounds:?}"
+    );
+    for viewer in &scene.viewers {
+        assert_eq!(viewer.placements(), expected, "viewer {}", viewer.client);
+        let quads = viewer.kitty_quads();
+        assert_eq!(quads.len(), 1, "viewer {}", viewer.client);
+        assert_eq!(quad_pixels(&quads[0]), quad, "viewer {}", viewer.client);
+        assert_eq!(
+            (quads[0].source_x, quads[0].source_y),
+            (first_quad.source_x, first_quad.source_y),
+            "viewer {}",
+            viewer.client
+        );
+    }
+    quad
+}
+
+#[test]
+fn a_large_image_reaches_a_shared_viewer_as_a_file_and_composes_like_the_portable_viewer() {
+    let shared = ClientId::new(2);
+    let mut scene = Scene::new();
+    scene.attach(Viewer::shared(2, TAB));
+    // 256x256 RGBA reaches the shared-media threshold, so the shared viewer gets a staged file
+    // and the portable viewer a chunked transfer of the same upload.
+    let mut bytes = cup(1, 1);
+    bytes.extend(kitty_apc(
+        "a=T,f=32,s=256,v=256,i=4,C=1,q=2",
+        &vec![33; 256 * 256 * 4],
+    ));
+    scene.feed(0, &bytes);
+    let sent = shared_frame(&mut scene);
+    let first = sent[&shared].clone();
+    assert_eq!(first.len(), 1, "one staged file");
+    let portable = &scene.records[&ClientId::new(1)];
+    assert!(portable.iter().any(|record| matches!(
+        record,
+        GraphicsRecord::Residency {
+            medium: GraphicsMedium::Transfer,
+            ..
+        }
+    )));
+    assert!(portable
+        .iter()
+        .any(|record| matches!(record, GraphicsRecord::TransferChunk { .. })));
+    // Wider and taller than the 20x10 pane: the writer clips its source to the pane's content.
+    let clipped = (0, 0, 190, 180);
+    let quad = composed_alike(&scene, &[((1, 1), clipped)], rect(0, 0, 20, 10));
+    assert_eq!(quad, (10, 20, 200, 200));
+
+    // The panes swap places: the image moves with its pane, and nothing stays behind.
+    scene.place(0, rect(20, 0, 20, 10));
+    scene.place(1, rect(0, 0, 20, 10));
+    shared_frame(&mut scene);
+    let quad = composed_alike(&scene, &[((21, 1), clipped)], rect(20, 0, 20, 10));
+    assert_eq!(quad, (210, 20, 400, 200));
+
+    // The pane widens until the image fits across it, then narrows back.
+    scene.place(1, rect(0, 0, 10, 10));
+    scene.place(0, rect(10, 0, 30, 10));
+    shared_frame(&mut scene);
+    let quad = composed_alike(&scene, &[((11, 1), (0, 0, 256, 180))], rect(10, 0, 30, 10));
+    assert_eq!(quad, (110, 20, 110 + 256, 200));
+    scene.place(0, rect(20, 0, 20, 10));
+    scene.place(1, rect(0, 0, 20, 10));
+    shared_frame(&mut scene);
+    let quad = composed_alike(&scene, &[((21, 1), clipped)], rect(20, 0, 20, 10));
+    assert_eq!(quad, (210, 20, 400, 200));
+
+    // A line of output at the bottom scrolls the pane: the placement follows its line up.
+    scene.feed(0, &cup(9, 0));
+    scene.feed(0, b"\n");
+    shared_frame(&mut scene);
+    let quad = composed_alike(&scene, &[((21, 0), (0, 0, 190, 200))], rect(20, 0, 20, 10));
+    assert_eq!(quad, (210, 0, 400, 200));
+
+    // The other pane goes fullscreen: the hidden pane's placement is retired everywhere...
+    scene.panes[0].shown = false;
+    scene.place(1, rect(0, 0, 40, 10));
+    shared_frame(&mut scene);
+    for viewer in &scene.viewers {
+        assert!(viewer.placements().is_empty(), "viewer {}", viewer.client);
+        assert!(viewer.kitty_quads().is_empty(), "viewer {}", viewer.client);
+    }
+    // ...and comes back, identically, when it shows again.
+    scene.place(1, rect(0, 0, 20, 10));
+    scene.panes[0].shown = true;
+    scene.repaint(0);
+    shared_frame(&mut scene);
+    composed_alike(&scene, &[((21, 0), (0, 0, 190, 200))], rect(20, 0, 20, 10));
+
+    // A fresh shared attachment gets its own file: the first one was removed once consumed.
+    let fresh = ClientId::new(3);
+    scene.attach(Viewer::shared(3, TAB));
+    let sent = shared_frame(&mut scene);
+    assert_eq!(sent[&fresh].len(), 1, "the image is staged again");
+    assert_ne!(sent[&fresh], first);
+    composed_alike(&scene, &[((21, 0), (0, 0, 190, 200))], rect(20, 0, 20, 10));
+
+    // Deleting the image takes it down for every viewer, whatever medium carried it.
+    scene.feed(0, &kitty_apc("a=d,d=I,i=4,q=2", &[]));
+    shared_frame(&mut scene);
+    for viewer in &scene.viewers {
+        assert!(viewer.placements().is_empty(), "viewer {}", viewer.client);
+        assert!(viewer.kitty_quads().is_empty(), "viewer {}", viewer.client);
+        assert!(
+            viewer.state.graphics().resident_ids().is_empty(),
+            "viewer {} retired the image",
+            viewer.client
+        );
+    }
 }

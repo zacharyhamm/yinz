@@ -1164,6 +1164,15 @@ A new attachment, a reattach or any frame that clears rebuilds every visible
 image from the server's state. When an attachment's first pass also repaints it
 for itself, each image is still sent once.
 
+Composition does not depend on how an image's pixels arrive. A local viewer
+that receives a large upload as a shared file and a portable viewer that
+receives it in transfer chunks see the same placements. Both follow the
+same moves, resizes and scrolls and apply the same clipping to the pane.
+Both retire the placement while its pane is hidden and drop the image when it
+is deleted. A new
+shared attachment gets its own staged file, because the server removes each
+file once its viewer has consumed it.
+
 Sixel stays inline, with no residency or acknowledgement. Every render of a
 pane's rows re-sends the visible Sixel slices for those rows. Text written over
 a Sixel erases the covered pixels on the server. A re-sent slice shows those
