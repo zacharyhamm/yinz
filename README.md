@@ -187,7 +187,8 @@ keep running; restart them to use the new binary.
 Updates recover an interrupted installation before trying again. To recover from
 an installation journal without fetching another release, run `yinz update --recover`,
 using the original `--data-dir` if customized. When it finds a journal, the command
-names the installation update and tells you whether it had already finished.
+names the installation update. If it was already committed or rolled back, the
+command reports whether it removed staging directories or released the installation claim.
 A pending session update can have a different operation ID or have no installation
 journal yet. If a participant reports that it is busy, wait for preparation to
 finish. To resume a pending session update, open the Sessions palette in the

@@ -154,7 +154,7 @@ fn participant_recovery_order_cli_reports_retained_receipt_after_busy_rollback()
     let output = recover();
     assert!(
         output.contains(&format!(
-            "Installation update {previous} had already finished."
+            "Installation update {previous} had no remaining files to clean up."
         )),
         "{output}"
     );
@@ -168,6 +168,50 @@ fn participant_recovery_order_cli_reports_retained_receipt_after_busy_rollback()
         serde_json::from_slice::<Value>(&fs::read(receipt.path).unwrap()).unwrap(),
         "rolled_back"
     );
+}
+
+#[test]
+fn participant_recovery_order_cli_reports_resumed_terminal_cleanup() {
+    for status in ["committed", "rolled_back"] {
+        let fixture = Fixture::new();
+        let op = operation();
+        fixture.prepare(&op);
+        if status == "committed" {
+            Transaction::open(&fixture.binary, &fixture.data, &op)
+                .unwrap()
+                .publish()
+                .unwrap();
+        }
+        let record = fixture.root.path().join(".yinz.yinz-update.json");
+        let mut journal: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        journal["status"] = json!(status);
+        fs::write(&record, serde_json::to_vec(&journal).unwrap()).unwrap();
+        let roots =
+            ["binary_root", "data_root"].map(|key| Path::new(journal[key].as_str().unwrap()));
+        let claim = fixture.data.join("plugins/.yinz-update-active.json");
+        if status == "committed" {
+            // Both generations were removed before the interruption. Releasing
+            // the claim alone is still cleanup performed by this invocation.
+            for root in roots {
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+        assert!(claim.exists());
+        let recover = || String::from_utf8(fixture.success(&["update", "--recover"])).unwrap();
+        let output = recover();
+        assert!(
+            output.contains(&format!("Completed cleanup for installation update {op}.")),
+            "{output}"
+        );
+        assert!(!claim.exists() && roots.iter().all(|path| !path.exists()));
+        let output = recover();
+        assert!(
+            output.contains(&format!(
+                "Installation update {op} had no remaining files to clean up."
+            )),
+            "{output}"
+        );
+    }
 }
 
 #[test]

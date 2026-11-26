@@ -118,11 +118,10 @@ fn open_local(
         )
     })
     .unwrap();
-    open(opts, host, session::Endpoint::Local)
+    open(switch_app(opts), host, session::Endpoint::Local)
 }
 
-fn open(opts: CliArgs, host: Host, endpoint: session::Endpoint) -> (App, Peer) {
-    let mut app = switch_app(opts);
+fn open(mut app: App, host: Host, endpoint: session::Endpoint) -> (App, Peer) {
     let (local, remote) = UnixStream::pair().unwrap();
     let stream = Stream::from(local).into();
     let mut peer = Peer {
@@ -351,10 +350,10 @@ fn native_update_route_forwarded_and_embedded_windows_decline_before_dispatch() 
         let (mut app, mut peer) = match endpoint {
             session::Endpoint::Local => open_local(CliArgs::default(), crate::run),
             session::Endpoint::Forwarded(Some(_)) => {
-                open(CliArgs::default(), Host::YinzCli, endpoint)
+                open(switch_app(CliArgs::default()), Host::YinzCli, endpoint)
             },
             session::Endpoint::Forwarded(None) => {
-                open(CliArgs::default(), Host::Embedding, endpoint)
+                open(switch_app(CliArgs::default()), Host::Embedding, endpoint)
             },
         };
         app.connection_geometry.received_frame = false;
@@ -711,8 +710,17 @@ fn native_update_inventory_reports_running_image_and_selected_installation() {
         assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
         return;
     };
-    let default_dir = crate::testing::paths().xdg_data_dir().to_owned();
+    let mut inputs = yinz_runtime::PathInputs::from_process().unwrap();
+    let default_dir = inputs.project_data_dir.clone();
     assert!(default_dir.starts_with(&root));
+    // Open a window while only the system installation exists. A fresh helper
+    // will prefer the user directory once it appears.
+    inputs.system_data_dir = root.join("system");
+    fs::create_dir_all(&inputs.system_data_dir).unwrap();
+    let mut app = switch_app(CliArgs::default());
+    app.paths = Arc::new(yinz_runtime::RuntimePaths::resolve(&inputs).unwrap());
+    assert_eq!(app.paths.data_dir(), inputs.system_data_dir);
+    let default_window = open(app, Host::YinzCli, session::Endpoint::Local);
     fs::create_dir_all(&default_dir).unwrap();
     assert_eq!(crate::testing::paths().data_dir(), default_dir);
     let selected = root.join("explicit");
@@ -731,14 +739,23 @@ fn native_update_inventory_reports_running_image_and_selected_installation() {
         data_dir: Some(selected.clone()),
         ..Default::default()
     };
-    let (mut app, mut peer) = open_local(opts, cli_window);
+    let explicit_window = open_local(opts, cli_window);
+    for ((app, peer), expected_dir) in [
+        (default_window, inputs.system_data_dir),
+        (explicit_window, selected),
+    ] {
+        check_inventory(app, peer, &executable, &expected_dir);
+        assert_eq!(fs::read_dir(&default_dir).unwrap().count(), 0);
+    }
+}
+
+fn check_inventory(mut app: App, mut peer: Peer, executable: &Path, selected: &Path) {
     app.updates
         .as_mut()
         .unwrap()
-        .set_test_executable(executable.clone());
+        .set_test_executable(executable.to_owned());
     peer.start(&mut app, "identity", Work::Inventory);
     let result = peer.complete(&mut app, "identity");
-    assert_eq!(fs::read_dir(&default_dir).unwrap().count(), 0);
     use yinz_types::session_update::{Capabilities, Installation, CAPABILITIES_ARG};
     let target = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
@@ -763,7 +780,7 @@ fn native_update_inventory_reports_running_image_and_selected_installation() {
     assert_eq!(inventory.executable, executable);
     assert_eq!(inventory.target, target);
     assert_eq!(inventory.running_version, yinz_runtime::consts::VERSION);
-    let output = std::process::Command::new(&executable)
+    let output = std::process::Command::new(executable)
         .arg(CAPABILITIES_ARG)
         .output()
         .unwrap();

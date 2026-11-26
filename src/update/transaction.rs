@@ -503,7 +503,7 @@ impl Transaction {
             "installation is already committed"
         );
         if self.journal.status == Status::RolledBack {
-            return self.cleanup();
+            return self.cleanup().map(|_| ());
         }
         self.location.check_claim(&self.journal.operation)?;
         self.verify_roots()?;
@@ -532,7 +532,7 @@ impl Transaction {
             }
         }
         self.set_status(Status::RolledBack)?;
-        self.cleanup()
+        self.cleanup().map(|_| ())
     }
 
     pub(crate) fn commit(&mut self) -> Result<()> {
@@ -550,7 +550,7 @@ impl Transaction {
             );
             self.set_status(Status::Committed)?;
         }
-        self.cleanup()
+        self.cleanup().map(|_| ())
     }
 
     #[cfg(test)]
@@ -603,7 +603,8 @@ impl Transaction {
         Ok(())
     }
 
-    fn cleanup(&mut self) -> Result<()> {
+    /// Returns whether this attempt removed a staging directory or the claim.
+    fn cleanup(&mut self) -> Result<bool> {
         anyhow::ensure!(
             self.journal.status.terminal(),
             "cannot remove an active installation generation"
@@ -612,6 +613,7 @@ impl Transaction {
         // failed its directory fsync. Make the terminal decision durable before
         // removing the only rollback copy, including on retry.
         write_json(&self.location.journal, &self.journal)?;
+        let mut removed = false;
         for (path, expected) in [
             (&self.journal.binary_root, self.journal.binary_root_id),
             (&self.journal.data_root, self.journal.data_root_id),
@@ -624,6 +626,7 @@ impl Transaction {
                 );
                 make_retired_directories_writable(path)?;
                 fs::remove_dir_all(path).context("remove retired installation generation")?;
+                removed = true;
                 sync_dir(path.parent().context("staging directory has no parent")?)?;
             }
         }
@@ -633,6 +636,7 @@ impl Transaction {
         {
             fs::remove_file(&self.location.claim)
                 .context("release persistent builtin installation claim")?;
+            removed = true;
         }
         // On retry the claim or data generation may already be absent after
         // unlink succeeded but syncing its parent failed. The journal write
@@ -640,7 +644,7 @@ impl Transaction {
         sync_dir(&self.location.plugins)?;
         // Keep a small terminal receipt so retried Commit/Rollback/Status requests
         // remain idempotent even after all generation backups have been removed.
-        Ok(())
+        Ok(removed)
     }
 }
 
@@ -885,7 +889,8 @@ pub(crate) fn recover_previous(
 
 pub(crate) enum RecoveryOutcome {
     NoJournal,
-    AlreadyFinished(String),
+    AlreadyClean(String),
+    CompletedCleanup(String),
     Recovered(String),
 }
 
@@ -902,13 +907,16 @@ pub(crate) fn recover_standalone(
         return Ok(RecoveryOutcome::NoJournal);
     };
     let operation = journal.operation.clone();
-    let already_finished = journal.status.terminal();
+    if journal.status.terminal() {
+        let removed = Transaction { location, journal }.cleanup()?;
+        return Ok(if removed {
+            RecoveryOutcome::CompletedCleanup(operation)
+        } else {
+            RecoveryOutcome::AlreadyClean(operation)
+        });
+    }
     recover_journal(paths, location, journal, executable, data_dir)?;
-    Ok(if already_finished {
-        RecoveryOutcome::AlreadyFinished(operation)
-    } else {
-        RecoveryOutcome::Recovered(operation)
-    })
+    Ok(RecoveryOutcome::Recovered(operation))
 }
 
 fn recover_journal(

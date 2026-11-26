@@ -408,8 +408,11 @@ pub(crate) fn recover(paths: &yinz_runtime::RuntimePaths, data_dir: Option<&Path
         transaction::RecoveryOutcome::NoJournal => {
             println!("No update journal found for this installation.");
         },
-        transaction::RecoveryOutcome::AlreadyFinished(operation) => {
-            println!("Installation update {operation} had already finished.");
+        transaction::RecoveryOutcome::AlreadyClean(operation) => {
+            println!("Installation update {operation} had no remaining files to clean up.");
+        },
+        transaction::RecoveryOutcome::CompletedCleanup(operation) => {
+            println!("Completed cleanup for installation update {operation}.");
         },
         transaction::RecoveryOutcome::Recovered(operation) => {
             println!("Recovered installation update {operation}.");

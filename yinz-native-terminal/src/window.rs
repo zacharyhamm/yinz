@@ -2265,7 +2265,12 @@ impl App {
         self.write_timeout = connection.write_timeout;
         self.updates = match (host, &self.endpoint) {
             (Host::YinzCli, session::Endpoint::Local) => {
-                Some(Updates::new(self.opts.data_dir.clone()))
+                let data_dir = self
+                    .opts
+                    .data_dir
+                    .as_deref()
+                    .unwrap_or(self.paths.data_dir());
+                Some(Updates::new(Some(data_dir.to_owned())))
             },
             _ => None,
         };
