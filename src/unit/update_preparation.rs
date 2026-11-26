@@ -359,8 +359,17 @@ fn confirmed_preparation_recovery_still_refuses_another_updates_installation() {
 
 #[test]
 fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
-    const BUSY: &str = "participant is busy preparing";
-    for matching_client in [true, false] {
+    #[derive(Clone, Copy)]
+    enum ClientState {
+        Absent,
+        OtherInstallation,
+        InventoryBusy,
+        RollbackBusy,
+    }
+    use ClientState::*;
+    const INVENTORY_BUSY: &str = "another client update request is still running";
+    const ROLLBACK_BUSY: &str = "participant is busy preparing";
+    for state in [Absent, OtherInstallation, InventoryBusy, RollbackBusy] {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("session");
         let op = uuid::Uuid::new_v4().to_string();
@@ -384,16 +393,18 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
         store.phase(Phase::RecoveryRequired).unwrap();
 
         let live_client = ClientId::new(2);
-        source.clients.push(yinz_types::session_update::Client {
-            id: live_client,
-            supports_update: true,
-            supports_source_update: false,
-            resumed: None,
-            configuration: String::new(),
-            themes: None,
-            mode: Default::default(),
-        });
-        if !matching_client {
+        if !matches!(state, Absent) {
+            source.clients.push(yinz_types::session_update::Client {
+                id: live_client,
+                supports_update: true,
+                supports_source_update: false,
+                resumed: None,
+                configuration: String::new(),
+                themes: None,
+                mode: Default::default(),
+            });
+        }
+        if matches!(state, OtherInstallation) {
             installation.host = "other-host".into();
         }
         let server = Server::with_clients(socket.clone(), source, false, move |client, request| {
@@ -401,13 +412,18 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
                 return Err("Update client disconnected".into());
             }
             match request {
+                ClientRequest::Participant(ParticipantRequest::Inventory)
+                    if matches!(state, InventoryBusy) =>
+                {
+                    Err(INVENTORY_BUSY.into())
+                },
                 ClientRequest::Participant(ParticipantRequest::Inventory) => Ok(
                     ClientReply::Participant(serde_json::to_value(&installation).unwrap()),
                 ),
                 ClientRequest::Participant(ParticipantRequest::Rollback { .. })
-                    if matching_client =>
+                    if matches!(state, RollbackBusy) =>
                 {
-                    Err(BUSY.into())
+                    Err(ROLLBACK_BUSY.into())
                 },
                 request => panic!("unexpected client request: {request:?}"),
             }
@@ -420,10 +436,25 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
             }
         }
         assert!(error.contains("/client/yinz"), "{error}");
-        assert_eq!(error.contains(BUSY), matching_client, "{error}");
+        match state {
+            InventoryBusy => {
+                assert!(error.contains("could not identify"), "{error}");
+                assert!(
+                    error.contains(&format!("client {live_client}: {INVENTORY_BUSY}")),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("wait for it to finish and retry recovery"),
+                    "{error}"
+                );
+                assert!(!error.contains("no reachable client"), "{error}");
+            },
+            RollbackBusy => assert!(error.contains(ROLLBACK_BUSY), "{error}"),
+            Absent | OtherInstallation => assert!(error.contains("no reachable client"), "{error}"),
+        }
         assert_eq!(
             error.to_lowercase().contains("reconnect"),
-            !matching_client,
+            matches!(state, Absent | OtherInstallation),
             "{error}"
         );
         assert!(!error.contains("is disconnected"), "{error}");

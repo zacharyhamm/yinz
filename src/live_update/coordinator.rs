@@ -1308,6 +1308,12 @@ fn rollback_participant(
             Err(error) => inventory_errors.push(format!("client {}: {error:#}", client.id)),
         }
     }
+    if !inventory_errors.is_empty() {
+        rollback_errors.push(format!(
+            "could not identify the installation for {}. If a client update is still running, wait for it to finish and retry recovery",
+            inventory_errors.join("; ")
+        ));
+    }
     anyhow::ensure!(
         rollback_errors.is_empty(),
         "rollback failed for {}: {}",
@@ -1315,13 +1321,8 @@ fn rollback_participant(
         rollback_errors.join("; ")
     );
     bail!(
-        "no reachable client for installation {}. Reconnect its client and retry recovery{}",
-        participant.installation.executable.display(),
-        if inventory_errors.is_empty() {
-            String::new()
-        } else {
-            format!(": {}", inventory_errors.join("; "))
-        }
+        "no reachable client for installation {}. Reconnect its client and retry recovery",
+        participant.installation.executable.display()
     )
 }
 
