@@ -186,11 +186,12 @@ keep running; restart them to use the new binary.
 
 Updates recover an interrupted installation before trying again. To recover from
 an installation journal without fetching another release, run `yinz update --recover`,
-using the original `--data-dir` if customized. If the command finds no journal,
-a session update may still be waiting for rollback. If a participant reports that
-it is busy, wait for preparation to finish. In the original session, open the
-Sessions palette and repeat the same **Update Yinz** action with the original
-channel to resume recovery.
+using the original `--data-dir` if customized. When it finds a journal, the command
+names the installation update and tells you whether it had already finished.
+A pending session update can have a different operation ID or have no installation
+journal yet. If a participant reports that it is busy, wait for preparation to
+finish. To resume a pending session update, open the Sessions palette in the
+original session and repeat the same **Update Yinz** action with the original channel.
 
 Failures before session handoff restore the previous installation. After handoff,
 recovery finishes the committed update to preserve work entered in the new session.

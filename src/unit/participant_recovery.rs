@@ -133,6 +133,44 @@ fn participant_recovery_order_legacy_lock_alias_and_receipt_write_retry() {
 }
 
 #[test]
+fn participant_recovery_order_cli_reports_retained_receipt_after_busy_rollback() {
+    let fixture = Fixture::new();
+    let previous = format!("standalone-{}", operation());
+    fixture.prepare(&previous);
+    let recover = || String::from_utf8(fixture.success(&["update", "--recover"])).unwrap();
+    let output = recover();
+    assert!(
+        output.contains(&format!("Recovered installation update {previous}.")),
+        "{output}"
+    );
+
+    let pending = operation();
+    let receipt = ParticipantReceipt::new(&fixture.binary, &fixture.data, &pending).unwrap();
+    let preparing = receipt.lock(&pending).unwrap();
+    let retry = || invoke(&fixture, &fixture.binary, rollback(&pending, true));
+    refused(retry(), "is busy");
+    drop(preparing);
+
+    let output = recover();
+    assert!(
+        output.contains(&format!(
+            "Installation update {previous} had already finished."
+        )),
+        "{output}"
+    );
+    assert!(
+        output.contains("Sessions palette and repeat the original Update Yinz action in the same session and channel"),
+        "{output}"
+    );
+    assert!(!receipt.path.exists());
+    assert_eq!(retry().unwrap(), "rolled_back");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(receipt.path).unwrap()).unwrap(),
+        "rolled_back"
+    );
+}
+
+#[test]
 fn participant_recovery_order_legacy_pin_and_committed_rollback() {
     let fixture = Fixture::new();
     let op = operation();
@@ -228,7 +266,7 @@ fn participant_recovery_order_cancelled_prepare_preserves_foreign_installation()
     refused(call(rollback(&op, false)), foreign);
     let receipt = ParticipantReceipt::new(&fixture.binary, &fixture.data, &op).unwrap();
     let cancelled =
-        crate::update::transaction::recover_previous(&fixture.binary, &fixture.data, &op, || {
+        crate::update::transaction::recover_previous(&yinz_runtime::RuntimePaths::from_process().unwrap(), &fixture.binary, &fixture.data, &op, || {
             // Probe from a fresh helper at the cancellation check itself. Moving
             // the check ahead of Location::lock would let this rollback succeed.
             refused(call(rollback(&op, true)), "installation is busy");

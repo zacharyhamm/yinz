@@ -883,21 +883,32 @@ pub(crate) fn recover_previous(
     Ok(())
 }
 
+pub(crate) enum RecoveryOutcome {
+    NoJournal,
+    AlreadyFinished(String),
+    Recovered(String),
+}
+
 /// A standalone update owns no pane migration, so an interrupted installation
 /// can be restored before trying again. Session-owned journals require their
 /// coordinator to decide commit versus recovery from actual pane ownership.
-/// Returns whether an installation journal was found and processed.
 pub(crate) fn recover_standalone(
     paths: &yinz_runtime::RuntimePaths,
     executable: &Path,
     data_dir: &Path,
-) -> Result<bool> {
+) -> Result<RecoveryOutcome> {
     let location = Location::lock(executable, data_dir)?;
     let Some(journal) = location.read_journal()? else {
-        return Ok(false);
+        return Ok(RecoveryOutcome::NoJournal);
     };
+    let operation = journal.operation.clone();
+    let already_finished = journal.status.terminal();
     recover_journal(paths, location, journal, executable, data_dir)?;
-    Ok(true)
+    Ok(if already_finished {
+        RecoveryOutcome::AlreadyFinished(operation)
+    } else {
+        RecoveryOutcome::Recovered(operation)
+    })
 }
 
 fn recover_journal(

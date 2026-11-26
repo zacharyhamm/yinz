@@ -383,8 +383,9 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
         });
         store.phase(Phase::RecoveryRequired).unwrap();
 
+        let live_client = ClientId::new(2);
         source.clients.push(yinz_types::session_update::Client {
-            id: ClientId::new(2),
+            id: live_client,
             supports_update: true,
             supports_source_update: false,
             resumed: None,
@@ -395,24 +396,28 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
         if !matching_client {
             installation.host = "other-host".into();
         }
-        let server =
-            Server::with_clients(
-                socket.clone(),
-                source,
-                false,
-                move |_, request| match request {
-                    ClientRequest::Participant(ParticipantRequest::Inventory) => Ok(
-                        ClientReply::Participant(serde_json::to_value(&installation).unwrap()),
-                    ),
-                    ClientRequest::Participant(ParticipantRequest::Rollback { .. })
-                        if matching_client =>
-                    {
-                        Err(BUSY.into())
-                    },
-                    request => panic!("unexpected client request: {request:?}"),
+        let server = Server::with_clients(socket.clone(), source, false, move |client, request| {
+            if client != live_client {
+                return Err("Update client disconnected".into());
+            }
+            match request {
+                ClientRequest::Participant(ParticipantRequest::Inventory) => Ok(
+                    ClientReply::Participant(serde_json::to_value(&installation).unwrap()),
+                ),
+                ClientRequest::Participant(ParticipantRequest::Rollback { .. })
+                    if matching_client =>
+                {
+                    Err(BUSY.into())
                 },
-            );
+                request => panic!("unexpected client request: {request:?}"),
+            }
+        });
         let error = format!("{:#}", run_store(store).unwrap_err());
+        for command in server.commands.lock().iter() {
+            if let Command::Client { client, request } = command {
+                assert_eq!(*client, live_client, "destination for {request:?}");
+            }
+        }
         assert!(error.contains("/client/yinz"), "{error}");
         assert_eq!(error.contains(BUSY), matching_client, "{error}");
         assert_eq!(
