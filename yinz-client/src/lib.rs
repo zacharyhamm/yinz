@@ -270,9 +270,11 @@ fn check_ipc_pipe_length(ipc_pipe: &Path, teardown: Option<ClientTeardown>) {
     }
 }
 
-fn spawn_server_error_message(e: io::Error) -> String {
+/// Why the server could not be started and how to fix it, without an `Error:` prefix: callers that
+/// print a prefix of their own add it.
+pub fn spawn_server_failure_message(e: &io::Error) -> String {
     format!(
-        "Error: failed to start the Yinz server process:\n\n\
+        "failed to start the Yinz server process:\n\n\
          Reason: {}\n\n\
          This can happen if the Yinz binary cannot be executed, or if the server \
          could not create its session socket - for example due to a permission issue \
@@ -319,24 +321,47 @@ pub(crate) fn ipc_pipe_for_session(
     ipc_pipe
 }
 
-/// Restores output post-processing for as long as it is held, and clears it again on the way out.
+/// Turns output post-processing on for as long as it is held, and puts back what was there before.
 ///
 /// The child spawned inside this window inherits our terminal, and can print setup errors to it
 /// before it daemonizes; without `ONLCR` those staircase down the screen. Only the output side is
 /// touched - dropping back to cooked mode here would let the host's replies to the queries we have
 /// already written echo onto the alternate screen, which is the very thing raw mode is on for.
-struct OutputProcessingRestored;
+///
+/// The previous bits are restored rather than cleared: a raw-mode client gets them cleared again,
+/// and a caller that never left cooked mode, such as `yinz terminal` launched from a shell, keeps
+/// its shell's output processing. Without a terminal it does nothing.
+struct OutputProcessingRestored<Fd: std::os::fd::AsFd> {
+    fd: Fd,
+    previous: Option<nix::sys::termios::OutputFlags>,
+}
 
-impl OutputProcessingRestored {
+impl OutputProcessingRestored<io::Stdin> {
     fn around_a_child() -> Self {
-        crate::os_input_output_unix::set_output_processing(true);
-        Self
+        Self::on(io::stdin())
     }
 }
 
-impl Drop for OutputProcessingRestored {
+impl<Fd: std::os::fd::AsFd> OutputProcessingRestored<Fd> {
+    fn on(fd: Fd) -> Self {
+        let previous = crate::os_input_output_unix::output_processing(&fd)
+            .inspect_err(|e| log::debug!("could not read OPOST on the controlling terminal: {e}"))
+            .ok();
+        if previous.is_some() {
+            crate::os_input_output_unix::set_output_processing_on(
+                &fd,
+                nix::sys::termios::OutputFlags::OPOST | nix::sys::termios::OutputFlags::ONLCR,
+            );
+        }
+        Self { fd, previous }
+    }
+}
+
+impl<Fd: std::os::fd::AsFd> Drop for OutputProcessingRestored<Fd> {
     fn drop(&mut self) {
-        crate::os_input_output_unix::set_output_processing(false);
+        if let Some(previous) = self.previous {
+            crate::os_input_output_unix::set_output_processing_on(&self.fd, previous);
+        }
     }
 }
 

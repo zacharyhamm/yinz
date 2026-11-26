@@ -74,10 +74,11 @@ pub fn run_forwarded(
     name: String,
     focus: &yinz_types::data::SessionConnection,
 ) -> anyhow::Result<()> {
-    let connection = session::forwarded(stream, host, name, &args, focus)?;
+    let connection = session::forwarded(stream, host, name, &args, focus);
     if args.headless {
-        session::headless(connection, &args)
+        session::headless(connection?, &args)
     } else {
+        // A failed open reaches the same startup error surface as a local connection.
         window::run(paths, args, opts, Some(connection))
     }
 }

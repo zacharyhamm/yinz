@@ -151,6 +151,10 @@ struct App {
     recorded_window: Option<serde_json::Value>,
     started: Instant,
     error: Option<anyhow::Error>,
+    /// Whether startup failures stay on screen in this window, see [`shows_startup_errors`].
+    show_errors: bool,
+    /// The text of the startup failure this window shows; set, the window only waits to be closed.
+    startup_error: Option<String>,
     /// Whether see-through pixels can reach the screen, see
     /// [`transparency_available`]. True until a window exists, so headless
     /// and test Apps draw the configured transparency.
@@ -171,7 +175,11 @@ struct App {
     blur: BlurState,
 }
 
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const FIRST_FRAME_TIMEOUT: Duration = session::OPENING_TIMEOUT;
+const STARTUP_FAILED_TITLE: &str = "Yinz: startup failed";
+const NO_DISPLAY: &str =
+    "could not open a graphical display (DISPLAY/WAYLAND_DISPLAY); run from a \
+     desktop session or use --headless";
 type ReaderWake = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
 struct AttachedSender(Sender);
@@ -430,34 +438,124 @@ fn load_native_config(
     })
 }
 
+/// Whether a graphical run shows its startup failures in a window: only an interactive one whose
+/// stderr nobody may be reading, as from a desktop launcher. A terminal user reads stderr, and
+/// bounded or headless runs, which scripts and tests use, must never wait on a window.
+fn shows_startup_errors(args: &TerminalArgs, stderr_is_terminal: bool) -> bool {
+    !args.headless && args.duration_secs.is_none() && !stderr_is_terminal
+}
+
+/// The first error of a startup that could not show its window: the earliest cause wins, and
+/// the later failure is only logged.
+fn root_cause(earlier: Option<anyhow::Error>, later: anyhow::Error) -> anyhow::Error {
+    match earlier {
+        Some(earlier) => {
+            log::error!("could not open the startup error window: {later:#}");
+            earlier
+        },
+        None => later,
+    }
+}
+
+/// What a window starts from: its settings, and a failure that it shows instead of connecting.
+struct Startup {
+    config: (Config, Options),
+    error: Option<anyhow::Error>,
+    forwarded: Option<Result<session::Connection>>,
+}
+
+impl Startup {
+    /// Load the settings and check the recording destination. A window that shows startup errors
+    /// keeps the first failure, including a failed forward, and is drawn with default settings;
+    /// otherwise the failure ends startup before any window or connection exists.
+    fn prepare(
+        paths: &yinz_runtime::RuntimePaths,
+        args: &TerminalArgs,
+        opts: &CliArgs,
+        forwarded: Option<Result<session::Connection>>,
+        show_errors: bool,
+    ) -> Result<Self> {
+        let loaded = load_native_config(opts, paths)
+            .context("load native settings")
+            .and_then(|config| {
+                if forwarded.is_none()
+                    && let Some(path) = &args.record
+                {
+                    Recorder::check_destination(path).with_context(|| {
+                        format!("cannot record native frames to {}", path.display())
+                    })?;
+                }
+                Ok(config)
+            });
+        let (config, mut error) = match loaded {
+            Ok(config) => (config, None),
+            Err(error) if !show_errors => return Err(error),
+            Err(error) => ((Config::default(), Options::default()), Some(error)),
+        };
+        let forwarded = match forwarded {
+            Some(Err(failed)) if !show_errors => return Err(failed),
+            Some(Err(failed)) => {
+                match &error {
+                    None => error = Some(failed),
+                    Some(_) => {
+                        log::error!("native forward failed after a startup error: {failed:#}")
+                    },
+                }
+                None
+            },
+            forwarded => forwarded,
+        };
+        Ok(Self {
+            config,
+            error,
+            forwarded,
+        })
+    }
+}
+
+/// Open a native window. `forwarded` is the result of opening an established forward; without
+/// one, the window connects to a local session itself.
 pub fn run(
     paths: Arc<yinz_runtime::RuntimePaths>,
     args: TerminalArgs,
     opts: CliArgs,
-    connection: Option<session::Connection>,
+    forwarded: Option<Result<session::Connection>>,
 ) -> Result<()> {
-    let config = load_native_config(&opts, &paths).context("load native settings")?;
-    if connection.is_none()
-        && let Some(path) = &args.record
-    {
-        Recorder::check_destination(path)
-            .with_context(|| format!("cannot record native frames to {}", path.display()))?;
-    }
-    let event_loop = EventLoop::<u64>::with_user_event()
-        .build()
-        .context("initialize native event loop")?;
+    use std::io::IsTerminal;
+    let show_errors = shows_startup_errors(&args, std::io::stderr().is_terminal());
+    let Startup {
+        config,
+        error: startup_error,
+        forwarded,
+    } = Startup::prepare(&paths, &args, &opts, forwarded, show_errors)?;
+    let event_loop = match EventLoop::<u64>::with_user_event().build() {
+        Ok(event_loop) => event_loop,
+        Err(error) => {
+            let error = anyhow::Error::from(error)
+                .context("initialize native event loop")
+                .context(NO_DISPLAY);
+            return Err(root_cause(startup_error, error));
+        },
+    };
     let proxy = event_loop.create_proxy();
-    let mut app = App::new(
+    let mut app = match App::new(
         paths,
         args,
         opts,
         config,
         Arc::new(move |id| proxy.send_event(id).is_ok()),
         Clipboard::open,
-    )?;
+    ) {
+        Ok(app) => app,
+        Err(error) => return Err(root_cause(startup_error, error)),
+    };
+    app.show_errors = show_errors;
+    if let Some(error) = startup_error {
+        app.enter_startup_error(error);
+    }
     // A bounded queue holds at most two messages between IPC and the window thread.
     // The event proxy only wakes the loop; frames remain in this bounded queue.
-    app.open_connection(connection)?;
+    app.start_session(forwarded)?;
     event_loop
         .run_app(&mut app)
         .context("run native event loop")?;
@@ -465,6 +563,14 @@ pub fn run(
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+/// What the startup error window shows: the way out first, so it survives a small window.
+fn startup_error_text(error: &anyhow::Error, log_file: &std::path::Path) -> String {
+    format!(
+        "Yinz could not start. Press Esc or close this window to exit.\n{error:#}\nDetails: {}",
+        log_file.display()
+    )
 }
 
 pub(crate) fn font_options(settings: &TerminalConfig, zoom: f32) -> FontOptions {
@@ -1497,6 +1603,8 @@ impl App {
             recorded_window: None,
             started: now,
             error: None,
+            show_errors: false,
+            startup_error: None,
             transparency_available: true,
             config_transparency: None,
             x11: false,
@@ -1504,6 +1612,41 @@ impl App {
             warned_opaque: false,
             blur: BlurState::default(),
         })
+    }
+
+    /// Connect the window to its session. When the window shows startup errors, a failure enters
+    /// the error state instead of returning, and nothing connects after an earlier startup error.
+    fn start_session(&mut self, forwarded: Option<Result<session::Connection>>) -> Result<()> {
+        if self.startup_error.is_some() {
+            return Ok(());
+        }
+        match forwarded
+            .transpose()
+            .and_then(|connection| self.open_connection(connection))
+        {
+            Err(error) if self.show_errors => {
+                self.enter_startup_error(error);
+                Ok(())
+            },
+            result => result,
+        }
+    }
+
+    /// Show `error` until the window is closed, dropping any connection.
+    fn enter_startup_error(&mut self, error: anyhow::Error) {
+        log::error!("yinz terminal startup failed: {error:#}");
+        self.startup_error = Some(startup_error_text(&error, self.paths.log_file()));
+        self.error = Some(error);
+        self.pending_switch = None;
+        self.messages = None;
+        self.sender = None;
+        self.switch_notice = None;
+        self.opening = None;
+        if let Some(surfaces) = &self.surfaces {
+            surfaces.window.set_title(STARTUP_FAILED_TITLE);
+            surfaces.window.request_redraw();
+        }
+        self.pacer.schedule();
     }
 
     fn open_connection(&mut self, connection: Option<session::Connection>) -> Result<()> {
@@ -1585,8 +1728,13 @@ impl App {
             self.padding_layout(),
             PhysicalSize::new(hint_limit, hint_limit),
         );
+        let title = if self.startup_error.is_some() {
+            STARTUP_FAILED_TITLE
+        } else {
+            "Yinz"
+        };
         let mut attrs = WindowAttributes::default()
-            .with_title("Yinz")
+            .with_title(title)
             .with_transparent(true);
         let hint = if physical_hint {
             WindowSize::Physical(hint)
@@ -1646,7 +1794,7 @@ impl App {
         window.set_ime_allowed(true);
         self.update_fonts(self.zoom, window.scale_factor());
         let extent = window.inner_size();
-        if client_sized(startup) {
+        if client_sized(startup) && self.startup_error.is_none() {
             let mut correction = StartupCorrection {
                 target,
                 hint,
@@ -2182,8 +2330,13 @@ impl App {
             },
             ServerToClientMsg::Exit { exit_reason } => {
                 let name = self.args.session_name.as_deref().unwrap_or("session");
-                self.recorder
-                    .finish(&self.endpoint.attachment_end(name, &exit_reason))?;
+                let reason = self.endpoint.attachment_end(name, &exit_reason);
+                // A window that shows startup errors reports a session that ended before
+                // appearing, as headless does, instead of vanishing with success.
+                if self.show_errors && !self.connection_geometry.received_frame {
+                    return Err(self.recorder.before_first_repaint(&reason));
+                }
+                self.recorder.finish(&reason)?;
                 exit();
             },
             ServerToClientMsg::SwitchSession { connect_to_session } => {
@@ -2486,7 +2639,9 @@ impl App {
     }
 
     fn switch_overlay(&mut self, size: (u32, u32), origin: (i32, i32)) -> Option<RowScene> {
-        let notice = if let Some(text) = self.switch_notice.as_deref() {
+        let notice = if let Some(text) = self.startup_error.as_deref() {
+            Notice::Startup(text)
+        } else if let Some(text) = self.switch_notice.as_deref() {
             Notice::Text(text)
         } else if let Some(pending) = &self.pending_switch {
             Notice::Pending {
@@ -2623,6 +2778,9 @@ impl App {
     }
 
     fn event(&mut self, event: WindowEvent, exit: impl FnOnce()) -> Result<()> {
+        if self.startup_error.is_some() {
+            return self.startup_error_event(event, exit);
+        }
         match event {
             WindowEvent::CloseRequested => {
                 if let Some(surfaces) = &self.surfaces {
@@ -2822,6 +2980,33 @@ impl App {
         }
         Ok(())
     }
+    /// The error window only redraws and waits for Esc or close; the size is not remembered.
+    fn startup_error_event(&mut self, event: WindowEvent, exit: impl FnOnce()) -> Result<()> {
+        match event {
+            WindowEvent::CloseRequested => exit(),
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state == ElementState::Pressed => {
+                self.startup_error_key(&event.logical_key, exit)
+            },
+            WindowEvent::Resized(_) => self.resize()?,
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.change_scale(self.zoom, scale_factor)?
+            },
+            WindowEvent::RedrawRequested => self.draw()?,
+            _ => {},
+        }
+        Ok(())
+    }
+
+    fn startup_error_key(&self, key: &Key, exit: impl FnOnce()) {
+        if *key == Key::Named(NamedKey::Escape) {
+            exit();
+        }
+    }
+
     fn key_pressed(&mut self, press: &keyboard::Press, repeat: bool) -> Result<()> {
         let escape = press.logical == Key::Named(NamedKey::Escape);
         if escape {
@@ -2971,8 +3156,54 @@ impl App {
         }
     }
     fn fail(&mut self, error: anyhow::Error, event_loop: &ActiveEventLoop) {
-        self.error = Some(error);
-        event_loop.exit();
+        self.fail_with(error, || event_loop.exit());
+    }
+
+    /// Before the first repaint of a window that shows startup errors, a failure stays on
+    /// screen; the first one shown remains the reported error. Otherwise the window exits.
+    fn fail_with(&mut self, error: anyhow::Error, exit: impl FnOnce()) {
+        if self.startup_error.is_some() {
+            log::error!("native window error after a startup failure: {error:#}");
+        } else if self.show_errors && !self.connection_geometry.received_frame {
+            self.enter_startup_error(error);
+        } else {
+            self.error = Some(error);
+            exit();
+        }
+    }
+
+    /// A window that could not be created has nothing to show an error in, so it always exits.
+    /// An earlier startup error stays the reported one.
+    fn open_failed(&mut self, error: anyhow::Error, exit: impl FnOnce()) {
+        if self.startup_error.is_some() {
+            log::error!("could not open the startup error window: {error:#}");
+        } else {
+            self.error = Some(error);
+        }
+        exit();
+    }
+
+    /// Whether the session missed its first repaint; the error window has no such deadline.
+    fn first_frame_overdue(&self, now: Instant) -> bool {
+        self.startup_error.is_none()
+            && !self.connection_geometry.received_frame
+            && now >= self.connection_geometry.first_frame_deadline
+    }
+
+    /// The error window has no deadlines: it redraws when asked and otherwise sleeps.
+    fn wait_in_startup_error(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
+        let flow =
+            match redraw_decision(&self.pacer, self.surfaces.as_ref().map(Surfaces::size), now) {
+                Decision::Now => {
+                    if let Some(surfaces) = &self.surfaces {
+                        surfaces.window.request_redraw();
+                    }
+                    ControlFlow::Wait
+                },
+                Decision::At(deadline) => ControlFlow::WaitUntil(deadline),
+                Decision::Idle => ControlFlow::Wait,
+            };
+        event_loop.set_control_flow(flow);
     }
 
     fn duration_elapsed(&self, now: Instant) -> Result<bool> {
@@ -2990,7 +3221,7 @@ impl ApplicationHandler<u64> for App {
         if self.surfaces.is_none()
             && let Err(error) = self.open(event_loop)
         {
-            self.fail(error, event_loop);
+            self.open_failed(error, || event_loop.exit());
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -3027,14 +3258,16 @@ impl ApplicationHandler<u64> for App {
             return;
         }
         let now = Instant::now();
+        if self.startup_error.is_some() {
+            self.wait_in_startup_error(event_loop, now);
+            return;
+        }
         if let Err(error) = self.settle_opening(now) {
             self.fail(error, event_loop);
             return;
         }
         self.record_window_observation();
-        if !self.connection_geometry.received_frame
-            && now >= self.connection_geometry.first_frame_deadline
-        {
+        if self.first_frame_overdue(now) {
             self.fail(
                 self.handshake.timeout(
                     &self.endpoint,

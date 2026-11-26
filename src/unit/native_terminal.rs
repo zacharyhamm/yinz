@@ -1,6 +1,7 @@
 //! Native frames from a real session, through the production protobuf writer.
 #![cfg(unix)]
 use clap::Parser;
+use std::os::unix::process::CommandExt;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -80,6 +81,15 @@ impl NativeFixture {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Every fixture client runs without a controlling terminal, as from a desktop launcher.
+        // SAFETY: setsid is async-signal-safe and touches only the forked child.
+        unsafe {
+            command.pre_exec(|| {
+                nix::unistd::setsid()
+                    .map(drop)
+                    .map_err(std::io::Error::from)
+            });
+        }
         command
     }
 
@@ -495,11 +505,14 @@ fn native_startup_reports_config_source_location() {
             ),
         ] {
             fs::write(&fixture.config, nodes).unwrap();
-            // The graphical command reports invalid configuration before opening a display.
+            // A bounded graphical command reports invalid configuration before opening a
+            // display, and never waits on the startup error window.
             for headless in [false, true] {
                 let mut command = fixture.terminal("bad-config", true, &path);
                 if headless {
                     command.arg("--headless");
+                } else {
+                    command.args(["--duration-secs", "30"]);
                 }
                 let failed = command.output().unwrap();
                 let stderr = String::from_utf8_lossy(&failed.stderr);
@@ -1168,7 +1181,13 @@ fn native_startup_with_config(
         .arg(config)
         .arg("--config-dir")
         .arg(dir)
-        .args(["terminal", "invalid-underline-config"])
+        // Bounded, so a run that reaches a display never waits on the startup error window.
+        .args([
+            "terminal",
+            "invalid-underline-config",
+            "--duration-secs",
+            "30",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1431,6 +1450,237 @@ fn native_headless_uses_builtin_despite_extensionless_collision() {
         .is_some_and(FrameHeader::full_repaint));
     assert_eq!(recording.grid_and_marker(CONTENT), Some((120, 40)));
     assert!(recording.grid_and_marker("wrong-layout-marker").is_none());
+}
+
+/// Leave the client without usable stdio as well as without a controlling terminal: fd 0
+/// closed and output in files under `logs`. Returns the stderr file.
+fn without_tty(command: &mut Command, logs: &Path) -> PathBuf {
+    fs::create_dir_all(logs).unwrap();
+    let stderr = logs.join("stderr");
+    command
+        .stdout(fs::File::create(logs.join("stdout")).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap());
+    // SAFETY: close is async-signal-safe and touches only the forked child's descriptor.
+    unsafe {
+        command.pre_exec(|| {
+            if nix::libc::close(0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    stderr
+}
+
+impl NativeFixture {
+    /// A headless capture of `session` without a terminal, detached once the pane appears.
+    fn capture_without_tty(&self, session: &str, create: bool, label: &str) {
+        let path = self.fixture.path().join(format!("{label}.frames"));
+        let mut command = self.terminal(session, create, &path);
+        let stderr = without_tty(&mut command, &self.fixture.path().join(label));
+        let mut child = command.arg("--headless").spawn().unwrap();
+        let mut recording = Recording::default();
+        while_running(
+            &mut child,
+            &format!("{label} repaint"),
+            yinz_test_support::default_timeout(),
+            || {
+                recording.read(&path);
+                recording.grid_and_marker(CONTENT)
+            },
+        );
+        self.action(session, &["detach"]);
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "{status}: {}",
+            fs::read_to_string(stderr).unwrap()
+        );
+    }
+
+    /// A bounded headless startup without a terminal that must fail; returns its stderr.
+    fn failure_without_tty(&self, args: &[&str], label: &str) -> String {
+        let mut command = self.command();
+        command
+            .arg("terminal")
+            .args(args)
+            .args(["--headless", "--duration-secs", "30"]);
+        let stderr = without_tty(&mut command, &self.fixture.path().join(label));
+        let status = command.status().unwrap();
+        let stderr = fs::read_to_string(stderr).unwrap();
+        assert_eq!(status.code(), Some(1), "{label}: {stderr}");
+        stderr
+    }
+}
+
+#[test]
+fn native_startup_without_tty_creates_and_reattaches() {
+    let fixture = NativeFixture::new();
+    fixture.capture_without_tty("no-tty", true, "created");
+    fixture.capture_without_tty("no-tty", false, "reattached");
+}
+
+#[test]
+fn native_startup_without_tty_reports_each_failure_class() {
+    let fixture = NativeFixture::new();
+    fixture.capture_without_tty("beta", true, "beta");
+    fixture.capture_without_tty("alpha", true, "alpha");
+
+    let ambiguous = fixture.failure_without_tty(&[], "ambiguous");
+    assert!(
+        ambiguous.contains(
+            "Several local sessions are running: alpha, beta. Choose one with \
+             `yinz terminal <session>`."
+        ),
+        "{ambiguous}"
+    );
+
+    let missing = fixture.failure_without_tty(&["absent"], "missing");
+    assert!(
+        missing.contains(
+            "Session \"absent\" does not exist. Create it with `yinz terminal --create absent`. \
+             Running sessions: alpha, beta."
+        ),
+        "{missing}"
+    );
+
+    // A server that holds its socket without ever accepting.
+    let contract = fixture
+        .fixture
+        .socket_dir()
+        .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR);
+    let socket = contract.join("wedged");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let inode = || {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(&socket).unwrap().ino()
+    };
+    let bound = inode();
+    for (args, label) in [
+        (&["wedged"][..], "unresponsive"),
+        (&["wedged", "--create"][..], "unresponsive-create"),
+    ] {
+        let unresponsive = fixture.failure_without_tty(args, label);
+        assert!(
+            unresponsive.contains(&yinz_cli::sessions::unresponsive_session_message("wedged")),
+            "{unresponsive}"
+        );
+        assert!(!unresponsive.contains("does not exist"), "{unresponsive}");
+        assert_eq!(inode(), bound, "{label} must not replace the wedged socket");
+    }
+
+    let not_a_directory = fixture.fixture.path().join("socket-file");
+    fs::write(&not_a_directory, "").unwrap();
+    let mut command = fixture.command();
+    command.env("YINZ_SOCKET_DIR", &not_a_directory).args([
+        "terminal",
+        "--headless",
+        "--duration-secs",
+        "30",
+    ]);
+    let stderr = without_tty(&mut command, &fixture.fixture.path().join("discovery"));
+    let status = command.status().unwrap();
+    let discovery = fs::read_to_string(stderr).unwrap();
+    assert_eq!(status.code(), Some(1), "{discovery}");
+    assert!(
+        discovery.contains("Failed to list existing Yinz sessions in the socket directory"),
+        "{discovery}"
+    );
+    assert!(
+        discovery.contains(&not_a_directory.display().to_string()),
+        "{discovery}"
+    );
+    assert!(discovery.contains("YINZ_SOCKET_DIR="), "{discovery}");
+}
+
+#[test]
+fn native_startup_preserves_launching_terminal_output_processing() {
+    use nix::sys::termios::{tcgetattr, tcsetattr, OutputFlags, SetArg};
+
+    let fixture = NativeFixture::new();
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let processing = OutputFlags::OPOST | OutputFlags::ONLCR;
+    let mut attrs = tcgetattr(&pty.slave).unwrap();
+    attrs.output_flags.insert(processing);
+    tcsetattr(&pty.slave, SetArg::TCSANOW, &attrs).unwrap();
+    let path = fixture.fixture.path().join("pty.frames");
+    // Creating a session forks its server from a client whose stdin is a shell's terminal.
+    fixture.capture_until(
+        "from-shell",
+        fixture
+            .terminal("from-shell", true, &path)
+            .stdin(Stdio::from(pty.slave.try_clone().unwrap())),
+        &path,
+        CONTENT,
+        |recording| recording.grid_and_marker(CONTENT).is_some(),
+    );
+    let after = tcgetattr(&pty.slave).unwrap().output_flags;
+    assert!(
+        after.contains(processing),
+        "the launching terminal lost output processing: {after:?}"
+    );
+}
+
+/// Without a display, a graphical startup that would show its error in a window falls back to
+/// stderr and the client log, keeping the root cause.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_graphical_startup_error_without_display_falls_back() {
+    let fixture = NativeFixture::new();
+    let run = |args: &[&str]| {
+        // Piped stderr and no --duration-secs: this run would show the error window.
+        let mut child = fixture
+            .command()
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .env_remove("XDG_RUNTIME_DIR")
+            .arg("terminal")
+            .args(args)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        loop {
+            match child.try_wait().unwrap() {
+                Some(_) => break child.wait_with_output().unwrap(),
+                None if Instant::now() < deadline => {
+                    std::thread::park_timeout(Duration::from_millis(20))
+                },
+                None => {
+                    child.kill().unwrap();
+                    panic!(
+                        "graphical startup without a display did not exit: {:?}",
+                        child.wait_with_output()
+                    );
+                },
+            }
+        }
+    };
+
+    let output = run(&["absent"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let display = "could not open a graphical display (DISPLAY/WAYLAND_DISPLAY)";
+    assert!(stderr.contains(display), "{stderr}");
+    assert!(stderr.contains("--headless"), "{stderr}");
+    let log = fixture.log_text();
+    assert!(
+        log.contains(&format!("yinz terminal failed: {display}")),
+        "{log}"
+    );
+
+    fs::write(&fixture.config, "terminal {\n initial_rows 1001\n}\n").unwrap();
+    let output = run(&["bad-config", "--create"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let diagnostic = format!("{}:2:", fixture.config.display());
+    assert!(stderr.contains(&diagnostic), "{stderr}");
+    assert!(!stderr.contains(display), "{stderr}");
+    let log = fixture.log_text();
+    assert!(
+        log.lines()
+            .any(|line| line.contains("yinz terminal failed:") && line.contains(&diagnostic)),
+        "{log}"
+    );
 }
 
 #[path = "native_terminal/negotiation.rs"]

@@ -9,7 +9,7 @@
 
 use crate::os_input_output::ClientOsApi;
 use crate::terminal_escapes::ClientTeardown;
-use crate::{ipc_pipe_for_session, spawn_server_error_message, ClientInfo};
+use crate::{ipc_pipe_for_session, spawn_server_failure_message, ClientInfo};
 use std::path::{Path, PathBuf};
 use yinz_cli::args::CliArgs;
 use yinz_runtime::host_terminal_env::host_terminal_env_with_overrides;
@@ -162,7 +162,10 @@ impl<'a> StartupContext<'a> {
     ) {
         if let Err(e) = os_input.spawn_server(ipc_pipe, self.cli_args.debug, session_name, self.env)
         {
-            ClientTeardown::exit_after_startup_error(self.teardown, spawn_server_error_message(e));
+            ClientTeardown::exit_after_startup_error(
+                self.teardown,
+                format!("Error: {}", spawn_server_failure_message(&e)),
+            );
         }
     }
 

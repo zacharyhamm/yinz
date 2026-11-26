@@ -1347,3 +1347,37 @@ fn stdin_wait_prioritizes_stop_over_readable_tty() {
     drop(writer);
     assert!(!wait_for_stdin(&pty.slave, &stop).unwrap());
 }
+
+#[test]
+fn output_processing_restores_previous_flags() {
+    use crate::os_input_output_unix::{output_processing, set_output_processing_on};
+    use nix::sys::termios::OutputFlags;
+
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let both = OutputFlags::OPOST | OutputFlags::ONLCR;
+    // A shell's cooked terminal keeps its processing; a raw-mode client gets it cleared again.
+    for before in [both, OutputFlags::empty()] {
+        set_output_processing_on(&pty.slave, before);
+        assert_eq!(output_processing(&pty.slave).unwrap(), before);
+        {
+            let _guard = crate::OutputProcessingRestored::on(&pty.slave);
+            assert_eq!(output_processing(&pty.slave).unwrap(), both);
+        }
+        assert_eq!(output_processing(&pty.slave).unwrap(), before);
+    }
+    // Without a terminal the guard does nothing.
+    let file = tempfile::tempfile().unwrap();
+    drop(crate::OutputProcessingRestored::on(&file));
+}
+
+#[test]
+fn spawn_server_failure_message_has_no_error_prefix() {
+    let message = crate::spawn_server_failure_message(&std::io::Error::other("no such binary"));
+    assert!(
+        message.starts_with("failed to start the Yinz server process"),
+        "{message}"
+    );
+    assert!(message.contains("Reason: no such binary"), "{message}");
+    assert!(message.contains("YINZ_SOCKET_DIR"), "{message}");
+    assert!(!message.contains("Error:"), "{message}");
+}

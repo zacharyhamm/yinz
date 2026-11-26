@@ -946,8 +946,8 @@ fn render_negotiation_headless_distinguishes_missing_unsupported_and_unanswered(
     for (advertised, reason) in [
         (Some(Some(0)), "revision 0, supported 1"),
         (Some(Some(7)), "revision 7, supported 1"),
-        (Some(None), "did not advertise"),
-        (None, "did not advertise"),
+        (Some(None), "did not advertise native negotiation"),
+        (None, "did not answer its native attachment"),
         (Some(Some(1)), "did not answer"),
     ] {
         let (child, mut peer) =
@@ -967,6 +967,15 @@ fn render_negotiation_headless_distinguishes_missing_unsupported_and_unanswered(
         assert!(stderr.contains(reason), "{stderr}");
         if advertised != Some(Some(1)) {
             assert!(stderr.contains("yinz attach -- 'team demo'"), "{stderr}");
+        }
+        // An explicit incompatible peer and a server that never answered are distinct classes.
+        match advertised {
+            Some(None) => assert!(
+                !stderr.contains("did not answer its native attachment"),
+                "{stderr}"
+            ),
+            None => assert!(!stderr.contains("did not advertise"), "{stderr}"),
+            _ => {},
         }
         assert_eq!(fs::read(&capture).unwrap(), b"previous recording");
         assert_eq!(peer.read(&mut [0]).unwrap(), 0, "unexpected native message");

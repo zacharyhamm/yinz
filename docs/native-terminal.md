@@ -25,6 +25,46 @@ OpenGL ES 3. macOS uses an OpenGL core context. Fonts and their licenses are
 embedded in the binary; fontconfig on Linux and system font discovery on macOS
 provide additional fallback fonts when available.
 
+## Startup errors
+
+`yinz terminal` needs no controlling terminal. A desktop launcher, a dock, or a
+shell with stdin closed and output redirected can create and attach sessions.
+Creating a session from a shell leaves that shell's terminal settings as they
+were.
+
+Every startup failure exits with status 1. The error is always written to the
+client log (`$TMPDIR/yinz-<UID>/yinz-log/yinz.log`) and to stderr. When stderr is
+not a terminal, as from a desktop launcher, a graphical window also shows the
+error in a small window titled "Yinz: startup failed". Press Esc or close the
+window to exit. Headless runs (`--headless`) and bounded captures
+(`--duration-secs`) never show this window and print to stderr only. Scripts
+that start a graphical client unattended should use one of them.
+
+The window covers configuration and recording-destination errors, session
+preparation and connection, handshake timeouts, and a session that exits or
+reports an error before its first repaint. Failures after the first repaint
+close the window as before. If no display, GPU driver, or font is available, the
+window cannot open. The error then goes to the client log and stderr only, and
+the original startup error is still the one reported. Without a display, that
+message names `DISPLAY`/`WAYLAND_DISPLAY` and suggests `--headless`.
+
+Each cause has its own message and suggested action:
+
+| Cause | Message and action |
+|---|---|
+| Several sessions, none named | Lists the running sessions; choose one with `yinz terminal <session>` |
+| Named session missing | Names `yinz terminal --create <session>` and the running sessions |
+| Named session unresponsive | Its server holds the socket but does not answer; use `yinz kill-session` or `yinz delete-session --force`. `--create` does not replace it |
+| Named session not reachable | The socket is denied, for example by a sandbox, with the remedy |
+| Invalid configuration or layout | The file, line and setting, or the layout's room hint (`--rows`/`--cols`) |
+| Incompatible server | It did not advertise native negotiation; update the server or use `yinz attach -- <session>` |
+| Session discovery failed | The socket directory and reason; set a usable `YINZ_SOCKET_DIR` |
+| Server could not start | The reason, with socket-directory guidance |
+| Connection or handshake timeout | Names the session; its server may be busy or wedged; retry, check `yinz list-sessions`, or use `yinz attach -- <session>` |
+
+A named session that has exited but left a checkpoint is resurrected, as with
+`yinz attach`.
+
 ## Configuration and input
 
 Add optional settings to `config.kdl`. Omitted settings retain their defaults;
@@ -576,8 +616,8 @@ without another edit to the main file or a drop-in.
 On a session file-update notification, each native window rereads its own
 `--config` and `--config-dir` layers. Use shared watched paths for automatic
 updates. Native configuration inputs must be
-readable regular files. Symlinks to regular files work. Startup errors appear
-on stderr. Opening or switching sessions also checks the selected layout and
+readable regular files. Symlinks to regular files work. Startup errors are
+reported as described in [Startup errors](#startup-errors). Opening or switching sessions also checks the selected layout and
 its swap and pane contents files. With a configured layouts directory, an
 implicit or bare built-in name such as `default` selects the built-in unless
 `default.kdl` exists in that directory. If both `default` and `default.kdl`

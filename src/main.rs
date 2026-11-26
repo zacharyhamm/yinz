@@ -401,6 +401,8 @@ fn main() {
             ))
         };
         if let Err(error) = result {
+            // A desktop launch has nowhere to show stderr; the client log keeps the cause.
+            log::error!("yinz terminal failed: {error:#}");
             eprintln!("Error: {error:#}");
             std::process::exit(1);
         }

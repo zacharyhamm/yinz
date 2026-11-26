@@ -9,6 +9,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use anyhow::{Context, Result};
 use std::io;
 use std::io::Write;
+use std::os::fd::AsFd;
 use std::path::Path;
 use {yinz_ipc::ipc::IpcReceiverWithContext, yinz_ipc::ipc::IpcSenderWithContext};
 
@@ -136,18 +137,22 @@ pub(crate) fn set_signal_keys(enabled: bool) {
     }
 }
 
-/// Turn output post-processing (`OPOST`/`ONLCR`, ie. "\n" means "\r\n") on or off.
-///
-/// Raw mode clears it, which is what we want for our own output - we place the cursor ourselves.
-/// It is restored around forking the server, whose child can print setup errors to the inherited
-/// terminal before it daemonizes; without `ONLCR` those staircase down the screen.
-pub(crate) fn set_output_processing(enabled: bool) {
-    if let Err(e) = tweak_stdin_termios(|attrs| {
-        attrs.output_flags.set(
-            termios::OutputFlags::OPOST | termios::OutputFlags::ONLCR,
-            enabled,
-        );
+/// The terminal's output post-processing bits (`OPOST`/`ONLCR`) on `fd`.
+pub(crate) fn output_processing(fd: impl AsFd) -> nix::Result<termios::OutputFlags> {
+    Ok(termios::tcgetattr(fd)?.output_flags & OUTPUT_PROCESSING)
+}
+
+/// Set exactly `flags` among the output post-processing bits (`OPOST`/`ONLCR`) on `fd`.
+pub(crate) fn set_output_processing_on(fd: impl AsFd, flags: termios::OutputFlags) {
+    let fd = fd.as_fd();
+    if let Err(e) = termios::tcgetattr(fd).and_then(|mut attrs| {
+        attrs.output_flags.remove(OUTPUT_PROCESSING);
+        attrs.output_flags.insert(flags & OUTPUT_PROCESSING);
+        termios::tcsetattr(fd, termios::SetArg::TCSANOW, &attrs)
     }) {
-        log::debug!("could not set OPOST={enabled} on the controlling terminal: {e}");
+        log::debug!("could not set OPOST to {flags:?} on the controlling terminal: {e}");
     }
 }
+
+const OUTPUT_PROCESSING: termios::OutputFlags =
+    termios::OutputFlags::OPOST.union(termios::OutputFlags::ONLCR);

@@ -65,8 +65,12 @@ pub fn connect_to(
     target: Option<&yinz_types::data::SessionConnection>,
     deadline: Option<Instant>,
 ) -> Result<Connection> {
-    let sessions = yinz_session::sessions::get_sessions(paths)
-        .map_err(|error| anyhow!("list local sessions: {error:?}"))?;
+    let sessions = yinz_session::sessions::get_sessions(paths).map_err(|kind| {
+        anyhow!(
+            "{}",
+            yinz_cli::sessions::session_listing_error_message(paths, kind)
+        )
+    })?;
     let PreparedConnection {
         name,
         new,
@@ -87,7 +91,7 @@ pub fn connect_to(
             &env,
             Some(&None),
         )
-        .context("spawn native session server")?;
+        .map_err(|error| anyhow!("{}", yinz_client::spawn_server_failure_message(&error)))?;
         // The double-fork launcher can exit before the daemon binds its socket.
         connect_with_deadline(
             &path,
@@ -96,12 +100,30 @@ pub fn connect_to(
             }),
             CONNECT_TO_SERVER_RETRY_INTERVAL,
         )
-        .context("connect native client to session")?
+        .map_err(|error| connect_error(&name, &path, error.last_error()))?
     } else {
-        yinz_ipc::consts::ipc_connect(&path).context("connect native client to session")?
+        yinz_ipc::consts::ipc_connect(&path).map_err(|error| connect_error(&name, &path, &error))?
     };
     open(stream, name, Endpoint::Local, opening, deadline)
 }
+
+/// Why the client could not reach a session's socket, naming the session and what to retry.
+pub(crate) fn connect_error(name: &str, path: &Path, error: &std::io::Error) -> anyhow::Error {
+    let busy = if matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) {
+        format!("; {BUSY_SERVER}")
+    } else {
+        String::new()
+    };
+    anyhow!(
+        "could not connect to session {name:?} at {}: {error}{busy}",
+        path.display()
+    )
+}
+
+const BUSY_SERVER: &str = "its server may be busy or wedged; retry, or check `yinz list-sessions`";
 
 #[derive(Default, Clone, Debug)]
 pub enum Endpoint {
@@ -191,7 +213,9 @@ fn open(
             opening,
             deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10)),
         )
-        .context("open native attachment")?;
+        .with_context(|| {
+            format!("could not open the native attachment to session {name:?}; {BUSY_SERVER}")
+        })?;
     sender
         .set_send_timeout(None)
         .context("restore native IPC timeout")?;
@@ -202,6 +226,9 @@ fn open(
         endpoint,
     })
 }
+
+/// How long a client waits for a session to open its native attachment.
+pub(crate) const OPENING_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(crate) enum Handshake {
@@ -215,12 +242,22 @@ impl Handshake {
     pub fn timeout(&self, endpoint: &Endpoint, name: &str) -> anyhow::Error {
         match self {
             Self::Opening => anyhow!(
-                "session {name:?} did not advertise native negotiation for safe image transport; {}",
+                "session {name:?} did not answer its native attachment within {}s; its server may \
+                 be busy or wedged, or too old to advertise native negotiation; retry, or {}",
+                OPENING_TIMEOUT.as_secs(),
                 endpoint.guidance(name)
             ),
             Self::Offered(..) => anyhow!("session {name:?} did not answer its native render offer"),
             Self::Selected(..) => anyhow!("session {name:?} did not send its first native repaint"),
         }
+    }
+
+    /// A server that answered without advertising native negotiation.
+    pub fn incompatible(endpoint: &Endpoint, name: &str) -> anyhow::Error {
+        anyhow!(
+            "session {name:?} did not advertise native negotiation for safe image transport; {}",
+            endpoint.guidance(name)
+        )
     }
 
     pub fn control(
@@ -241,7 +278,7 @@ impl Handshake {
                     "duplicate Connected from {name:?}"
                 );
                 let Some(revision) = native_render_revision else {
-                    return Err(self.timeout(endpoint, name));
+                    return Err(Self::incompatible(endpoint, name));
                 };
                 ensure!(*revision == caps::REVISION, "session {name:?} advertised native negotiation revision {revision}, supported {}; {}", caps::REVISION, endpoint.guidance(name));
                 let probe = matches!(endpoint, Endpoint::Local)
@@ -332,11 +369,12 @@ pub(crate) fn prepare_connection(
     }
     let opts = &opts;
     let name = select_session_name(args, opts, sessions, target)?;
-    let new = !sessions.iter().any(|(session, _)| session.as_str() == name);
     let named = target.map_or(
         args.session_name.is_some() || opts.session.is_some(),
         |target| target.name.is_some(),
     );
+    let new = !sessions.iter().any(|(session, _)| session.as_str() == name)
+        && !(named && exists_without_answering(paths, &name)?);
     let resurrection = if new && named {
         let session_name = SessionName::new(&name);
         yinz_session::sessions::resurrection_layout(paths, &session_name)
@@ -359,7 +397,8 @@ pub(crate) fn prepare_connection(
             || target.is_some()
             || args.create
             || args.session_name.is_none(),
-        "session {name:?} does not exist; use --create"
+        "{}",
+        missing_session_message(&name, sessions)
     );
     let (config, layout, options, _, _) =
         yinz_cli::setup::Setup::native_connection_config(opts, paths)
@@ -411,6 +450,57 @@ pub(crate) fn prepare_connection(
     })
 }
 
+/// Whether a named session that did not answer discovery still has a live socket.
+///
+/// A wedged or unreachable server holds its name: report it instead of calling the session
+/// missing, and never spawn a second server onto its socket, even with `--create`.
+fn exists_without_answering(paths: &yinz_runtime::RuntimePaths, name: &str) -> Result<bool> {
+    use yinz_ipc::probe::SessionProbe;
+    match yinz_session::sessions::session_status(paths, &SessionName::new(name)) {
+        Ok(SessionProbe::Absent) => Ok(false),
+        // It answered this time: attach to it rather than create over it.
+        Ok(SessionProbe::Alive) => Ok(true),
+        Ok(SessionProbe::Unresponsive) => {
+            bail!("{}", yinz_cli::sessions::unresponsive_session_message(name))
+        },
+        Ok(SessionProbe::Denied) => {
+            bail!("{}", yinz_cli::sessions::denied_session_message(name))
+        },
+        Err(kind) => bail!(
+            "could not inspect session {name:?} in {}: {}",
+            paths.socket_dir().display(),
+            std::io::Error::from(kind)
+        ),
+    }
+}
+
+fn running_sessions(sessions: &[(SessionName, Duration)]) -> String {
+    let mut names: Vec<_> = sessions.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    names.join(", ")
+}
+
+pub(crate) fn missing_session_message(name: &str, sessions: &[(SessionName, Duration)]) -> String {
+    let mut message = format!(
+        "Session {name:?} does not exist. Create it with `yinz terminal --create {}`.",
+        shell_argument(name)
+    );
+    if !sessions.is_empty() {
+        message.push_str(&format!(
+            " Running sessions: {}.",
+            running_sessions(sessions)
+        ));
+    }
+    message
+}
+
+pub(crate) fn ambiguous_session_message(sessions: &[(SessionName, Duration)]) -> String {
+    format!(
+        "Several local sessions are running: {}. Choose one with `yinz terminal <session>`.",
+        running_sessions(sessions)
+    )
+}
+
 fn select_session_name(
     args: &TerminalArgs,
     opts: &CliArgs,
@@ -431,9 +521,7 @@ fn select_session_name(
         match sessions {
             [(name, _)] => return Ok(name.to_string()),
             [] => {},
-            _ => anyhow::bail!(
-                "several local sessions exist; select one with `yinz terminal <session>`"
-            ),
+            _ => anyhow::bail!("{}", ambiguous_session_message(sessions)),
         }
     }
     loop {
@@ -507,7 +595,7 @@ impl Recorder {
         Ok(())
     }
 
-    fn before_first_repaint(&self, reason: &str) -> anyhow::Error {
+    pub(crate) fn before_first_repaint(&self, reason: &str) -> anyhow::Error {
         if let Self::Pending(path) = self {
             anyhow!(
                 "{reason} before the first repaint. No frames were written to {}",
@@ -574,7 +662,7 @@ pub fn headless(mut connection: Connection, args: &TerminalArgs) -> Result<()> {
         .map(|seconds| started + Duration::from_secs(seconds));
     let mut last_frame = None;
     let mut handshake = Handshake::default();
-    let opening_deadline = started + Duration::from_secs(10);
+    let opening_deadline = started + OPENING_TIMEOUT;
     loop {
         let deadline = if last_frame.is_some() {
             finish.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))

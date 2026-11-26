@@ -93,6 +93,8 @@ impl RowScene {
 
 pub(crate) enum Notice<'a> {
     Text(&'a str),
+    /// A startup failure, which may use every row the window has.
+    Startup(&'a str),
     Pending {
         destination: &'a str,
         input_source: Option<&'a str>,
@@ -139,13 +141,19 @@ pub(crate) fn notice_scene(
         )
     };
     let columns = (available(target.0, origin.0, margins.right) / metrics.width.max(1)).min(100);
-    let rows = (available(target.1, origin.1, margins.bottom) / metrics.height.max(1)).min(12);
+    let row_limit = if matches!(notice, Notice::Startup(_)) {
+        u32::MAX
+    } else {
+        12
+    };
+    let rows =
+        (available(target.1, origin.1, margins.bottom) / metrics.height.max(1)).min(row_limit);
     let mut scene = RowScene::default();
     if columns < 2 || rows == 0 {
         return scene;
     }
     let text = match notice {
-        Notice::Text(text) => Cow::Borrowed(text),
+        Notice::Text(text) | Notice::Startup(text) => Cow::Borrowed(text),
         Notice::Pending {
             destination,
             input_source,

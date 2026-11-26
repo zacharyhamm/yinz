@@ -182,9 +182,79 @@ fn initial_launch_uses_the_only_session_generates_when_empty_and_rejects_ambigui
         select_session_name(&args, &opts, &sessions(&["existing-a"]), None).unwrap(),
         "existing-a"
     );
-    let error = select_session_name(&args, &opts, &sessions(&["existing-a", "existing-b"]), None)
+    let error = select_session_name(&args, &opts, &sessions(&["existing-b", "existing-a"]), None)
         .unwrap_err();
-    assert!(error.to_string().contains("several local sessions exist"));
+    assert_eq!(
+        error.to_string(),
+        "Several local sessions are running: existing-a, existing-b. Choose one with \
+         `yinz terminal <session>`."
+    );
+}
+
+#[test]
+fn missing_session_names_create_and_the_running_sessions() {
+    assert_eq!(
+        missing_session_message("team demo", &[]),
+        "Session \"team demo\" does not exist. Create it with `yinz terminal --create 'team demo'`."
+    );
+    assert_eq!(
+        missing_session_message("absent", &sessions(&["b", "a"])),
+        "Session \"absent\" does not exist. Create it with `yinz terminal --create absent`. \
+         Running sessions: a, b."
+    );
+}
+
+#[test]
+fn handshake_distinguishes_an_incompatible_peer_from_an_unanswered_attachment() {
+    let incompatible = Handshake::incompatible(&Endpoint::Local, "team demo").to_string();
+    assert!(
+        incompatible.contains("did not advertise native negotiation"),
+        "{incompatible}"
+    );
+    assert!(
+        incompatible.contains("yinz attach -- 'team demo'"),
+        "{incompatible}"
+    );
+    let unanswered = Handshake::Opening
+        .timeout(&Endpoint::Local, "team demo")
+        .to_string();
+    assert!(
+        unanswered.contains("did not answer its native attachment within 10s"),
+        "{unanswered}"
+    );
+    assert!(unanswered.contains("busy or wedged"), "{unanswered}");
+    assert!(
+        unanswered.contains("yinz attach -- 'team demo'"),
+        "{unanswered}"
+    );
+    assert!(!unanswered.contains("did not advertise"), "{unanswered}");
+}
+
+#[test]
+fn connection_failures_name_the_session_and_what_to_retry() {
+    let path = Path::new("/run/yinz/contract/demo");
+    let refused = connect_error(
+        "demo",
+        path,
+        &std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+    )
+    .to_string();
+    assert!(
+        refused.starts_with("could not connect to session \"demo\" at /run/yinz/contract/demo: "),
+        "{refused}"
+    );
+    assert!(!refused.contains("busy or wedged"), "{refused}");
+    let timed_out = connect_error(
+        "demo",
+        path,
+        &std::io::Error::from(std::io::ErrorKind::TimedOut),
+    )
+    .to_string();
+    assert!(
+        timed_out
+            .contains("its server may be busy or wedged; retry, or check `yinz list-sessions`"),
+        "{timed_out}"
+    );
 }
 
 #[test]
@@ -302,7 +372,9 @@ fn missing_checkpoints_keep_normal_new_session_behavior() {
     let error = prepare_connection(&crate::testing::paths(), &args, &opts, SIZE, None, &[])
         .err()
         .unwrap();
-    assert!(error.to_string().contains("use --create"));
+    let name = args.session_name.as_deref().unwrap();
+    assert_eq!(error.to_string(), missing_session_message(name, &[]));
+    assert!(error.to_string().contains("--create"));
     args.create = true;
     for supplied in [None, Some(SUPPLIED_LAYOUT)] {
         opts.layout_string = supplied.map(str::to_owned);

@@ -7027,3 +7027,258 @@ mod native_scroll_animation {
         assert!(!app.scroll_animations.is_active());
     }
 }
+
+/// An App that shows startup errors, named after a fresh session with no socket or checkpoint.
+#[cfg(unix)]
+fn startup_error_app(show_errors: bool) -> (tempfile::TempDir, App) {
+    let info = crate::testing::paths().session_info_dir().to_path_buf();
+    std::fs::create_dir_all(&info).unwrap();
+    let directory = tempfile::Builder::new()
+        .prefix("native-startup-error-")
+        .tempdir_in(&info)
+        .unwrap();
+    let mut app = switch_app(CliArgs::default());
+    app.connection_geometry.received_frame = false;
+    app.args.session_name = Some(
+        directory
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .into(),
+    );
+    app.show_errors = show_errors;
+    (directory, app)
+}
+
+#[cfg(unix)]
+fn startup_error_overlay(app: &mut App, error: &str) -> RowScene {
+    let text = startup_error_text(&anyhow!("{error}"), app.paths.log_file());
+    assert!(text.starts_with("Yinz could not start. Press Esc or close this window to exit.\n"));
+    notice_scene(
+        Notice::Startup(&text),
+        &mut app.cache,
+        (768, 384),
+        (0, 0),
+        crate::render::scene::Margins::default(),
+    )
+}
+
+#[test]
+fn startup_error_window_policy_needs_an_interactive_graphical_run_without_a_terminal() {
+    let args = TerminalArgs::default();
+    assert!(shows_startup_errors(&args, false));
+    assert!(!shows_startup_errors(&args, true));
+    let headless = TerminalArgs {
+        headless: true,
+        ..Default::default()
+    };
+    assert!(!shows_startup_errors(&headless, false));
+    let bounded = TerminalArgs {
+        duration_secs: Some(30),
+        ..Default::default()
+    };
+    assert!(!shows_startup_errors(&bounded, false));
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_error_session_failure_enters_error_state() {
+    let (_directory, mut app) = startup_error_app(true);
+    let name = app.args.session_name.clone().unwrap();
+    app.start_session(None).unwrap();
+    let error = format!(
+        "{:#}",
+        app.error.as_ref().expect("the session failure is kept")
+    );
+    assert_eq!(error, session::missing_session_message(&name, &[]));
+    assert!(
+        error.contains(&format!("yinz terminal --create {name}")),
+        "{error}"
+    );
+    assert!(app.sender.is_none() && app.messages.is_none());
+    let expected = startup_error_overlay(&mut app, &error);
+    assert_eq!(app.switch_overlay((768, 384), (0, 0)), Some(expected));
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_error_session_failure_without_window_returns_error() {
+    let (_directory, mut app) = startup_error_app(false);
+    let name = app.args.session_name.clone().unwrap();
+    let error = app.start_session(None).unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        session::missing_session_message(&name, &[])
+    );
+    assert!(app.startup_error.is_none() && app.error.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_error_skips_connecting_after_an_earlier_failure() {
+    let (_directory, mut app) = startup_error_app(true);
+    let name = app.args.session_name.clone().unwrap();
+    // A recording preflight failure leaves valid settings, so a connect would create the session.
+    app.args.create = true;
+    app.enter_startup_error(anyhow!(
+        "cannot record native frames to /missing/capture.frames"
+    ));
+    app.start_session(None).unwrap();
+    assert!(app.sender.is_none() && app.messages.is_none());
+    assert!(!app.paths.socket_dir().join(&name).try_exists().unwrap());
+    assert_eq!(
+        format!("{:#}", app.error.unwrap()),
+        "cannot record native frames to /missing/capture.frames"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_error_failure_before_first_frame_keeps_the_first_error_and_detaches() {
+    let (_directory, mut app) = startup_error_app(true);
+    let (source, mut peer) = switch_peer();
+    app.sender = Some(source);
+    app.fail_with(anyhow!("first failure"), || {
+        panic!("the error window stays open")
+    });
+    assert!(matches!(
+        peer.recv_client_msg().msg(),
+        Some((ClientToServerMsg::ClientExited, _))
+    ));
+    assert!(app.sender.is_none() && app.messages.is_none());
+    app.fail_with(anyhow!("second failure"), || {
+        panic!("the error window stays open")
+    });
+    assert_eq!(app.error.as_ref().unwrap().to_string(), "first failure");
+    let expected = startup_error_overlay(&mut app, "first failure");
+    assert_eq!(app.switch_overlay((768, 384), (0, 0)), Some(expected));
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_error_exit_before_first_frame_is_reported_only_with_the_window() {
+    for show_errors in [true, false] {
+        let (_directory, mut app) = startup_error_app(show_errors);
+        let (source, _peer) = switch_peer();
+        app.sender = Some(source);
+        let mut exited = false;
+        let result = app.handle_message(
+            ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Normal,
+            },
+            || exited = true,
+        );
+        if show_errors {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Attachment ended before the first repaint"
+            );
+            assert!(!exited);
+            app.fail_with(error, || panic!("the error window stays open"));
+            assert!(app.startup_error.is_some());
+        } else {
+            result.unwrap();
+            assert!(exited);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_error_failures_after_first_frame_or_without_window_exit() {
+    for (show_errors, received_frame) in [(false, false), (true, true)] {
+        let (_directory, mut app) = startup_error_app(show_errors);
+        app.connection_geometry.received_frame = received_frame;
+        let mut exited = false;
+        app.fail_with(anyhow!("late failure"), || exited = true);
+        assert!(exited && app.startup_error.is_none());
+        assert_eq!(app.error.unwrap().to_string(), "late failure");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_error_open_failure_exits_and_keeps_the_root_cause() {
+    let (_directory, mut app) = startup_error_app(true);
+    let mut exited = false;
+    app.open_failed(anyhow!("create GPU context"), || exited = true);
+    assert!(exited);
+    assert_eq!(app.error.take().unwrap().to_string(), "create GPU context");
+
+    app.enter_startup_error(anyhow!("session \"x\" does not exist"));
+    let mut exited = false;
+    app.open_failed(anyhow!("create GPU context"), || exited = true);
+    assert!(exited);
+    assert_eq!(
+        app.error.unwrap().to_string(),
+        "session \"x\" does not exist"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_error_window_has_no_first_frame_deadline_and_exits_on_escape_or_close() {
+    let (_directory, mut app) = startup_error_app(true);
+    let late = app.connection_geometry.first_frame_deadline + Duration::from_secs(1);
+    assert!(app.first_frame_overdue(late));
+    app.enter_startup_error(anyhow!("failed"));
+    assert!(!app.first_frame_overdue(late));
+
+    app.startup_error_key(&Key::Character("x".into()), || panic!("only Esc exits"));
+    let mut exited = false;
+    app.startup_error_key(&Key::Named(NamedKey::Escape), || exited = true);
+    assert!(exited);
+    let mut exited = false;
+    app.event(WindowEvent::CloseRequested, || exited = true)
+        .unwrap();
+    assert!(exited);
+    assert!(!window_state_path(&app.paths).try_exists().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_error_config_failure_is_shown_with_default_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.kdl");
+    std::fs::write(&config, "terminal {\n initial_rows 1001\n}\n").unwrap();
+    let opts = CliArgs {
+        config: Some(config.clone()),
+        config_dir: Some(directory.path().to_owned()),
+        ..Default::default()
+    };
+    let args = TerminalArgs::default();
+    let paths = crate::testing::paths();
+    let without_window = Startup::prepare(&paths, &args, &opts, None, false)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{without_window:#}").contains(&format!("{}:2:", config.display())),
+        "{without_window:#}"
+    );
+    let startup = Startup::prepare(&paths, &args, &opts, None, true).unwrap();
+    let error = startup.error.expect("the config failure is shown");
+    assert_eq!(format!("{error:#}"), format!("{without_window:#}"));
+    let (mut defaults, options) = startup.config;
+    defaults.terminal.system_fonts = Some(false);
+    let mut app = App::new(
+        paths,
+        args,
+        opts,
+        (defaults, options),
+        Arc::new(|_| true),
+        Clipboard::in_memory,
+    )
+    .unwrap();
+    app.show_errors = true;
+    app.enter_startup_error(error);
+    app.start_session(None).unwrap();
+    assert!(app.sender.is_none());
+    assert!(app
+        .startup_error
+        .as_deref()
+        .unwrap()
+        .contains("initial_rows"));
+}
