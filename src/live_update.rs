@@ -252,9 +252,17 @@ impl ParticipantReceipt {
             .custom_flags(nix::libc::O_NOFOLLOW)
             .open(self.path.with_extension("lock"))
             .context("open participant receipt lock")?;
-        lock.try_lock().with_context(|| {
-            format!("participant for operation {operation} is busy; retry recovery")
-        })?;
+        match lock.try_lock() {
+            Ok(()) => {},
+            Err(std::fs::TryLockError::WouldBlock) => bail!(
+                "Participant for operation {operation} is busy. Wait for preparation to finish. \
+                 To retry recovery, open the Sessions palette and repeat the original Update Yinz action \
+                 in the same session and channel."
+            ),
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).context("lock participant receipt");
+            },
+        }
         Ok(lock)
     }
 

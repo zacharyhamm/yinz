@@ -79,12 +79,26 @@ fn participant_recovery_order_legacy_lock_alias_and_receipt_write_retry() {
     for flag in [true, false] {
         let error = invoke(&fixture, &alias, rollback(&op, flag)).unwrap_err();
         assert!(
-            error.contains(&op) && error.contains("retry recovery"),
+            error.contains(&op)
+                && error.contains("Wait for preparation to finish")
+                && error.contains(
+                    "repeat the original Update Yinz action in the same session and channel"
+                ),
             "{error}"
         );
         assert!(!pin.exists());
     }
     drop(legacy);
+    let output = String::from_utf8(fixture.success(&["update", "--recover"])).unwrap();
+    assert!(
+        output.contains("No update journal found for this installation"),
+        "{output}"
+    );
+    assert!(
+        output.contains("repeat the original Update Yinz action in the same session and channel"),
+        "{output}"
+    );
+    assert!(!pin.exists());
     fs::create_dir(&pin).unwrap();
     refused(
         invoke(&fixture, &alias, rollback(&op, true)),

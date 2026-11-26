@@ -404,8 +404,14 @@ pub(crate) fn recover(paths: &yinz_runtime::RuntimePaths, data_dir: Option<&Path
     let data_dir = data_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| paths.data_dir().to_path_buf());
-    transaction::recover_standalone(paths, &executable, &data_dir)?;
-    println!("Interrupted update recovered; you can run yinz update again.");
+    if transaction::recover_standalone(paths, &executable, &data_dir)? {
+        println!("Recovery finished for this installation.");
+    } else {
+        println!(
+            "No update journal found for this installation. If a session update is pending, \
+             open the Sessions palette and repeat the original Update Yinz action in the same session and channel."
+        );
+    }
     Ok(())
 }
 

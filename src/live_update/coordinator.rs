@@ -1275,7 +1275,8 @@ fn rollback_participant(
     let current: Inventory =
         serde_json::from_value(source.request(&store.journal.operation, Command::Inventory)?)
             .context("locate connected rollback participants")?;
-    let mut errors = Vec::new();
+    let mut inventory_errors = Vec::new();
+    let mut rollback_errors = Vec::new();
     for client in current
         .clients
         .iter()
@@ -1300,20 +1301,26 @@ fn rollback_participant(
                     request.clone(),
                 ) {
                     Ok(value) => return Ok(value),
-                    Err(error) => errors.push(format!("{error:#}")),
+                    Err(error) => rollback_errors.push(format!("client {}: {error:#}", client.id)),
                 }
             },
             Ok(_) => {},
-            Err(error) => errors.push(format!("{error:#}")),
+            Err(error) => inventory_errors.push(format!("client {}: {error:#}", client.id)),
         }
     }
-    bail!(
-        "installation {} is disconnected; reconnect its client and retry recovery{}",
+    anyhow::ensure!(
+        rollback_errors.is_empty(),
+        "rollback failed for {}: {}",
         participant.installation.executable.display(),
-        if errors.is_empty() {
+        rollback_errors.join("; ")
+    );
+    bail!(
+        "no reachable client for installation {}. Reconnect its client and retry recovery{}",
+        participant.installation.executable.display(),
+        if inventory_errors.is_empty() {
             String::new()
         } else {
-            format!(": {}", errors.join("; "))
+            format!(": {}", inventory_errors.join("; "))
         }
     )
 }

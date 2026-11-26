@@ -17,6 +17,20 @@ struct Server {
 
 impl Server {
     fn new(socket: PathBuf, inventory: Inventory, stall_reply: bool) -> Self {
+        Self::with_clients(socket, inventory, stall_reply, |_, request| {
+            panic!("unexpected client request: {request:?}")
+        })
+    }
+
+    fn with_clients(
+        socket: PathBuf,
+        inventory: Inventory,
+        stall_reply: bool,
+        client_reply: impl Fn(ClientId, ClientRequest) -> Result<ClientReply, String>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
         let listener = yinz_ipc::consts::ipc_bind(&socket).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
@@ -31,6 +45,7 @@ impl Server {
                     }
                     let inventory = &inventory;
                     let received = &received;
+                    let client_reply = &client_reply;
                     scope.spawn(move || {
                         let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(stream);
                         receiver
@@ -58,7 +73,7 @@ impl Server {
                                 },
                                 IpcRecv::Msg(ClientToServerMsg::SessionUpdate(request), _) => {
                                     received.lock().push(request.command.clone());
-                                    let value = match request.command {
+                                    let result = match request.command {
                                         Command::PrepareUpdate => {
                                             preparations += 1;
                                             // Withhold a later reply to check that RPC time also
@@ -66,23 +81,27 @@ impl Server {
                                             if stall_reply && preparations > 1 {
                                                 continue;
                                             }
-                                            serde_json::to_value(MigrationPreparation::Waiting(
+                                            Ok(serde_json::to_value(MigrationPreparation::Waiting(
                                                 vec![
                                                     PreparationWork::PaneTransfer,
                                                     PreparationWork::HostReply,
                                                 ],
                                             ))
-                                            .unwrap()
+                                            .unwrap())
                                         },
                                         Command::Identity => {
-                                            serde_json::to_value(server_identity(inventory))
-                                                .unwrap()
+                                            Ok(serde_json::to_value(server_identity(inventory))
+                                                .unwrap())
                                         },
                                         Command::Inventory => {
-                                            serde_json::to_value(inventory).unwrap()
+                                            Ok(serde_json::to_value(inventory).unwrap())
+                                        },
+                                        Command::Client { client, request } => {
+                                            client_reply(client, request.request)
+                                                .map(|reply| serde_json::to_value(reply).unwrap())
                                         },
                                         Command::Notify { .. } | Command::AbortMigration => {
-                                            serde_json::Value::Null
+                                            Ok(serde_json::Value::Null)
                                         },
                                         command => panic!(
                                             "unexpected preparation/recovery command: {command:?}"
@@ -93,7 +112,7 @@ impl Server {
                                             yinz_types::session_update::Reply {
                                                 token: request.token,
                                                 operation: request.operation,
-                                                result: Ok(value),
+                                                result,
                                             },
                                         ))
                                         .unwrap();
@@ -125,6 +144,21 @@ impl Drop for Server {
     }
 }
 
+fn source_inventory(executable: PathBuf) -> Inventory {
+    Inventory {
+        session: "session".into(),
+        server_pid: std::process::id(),
+        server_instance: "source".into(),
+        executable,
+        running_version: "1.0.0".into(),
+        running_binary_sha256: None,
+        assets: Default::default(),
+        configuration: serde_json::json!(""),
+        themes: None,
+        clients: vec![],
+    }
+}
+
 #[test]
 fn stalled_update_preparation_reports_pending_work_and_runs_failure_cleanup() {
     for stall_reply in [false, true] {
@@ -132,18 +166,7 @@ fn stalled_update_preparation_reports_pending_work_and_runs_failure_cleanup() {
         let socket = root.path().join("session");
         let mut store =
             Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
-        let inventory = Inventory {
-            session: "session".into(),
-            server_pid: std::process::id(),
-            server_instance: "source".into(),
-            executable: root.path().join("yinz"),
-            running_version: "1.0.0".into(),
-            running_binary_sha256: None,
-            assets: Default::default(),
-            configuration: serde_json::json!(""),
-            themes: None,
-            clients: vec![],
-        };
+        let inventory = source_inventory(root.path().join("yinz"));
         let server = Server::new(socket.clone(), inventory.clone(), stall_reply);
         let mut source = Connection::connect(&socket).unwrap();
         let old_timeout = PREPARATION_TIMEOUT.replace(Duration::from_secs(1));
@@ -269,18 +292,7 @@ fn recover_installation_owned_by_another_update(state: &str) -> (Store, Result<(
         "{error:#}"
     );
     let mut store = Store::open(&socket, root.path(), &operation).unwrap();
-    let inventory = Inventory {
-        session: "session".into(),
-        server_pid: std::process::id(),
-        server_instance: "source".into(),
-        executable: installation.executable.clone(),
-        running_version: "1.0.0".into(),
-        running_binary_sha256: None,
-        assets: Default::default(),
-        configuration: serde_json::json!(""),
-        themes: None,
-        clients: vec![],
-    };
+    let inventory = source_inventory(installation.executable.clone());
     store.journal.source = Some(inventory.clone());
     store.journal.participants.push(Participant {
         installation: Installation {
@@ -343,4 +355,81 @@ fn confirmed_preparation_recovery_still_refuses_another_updates_installation() {
     assert_eq!(store.journal.phase, Phase::RecoveryRequired);
     assert!(!store.journal.source_restored);
     assert_eq!(store.journal.participants[0].state, "prepared");
+}
+
+#[test]
+fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
+    const BUSY: &str = "participant is busy preparing";
+    for matching_client in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("session");
+        let op = uuid::Uuid::new_v4().to_string();
+        let mut store = Store::open(&socket, root.path(), &op).unwrap();
+        let mut source = source_inventory(root.path().join("server"));
+        let mut installation = Installation {
+            host: "client-host".into(),
+            executable: "/client/yinz".into(),
+            data_dir: "/client/data".into(),
+            running_version: "1.0.0".into(),
+            installed_version: "1.0.0".into(),
+            target: "target".into(),
+            capabilities: capabilities(),
+        };
+        store.journal.source = Some(source.clone());
+        store.journal.participants.push(Participant {
+            installation: installation.clone(),
+            route: Route::Client(ClientId::new(1)),
+            state: "preparing".into(),
+        });
+        store.phase(Phase::RecoveryRequired).unwrap();
+
+        source.clients.push(yinz_types::session_update::Client {
+            id: ClientId::new(2),
+            supports_update: true,
+            supports_source_update: false,
+            resumed: None,
+            configuration: String::new(),
+            themes: None,
+            mode: Default::default(),
+        });
+        if !matching_client {
+            installation.host = "other-host".into();
+        }
+        let server =
+            Server::with_clients(
+                socket.clone(),
+                source,
+                false,
+                move |_, request| match request {
+                    ClientRequest::Participant(ParticipantRequest::Inventory) => Ok(
+                        ClientReply::Participant(serde_json::to_value(&installation).unwrap()),
+                    ),
+                    ClientRequest::Participant(ParticipantRequest::Rollback { .. })
+                        if matching_client =>
+                    {
+                        Err(BUSY.into())
+                    },
+                    request => panic!("unexpected client request: {request:?}"),
+                },
+            );
+        let error = format!("{:#}", run_store(store).unwrap_err());
+        assert!(error.contains("/client/yinz"), "{error}");
+        assert_eq!(error.contains(BUSY), matching_client, "{error}");
+        assert_eq!(
+            error.to_lowercase().contains("reconnect"),
+            !matching_client,
+            "{error}"
+        );
+        assert!(!error.contains("is disconnected"), "{error}");
+        let active = yinz_runtime::session_update::read_active(root.path(), &socket)
+            .unwrap()
+            .unwrap();
+        assert_eq!(active["phase"], "RecoveryRequired");
+        assert_eq!(active["errors"].as_array().unwrap().last().unwrap(), &error);
+        assert!(server
+            .commands
+            .lock()
+            .iter()
+            .any(|command| matches!(command, Command::Notify { text } if text.contains(&error))));
+    }
 }
