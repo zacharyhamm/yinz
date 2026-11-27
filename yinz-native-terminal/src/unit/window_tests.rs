@@ -4217,6 +4217,76 @@ fn render_negotiation_first_repaint_enables_pane_input_and_recording() {
 }
 
 #[test]
+fn render_negotiation_forwarded_window_refuses_a_shared_file_frame() {
+    use yinz_types::render_negotiation as caps;
+    use yinz_types::structured_render::{
+        FrameBuilder, GraphicsMedium, GraphicsRecord, GRAPHICS_FORMAT_RGBA8,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let capture = dir.path().join("window.frames");
+    // A regular file the legacy shared-media reader would accept: inside the temp
+    // directory, holding exactly the declared RGBA bytes.
+    let rgba = [200, 100, 50, 255].repeat(4);
+    let local = tempfile::NamedTempFile::new_in(std::env::temp_dir()).unwrap();
+    std::fs::write(local.path(), &rgba).unwrap();
+    let mut frame = FrameBuilder::new(18, 2, 9);
+    frame.set_full_repaint(true);
+    frame.extend_graphics(&[GraphicsRecord::Residency {
+        id: 7,
+        width: 2,
+        height: 2,
+        format: GRAPHICS_FORMAT_RGBA8,
+        medium: GraphicsMedium::SharedFile,
+        byte_len: rgba.len() as u32,
+        data: local.path().as_os_str().as_encoded_bytes().to_vec(),
+    }]);
+    let frame = frame.finish();
+    let mut legacy = TerminalState::new(2, 18);
+    legacy.apply_frame(&frame).unwrap();
+    assert_eq!(legacy.graphics().image(7).unwrap().pixels, rgba);
+
+    let mut app = switch_app(Default::default());
+    app.recorder = Recorder::new(Some(&capture));
+    app.connection_geometry.received_frame = false;
+    app.endpoint = session::Endpoint::Forwarded(Some("remote".into()));
+    let (sender, mut peer) = switch_peer();
+    app.sender = Some(sender);
+    app.handle_message(advertisement(Some(1)), || panic!())
+        .unwrap();
+    let Some((ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer)), _)) =
+        peer.recv_client_msg().msg()
+    else {
+        panic!("expected the forwarded offer")
+    };
+    assert_eq!(offer, caps::Offer::reader(None));
+    app.handle_message(
+        ServerToClientMsg::NativeRenderResult(caps::Decision::Selected(
+            offer.select(None).unwrap(),
+        )),
+        || panic!(),
+    )
+    .unwrap();
+    // Shared media stays at its default, so only the live agreement keeps the file closed.
+    let error = app
+        .handle_message(ServerToClientMsg::RenderFrame { frame }, || panic!())
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("shared media was not agreed"),
+        "{error:#}"
+    );
+    assert!(app.state.graphics().image(7).is_none());
+    assert_eq!(app.state.graphics().placements().count(), 0);
+    assert!(!app.connection_geometry.received_frame);
+    assert!(!capture.try_exists().unwrap());
+    peer.set_recv_timeout(Some(Duration::from_millis(10)))
+        .unwrap();
+    assert!(matches!(
+        peer.recv_client_msg(),
+        yinz_ipc::ipc::IpcRecv::Idle
+    ));
+}
+
+#[test]
 fn render_negotiation_opening_guidance_and_forwarded_switch_stay_on_source() {
     use yinz_types::render_negotiation as caps;
     for (endpoint, guidance) in [

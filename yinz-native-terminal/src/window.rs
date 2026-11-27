@@ -3359,3 +3359,7 @@ mod tests;
 #[cfg(feature = "attachment-test-support")]
 #[path = "unit/live_window.rs"]
 pub(crate) mod live_window;
+
+#[cfg(feature = "attachment-test-support")]
+#[path = "unit/live_forward.rs"]
+pub(crate) mod live_forward;

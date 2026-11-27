@@ -112,4 +112,6 @@ pub fn run_prepared(
 mod prepared_tests;
 
 #[cfg(feature = "attachment-test-support")]
+pub use window::live_forward::ForwardedWindow;
+#[cfg(feature = "attachment-test-support")]
 pub use window::live_window::exercise_live_switch;

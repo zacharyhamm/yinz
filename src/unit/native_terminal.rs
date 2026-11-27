@@ -1685,6 +1685,8 @@ fn native_graphical_startup_error_without_display_falls_back() {
     );
 }
 
+#[path = "native_terminal/forwarded.rs"]
+mod forwarded;
 #[path = "native_terminal/negotiation.rs"]
 mod negotiation;
 #[path = "native_terminal/scene.rs"]

@@ -1,0 +1,256 @@
+//! Display-free graphical client over an established forward.
+//!
+//! [`ForwardedWindow`] opens exactly what `run_forwarded` hands the window,
+//! `App::start_session(Some(session::forwarded(..)))`, so the forwarded opening, the
+//! handshake, the reader thread and every message handler are the production ones. Only
+//! winit's event loop and surface measurement are replaced: a virtual inner surface size
+//! stands in for the measured window both when the first frame lands and on resize.
+use super::*;
+use std::sync::mpsc::RecvTimeoutError;
+use winit::dpi::PhysicalPosition;
+use winit::event::DeviceId;
+
+/// A window App attached through a forwarded stream, pumped on the caller's thread.
+pub struct ForwardedWindow {
+    app: App,
+    wakes: Receiver<u64>,
+    /// The inner surface size, in physical pixels, that measurement reports.
+    surface: PhysicalSize<u32>,
+    exited: bool,
+}
+
+impl ForwardedWindow {
+    /// Load config as the window does, then open the forwarded attachment.
+    pub fn start(
+        opts: CliArgs,
+        args: TerminalArgs,
+        stream: interprocess::local_socket::Stream,
+        host: Option<String>,
+        name: String,
+        focus: &SessionConnection,
+    ) -> Result<Self> {
+        let (wake, wakes) = mpsc::channel();
+        let paths = std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process()?);
+        let config = load_native_config(&opts, &paths)?;
+        let connection = session::forwarded(stream, host, name, &args, focus);
+        let mut app = App::new(
+            paths,
+            args,
+            opts,
+            config,
+            Arc::new(move |id| wake.send(id).is_ok()),
+            Clipboard::in_memory,
+        )?;
+        app.start_session(Some(connection))?;
+        let surface = Self::surface_for(&app, app.connection_geometry.seed);
+        Ok(Self {
+            app,
+            wakes,
+            surface,
+            exited: false,
+        })
+    }
+
+    /// The inner size whose measurement yields `grid` with the live cell and padding.
+    fn surface_for(app: &App, grid: Size) -> PhysicalSize<u32> {
+        let padding = app.padding_layout();
+        let metrics = app.cache.metrics();
+        PhysicalSize::new(
+            padding.horizontal() + grid.cols as u32 * metrics.width.max(1),
+            padding.vertical() + grid.rows as u32 * metrics.height.max(1),
+        )
+    }
+
+    /// Apply session messages as reader wakes arrive until `done` holds.
+    pub fn pump_until(
+        &mut self,
+        what: &str,
+        timeout: Duration,
+        mut done: impl FnMut(&Self) -> bool,
+    ) -> Result<()> {
+        let limit = Instant::now() + timeout;
+        loop {
+            if done(self) {
+                return Ok(());
+            }
+            anyhow::ensure!(!self.exited, "the attachment exited before {what}");
+            let now = Instant::now();
+            anyhow::ensure!(now < limit, "timed out waiting for {what}");
+            // Short slices let `done` observe state outside the App, such as a relay log,
+            // while the App keeps answering host queries promptly.
+            match self
+                .wakes
+                .recv_timeout((limit - now).min(Duration::from_millis(20)))
+            {
+                Ok(id) if id == self.app.connection_id => self.receive()?,
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {},
+                Err(RecvTimeoutError::Disconnected) => bail!("reader wake channel closed"),
+            }
+        }
+    }
+
+    /// One message per wake, as the event loop's `user_event` takes it.
+    fn receive(&mut self) -> Result<()> {
+        let Some(message) = receive_message(self.app.messages.as_ref())? else {
+            return Ok(());
+        };
+        // Production measures the surface where these call `refresh_geometry`, which does
+        // nothing without one; measure the virtual surface in its place.
+        let remeasure = matches!(message, ServerToClientMsg::QueryTerminalSize)
+            || (!self.app.connection_geometry.received_frame
+                && matches!(message, ServerToClientMsg::RenderFrame { .. }));
+        let mut exited = false;
+        self.app.handle_message(message, || exited = true)?;
+        self.exited |= exited;
+        if remeasure && self.app.connection_geometry.received_frame {
+            self.publish()?;
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self) -> Result<()> {
+        if let Some(geometry) = self.app.measure_geometry(self.surface)? {
+            self.app.publish_geometry(geometry)?;
+        }
+        Ok(())
+    }
+
+    /// Resize the virtual surface to show `grid`, as `resize_to` does for a window.
+    pub fn resize(&mut self, grid: Size) -> Result<()> {
+        self.surface = Self::surface_for(&self.app, grid);
+        self.publish()
+    }
+
+    pub fn key(&mut self, text: &str) -> Result<()> {
+        self.app.key_pressed(
+            &keyboard::Press::new(Key::Character(text.into()), ModifiersState::empty()),
+            false,
+        )
+    }
+
+    /// Put `text` on the in-memory clipboard, then paste it as the window does.
+    pub fn paste(&mut self, text: &str) -> Result<()> {
+        self.app.set_clipboard(text.into());
+        self.app.paste()
+    }
+
+    pub fn focus(&mut self, focused: bool) -> Result<()> {
+        self.app.set_focused(focused)
+    }
+
+    fn event(&mut self, event: WindowEvent) -> Result<()> {
+        let mut exited = false;
+        self.app.event(event, || exited = true)?;
+        self.exited |= exited;
+        Ok(())
+    }
+
+    /// Move the pointer to the middle of grid cell (`row`, `col`).
+    pub fn pointer(&mut self, row: usize, col: usize) -> Result<()> {
+        let metrics = self.app.cache.metrics();
+        // `App::cell` measures against the surfaces it has; this App has none.
+        let origin = self.app.content_origin((0, 0));
+        let position = PhysicalPosition::new(
+            f64::from(origin.0) + (col as f64 + 0.5) * f64::from(metrics.width),
+            f64::from(origin.1) + (row as f64 + 0.5) * f64::from(metrics.height),
+        );
+        self.event(WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position,
+        })
+    }
+
+    pub fn left_button(&mut self, pressed: bool) -> Result<()> {
+        self.event(WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state: if pressed {
+                ElementState::Pressed
+            } else {
+                ElementState::Released
+            },
+            button: MouseButton::Left,
+        })
+    }
+
+    pub fn state(&self) -> &TerminalState {
+        &self.app.state
+    }
+
+    pub fn shows(&self, marker: &str) -> bool {
+        self.row_with(marker).is_some()
+    }
+
+    /// The first visible row containing `marker`.
+    pub fn row_with(&self, marker: &str) -> Option<String> {
+        let size = self.app.state.size();
+        (0..size.rows)
+            .map(|row| self.line(row))
+            .find(|line| line.contains(marker))
+    }
+
+    /// The grid cell where `marker` starts, on the first visible row containing it.
+    pub fn find(&self, marker: &str) -> Option<(usize, usize)> {
+        (0..self.app.state.size().rows).find_map(|row| {
+            let line = self.line(row);
+            line.find(marker)
+                .map(|byte| (row, line[..byte].chars().count()))
+        })
+    }
+
+    fn line(&self, row: usize) -> String {
+        (0..self.app.state.size().cols)
+            .map(|col| self.app.state.screen().cell(row, col).character())
+            .collect()
+    }
+
+    pub fn mouse_mode(&self) -> bool {
+        self.app.mouse_mode
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        self.app.selection.text(self.app.state.screen())
+    }
+
+    pub fn clipboard(&self) -> Option<String> {
+        self.app.get_clipboard()
+    }
+
+    pub fn set_clipboard(&self, text: &str) {
+        self.app.set_clipboard(text.into());
+    }
+
+    /// The live cell size in physical pixels.
+    pub fn cell(&self) -> (usize, usize) {
+        let metrics = self.app.cache.metrics();
+        (metrics.width as usize, metrics.height as usize)
+    }
+
+    /// The grid this window last reported to the session.
+    pub fn reported_grid(&self) -> Option<Size> {
+        self.app
+            .connection_geometry
+            .reported
+            .map(|geometry| geometry.grid)
+    }
+
+    /// The bytes `window_host_reply` answers for `query` at this moment.
+    pub fn host_reply(&self, query: &[u8]) -> Vec<u8> {
+        let size = self.app.state.size();
+        let geometry = host_query_geometry(
+            self.app.connection_geometry.reported,
+            Size {
+                rows: size.rows,
+                cols: size.cols,
+            },
+            self.app.cache.metrics(),
+        );
+        match window_host_reply(0, query, geometry, &self.app.paints) {
+            ClientToServerMsg::ForwardedReplyFromHost { reply_bytes, .. } => reply_bytes,
+            _ => unreachable!("window_host_reply answers with a forwarded reply"),
+        }
+    }
+
+    pub fn exited(&self) -> bool {
+        self.exited
+    }
+}

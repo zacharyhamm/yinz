@@ -17,16 +17,16 @@ use yinz_types::{
     structured_render::{GraphicsMedium, GraphicsRecord},
 };
 
-const SESSION: &str = "native-media";
-const BUDGET: Duration = Duration::from_secs(25);
+pub(super) const SESSION: &str = "native-media";
+pub(super) const BUDGET: Duration = Duration::from_secs(25);
 
-fn bounded(stream: UnixStream) -> UnixStream {
+pub(super) fn bounded(stream: UnixStream) -> UnixStream {
     stream.set_read_timeout(Some(BUDGET)).unwrap();
     stream.set_write_timeout(Some(BUDGET)).unwrap();
     stream
 }
 
-fn read_packet(stream: &mut UnixStream) -> Vec<u8> {
+pub(super) fn read_packet(stream: &mut UnixStream) -> Vec<u8> {
     let mut prefix = [0; 4];
     stream
         .read_exact(&mut prefix)
@@ -40,26 +40,26 @@ fn read_packet(stream: &mut UnixStream) -> Vec<u8> {
     bytes
 }
 
-fn write_packet(stream: &mut UnixStream, bytes: &[u8]) {
+pub(super) fn write_packet(stream: &mut UnixStream, bytes: &[u8]) {
     stream
         .write_all(&(bytes.len() as u32).to_le_bytes())
         .unwrap();
     stream.write_all(bytes).unwrap();
 }
 
-fn client_message(bytes: &[u8]) -> Client {
+pub(super) fn client_message(bytes: &[u8]) -> Client {
     wire::ClientToServerMsg::decode(bytes)
         .unwrap()
         .try_into()
         .unwrap()
 }
-fn server_message(bytes: &[u8]) -> Server {
+pub(super) fn server_message(bytes: &[u8]) -> Server {
     wire::ServerToClientMsg::decode(bytes)
         .unwrap()
         .try_into()
         .unwrap()
 }
-fn send(stream: &mut UnixStream, msg: Client) {
+pub(super) fn send(stream: &mut UnixStream, msg: Client) {
     write_packet(
         stream,
         &wire::ClientToServerMsg::try_from(msg)
@@ -72,7 +72,7 @@ fn start_server(image_count: u8) -> NativeFixture {
     start_images(&image_count.to_string())
 }
 
-fn start_images(mode: &str) -> NativeFixture {
+pub(super) fn start_images(mode: &str) -> NativeFixture {
     let fixture = NativeFixture::new();
     let path = fixture.fixture.path();
     let script = path.join("images.py");
@@ -101,11 +101,11 @@ fn start_images(mode: &str) -> NativeFixture {
     fixture
 }
 
-fn server(fixture: &NativeFixture) -> UnixStream {
+pub(super) fn server(fixture: &NativeFixture) -> UnixStream {
     server_in(fixture, SESSION)
 }
 
-fn server_in(fixture: &NativeFixture, session: &str) -> UnixStream {
+pub(super) fn server_in(fixture: &NativeFixture, session: &str) -> UnixStream {
     bounded(
         UnixStream::connect(
             fixture
@@ -123,7 +123,7 @@ fn attach(fixture: &NativeFixture) -> UnixStream {
 }
 
 /// The terminal size every attachment here reports unless a test sizes it.
-const ATTACH_SIZE: Size = Size {
+pub(super) const ATTACH_SIZE: Size = Size {
     rows: 40,
     cols: 120,
 };
@@ -132,7 +132,7 @@ fn advertised_attachment(fixture: &NativeFixture) -> (UnixStream, Vec<u8>) {
     advertised_attachment_in(fixture, SESSION, ATTACH_SIZE)
 }
 
-fn advertised_attachment_in(
+pub(super) fn advertised_attachment_in(
     fixture: &NativeFixture,
     session: &str,
     size: Size,
@@ -175,7 +175,7 @@ fn advertised_attachment_in(
     }
 }
 
-fn text_viewer(fixture: &NativeFixture) -> UnixStream {
+pub(super) fn text_viewer(fixture: &NativeFixture) -> UnixStream {
     text_viewer_in(fixture, SESSION)
 }
 
@@ -351,7 +351,7 @@ fn forward_ack(client: &mut UnixStream, server: &mut UnixStream, expected: u64, 
     write_packet(server, &packet);
 }
 
-fn trigger(fixture: &NativeFixture, name: &str) {
+pub(super) fn trigger(fixture: &NativeFixture, name: &str) {
     fs::write(fixture.fixture.path().join(name), []).unwrap();
 }
 
@@ -637,7 +637,10 @@ fn advertisement(revision: Option<u32>) -> Vec<u8> {
     advertisement_with_generation(revision, None)
 }
 
-fn advertisement_with_generation(revision: Option<u32>, generation: Option<Vec<u8>>) -> Vec<u8> {
+pub(super) fn advertisement_with_generation(
+    revision: Option<u32>,
+    generation: Option<Vec<u8>>,
+) -> Vec<u8> {
     wire::ServerToClientMsg {
         attachment_generation: None,
         message: Some(wire::server_to_client_msg::Message::Connected(
@@ -690,21 +693,21 @@ fn scripted_attachment(
 /// What one native frame carried for chunked portable delivery. Construction asserts
 /// that it names no server-local file.
 #[derive(Debug, Default)]
-struct Carried {
-    seq: u64,
+pub(super) struct Carried {
+    pub(super) seq: u64,
     /// (transfer id, offset, length) of each chunk.
-    chunks: Vec<(u64, u32, usize)>,
-    cancels: Vec<u64>,
+    pub(super) chunks: Vec<(u64, u32, usize)>,
+    pub(super) cancels: Vec<u64>,
     /// Wire ids named by transfer residencies.
-    transfers: Vec<u64>,
-    inline: usize,
-    placements: usize,
+    pub(super) transfers: Vec<u64>,
+    pub(super) inline: usize,
+    pub(super) placements: usize,
     /// Each transfer's chunk bytes in this frame.
-    data: std::collections::HashMap<u64, Vec<u8>>,
+    pub(super) data: std::collections::HashMap<u64, Vec<u8>>,
 }
 
 impl Carried {
-    fn of(frame: &[u8]) -> Self {
+    pub(super) fn of(frame: &[u8]) -> Self {
         let view = decode(frame).unwrap();
         let mut carried = Self {
             seq: view.header().seq,
@@ -750,7 +753,7 @@ impl Carried {
     }
 }
 
-fn shows(state: &TerminalState, marker: &str) -> bool {
+pub(super) fn shows(state: &TerminalState, marker: &str) -> bool {
     let size = state.size();
     (0..size.rows).any(|r| {
         (0..size.cols)
@@ -1785,7 +1788,7 @@ fn assert_within_viewer_budget(fixture: &NativeFixture) {
     );
 }
 
-fn wait_until<T>(what: &str, mut observe: impl FnMut() -> Option<T>) -> T {
+pub(super) fn wait_until<T>(what: &str, mut observe: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + BUDGET;
     loop {
         if let Some(value) = observe() {
@@ -2925,11 +2928,11 @@ fn native_media_reconnect_mid_transfer_fences_delayed_old_generation_events() {
 }
 
 /// A placement's cell within its pane's content, its source size and the pane's origin.
-type Placed = ((u16, u16), (u32, u32), (u16, u16));
+pub(super) type Placed = ((u16, u16), (u32, u32), (u16, u16));
 
 /// The placement's cell relative to its owning pane's content, its source rect, and the
 /// owning pane's origin, as `state` shows them.
-fn placed(state: &TerminalState) -> Vec<Placed> {
+pub(super) fn placed(state: &TerminalState) -> Vec<Placed> {
     let geometry = state.geometry();
     state
         .graphics()
@@ -2946,7 +2949,7 @@ fn placed(state: &TerminalState) -> Vec<Placed> {
         .collect()
 }
 
-fn placed_shade(state: &TerminalState) -> Vec<u8> {
+pub(super) fn placed_shade(state: &TerminalState) -> Vec<u8> {
     state
         .graphics()
         .placements()
