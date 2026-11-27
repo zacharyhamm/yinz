@@ -7472,6 +7472,36 @@ fn remote_preparation_errors_keep_their_text() {
     }
 }
 
+/// Error log lines emitted on the calling thread while `run` runs.
+#[cfg(unix)]
+fn errors_logged_during(run: impl FnOnce()) -> Vec<String> {
+    use std::cell::RefCell;
+    thread_local! {
+        static CAPTURED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+    struct Capture;
+    impl log::Log for Capture {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Error
+        }
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                CAPTURED.with_borrow_mut(|captured| {
+                    if let Some(captured) = captured {
+                        captured.push(record.args().to_string());
+                    }
+                });
+            }
+        }
+        fn flush(&self) {}
+    }
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| log::set_logger(&Capture).expect("no other logger in this test binary"));
+    CAPTURED.set(Some(Vec::new()));
+    run();
+    CAPTURED.take().unwrap()
+}
+
 #[cfg(unix)]
 #[test]
 fn remote_success_installs_the_forwarded_attachment_at_the_measured_grid() {
@@ -7511,7 +7541,15 @@ fn remote_success_installs_the_forwarded_attachment_at_the_measured_grid() {
     assert!(app.connection_geometry.first_frame_deadline > opened_at);
     assert!(!attachment.attach(), "the window already attached");
     // Releasing the attachment detaches before the forward goes away, leaving nothing behind.
-    app.finish_remote(&attachment, Some(worker));
+    // The stub forward alone holds the far end of the attachment, so writing ClientExited
+    // succeeds only while it runs: written after the forward is killed, the detach fails with
+    // a broken pipe and logs an error on this thread.
+    let errors = errors_logged_during(|| app.finish_remote(&attachment, Some(worker)));
+    assert_eq!(
+        errors,
+        Vec::<String>::new(),
+        "the detach missed the forward"
+    );
     assert!(app.sender.is_none() && app.prepared.is_none());
     assert!(fixture.reaped(), "the forward outlived its attachment");
     assert!(!fixture.socket().exists());

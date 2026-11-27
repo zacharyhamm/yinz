@@ -199,6 +199,17 @@ exec {shim} "$@""#,
             self.dir.path().canonicalize().unwrap()
         }
 
+        /// The spawned binary's `YINZ_SOCKET_DIR`.
+        fn sockets(&self) -> PathBuf {
+            self.root().join("sockets")
+        }
+
+        /// Where the spawned binary opens its forwards' sockets: `client_socket` puts them
+        /// beside its contract socket directory, `<YINZ_SOCKET_DIR>/cv1`.
+        fn tunnels(&self) -> PathBuf {
+            self.sockets().join("client")
+        }
+
         fn path_env(&self) -> String {
             format!(
                 "{}:{}:{}",
@@ -227,7 +238,7 @@ exec {shim} "$@""#,
                 .env("XDG_CONFIG_HOME", root.join("home/.config"))
                 .env("XDG_DATA_HOME", root.join("home/.local/share"))
                 .env("XDG_CACHE_HOME", root.join("home/.cache"))
-                .env("YINZ_SOCKET_DIR", root.join("sockets"))
+                .env("YINZ_SOCKET_DIR", self.sockets())
                 .arg("--config")
                 .arg(root.join("config/config.kdl"))
                 .arg("--config-dir")
@@ -275,10 +286,33 @@ exec {shim} "$@""#,
                 .collect()
         }
 
+        /// Sockets left in the tunnel directory. A run that started a forward made the
+        /// directory, so it may be missing only while no forward has started.
         fn client_sockets(&self) -> Vec<PathBuf> {
-            std::fs::read_dir(self.root().join("client"))
-                .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
-                .unwrap_or_default()
+            match std::fs::read_dir(self.tunnels()) {
+                Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let forwards = self.forwards();
+                    assert!(
+                        forwards.is_empty(),
+                        "forwards {forwards:?} started without the tunnel directory {}",
+                        self.tunnels().display()
+                    );
+                    vec![]
+                },
+                Err(error) => panic!("read {}: {error}", self.tunnels().display()),
+            }
+        }
+
+        /// While attached, the one live forward's socket is in the tunnel directory, so
+        /// `released` checks the directory the binary uses.
+        fn forwarding(&self) {
+            let sockets = self.client_sockets();
+            assert_eq!(
+                sockets.len(),
+                1,
+                "tunnel sockets while attached: {sockets:?}"
+            );
         }
 
         /// Every forward any run started is gone, with no socket left behind.
@@ -446,8 +480,8 @@ exec {shim} "$@""#,
         }
     }
 
-    /// A text marker. Images need the cell size a window reports, so the window harness in
-    /// `input_over_the_prepared_forward` checks them; a headless capture has none.
+    /// A text marker. Images need the cell size a window reports, so the spawned window in
+    /// `graphical_resize_and_exit` checks them; a headless capture has none.
     const TEXT: &str = "printf 'TEXT-%s\\n' READY\n";
 
     #[test]
@@ -479,6 +513,7 @@ exec {shim} "$@""#,
             "the first repaint",
             |r| r.painted(),
         );
+        local.forwarding();
         far.type_into(&name, &format!("sh {text}\n"));
         watch(
             &mut child,
@@ -538,8 +573,24 @@ exec {shim} "$@""#,
     }
 
     /// The remote pane reports its size on every resize. Over the forward, its report matches
-    /// the grid the window recorded.
-    const SIZES: &str = "trap 'printf \"SIZE-%s\\n\" \"$(stty size | tr \" \" x)\"' WINCH\nprintf 'SIZE-%s\\n' \"$(stty size | tr ' ' x)\"\nwhile :; do sleep 1; done\n";
+    /// the grid the window recorded. Once the gate file named by its argument exists and the
+    /// window has reported its cell size, it draws a Kitty and a Sixel image.
+    const SIZES: &str = r#"import fcntl, os, signal, struct, sys, termios, time
+def winsize():
+    return struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8)))
+def size(*_):
+    rows, cols, _, _ = winsize()
+    os.write(1, f"SIZE-{rows}x{cols}\n".encode())
+signal.signal(signal.SIGWINCH, size)
+size()
+while not os.path.exists(sys.argv[1]) or 0 in winsize()[2:]:
+    time.sleep(0.05)
+os.write(1, b"\033_Ga=T,f=32,s=1,v=1,i=7;/////w==\033\\\n")
+os.write(1, b'\033P0;1;0q"1;1;8;6#0;2;100;0;0!8~\033\\\n')
+os.write(1, b"IMAGES-DONE\n")
+while True:
+    time.sleep(1)
+"#;
 
     #[test]
     #[ignore = "requires the Docker SSH fixture and a graphical desktop"]
@@ -548,8 +599,9 @@ exec {shim} "$@""#,
         let far = Far::new();
         let local = Local::new();
         let name = unique("ynt-resize");
-        let sizes = far.upload("sizes.sh", SIZES);
-        far.create(&name, "sh", &[&sizes]);
+        let sizes = far.upload("sizes.py", SIZES);
+        let gate = format!("{}/draw", far.root);
+        far.create(&name, "python3", &[&sizes, &gate]);
         let capture = local.root().join("resize.frames");
         let (mut command, stderr) = local.terminal(
             Mode::Pass,
@@ -582,6 +634,22 @@ exec {shim} "$@""#,
             (rows, cols),
             (9, 37),
             "the window kept its seed grid; this case needs a window manager that resizes it"
+        );
+        // Images through the public command: the window reports its cell size over the
+        // forward, the session composes both images, and the recording receives them.
+        assert_eq!(far.upload("draw", ""), gate);
+        watch(
+            &mut child,
+            &capture,
+            &mut replay,
+            "a Kitty and a Sixel image",
+            |r| {
+                r.shows("IMAGES-DONE")
+                    && r.state.as_ref().is_some_and(|state| {
+                        state.graphics().placements().next().is_some()
+                            && state.sixels().chunks().next().is_some()
+                    })
+            },
         );
         local.run(
             &["--session", &name, "--remote", HOST, "action", "detach"],
@@ -788,6 +856,7 @@ while True:
             "the far-side marker",
             |r| r.shows(&marker),
         );
+        local.forwarding();
         kill(Pid::from_raw(child.id() as i32), sig).unwrap();
         let status = wait_exit(&mut child, &format!("{label} to exit"));
         let stderr = std::fs::read_to_string(stderr).unwrap();
