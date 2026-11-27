@@ -442,11 +442,23 @@ pub enum PtyHosts {
     },
 }
 
+/// `yinz terminal --help` text for the global --remote: a native window never creates a
+/// session unasked and refuses local session options such as --session.
+const TERMINAL_REMOTE_HELP: &str = "Open the window on a session on this SSH host or ssh_config \
+     alias through OpenSSH. Attach to SESSION_NAME, create it there with --create, or without a \
+     name attach to the host's only running session. Configure the session on the remote host.";
+
 #[derive(Debug, Subcommand, Clone, Serialize, Deserialize)]
 pub enum Command {
     /// Open a native GPU terminal window.
     #[command(
-        after_help = "Examples:\n  yinz terminal --remote HOST NAME           Attach to session NAME on HOST over SSH\n  yinz terminal --remote HOST NAME --create  Create NAME on HOST if it does not exist\n  yinz terminal --remote HOST                Attach to HOST's only running session\n\nHOST is an ssh_config alias or user@host, reached with key or agent authentication."
+        after_help = "Examples:\n  yinz terminal --remote HOST NAME           Attach to session NAME on HOST over SSH\n  yinz terminal --remote HOST NAME --create  Create NAME on HOST if it does not exist\n  yinz terminal --remote HOST                Attach to HOST's only running session\n\nHOST is an ssh_config alias or user@host, reached with key or agent authentication.",
+        // The global --remote help describes `yinz --remote`; describe this command's use.
+        defer = |cmd| cmd.mut_args(|arg| if arg.get_id() == "remote" {
+            arg.help(TERMINAL_REMOTE_HELP).long_help(None)
+        } else {
+            arg
+        })
     )]
     Terminal(TerminalArgs),
     /// Install the latest stable GitHub release into the current installation.

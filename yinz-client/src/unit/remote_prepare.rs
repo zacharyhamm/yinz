@@ -35,8 +35,9 @@ fn rows(sessions: &[(&str, SessionListing)]) -> Vec<PickerRow> {
         .collect()
 }
 
-/// A stub `ssh` that logs each invocation, answers discovery from `sessions.json`, runs
-/// `bootstrap` for `remote-session`, and records then holds any `-L` forward.
+/// A stub `ssh` that logs each invocation, answers discovery from `sessions.json` unless a
+/// `discovery` script exits first, runs `bootstrap` for `remote-session`, and records then holds
+/// any `-L` forward.
 struct Stub {
     dir: tempfile::TempDir,
     env: EnvironmentVariables,
@@ -54,7 +55,7 @@ dir='{dir}'
 printf '%s\n' "$*" >> "$dir/calls"
 case "$*" in
   *" -L "*) echo $$ > "$dir/forward.pid"; exec sleep 1000 ;;
-  *"'yinz' 'remote-sessions' "*) cat "$dir/sessions.json"; exit 0 ;;
+  *"'yinz' 'remote-sessions' "*) [ -f "$dir/discovery" ] && . "$dir/discovery"; cat "$dir/sessions.json"; exit 0 ;;
   *"'yinz' 'remote-session' "*) {bootstrap} ;;
 esac
 exit 99"#,
@@ -341,6 +342,43 @@ fn a_category_without_the_remote_error_line_is_a_generic_bootstrap_failure() {
             .starts_with(&format!("SSH bootstrap on {HOST} failed")),
         "{error:#}"
     );
+}
+
+#[test]
+fn a_failed_discovery_keeps_ssh_diagnostics_and_the_suggested_action() {
+    for (script, status, diagnostic) in [
+        (
+            "echo 'user@host: Permission denied (publickey).' >&2; exit 255",
+            255,
+            "user@host: Permission denied (publickey).",
+        ),
+        (
+            "echo 'Host key verification failed.' >&2; exit 255",
+            255,
+            "Host key verification failed.",
+        ),
+        (
+            "echo 'bash: line 1: yinz: command not found' >&2; exit 127",
+            127,
+            "bash: line 1: yinz: command not found",
+        ),
+    ] {
+        let stub = Stub::new("exit 99");
+        std::fs::write(stub.root().join("discovery"), script).unwrap();
+        let idle = AtomicBool::new(false);
+        let error = stub
+            .prepare(RemoteTarget::Discover, later(), &idle)
+            .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            format!(
+                "SSH discovery on {HOST} failed (exit status: {status}). Check key/agent \
+                 authentication and that compatible Yinz is on the remote PATH: {diagnostic}"
+            ),
+        );
+        assert!(stub.bootstraps().is_empty(), "{:?}", stub.calls());
+        assert_eq!(stub.forward_pid(), None);
+    }
 }
 
 #[test]

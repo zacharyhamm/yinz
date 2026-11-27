@@ -790,19 +790,25 @@ while True:
             ),
         ] {
             local.validate_failing_wrapper(mode, expected[0]);
-            let (mut command, stderr) = local.terminal(
-                mode,
-                &["any-session", "--headless", "--duration-secs", "60"],
-                mode.as_str(),
-            );
-            let status = command.status().unwrap();
-            let stderr = std::fs::read_to_string(stderr).unwrap();
-            assert_eq!(status.code(), Some(1), "{stderr}");
-            for expected in expected {
-                assert!(stderr.contains(expected), "{stderr}");
+            // A SESSION fails in the bootstrap; without one, discovery fails first.
+            for (session, step) in [(Some("any-session"), "bootstrap"), (None, "discovery")] {
+                let mut args: Vec<&str> = session.into_iter().collect();
+                args.extend(["--headless", "--duration-secs", "60"]);
+                let label = format!("{}-{step}", mode.as_str());
+                let (mut command, stderr) = local.terminal(mode, &args, &label);
+                let status = command.status().unwrap();
+                let stderr = std::fs::read_to_string(stderr).unwrap();
+                assert_eq!(status.code(), Some(1), "{label}: {stderr}");
+                assert!(
+                    stderr.contains(&format!("SSH {step} on {HOST} failed")),
+                    "{label}: {stderr}"
+                );
+                for expected in &expected {
+                    assert!(stderr.contains(expected), "{label}: {stderr}");
+                }
+                assert!(local.forwards().is_empty(), "a failed {step} started a forward");
+                local.released();
             }
-            assert!(local.forwards().is_empty(), "a failed bootstrap started a forward");
-            local.released();
         }
     }
 

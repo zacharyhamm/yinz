@@ -91,6 +91,17 @@ pub fn check_versions(version: &str, contract: usize, bootstrap: usize) -> Resul
     Err(mismatch(&versions(version, contract, bootstrap)))
 }
 
+/// A failed SSH bootstrap or discovery that [`bootstrap_failure`] does not recognize. OpenSSH's
+/// own stderr (authentication, host key, a missing remote `yinz`) is kept with the suggested
+/// action, so every remote command reports these failures the same way.
+fn ssh_failure(what: &str, host: &str, output: &std::process::Output) -> anyhow::Error {
+    anyhow!(
+        "SSH {what} on {host} failed ({}). Check key/agent authentication and that compatible Yinz is on the remote PATH: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+}
+
 /// Explain a failed remote bootstrap or discovery from its stderr. A remote that rejects
 /// `--bootstrap-version` or the subcommand predates [`REMOTE_BOOTSTRAP_VERSION`]; one that
 /// rejects another flag is older but versioned; one that parsed it but disagrees says so.
@@ -490,7 +501,9 @@ fn bootstrap_until(
     {
         return Err(error);
     }
-    anyhow::ensure!(output.status.success(), "SSH bootstrap on {host} failed ({}). Check key/agent authentication and that compatible Yinz is on the remote PATH: {}", output.status, String::from_utf8_lossy(&output.stderr).trim());
+    if !output.status.success() {
+        return Err(ssh_failure("bootstrap", host, &output));
+    }
     let endpoint = parse_endpoint(&output.stdout, name)
         .map_err(|diagnostic| crate::remote_failure::BootstrapError {
             category: crate::remote_failure::BootstrapCategory::Configuration,
@@ -595,11 +608,9 @@ pub fn discover_until(
     {
         return Err(error);
     }
-    anyhow::ensure!(
-        output.status.success(),
-        "SSH discovery failed ({})",
-        output.status
-    );
+    if !output.status.success() {
+        return Err(ssh_failure("discovery", host, &output));
+    }
     parse_sessions(host, &output.stdout)
 }
 

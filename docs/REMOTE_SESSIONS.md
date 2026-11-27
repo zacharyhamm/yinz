@@ -34,7 +34,8 @@ reports the host's sessions and the command to run. `--create` requires a sessio
   host-key, bootstrap and compatibility failures in the startup error window until it is
   closed. From a terminal, or with `--headless` or `--duration-secs`, they go to stderr and
   the client log, and the command exits 1. Each keeps the message and suggested action that
-  `yinz attach --remote` gives.
+  `yinz attach --remote` gives, whether SSH fails while discovering sessions or while
+  bootstrapping a named one.
 - **Local overrides.** `--working-directory`, `--session`, `--data-dir`, `--server`, layouts
   and other local session options are refused before any SSH. Configure the session on the
   remote host.

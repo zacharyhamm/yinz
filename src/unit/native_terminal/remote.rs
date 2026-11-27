@@ -231,26 +231,31 @@ fn bounded_failure(fixture: &RemoteFixture, args: &[&str], label: &str, expected
 #[test]
 fn headless_failures_keep_their_messages() {
     let fixture = RemoteFixture::new();
-    fixture.set(Stub::Auth);
-    bounded_failure(
-        &fixture,
-        &["work"],
-        "auth",
-        &[
-            "Permission denied (publickey).",
-            "Check key/agent authentication",
-        ],
-    );
-    fixture.set(Stub::HostKey);
-    bounded_failure(
-        &fixture,
-        &["work"],
-        "hostkey",
-        &[
-            "Host key verification failed.",
-            "Verify loopback's host key by connecting once with `ssh loopback` in a terminal, then retry.",
-        ],
-    );
+    // With a SESSION the bootstrap fails; without one, discovery does. Both keep OpenSSH's text.
+    for (args, step) in [(&["work"][..], "bootstrap"), (&[][..], "discovery")] {
+        fixture.set(Stub::Auth);
+        bounded_failure(
+            &fixture,
+            args,
+            &format!("auth-{step}"),
+            &[
+                &format!("SSH {step} on loopback failed (exit status: 255)"),
+                "Check key/agent authentication",
+                "Permission denied (publickey).",
+            ],
+        );
+        fixture.set(Stub::HostKey);
+        bounded_failure(
+            &fixture,
+            args,
+            &format!("hostkey-{step}"),
+            &[
+                &format!("SSH {step} on loopback failed (exit status: 255)"),
+                "Host key verification failed.",
+                "Verify loopback's host key by connecting once with `ssh loopback` in a terminal, then retry.",
+            ],
+        );
+    }
     fixture.set(Stub::Compat);
     bounded_failure(
         &fixture,

@@ -130,7 +130,27 @@ fn native_terminal_help_shows_remote_attach_and_create() {
             !help.contains("Native windows open local sessions"),
             "{help}"
         );
+        // The global --remote text describes `yinz --remote`, which this command contradicts.
+        // Clap wraps help to the terminal width; compare the words.
+        let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("Open the window on a session on this SSH host or ssh_config alias"),
+            "{help}"
+        );
+        assert!(
+            words.contains("without a name attach to the host's only running session"),
+            "{help}"
+        );
+        for global in ["Without a subcommand", "--session", "start a new session"] {
+            assert!(!words.contains(global), "{global}: {help}");
+        }
     }
+    // Other commands keep the global --remote text.
+    let help = try_parse_cli(["yinz", "attach", "--help"])
+        .unwrap_err()
+        .to_string();
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words.contains("Without a subcommand"), "{help}");
     // --remote is global, so it parses before and after `terminal`.
     for (args, session, create) in [
         (
