@@ -54,6 +54,19 @@ fn refused(reply: Reply, expected: &str) {
     );
 }
 
+fn assert_prepare_busy(reply: Reply, operation: &str) {
+    let error = reply.expect_err("rollback should refuse while preparation holds the lock");
+    assert!(
+        error.contains(operation)
+            && error.contains("is busy")
+            && error.contains("Wait for preparation to finish")
+            && error.contains("yinz update --recover --session SESSION")
+            && error.contains("--data-dir")
+            && error.contains("YINZ_SOCKET_DIR"),
+        "{error}"
+    );
+}
+
 #[test]
 fn participant_recovery_order_legacy_lock_alias_and_receipt_write_retry() {
     use sha2::{Digest, Sha256};
@@ -77,14 +90,7 @@ fn participant_recovery_order_legacy_lock_alias_and_receipt_write_retry() {
     let legacy = File::create(&lock_path).unwrap();
     legacy.try_lock().unwrap();
     for flag in [true, false] {
-        let error = invoke(&fixture, &alias, rollback(&op, flag)).unwrap_err();
-        assert!(
-            error.contains(&op)
-                && error.contains("Wait for preparation to finish")
-                && error.contains("yinz update --recover --session SESSION")
-                && error.contains("YINZ_SOCKET_DIR"),
-            "{error}"
-        );
+        assert_prepare_busy(invoke(&fixture, &alias, rollback(&op, flag)), &op);
         assert!(!pin.exists());
     }
     drop(legacy);
@@ -525,11 +531,7 @@ echo 'yinz {}'"#,
         "prepare did not reach its locked version probe"
     );
     let call = |request| invoke(&fixture, &fixture.binary, request);
-    let busy = call(rollback(&op, true)).unwrap_err();
-    assert!(
-        busy.contains(&op) && busy.contains("retry recovery"),
-        "{busy}"
-    );
+    assert_prepare_busy(call(rollback(&op, true)), &op);
     let pin = ParticipantReceipt::new(&fixture.binary, &fixture.data, &op)
         .unwrap()
         .path;
