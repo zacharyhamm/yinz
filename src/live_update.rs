@@ -55,29 +55,43 @@ pub(crate) fn recover_session(
     session: &str,
     data_dir: Option<&Path>,
 ) -> Result<()> {
-    yinz_client::remote_sessions::validate_name(session)?;
+    yinz_session::sessions::validate_session_name(session)
+        .map_err(|error| anyhow!("{}", error.escape_debug()))?;
     // A reboot can remove the socket directory while the session journal survives.
     yinz_runtime::shared::ensure_secure_dir(paths.socket_dir())
         .context("restore session update socket directory")?;
-    let store = journal::Store::open_active(
+    let mut store = journal::Store::open_active(
         &paths.socket_dir().join(session),
         data_dir.unwrap_or(paths.data_dir()),
     )?;
     let operation = store.journal.operation.clone();
-    if matches!(
-        store.journal.phase,
-        journal::Phase::Complete | journal::Phase::Failed
-    ) {
-        println!("Session {session} has no pending recovery for update {operation}.");
-    } else {
-        coordinator::run_store(paths, store)?;
-        println!("Finished recovery for session {session}, update {operation}.");
+    let session = session.escape_debug();
+    match store.journal.phase {
+        journal::Phase::Complete | journal::Phase::Failed => {
+            println!("Session {session} has no pending recovery for update {operation}.");
+        },
+        journal::Phase::Discover if store.journal.source.is_none() => {
+            // Discovery saves the source inventory before starting any update work.
+            // A different server may already own the original socket name.
+            let reason = format!("Update {operation} ended before recording the identity of session {session}. Start a new update in the intended session.");
+            store.journal.errors.push(reason.clone());
+            store.phase(journal::Phase::Failed)?;
+            bail!("{reason}");
+        },
+        _ => {
+            anyhow::ensure!(
+                store.journal.source.is_some(),
+                "update {operation} has no recorded source identity for session {session}"
+            );
+            coordinator::run_store(paths, store)?;
+            println!("Finished recovery for session {session}, update {operation}.");
+        },
     }
     Ok(())
 }
 
 pub(crate) const SESSION_RECOVERY_HINT: &str =
-    "To recover a pending session update, run `yinz update --recover --session SESSION` on the server host. Use the original session name and the original --data-dir if customized.";
+    "To recover a pending session update, run `yinz update --recover --session SESSION` on the server host. Use the original session name. If you customized --data-dir or YINZ_SOCKET_DIR, use the original values.";
 
 pub(crate) fn resume_client_update(
     paths: &yinz_runtime::RuntimePaths,

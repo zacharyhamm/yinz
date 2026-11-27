@@ -120,25 +120,29 @@ impl Drop for Peer {
 }
 
 pub(super) fn setup() -> (Session, Vec<i32>) {
-    setup_with_configuration("detachable_panes true\nload_plugins clear-defaults=true\n")
+    setup_with_data_dir(None)
 }
 
-fn setup_with_configuration(configuration: &str) -> (Session, Vec<i32>) {
-    setup_with_web(configuration, false)
-}
-fn setup_with_web(configuration: &str, web: bool) -> (Session, Vec<i32>) {
-    let session = Session::new();
-    yinz_steel_builtins::install(
-        &yinz_steel_builtins::asset_dir(),
-        &session.0.path().join("data/yinz"),
+fn setup_with_data_dir(custom_data_dir: Option<&str>) -> (Session, Vec<i32>) {
+    setup_with_options(
+        "detachable_panes true\nload_plugins clear-defaults=true\n",
+        false,
+        custom_data_dir,
     )
-    .unwrap();
+}
+fn setup_with_options(
+    configuration: &str,
+    web: bool,
+    custom_data_dir: Option<&str>,
+) -> (Session, Vec<i32>) {
+    let session = Session::new();
+    let data = session
+        .0
+        .path()
+        .join(custom_data_dir.unwrap_or("data/yinz"));
+    yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data).unwrap();
     let configuration = if web {
-        yinz_web::auth::password::write(
-            &session.0.path().join("data/yinz"),
-            &"migration password".to_owned().into(),
-        )
-        .unwrap();
+        yinz_web::auth::password::write(&data, &"migration password".to_owned().into()).unwrap();
         format!("{configuration}\nweb {{ enabled true; port 0; }}\n")
     } else {
         configuration.to_owned()
@@ -147,13 +151,18 @@ fn setup_with_web(configuration: &str, web: bool) -> (Session, Vec<i32>) {
     let script = session.0.path().join("terminal");
     yinz_test_support::write_warm_script(&script,"#!/bin/sh\n[ \"$1\" = run ] || exit 0\necho $$ > \"$2\"\nprintf '\\033[?2004hMIGRATION-CONTENT\\n'\nexec /bin/cat\n");
     let layout=format!("layout {{ tab name=\"one\" {{ pane command=\"{}\" {{ args \"run\" \"{}\"; }}; }}; tab name=\"two\" {{ pane command=\"{}\" {{ args \"run\" \"{}\"; }}; }}; }}",script.display(),session.0.path().join("pid1").display(),script.display(),session.0.path().join("pid2").display());
-    session.success(&[
+    let mut args = Vec::new();
+    if custom_data_dir.is_some() {
+        args.extend(["--data-dir", data.to_str().unwrap()]);
+    }
+    args.extend([
         "--layout-string",
         &layout,
         "attach",
         "--create-background",
         NAME,
     ]);
+    session.success(&args);
     session.wait_for_panes(false);
     let observed = yinz_test_support::Watched::new((
         [
@@ -441,8 +450,8 @@ fn migration(rollback: bool) {
     migration_with_web(rollback, false);
 }
 fn migration_with_web(rollback: bool, web: bool) {
-    let (session, pids) = setup_with_web(
-        "detachable_panes true\nplugins { project-store location=\"yinz:project-store\" { shared true; }; agent-service location=\"yinz:agent-service\" { shared true; }; }\nload_plugins clear-defaults=true { project-store; agent-service; }\n", web
+    let (session, pids) = setup_with_options(
+        "detachable_panes true\nplugins { project-store location=\"yinz:project-store\" { shared true; }; agent-service location=\"yinz:agent-service\" { shared true; }; }\nload_plugins clear-defaults=true { project-store; agent-service; }\n", web, None
     );
     let bindings = PersistentBindings::seed(&session);
     let operation = uuid::Uuid::new_v4().to_string();

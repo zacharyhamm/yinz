@@ -1,8 +1,12 @@
 use super::*;
 
-fn record_interrupted_update(session: &Session, source: &mut Peer, phase: &str) -> String {
+fn record_interrupted_update(
+    session: &Session,
+    source: &mut Peer,
+    data: &Path,
+    phase: &str,
+) -> String {
     let operation = uuid::Uuid::new_v4().to_string();
-    let data = session.0.path().join("data/yinz");
     let directory = data.join("updates").join(&operation);
     fs::create_dir_all(&directory).unwrap();
     let inventory = source
@@ -23,7 +27,7 @@ fn record_interrupted_update(session: &Session, source: &mut Peer, phase: &str) 
     )
     .unwrap();
     fs::write(
-        yinz_runtime::session_update::record(&data, &socket).unwrap(),
+        yinz_runtime::session_update::record(data, &socket).unwrap(),
         serde_json::to_vec(&operation).unwrap(),
     )
     .unwrap();
@@ -32,8 +36,8 @@ fn record_interrupted_update(session: &Session, source: &mut Peer, phase: &str) 
 
 #[test]
 fn external_recovery_reopens_input_before_installation_staging() {
-    let (session, pids) = setup();
-    let data = session.0.path().join("data/yinz");
+    let (session, pids) = setup_with_data_dir(Some("custom-data"));
+    let data = session.0.path().join("custom-data");
     let recover = [
         "--data-dir",
         data.to_str().unwrap(),
@@ -47,7 +51,13 @@ fn external_recovery_reopens_input_before_installation_staging() {
     assert!(String::from_utf8_lossy(&missing.stderr).contains("no recorded update"));
 
     let mut source = Peer::connect(&session.socket());
-    let operation = record_interrupted_update(&session, &mut source, "Prepare");
+    let default_data = session.0.path().join(if cfg!(target_os = "macos") {
+        "home/Library/Application Support/org.Yinz-Contributors.Yinz"
+    } else {
+        "data/yinz"
+    });
+    let other = record_interrupted_update(&session, &mut source, &default_data, "Complete");
+    let operation = record_interrupted_update(&session, &mut source, &data, "Prepare");
     source.prepare_update(&operation);
     drop(source); // The coordinator disappears with the source still gated.
     let write = [
@@ -60,6 +70,8 @@ fn external_recovery_reopens_input_before_installation_staging() {
     let gated = session.run(&write);
     assert!(!gated.status.success());
     assert!(String::from_utf8_lossy(&gated.stderr).contains("session is updating Yinz"));
+    let default = session.success(&["update", "--recover", "--session", NAME]);
+    assert!(String::from_utf8_lossy(&default.stdout).contains(&other));
     let result = session.success(&recover);
     assert!(String::from_utf8_lossy(&result.stdout).contains(&operation));
     let journal = yinz_runtime::session_update::read_active(&data, &session.socket())
@@ -68,6 +80,12 @@ fn external_recovery_reopens_input_before_installation_staging() {
     assert_eq!(journal["operation"], operation);
     assert_eq!(journal["phase"], "Failed");
     assert_eq!(journal["source_restored"], true);
+    let default_journal =
+        yinz_runtime::session_update::read_active(&default_data, &session.socket())
+            .unwrap()
+            .unwrap();
+    assert_eq!(default_journal["operation"], other);
+    assert_eq!(default_journal["phase"], "Complete");
     assert_alive(&pids);
     session.success(&write);
     assert_terminal_output(
@@ -81,8 +99,8 @@ fn external_recovery_reopens_input_before_installation_staging() {
 fn active_stable_update_rejects_prerelease_and_source_starts_even_during_launch() {
     let (session, pids) = setup();
     let mut source = Peer::connect(&session.socket());
-    let operation = record_interrupted_update(&session, &mut source, "Discover");
     let data = session.0.path().join("data/yinz");
+    let operation = record_interrupted_update(&session, &mut source, &data, "Discover");
     let record = yinz_runtime::session_update::record(&data, &session.socket()).unwrap();
     // Both fast paths must enforce the same choice: launch in progress and an
     // already running coordinator, as well as an idle interrupted operation.

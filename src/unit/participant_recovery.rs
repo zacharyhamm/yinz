@@ -81,7 +81,8 @@ fn participant_recovery_order_legacy_lock_alias_and_receipt_write_retry() {
         assert!(
             error.contains(&op)
                 && error.contains("Wait for preparation to finish")
-                && error.contains("yinz update --recover --session SESSION"),
+                && error.contains("yinz update --recover --session SESSION")
+                && error.contains("YINZ_SOCKET_DIR"),
             "{error}"
         );
         assert!(!pin.exists());
@@ -93,7 +94,8 @@ fn participant_recovery_order_legacy_lock_alias_and_receipt_write_retry() {
         "{output}"
     );
     assert!(
-        output.contains("yinz update --recover --session SESSION"),
+        output.contains("yinz update --recover --session SESSION")
+            && output.contains("YINZ_SOCKET_DIR"),
         "{output}"
     );
     assert!(!pin.exists());

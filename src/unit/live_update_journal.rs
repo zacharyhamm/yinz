@@ -198,6 +198,45 @@ fn retry_before_inventory_rejects_a_different_source_mode() {
 }
 
 #[test]
+fn named_recovery_retires_unidentified_discovery_without_contacting_the_socket_owner() {
+    use std::os::unix::net::UnixListener;
+    use yinz_runtime::{PathInputs, RuntimePaths};
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap();
+    std::fs::create_dir_all(paths.socket_dir()).unwrap();
+    let name = "local\tsession";
+    let socket = paths.socket_dir().join(name);
+    let operation = uuid::Uuid::new_v4().to_string();
+    drop(Store::open(&socket, paths.data_dir(), &operation).unwrap());
+
+    // A different process has taken the name since the coordinator stopped.
+    let owner = UnixListener::bind(&socket).unwrap();
+    owner.set_nonblocking(true).unwrap();
+    let error = super::super::recover_session(&paths, name, None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&operation), "{error}");
+    assert!(error.contains(r"local\tsession"), "{error:?}");
+    assert!(!error.contains('\t'));
+    assert!(error.contains("Start a new update"), "{error}");
+    let store = Store::open_active(&socket, paths.data_dir()).unwrap();
+    assert_eq!(store.journal.phase, Phase::Failed);
+    assert_eq!(store.journal.errors.last(), Some(&error));
+    assert!(store.journal.source.is_none());
+    drop(store);
+    super::super::recover_session(&paths, name, None).unwrap();
+    assert_eq!(
+        owner.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let fresh = uuid::Uuid::new_v4().to_string();
+    let store = Store::open_with_source(&socket, paths.data_dir(), &fresh, false).unwrap();
+    assert_eq!(store.journal.operation, fresh);
+    assert_eq!(store.journal.phase, Phase::Discover);
+}
+
+#[test]
 fn old_journals_default_to_stable_and_reject_prerelease_starts() {
     use yinz_types::session_update::ReleaseChannel;
     let root = tempfile::tempdir().unwrap();
