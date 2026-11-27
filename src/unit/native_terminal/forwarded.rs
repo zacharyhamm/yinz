@@ -642,6 +642,21 @@ fn scripted_forward(record: &Path) -> (JoinHandle<anyhow::Result<()>>, UnixStrea
     (consumer, far, offer)
 }
 
+/// Writes a packet that follows one the consumer may already have refused. A refusing
+/// consumer closes the forward, possibly before this write, so a closed peer is expected
+/// here; `refused` still checks that nothing was acknowledged.
+fn write_after_refusal(stream: &mut UnixStream, bytes: &[u8]) {
+    if let Err(error) = try_write_packet(stream, bytes) {
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ),
+            "writing after a refusable packet: {error}"
+        );
+    }
+}
+
 /// The consumer's error, after it closed the forward without acknowledging any frame.
 fn refused(consumer: JoinHandle<anyhow::Result<()>>, mut far: UnixStream) -> String {
     let error = consumer.join().unwrap().unwrap_err();
@@ -702,7 +717,9 @@ fn forwarded_portable_negotiation_refuses_hostile_frames() {
             claimed,
         ))),
     );
-    write_packet(
+    // The consumer refuses the agreement itself and may close the forward before the
+    // frame arrives.
+    write_after_refusal(
         &mut far,
         &tagged(Server::RenderFrame {
             frame: frame.clone(),
