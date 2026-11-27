@@ -224,7 +224,7 @@ fn try_write_packet(stream: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()
 /// thread per direction, decoding and checking each one on the way.
 struct Relay {
     log: Watched<Log>,
-    paused: Watched<bool>,
+    gate: Watched<Gate>,
     /// The consumer's side, shared with the downstream pump so injected packets stay whole.
     client: Arc<Mutex<UnixStream>>,
     pumps: Vec<JoinHandle<()>>,
@@ -233,7 +233,7 @@ struct Relay {
 impl Relay {
     fn start(client: UnixStream, upstream: UnixStream) -> Self {
         let log = Watched::new(Log::default());
-        let paused = Watched::new(false);
+        let gate = Watched::new(Gate::default());
         let streams = |stream: &UnixStream| {
             // Pumps block until a peer closes; writes stay bounded.
             stream.set_read_timeout(None).unwrap();
@@ -258,20 +258,18 @@ impl Relay {
             })
         };
         let down = {
-            let (log, paused, client_writer) = (log.clone(), paused.clone(), client_writer.clone());
+            let (log, gate, client_writer) = (log.clone(), gate.clone(), client_writer.clone());
             std::thread::spawn(move || {
                 let mut state = None;
-                loop {
-                    paused.wait_until("the relay to resume", BUDGET * 4, |paused| {
-                        (!paused).then_some(())
-                    });
-                    let Some(packet) = try_read_packet(&mut upstream_reader) else {
-                        break;
-                    };
+                while let Some(packet) = try_read_packet(&mut upstream_reader) {
+                    // Gate after the read: a pause that lands while this pump is blocked in
+                    // the read still holds the packet it returns.
+                    Gate::admit(&gate);
                     // Record before forwarding, so an ack never precedes its frame here.
-                    if !record(&log, |log| log.down(&packet, &mut state))
-                        || try_write_packet(&mut client_writer.lock().unwrap(), &packet).is_err()
-                    {
+                    let forwarded = record(&log, |log| log.down(&packet, &mut state))
+                        && try_write_packet(&mut client_writer.lock().unwrap(), &packet).is_ok();
+                    gate.lock().forwarding = false;
+                    if !forwarded {
                         break;
                     }
                 }
@@ -281,7 +279,7 @@ impl Relay {
         };
         Self {
             log,
-            paused,
+            gate,
             client: client_writer,
             pumps: vec![up, down],
         }
@@ -323,8 +321,16 @@ impl Relay {
         try_write_packet(&mut self.client.lock().unwrap(), &exit.encode_to_vec()).unwrap();
     }
 
+    /// Pausing returns once no packet is being recorded or forwarded; every packet read
+    /// after that is held, unrecorded and unforwarded, until the relay resumes.
     fn pause(&self, paused: bool) {
-        *self.paused.lock() = paused;
+        self.gate.lock().paused = paused;
+        if paused {
+            self.gate
+                .wait_until("the relay to hold its next packet", BUDGET, |gate| {
+                    (!gate.forwarding).then_some(())
+                });
+        }
     }
 
     /// Wait for both directions to close, then return the final log.
@@ -337,6 +343,31 @@ impl Relay {
             panic!("relay invariant failed: {error}\n{}", log.describe());
         }
         log
+    }
+}
+
+/// The downstream pump's pause gate. Both fields change under one lock, so a pause either
+/// precedes the pump's claim on a packet or waits for that packet to finish forwarding.
+#[derive(Default)]
+struct Gate {
+    paused: bool,
+    /// The pump has claimed a packet and is recording or forwarding it.
+    forwarding: bool,
+}
+
+impl Gate {
+    /// Wait while the relay is paused, then claim the gate for one packet.
+    fn admit(gate: &Watched<Self>) {
+        loop {
+            gate.wait_until("the relay to resume", BUDGET * 4, |gate| {
+                (!gate.paused).then_some(())
+            });
+            let mut claim = gate.lock();
+            if !claim.paused {
+                claim.forwarding = true;
+                return;
+            }
+        }
     }
 }
 
@@ -1451,8 +1482,11 @@ fn forwarded_clients_keep_geometry_acks_and_media_apart_while_one_stalls() {
     assert_eq!(pane(&b), (ax + 20, ay + 10), "the larger view is centered");
 
     b.pause(true);
-    let stalled = b.log.lock().highest_frame;
-    let acked = b.log.lock().last_ack;
+    // A frame forwarded just before the pause may still be awaiting its ack; once caught
+    // up, nothing more reaches B until it resumes.
+    let (stalled, acked) = b.wait("the paused consumer to ack what it was sent", |log| {
+        log.caught_up().then_some((log.highest_frame, log.last_ack))
+    });
     let images = |log: &Log| {
         let view = log.view();
         view.has_image(1, 256, 256)
