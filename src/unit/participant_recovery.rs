@@ -81,9 +81,7 @@ fn participant_recovery_order_legacy_lock_alias_and_receipt_write_retry() {
         assert!(
             error.contains(&op)
                 && error.contains("Wait for preparation to finish")
-                && error.contains(
-                    "repeat the original Update Yinz action in the same session and channel"
-                ),
+                && error.contains("yinz update --recover --session SESSION"),
             "{error}"
         );
         assert!(!pin.exists());
@@ -95,7 +93,7 @@ fn participant_recovery_order_legacy_lock_alias_and_receipt_write_retry() {
         "{output}"
     );
     assert!(
-        output.contains("repeat the original Update Yinz action in the same session and channel"),
+        output.contains("yinz update --recover --session SESSION"),
         "{output}"
     );
     assert!(!pin.exists());
@@ -159,7 +157,7 @@ fn participant_recovery_order_cli_reports_retained_receipt_after_busy_rollback()
         "{output}"
     );
     assert!(
-        output.contains("Sessions palette and repeat the original Update Yinz action in the same session and channel"),
+        output.contains("yinz update --recover --session SESSION"),
         "{output}"
     );
     assert!(!receipt.path.exists());

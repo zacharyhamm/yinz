@@ -418,9 +418,7 @@ pub(crate) fn recover(paths: &yinz_runtime::RuntimePaths, data_dir: Option<&Path
             println!("Recovered installation update {operation}.");
         },
     }
-    println!(
-        "If a session update is pending, open the Sessions palette and repeat the original Update Yinz action in the same session and channel."
-    );
+    println!("{}", crate::live_update::SESSION_RECOVERY_HINT);
     Ok(())
 }
 

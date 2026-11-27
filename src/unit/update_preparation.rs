@@ -363,13 +363,21 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
     enum ClientState {
         Absent,
         OtherInstallation,
+        DisconnectedDuringInventory(&'static str),
         InventoryBusy,
         RollbackBusy,
     }
     use ClientState::*;
     const INVENTORY_BUSY: &str = "another client update request is still running";
     const ROLLBACK_BUSY: &str = "participant is busy preparing";
-    for state in [Absent, OtherInstallation, InventoryBusy, RollbackBusy] {
+    for state in [
+        Absent,
+        OtherInstallation,
+        DisconnectedDuringInventory(yinz_types::update_client::DISCONNECTED_CLIENT),
+        DisconnectedDuringInventory("update participant has disconnected"),
+        InventoryBusy,
+        RollbackBusy,
+    ] {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("session");
         let op = uuid::Uuid::new_v4().to_string();
@@ -409,7 +417,7 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
         }
         let server = Server::with_clients(socket.clone(), source, false, move |client, request| {
             if client != live_client {
-                return Err("Update client disconnected".into());
+                return Err(yinz_types::update_client::DISCONNECTED_CLIENT.into());
             }
             match request {
                 ClientRequest::Participant(ParticipantRequest::Inventory)
@@ -417,9 +425,12 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
                 {
                     Err(INVENTORY_BUSY.into())
                 },
-                ClientRequest::Participant(ParticipantRequest::Inventory) => Ok(
-                    ClientReply::Participant(serde_json::to_value(&installation).unwrap()),
-                ),
+                ClientRequest::Participant(ParticipantRequest::Inventory) => match state {
+                    DisconnectedDuringInventory(reason) => Err(reason.into()),
+                    _ => Ok(ClientReply::Participant(
+                        serde_json::to_value(&installation).unwrap(),
+                    )),
+                },
                 ClientRequest::Participant(ParticipantRequest::Rollback { .. })
                     if matches!(state, RollbackBusy) =>
                 {
@@ -449,12 +460,26 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
                 );
                 assert!(!error.contains("no reachable client"), "{error}");
             },
+            DisconnectedDuringInventory(reason) => {
+                assert!(
+                    error.contains(&format!("client {live_client}: {reason}")),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("Reconnect its client and retry recovery"),
+                    "{error}"
+                );
+                assert!(!error.contains("wait for it to finish"), "{error}");
+            },
             RollbackBusy => assert!(error.contains(ROLLBACK_BUSY), "{error}"),
             Absent | OtherInstallation => assert!(error.contains("no reachable client"), "{error}"),
         }
         assert_eq!(
             error.to_lowercase().contains("reconnect"),
-            matches!(state, Absent | OtherInstallation),
+            matches!(
+                state,
+                Absent | OtherInstallation | DisconnectedDuringInventory(_)
+            ),
             "{error}"
         );
         assert!(!error.contains("is disconnected"), "{error}");

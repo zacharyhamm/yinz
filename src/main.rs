@@ -236,7 +236,10 @@ fn main() {
     }) = &opts.command
     {
         let result = if *recover {
-            update::recover(paths, opts.data_dir.as_deref())
+            match session {
+                Some(name) => live_update::recover_session(paths, name, opts.data_dir.as_deref()),
+                None => update::recover(paths, opts.data_dir.as_deref()),
+            }
         } else {
             match (resume_client, client, session) {
                 (Some(original), Some(current), Some(session)) => {

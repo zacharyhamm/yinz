@@ -37,7 +37,7 @@ pub(crate) fn route_client_request(
         .requests
         .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(30));
     let refusal = match state.read() {
-        Ok(state) if !state.is_interactive(&client) => Some("Update client disconnected"),
+        Ok(state) if !state.is_interactive(&client) => Some(update_client::DISCONNECTED_CLIENT),
         Ok(state)
             if !state
                 .update_client_assets
@@ -345,7 +345,7 @@ fn dispatch(
             let client = senders
                 .session
                 .resolve_client(*client)
-                .context("update participant has disconnected")?;
+                .context(update_client::DISCONNECTED_CLIENT)?;
             let (reply, receive) = mpsc::channel();
             senders
                 .send_to_server(ServerInstruction::UpdateRequest {

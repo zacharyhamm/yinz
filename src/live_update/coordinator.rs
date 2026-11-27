@@ -256,7 +256,7 @@ pub fn run_with_channel(
     )
 }
 
-fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) -> Result<()> {
+pub(super) fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) -> Result<()> {
     if matches!(store.journal.phase, Phase::Complete | Phase::Failed) {
         return Ok(());
     }
@@ -1305,6 +1305,20 @@ fn rollback_participant(
                 }
             },
             Ok(_) => {},
+            // Older servers used a second diagnostic when the attachment was
+            // already gone at ID resolution, before routing the request.
+            Err(error)
+                if matches!(
+                    error.to_string().as_str(),
+                    yinz_types::update_client::DISCONNECTED_CLIENT
+                        | "update participant has disconnected"
+                ) =>
+            {
+                rollback_errors.push(format!(
+                    "client {}: {error:#}. Reconnect its client and retry recovery",
+                    client.id
+                ));
+            },
             Err(error) => inventory_errors.push(format!("client {}: {error:#}", client.id)),
         }
     }

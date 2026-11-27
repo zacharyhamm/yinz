@@ -50,6 +50,35 @@ pub(crate) fn recover_operation(
     coordinator::run(paths, &journal.source_socket, data_dir, operation)
 }
 
+pub(crate) fn recover_session(
+    paths: &yinz_runtime::RuntimePaths,
+    session: &str,
+    data_dir: Option<&Path>,
+) -> Result<()> {
+    yinz_client::remote_sessions::validate_name(session)?;
+    // A reboot can remove the socket directory while the session journal survives.
+    yinz_runtime::shared::ensure_secure_dir(paths.socket_dir())
+        .context("restore session update socket directory")?;
+    let store = journal::Store::open_active(
+        &paths.socket_dir().join(session),
+        data_dir.unwrap_or(paths.data_dir()),
+    )?;
+    let operation = store.journal.operation.clone();
+    if matches!(
+        store.journal.phase,
+        journal::Phase::Complete | journal::Phase::Failed
+    ) {
+        println!("Session {session} has no pending recovery for update {operation}.");
+    } else {
+        coordinator::run_store(paths, store)?;
+        println!("Finished recovery for session {session}, update {operation}.");
+    }
+    Ok(())
+}
+
+pub(crate) const SESSION_RECOVERY_HINT: &str =
+    "To recover a pending session update, run `yinz update --recover --session SESSION` on the server host. Use the original session name and the original --data-dir if customized.";
+
 pub(crate) fn resume_client_update(
     paths: &yinz_runtime::RuntimePaths,
     session: &str,
@@ -256,8 +285,7 @@ impl ParticipantReceipt {
             Ok(()) => {},
             Err(std::fs::TryLockError::WouldBlock) => bail!(
                 "Participant for operation {operation} is busy. Wait for preparation to finish. \
-                 To retry recovery, open the Sessions palette and repeat the original Update Yinz action \
-                 in the same session and channel."
+                 {SESSION_RECOVERY_HINT}"
             ),
             Err(std::fs::TryLockError::Error(error)) => {
                 return Err(error).context("lock participant receipt");

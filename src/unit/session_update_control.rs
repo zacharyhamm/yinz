@@ -31,6 +31,53 @@ fn record_interrupted_update(session: &Session, source: &mut Peer, phase: &str) 
 }
 
 #[test]
+fn external_recovery_reopens_input_before_installation_staging() {
+    let (session, pids) = setup();
+    let data = session.0.path().join("data/yinz");
+    let recover = [
+        "--data-dir",
+        data.to_str().unwrap(),
+        "update",
+        "--recover",
+        "--session",
+        NAME,
+    ];
+    let missing = session.run(&recover);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no recorded update"));
+
+    let mut source = Peer::connect(&session.socket());
+    let operation = record_interrupted_update(&session, &mut source, "Prepare");
+    source.prepare_update(&operation);
+    drop(source); // The coordinator disappears with the source still gated.
+    let write = [
+        "action",
+        "write-chars",
+        "--pane-id",
+        "terminal_0",
+        "input-after-recovery\n",
+    ];
+    let gated = session.run(&write);
+    assert!(!gated.status.success());
+    assert!(String::from_utf8_lossy(&gated.stderr).contains("session is updating Yinz"));
+    let result = session.success(&recover);
+    assert!(String::from_utf8_lossy(&result.stdout).contains(&operation));
+    let journal = yinz_runtime::session_update::read_active(&data, &session.socket())
+        .unwrap()
+        .unwrap();
+    assert_eq!(journal["operation"], operation);
+    assert_eq!(journal["phase"], "Failed");
+    assert_eq!(journal["source_restored"], true);
+    assert_alive(&pids);
+    session.success(&write);
+    assert_terminal_output(
+        &session,
+        yinz_types::pane_id::PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(0)),
+        "input-after-recovery",
+    );
+}
+
+#[test]
 fn active_stable_update_rejects_prerelease_and_source_starts_even_during_launch() {
     let (session, pids) = setup();
     let mut source = Peer::connect(&session.socket());

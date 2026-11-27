@@ -191,8 +191,10 @@ names the installation update. If it was already committed or rolled back, the
 command reports whether it removed staging directories or released the installation claim.
 A pending session update can have a different operation ID or have no installation
 journal yet. If a participant reports that it is busy, wait for preparation to
-finish. To resume a pending session update, open the Sessions palette in the
-original session and repeat the same **Update Yinz** action with the original channel.
+finish. From a shell on the server host, run `yinz update --recover --session SESSION`
+with the original session name. For a custom data directory, run
+`yinz --data-dir /path/to/data update --recover --session SESSION`. The command
+uses the session’s recorded operation and release channel, even while input is paused.
 
 Failures before session handoff restore the previous installation. After handoff,
 recovery finishes the committed update to preserve work entered in the new session.

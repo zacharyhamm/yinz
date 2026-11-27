@@ -468,18 +468,18 @@ pub enum Command {
         #[clap(long, conflicts_with_all = ["recover", "resume_client", "client", "session"])]
         #[serde(default)]
         prerelease: bool,
-        /// Recover an interrupted installation without downloading another release.
-        #[clap(long, conflicts_with_all = ["prerelease", "resume_client", "client", "session"])]
+        /// Recover this installation, or resume the recorded update for --session on its server host.
+        #[clap(long, group = "update_recovery", conflicts_with_all = ["prerelease", "resume_client", "client"])]
         #[serde(default)]
         recover: bool,
         /// Retry replacement of this original client in an interrupted session update.
-        #[clap(long, requires_all = ["client", "session"], value_parser = clap::value_parser!(u32).range(1..))]
+        #[clap(long, group = "update_recovery", requires_all = ["client", "session"], value_parser = clap::value_parser!(u32).range(1..))]
         resume_client: Option<u32>,
         /// Current attached client to replace, from `yinz action list-clients`.
         #[clap(long, requires_all = ["resume_client", "session"], value_parser = clap::value_parser!(u32).range(1..))]
         client: Option<u32>,
         /// Session whose update is being recovered; run this on its server host.
-        #[clap(long, requires_all = ["resume_client", "client"])]
+        #[clap(long, requires = "update_recovery")]
         session: Option<String>,
     },
     /// Internal versioned remote CLI administration.

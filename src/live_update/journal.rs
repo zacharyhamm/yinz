@@ -96,7 +96,11 @@ pub struct Store {
 impl Store {
     pub fn open(socket: &Path, data_dir: &Path, operation: &str) -> Result<Self> {
         // Recovery addresses a recorded operation, without requesting a mode.
-        Self::open_inner(socket, data_dir, operation, None)
+        Self::open_inner(socket, data_dir, Some(operation), None)
+    }
+
+    pub fn open_active(socket: &Path, data_dir: &Path) -> Result<Self> {
+        Self::open_inner(socket, data_dir, None, None)
     }
 
     #[cfg(test)]
@@ -122,17 +126,24 @@ impl Store {
         source_build: bool,
         channel: yinz_types::session_update::ReleaseChannel,
     ) -> Result<Self> {
-        Self::open_inner(socket, data_dir, operation, Some((source_build, channel)))
+        Self::open_inner(
+            socket,
+            data_dir,
+            Some(operation),
+            Some((source_build, channel)),
+        )
     }
 
     fn open_inner(
         socket: &Path,
         data_dir: &Path,
-        operation: &str,
+        operation: Option<&str>,
         requested: Option<(bool, yinz_types::session_update::ReleaseChannel)>,
     ) -> Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
-        uuid::Uuid::parse_str(operation).context("invalid update operation id")?;
+        if let Some(operation) = operation {
+            uuid::Uuid::parse_str(operation).context("invalid update operation id")?;
+        }
         let root = data_dir.join("updates");
         yinz_runtime::shared::ensure_secure_dir(&root)
             .context("secure update journal directory")?;
@@ -159,7 +170,7 @@ impl Store {
                 )
                 .context("decode previous update journal")?;
                 if matches!(old.phase, Phase::Complete | Phase::Failed) {
-                    operation.to_owned()
+                    operation.unwrap_or(&active).to_owned()
                 } else {
                     if let Some((source_build, channel)) = requested {
                         yinz_runtime::session_update::ensure_matching_mode(
@@ -172,7 +183,9 @@ impl Store {
                     active
                 }
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => operation.to_owned(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => operation
+                .context("this session has no recorded update to recover")?
+                .to_owned(),
             Err(e) => return Err(e).context("inspect active update operation"),
         };
         let directory = root.join(&actual_operation);
@@ -215,7 +228,7 @@ impl Store {
                 }
                 journal
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Journal {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && operation.is_some() => Journal {
                 format: 1,
                 channel,
                 source_build,

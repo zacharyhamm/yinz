@@ -297,6 +297,25 @@ fn restart_ready() -> [ClientRequest; 2] {
 }
 
 #[test]
+fn native_update_route_startup_failure_releases_pending_participant() {
+    let (helper, mut app, mut source) = Helper::new();
+    app.show_errors = true;
+    app.connection_geometry.received_frame = false;
+    helper.signal("hold");
+    source.start(&mut app, "job", prepare());
+    helper.wait("started");
+
+    app.fail_with(anyhow!("connection failed"), || {
+        panic!("error window closed")
+    });
+    assert!(app.startup_error.is_some());
+    assert!(app.updates.is_none());
+    assert_eq!(source.receive(), ClientToServerMsg::ClientExited);
+    helper.signal("release");
+    helper.wait("finished");
+}
+
+#[test]
 fn native_update_route_verbs_errors_and_connection_tokens() {
     let (helper, mut app, mut source) = Helper::new();
     let key = "a".repeat(256);
