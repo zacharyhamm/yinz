@@ -41,10 +41,10 @@ fn external_recovery_reopens_input_before_installation_staging() {
     let recover = [
         "--data-dir",
         data.to_str().unwrap(),
-        "update",
-        "--recover",
         "--session",
         NAME,
+        "update",
+        "--recover",
     ];
     let missing = session.run(&recover);
     assert!(!missing.status.success());
@@ -72,8 +72,39 @@ fn external_recovery_reopens_input_before_installation_staging() {
     assert!(String::from_utf8_lossy(&gated.stderr).contains("session is updating Yinz"));
     let default = session.success(&["update", "--recover", "--session", NAME]);
     assert!(String::from_utf8_lossy(&default.stdout).contains(&other));
+    assert!(String::from_utf8_lossy(&default.stdout).contains("already up to date"));
+    let conflict = session.run(&[
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--session",
+        "other",
+        "update",
+        "--recover",
+        "--session",
+        NAME,
+    ]);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("conflicting --session values"));
+    let pending = yinz_runtime::session_update::read_active(&data, &session.socket())
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending["phase"], "Prepare");
     let result = session.success(&recover);
-    assert!(String::from_utf8_lossy(&result.stdout).contains(&operation));
+    let output = String::from_utf8(result.stdout).unwrap();
+    assert!(output.contains(&operation));
+    assert!(output.contains("previous installation was restored"));
+    assert!(output.contains("Start a new update"));
+    let repeat = session.success(&[
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--session",
+        NAME,
+        "update",
+        "--recover",
+        "--session",
+        NAME,
+    ]);
+    assert_eq!(String::from_utf8(repeat.stdout).unwrap(), output);
     let journal = yinz_runtime::session_update::read_active(&data, &session.socket())
         .unwrap()
         .unwrap();
@@ -93,6 +124,49 @@ fn external_recovery_reopens_input_before_installation_staging() {
         yinz_types::pane_id::PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(0)),
         "input-after-recovery",
     );
+}
+
+#[test]
+fn named_recovery_reports_committed_handoff_on_completion_and_repeat() {
+    let (session, _) = setup();
+    let data = session.0.path().join("data/yinz");
+    let mut source = Peer::connect(&session.socket());
+    let operation = record_interrupted_update(&session, &mut source, &data, "Commit");
+    // Both recorded servers have exited. Recovery can finish the committed
+    // handoff even if a different server now owns the original socket.
+    let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+    let pid = child.id();
+    assert!(child.wait().unwrap().success());
+    let mut journal = yinz_runtime::session_update::read_active(&data, &session.socket())
+        .unwrap()
+        .unwrap();
+    journal["source"]["server_pid"] = pid.into();
+    journal["replacement_identity"] = serde_json::json!({
+        "server_pid":pid, "server_instance":"exited-replacement"
+    });
+    journal["handoff_committed"] = true.into();
+    fs::write(
+        data.join("updates").join(&operation).join("journal.json"),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let result = session.success(&[
+            "--data-dir",
+            data.to_str().unwrap(),
+            "update",
+            "--recover",
+            "--session",
+            NAME,
+        ]);
+        let output = String::from_utf8(result.stdout).unwrap();
+        assert!(output.contains(&operation));
+        assert!(output.contains("updated installation was kept"));
+        let journal = yinz_runtime::session_update::read_active(&data, &session.socket())
+            .unwrap()
+            .unwrap();
+        assert_eq!(journal["phase"], "Complete");
+    }
 }
 
 #[test]

@@ -239,7 +239,7 @@ pub fn run(
         store.journal.operation == operation,
         "another update now owns this session"
     );
-    run_store(paths, store)
+    run_store(paths, store).map(|_| ())
 }
 
 pub fn run_with_channel(
@@ -254,11 +254,12 @@ pub fn run_with_channel(
         paths,
         Store::open_with_channel(socket, data_dir, operation, source_build, channel)?,
     )
+    .map(|_| ())
 }
 
-pub(super) fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) -> Result<()> {
+pub(super) fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) -> Result<Journal> {
     if matches!(store.journal.phase, Phase::Complete | Phase::Failed) {
-        return Ok(());
+        return Ok(store.journal);
     }
     let mut source = None;
     let result = (|| {
@@ -326,7 +327,7 @@ pub(super) fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) ->
             );
         }
     }
-    result
+    result.map(|()| store.journal)
 }
 
 fn record_discovery_failure(store: &mut Store, error: &anyhow::Error) -> Result<()> {

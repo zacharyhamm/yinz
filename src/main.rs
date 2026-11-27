@@ -236,9 +236,14 @@ fn main() {
     }) = &opts.command
     {
         let result = if *recover {
-            match session {
-                Some(name) => live_update::recover_session(paths, name, opts.data_dir.as_deref()),
-                None => update::recover(paths, opts.data_dir.as_deref()),
+            match (opts.session.as_deref(), session.as_deref()) {
+                (Some(before), Some(after)) if before != after => Err(anyhow::anyhow!(
+                    "conflicting --session values {before:?} and {after:?}; specify one session to recover"
+                )),
+                (Some(name), _) | (_, Some(name)) => {
+                    live_update::recover_session(paths, name, opts.data_dir.as_deref())
+                },
+                (None, None) => update::recover(paths, opts.data_dir.as_deref()),
             }
         } else {
             match (resume_client, client, session) {

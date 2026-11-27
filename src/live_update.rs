@@ -64,12 +64,10 @@ pub(crate) fn recover_session(
         &paths.socket_dir().join(session),
         data_dir.unwrap_or(paths.data_dir()),
     )?;
-    let operation = store.journal.operation.clone();
+    let operation = &store.journal.operation;
     let session = session.escape_debug();
-    match store.journal.phase {
-        journal::Phase::Complete | journal::Phase::Failed => {
-            println!("Session {session} has no pending recovery for update {operation}.");
-        },
+    let journal = match store.journal.phase {
+        journal::Phase::Complete | journal::Phase::Failed => store.journal,
         journal::Phase::Discover if store.journal.source.is_none() => {
             // Discovery saves the source inventory before starting any update work.
             // A different server may already own the original socket name.
@@ -83,10 +81,17 @@ pub(crate) fn recover_session(
                 store.journal.source.is_some(),
                 "update {operation} has no recorded source identity for session {session}"
             );
-            coordinator::run_store(paths, store)?;
-            println!("Finished recovery for session {session}, update {operation}.");
+            coordinator::run_store(paths, store)?
         },
-    }
+    };
+    let outcome = match journal.phase {
+        journal::Phase::Complete if journal.handoff_committed => "The updated installation was kept.",
+        journal::Phase::Complete => "The installation was already up to date.",
+        journal::Phase::Failed if journal.source_restored => "The previous installation was restored. Start a new update in the intended session to try again.",
+        journal::Phase::Failed => "The update did not take effect. Start a new update in the intended session to try again.",
+        phase => bail!("Update {} for session {session} still requires recovery (phase {phase:?}).", journal.operation),
+    };
+    println!("Session {session}, update {}: {outcome}", journal.operation);
     Ok(())
 }
 
