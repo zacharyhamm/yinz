@@ -446,8 +446,7 @@ pub enum PtyHosts {
 pub enum Command {
     /// Open a native GPU terminal window.
     #[command(
-        after_help = "Native windows open local sessions. For an SSH session, use `yinz attach --remote HOST NAME` in your terminal.",
-        defer = |cmd| cmd.mut_args(|arg| if arg.get_id() == "remote" { arg.hide(true) } else { arg })
+        after_help = "Examples:\n  yinz terminal --remote HOST NAME           Attach to session NAME on HOST over SSH\n  yinz terminal --remote HOST NAME --create  Create NAME on HOST if it does not exist\n  yinz terminal --remote HOST                Attach to HOST's only running session\n\nHOST is an ssh_config alias or user@host, reached with key or agent authentication."
     )]
     Terminal(TerminalArgs),
     /// Install the latest stable GitHub release into the current installation.
@@ -2729,12 +2728,13 @@ mod tests;
 /// Native terminal options. The default command continues to use the current terminal.
 #[derive(Debug, Parser, Clone, Default, Serialize, Deserialize)]
 pub struct TerminalArgs {
-    /// Local session name; without one, attach to the only session or create a new one.
+    /// Session name, local or on the --remote host; without one, attach to the only running
+    /// session (locally, create one when none is running).
     pub session_name: Option<String>,
-    /// Create the named session if it does not exist.
+    /// Create the named session if it does not exist (on the --remote host with --remote).
     #[clap(short, long)]
     pub create: bool,
-    /// Start a new session in this directory.
+    /// Start a new local session in this directory (not with --remote).
     #[clap(long)]
     pub working_directory: Option<std::path::PathBuf>,
     /// Open windowed, maximized, fullscreen, or using the remembered size.

@@ -4,6 +4,8 @@ mod agent_hooks;
 mod agent_report;
 mod commands;
 mod live_update;
+#[cfg(feature = "native-terminal")]
+mod native_remote;
 mod portable_skills;
 mod recovery;
 mod remote_commands;
@@ -387,6 +389,11 @@ fn main() {
     let logger_started = std::time::Instant::now();
     configure_logger(paths);
     if let Some(Command::Terminal(args)) = &opts.command {
+        // A remote window prepares its own forward and handles signals for its whole run.
+        #[cfg(feature = "native-terminal")]
+        if let Some(host) = opts.remote.clone() {
+            native_remote::finish(native_remote::run(paths, args.clone(), opts.clone(), host));
+        }
         #[cfg(feature = "native-terminal")]
         let result = yinz_native_terminal::run(
             std::sync::Arc::new(paths.clone()),

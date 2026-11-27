@@ -7323,6 +7323,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "signal-hook",
  "sixel-tokenizer",
  "swash",
  "tempfile",

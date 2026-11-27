@@ -173,6 +173,38 @@ struct App {
     /// The window's blur support, applied value and last diagnostic, see
     /// `sync_blur`.
     blur: BlurState,
+    /// A remote forward still being prepared off the window loop, see [`run_remote`].
+    connecting: Option<Connecting>,
+    /// The remote run's state, shared with its preparation worker and signal handler.
+    attachment: Option<Arc<crate::remote::Attachment>>,
+    /// The installed remote forward. Released after the sender, so the session hears the
+    /// detach before the forward goes away.
+    prepared: Option<yinz_client::remote_sessions::PreparedRemote>,
+    /// How a cancelled remote run ends: 130 for a close or Esc, 128+N for a signal.
+    cancelled: Option<i32>,
+}
+
+/// The wake a remote run's worker and signal handler post; connection ids never reach it.
+const REMOTE_WAKE: u64 = u64::MAX;
+
+type Prepared = Result<(
+    yinz_client::remote_sessions::PreparedRemote,
+    Result<session::Connection>,
+)>;
+
+/// A window waiting for its remote forward.
+struct Connecting {
+    host: String,
+    notice: String,
+    results: Receiver<Prepared>,
+    /// The grid the attachment opens at, kept current as the window is measured.
+    grid: Arc<Mutex<Size>>,
+}
+
+impl Connecting {
+    fn title(&self) -> String {
+        format!("Yinz: connecting to {}", self.host)
+    }
 }
 
 const FIRST_FRAME_TIMEOUT: Duration = session::OPENING_TIMEOUT;
@@ -562,6 +594,82 @@ pub fn run(
     match app.error {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+/// Open a native window that prepares its remote forward off the window loop, showing that it
+/// is connecting until the attachment opens. `start_signals` receives the hook that wakes the
+/// loop, once one exists.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the launcher's inputs, passed through once"
+)]
+pub(crate) fn run_remote(
+    paths: Arc<yinz_runtime::RuntimePaths>,
+    args: TerminalArgs,
+    opts: CliArgs,
+    host: String,
+    prepare: crate::remote::Prepare,
+    attachment: Arc<crate::remote::Attachment>,
+    limit: Option<Instant>,
+    start_signals: crate::remote::StartSignals,
+) -> Result<crate::remote::Ended> {
+    use std::io::IsTerminal;
+    let show_errors = shows_startup_errors(&args, std::io::stderr().is_terminal());
+    let Startup {
+        config,
+        error: startup_error,
+        ..
+    } = Startup::prepare(&paths, &args, &opts, None, show_errors)?;
+    let event_loop = match EventLoop::<u64>::with_user_event().build() {
+        Ok(event_loop) => event_loop,
+        Err(error) => {
+            let error = anyhow::Error::from(error)
+                .context("initialize native event loop")
+                .context(NO_DISPLAY);
+            return Err(root_cause(startup_error, error));
+        },
+    };
+    let proxy = event_loop.create_proxy();
+    let signal_proxy = proxy.clone();
+    start_signals(Box::new(move || {
+        let _ = signal_proxy.send_event(REMOTE_WAKE);
+    }))?;
+    let mut app = match App::new(
+        paths,
+        args,
+        opts,
+        config,
+        Arc::new(move |id| proxy.send_event(id).is_ok()),
+        Clipboard::open,
+    ) {
+        Ok(app) => app,
+        Err(error) => return Err(root_cause(startup_error, error)),
+    };
+    app.show_errors = show_errors;
+    let worker = match startup_error {
+        Some(error) => {
+            // Signals still end the run while the error is shown.
+            app.attachment = Some(attachment.clone());
+            app.enter_startup_error(error);
+            None
+        },
+        None => Some(app.start_remote(host, prepare, attachment.clone(), limit)?),
+    };
+    let ran = event_loop
+        .run_app(&mut app)
+        .context("run native event loop");
+    app.finish_remote(&attachment, worker);
+    ran?;
+    match (app.cancelled, app.error.take()) {
+        (Some(status), error) => {
+            if let Some(error) = error {
+                log::info!("yinz terminal ended by cancellation: {error:#}");
+            }
+            Ok(crate::remote::Ended::Cancelled(status))
+        },
+        (None, Some(error)) => Err(error),
+        (None, None) => Ok(crate::remote::Ended::Normally),
     }
 }
 
@@ -1611,6 +1719,10 @@ impl App {
             compositing: None,
             warned_opaque: false,
             blur: BlurState::default(),
+            connecting: None,
+            attachment: None,
+            prepared: None,
+            cancelled: None,
         })
     }
 
@@ -1632,6 +1744,183 @@ impl App {
         }
     }
 
+    /// Prepare the remote forward on a worker, then open the attachment through it at the
+    /// window's measured grid. The window stays responsive, showing that it is connecting.
+    fn start_remote(
+        &mut self,
+        host: String,
+        prepare: crate::remote::Prepare,
+        attachment: Arc<crate::remote::Attachment>,
+        limit: Option<Instant>,
+    ) -> Result<std::thread::JoinHandle<()>> {
+        let (tx, results) = mpsc::sync_channel(1);
+        let grid = Arc::new(Mutex::new(self.connection_geometry.seed));
+        let worker = {
+            let grid = grid.clone();
+            let attachment = attachment.clone();
+            let args = self.args.clone();
+            let wake = self.wake_reader.clone();
+            std::thread::Builder::new()
+                .name("native-remote-connect".into())
+                .spawn(move || {
+                    let prepared = prepare(&attachment.cancelled, limit).map(|prepared| {
+                        let size = *grid.lock().unwrap_or_else(|error| error.into_inner());
+                        let connection = prepared.connect().and_then(|stream| {
+                            session::forwarded(
+                                stream,
+                                Some(prepared.host().to_owned()),
+                                prepared.session().as_str().to_owned(),
+                                &args,
+                                &Default::default(),
+                                size,
+                            )
+                        });
+                        (prepared, connection)
+                    });
+                    // A window that already ended drops the result here, releasing its forward.
+                    if tx.send(prepared).is_ok() {
+                        wake(REMOTE_WAKE);
+                    }
+                })
+                .context("start native remote connection")?
+        };
+        self.connecting = Some(Connecting {
+            notice: format!(
+                "Connecting to {host}\u{2026} Press Esc or close this window to cancel."
+            ),
+            host,
+            results,
+            grid,
+        });
+        self.attachment = Some(attachment);
+        self.pacer.schedule();
+        Ok(worker)
+    }
+
+    /// While connecting, Esc cancels and other keys reach no session.
+    fn connecting_key(&mut self, key: &Key, exit: impl FnOnce()) {
+        if *key == Key::Named(NamedKey::Escape) {
+            self.cancel_connecting(exit);
+        }
+    }
+
+    /// Close or Esc while connecting stops the preparation and ends the run.
+    fn cancel_connecting(&mut self, exit: impl FnOnce()) {
+        let status = yinz_client::INTERRUPTED_EXIT_STATUS;
+        match &self.attachment {
+            Some(attachment) => {
+                attachment.cancel(status);
+                self.cancelled = attachment.cancelled_status().or(Some(status));
+            },
+            None => self.cancelled = Some(status),
+        }
+        self.connecting = None;
+        exit();
+    }
+
+    /// A remote run's worker finished, or a signal cancelled the run.
+    fn remote_wake(&mut self, exit: impl FnOnce()) {
+        if let Some(status) = self
+            .attachment
+            .as_ref()
+            .and_then(|attachment| attachment.cancelled_status())
+        {
+            self.cancelled = Some(status);
+            exit();
+            return;
+        }
+        let (Some(connecting), Some(attachment)) = (&self.connecting, self.attachment.clone())
+        else {
+            return;
+        };
+        let result = match connecting.results.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow!("the remote connection worker stopped"))
+            },
+        };
+        self.install_remote(result, &attachment, exit);
+    }
+
+    /// Install a prepared attachment, or show why there is none.
+    fn install_remote(
+        &mut self,
+        result: Prepared,
+        attachment: &crate::remote::Attachment,
+        exit: impl FnOnce(),
+    ) {
+        self.connecting = None;
+        // A failed open releases the forward it was given.
+        let (prepared, connection) =
+            match result.and_then(|(prepared, connection)| Ok((prepared, connection?))) {
+                Ok(installed) => installed,
+                Err(error) => {
+                    self.restore_title();
+                    self.fail_with(error, exit);
+                    return;
+                },
+            };
+        // A signal that arrived after preparation finished wins over the attachment.
+        if !attachment.attach() {
+            drop(connection);
+            drop(prepared);
+            self.cancelled = attachment.cancelled_status();
+            exit();
+            return;
+        }
+        self.prepared = Some(prepared);
+        let opened = self.open_connection(Some(connection)).and_then(|()| {
+            for message in crate::emulation::palette::seed_messages(&self.paints) {
+                self.send(message)?;
+            }
+            Ok(())
+        });
+        // The session's first repaint is due from now, not from when the window opened.
+        self.connection_geometry.first_frame_deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+        self.restore_title();
+        if let Err(error) = opened {
+            self.fail_with(error, exit);
+        }
+    }
+
+    /// After the loop: stop a preparation still running, wait for it, and drop a late result
+    /// with its forward, then release the attachment.
+    fn finish_remote(
+        &mut self,
+        attachment: &crate::remote::Attachment,
+        worker: Option<std::thread::JoinHandle<()>>,
+    ) {
+        attachment
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+        self.connecting = None;
+        self.release_attachment();
+    }
+
+    /// Detach, then release the forward: the session hears the detach before it goes away.
+    fn release_attachment(&mut self) {
+        self.pending_switch.take();
+        self.messages.take();
+        self.sender.take();
+        self.prepared.take();
+    }
+
+    fn restore_title(&mut self) {
+        if let Some(surfaces) = &self.surfaces {
+            surfaces.window.set_title(if self.startup_error.is_some() {
+                STARTUP_FAILED_TITLE
+            } else {
+                "Yinz"
+            });
+            surfaces.window.request_redraw();
+        }
+        self.pacer.schedule();
+    }
+
     /// Show `error` until the window is closed, dropping any connection.
     fn enter_startup_error(&mut self, error: anyhow::Error) {
         log::error!("yinz terminal startup failed: {error:#}");
@@ -1640,6 +1929,9 @@ impl App {
         self.pending_switch = None;
         self.messages = None;
         self.sender = None;
+        // The forward lives exactly as long as the attachment.
+        self.prepared = None;
+        self.connecting = None;
         self.switch_notice = None;
         self.opening = None;
         if let Some(surfaces) = &self.surfaces {
@@ -1729,9 +2021,11 @@ impl App {
             PhysicalSize::new(hint_limit, hint_limit),
         );
         let title = if self.startup_error.is_some() {
-            STARTUP_FAILED_TITLE
+            STARTUP_FAILED_TITLE.to_owned()
+        } else if let Some(connecting) = &self.connecting {
+            connecting.title()
         } else {
-            "Yinz"
+            "Yinz".to_owned()
         };
         let mut attrs = WindowAttributes::default()
             .with_title(title)
@@ -2641,6 +2935,8 @@ impl App {
     fn switch_overlay(&mut self, size: (u32, u32), origin: (i32, i32)) -> Option<RowScene> {
         let notice = if let Some(text) = self.startup_error.as_deref() {
             Notice::Startup(text)
+        } else if let Some(connecting) = &self.connecting {
+            Notice::Text(&connecting.notice)
         } else if let Some(text) = self.switch_notice.as_deref() {
             Notice::Text(text)
         } else if let Some(pending) = &self.pending_switch {
@@ -2780,6 +3076,23 @@ impl App {
     fn event(&mut self, event: WindowEvent, exit: impl FnOnce()) -> Result<()> {
         if self.startup_error.is_some() {
             return self.startup_error_event(event, exit);
+        }
+        if self.connecting.is_some() {
+            match &event {
+                WindowEvent::CloseRequested => {
+                    self.cancel_connecting(exit);
+                    return Ok(());
+                },
+                WindowEvent::KeyboardInput {
+                    event,
+                    is_synthetic: false,
+                    ..
+                } if event.state == ElementState::Pressed => {
+                    self.connecting_key(&event.logical_key, exit);
+                    return Ok(());
+                },
+                _ => {},
+            }
         }
         match event {
             WindowEvent::CloseRequested => {
@@ -3186,6 +3499,7 @@ impl App {
     /// Whether the session missed its first repaint; the error window has no such deadline.
     fn first_frame_overdue(&self, now: Instant) -> bool {
         self.startup_error.is_none()
+            && self.connecting.is_none()
             && !self.connection_geometry.received_frame
             && now >= self.connection_geometry.first_frame_deadline
     }
@@ -3231,6 +3545,10 @@ impl ApplicationHandler<u64> for App {
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, id: u64) {
         if event_loop.exiting() {
+            return;
+        }
+        if id == REMOTE_WAKE {
+            self.remote_wake(|| event_loop.exit());
             return;
         }
         if id != self.connection_id {
@@ -3311,7 +3629,13 @@ impl ApplicationHandler<u64> for App {
                 wake = wake.min(deadline);
             }
         }
-        if !self.connection_geometry.received_frame {
+        if let Some(connecting) = &self.connecting {
+            let grid = self.switch_grid(self.last_measured_geometry);
+            *connecting
+                .grid
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = grid;
+        } else if !self.connection_geometry.received_frame {
             wake = wake.min(self.connection_geometry.first_frame_deadline);
         }
         if let Some(pending) = &self.pending_switch {
@@ -3330,9 +3654,7 @@ impl ApplicationHandler<u64> for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        self.pending_switch.take();
-        self.messages.take();
-        self.sender.take();
+        self.release_attachment();
     }
 }
 fn window_state_path(paths: &yinz_runtime::RuntimePaths) -> std::path::PathBuf {

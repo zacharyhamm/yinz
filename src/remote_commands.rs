@@ -27,6 +27,8 @@ enum Route {
     Attach,
     Session,
     Host,
+    /// A native window that prepares its own forward; see `native_remote`.
+    Terminal,
     Local,
 }
 
@@ -109,9 +111,9 @@ fn route(command: Option<&Command>) -> Route {
             | yinz_cli::args::PtyHosts::Kill { .. }
             | yinz_cli::args::PtyHosts::KillAll => Route::Local,
         },
+        Some(Command::Terminal(_)) => Route::Terminal,
         Some(
-            Command::Terminal(_)
-            | Command::Update { .. }
+            Command::Update { .. }
             | Command::RemoteCommand { .. }
             | Command::RemoteSessions { .. }
             | Command::RemoteSession { .. }
@@ -163,6 +165,26 @@ pub(crate) fn exit(status: i32) -> ! {
     } else {
         interrupted
     });
+}
+
+/// Record the status a received signal ends the process with. The first signal wins, and it
+/// must be published before any forward is released, so the thread that sees the forward close
+/// exits with it too.
+pub(crate) fn publish_exit_signal(status: i32) {
+    let _ = EXIT_SIGNAL.compare_exchange(
+        0,
+        status,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    );
+}
+
+/// Whether a signal has decided how the process ends.
+pub(crate) fn exit_signal() -> Option<i32> {
+    match EXIT_SIGNAL.load(std::sync::atomic::Ordering::Acquire) {
+        0 => None,
+        status => Some(status),
+    }
 }
 
 pub(crate) fn selected() -> Option<&'static SessionTarget> {
@@ -469,6 +491,9 @@ pub(crate) fn dispatch(paths: &yinz_runtime::RuntimePaths, opts: &mut CliArgs) -
                     .context("attach to the remote session")?,
             );
         },
+        // main.rs launches the window, which owns its signals and forward; CONTEXT stays unset
+        // so `exit` never releases a forward this route does not own.
+        Route::Terminal => return Ok(()),
         Route::Local => bail!("this command operates locally and does not support --remote"),
         Route::Host | Route::Session => {},
     }
@@ -616,7 +641,7 @@ pub(crate) fn dispatch(paths: &yinz_runtime::RuntimePaths, opts: &mut CliArgs) -
             .name("remote-cli-signals".into())
             .spawn(move || {
                 if let Some(signal) = signals.forever().next() {
-                    EXIT_SIGNAL.store(128 + signal, std::sync::atomic::Ordering::Release);
+                    publish_exit_signal(128 + signal);
                     exit(128 + signal);
                 }
             })

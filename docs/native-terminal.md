@@ -1041,7 +1041,9 @@ and stops at the caller's deadline or cancellation token without prompting or
 installing signal handlers. `run_prepared` attaches through the returned forward and
 releases it, killing its ssh and removing its local socket, when that attachment ends
 or fails. Each prepared attachment owns its forward apart from every other. The native
-CLI opens local sessions. Opening another remote destination requires a fresh forward,
+CLI opens remote sessions with `yinz terminal --remote HOST [NAME] [--create]`, which
+prepares the forward off the window loop and shows a connecting window until it opens; see
+[Remote sessions](REMOTE_SESSIONS.md#native-window). Opening another remote destination requires a fresh forward,
 including when a local session happens to have the requested name. The source
 remains available for input and subsequent frames.
 

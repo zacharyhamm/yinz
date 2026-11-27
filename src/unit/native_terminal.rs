@@ -60,6 +60,15 @@ impl NativeFixture {
     }
 
     fn command(&self) -> Command {
+        let mut command = self.command_without_data_dir();
+        command
+            .arg("--data-dir")
+            .arg(self.fixture.path().join("data"));
+        command
+    }
+
+    /// A fixture client without `--data-dir`, which `--remote` refuses.
+    fn command_without_data_dir(&self) -> Command {
         let path = self.fixture.path();
         let mut command = Command::new(env!("CARGO_BIN_EXE_yinz"));
         self.fixture.inherit(&mut command);
@@ -76,8 +85,6 @@ impl NativeFixture {
             .arg(&self.config)
             .arg("--config-dir")
             .arg(&self.config_dir)
-            .arg("--data-dir")
-            .arg(path.join("data"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1689,6 +1696,8 @@ fn native_graphical_startup_error_without_display_falls_back() {
 mod forwarded;
 #[path = "native_terminal/negotiation.rs"]
 mod negotiation;
+#[path = "native_terminal/remote.rs"]
+mod remote;
 #[path = "native_terminal/scene.rs"]
 mod scene;
 

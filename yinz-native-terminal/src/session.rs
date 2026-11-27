@@ -203,10 +203,11 @@ pub(crate) fn forwarded(
     name: String,
     args: &TerminalArgs,
     focus: &yinz_types::data::SessionConnection,
+    size: Size,
 ) -> Result<Connection> {
     let opening = ClientToServerMsg::AttachClient {
         cli_assets: yinz_types::input::cli_assets::CliAssets {
-            terminal_window_size: args.opening_size(),
+            terminal_window_size: size,
             host_terminal_env: yinz_runtime::host_terminal_env::host_terminal_env_with_overrides(
                 &Default::default(),
             ),
@@ -675,11 +676,20 @@ pub(crate) fn exit_error(message: String) -> anyhow::Error {
     }
 }
 
-pub fn headless(mut connection: Connection, args: &TerminalArgs) -> Result<()> {
+pub fn headless(connection: Connection, args: &TerminalArgs) -> Result<()> {
+    headless_since(connection, args, Instant::now())
+}
+
+/// Capture as [`headless`] does, with `--duration-secs` counted from `started`, which a remote
+/// run takes before connecting.
+pub fn headless_since(
+    mut connection: Connection,
+    args: &TerminalArgs,
+    started: Instant,
+) -> Result<()> {
     let size = args.opening_size();
     let mut state = TerminalState::new(size.rows, size.cols);
     let mut recorder = Recorder::new(args.record.as_deref());
-    let started = Instant::now();
     let finish = args
         .duration_secs
         .map(|seconds| started + Duration::from_secs(seconds));

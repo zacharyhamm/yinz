@@ -223,7 +223,7 @@ fn probe_until(socket: &Path, cancelled: &AtomicBool, deadline: Instant) -> Resu
 }
 
 /// One budget for a first attachment's bootstrap, forwarding and probing.
-const CONNECT_BUDGET: Duration = Duration::from_secs(85);
+pub const CONNECT_BUDGET: Duration = Duration::from_secs(85);
 
 /// `sockets` is the local socket dir, under which the forward to the remote session listens;
 /// every bootstrap here takes it.
@@ -560,7 +560,7 @@ struct SessionList {
 }
 
 /// How long a discovery without a caller deadline may take.
-const DISCOVERY_BUDGET: Duration = Duration::from_secs(10);
+pub const DISCOVERY_BUDGET: Duration = Duration::from_secs(10);
 
 pub fn discover(
     host: &str,

@@ -27,6 +27,9 @@ fn remote_is_global_and_routes_each_live_command_family() {
                 (vec!["kill-all-sessions", "--yes"], Route::Host),
                 (vec!["delete-all-sessions", "--yes"], Route::Host),
                 (vec!["attach", "work"], Route::Attach),
+                (vec!["terminal", "demo"], Route::Terminal),
+                (vec!["terminal", "demo", "--create"], Route::Terminal),
+                (vec!["terminal"], Route::Terminal),
                 (vec!["plugins", "dir"], Route::Local),
                 (vec!["hooks", "status"], Route::Local),
                 (vec!["skills", "list"], Route::Local),
@@ -382,4 +385,35 @@ fn remote_configuration_resolves_named_layouts_in_the_local_layout_dir() {
     let stdout = serde_json::to_vec(kdl).unwrap();
     parse_remote_config(&stdout, Some(&dir.path().join("layouts"))).unwrap();
     assert!(parse_remote_config(&stdout, None).is_err());
+}
+
+#[test]
+fn terminal_dispatch_leaves_the_remote_for_the_native_launcher() {
+    // Clap's complete command tree requires more stack than a default test thread.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
+            for args in [
+                vec!["yinz", "terminal", "--remote", "box", "demo"],
+                vec!["yinz", "--remote", "box", "terminal", "--create", "demo"],
+            ] {
+                let mut opts = parse(&args);
+                dispatch(&paths, &mut opts).unwrap();
+                assert_eq!(opts.remote.as_deref(), Some("box"), "{args:?}");
+                assert!(selected().is_none(), "{args:?}");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn the_first_published_exit_signal_wins() {
+    // EXIT_SIGNAL is process-wide; nextest runs each test in its own process.
+    assert_eq!(exit_signal(), None);
+    publish_exit_signal(143);
+    publish_exit_signal(129);
+    assert_eq!(exit_signal(), Some(143));
 }

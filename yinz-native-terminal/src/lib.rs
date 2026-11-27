@@ -42,17 +42,20 @@ mod testing {
     }
 }
 
+mod remote;
 mod session;
 mod window;
+pub use remote::{run_remote, Ended, Prepare, RemoteExit};
 /// Open a native window, or a headless connection, with the process's resolved `paths`.
 pub fn run(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     args: yinz_cli::args::TerminalArgs,
     opts: yinz_cli::args::CliArgs,
 ) -> anyhow::Result<()> {
+    // The launcher routes --remote to `run_remote`, which prepares the forward first.
     anyhow::ensure!(
         opts.remote.is_none(),
-        "native terminal windows currently support local sessions; omit --remote"
+        "a remote native terminal must be started through run_remote"
     );
     if args.headless {
         let connection = session::connect(&paths, &args, &opts, args.opening_size())?;
@@ -74,7 +77,7 @@ pub fn run_forwarded(
     name: String,
     focus: &yinz_types::data::SessionConnection,
 ) -> anyhow::Result<()> {
-    let connection = session::forwarded(stream, host, name, &args, focus);
+    let connection = session::forwarded(stream, host, name, &args, focus, args.opening_size());
     if args.headless {
         session::headless(connection?, &args)
     } else {
@@ -110,6 +113,10 @@ pub fn run_prepared(
 #[cfg(test)]
 #[path = "unit/prepared_tests.rs"]
 mod prepared_tests;
+
+#[cfg(test)]
+#[path = "unit/remote_tests.rs"]
+mod remote_tests;
 
 #[cfg(feature = "attachment-test-support")]
 pub use window::live_forward::ForwardedWindow;

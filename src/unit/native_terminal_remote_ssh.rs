@@ -1,0 +1,845 @@
+//! `yinz terminal --remote` over real SSH: this worktree's binary reaches the fixture through
+//! its `yinz-remote-pane` ssh_config alias, as a desktop launch would. Run with:
+//! cargo x remote-test --build
+//! cargo x remote-test --test -- --exact tests::native_terminal_remote_ssh::sequential_ssh::<name>
+//!
+//! The Docker fixture is one far machine for every checkout on this host. These tests remove
+//! only the uniquely named sessions they create, and assume no concurrent remote-test run from
+//! another worktree. Graphical cases also need this host's display.
+//!
+//! The `sequential_ssh` module name routes the tests to the root binary's remote suite.
+
+pub(super) mod sequential_ssh {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use yinz_native_terminal::emulation::terminal::TerminalState;
+
+    const HOST: &str = "yinz-remote-pane";
+    const TIMEOUT: Duration = Duration::from_secs(120);
+
+    #[test]
+    fn routes_to_the_sequential_remote_suite() {
+        let module = module_path!();
+        let (_, path) = module.split_once("::").unwrap();
+        assert_eq!(path, "tests::native_terminal_remote_ssh::sequential_ssh");
+    }
+
+    fn shim() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/remote-test/bin/ssh")
+    }
+
+    fn binary() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/yinz")
+    }
+
+    fn quote(text: &str) -> String {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+
+    fn far_output(script: &str, stdin: Option<&str>) -> std::process::Output {
+        use std::io::Write;
+        let mut child = Command::new(shim())
+            .args([HOST, script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if let Some(stdin) = stdin {
+            input.write_all(stdin.as_bytes()).unwrap();
+        }
+        drop(input);
+        child.wait_with_output().unwrap()
+    }
+
+    fn far(script: &str, stdin: Option<&str>) {
+        let output = far_output(script, stdin);
+        assert!(output.status.success(), "{script}: {output:?}");
+    }
+
+    fn unique(prefix: &str) -> String {
+        format!(
+            "{prefix}-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        )
+    }
+
+    /// Far sessions and files this test made, removed on success and on panic alike.
+    struct Far {
+        sessions: std::sync::Mutex<Vec<String>>,
+        root: String,
+    }
+
+    impl Far {
+        fn new() -> Self {
+            let root = format!("/tmp/{}", unique("yntr"));
+            far(&format!("mkdir -p {root}"), None);
+            Self {
+                sessions: Default::default(),
+                root,
+            }
+        }
+
+        fn own(&self, name: &str) {
+            self.sessions.lock().unwrap().push(name.to_owned());
+        }
+
+        fn upload(&self, file: &str, contents: &str) -> String {
+            let path = format!("{}/{file}", self.root);
+            far(&format!("cat > {path}"), Some(contents));
+            path
+        }
+
+        /// Start `name` in the background with one borderless pane running `command`.
+        fn create(&self, name: &str, command: &str, args: &[&str]) {
+            self.own(name);
+            let args: Vec<String> = args.iter().map(|arg| format!("\"{arg}\"")).collect();
+            let layout = format!(
+                "layout {{ pane borderless=true command=\"{command}\" {{ args {}; }}; }}",
+                args.join(" ")
+            );
+            far(
+                &format!(
+                    "yinz --layout-string {} attach --create-background {name}",
+                    quote(&layout)
+                ),
+                None,
+            );
+        }
+
+        fn type_into(&self, name: &str, text: &str) {
+            far(
+                &format!("yinz --session {name} action write-chars {}", quote(text)),
+                None,
+            );
+        }
+    }
+
+    impl Drop for Far {
+        fn drop(&mut self) {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let mut script = format!("rm -rf {}", self.root);
+            for name in sessions.iter() {
+                script.push_str(&format!("; yinz kill-session {name} >/dev/null 2>&1"));
+            }
+            let _ = far_output(&format!("{script}; true"), None);
+        }
+    }
+
+    /// How the wrapper `ssh` changes OpenSSH for one run.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Pass,
+        /// Hold the forward without starting it, until killed.
+        Hang,
+        /// Disable every authentication method, as a missing key does under BatchMode.
+        Auth,
+        /// Check the host key against an empty known_hosts.
+        HostKey,
+    }
+
+    impl Mode {
+        fn as_str(self) -> &'static str {
+            match self {
+                Mode::Pass => "pass",
+                Mode::Hang => "hang",
+                Mode::Auth => "auth",
+                Mode::HostKey => "hostkey",
+            }
+        }
+    }
+
+    /// An isolated local client: its own home, runtime and socket directories, and a wrapper
+    /// `ssh` in front of the fixture's shim that records every forward's pid.
+    struct Local {
+        dir: tempfile::TempDir,
+    }
+
+    impl Local {
+        fn new() -> Self {
+            assert!(
+                shim().exists(),
+                "no ssh shim; run 'cargo x remote-test --build' first"
+            );
+            assert!(binary().exists(), "no {}", binary().display());
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            for sub in ["bin", "home", "tmp", "sockets", "config"] {
+                std::fs::create_dir(root.join(sub)).unwrap();
+            }
+            std::fs::write(root.join("config/config.kdl"), "").unwrap();
+            // Command-line options precede the shim's -F, and OpenSSH keeps the first value.
+            yinz_test_support::write_warm_script(
+                &root.join("bin/ssh"),
+                &format!(
+                    r#"case "$YINZ_TEST_SSH_MODE" in
+  auth) set -- -o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no "$@" ;;
+  hostkey) set -- -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes "$@" ;;
+esac
+case " $* " in
+  *" -L "*)
+    echo $$ >> '{forwards}'
+    [ "$YINZ_TEST_SSH_MODE" = hang ] && exec sleep 1000 ;;
+esac
+exec {shim} "$@""#,
+                    forwards = root.join("forwards").display(),
+                    shim = quote(shim().to_str().unwrap()),
+                ),
+            );
+            Self { dir }
+        }
+
+        fn root(&self) -> PathBuf {
+            self.dir.path().canonicalize().unwrap()
+        }
+
+        fn path_env(&self) -> String {
+            format!(
+                "{}:{}:{}",
+                self.root().join("bin").display(),
+                shim().parent().unwrap().display(),
+                std::env::var("PATH").unwrap()
+            )
+        }
+
+        /// The local binary, isolated from the caller's sessions and configuration, without a
+        /// controlling terminal and with its output in files under `label`.
+        fn command(&self, mode: Mode, args: &[&str], label: &str) -> (Command, PathBuf) {
+            let root = self.root();
+            let logs = root.join(label);
+            std::fs::create_dir_all(&logs).unwrap();
+            let stderr = logs.join("stderr");
+            let mut command = Command::new(binary());
+            for key in ["YINZ", "YINZ_SESSION_NAME", "YINZ_PANE_ID", "YINZ_PANE_REF"] {
+                command.env_remove(key);
+            }
+            command
+                .env("PATH", self.path_env())
+                .env("YINZ_TEST_SSH_MODE", mode.as_str())
+                .env("HOME", root.join("home"))
+                .env("TMPDIR", root.join("tmp"))
+                .env("XDG_CONFIG_HOME", root.join("home/.config"))
+                .env("XDG_DATA_HOME", root.join("home/.local/share"))
+                .env("XDG_CACHE_HOME", root.join("home/.cache"))
+                .env("YINZ_SOCKET_DIR", root.join("sockets"))
+                .arg("--config")
+                .arg(root.join("config/config.kdl"))
+                .arg("--config-dir")
+                .arg(root.join("config"))
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(std::fs::File::create(logs.join("stdout")).unwrap())
+                .stderr(std::fs::File::create(&stderr).unwrap());
+            // SAFETY: setsid is async-signal-safe and touches only the forked child.
+            unsafe {
+                command.pre_exec(|| {
+                    nix::unistd::setsid()
+                        .map(drop)
+                        .map_err(std::io::Error::from)
+                });
+            }
+            (command, stderr)
+        }
+
+        /// `yinz terminal --remote HOST ARGS`.
+        fn terminal(&self, mode: Mode, args: &[&str], label: &str) -> (Command, PathBuf) {
+            let mut all = vec!["terminal", "--remote", HOST];
+            all.extend_from_slice(args);
+            self.command(mode, &all, label)
+        }
+
+        /// A local command through the wrapper that must succeed; returns its stdout.
+        fn run(&self, args: &[&str], label: &str) -> String {
+            let (mut command, stderr) = self.command(Mode::Pass, args, label);
+            let status = command.status().unwrap();
+            let stdout = std::fs::read_to_string(self.root().join(label).join("stdout")).unwrap();
+            assert!(
+                status.success(),
+                "{args:?}: {status}: {stdout} {}",
+                std::fs::read_to_string(stderr).unwrap()
+            );
+            stdout
+        }
+
+        fn forwards(&self) -> Vec<i32> {
+            std::fs::read_to_string(self.root().join("forwards"))
+                .unwrap_or_default()
+                .lines()
+                .map(|pid| pid.parse().unwrap())
+                .collect()
+        }
+
+        fn client_sockets(&self) -> Vec<PathBuf> {
+            std::fs::read_dir(self.root().join("client"))
+                .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+                .unwrap_or_default()
+        }
+
+        /// Every forward any run started is gone, with no socket left behind.
+        fn released(&self) {
+            for pid in self.forwards() {
+                wait_until(&format!("forward {pid} to be gone"), || gone(pid));
+            }
+            assert_eq!(self.client_sockets(), Vec::<PathBuf>::new());
+        }
+
+        fn listed(&self, name: &str) -> bool {
+            self.run(&["list-sessions", "--remote", HOST], "list-sessions")
+                .contains(name)
+        }
+
+        /// Run `ssh HOST true` through the wrapper in `mode`; it must fail with `expected`.
+        fn validate_failing_wrapper(&self, mode: Mode, expected: &str) {
+            let output = Command::new(self.root().join("bin/ssh"))
+                .env("PATH", self.path_env())
+                .env("YINZ_TEST_SSH_MODE", mode.as_str())
+                .args([HOST, "true"])
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(255), "wrapper fixture: {stderr}");
+            assert!(stderr.contains(expected), "wrapper fixture: {stderr}");
+        }
+    }
+
+    fn gone(pid: i32) -> bool {
+        kill(Pid::from_raw(pid), None) == Err(nix::errno::Errno::ESRCH)
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::park_timeout(Duration::from_millis(50));
+        }
+    }
+
+    fn wait_exit(child: &mut Child, what: &str) -> ExitStatus {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("timed out waiting for {what}");
+            }
+            std::thread::park_timeout(Duration::from_millis(50));
+        }
+    }
+
+    fn assert_graphical() {
+        assert!(
+            std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            "graphical cases need DISPLAY or WAYLAND_DISPLAY"
+        );
+    }
+
+    /// Frames of a growing `--record` capture, replayed.
+    struct Replay {
+        state: Option<TerminalState>,
+        applied: usize,
+    }
+
+    impl Replay {
+        fn new() -> Self {
+            Self {
+                state: None,
+                applied: 0,
+            }
+        }
+
+        fn read(&mut self, path: &Path) {
+            let Ok(bytes) = std::fs::read(path) else {
+                return;
+            };
+            let mut rest = &bytes[self.applied..];
+            while let Some(length) = rest.get(..4) {
+                let length = u32::from_le_bytes(length.try_into().unwrap()) as usize;
+                let Some(frame) = rest.get(4..4 + length) else {
+                    break;
+                };
+                let header = *yinz_types::structured_render::decode(frame)
+                    .unwrap()
+                    .header();
+                self.state
+                    .get_or_insert_with(|| {
+                        TerminalState::new(header.rows.into(), header.cols.into())
+                    })
+                    .apply_frame(frame)
+                    .unwrap();
+                rest = &rest[4 + length..];
+            }
+            self.applied = bytes.len() - rest.len();
+        }
+
+        fn painted(&self) -> bool {
+            self.state.is_some()
+        }
+
+        /// The recorded grid as (rows, cols).
+        fn grid(&self) -> (usize, usize) {
+            self.state
+                .as_ref()
+                .map_or((0, 0), |state| (state.size().rows, state.size().cols))
+        }
+
+        fn lines(&self) -> Vec<String> {
+            let Some(state) = &self.state else {
+                return vec![];
+            };
+            let size = state.size();
+            (0..size.rows)
+                .map(|r| {
+                    (0..size.cols)
+                        .map(|c| state.screen().cell(r, c).character())
+                        .collect::<String>()
+                })
+                .collect()
+        }
+
+        fn shows(&self, marker: &str) -> bool {
+            self.lines().iter().any(|line| line.contains(marker))
+        }
+    }
+
+    /// Wait while `child` runs until its recording at `path` satisfies `done`.
+    fn watch(
+        child: &mut Child,
+        path: &Path,
+        replay: &mut Replay,
+        what: &str,
+        done: impl Fn(&Replay) -> bool,
+    ) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            replay.read(path);
+            if done(replay) {
+                return;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("yinz terminal exited with {status} before {what}");
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                let images = replay.state.as_ref().map(|state| {
+                    (
+                        state.graphics().placements().count(),
+                        state.sixels().chunks().count(),
+                    )
+                });
+                panic!(
+                    "timed out waiting for {what}; images (kitty, sixel) {images:?}; screen:\n{}",
+                    replay.lines().join("\n")
+                );
+            }
+            std::thread::park_timeout(Duration::from_millis(50));
+        }
+    }
+
+    /// A text marker. Images need the cell size a window reports, so the window harness in
+    /// `input_over_the_prepared_forward` checks them; a headless capture has none.
+    const TEXT: &str = "printf 'TEXT-%s\\n' READY\n";
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn create_attach_render_detach_exit_without_leaks() {
+        let far = Far::new();
+        let local = Local::new();
+        let name = unique("ynt-create");
+        far.own(&name);
+        let text = far.upload("text.sh", TEXT);
+        let capture = local.root().join("create.frames");
+        let (mut command, stderr) = local.terminal(
+            Mode::Pass,
+            &[
+                &name,
+                "--create",
+                "--headless",
+                "--record",
+                capture.to_str().unwrap(),
+            ],
+            "create",
+        );
+        let mut child = command.spawn().unwrap();
+        let mut replay = Replay::new();
+        watch(
+            &mut child,
+            &capture,
+            &mut replay,
+            "the first repaint",
+            |r| r.painted(),
+        );
+        far.type_into(&name, &format!("sh {text}\n"));
+        watch(
+            &mut child,
+            &capture,
+            &mut replay,
+            "the far-side text",
+            |r| r.shows("TEXT-READY"),
+        );
+        local.run(
+            &["--session", &name, "--remote", HOST, "action", "detach"],
+            "detach-1",
+        );
+        let status = wait_exit(&mut child, "the detached client to exit");
+        assert!(
+            status.success(),
+            "{status}: {}",
+            std::fs::read_to_string(stderr).unwrap()
+        );
+        local.released();
+
+        // Reattach by name, then by discovery of the only running session.
+        for (label, args) in [
+            ("reattach", vec![name.as_str(), "--headless"]),
+            ("discover", vec!["--headless"]),
+        ] {
+            let capture = local.root().join(format!("{label}.frames"));
+            let mut args = args;
+            args.extend(["--record", capture.to_str().unwrap()]);
+            let (mut command, stderr) = local.terminal(Mode::Pass, &args, label);
+            let mut child = command.spawn().unwrap();
+            let mut replay = Replay::new();
+            watch(
+                &mut child,
+                &capture,
+                &mut replay,
+                "the session's text",
+                |r| r.shows("TEXT-READY"),
+            );
+            if label == "reattach" {
+                local.run(
+                    &["--session", &name, "--remote", HOST, "action", "detach"],
+                    "detach-2",
+                );
+            } else {
+                // Ending the session from the far side ends the attachment.
+                let output = far_output(&format!("yinz kill-session {name}"), None);
+                assert!(output.status.success(), "{output:?}");
+            }
+            let status = wait_exit(&mut child, &format!("{label} to exit"));
+            assert!(
+                status.success(),
+                "{label}: {status}: {}",
+                std::fs::read_to_string(stderr).unwrap()
+            );
+            local.released();
+        }
+    }
+
+    /// The remote pane reports its size on every resize. Over the forward, its report matches
+    /// the grid the window recorded.
+    const SIZES: &str = "trap 'printf \"SIZE-%s\\n\" \"$(stty size | tr \" \" x)\"' WINCH\nprintf 'SIZE-%s\\n' \"$(stty size | tr ' ' x)\"\nwhile :; do sleep 1; done\n";
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture and a graphical desktop"]
+    fn graphical_resize_and_exit() {
+        assert_graphical();
+        let far = Far::new();
+        let local = Local::new();
+        let name = unique("ynt-resize");
+        let sizes = far.upload("sizes.sh", SIZES);
+        far.create(&name, "sh", &[&sizes]);
+        let capture = local.root().join("resize.frames");
+        let (mut command, stderr) = local.terminal(
+            Mode::Pass,
+            &[
+                &name,
+                "--record",
+                capture.to_str().unwrap(),
+                "--rows",
+                "9",
+                "--cols",
+                "37",
+            ],
+            "resize",
+        );
+        let mut child = command.spawn().unwrap();
+        let mut replay = Replay::new();
+        watch(
+            &mut child,
+            &capture,
+            &mut replay,
+            "the pane to report the window's grid",
+            |r| {
+                let (rows, cols) = r.grid();
+                r.painted() && r.shows(&format!("SIZE-{rows}x{cols}"))
+            },
+        );
+        let (rows, cols) = replay.grid();
+        // The pane matching a grid other than the seed proves the window's resize crossed.
+        assert_ne!(
+            (rows, cols),
+            (9, 37),
+            "the window kept its seed grid; this case needs a window manager that resizes it"
+        );
+        local.run(
+            &["--session", &name, "--remote", HOST, "action", "detach"],
+            "detach",
+        );
+        let status = wait_exit(&mut child, "the window to close on detach");
+        assert!(
+            status.success(),
+            "{status}: {}",
+            std::fs::read_to_string(stderr).unwrap()
+        );
+        local.released();
+    }
+
+    /// Echo each input read in raw mode as hex, enable SGR mouse reports, report resizes, and
+    /// on `g` draw a Kitty and a Sixel image, once the window has reported its cell size.
+    const INPUT: &str = r#"import os, signal, struct, fcntl, termios, tty
+def size(*_):
+    rows, cols = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8)))[:2]
+    os.write(1, f"SIZE-{rows}x{cols}\r\n".encode())
+signal.signal(signal.SIGWINCH, size)
+tty.setraw(0)
+os.write(1, b"\033[?1000h\033[?1006hINPUT-READY\r\n")
+while True:
+    try:
+        data = os.read(0, 1024)
+    except InterruptedError:
+        continue
+    os.write(1, f"GOT-{data.hex()}\r\n".encode())
+    if data == b"g":
+        os.write(1, b"\033_Ga=T,f=32,s=1,v=1,i=7;/////w==\033\\\r\n")
+        os.write(1, b'\033P0;1;0q"1;1;8;6#0;2;100;0;0!8~\033\\\r\n')
+        os.write(1, b"IMAGES-DONE\r\n")
+"#;
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn input_over_the_prepared_forward() {
+        use yinz_native_terminal::ForwardedWindow;
+        let far = Far::new();
+        let local = Local::new();
+        let name = unique("ynt-input");
+        let script = far.upload("input.py", INPUT);
+        far.create(&name, "python3", &[&script]);
+        // The production preparation, reaching ssh through the configured environment.
+        let config = local.root().join("config/config.kdl");
+        std::fs::write(
+            &config,
+            format!("env {{\n    PATH {:?}\n}}\n", local.path_env()),
+        )
+        .unwrap();
+        let opts = yinz_cli::args::CliArgs {
+            config: Some(config),
+            config_dir: Some(local.root().join("config")),
+            ..Default::default()
+        };
+        let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
+        let prepare_opts = opts.clone();
+        let session = name.clone();
+        let mut window = ForwardedWindow::start_remote(
+            opts,
+            yinz_cli::args::TerminalArgs {
+                rows: Some(16),
+                cols: Some(60),
+                ..Default::default()
+            },
+            HOST.into(),
+            Box::new(move |cancelled: &AtomicBool, limit| {
+                crate::native_remote::prepare(
+                    &paths,
+                    &prepare_opts,
+                    HOST,
+                    Some(&session),
+                    false,
+                    cancelled,
+                    limit,
+                )
+            }),
+            TIMEOUT,
+        )
+        .unwrap();
+        window
+            .pump_until("the pane to be ready", TIMEOUT, |w| w.shows("INPUT-READY"))
+            .unwrap();
+        window.key("a").unwrap();
+        window
+            .pump_until("the key", TIMEOUT, |w| w.shows("GOT-61"))
+            .unwrap();
+        window.key("g").unwrap();
+        window
+            .pump_until("a Kitty and a Sixel image", TIMEOUT, |w| {
+                w.shows("IMAGES-DONE")
+                    && w.state().graphics().placements().next().is_some()
+                    && w.state().sixels().chunks().next().is_some()
+            })
+            .unwrap();
+        window.paste("xyz").unwrap();
+        window
+            .pump_until("the paste", TIMEOUT, |w| w.shows("78797a"))
+            .unwrap();
+        window.pointer(3, 5).unwrap();
+        window.left_button(true).unwrap();
+        window.left_button(false).unwrap();
+        // An SGR mouse report starts with ESC [ <.
+        window
+            .pump_until("the mouse report", TIMEOUT, |w| w.shows("GOT-1b5b3c"))
+            .unwrap();
+        window
+            .resize(yinz_types::pane_size::Size { rows: 20, cols: 70 })
+            .unwrap();
+        window
+            .pump_until("the resize", TIMEOUT, |w| w.shows("SIZE-20x70"))
+            .unwrap();
+        let forwards = local.forwards();
+        assert_eq!(forwards.len(), 1, "{forwards:?}");
+        drop(window);
+        // The forward is this test process's child, owned by the window's attachment.
+        let pid = Pid::from_raw(forwards[0]);
+        assert_eq!(
+            nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG)),
+            Err(nix::errno::Errno::ECHILD),
+            "the forward outlived the window"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn auth_and_host_key_failures_through_the_cli() {
+        let local = Local::new();
+        for (mode, expected) in [
+            (Mode::Auth, vec!["Permission denied", "Check key/agent authentication"]),
+            (
+                Mode::HostKey,
+                vec![
+                    "Host key verification failed.",
+                    "Verify yinz-remote-pane's host key by connecting once with `ssh yinz-remote-pane` in a terminal, then retry.",
+                ],
+            ),
+        ] {
+            local.validate_failing_wrapper(mode, expected[0]);
+            let (mut command, stderr) = local.terminal(
+                mode,
+                &["any-session", "--headless", "--duration-secs", "60"],
+                mode.as_str(),
+            );
+            let status = command.status().unwrap();
+            let stderr = std::fs::read_to_string(stderr).unwrap();
+            assert_eq!(status.code(), Some(1), "{stderr}");
+            for expected in expected {
+                assert!(stderr.contains(expected), "{stderr}");
+            }
+            assert!(local.forwards().is_empty(), "a failed bootstrap started a forward");
+            local.released();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn sigterm_during_real_bootstrap() {
+        let far = Far::new();
+        let local = Local::new();
+        let name = unique("ynt-cancel");
+        far.create(&name, "sh", &["-c", "echo READY; exec sleep 100000"]);
+        let (mut command, stderr) = local.terminal(Mode::Hang, &[&name, "--headless"], "cancel");
+        let mut child = command.spawn().unwrap();
+        wait_until("the forward to start", || !local.forwards().is_empty());
+        kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM).unwrap();
+        let status = wait_exit(&mut child, "the cancelled run to exit");
+        let stderr = std::fs::read_to_string(stderr).unwrap();
+        assert_eq!(status.code(), Some(143), "{stderr}");
+        assert!(!stderr.contains("Error:"), "{stderr}");
+        local.released();
+    }
+
+    /// Attach, wait for the far-side marker, signal, and check the forward is released while
+    /// the session keeps running.
+    fn post_attach_signal(
+        far: &Far,
+        local: &Local,
+        name: &str,
+        extra: &[&str],
+        sig: Signal,
+        label: &str,
+    ) {
+        let capture = local.root().join(format!("{label}.frames"));
+        let mut args = vec![name, "--record", capture.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let (mut command, stderr) = local.terminal(Mode::Pass, &args, label);
+        let mut child = command.spawn().unwrap();
+        let mut replay = Replay::new();
+        watch(
+            &mut child,
+            &capture,
+            &mut replay,
+            "the first repaint",
+            |r| r.painted(),
+        );
+        let marker = format!("MARK-{label}");
+        far.type_into(name, &format!("echo {}{}\n", &marker[..5], &marker[5..]));
+        watch(
+            &mut child,
+            &capture,
+            &mut replay,
+            "the far-side marker",
+            |r| r.shows(&marker),
+        );
+        kill(Pid::from_raw(child.id() as i32), sig).unwrap();
+        let status = wait_exit(&mut child, &format!("{label} to exit"));
+        let stderr = std::fs::read_to_string(stderr).unwrap();
+        assert_eq!(status.code(), Some(128 + sig as i32), "{label}: {stderr}");
+        assert!(
+            !stderr.contains("Error:") && !stderr.contains("Lost the connection"),
+            "{label}: {stderr}"
+        );
+        local.released();
+        assert!(local.listed(name), "{label}: the remote session ended");
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn post_attach_signals_release_the_real_forward() {
+        let far = Far::new();
+        let local = Local::new();
+        let name = unique("ynt-signal");
+        far.own(&name);
+        post_attach_signal(
+            &far,
+            &local,
+            &name,
+            &["--create", "--headless"],
+            Signal::SIGTERM,
+            "sigterm",
+        );
+        post_attach_signal(
+            &far,
+            &local,
+            &name,
+            &["--headless"],
+            Signal::SIGHUP,
+            "sighup",
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture and a graphical desktop"]
+    fn graphical_post_attach_sigterm_releases_the_real_forward() {
+        assert_graphical();
+        let far = Far::new();
+        let local = Local::new();
+        let name = unique("ynt-gsignal");
+        far.own(&name);
+        post_attach_signal(
+            &far,
+            &local,
+            &name,
+            &["--create"],
+            Signal::SIGTERM,
+            "graphical-sigterm",
+        );
+    }
+}

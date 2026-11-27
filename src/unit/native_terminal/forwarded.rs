@@ -876,9 +876,11 @@ fn assert_ordered_effects(log: &Log, from: usize, n: usize) {
             .unwrap_or_else(|| panic!("no {name}-{n} frame\n{}", log.describe()))
     };
     let (bell_marker, note_marker, copy_marker) = (marker("BELL"), marker("NOTE"), marker("COPY"));
+    // `from` is the event count before the command, so the notification can be event `from`
+    // itself when the screen relays it before anything else.
     assert!(
         bell <= bell_marker
-            && note > from
+            && note >= from
             && copy <= copy_marker
             && bell_marker <= note_marker
             && note_marker <= copy_marker,

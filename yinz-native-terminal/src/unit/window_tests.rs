@@ -7352,3 +7352,220 @@ fn startup_error_config_failure_is_shown_with_default_settings() {
         .unwrap()
         .contains("initial_rows"));
 }
+
+/// A window App connecting through `prepare`, with the wakes its worker posts.
+#[cfg(unix)]
+fn connecting_app(
+    show_errors: bool,
+    prepare: crate::remote::Prepare,
+) -> (
+    App,
+    Arc<crate::remote::Attachment>,
+    std::thread::JoinHandle<()>,
+    Receiver<u64>,
+) {
+    let (wake, wakes) = mpsc::channel();
+    let mut app = switch_app(CliArgs::default());
+    app.connection_geometry.received_frame = false;
+    app.show_errors = show_errors;
+    app.wake_reader = Arc::new(move |id| wake.send(id).is_ok());
+    let attachment = Arc::new(crate::remote::Attachment::default());
+    let worker = app
+        .start_remote("box".into(), prepare, attachment.clone(), None)
+        .unwrap();
+    (app, attachment, worker, wakes)
+}
+
+/// A preparation that runs until its flag is raised, then reports the cancellation.
+#[cfg(unix)]
+fn until_cancelled() -> crate::remote::Prepare {
+    Box::new(|cancelled, _| {
+        while !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        anyhow::bail!("startup cancelled")
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_connecting_shows_its_host_and_cancels_on_escape_or_close() {
+    for close in [false, true] {
+        let (mut app, attachment, worker, _wakes) = connecting_app(true, until_cancelled());
+        let connecting = app.connecting.as_ref().unwrap();
+        assert_eq!(connecting.title(), "Yinz: connecting to box");
+        let text = "Connecting to box\u{2026} Press Esc or close this window to cancel.";
+        assert_eq!(connecting.notice, text);
+        let expected = notice_scene(
+            Notice::Text(text),
+            &mut app.cache,
+            (768, 384),
+            (0, 0),
+            crate::render::scene::Margins::default(),
+        );
+        assert_eq!(app.switch_overlay((768, 384), (0, 0)), Some(expected));
+        // Input while connecting reaches no session and does not end the run.
+        app.connecting_key(&Key::Character("a".into()), || panic!("only Esc cancels"));
+        app.paste().unwrap();
+        assert!(app.sender.is_none() && app.cancelled.is_none());
+        let mut exited = false;
+        if close {
+            app.event(WindowEvent::CloseRequested, || exited = true)
+                .unwrap();
+        } else {
+            app.connecting_key(&Key::Named(NamedKey::Escape), || exited = true);
+        }
+        assert!(exited);
+        assert_eq!(app.cancelled, Some(yinz_client::INTERRUPTED_EXIT_STATUS));
+        assert!(attachment
+            .cancelled
+            .load(std::sync::atomic::Ordering::Acquire));
+        assert!(!attachment.attach(), "a cancelled run never attaches");
+        app.finish_remote(&attachment, Some(worker));
+        assert!(!window_state_path(&app.paths).try_exists().unwrap());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_connecting_has_no_first_frame_deadline() {
+    let (mut app, attachment, worker, _wakes) = connecting_app(true, until_cancelled());
+    let late = app.connection_geometry.first_frame_deadline + Duration::from_secs(60);
+    assert!(!app.first_frame_overdue(late));
+    app.finish_remote(&attachment, Some(worker));
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_preparation_errors_keep_their_text() {
+    for message in [
+        "SSH bootstrap on box failed (exit status: 255). Check key/agent authentication and that compatible Yinz is on the remote PATH: Permission denied (publickey).",
+        "run remote session bootstrap on box: Host key verification failed.\nVerify box's host key by connecting once with `ssh box` in a terminal, then retry.",
+    ] {
+        for show_errors in [true, false] {
+            let (mut app, attachment, worker, wakes) = connecting_app(
+                show_errors,
+                Box::new(move |_, _| Err(anyhow!("{message}"))),
+            );
+            assert_eq!(wakes.recv_timeout(Duration::from_secs(10)), Ok(REMOTE_WAKE));
+            let mut exited = false;
+            app.remote_wake(|| exited = true);
+            assert!(app.connecting.is_none());
+            assert_eq!(format!("{:#}", app.error.as_ref().unwrap()), message);
+            if show_errors {
+                assert!(!exited, "the error window stays open");
+                assert_eq!(
+                    app.startup_error.as_deref(),
+                    Some(startup_error_text(&anyhow!("{message}"), app.paths.log_file()).as_str())
+                );
+            } else {
+                assert!(exited && app.startup_error.is_none());
+            }
+            // A signal still ends a run whose error is shown.
+            assert!(attachment.cancel(143));
+            let mut exited = false;
+            app.remote_wake(|| exited = true);
+            assert!(exited);
+            assert_eq!(app.cancelled, Some(143));
+            app.finish_remote(&attachment, Some(worker));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_success_installs_the_forwarded_attachment_at_the_measured_grid() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    if stub_ssh() {
+        return;
+    }
+    let (fixture, prepared) = Fixture::start(
+        "window::tests::remote_success_installs_the_forwarded_attachment_at_the_measured_grid",
+        Mode::Serve,
+    );
+    let (go, ready) = mpsc::channel::<()>();
+    let (mut app, attachment, worker, wakes) = connecting_app(
+        true,
+        Box::new(move |_, _| {
+            ready.recv().unwrap();
+            Ok(prepared)
+        }),
+    );
+    // The window measured a grid other than its seed before the preparation finished.
+    let measured = Size { rows: 7, cols: 33 };
+    *app.connecting.as_ref().unwrap().grid.lock().unwrap() = measured;
+    let opened_at = app.connection_geometry.first_frame_deadline;
+    std::thread::sleep(Duration::from_millis(20));
+    go.send(()).unwrap();
+    assert_eq!(wakes.recv_timeout(Duration::from_secs(30)), Ok(REMOTE_WAKE));
+    fixture.wait_for("opened 33x7");
+    fixture.wait_for("attached");
+    app.remote_wake(|| panic!("a successful attachment keeps the window open"));
+    assert!(app.connecting.is_none() && app.error.is_none());
+    assert!(app.sender.is_some() && app.prepared.is_some());
+    assert!(matches!(
+        &app.endpoint,
+        session::Endpoint::Forwarded(Some(host)) if host == "host"
+    ));
+    assert_eq!(app.args.session_name.as_deref(), Some("work"));
+    assert!(app.connection_geometry.first_frame_deadline > opened_at);
+    assert!(!attachment.attach(), "the window already attached");
+    // Releasing the attachment detaches before the forward goes away, leaving nothing behind.
+    app.finish_remote(&attachment, Some(worker));
+    assert!(app.sender.is_none() && app.prepared.is_none());
+    assert!(fixture.reaped(), "the forward outlived its attachment");
+    assert!(!fixture.socket().exists());
+}
+
+/// PR6 in the window: a signal after the preparation finished, but before the window installs
+/// it, wins; the late attachment is released and the run ends with the signal's status.
+#[cfg(unix)]
+#[test]
+fn remote_signal_before_install_releases_the_late_attachment() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    if stub_ssh() {
+        return;
+    }
+    let (fixture, prepared) = Fixture::start(
+        "window::tests::remote_signal_before_install_releases_the_late_attachment",
+        Mode::Serve,
+    );
+    let (mut app, attachment, worker, wakes) =
+        connecting_app(true, Box::new(move |_, _| Ok(prepared)));
+    assert_eq!(wakes.recv_timeout(Duration::from_secs(30)), Ok(REMOTE_WAKE));
+    fixture.wait_for("attached");
+    assert!(attachment.cancel(143), "the run had not attached");
+    let mut exited = false;
+    app.remote_wake(|| exited = true);
+    assert!(exited);
+    assert_eq!(app.cancelled, Some(143));
+    assert!(app.sender.is_none());
+    // The undelivered result is dropped with the channel, releasing its forward.
+    app.finish_remote(&attachment, Some(worker));
+    assert!(fixture.reaped(), "a cancelled attachment kept its forward");
+}
+
+/// A result that arrives after the window ended is released by the join.
+#[cfg(unix)]
+#[test]
+fn remote_late_result_is_released_after_the_window_ends() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    if stub_ssh() {
+        return;
+    }
+    let (fixture, prepared) = Fixture::start(
+        "window::tests::remote_late_result_is_released_after_the_window_ends",
+        Mode::Serve,
+    );
+    let (mut app, attachment, worker, _wakes) = connecting_app(
+        true,
+        Box::new(move |cancelled, _| {
+            while !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(prepared)
+        }),
+    );
+    app.finish_remote(&attachment, Some(worker));
+    assert!(fixture.reaped(), "the late attachment kept its forward");
+}

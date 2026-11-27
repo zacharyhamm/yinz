@@ -17,6 +17,19 @@ pub struct ForwardedWindow {
     /// The inner surface size, in physical pixels, that measurement reports.
     surface: PhysicalSize<u32>,
     exited: bool,
+    /// A remote run's state and preparation worker, finished as `run_remote` finishes them.
+    remote: Option<(
+        Arc<crate::remote::Attachment>,
+        Option<std::thread::JoinHandle<()>>,
+    )>,
+}
+
+impl Drop for ForwardedWindow {
+    fn drop(&mut self) {
+        if let Some((attachment, worker)) = self.remote.take() {
+            self.app.finish_remote(&attachment, worker);
+        }
+    }
 }
 
 impl ForwardedWindow {
@@ -32,7 +45,7 @@ impl ForwardedWindow {
         let (wake, wakes) = mpsc::channel();
         let paths = std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process()?);
         let config = load_native_config(&opts, &paths)?;
-        let connection = session::forwarded(stream, host, name, &args, focus);
+        let connection = session::forwarded(stream, host, name, &args, focus, args.opening_size());
         let mut app = App::new(
             paths,
             args,
@@ -48,7 +61,63 @@ impl ForwardedWindow {
             wakes,
             surface,
             exited: false,
+            remote: None,
         })
+    }
+
+    /// Open the window as `run_remote` does: `prepare` runs on the production worker while the
+    /// window is connecting, and the attachment is installed from its result at the window's
+    /// grid. Returns once installed, or with the error the window would show.
+    pub fn start_remote(
+        opts: CliArgs,
+        args: TerminalArgs,
+        host: String,
+        prepare: crate::remote::Prepare,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let (wake, wakes) = mpsc::channel();
+        let paths = std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process()?);
+        let config = load_native_config(&opts, &paths)?;
+        let mut app = App::new(
+            paths,
+            args,
+            opts,
+            config,
+            Arc::new(move |id| wake.send(id).is_ok()),
+            Clipboard::in_memory,
+        )?;
+        let attachment = Arc::new(crate::remote::Attachment::default());
+        let worker = app.start_remote(host, prepare, attachment.clone(), None)?;
+        let surface = Self::surface_for(&app, app.connection_geometry.seed);
+        let mut window = Self {
+            app,
+            wakes,
+            surface,
+            exited: false,
+            remote: Some((attachment, Some(worker))),
+        };
+        let limit = Instant::now() + timeout;
+        while window.app.connecting.is_some() {
+            let now = Instant::now();
+            anyhow::ensure!(now < limit, "timed out connecting the remote window");
+            match window.wakes.recv_timeout(limit - now) {
+                Ok(REMOTE_WAKE) => {
+                    let mut exited = false;
+                    window.app.remote_wake(|| exited = true);
+                    window.exited |= exited;
+                },
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {},
+                Err(RecvTimeoutError::Disconnected) => bail!("remote wake channel closed"),
+            }
+        }
+        if let Some(error) = window.app.error.take() {
+            return Err(error);
+        }
+        anyhow::ensure!(
+            window.app.sender.is_some(),
+            "the remote window installed no attachment"
+        );
+        Ok(window)
     }
 
     /// The inner size whose measurement yields `grid` with the live cell and padding.

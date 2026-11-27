@@ -1,0 +1,198 @@
+//! `yinz terminal --remote HOST [SESSION] [--create]`: a native window over a forward this
+//! process prepares through OpenSSH, without prompts and off the window loop.
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+use yinz_cli::args::{CliArgs, TerminalArgs};
+use yinz_client::remote_sessions::{self, Discovered, PreparedRemote, RemoteTarget};
+use yinz_native_terminal::{Ended, RemoteExit};
+use yinz_process::ssh;
+use yinz_runtime::errors::prelude::*;
+
+const LOCAL_OVERRIDES: &str = "yinz terminal --remote does not support local session, layout, \
+     working-directory or data-directory overrides; configure the session on the remote host";
+
+/// Refuse what only a local session could use, before any window or SSH.
+fn validate(args: &TerminalArgs, opts: &CliArgs, host: &str) -> Result<()> {
+    anyhow::ensure!(
+        args.working_directory.is_none()
+            && opts.session.is_none()
+            && opts.server.is_none()
+            && opts.pty_host.is_none()
+            && opts.server_termios.is_none()
+            && opts.max_panes.is_none()
+            && opts.layout.is_none()
+            && opts.layout_string.is_none()
+            && opts.new_session_with_layout.is_none()
+            && opts.data_dir.is_none(),
+        "{LOCAL_OVERRIDES}"
+    );
+    anyhow::ensure!(
+        args.session_name.is_some() || !args.create,
+        "yinz terminal --remote with --create requires a session name"
+    );
+    ssh::validate_ssh_host(host).context("validate SSH host")?;
+    if let Some(name) = &args.session_name {
+        remote_sessions::validate_name(name).context("validate remote session name")?;
+    }
+    Ok(())
+}
+
+/// Discovery's and the whole preparation's deadlines, taken once: discovery keeps
+/// `prepare_remote`'s own cap, and both stay within one connection budget and, for a bounded
+/// run, within its duration.
+pub(crate) fn connect_deadlines(now: Instant, limit: Option<Instant>) -> (Instant, Instant) {
+    let bootstrap = limit.map_or(now + remote_sessions::CONNECT_BUDGET, |limit| {
+        limit.min(now + remote_sessions::CONNECT_BUDGET)
+    });
+    (
+        bootstrap.min(now + remote_sessions::DISCOVERY_BUDGET),
+        bootstrap,
+    )
+}
+
+fn no_sessions(host: &str) -> anyhow::Error {
+    anyhow!(
+        "No yinz sessions found on {host}. Create one with `yinz terminal --remote {host} --create NAME`."
+    )
+}
+
+fn choose_session(host: &str, rows: &[yinz_cli::session_picker::PickerRow]) -> anyhow::Error {
+    let names: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match &row.destination {
+            Some(yinz_cli::session_picker::Destination::Remote { name, .. }) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    anyhow!(
+        "Choose a session on {host} with `yinz terminal --remote {host} SESSION`. Sessions on {host}: {}",
+        names.join(", ")
+    )
+}
+
+/// The one-line hint a host-key failure gains; other failures keep their text unchanged.
+pub(crate) fn with_host_key_hint(error: anyhow::Error, host: &str) -> anyhow::Error {
+    let text = format!("{error:#}");
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("host key verification failed")
+        || lower.contains("remote host identification has changed")
+    {
+        anyhow!(
+            "{text}\nVerify {host}'s host key by connecting once with `ssh {host}` in a terminal, then retry."
+        )
+    } else {
+        error
+    }
+}
+
+/// The session the arguments name, or the host's only running one.
+fn target(
+    host: &str,
+    session: Option<&str>,
+    create: bool,
+    cancelled: &AtomicBool,
+    discovery: Instant,
+    env: &yinz_types::envs::EnvironmentVariables,
+) -> Result<RemoteTarget> {
+    match (session, create) {
+        (Some(name), true) => Ok(RemoteTarget::Create(name.to_owned())),
+        (Some(name), false) => Ok(RemoteTarget::Attach(name.to_owned())),
+        (None, _) => {
+            let rows = remote_sessions::discover_until(host, cancelled, discovery, env)?;
+            ssh::check_cancelled(Some(cancelled))?;
+            match remote_sessions::select_discovered(rows) {
+                Discovered::Only(name) => Ok(RemoteTarget::Attach(name.into_string())),
+                Discovered::Empty => Err(no_sessions(host)),
+                Discovered::Choose(rows) => Err(choose_session(host, &rows)),
+            }
+        },
+    }
+}
+
+pub(crate) fn prepare(
+    paths: &yinz_runtime::RuntimePaths,
+    opts: &CliArgs,
+    host: &str,
+    session: Option<&str>,
+    create: bool,
+    cancelled: &AtomicBool,
+    limit: Option<Instant>,
+) -> Result<PreparedRemote> {
+    let (discovery, deadline) = connect_deadlines(Instant::now(), limit);
+    // Read here, so a configuration that cannot be read reaches the startup error window.
+    let config =
+        crate::remote_session::read_local_config(paths, opts).context("read SSH configuration")?;
+    let target = target(host, session, create, cancelled, discovery, &config.env)?;
+    remote_sessions::prepare_remote(
+        paths.socket_dir(),
+        host,
+        target,
+        &config.env,
+        deadline,
+        cancelled,
+    )
+}
+
+/// Run the remote window or capture. Command-line mistakes are returned before any window.
+pub(crate) fn run(
+    paths: &yinz_runtime::RuntimePaths,
+    args: TerminalArgs,
+    opts: CliArgs,
+    host: String,
+) -> Result<Ended> {
+    validate(&args, &opts, &host)?;
+    let launch = {
+        let paths = paths.clone();
+        let opts = opts.clone();
+        let host = host.clone();
+        let session = args.session_name.clone();
+        let create = args.create;
+        Box::new(move |cancelled: &AtomicBool, limit: Option<Instant>| {
+            prepare(
+                &paths,
+                &opts,
+                &host,
+                session.as_deref(),
+                create,
+                cancelled,
+                limit,
+            )
+            .map_err(|error| with_host_key_hint(error, &host))
+        })
+    };
+    yinz_native_terminal::run_remote(
+        std::sync::Arc::new(paths.clone()),
+        args,
+        opts,
+        host,
+        launch,
+        RemoteExit {
+            publish: crate::remote_commands::publish_exit_signal,
+            terminate: crate::remote_commands::exit,
+        },
+    )
+}
+
+/// End a remote `yinz terminal` run. Every outcome exits through `remote_commands::exit`, which
+/// serializes with a signal's exit and keeps its 128+N status.
+pub(crate) fn finish(result: Result<Ended>) -> ! {
+    match result {
+        Ok(Ended::Normally) => crate::remote_commands::exit(0),
+        Ok(Ended::Cancelled(status)) => crate::remote_commands::exit(status),
+        Err(error) => {
+            if let Some(status) = crate::remote_commands::exit_signal() {
+                // The signal closed the forward; that is how this run ended, not an error.
+                log::info!("yinz terminal ended by signal ({status}): {error:#}");
+            } else {
+                // A desktop launch has nowhere to show stderr; the client log keeps the cause.
+                log::error!("yinz terminal failed: {error:#}");
+                eprintln!("Error: {error:#}");
+            }
+            crate::remote_commands::exit(1)
+        },
+    }
+}
+
+#[cfg(test)]
+#[path = "unit/native_remote.rs"]
+mod tests;

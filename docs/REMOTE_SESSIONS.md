@@ -6,7 +6,43 @@ compatibility checks as the terminal client, owning that forward for one attachm
 It negotiates portable media, inline or in ACK-paced chunks, and never relies on a
 path on the remote host. It uses the remote server's session settings.
 See [native attachment and recovery](native-terminal.md#structured-rendering-protocol)
-for the wire contract and the current CLI boundary.
+for the wire contract.
+
+## Native window
+
+`yinz terminal --remote HOST` opens a native window on your machine attached to a session
+on an SSH host. HOST is an `ssh_config` alias or `user@host`:
+
+```sh
+yinz terminal --remote build-box work            # attach to the session named work
+yinz terminal --remote build-box work --create   # create work if it does not exist
+yinz terminal --remote user@host                 # attach to the host's only running session
+```
+
+`--remote` works before or after `terminal`. Without a session name, the window attaches to
+the only running session on the host. It never creates one: with no sessions, or several, it
+reports the host's sessions and the command to run. `--create` requires a session name.
+
+- **Authentication.** SSH runs without prompts (`BatchMode=yes`), so the host needs key or
+  agent authentication. Accept a new host key once with `ssh HOST` in a terminal; a host-key
+  failure says so.
+- **Connecting.** The window opens at once with "Connecting to HOST" while SSH discovers,
+  bootstraps and forwards the session off the window's event loop. Esc or closing the window
+  cancels it and exits 130. SIGINT, SIGTERM, SIGHUP and SIGQUIT cancel it, or end an
+  established attachment, with status 128+N.
+- **Errors.** A desktop launch, whose stderr is not a terminal, shows authentication,
+  host-key, bootstrap and compatibility failures in the startup error window until it is
+  closed. From a terminal, or with `--headless` or `--duration-secs`, they go to stderr and
+  the client log, and the command exits 1. Each keeps the message and suggested action that
+  `yinz attach --remote` gives.
+- **Local overrides.** `--working-directory`, `--session`, `--data-dir`, `--server`, layouts
+  and other local session options are refused before any SSH. Configure the session on the
+  remote host.
+- **Forward lifetime.** Each window owns one SSH forward for exactly as long as its
+  attachment. Detaching, the session exiting, closing the window, a startup failure or a
+  signal kills its ssh and removes its local socket. The remote session keeps running.
+- **Switching.** A forwarded window refuses to switch sessions. Reconnecting an established
+  window and switching across hosts are tracked separately (#95).
 
 Run the terminal client on your machine and keep the session server on an SSH host:
 

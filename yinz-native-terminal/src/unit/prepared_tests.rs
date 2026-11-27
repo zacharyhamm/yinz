@@ -16,7 +16,7 @@ const CONTROL: &str = "YINZ_TEST_PREPARED_CONTROL";
 
 /// How the stub forward behaves after its readiness connection.
 #[derive(Clone, Copy)]
-enum Mode {
+pub(crate) enum Mode {
     /// Accept one attachment, report it, and drop it when told to `close`.
     Serve,
     /// Unlink the socket and stop listening, so no attachment can connect.
@@ -33,7 +33,7 @@ impl Mode {
 }
 
 /// Serve the forward when this process is the stub `ssh`; true when it was.
-fn stub_ssh() -> bool {
+pub(crate) fn stub_ssh() -> bool {
     let Ok(role) = std::env::var(ROLE) else {
         return false;
     };
@@ -51,10 +51,13 @@ fn stub_ssh() -> bool {
         let (stream, _) = listener.accept().unwrap();
         let stream = interprocess::os::unix::uds_local_socket::Stream::from(stream);
         let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(stream.into());
-        assert!(matches!(
-            receiver.recv_client_msg(),
-            IpcRecv::Msg(ClientToServerMsg::AttachClient { .. }, _)
-        ));
+        let IpcRecv::Msg(ClientToServerMsg::AttachClient { cli_assets, .. }, _) =
+            receiver.recv_client_msg()
+        else {
+            panic!("the attachment did not open with AttachClient");
+        };
+        let size = cli_assets.terminal_window_size;
+        writeln!(control, "opened {}x{}", size.cols, size.rows).unwrap();
         writeln!(control, "attached").unwrap();
         let mut line = String::new();
         BufReader::new(&control).read_line(&mut line).unwrap();
@@ -74,7 +77,7 @@ struct Control {
 }
 
 /// A prepared attachment over a stub forward in `mode`, with its control channel and pid.
-struct Fixture {
+pub(crate) struct Fixture {
     _dir: tempfile::TempDir,
     socket: PathBuf,
     control: Watched<Control>,
@@ -82,7 +85,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn start(test: &str, mode: Mode) -> (Self, PreparedRemote) {
+    pub(crate) fn start(test: &str, mode: Mode) -> (Self, PreparedRemote) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         write_warm_script(
@@ -140,7 +143,7 @@ impl Fixture {
         )
     }
 
-    fn wait_for(&self, line: &str) {
+    pub(crate) fn wait_for(&self, line: &str) {
         self.control.wait_until(
             &format!("the stub forward to report {line:?}"),
             default_timeout(),
@@ -148,24 +151,24 @@ impl Fixture {
         );
     }
 
-    fn tell(&self, line: &str) {
+    pub(crate) fn tell(&self, line: &str) {
         let mut control = self.control.lock();
         writeln!(control.writer.as_mut().unwrap(), "{line}").unwrap();
     }
 
-    fn alive(&self) -> bool {
+    pub(crate) fn alive(&self) -> bool {
         let mut status = 0;
         unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) == 0 }
     }
 
     /// Killed and waited for by its owner, so no longer this process's child.
-    fn reaped(&self) -> bool {
+    pub(crate) fn reaped(&self) -> bool {
         let mut status = 0;
         let result = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
         result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
     }
 
-    fn socket(&self) -> &Path {
+    pub(crate) fn socket(&self) -> &Path {
         &self.socket
     }
 }

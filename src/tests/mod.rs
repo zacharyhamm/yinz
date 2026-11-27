@@ -13,3 +13,8 @@ mod native_media_ssh;
 #[cfg(feature = "native-terminal")]
 #[path = "../unit/native_remote_prepare_ssh.rs"]
 mod native_remote_prepare_ssh;
+/// `yinz terminal --remote` end to end over real SSH and the fixture's alias, run by
+/// `cargo x remote-test`.
+#[cfg(feature = "native-terminal")]
+#[path = "../unit/native_terminal_remote_ssh.rs"]
+mod native_terminal_remote_ssh;
