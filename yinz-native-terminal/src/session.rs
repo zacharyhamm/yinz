@@ -36,7 +36,30 @@ pub fn send(sender: &Sender, message: ClientToServerMsg) -> Result<()> {
         .lock()
         .map_err(|_| anyhow!("native IPC sender lock poisoned"))?
         .send_client_msg(message)
-        .context("send native client message")
+        .map_err(mark_send_failure)
+}
+
+/// A send that failed because the connection is gone; displays as the unmarked send context.
+#[derive(Debug)]
+pub struct SendFailed;
+
+impl std::fmt::Display for SendFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("send native client message")
+    }
+}
+
+impl std::error::Error for SendFailed {}
+
+/// Mark a send failure as a lost connection only when it is an I/O failure, the condition under
+/// which the IPC sender closes. Encoding and frame-size refusals happen before any byte is
+/// written and leave the connection usable, so they keep the plain context.
+pub(crate) fn mark_send_failure(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<std::io::Error>() {
+        error.context(SendFailed)
+    } else {
+        error.context("send native client message")
+    }
 }
 pub fn action(sender: &Sender, action: Action) -> Result<()> {
     send(
@@ -173,6 +196,19 @@ impl Endpoint {
             Self::Local => format!("`yinz attach -- {name}`"),
             Self::Forwarded(Some(host)) => format!("`yinz attach --remote={} -- {name}`", shell_argument(host)),
             Self::Forwarded(None) => format!("`yinz attach --remote HOST -- {name}`, replacing HOST with the host used to establish the forward"),
+        }
+    }
+
+    /// The native window command that reopens `name` on a forward's host, if the host is known.
+    /// `--` keeps a session name that starts with '-' positional; ssh refuses such hosts.
+    pub fn native_attach(&self, name: &str) -> Option<String> {
+        match self {
+            Self::Forwarded(Some(host)) => Some(format!(
+                "yinz terminal --remote {} -- {}",
+                shell_argument(host),
+                shell_argument(name)
+            )),
+            Self::Local | Self::Forwarded(None) => None,
         }
     }
 

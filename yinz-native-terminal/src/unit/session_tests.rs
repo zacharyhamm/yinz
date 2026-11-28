@@ -93,6 +93,65 @@ fn render_negotiation_fallback_passes_literal_shell_arguments() {
 }
 
 #[test]
+fn connection_lost_native_attach_passes_literal_shell_arguments() {
+    for (host, name, expected) in [
+        ("box", "-dev", "yinz terminal --remote box -- -dev"),
+        (
+            "Team's Mac",
+            "-team's demo $HOME",
+            "yinz terminal --remote 'Team'\\''s Mac' -- '-team'\\''s demo $HOME'",
+        ),
+    ] {
+        let command = Endpoint::Forwarded(Some(host.into()))
+            .native_attach(name)
+            .unwrap();
+        assert_eq!(command, expected);
+        // Capture argv from the literal command displayed to the user.
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("yinz() {{ printf '%s\\n' \"$@\"; }}\n{command}"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            vec!["terminal", "--remote", host, "--", name]
+        );
+    }
+    assert_eq!(Endpoint::Local.native_attach("work"), None);
+    assert_eq!(Endpoint::Forwarded(None).native_attach("work"), None);
+}
+
+#[test]
+fn connection_lost_marks_only_io_send_failures() {
+    let refused = mark_send_failure(anyhow!(
+        "refusing to send a 70000000 byte IPC frame, over the 67108864 byte limit"
+    ));
+    assert!(refused.downcast_ref::<SendFailed>().is_none());
+    let broken = mark_send_failure(
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "IPC sender is closed").into(),
+    );
+    assert!(broken.downcast_ref::<SendFailed>().is_some());
+    // Both display as the send context they replace, with the cause below it.
+    for (error, cause) in [
+        (
+            &refused,
+            "refusing to send a 70000000 byte IPC frame, over the 67108864 byte limit",
+        ),
+        (&broken, "IPC sender is closed"),
+    ] {
+        assert_eq!(error.to_string(), "send native client message");
+        assert_eq!(
+            format!("{error:#}"),
+            format!("send native client message: {cause}")
+        );
+    }
+}
+
+#[test]
 fn unnamed_reconnect_creates_a_fresh_name_regardless_of_sessions_or_startup_args() {
     for names in [vec![], vec!["existing-a"], vec!["existing-a", "existing-b"]] {
         for terminal_name in [None, Some("stale-terminal")] {

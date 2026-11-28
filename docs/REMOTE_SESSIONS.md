@@ -35,13 +35,22 @@ reports the host's sessions and the command to run. `--create` requires a sessio
   closed. From a terminal, or with `--headless` or `--duration-secs`, they go to stderr and
   the client log, and the command exits 1. Each keeps the message and suggested action that
   `yinz attach --remote` gives, whether SSH fails while discovering sessions or while
-  bootstrapping a named one.
+  bootstrapping a named one. If a desktop launch loses its connection after the session
+  appears (the forward closes, as when a ServerAlive timeout ends ssh, or a write on it
+  fails), the window stays open titled "Yinz: lost connection to HOST". It
+  names the session, says it may still be running, and gives
+  `yinz terminal --remote HOST -- NAME` to reopen it. Esc or closing it exits 1. Detaching
+  and the session exiting still close the window with status 0, so the two stay
+  distinguishable. From a terminal, or with `--headless` or `--duration-secs`, a lost
+  connection goes to stderr and the client log, and the command exits 1.
 - **Local overrides.** `--working-directory`, `--session`, `--data-dir`, `--server`, layouts
   and other local session options are refused before any SSH. Configure the session on the
   remote host.
 - **Forward lifetime.** Each window owns one SSH forward for exactly as long as its
   attachment. Detaching, the session exiting, closing the window, a startup failure or a
-  signal kills its ssh and removes its local socket. The remote session keeps running.
+  signal kills its ssh and removes its local socket. A lost connection does so when the
+  window shows its explanation, not when that window is closed. The remote session keeps
+  running.
 - **Switching.** A forwarded window refuses to switch sessions. Reconnecting an established
   window and switching across hosts are tracked separately (#95).
 

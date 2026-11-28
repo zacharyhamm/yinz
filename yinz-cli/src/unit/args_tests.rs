@@ -194,6 +194,18 @@ fn native_terminal_help_shows_remote_attach_and_create() {
 }
 
 #[test]
+fn native_terminal_remote_takes_a_dash_leading_session_after_double_dash() {
+    // The lost-connection window prints `yinz terminal --remote HOST -- NAME`.
+    let parsed = try_parse_cli(["yinz", "terminal", "--remote", "box", "--", "-dev"]).unwrap();
+    assert_eq!(parsed.remote.as_deref(), Some("box"));
+    let Some(Command::Terminal(terminal)) = parsed.command else {
+        panic!("did not parse as terminal");
+    };
+    assert_eq!(terminal.session_name.as_deref(), Some("-dev"));
+    assert!(try_parse_cli(["yinz", "terminal", "--remote", "box", "-dev"]).is_err());
+}
+
+#[test]
 fn help_preserves_the_existing_cli() {
     for (args, expected) in [
         (

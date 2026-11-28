@@ -87,6 +87,8 @@ fn disconnected_connection_remains_fatal() {
     drop(sender);
     let error = receive_message(Some(&messages)).unwrap_err();
     assert!(error.to_string().contains("closed unexpectedly"));
+    assert!(connection_lost(&error));
+    assert!(connection_lost(&error.context("read the next frame")));
 }
 
 #[test]
@@ -7259,9 +7261,18 @@ fn startup_error_exit_before_first_frame_is_reported_only_with_the_window() {
 #[cfg(unix)]
 #[test]
 fn startup_error_failures_after_first_frame_or_without_window_exit() {
-    for (show_errors, received_frame) in [(false, false), (true, true)] {
+    for (show_errors, received_frame, remote) in [
+        (false, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let (_directory, mut app) = startup_error_app(show_errors);
         app.connection_geometry.received_frame = received_frame;
+        if remote {
+            // Only a lost connection is explained after the first repaint.
+            app.endpoint = session::Endpoint::Forwarded(Some("build host".into()));
+            app.attachment = Some(Arc::default());
+        }
         let mut exited = false;
         app.fail_with(anyhow!("late failure"), || exited = true);
         assert!(exited && app.startup_error.is_none());
@@ -7297,9 +7308,12 @@ fn startup_error_window_has_no_first_frame_deadline_and_exits_on_escape_or_close
     app.enter_startup_error(anyhow!("failed"));
     assert!(!app.first_frame_overdue(late));
 
-    app.startup_error_key(&Key::Character("x".into()), || panic!("only Esc exits"));
+    app.startup_error_key(&Key::Character("x".into()), false, || {
+        panic!("only Esc exits")
+    });
+    // A startup error has no typing to interrupt, so a repeating Esc still exits.
     let mut exited = false;
-    app.startup_error_key(&Key::Named(NamedKey::Escape), || exited = true);
+    app.startup_error_key(&Key::Named(NamedKey::Escape), true, || exited = true);
     assert!(exited);
     let mut exited = false;
     app.event(WindowEvent::CloseRequested, || exited = true)
@@ -7606,4 +7620,301 @@ fn remote_late_result_is_released_after_the_window_ends() {
     );
     app.finish_remote(&attachment, Some(worker));
     assert!(fixture.reaped(), "the late attachment kept its forward");
+}
+
+/// A `yinz terminal --remote` window on "build host" after its first repaint, attached over a
+/// socket pair whose peer is returned, with the reader's queue.
+#[cfg(unix)]
+fn connection_lost_app(
+    show_errors: bool,
+) -> (
+    App,
+    yinz_ipc::ipc::IpcReceiverWithContext<ClientToServerMsg>,
+    mpsc::SyncSender<ServerToClientMsg>,
+) {
+    let mut app = switch_app(CliArgs::default());
+    app.show_errors = show_errors;
+    app.endpoint = session::Endpoint::Forwarded(Some("build host".into()));
+    app.args.session_name = Some("work".into());
+    app.attachment = Some(Arc::default());
+    let (sender, peer) = switch_peer();
+    app.sender = Some(sender);
+    let (tx, messages) = mpsc::sync_channel(2);
+    app.messages = Some(messages);
+    (app, peer, tx)
+}
+
+/// The reader's error once its queue closed.
+#[cfg(unix)]
+fn closed_reader(app: &App, tx: mpsc::SyncSender<ServerToClientMsg>) -> anyhow::Error {
+    drop(tx);
+    receive_message(app.messages.as_ref()).unwrap_err()
+}
+
+#[cfg(unix)]
+fn assert_connection_lost_window(app: &App, cause: &str) {
+    let expected = connection_lost_text(
+        "build host",
+        "work",
+        "yinz terminal --remote 'build host' -- work",
+        &anyhow!("{cause}"),
+        app.paths.log_file(),
+    );
+    assert_eq!(app.startup_error.as_deref(), Some(expected.as_str()));
+    assert!(expected.starts_with(
+        "Lost the connection to build host. Press Esc or close this window to exit.\n\
+         The session work on build host may still be running. Reopen it with: \
+         yinz terminal --remote 'build host' -- work\n"
+    ));
+    assert_eq!(app.error_title, "Yinz: lost connection to build host");
+    assert!(app.sender.is_none() && app.messages.is_none() && app.prepared.is_none());
+    assert_eq!(format!("{:#}", app.error.as_ref().unwrap()), cause);
+    assert!(app.cancelled.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn connection_lost_after_first_frame_stays_open_until_escape_or_close() {
+    let (mut app, mut peer, tx) = connection_lost_app(true);
+    let error = closed_reader(&app, tx);
+    app.fail_with(error, || panic!("the lost connection stays on screen"));
+    assert_connection_lost_window(&app, "the native session connection closed unexpectedly");
+    // Releasing the attachment still tries to detach.
+    assert!(matches!(
+        peer.recv_client_msg().msg(),
+        Some((ClientToServerMsg::ClientExited, _))
+    ));
+    // Later failures keep the first cause.
+    app.fail_with(anyhow!("late failure"), || panic!("the window stays open"));
+    assert_eq!(
+        app.error.as_ref().unwrap().to_string(),
+        "the native session connection closed unexpectedly"
+    );
+    let late = app.connection_geometry.first_frame_deadline + Duration::from_secs(60);
+    assert!(!app.first_frame_overdue(late));
+    // Typing reaches no session; an Esc held into the window only repeats and leaves it open.
+    app.startup_error_key(&Key::Character("x".into()), false, || {
+        panic!("only Esc exits")
+    });
+    app.startup_error_key(&Key::Named(NamedKey::Escape), true, || {
+        panic!("a held Esc does not close the explanation")
+    });
+    let mut exited = false;
+    app.startup_error_key(&Key::Named(NamedKey::Escape), false, || exited = true);
+    assert!(exited);
+    let mut exited = false;
+    app.event(WindowEvent::CloseRequested, || exited = true)
+        .unwrap();
+    assert!(exited);
+    assert!(
+        app.cancelled.is_none(),
+        "closing the explanation fails the run"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn connection_lost_on_a_failed_write_shows_the_window() {
+    let (mut app, peer, _tx) = connection_lost_app(true);
+    drop(peer);
+    let error = app
+        .send(ClientToServerMsg::Action {
+            action: Action::NoOp,
+            terminal_id: None,
+            client_id: None,
+            is_cli_client: false,
+        })
+        .unwrap_err();
+    assert!(error.chain().any(|cause| cause.is::<std::io::Error>()));
+    assert!(connection_lost(&error));
+    assert_eq!(error.to_string(), "send native client message");
+    // The sender closed on the failed write; the next send is refused and marked too.
+    let next = app.send(ClientToServerMsg::ClientExited).unwrap_err();
+    assert_eq!(
+        format!("{next:#}"),
+        "send native client message: IPC sender is closed"
+    );
+    let next = next.context("ack frame");
+    assert!(connection_lost(&next));
+    app.fail_with(next, || panic!("the lost connection stays on screen"));
+    assert_connection_lost_window(
+        &app,
+        "ack frame: send native client message: IPC sender is closed",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn connection_lost_refused_oversized_paste_still_exits_on_a_live_connection() {
+    let (mut app, mut peer, _tx) = connection_lost_app(true);
+    let error = app
+        .send(ClientToServerMsg::Paste(
+            "x".repeat(yinz_ipc::MAX_IPC_FRAME_LEN + 1),
+        ))
+        .unwrap_err();
+    assert!(!connection_lost(&error), "{error:#}");
+    assert_eq!(error.to_string(), "send native client message");
+    assert!(
+        format!("{error:#}").contains("refusing to send"),
+        "{error:#}"
+    );
+    // The refusal wrote nothing, so the connection still works.
+    app.send(ClientToServerMsg::ClientExited).unwrap();
+    assert!(matches!(
+        peer.recv_client_msg().msg(),
+        Some((ClientToServerMsg::ClientExited, _))
+    ));
+    let mut exited = false;
+    app.fail_with(error, || exited = true);
+    assert!(exited && app.startup_error.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn connection_lost_normal_exit_after_first_frame_still_closes() {
+    let (mut app, _peer, _tx) = connection_lost_app(true);
+    let mut exited = false;
+    app.handle_message(
+        ServerToClientMsg::Exit {
+            exit_reason: ExitReason::Normal,
+        },
+        || exited = true,
+    )
+    .unwrap();
+    assert!(exited);
+    assert!(app.startup_error.is_none() && app.error.is_none() && app.cancelled.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn connection_lost_exits_in_windows_that_do_not_explain_it() {
+    for case in [
+        "terminal stderr",
+        "local",
+        "unknown host",
+        "library forward",
+    ] {
+        let (mut app, _peer, tx) = connection_lost_app(case != "terminal stderr");
+        match case {
+            "local" => app.endpoint = session::Endpoint::Local,
+            "unknown host" => app.endpoint = session::Endpoint::Forwarded(None),
+            // `run_forwarded` and `run_prepared` own their forward outside the window.
+            "library forward" => app.attachment = None,
+            _ => {},
+        }
+        let error = closed_reader(&app, tx);
+        let mut exited = false;
+        app.fail_with(error, || exited = true);
+        assert!(exited && app.startup_error.is_none(), "{case}");
+        assert_eq!(
+            app.error.as_ref().unwrap().to_string(),
+            "the native session connection closed unexpectedly",
+            "{case}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn connection_lost_during_a_signal_keeps_the_signal_status() {
+    // The signal closed the forward before its wake arrived.
+    let (mut app, _peer, tx) = connection_lost_app(true);
+    let attachment = app.attachment.clone().unwrap();
+    assert!(attachment.attach());
+    assert!(!attachment.cancel(143), "the run had attached");
+    let error = closed_reader(&app, tx);
+    let mut exited = false;
+    app.fail_with(error, || exited = true);
+    assert!(exited && app.startup_error.is_none());
+    assert_eq!(app.cancelled, Some(143));
+
+    // The connection was lost first; the signal still ends the explanation with its status.
+    let (mut app, _peer, tx) = connection_lost_app(true);
+    let attachment = app.attachment.clone().unwrap();
+    assert!(attachment.attach());
+    let error = closed_reader(&app, tx);
+    app.fail_with(error, || panic!("the lost connection stays on screen"));
+    assert!(app.startup_error.is_some());
+    assert!(!attachment.cancel(143));
+    let mut exited = false;
+    app.remote_wake(|| exited = true);
+    assert!(exited);
+    assert_eq!(app.cancelled, Some(143));
+}
+
+#[cfg(unix)]
+#[test]
+fn connection_lost_window_draws_its_explanation_first() {
+    let (mut app, _peer, tx) = connection_lost_app(true);
+    let error = closed_reader(&app, tx);
+    app.fail_with(error, || panic!("the lost connection stays on screen"));
+    let text = app.startup_error.clone().unwrap();
+    for size in [(768, 384), (240, 40)] {
+        let expected = notice_scene(
+            Notice::Startup(&text),
+            &mut app.cache,
+            size,
+            (0, 0),
+            crate::render::scene::Margins::default(),
+        );
+        assert_eq!(app.switch_overlay(size, (0, 0)), Some(expected));
+    }
+    assert!(text
+        .lines()
+        .next()
+        .unwrap()
+        .ends_with("Press Esc or close this window to exit."));
+}
+
+/// The explanation releases the forward: its ssh is killed and waited for, and its socket
+/// removed, while the window stays open.
+#[cfg(unix)]
+#[test]
+fn connection_lost_releases_the_forward_when_shown() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    if stub_ssh() {
+        return;
+    }
+    let (fixture, prepared) = Fixture::start(
+        "window::tests::connection_lost_releases_the_forward_when_shown",
+        Mode::Serve,
+    );
+    let (mut app, attachment, worker, wakes) =
+        connecting_app(true, Box::new(move |_, _| Ok(prepared)));
+    assert_eq!(
+        wakes.recv_timeout(yinz_test_support::default_timeout()),
+        Ok(REMOTE_WAKE)
+    );
+    fixture.wait_for("attached");
+    app.remote_wake(|| panic!("a successful attachment keeps the window open"));
+    assert!(app.sender.is_some() && app.prepared.is_some());
+    app.connection_geometry.received_frame = true;
+    // The stub drops the attachment while its ssh keeps running.
+    fixture.tell("close");
+    let error = loop {
+        let id = wakes
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        assert_eq!(id, app.connection_id);
+        match receive_message(app.messages.as_ref()) {
+            Err(error) => break error,
+            Ok(_) => continue,
+        }
+    };
+    assert!(connection_lost(&error), "{error:#}");
+    assert!(
+        fixture.alive(),
+        "the forward outlived the attachment until shown"
+    );
+    app.fail_with(error, || panic!("the lost connection stays on screen"));
+    assert_eq!(app.error_title, "Yinz: lost connection to host");
+    assert!(app
+        .startup_error
+        .as_deref()
+        .unwrap()
+        .contains("Reopen it with: yinz terminal --remote host -- work\n"));
+    assert!(app.sender.is_none() && app.messages.is_none() && app.prepared.is_none());
+    assert!(fixture.reaped(), "the explanation kept the forward");
+    assert!(!fixture.socket().exists());
+    app.finish_remote(&attachment, Some(worker));
 }

@@ -43,7 +43,14 @@ that start a graphical client unattended should use one of them.
 The window covers configuration and recording-destination errors, session
 preparation and connection, handshake timeouts, and a session that exits or
 reports an error before its first repaint. Failures after the first repaint
-close the window as before. If no display, GPU driver, or font is available, the
+close the window, with one exception: a desktop `yinz terminal --remote` window
+whose connection to the host is lost (the forward closes or a write on it fails)
+stays open in a window titled "Yinz: lost connection to HOST". It names the
+session, says the session may still be running, and gives the command that
+reopens it, `yinz terminal --remote HOST -- NAME`. Press Esc or close the window
+to exit with status 1; the cause also goes to the client log and stderr. Runs
+from a terminal, `--headless` runs and `--duration-secs` captures exit at once
+instead. See [Remote sessions](REMOTE_SESSIONS.md#native-window). If no display, GPU driver, or font is available, the
 window cannot open. The error then goes to the client log and stderr only, and
 the original startup error is still the one reported. Without a display, that
 message names `DISPLAY`/`WAYLAND_DISPLAY` and suggests `--headless`.

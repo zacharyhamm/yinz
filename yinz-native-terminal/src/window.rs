@@ -155,6 +155,11 @@ struct App {
     show_errors: bool,
     /// The text of the startup failure this window shows; set, the window only waits to be closed.
     startup_error: Option<String>,
+    /// The title of the error window: a startup failure, or a remote connection lost after attach.
+    error_title: String,
+    /// Whether the error window explains a connection lost after attach, see
+    /// [`App::enter_connection_lost`]. A held key repeating into it does not close it.
+    connection_lost: bool,
     /// Whether see-through pixels can reach the screen, see
     /// [`transparency_available`]. True until a window exists, so headless
     /// and test Apps draw the configured transparency.
@@ -671,6 +676,42 @@ pub(crate) fn run_remote(
         (None, Some(error)) => Err(error),
         (None, None) => Ok(crate::remote::Ended::Normally),
     }
+}
+
+/// What the window of a remote connection lost after attach shows: the way out first, as in
+/// [`startup_error_text`], then the session and how to reopen it. The session may outlive the
+/// connection, but an ended stream cannot tell a dropped forward from a stopped server.
+fn connection_lost_text(
+    host: &str,
+    session: &str,
+    relaunch: &str,
+    error: &anyhow::Error,
+    log_file: &std::path::Path,
+) -> String {
+    format!(
+        "Lost the connection to {host}. Press Esc or close this window to exit.\n\
+         The session {session} on {host} may still be running. Reopen it with: {relaunch}\n\
+         {error:#}\nDetails: {}",
+        log_file.display()
+    )
+}
+
+/// The connection to the session ended: the reader saw the stream close.
+#[derive(Debug)]
+struct ConnectionClosed;
+
+impl std::fmt::Display for ConnectionClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the native session connection closed unexpectedly")
+    }
+}
+
+impl std::error::Error for ConnectionClosed {}
+
+/// Whether `error` reports a lost connection: the stream closed, or a write failed on it.
+fn connection_lost(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ConnectionClosed>().is_some()
+        || error.downcast_ref::<session::SendFailed>().is_some()
 }
 
 /// What the startup error window shows: the way out first, so it survives a small window.
@@ -1635,9 +1676,7 @@ fn receive_message(
             exit_reason: ExitReason::Error(message),
         })) => Err(session::exit_error(message)),
         Some(Ok(message)) => Ok(Some(message)),
-        Some(Err(mpsc::TryRecvError::Disconnected)) => {
-            anyhow::bail!("the native session connection closed unexpectedly")
-        },
+        Some(Err(mpsc::TryRecvError::Disconnected)) => Err(anyhow::Error::new(ConnectionClosed)),
         _ => Ok(None),
     }
 }
@@ -1713,6 +1752,8 @@ impl App {
             error: None,
             show_errors: false,
             startup_error: None,
+            error_title: STARTUP_FAILED_TITLE.to_owned(),
+            connection_lost: false,
             transparency_available: true,
             config_transparency: None,
             x11: false,
@@ -1912,7 +1953,7 @@ impl App {
     fn restore_title(&mut self) {
         if let Some(surfaces) = &self.surfaces {
             surfaces.window.set_title(if self.startup_error.is_some() {
-                STARTUP_FAILED_TITLE
+                &self.error_title
             } else {
                 "Yinz"
             });
@@ -1925,7 +1966,34 @@ impl App {
     fn enter_startup_error(&mut self, error: anyhow::Error) {
         log::error!("yinz terminal startup failed: {error:#}");
         self.startup_error = Some(startup_error_text(&error, self.paths.log_file()));
+        self.error_title = STARTUP_FAILED_TITLE.to_owned();
+        self.connection_lost = false;
         self.error = Some(error);
+        self.release_error_window_state();
+        self.show_error_window();
+    }
+
+    /// Show that the remote connection to `host` was lost after attach, with `relaunch` to
+    /// reopen the session, until the window is closed. Like a startup error, it releases the
+    /// attachment and its forward, and the run still fails with `error`.
+    fn enter_connection_lost(&mut self, error: anyhow::Error, host: &str, relaunch: &str) {
+        log::error!("yinz terminal lost its connection to {host}: {error:#}");
+        self.startup_error = Some(connection_lost_text(
+            host,
+            self.session_label(),
+            relaunch,
+            &error,
+            self.paths.log_file(),
+        ));
+        self.error_title = format!("Yinz: lost connection to {host}");
+        self.connection_lost = true;
+        self.error = Some(error);
+        self.release_error_window_state();
+        self.show_error_window();
+    }
+
+    /// Drop what an error window no longer uses: the connection, its forward and its notices.
+    fn release_error_window_state(&mut self) {
         self.pending_switch = None;
         self.messages = None;
         self.sender = None;
@@ -1934,8 +2002,11 @@ impl App {
         self.connecting = None;
         self.switch_notice = None;
         self.opening = None;
+    }
+
+    fn show_error_window(&mut self) {
         if let Some(surfaces) = &self.surfaces {
-            surfaces.window.set_title(STARTUP_FAILED_TITLE);
+            surfaces.window.set_title(&self.error_title);
             surfaces.window.request_redraw();
         }
         self.pacer.schedule();
@@ -2021,7 +2092,7 @@ impl App {
             PhysicalSize::new(hint_limit, hint_limit),
         );
         let title = if self.startup_error.is_some() {
-            STARTUP_FAILED_TITLE.to_owned()
+            self.error_title.clone()
         } else if let Some(connecting) = &self.connecting {
             connecting.title()
         } else {
@@ -3302,7 +3373,7 @@ impl App {
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed => {
-                self.startup_error_key(&event.logical_key, exit)
+                self.startup_error_key(&event.logical_key, event.repeat, exit)
             },
             WindowEvent::Resized(_) => self.resize()?,
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -3314,8 +3385,10 @@ impl App {
         Ok(())
     }
 
-    fn startup_error_key(&self, key: &Key, exit: impl FnOnce()) {
-        if *key == Key::Named(NamedKey::Escape) {
+    /// Esc exits. A lost connection's window appears mid-typing, so an Esc held into it, which
+    /// only repeats, leaves it open until a fresh press.
+    fn startup_error_key(&self, key: &Key, repeat: bool, exit: impl FnOnce()) {
+        if *key == Key::Named(NamedKey::Escape) && !(repeat && self.connection_lost) {
             exit();
         }
     }
@@ -3473,16 +3546,54 @@ impl App {
     }
 
     /// Before the first repaint of a window that shows startup errors, a failure stays on
-    /// screen; the first one shown remains the reported error. Otherwise the window exits.
+    /// screen; the first one shown remains the reported error. After it, a `yinz terminal
+    /// --remote` window that shows errors explains a lost connection, unless a signal is ending
+    /// the run. Otherwise the window exits.
     fn fail_with(&mut self, error: anyhow::Error, exit: impl FnOnce()) {
         if self.startup_error.is_some() {
             log::error!("native window error after a startup failure: {error:#}");
         } else if self.show_errors && !self.connection_geometry.received_frame {
             self.enter_startup_error(error);
+        } else if let Some((host, relaunch)) = self.lost_remote(&error) {
+            match self
+                .attachment
+                .as_ref()
+                .and_then(|attachment| attachment.cancelled_status())
+            {
+                // A signal may close the forward before its handler wakes the window.
+                Some(status) => {
+                    self.cancelled = Some(status);
+                    self.error = Some(error);
+                    exit();
+                },
+                None => self.enter_connection_lost(error, &host, &relaunch),
+            }
         } else {
             self.error = Some(error);
             exit();
         }
+    }
+
+    /// The host and relaunch command of a lost connection this window explains: only a remote
+    /// run's own attachment, which owns its forward, in a window that shows errors after its
+    /// first repaint. Library windows over a forward owned elsewhere still exit.
+    fn lost_remote(&self, error: &anyhow::Error) -> Option<(String, String)> {
+        if !(self.show_errors
+            && self.connection_geometry.received_frame
+            && self.attachment.is_some()
+            && connection_lost(error))
+        {
+            return None;
+        }
+        let session::Endpoint::Forwarded(Some(host)) = &self.endpoint else {
+            return None;
+        };
+        let relaunch = self.endpoint.native_attach(self.session_label())?;
+        Some((host.clone(), relaunch))
+    }
+
+    fn session_label(&self) -> &str {
+        self.args.session_name.as_deref().unwrap_or("session")
     }
 
     /// A window that could not be created has nothing to show an error in, so it always exits.
