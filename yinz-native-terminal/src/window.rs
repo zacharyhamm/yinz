@@ -23,11 +23,12 @@ use glutin::display::GetGlDisplay;
 use glutin::prelude::*;
 use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use glutin_winit::DisplayBuilder;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize, Size as WindowSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -49,6 +50,9 @@ use yinz_types::position::Position;
 
 mod blur;
 use blur::BlurState;
+
+mod recovery;
+use recovery::{Attempt, Recovery};
 
 #[derive(Default)]
 struct ScrollAccumulator {
@@ -155,7 +159,7 @@ struct App {
     show_errors: bool,
     /// The text of the startup failure this window shows; set, the window only waits to be closed.
     startup_error: Option<String>,
-    /// The title of the error window: a startup failure, or a remote connection lost after attach.
+    /// The title shown with a startup failure, lost connection or stopped recovery.
     error_title: String,
     /// Whether the error window explains a connection lost after attach, see
     /// [`App::enter_connection_lost`]. A held key repeating into it does not close it.
@@ -187,6 +191,17 @@ struct App {
     prepared: Option<yinz_client::remote_sessions::PreparedRemote>,
     /// How a cancelled remote run ends: 130 for a close or Esc, 128+N for a signal.
     cancelled: Option<i32>,
+    /// A remote window's recovery of a lost forward; `None` when a loss ends the window.
+    recovery: Option<Recovery>,
+    /// The loss a failed write on a recoverable attachment recorded, acted on in the same loop
+    /// turn. While set, nothing more is written.
+    lost: RefCell<Option<String>>,
+    /// The bound the active connection's writes keep, see [`session::Connection`].
+    write_timeout: Option<Duration>,
+    /// Set when recovery ends the run, which the loop's handlers then exit.
+    exit_requested: bool,
+    /// When a recovery's stop screen appeared; Esc there counts only after the arming period.
+    error_shown_at: Option<Instant>,
 }
 
 /// The wake a remote run's worker and signal handler post; connection ids never reach it.
@@ -275,6 +290,9 @@ struct PendingSwitch {
     messages: Receiver<ServerToClientMsg>,
     mouse_mode: bool,
     reload: bool,
+    /// The recovery attempt this stages; `None` for a local session switch. Declared last, so
+    /// the attempt's forward outlives the detach its sender sends when dropped.
+    attempt: Option<Attempt>,
 }
 
 struct SwitchFrame {
@@ -323,17 +341,37 @@ impl PendingSwitch {
             messages,
             mouse_mode: true,
             reload: false,
+            attempt: None,
         })
     }
 
+    /// A local switch opens a local session; a recovery attempt, the forwarded one it prepared.
+    fn endpoint(&self) -> session::Endpoint {
+        match &self.attempt {
+            None => session::Endpoint::Local,
+            Some(attempt) => session::Endpoint::Forwarded(Some(attempt.host.clone())),
+        }
+    }
+
+    /// The bound the destination's writes keep after the bounded opening exchange.
+    fn write_timeout(&self) -> Option<Duration> {
+        self.attempt
+            .as_ref()
+            .map(|_| yinz_client::remote_recovery::WRITE_TIMEOUT)
+    }
+
     fn check_deadline(&self, now: Instant) -> Result<()> {
-        anyhow::ensure!(
-            now < self.deadline,
-            "timed out waiting for destination: {}",
-            self.handshake
-                .timeout(&session::Endpoint::Local, &self.destination)
-        );
-        Ok(())
+        if now < self.deadline {
+            return Ok(());
+        }
+        match &self.attempt {
+            Some(attempt) => Err(App::attempt_timeout(self, attempt)),
+            None => Err(anyhow!(
+                "timed out waiting for destination: {}",
+                self.handshake
+                    .timeout(&session::Endpoint::Local, &self.destination)
+            )),
+        }
     }
 
     fn poll(
@@ -369,10 +407,11 @@ impl PendingSwitch {
             .0;
         if self.handshake.control(
             &message,
-            &session::Endpoint::Local,
+            &self.endpoint(),
             &self.destination,
             sender,
             self.deadline,
+            self.write_timeout(),
         )? {
             return Ok(None);
         }
@@ -452,7 +491,7 @@ impl PendingSwitch {
                 .context("confirm destination connection")?;
         }
         sender
-            .set_send_timeout(None)
+            .set_send_timeout(self.write_timeout())
             .context("restore native sender timeout")
     }
 }
@@ -615,6 +654,7 @@ pub(crate) fn run_remote(
     opts: CliArgs,
     host: String,
     prepare: crate::remote::Prepare,
+    reattach: crate::remote::Reattach,
     attachment: Arc<crate::remote::Attachment>,
     limit: Option<Instant>,
     start_signals: crate::remote::StartSignals,
@@ -659,7 +699,7 @@ pub(crate) fn run_remote(
             app.enter_startup_error(error);
             None
         },
-        None => Some(app.start_remote(host, prepare, attachment.clone(), limit)?),
+        None => Some(app.start_remote(host, prepare, attachment.clone(), limit, Some(reattach))?),
     };
     let ran = event_loop
         .run_app(&mut app)
@@ -696,22 +736,9 @@ fn connection_lost_text(
     )
 }
 
-/// The connection to the session ended: the reader saw the stream close.
-#[derive(Debug)]
-struct ConnectionClosed;
-
-impl std::fmt::Display for ConnectionClosed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the native session connection closed unexpectedly")
-    }
-}
-
-impl std::error::Error for ConnectionClosed {}
-
 /// Whether `error` reports a lost connection: the stream closed, or a write failed on it.
 fn connection_lost(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<ConnectionClosed>().is_some()
-        || error.downcast_ref::<session::SendFailed>().is_some()
+    error.is::<Lost>() || error.is::<session::SendFailed>()
 }
 
 /// What the startup error window shows: the way out first, so it survives a small window.
@@ -1660,6 +1687,19 @@ fn native_option_as_alt(
     }
 }
 
+/// The reader's channel closed: the attachment's connection ended without an Exit. A window
+/// that can recover its forward reconnects; everywhere else this stays a fatal error.
+#[derive(Debug)]
+struct Lost;
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the native session connection closed unexpectedly")
+    }
+}
+
+impl std::error::Error for Lost {}
+
 // Consume one message per wake, keeping recoverable diagnostics out of the
 // window's fatal-error path while preserving connection and explicit exit errors.
 fn receive_message(
@@ -1676,7 +1716,7 @@ fn receive_message(
             exit_reason: ExitReason::Error(message),
         })) => Err(session::exit_error(message)),
         Some(Ok(message)) => Ok(Some(message)),
-        Some(Err(mpsc::TryRecvError::Disconnected)) => Err(anyhow::Error::new(ConnectionClosed)),
+        Some(Err(mpsc::TryRecvError::Disconnected)) => Err(Lost.into()),
         _ => Ok(None),
     }
 }
@@ -1764,6 +1804,11 @@ impl App {
             attachment: None,
             prepared: None,
             cancelled: None,
+            recovery: None,
+            lost: RefCell::new(None),
+            write_timeout: None,
+            exit_requested: false,
+            error_shown_at: None,
         })
     }
 
@@ -1787,13 +1832,23 @@ impl App {
 
     /// Prepare the remote forward on a worker, then open the attachment through it at the
     /// window's measured grid. The window stays responsive, showing that it is connecting.
+    /// With `reattach`, a forward lost after the first frame is replaced instead of ending the
+    /// window, and writes are bounded so a stalled tunnel counts as a loss.
     fn start_remote(
         &mut self,
         host: String,
         prepare: crate::remote::Prepare,
         attachment: Arc<crate::remote::Attachment>,
         limit: Option<Instant>,
+        reattach: Option<crate::remote::Reattach>,
     ) -> Result<std::thread::JoinHandle<()>> {
+        let limits = session::Limits {
+            write_timeout: reattach
+                .is_some()
+                .then_some(yinz_client::remote_recovery::WRITE_TIMEOUT),
+            open_by: None,
+        };
+        self.recovery = reattach.map(|reattach| Recovery::new(host.clone(), reattach));
         let (tx, results) = mpsc::sync_channel(1);
         let grid = Arc::new(Mutex::new(self.connection_geometry.seed));
         let worker = {
@@ -1814,6 +1869,7 @@ impl App {
                                 &args,
                                 &Default::default(),
                                 size,
+                                limits,
                             )
                         });
                         (prepared, connection)
@@ -2023,6 +2079,7 @@ impl App {
             )?,
         };
         self.endpoint = connection.endpoint;
+        self.write_timeout = connection.write_timeout;
         let (tx, rx) = mpsc::sync_channel(2);
         let sender = AttachedSender(connection.sender);
         let wake_reader = self.wake_reader.clone();
@@ -2038,15 +2095,28 @@ impl App {
         self.messages = Some(rx);
         Ok(())
     }
+    /// Write to the active attachment. Without one, as while recovering, the message is
+    /// dropped; it is never queued or resent. A failed write on a recoverable attachment is a
+    /// loss, not an error, and nothing more is written until the loop acts on it.
     fn send(&self, message: ClientToServerMsg) -> Result<()> {
-        if let Some(sender) = &self.sender {
-            session::send(&sender.0, message)?;
+        if self.lost.borrow().is_some() {
+            return Ok(());
+        }
+        if let Some(sender) = &self.sender
+            && let Err(error) = session::send(&sender.0, message)
+        {
+            return self.write_failed(error);
         }
         Ok(())
     }
     fn action(&self, action: Action) -> Result<()> {
-        if let Some(sender) = &self.sender {
-            session::action(&sender.0, action)?;
+        if self.lost.borrow().is_some() {
+            return Ok(());
+        }
+        if let Some(sender) = &self.sender
+            && let Err(error) = session::action(&sender.0, action)
+        {
+            return self.write_failed(error);
         }
         Ok(())
     }
@@ -2659,6 +2729,7 @@ impl App {
             self.args.session_name.as_deref().unwrap_or("session"),
             &self.sender.as_ref().context("missing active sender")?.0,
             self.connection_geometry.first_frame_deadline,
+            self.write_timeout,
         )? {
             return Ok(());
         }
@@ -2736,6 +2807,10 @@ impl App {
             ServerToClientMsg::QueryTerminalSize => {
                 self.connection_geometry.reported = None;
                 self.refresh_geometry()?;
+            },
+            // Recovery reattaches to the session's current name.
+            ServerToClientMsg::RenamedSession { name } => {
+                self.args.session_name = Some(name.as_str().to_owned());
             },
             // An initial ANSI repaint may already be queued before capability negotiation.
             ServerToClientMsg::Render { .. } => {},
@@ -2925,21 +3000,21 @@ impl App {
         had_notice
     }
 
-    fn switch_failed(&mut self, error: &anyhow::Error) {
-        if let Some(pending) = self.pending_switch.take() {
-            self.show_switch_notice(&pending.destination, error);
-        }
-    }
-
     fn receive_switch(&mut self, id: u64, now: Instant) -> Result<()> {
-        if !self
+        let Some(recovering) = self
             .pending_switch
             .as_ref()
-            .is_some_and(|pending| pending.id == id)
-        {
+            .filter(|pending| pending.id == id)
+            .map(|pending| pending.attempt.is_some())
+        else {
             return Ok(());
-        }
-        let geometry = self.live_geometry()?;
+        };
+        let geometry = match self.live_geometry()? {
+            // A recovery reports the geometry last measured when no surface can be measured,
+            // so the session always learns the window's grid and cell size.
+            None if recovering => self.last_measured_geometry,
+            geometry => geometry,
+        };
         let size = self.switch_grid(geometry);
         let cell = self.cache.metrics();
         let pending = self
@@ -2956,7 +3031,7 @@ impl App {
                 return Ok(());
             },
             Err(error) => {
-                self.switch_failed(&error);
+                self.pending_failed(error, now);
                 return Ok(());
             },
         };
@@ -2965,16 +3040,34 @@ impl App {
             .take()
             .context("finish pending native switch")?;
         if let Err(error) = pending.report_ready(geometry, self.focused, first.applied.seq) {
-            self.show_switch_notice(&pending.destination, &error);
+            self.pending_switch = Some(pending);
+            self.pending_failed(error, now);
             return Ok(());
         }
+        self.adopt_pending(pending, first, geometry, size, now)
+    }
+
+    /// Make a staged destination, a local switch or a recovery attempt, the active attachment
+    /// once its full first frame was applied and confirmed.
+    fn adopt_pending(
+        &mut self,
+        pending: PendingSwitch,
+        first: SwitchFrame,
+        geometry: Option<Geometry>,
+        size: Size,
+        now: Instant,
+    ) -> Result<()> {
         self.recorder.frame(&first.frame)?;
         self.connection_id = pending.id;
+        self.endpoint = pending.endpoint();
+        self.write_timeout = pending.write_timeout();
         self.messages = Some(pending.messages);
         self.sender = pending.sender;
         self.handshake = pending.handshake;
-        self.endpoint = session::Endpoint::Local;
         self.args.session_name = Some(pending.destination);
+        if let Some(attempt) = &pending.attempt {
+            self.adopted_recovery(attempt, now);
+        }
         self.selection.clear();
         self.composition = Composition::new();
         self.mouse_mode = pending.mouse_mode;
@@ -3004,8 +3097,12 @@ impl App {
     }
 
     fn switch_overlay(&mut self, size: (u32, u32), origin: (i32, i32)) -> Option<RowScene> {
+        let recovering = self.recovery_overlay(Instant::now());
         let notice = if let Some(text) = self.startup_error.as_deref() {
             Notice::Startup(text)
+        } else if let Some(text) = recovering.as_deref() {
+            // A staged recovery attempt never reads as a switch.
+            Notice::Text(text)
         } else if let Some(connecting) = &self.connecting {
             Notice::Text(&connecting.notice)
         } else if let Some(text) = self.switch_notice.as_deref() {
@@ -3147,6 +3244,11 @@ impl App {
     fn event(&mut self, event: WindowEvent, exit: impl FnOnce()) -> Result<()> {
         if self.startup_error.is_some() {
             return self.startup_error_event(event, exit);
+        }
+        if self.recovering() && matches!(event, WindowEvent::CloseRequested) {
+            self.cancel_recovery();
+            exit();
+            return Ok(());
         }
         if self.connecting.is_some() {
             match &event {
@@ -3385,16 +3487,26 @@ impl App {
         Ok(())
     }
 
-    /// Esc exits. A lost connection's window appears mid-typing, so an Esc held into it, which
-    /// only repeats, leaves it open until a fresh press.
+    /// Error screens appearing mid-typing require a fresh Esc. A recovery's stop screen also
+    /// ignores an early press so the diagnostic remains visible.
     fn startup_error_key(&self, key: &Key, repeat: bool, exit: impl FnOnce()) {
-        if *key == Key::Named(NamedKey::Escape) && !(repeat && self.connection_lost) {
+        let armed = self
+            .error_shown_at
+            .is_none_or(|shown| Instant::now() >= shown + recovery::RECOVERY_CANCEL_ARMING);
+        let held = repeat && (self.connection_lost || self.error_shown_at.is_some());
+        if *key == Key::Named(NamedKey::Escape) && armed && !held {
             exit();
         }
     }
 
     fn key_pressed(&mut self, press: &keyboard::Press, repeat: bool) -> Result<()> {
         let escape = press.logical == Key::Named(NamedKey::Escape);
+        // While recovering, the cancel chord is the only key with an effect on the run. Esc
+        // neither cancels a staged attempt nor dismisses anything, and other keys reach no
+        // session: there is no sender to queue them on.
+        if self.recovering() && (self.recovery_key(press, repeat, Instant::now()) || escape) {
+            return Ok(());
+        }
         if escape {
             // A retry can begin while the key that canceled the last switch is still held.
             if repeat && self.canceled_switch_escape {
@@ -3545,29 +3657,36 @@ impl App {
         self.fail_with(error, || event_loop.exit());
     }
 
-    /// Before the first repaint of a window that shows startup errors, a failure stays on
-    /// screen; the first one shown remains the reported error. After it, a `yinz terminal
-    /// --remote` window that shows errors explains a lost connection, unless a signal is ending
-    /// the run. Otherwise the window exits.
+    /// After attach, a window recovers a lost connection when it can. A remote desktop window
+    /// without a replacement forward explains the loss. A signal keeps its exit status even
+    /// when the forward closes before the signal's wake arrives.
     fn fail_with(&mut self, error: anyhow::Error, exit: impl FnOnce()) {
         if self.startup_error.is_some() {
             log::error!("native window error after a startup failure: {error:#}");
-        } else if self.show_errors && !self.connection_geometry.received_frame {
-            self.enter_startup_error(error);
-        } else if let Some((host, relaunch)) = self.lost_remote(&error) {
-            match self
+            return;
+        }
+        if connection_lost(&error) {
+            if let Some(status) = self
                 .attachment
                 .as_ref()
                 .and_then(|attachment| attachment.cancelled_status())
             {
-                // A signal may close the forward before its handler wakes the window.
-                Some(status) => {
-                    self.cancelled = Some(status);
-                    self.error = Some(error);
-                    exit();
-                },
-                None => self.enter_connection_lost(error, &host, &relaunch),
+                self.cancelled = Some(status);
+                self.error = Some(error);
+                exit();
+                return;
             }
+            if self.recoverable() {
+                self.lose_connection(format!("{error:#}"), Instant::now());
+                return;
+            }
+            if let Some((host, relaunch)) = self.lost_remote() {
+                self.enter_connection_lost(error, &host, &relaunch);
+                return;
+            }
+        }
+        if self.show_errors && !self.connection_geometry.received_frame {
+            self.enter_startup_error(error);
         } else {
             self.error = Some(error);
             exit();
@@ -3577,11 +3696,10 @@ impl App {
     /// The host and relaunch command of a lost connection this window explains: only a remote
     /// run's own attachment, which owns its forward, in a window that shows errors after its
     /// first repaint. Library windows over a forward owned elsewhere still exit.
-    fn lost_remote(&self, error: &anyhow::Error) -> Option<(String, String)> {
+    fn lost_remote(&self) -> Option<(String, String)> {
         if !(self.show_errors
             && self.connection_geometry.received_frame
-            && self.attachment.is_some()
-            && connection_lost(error))
+            && self.attachment.is_some())
         {
             return None;
         }
@@ -3653,6 +3771,9 @@ impl ApplicationHandler<u64> for App {
         if let Err(error) = self.event(event, || event_loop.exit()) {
             self.fail(error, event_loop);
         }
+        if self.exit_requested {
+            event_loop.exit();
+        }
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, id: u64) {
         if event_loop.exiting() {
@@ -3662,23 +3783,30 @@ impl ApplicationHandler<u64> for App {
             self.remote_wake(|| event_loop.exit());
             return;
         }
+        let now = Instant::now();
+        // A wake after a sleep must not apply anything from a forward the sleep made stale.
+        self.sample_suspend(now, SystemTime::now());
         if id != self.connection_id {
-            if let Err(error) = self.receive_switch(id, Instant::now()) {
+            if let Err(error) = self.receive_switch(id, now) {
                 self.fail(error, event_loop);
             }
-            return;
+        } else {
+            // The reader posts one wake for each bounded-queue message. Handle one
+            // per event so continuous output cannot grow a backlog of stale wakes
+            // while an unbounded drain loop keeps the window from drawing.
+            match receive_message(self.messages.as_ref()) {
+                Ok(Some(message)) => {
+                    if let Err(error) = self.handle_message(message, || event_loop.exit()) {
+                        self.fail(error, event_loop);
+                    }
+                },
+                Err(error) => self.fail(error, event_loop),
+                Ok(None) => {},
+            }
         }
-        // The reader posts one wake for each bounded-queue message. Handle one
-        // per event so continuous output cannot grow a backlog of stale wakes
-        // while an unbounded drain loop keeps the window from drawing.
-        match receive_message(self.messages.as_ref()) {
-            Ok(Some(message)) => {
-                if let Err(error) = self.handle_message(message, || event_loop.exit()) {
-                    self.fail(error, event_loop);
-                }
-            },
-            Err(error) => self.fail(error, event_loop),
-            Ok(None) => {},
+        self.take_write_loss(now);
+        if self.exit_requested {
+            event_loop.exit();
         }
     }
 
@@ -3706,10 +3834,15 @@ impl ApplicationHandler<u64> for App {
             );
             return;
         }
-        if let Some(pending) = &self.pending_switch
-            && let Err(error) = pending.check_deadline(now)
-        {
-            self.switch_failed(&error);
+        // Also fails a staged switch or recovery attempt whose deadline passed.
+        self.recovery_tick(now, SystemTime::now());
+        if self.exit_requested {
+            event_loop.exit();
+            return;
+        }
+        if self.startup_error.is_some() {
+            self.wait_in_startup_error(event_loop, now);
+            return;
         }
         match self.duration_elapsed(now) {
             Ok(true) => {
@@ -3751,6 +3884,9 @@ impl ApplicationHandler<u64> for App {
         }
         if let Some(pending) = &self.pending_switch {
             wake = wake.min(pending.deadline);
+        }
+        if let Some(at) = self.recovery_wake(now) {
+            wake = wake.min(at);
         }
         match redraw_decision(&self.pacer, self.surfaces.as_ref().map(Surfaces::size), now) {
             Decision::Now => {

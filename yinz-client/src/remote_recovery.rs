@@ -25,8 +25,10 @@ use yinz_types::{
 };
 
 pub(crate) const READ_POLL: Duration = Duration::from_millis(100);
-pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
-const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one write to a remote attachment may block before the attachment counts as lost.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long one reconnection attempt may take, from preparation to the first repaint.
+pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Remote reads poll every 100ms, even when the server has nothing to send.
 /// A long gap means the client may have been suspended with a stale SSH tunnel.
@@ -210,12 +212,15 @@ impl RecoveryControl {
     }
 }
 
+/// Retry delays for a lost remote attachment: immediately, then 1, 2, 4, 8 and 16 seconds,
+/// then every 30 seconds, each with ±20% jitter.
 #[derive(Default)]
-pub(crate) struct Backoff {
+pub struct Backoff {
     retries: usize,
 }
 impl Backoff {
-    pub(crate) fn delay(&mut self, sample: u16) -> Duration {
+    /// The next delay, with `sample` (0..=400) choosing the jitter.
+    pub fn delay(&mut self, sample: u16) -> Duration {
         let seconds = match self.retries {
             0 => 0,
             1..=5 => 1 << (self.retries - 1),
@@ -225,7 +230,13 @@ impl Backoff {
         // Integer milliseconds make the endpoints deterministic in tests.
         Duration::from_millis((seconds * (800 + u64::from(sample.min(400)))).min(30_000))
     }
-    pub(crate) fn healthy(&mut self, elapsed: Duration) {
+    /// The next delay, with a random jitter sample.
+    pub fn next_delay(&mut self) -> Duration {
+        let sample = uuid::Uuid::new_v4().as_u128() % 401;
+        self.delay(sample as u16)
+    }
+    /// Start over after an attachment stayed healthy for a minute or more.
+    pub fn healthy(&mut self, elapsed: Duration) {
         if elapsed >= Duration::from_secs(60) {
             self.retries = 0;
         }
@@ -448,8 +459,7 @@ impl Recovery {
         Ok(None)
     }
     fn schedule(&mut self, now: Instant) {
-        let random = uuid::Uuid::new_v4().as_u128() % 401;
-        self.next_retry = Some(now + self.backoff.delay(random as u16));
+        self.next_retry = Some(now + self.backoff.next_delay());
     }
     pub fn install(
         &mut self,

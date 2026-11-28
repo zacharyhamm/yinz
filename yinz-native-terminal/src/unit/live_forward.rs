@@ -45,7 +45,15 @@ impl ForwardedWindow {
         let (wake, wakes) = mpsc::channel();
         let paths = std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process()?);
         let config = load_native_config(&opts, &paths)?;
-        let connection = session::forwarded(stream, host, name, &args, focus, args.opening_size());
+        let connection = session::forwarded(
+            stream,
+            host,
+            name,
+            &args,
+            focus,
+            args.opening_size(),
+            session::Limits::default(),
+        );
         let mut app = App::new(
             paths,
             args,
@@ -67,12 +75,15 @@ impl ForwardedWindow {
 
     /// Open the window as `run_remote` does: `prepare` runs on the production worker while the
     /// window is connecting, and the attachment is installed from its result at the window's
-    /// grid. Returns once installed, or with the error the window would show.
+    /// grid. Returns once installed, or with the error the window would show. With `reattach`,
+    /// a forward lost after the first frame is recovered as the window recovers it, while
+    /// [`ForwardedWindow::pump_until`] runs the loop's recovery work.
     pub fn start_remote(
         opts: CliArgs,
         args: TerminalArgs,
         host: String,
         prepare: crate::remote::Prepare,
+        reattach: Option<crate::remote::Reattach>,
         timeout: Duration,
     ) -> Result<Self> {
         let (wake, wakes) = mpsc::channel();
@@ -87,7 +98,7 @@ impl ForwardedWindow {
             Clipboard::in_memory,
         )?;
         let attachment = Arc::new(crate::remote::Attachment::default());
-        let worker = app.start_remote(host, prepare, attachment.clone(), None)?;
+        let worker = app.start_remote(host, prepare, attachment.clone(), None, reattach)?;
         let surface = Self::surface_for(&app, app.connection_geometry.seed);
         let mut window = Self {
             app,
@@ -151,17 +162,35 @@ impl ForwardedWindow {
                 .wakes
                 .recv_timeout((limit - now).min(Duration::from_millis(20)))
             {
+                Ok(REMOTE_WAKE) => {
+                    let mut exited = false;
+                    self.app.remote_wake(|| exited = true);
+                    self.exited |= exited;
+                },
                 Ok(id) if id == self.app.connection_id => self.receive()?,
-                Ok(_) | Err(RecvTimeoutError::Timeout) => {},
+                // A staged recovery attempt; wakes with retired ids change nothing.
+                Ok(id) => self.app.receive_switch(id, Instant::now())?,
+                Err(RecvTimeoutError::Timeout) => {},
                 Err(RecvTimeoutError::Disconnected) => bail!("reader wake channel closed"),
             }
+            // The loop's `about_to_wait` work, which the event loop runs between wakes.
+            self.app
+                .recovery_tick(Instant::now(), std::time::SystemTime::now());
+            self.exited |= self.app.exit_requested;
         }
     }
 
     /// One message per wake, as the event loop's `user_event` takes it.
     fn receive(&mut self) -> Result<()> {
-        let Some(message) = receive_message(self.app.messages.as_ref())? else {
-            return Ok(());
+        let message = match receive_message(self.app.messages.as_ref()) {
+            Ok(Some(message)) => message,
+            Ok(None) => return Ok(()),
+            Err(error) if error.is::<Lost>() && self.app.recoverable() => {
+                self.app
+                    .lose_connection(format!("{error:#}"), Instant::now());
+                return Ok(());
+            },
+            Err(error) => return Err(error),
         };
         // Production measures the surface where these call `refresh_geometry`, which does
         // nothing without one; measure the virtual surface in its place.
@@ -321,5 +350,36 @@ impl ForwardedWindow {
 
     pub fn exited(&self) -> bool {
         self.exited
+    }
+
+    /// Whether the window is between losing its attachment and adopting a replacement.
+    pub fn recovering(&self) -> bool {
+        self.app.recovering()
+    }
+
+    /// The local socket of the forward the window currently owns.
+    pub fn forward_socket(&self) -> Option<std::path::PathBuf> {
+        self.app
+            .prepared
+            .as_ref()
+            .map(|prepared| prepared.socket().to_owned())
+    }
+
+    /// The session the window is attached to, renames included.
+    pub fn session_name(&self) -> Option<&str> {
+        self.app.args.session_name.as_deref()
+    }
+
+    /// How many reconnection attempts the current or last recovery started.
+    pub fn recovery_attempts(&self) -> usize {
+        self.app
+            .recovery
+            .as_ref()
+            .map_or(0, |recovery| recovery.attempt_number)
+    }
+
+    /// The error the run ends with, such as a recovery's permanent stop.
+    pub fn error(&self) -> Option<String> {
+        self.app.error.as_ref().map(|error| format!("{error:#}"))
     }
 }

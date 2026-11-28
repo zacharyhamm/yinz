@@ -50,14 +50,15 @@ pub fn report_bootstrap_error(error: &anyhow::Error) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FailureKind {
+pub enum FailureKind {
     Retryable,
     Permanent,
     Cancelled,
 }
 
+/// A failed connection attempt, classified for the recovery policy.
 #[derive(Debug)]
-pub(crate) struct ConnectionFailure {
+pub struct ConnectionFailure {
     pub kind: FailureKind,
     pub diagnostic: String,
 }
@@ -99,7 +100,9 @@ pub(crate) fn reported_error(stderr: &str) -> Option<(BootstrapCategory, &str)> 
         .map(|error| (category, error))
 }
 
-pub(crate) fn permanent_diagnostic(diagnostic: &str) -> bool {
+/// Whether a diagnostic reports a failure that retrying cannot fix, such as authentication,
+/// a host key, a missing yinz or session, or an incompatible peer.
+pub fn permanent_diagnostic(diagnostic: &str) -> bool {
     if diagnostic
         .lines()
         .filter_map(line_category)

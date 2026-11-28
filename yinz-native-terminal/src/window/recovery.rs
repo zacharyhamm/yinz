@@ -1,0 +1,627 @@
+//! Recovery of a forwarded attachment lost after its first frame.
+//!
+//! The window keeps its last frame under a reconnecting overlay, releases the lost forward and
+//! retries with the TTY client's backoff, attempt deadline and permanent-failure policy. Each
+//! attempt prepares a replacement forward to the same host and session through the launcher's
+//! [`Reattach`], opens the attachment at the window's current grid, and is staged as a
+//! [`PendingSwitch`]: it is adopted only after a fresh native negotiation and a full first
+//! repaint. Input while recovering reaches no session and is never resent.
+use super::*;
+use crate::remote::Reattach;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+use yinz_client::remote_failure::{ConnectionFailure, FailureKind};
+use yinz_client::remote_recovery::{Backoff, ATTEMPT_TIMEOUT, WRITE_TIMEOUT};
+
+/// How long the reconnecting overlay is shown before its cancel chord counts, and how long a
+/// recovery's stop screen ignores Esc, so a key typed or held as the link drops ends nothing.
+pub(super) const RECOVERY_CANCEL_ARMING: Duration = Duration::from_secs(1);
+
+/// How far the wall clock must run ahead of the monotonic clock between two samples for the
+/// machine to count as having slept, as for the TTY client.
+const SUSPEND_THRESHOLD: Duration = Duration::from_secs(5);
+
+/// Detects a machine sleep between two samples by comparing clocks, not by measuring the gap
+/// between event-loop wakes. [`Instant`] excludes sleep on Linux (`CLOCK_MONOTONIC`) and macOS
+/// (`CLOCK_UPTIME_RAW`), while the wall clock keeps running, so only a sleep, or a forward wall
+/// clock step, opens a difference. A throttled or hidden window (App Nap, occlusion, scheduler
+/// stalls) wakes late but advances both clocks alike, so it never counts. Were a platform's
+/// `Instant` to count sleep, nothing would be detected here, and the loss would still surface
+/// as EOF or a timed-out write.
+#[derive(Default)]
+pub(super) struct SuspendDetector {
+    last: Option<(SystemTime, Instant)>,
+}
+
+impl SuspendDetector {
+    /// Record a sample; true when the machine slept since the previous one. A backwards wall
+    /// clock step only starts a new interval.
+    pub(super) fn sample(&mut self, wall: SystemTime, now: Instant) -> bool {
+        let Some((last_wall, last_now)) = self.last.replace((wall, now)) else {
+            return false;
+        };
+        let Ok(wall_elapsed) = wall.duration_since(last_wall) else {
+            return false;
+        };
+        wall_elapsed.saturating_sub(now.saturating_duration_since(last_now)) >= SUSPEND_THRESHOLD
+    }
+}
+
+/// A recoverable window's policy state, kept across losses so the backoff carries over.
+pub(super) struct Recovery {
+    pub(super) host: String,
+    reattach: Reattach,
+    pub(super) backoff: Backoff,
+    pub(super) attempt_number: usize,
+    /// Since when the current attachment has been healthy.
+    pub(super) healthy_since: Option<Instant>,
+    suspend: SuspendDetector,
+    /// Set while the attachment is lost.
+    pub(super) reconnecting: Option<Reconnecting>,
+}
+
+/// A lost attachment waiting for, or running, its next attempt.
+pub(super) struct Reconnecting {
+    /// When the overlay appeared; the cancel chord counts only from [`RECOVERY_CANCEL_ARMING`]
+    /// after it.
+    pub(super) since: Instant,
+    /// When the next attempt starts; `None` while one is staged.
+    pub(super) next_retry: Option<Instant>,
+}
+
+impl Recovery {
+    pub(super) fn new(host: String, reattach: Reattach) -> Self {
+        Self {
+            host,
+            reattach,
+            backoff: Backoff::default(),
+            attempt_number: 0,
+            healthy_since: None,
+            suspend: SuspendDetector::default(),
+            reconnecting: None,
+        }
+    }
+
+    fn schedule(&mut self, now: Instant) {
+        let delay = self.backoff.next_delay();
+        if let Some(reconnecting) = &mut self.reconnecting {
+            reconnecting.next_retry = Some(now + delay);
+        }
+    }
+}
+
+/// A recovery attempt staged in a [`PendingSwitch`]: its worker, and the replacement forward,
+/// which this slot alone owns until adoption moves it into the window.
+pub(super) struct Attempt {
+    pub(super) number: usize,
+    pub(super) host: String,
+    cancelled: Arc<AtomicBool>,
+    forward: Arc<Mutex<Option<yinz_client::remote_sessions::PreparedRemote>>>,
+    /// The grid the attachment opens at, kept current until the worker opens it.
+    pub(super) grid: Arc<Mutex<Size>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Attempt {
+    /// Move the replacement forward out, for the window to own once it adopts the attempt.
+    pub(super) fn take_forward(&self) -> Option<yinz_client::remote_sessions::PreparedRemote> {
+        self.forward
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+}
+
+impl Drop for Attempt {
+    /// Cancel the worker, kill the forward (which also unblocks an opening stalled on it), then
+    /// join the worker, so a superseded attempt can install nothing and keep no forward. The
+    /// worker never holds the slot's lock while connecting or opening.
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        drop(self.take_forward());
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            log::error!("native reconnect worker panicked");
+        }
+    }
+}
+
+impl PendingSwitch {
+    /// Start recovery attempt `number`: prepare a replacement forward to `name` through
+    /// `reattach`, open the attachment at the window's grid with bounded writes, seed the
+    /// palette, and start its reader with `id`. Everything must finish by `deadline`.
+    pub(super) fn stage_recovery(
+        app: &App,
+        reattach: Reattach,
+        host: String,
+        id: u64,
+        number: usize,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let name = app.args.session_name.clone().unwrap_or_default();
+        let (opened_tx, opened_rx) = mpsc::sync_channel(1);
+        let (tx, messages) = mpsc::sync_channel(2);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let forward = Arc::new(Mutex::new(None));
+        let grid = Arc::new(Mutex::new(app.switch_grid(app.live_geometry()?)));
+        let seeds = crate::emulation::palette::seed_messages(&app.paints);
+        let args = app.args.clone();
+        let wake_reader = app.wake_reader.clone();
+        let worker = {
+            let cancelled = cancelled.clone();
+            let forward = forward.clone();
+            let grid = grid.clone();
+            let destination = name.clone();
+            std::thread::Builder::new()
+                .name("native-remote-reconnect".into())
+                .spawn(move || {
+                    let opened = (|| -> Result<(String, AttachedSender)> {
+                        let prepared = reattach(&destination, &cancelled, deadline)?;
+                        let host = prepared.host().to_owned();
+                        let session = prepared.session().as_str().to_owned();
+                        let socket = prepared.socket().to_owned();
+                        *forward.lock().unwrap_or_else(|error| error.into_inner()) = Some(prepared);
+                        anyhow::ensure!(
+                            !cancelled.load(Ordering::Acquire),
+                            "the reconnect attempt was cancelled"
+                        );
+                        let stream = yinz_ipc::consts::ipc_connect(&socket).with_context(|| {
+                            format!(
+                                "connect to remote session {session:?} on {host} through its \
+                                 replacement forward"
+                            )
+                        })?;
+                        let size = *grid.lock().unwrap_or_else(|error| error.into_inner());
+                        let connection = session::forwarded(
+                            stream,
+                            Some(host),
+                            session,
+                            &args,
+                            &Default::default(),
+                            size,
+                            session::Limits {
+                                write_timeout: Some(WRITE_TIMEOUT),
+                                open_by: Some(deadline),
+                            },
+                        )?;
+                        for message in seeds {
+                            session::send(&connection.sender, message)?;
+                        }
+                        let sender = AttachedSender(connection.sender);
+                        let reader_wake = wake_reader.clone();
+                        std::thread::Builder::new()
+                            .name("native-session-reader".into())
+                            .spawn(move || {
+                                read_session(connection.receiver, tx, || reader_wake(id));
+                            })
+                            .context("spawn native session reader")?;
+                        Ok((connection.name, sender))
+                    })();
+                    // A window that dropped the attempt drops the result, and its sender, here.
+                    if opened_tx.send(opened).is_ok() {
+                        wake_reader(id);
+                    }
+                })
+                .context("start native reconnect attempt")?
+        };
+        Ok(Self {
+            handshake: Default::default(),
+            id,
+            deadline,
+            destination: name,
+            opening: Some(opened_rx),
+            sender: None,
+            messages,
+            mouse_mode: true,
+            reload: false,
+            attempt: Some(Attempt {
+                number,
+                host,
+                cancelled,
+                forward,
+                grid,
+                worker: Some(worker),
+            }),
+        })
+    }
+}
+
+/// The overlay a recovering window shows over its last frame.
+pub(super) fn recovery_notice(
+    host: &str,
+    session: &str,
+    attempt: Option<(usize, Instant)>,
+    next_retry: Option<(usize, Instant)>,
+    now: Instant,
+) -> String {
+    let seconds_left = |deadline: Instant| {
+        let remaining = deadline.saturating_duration_since(now);
+        remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)
+    };
+    let progress = match (attempt, next_retry) {
+        (Some((number, deadline)), _) => {
+            format!(
+                "Attempt {number} \u{b7} connecting ({}s left)",
+                seconds_left(deadline)
+            )
+        },
+        (None, Some((number, at))) => {
+            format!("Attempt {number} \u{b7} next retry {}s", seconds_left(at))
+        },
+        (None, None) => "Connecting".into(),
+    };
+    format!(
+        "Reconnecting to {host} / {session}\n{progress}\nPress Ctrl+Shift+Q or close this window \
+         to stop reconnecting. Input is paused."
+    )
+}
+
+/// What a recovery's stop screen shows: the way out first, as the startup error screen does.
+pub(super) fn recovery_stopped_text(
+    host: &str,
+    session: &str,
+    diagnostic: &str,
+    log_file: &std::path::Path,
+) -> String {
+    let relaunch = session::native_remote_attach(host, session);
+    format!(
+        "Yinz stopped reconnecting to {host} / {session}. Press Esc or close this window to \
+         exit.\n{diagnostic}\nAfter resolving the problem, reopen the session with: {relaunch}\nDetails: {}",
+        log_file.display()
+    )
+}
+
+const RECOVERY_STOPPED_TITLE: &str = "Yinz: stopped reconnecting";
+
+/// Whether `press` is the recovery cancel chord, Ctrl+Shift+Q, with no other modifier.
+fn is_cancel_chord(press: &keyboard::Press) -> bool {
+    press.modifiers == (ModifiersState::CONTROL | ModifiersState::SHIFT)
+        && matches!(&press.logical, Key::Character(key) if key.eq_ignore_ascii_case("q"))
+}
+
+impl App {
+    /// Whether the window is between losing its attachment and adopting a replacement.
+    pub(super) fn recovering(&self) -> bool {
+        self.recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.reconnecting.is_some())
+    }
+
+    /// Whether losing the active attachment now starts recovery rather than ending the window:
+    /// a forwarded attachment with a way to replace it, after its first frame, while no error
+    /// is shown and the run is not ending.
+    pub(super) fn recoverable(&self) -> bool {
+        self.recovery.is_some()
+            && matches!(self.endpoint, session::Endpoint::Forwarded(_))
+            && self.connection_geometry.received_frame
+            && self.startup_error.is_none()
+            && self.cancelled.is_none()
+            && self
+                .attachment
+                .as_ref()
+                .and_then(|attachment| attachment.cancelled_status())
+                .is_none()
+            && !self.exit_requested
+            && !self.recovering()
+    }
+
+    /// Drop the lost attachment, keeping the last frame on screen, and schedule the first
+    /// attempt, or stop when the loss is permanent.
+    pub(super) fn lose_connection(&mut self, mut diagnostic: String, now: Instant) {
+        if !self.recoverable() {
+            return;
+        }
+        self.lost.borrow_mut().take();
+        // The reader's channel first, so nothing more from the lost connection is applied.
+        self.messages = None;
+        // Bounded at 100ms by AttachedSender::drop, so a dead forward cannot block here.
+        self.sender = None;
+        if let Some(prepared) = self.prepared.take() {
+            let reported = prepared.release();
+            if !reported.trim().is_empty() {
+                diagnostic.push('\n');
+                diagnostic.push_str(reported.trim_end());
+            }
+        }
+        // Late wakes from the lost reader now name a retired id, which matches nothing.
+        self.connection_id = self.next_connection_id;
+        self.next_connection_id += 1;
+        self.pending_switch = None;
+        let session = self.session_label().to_owned();
+        let Some(recovery) = &mut self.recovery else {
+            return;
+        };
+        log::warn!(
+            "Remote attachment to {} / {session} interrupted: {diagnostic}",
+            recovery.host
+        );
+        if let Some(since) = recovery.healthy_since.take() {
+            let healthy = now.saturating_duration_since(since);
+            recovery.backoff.healthy(healthy);
+            if healthy >= Duration::from_secs(60) {
+                recovery.attempt_number = 0;
+            }
+        }
+        recovery.reconnecting = Some(Reconnecting {
+            since: now,
+            next_retry: None,
+        });
+        let title = format!("Yinz: reconnecting to {}", recovery.host);
+        if let Some(surfaces) = &self.surfaces {
+            surfaces.window.set_title(&title);
+            surfaces.window.request_redraw();
+        }
+        self.pacer.schedule();
+        if yinz_client::remote_failure::permanent_diagnostic(&diagnostic) {
+            self.stop_recovery(diagnostic);
+            return;
+        }
+        if let Some(recovery) = &mut self.recovery {
+            recovery.schedule(now);
+        }
+    }
+
+    /// A write on a recoverable attachment failed or timed out: record the loss, which the
+    /// loop acts on in the same turn, instead of ending the window.
+    pub(super) fn write_failed(&self, error: anyhow::Error) -> Result<()> {
+        if !error.is::<session::SendFailed>() || !self.recoverable() {
+            return Err(error);
+        }
+        let mut lost = self.lost.borrow_mut();
+        if lost.is_none() {
+            *lost = Some(format!("{error:#}"));
+        }
+        Ok(())
+    }
+
+    /// Act on a loss a failed write recorded.
+    pub(super) fn take_write_loss(&mut self, now: Instant) {
+        let lost = self.lost.borrow_mut().take();
+        if let Some(diagnostic) = lost {
+            self.lose_connection(diagnostic, now);
+        }
+    }
+
+    /// Sample the suspend detector; a sleep loses a recoverable attachment.
+    pub(super) fn sample_suspend(&mut self, now: Instant, wall: SystemTime) {
+        let Some(recovery) = &mut self.recovery else {
+            return;
+        };
+        if recovery.suspend.sample(wall, now) && self.recoverable() {
+            self.lose_connection(
+                "the machine was suspended; its SSH forward may be stale".into(),
+                now,
+            );
+        }
+    }
+
+    /// The loop's recovery work, which the display-free harness drives with explicit clocks:
+    /// pending write losses and suspends, the staged attempt's grid and deadline, and the next
+    /// attempt once its backoff delay has passed.
+    pub(crate) fn recovery_tick(&mut self, now: Instant, wall: SystemTime) {
+        self.take_write_loss(now);
+        self.sample_suspend(now, wall);
+        if let Some(pending) = &self.pending_switch
+            && let Err(error) = pending.check_deadline(now)
+        {
+            self.pending_failed(error, now);
+        }
+        let Some(recovery) = &mut self.recovery else {
+            return;
+        };
+        let Some(reconnecting) = &recovery.reconnecting else {
+            if self.connection_geometry.received_frame && recovery.healthy_since.is_none() {
+                recovery.healthy_since = Some(now);
+            }
+            return;
+        };
+        if let Some(attempt) = self
+            .pending_switch
+            .as_ref()
+            .and_then(|pending| pending.attempt.as_ref())
+        {
+            let grid = self
+                .connection_geometry
+                .switch_grid(self.last_measured_geometry);
+            *attempt
+                .grid
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = grid;
+        }
+        if self.pending_switch.is_some() || reconnecting.next_retry.is_none_or(|at| now < at) {
+            return;
+        }
+        recovery.attempt_number = recovery.attempt_number.saturating_add(1);
+        let number = recovery.attempt_number;
+        let reattach = recovery.reattach.clone();
+        let host = recovery.host.clone();
+        if let Some(reconnecting) = &mut recovery.reconnecting {
+            reconnecting.next_retry = None;
+        }
+        let id = self.next_connection_id;
+        self.next_connection_id += 1;
+        let staged =
+            PendingSwitch::stage_recovery(self, reattach, host, id, number, now + ATTEMPT_TIMEOUT);
+        match staged {
+            Ok(pending) => self.pending_switch = Some(pending),
+            Err(error) => self.attempt_failed(number, error, now),
+        }
+        self.pacer.schedule();
+    }
+
+    /// Every way a staged switch fails ends here: a local switch shows its notice as before; a
+    /// recovery attempt releases its forward and is retried or stops.
+    pub(super) fn pending_failed(&mut self, error: anyhow::Error, now: Instant) {
+        let Some(pending) = self.pending_switch.take() else {
+            return;
+        };
+        match &pending.attempt {
+            None => self.show_switch_notice(&pending.destination, &error),
+            Some(attempt) => {
+                let number = attempt.number;
+                // Dropping the attempt kills its forward and joins its worker.
+                drop(pending);
+                self.attempt_failed(number, error, now);
+            },
+        }
+    }
+
+    fn attempt_failed(&mut self, number: usize, error: anyhow::Error, now: Instant) {
+        let failure = ConnectionFailure::classify(error, &AtomicBool::new(false));
+        if failure.kind == FailureKind::Permanent {
+            self.stop_recovery(failure.diagnostic);
+            return;
+        }
+        log::warn!(
+            "Remote attachment attempt {number} failed: {}",
+            failure.diagnostic
+        );
+        if let Some(recovery) = &mut self.recovery {
+            recovery.schedule(now);
+        }
+        self.pacer.schedule();
+    }
+
+    /// The deadline message of a recovery attempt, naming the attempt deadline and its phase.
+    pub(super) fn attempt_timeout(pending: &PendingSwitch, attempt: &Attempt) -> anyhow::Error {
+        let phase = if pending.opening.is_some() {
+            "preparing its forward"
+        } else {
+            match pending.handshake {
+                session::Handshake::Opening => "waiting for the session to answer",
+                session::Handshake::Offered(..) => "negotiating native rendering",
+                session::Handshake::Selected(..) => "waiting for the first repaint",
+            }
+        };
+        anyhow!(
+            "reconnect attempt {} to {} / {} timed out after {}s while {phase}",
+            attempt.number,
+            attempt.host,
+            pending.destination,
+            ATTEMPT_TIMEOUT.as_secs()
+        )
+    }
+
+    /// A permanent failure ends recovery: every forward is released, and the run ends with the
+    /// diagnostic, shown in the window until it is closed when its stderr may go unread.
+    pub(super) fn stop_recovery(&mut self, diagnostic: String) {
+        let host = self
+            .recovery
+            .as_ref()
+            .map_or_else(String::new, |recovery| recovery.host.clone());
+        let session = self.session_label().to_owned();
+        log::error!("Yinz stopped reconnecting to {host} / {session}: {diagnostic}");
+        self.release_error_window_state();
+        self.recovery = None;
+        self.error = Some(anyhow!("{diagnostic}"));
+        if self.show_errors {
+            self.startup_error = Some(recovery_stopped_text(
+                &host,
+                &session,
+                &diagnostic,
+                self.paths.log_file(),
+            ));
+            self.error_shown_at = Some(Instant::now());
+            self.error_title = RECOVERY_STOPPED_TITLE.to_owned();
+            self.show_error_window();
+        } else {
+            self.exit_requested = true;
+        }
+    }
+
+    /// Ctrl+Shift+Q or a close while recovering ends the run with 130, releasing the attempt.
+    pub(super) fn cancel_recovery(&mut self) {
+        let status = yinz_client::INTERRUPTED_EXIT_STATUS;
+        self.cancelled = match &self.attachment {
+            Some(attachment) => {
+                attachment.cancel(status);
+                attachment.cancelled_status().or(Some(status))
+            },
+            None => Some(status),
+        };
+        self.pending_switch = None;
+        self.exit_requested = true;
+    }
+
+    /// While recovering, only the cancel chord does anything: a fresh press once the overlay
+    /// has been up for [`RECOVERY_CANCEL_ARMING`]. True when the key was the chord.
+    pub(super) fn recovery_key(
+        &mut self,
+        press: &keyboard::Press,
+        repeat: bool,
+        now: Instant,
+    ) -> bool {
+        if !is_cancel_chord(press) {
+            return false;
+        }
+        let armed = self
+            .recovery
+            .as_ref()
+            .and_then(|recovery| recovery.reconnecting.as_ref())
+            .is_some_and(|reconnecting| now >= reconnecting.since + RECOVERY_CANCEL_ARMING);
+        if armed && !repeat {
+            self.cancel_recovery();
+        }
+        true
+    }
+
+    /// The overlay text while recovering.
+    pub(super) fn recovery_overlay(&self, now: Instant) -> Option<String> {
+        let recovery = self.recovery.as_ref()?;
+        let reconnecting = recovery.reconnecting.as_ref()?;
+        let attempt = self.pending_switch.as_ref().and_then(|pending| {
+            pending
+                .attempt
+                .as_ref()
+                .map(|attempt| (attempt.number, pending.deadline))
+        });
+        let next_retry = reconnecting
+            .next_retry
+            .map(|at| (recovery.attempt_number + 1, at));
+        Some(recovery_notice(
+            &recovery.host,
+            self.session_label(),
+            attempt,
+            next_retry,
+            now,
+        ))
+    }
+
+    /// When the loop must wake for recovery: the next retry, the arming instant and the next
+    /// second of the countdown.
+    pub(super) fn recovery_wake(&self, now: Instant) -> Option<Instant> {
+        let reconnecting = self.recovery.as_ref()?.reconnecting.as_ref()?;
+        let mut wake = now + Duration::from_secs(1);
+        if let Some(at) = reconnecting.next_retry {
+            wake = wake.min(at.max(now));
+        }
+        let armed = reconnecting.since + RECOVERY_CANCEL_ARMING;
+        if armed > now {
+            wake = wake.min(armed);
+        }
+        Some(wake)
+    }
+
+    /// Adoption of a recovery attempt: the forward moves into the window, writes stay bounded,
+    /// and the backoff counts the attachment healthy from now.
+    pub(super) fn adopted_recovery(&mut self, attempt: &Attempt, now: Instant) {
+        self.prepared = attempt.take_forward();
+        self.write_timeout = Some(WRITE_TIMEOUT);
+        self.endpoint = session::Endpoint::Forwarded(Some(attempt.host.clone()));
+        if let Some(recovery) = &mut self.recovery {
+            recovery.reconnecting = None;
+            recovery.healthy_since = Some(now);
+        }
+        log::info!(
+            "Remote attachment to {} / {} recovered on attempt {}",
+            attempt.host,
+            self.session_label(),
+            attempt.number
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "../unit/window_recovery_tests.rs"]
+mod tests;

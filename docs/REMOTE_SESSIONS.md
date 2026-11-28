@@ -30,29 +30,44 @@ reports the host's sessions and the command to run. `--create` requires a sessio
   bootstraps and forwards the session off the window's event loop. Esc or closing the window
   cancels it and exits 130. SIGINT, SIGTERM, SIGHUP and SIGQUIT cancel it, or end an
   established attachment, with status 128+N.
-- **Errors.** A desktop launch, whose stderr is not a terminal, shows authentication,
-  host-key, bootstrap and compatibility failures in the startup error window until it is
-  closed. From a terminal, or with `--headless` or `--duration-secs`, they go to stderr and
-  the client log, and the command exits 1. Each keeps the message and suggested action that
-  `yinz attach --remote` gives, whether SSH fails while discovering sessions or while
-  bootstrapping a named one. If a desktop launch loses its connection after the session
-  appears (the forward closes, as when a ServerAlive timeout ends ssh, or a write on it
-  fails), the window stays open titled "Yinz: lost connection to HOST". It
-  names the session, says it may still be running, and gives
-  `yinz terminal --remote HOST -- NAME` to reopen it. Esc or closing it exits 1. Detaching
-  and the session exiting still close the window with status 0, so the two stay
-  distinguishable. From a terminal, or with `--headless` or `--duration-secs`, a lost
-  connection goes to stderr and the client log, and the command exits 1.
+- **Startup errors.** If authentication, host-key verification, bootstrap or compatibility
+  checks fail, the diagnostic and suggested action go to stderr and the client log. A desktop
+  launch also shows the error in the window until Esc or close. The command exits 1. Terminal
+  launches and runs with `--headless` or `--duration-secs` exit immediately on a startup error.
+  Discovery and named-session failures carry the same SSH diagnostics as `yinz attach --remote`.
 - **Local overrides.** `--working-directory`, `--session`, `--data-dir`, `--server`, layouts
   and other local session options are refused before any SSH. Configure the session on the
   remote host.
-- **Forward lifetime.** Each window owns one SSH forward for exactly as long as its
-  attachment. Detaching, the session exiting, closing the window, a startup failure or a
-  signal kills its ssh and removes its local socket. A lost connection does so when the
-  window shows its explanation, not when that window is closed. The remote session keeps
-  running.
-- **Switching.** A forwarded window refuses to switch sessions. Reconnecting an established
-  window and switching across hosts are tracked separately (#95).
+- **Forward lifetime.** Each attachment owns its SSH process and local forwarding socket.
+  Losing the connection releases both before the first retry. Detaching, session exit,
+  closing the window, a startup failure or a signal also releases them. Closing the forward
+  leaves the remote session running.
+- **Reconnecting.** After its first frame, a graphical window keeps the last screen visible
+  if the forward closes, a socket write fails or stalls for 3 seconds, or the machine wakes
+  from sleep. An overlay shows the host, session, attempt number and time until the next
+  retry or the current attempt's deadline. The first retry starts immediately. Further
+  retries wait 1, 2, 4, 8, 16, then 30 seconds, with ±20% jitter and a maximum wait of
+  30 seconds. Each attempt has 30 seconds to finish. After a minute of healthy attachment,
+  the next loss starts the sequence again. Retries attach to the same session by its latest
+  known name, following renames. Even with `--create`, retries require a running session. Input
+  while reconnecting, including Esc and Ctrl-C, is discarded and never resent. Input resumes
+  once the replacement has repainted the whole window and negotiated rendering again, so
+  images, size and colors match the window. Each replacement releases the forward it
+  replaces. A sleeping laptop reconnects when it wakes. A hidden or throttled window does not
+  reconnect on its own. The SSH configuration is read once, at launch.
+- **Stopping.** Ctrl+Shift+Q, once the overlay has been up for a second, or closing the
+  window stops reconnecting and exits 130. A signal exits 128+N. Authentication, host-key,
+  missing-Yinz, missing-session, compatibility and forwarding-permission failures stop
+  retries and exit 1. The diagnostic goes to the client log and stderr. An unbounded desktop
+  launch also shows the diagnostic, the log path and a command to reattach after correcting
+  the problem. Press Esc or close this window to exit. A graphical run with
+  `--duration-secs` keeps its original time limit during recovery.
+- **Other exits.** Detaching or normal session exit closes the window with status 0.
+  An explicit disconnect from the server ends the attachment. Failures before the first
+  frame end startup. Headless captures and library attachments through `run_forwarded` or
+  `run_prepared` end when the connection drops.
+- **Switching.** A forwarded window refuses to switch sessions. Switching across hosts is
+  tracked separately (#95).
 
 Run the terminal client on your machine and keep the session server on an SSH host:
 
@@ -158,7 +173,7 @@ Switching sessions across machines from the session palette needs a client that 
 
 Detach normally to leave the remote session running. To reattach, run the same attach command again.
 
-After an attachment has rendered, Yinz automatically reconnects through sleep, network changes, and outages. The last screen stays visible with a local status row showing the host/session, attempt number, next retry, and “Ctrl-C to cancel.” The row follows terminal resizes. Keyboard, paste, and mouse input received during recovery is discarded. Ctrl-C cancels locally, restores the terminal, and exits with status 130.
+After its first render, the terminal client (`yinz attach --remote`) automatically reconnects through sleep, network changes, and outages. The last screen stays visible with a local status row showing the host/session, attempt number, next retry, and “Ctrl-C to cancel.” The row follows terminal resizes. Keyboard, paste, and mouse input received during recovery is discarded. Ctrl-C cancels locally, restores the terminal, and exits with status 130.
 
 The first retry starts immediately. Further retries wait 1, 2, 4, 8, 16, then 30 seconds, with ±20% jitter and a 30-second maximum delay. Each attempt shares a 30-second deadline across bootstrap, forwarding, probing, and attachment. Backoff resets after 60 seconds of healthy attachment. SSH keepalives still use a 15-second interval and allow three unanswered requests, so a silent network failure can take about 45 seconds to detect before recovery starts.
 
@@ -196,6 +211,17 @@ remote session, with its frames bounded by the IPC limit:
 ```sh
 cargo x remote-test --build
 cargo x remote-test --test -- --exact tests::native_media_ssh::sequential_ssh::forwarded_viewer_assembles_a_chunked_100_mib_image
+```
+
+A native window recovers its forward after the link is cut, keeps the session, its
+geometry and images, never resends offline input and never recreates a killed session.
+The first two cases need only Docker. The signal case also needs a graphical desktop:
+
+```sh
+cargo x remote-test --build
+cargo x remote-test --test -- --exact tests::native_terminal_remote_ssh::sequential_ssh::forwarded_window_recovers_after_network_cuts
+cargo x remote-test --test -- --exact tests::native_terminal_remote_ssh::sequential_ssh::forwarded_window_never_recreates_a_killed_session
+cargo x remote-test --test -- --exact tests::native_terminal_remote_ssh::sequential_ssh::signal_during_recovery_releases_forwards
 ```
 
 The SSH suite uses a Linux container and real local clients. Run it on a macOS host to verify a macOS client against Linux. Linux-only results do not establish macOS compatibility.

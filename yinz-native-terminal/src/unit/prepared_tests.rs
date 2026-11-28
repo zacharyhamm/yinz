@@ -13,6 +13,7 @@ use yinz_test_support::{default_timeout, write_warm_script, Watched};
 const ROLE: &str = "YINZ_TEST_PREPARED_ROLE";
 const SOCKET: &str = "YINZ_TEST_PREPARED_SOCKET";
 const CONTROL: &str = "YINZ_TEST_PREPARED_CONTROL";
+const PEER: &str = "YINZ_TEST_PREPARED_PEER";
 
 /// How the stub forward behaves after its readiness connection.
 #[derive(Clone, Copy)]
@@ -21,6 +22,9 @@ pub(crate) enum Mode {
     Serve,
     /// Unlink the socket and stop listening, so no attachment can connect.
     Unlink,
+    /// Relay one attachment to the test's peer socket, see [`Fixture::accept_peer`], until
+    /// either side closes or the forward is killed.
+    Relay,
 }
 
 impl Mode {
@@ -28,6 +32,7 @@ impl Mode {
         match self {
             Mode::Serve => "serve",
             Mode::Unlink => "unlink",
+            Mode::Relay => "relay",
         }
     }
 }
@@ -47,6 +52,18 @@ pub(crate) fn stub_ssh() -> bool {
         std::fs::remove_file(&socket).unwrap();
         drop(listener);
         writeln!(control, "unlinked").unwrap();
+    } else if role == Mode::Relay.as_str() {
+        let (stream, _) = listener.accept().unwrap();
+        let peer = UnixStream::connect(std::env::var_os(PEER).unwrap()).unwrap();
+        writeln!(control, "relaying").unwrap();
+        let pipe = |mut from: UnixStream, mut to: UnixStream| {
+            move || {
+                let _ = std::io::copy(&mut from, &mut to);
+                let _ = to.shutdown(std::net::Shutdown::Write);
+            }
+        };
+        std::thread::spawn(pipe(stream.try_clone().unwrap(), peer.try_clone().unwrap()));
+        std::thread::spawn(pipe(peer, stream));
     } else {
         let (stream, _) = listener.accept().unwrap();
         let stream = interprocess::os::unix::uds_local_socket::Stream::from(stream);
@@ -82,6 +99,8 @@ pub(crate) struct Fixture {
     socket: PathBuf,
     control: Watched<Control>,
     pid: libc::pid_t,
+    /// Where a [`Mode::Relay`] forward delivers its attachment.
+    peer: UnixListener,
 }
 
 impl Fixture {
@@ -96,6 +115,8 @@ impl Fixture {
             ),
         );
         let socket = root.join("forward.sock");
+        let peer_path = root.join("peer.sock");
+        let peer = UnixListener::bind(&peer_path).unwrap();
         let control_path = root.join("control.sock");
         let listener = UnixListener::bind(&control_path).unwrap();
         let control = Watched::new(Control::default());
@@ -116,6 +137,7 @@ impl Fixture {
                 (ROLE.into(), mode.as_str().into()),
                 (SOCKET.into(), socket.to_str().unwrap().into()),
                 (CONTROL.into(), control_path.to_str().unwrap().into()),
+                (PEER.into(), peer_path.to_str().unwrap().into()),
             ]
             .into(),
         );
@@ -138,9 +160,20 @@ impl Fixture {
                 socket,
                 control,
                 pid,
+                peer,
             },
             prepared,
         )
+    }
+
+    /// The server end of a [`Mode::Relay`] forward's attachment, once a client connected.
+    pub(crate) fn accept_peer(&self) -> UnixStream {
+        self.wait_for("relaying");
+        // The relay connected before reporting, so the connection is already queued.
+        self.peer.set_nonblocking(true).unwrap();
+        let (stream, _) = self.peer.accept().unwrap();
+        stream.set_nonblocking(false).unwrap();
+        stream
     }
 
     pub(crate) fn wait_for(&self, line: &str) {

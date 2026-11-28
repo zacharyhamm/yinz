@@ -856,3 +856,81 @@ fn checked_native_preparation_and_server_loader_agree_on_bare_default() {
     assert!(format!("{error:#}").contains(collision.to_str().unwrap()));
     assert!(format!("{error:#}").contains("not a regular file"));
 }
+
+/// A forwarded connection keeps the write bound its opener chose after the opening and the
+/// native offer: bounded for a recoverable window, unbounded for headless captures and
+/// transport-supplied forwards.
+#[cfg(unix)]
+#[test]
+fn forwarded_writes_keep_the_bound_their_opener_chose() {
+    use interprocess::os::unix::uds_local_socket::Stream as UnixLocal;
+    use std::sync::mpsc;
+    let open = |write_timeout: Option<Duration>| {
+        let (local, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = forwarded(
+            UnixLocal::from(local).into(),
+            Some("host".into()),
+            "work".into(),
+            &TerminalArgs::default(),
+            &Default::default(),
+            Size { rows: 2, cols: 10 },
+            Limits {
+                write_timeout,
+                open_by: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(connection.write_timeout, write_timeout);
+        let mut handshake = Handshake::default();
+        let advertised = ServerToClientMsg::Connected {
+            native_render_revision: Some(caps::REVISION),
+            warp_companions: false,
+            warp_held_terminals: false,
+            warp_agent_tracking: false,
+            warp_terminal_state: 0,
+            signal_quit: true,
+            update_protocol: 0,
+            server_version: String::new(),
+            server_host: String::new(),
+        };
+        assert!(handshake
+            .control(
+                &advertised,
+                &connection.endpoint,
+                &connection.name,
+                &connection.sender,
+                Instant::now() + Duration::from_secs(5),
+                connection.write_timeout,
+            )
+            .unwrap());
+        (connection, peer)
+    };
+    // Nobody reads the peer, so writes stall once the socket buffer fills.
+    let fill = |sender: Sender| loop {
+        if let Err(error) = send(&sender, ClientToServerMsg::Paste("x".repeat(64 * 1024))) {
+            return error;
+        }
+    };
+    let (bounded, _peer) = open(Some(Duration::from_millis(200)));
+    let started = Instant::now();
+    let error = fill(bounded.sender.clone());
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "a bounded write stalled for {:?}: {error:#}",
+        started.elapsed()
+    );
+    let (unbounded, peer) = open(None);
+    let (done, stalled) = mpsc::channel();
+    let sender = unbounded.sender.clone();
+    let writer = std::thread::spawn(move || done.send(fill(sender)).unwrap());
+    assert_eq!(
+        stalled.recv_timeout(Duration::from_secs(1)).unwrap_err(),
+        mpsc::RecvTimeoutError::Timeout,
+        "an unbounded write gave up on a live peer"
+    );
+    drop(peer);
+    stalled
+        .recv_timeout(yinz_test_support::default_timeout())
+        .expect("the write ends when the peer closes");
+    writer.join().unwrap();
+}

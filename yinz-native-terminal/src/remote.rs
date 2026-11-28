@@ -30,6 +30,12 @@ pub struct RemoteExit {
 pub type Prepare =
     Box<dyn FnOnce(&AtomicBool, Option<Instant>) -> anyhow::Result<PreparedRemote> + Send>;
 
+/// Prepares a replacement forward to the same host and the session named, for a window that
+/// lost its forward after the first frame. It always attaches to that existing session: it
+/// never creates or resurrects one. It honors the flag and finishes by the instant.
+pub type Reattach =
+    Arc<dyn Fn(&str, &AtomicBool, Instant) -> anyhow::Result<PreparedRemote> + Send + Sync>;
+
 /// Starts the signal handler once the window can be woken, with the hook that wakes it.
 pub(crate) type StartSignals = Box<dyn FnOnce(Box<dyn Fn() + Send>) -> Result<()>>;
 
@@ -148,13 +154,15 @@ fn watch_signals(
 
 /// Attach a native window, or a headless capture, to the session `prepare` reaches on `host`.
 /// SIGINT, SIGTERM, SIGHUP and SIGQUIT are handled for the whole run. The forward is released
-/// when the attachment ends, however it ends.
+/// when the attachment ends, however it ends. A window that loses its forward after its first
+/// frame replaces it through `reattach`; a headless capture ends on the loss instead.
 pub fn run_remote(
     paths: Arc<yinz_runtime::RuntimePaths>,
     args: yinz_cli::args::TerminalArgs,
     opts: yinz_cli::args::CliArgs,
     host: String,
     prepare: Prepare,
+    reattach: Reattach,
     exit: RemoteExit,
 ) -> Result<Ended> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
@@ -176,6 +184,7 @@ pub fn run_remote(
         opts,
         host,
         prepare,
+        reattach,
         attachment.clone(),
         limit,
         Box::new(move |wake| watch_signals(attachment, exit, wake, Some(SIGNAL_GRACE), signals)),
@@ -225,6 +234,8 @@ pub(crate) fn headless(
                 args,
                 &Default::default(),
                 args.opening_size(),
+                // A capture ends on a lost forward, so its writes stay unbounded.
+                crate::session::Limits::default(),
             )
         })
         .and_then(|connection| crate::session::headless_since(connection, args, started));

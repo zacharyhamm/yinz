@@ -40,6 +40,24 @@ fn backoff_has_bounded_jitter_and_resets_only_after_a_minute() {
     }
 }
 
+/// The schedule the native window shares with this client: immediate, then 1, 2, 4, 8, 16,
+/// then 30s, each within ±20%.
+#[test]
+fn next_delay_keeps_the_shared_schedule_and_its_jitter_bounds() {
+    for _ in 0..20 {
+        let mut backoff = Backoff::default();
+        assert_eq!(backoff.next_delay(), Duration::ZERO);
+        for nominal in [1u64, 2, 4, 8, 16, 30, 30] {
+            let delay = backoff.next_delay();
+            assert!(delay >= Duration::from_millis(nominal * 800), "{delay:?}");
+            assert!(
+                delay <= Duration::from_millis((nominal * 1200).min(30_000)),
+                "{delay:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn failed_transport_unblocks_input_and_generations_reject_stale_failures() {
     let mut command = CommandIsExecuting::new();

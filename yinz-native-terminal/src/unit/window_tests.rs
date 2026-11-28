@@ -166,6 +166,7 @@ fn stage_test_switch(
         messages,
         mouse_mode: true,
         reload: false,
+        attempt: None,
     });
     tx
 }
@@ -230,6 +231,7 @@ fn begin_test_switch(
                 messages,
                 mouse_mode: true,
                 reload: false,
+                attempt: None,
             })
         },
     );
@@ -7385,7 +7387,7 @@ fn connecting_app(
     app.wake_reader = Arc::new(move |id| wake.send(id).is_ok());
     let attachment = Arc::new(crate::remote::Attachment::default());
     let worker = app
-        .start_remote("box".into(), prepare, attachment.clone(), None)
+        .start_remote("box".into(), prepare, attachment.clone(), None, None)
         .unwrap();
     (app, attachment, worker, wakes)
 }
@@ -7747,6 +7749,11 @@ fn connection_lost_on_a_failed_write_shows_the_window() {
 #[test]
 fn connection_lost_refused_oversized_paste_still_exits_on_a_live_connection() {
     let (mut app, mut peer, _tx) = connection_lost_app(true);
+    app.recovery = Some(Recovery::new(
+        "build host".into(),
+        Replacements::default().reattach(),
+    ));
+    assert!(app.recoverable());
     let error = app
         .send(ClientToServerMsg::Paste(
             "x".repeat(yinz_ipc::MAX_IPC_FRAME_LEN + 1),
@@ -7766,7 +7773,7 @@ fn connection_lost_refused_oversized_paste_still_exits_on_a_live_connection() {
     ));
     let mut exited = false;
     app.fail_with(error, || exited = true);
-    assert!(exited && app.startup_error.is_none());
+    assert!(exited && app.startup_error.is_none() && !app.recovering());
 }
 
 #[cfg(unix)]
@@ -7817,16 +7824,22 @@ fn connection_lost_exits_in_windows_that_do_not_explain_it() {
 #[cfg(unix)]
 #[test]
 fn connection_lost_during_a_signal_keeps_the_signal_status() {
-    // The signal closed the forward before its wake arrived.
-    let (mut app, _peer, tx) = connection_lost_app(true);
-    let attachment = app.attachment.clone().unwrap();
-    assert!(attachment.attach());
-    assert!(!attachment.cancel(143), "the run had attached");
-    let error = closed_reader(&app, tx);
-    let mut exited = false;
-    app.fail_with(error, || exited = true);
-    assert!(exited && app.startup_error.is_none());
-    assert_eq!(app.cancelled, Some(143));
+    // A signal closing the forward before its wake arrives takes precedence over recovery
+    // and the fallback explanation, whether the window would show errors or exit.
+    for show_errors in [true, false] {
+        for reattach in [None, Some(Replacements::default().reattach())] {
+            let (mut app, _peer, tx) = connection_lost_app(show_errors);
+            app.recovery = reattach.map(|reattach| Recovery::new("build host".into(), reattach));
+            let attachment = app.attachment.clone().unwrap();
+            assert!(attachment.attach());
+            assert!(!attachment.cancel(143), "the run had attached");
+            let error = closed_reader(&app, tx);
+            let mut exited = false;
+            app.fail_with(error, || exited = true);
+            assert!(exited && app.startup_error.is_none() && !app.recovering());
+            assert_eq!(app.cancelled, Some(143));
+        }
+    }
 
     // The connection was lost first; the signal still ends the explanation with its status.
     let (mut app, _peer, tx) = connection_lost_app(true);
@@ -7917,4 +7930,1045 @@ fn connection_lost_releases_the_forward_when_shown() {
     assert!(fixture.reaped(), "the explanation kept the forward");
     assert!(!fixture.socket().exists());
     app.finish_remote(&attachment, Some(worker));
+}
+
+/// The session end of a relayed stub forward: reads what the window writes and writes what a
+/// session would.
+#[cfg(unix)]
+struct RemotePeer {
+    sender: yinz_ipc::ipc::IpcSenderWithContext<ServerToClientMsg>,
+    receiver: yinz_ipc::ipc::IpcReceiverWithContext<ClientToServerMsg>,
+}
+
+#[cfg(unix)]
+impl RemotePeer {
+    fn new(stream: std::os::unix::net::UnixStream) -> Self {
+        use interprocess::os::unix::uds_local_socket::Stream;
+        let sender = yinz_ipc::ipc::IpcSenderWithContext::new(Stream::from(stream).into());
+        let receiver: yinz_ipc::ipc::IpcReceiverWithContext<ClientToServerMsg> =
+            sender.get_receiver().unwrap();
+        receiver
+            .set_recv_timeout(Some(yinz_test_support::default_timeout()))
+            .unwrap();
+        Self { sender, receiver }
+    }
+
+    fn recv(&mut self) -> ClientToServerMsg {
+        match self.receiver.recv_client_msg().msg() {
+            Some((message, _)) => message,
+            None => panic!("the window's attachment closed"),
+        }
+    }
+
+    fn send(&mut self, message: ServerToClientMsg) {
+        self.sender.send_server_msg(message).unwrap();
+    }
+
+    /// The opening and palette seeds; returns the grid the attachment opened at.
+    fn opened(&mut self, paints: &Paints) -> Size {
+        let ClientToServerMsg::AttachClient { cli_assets, .. } = self.recv() else {
+            panic!("the attachment did not open with AttachClient");
+        };
+        for seed in crate::emulation::palette::seed_messages(paints) {
+            assert_eq!(
+                std::mem::discriminant(&self.recv()),
+                std::mem::discriminant(&seed)
+            );
+        }
+        cli_assets.terminal_window_size
+    }
+
+    /// Answer the window's native offer, as a session selecting portable media does.
+    fn select(&mut self) {
+        use yinz_types::render_negotiation as caps;
+        let ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer)) = self.recv()
+        else {
+            panic!("expected the native offer");
+        };
+        assert!(
+            offer.media & caps::SHARED == 0,
+            "a forward offers portable media"
+        );
+        self.send(ServerToClientMsg::NativeRenderResult(
+            caps::Decision::Selected(offer.select(None).unwrap()),
+        ));
+    }
+}
+
+/// Deliver one wake as the loop's `user_event` does.
+#[cfg(unix)]
+fn deliver_wake(app: &mut App, id: u64) {
+    let now = Instant::now();
+    if id == REMOTE_WAKE {
+        let mut exited = false;
+        app.remote_wake(|| exited = true);
+        app.exit_requested |= exited;
+    } else if id != app.connection_id {
+        app.receive_switch(id, now).unwrap();
+    } else {
+        match receive_message(app.messages.as_ref()) {
+            Ok(Some(message)) => app
+                .handle_message(message, || panic!("the session exited"))
+                .unwrap(),
+            Err(error) => {
+                let mut exited = false;
+                app.fail_with(error, || exited = true);
+                app.exit_requested |= exited;
+            },
+            Ok(None) => {},
+        }
+    }
+    app.take_write_loss(now);
+}
+
+#[cfg(unix)]
+fn pump_wakes(app: &mut App, wakes: &Receiver<u64>, what: &str, done: impl Fn(&App) -> bool) {
+    let limit = Instant::now() + yinz_test_support::default_timeout();
+    while !done(app) {
+        let id = wakes
+            .recv_timeout(limit.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        deliver_wake(app, id);
+    }
+}
+
+/// Forwards a [`Reattach`] hands out in turn, recording the session names it was asked for.
+#[cfg(unix)]
+#[derive(Clone, Default)]
+struct Replacements {
+    forwards: Arc<
+        Mutex<std::collections::VecDeque<Result<yinz_client::remote_sessions::PreparedRemote>>>,
+    >,
+    names: Arc<Mutex<Vec<String>>>,
+}
+
+#[cfg(unix)]
+impl Replacements {
+    fn push(&self, forward: Result<yinz_client::remote_sessions::PreparedRemote>) {
+        self.forwards.lock().unwrap().push_back(forward);
+    }
+
+    fn reattach(&self) -> crate::remote::Reattach {
+        let replacements = self.clone();
+        Arc::new(move |name, _, _| {
+            replacements.names.lock().unwrap().push(name.to_owned());
+            replacements
+                .forwards
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(anyhow!("connect to host port 22: Connection refused")))
+        })
+    }
+}
+
+/// A remote window attached through a relayed stub forward and showing its first frame.
+#[cfg(unix)]
+struct RemoteWindow {
+    app: App,
+    attachment: Arc<crate::remote::Attachment>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    wakes: Receiver<u64>,
+    fixture: crate::prepared_tests::Fixture,
+    peer: Option<RemotePeer>,
+}
+
+#[cfg(unix)]
+impl RemoteWindow {
+    fn attach(test: &str, show_errors: bool, replacements: &Replacements) -> Self {
+        use crate::prepared_tests::{Fixture, Mode};
+        let (fixture, prepared) = Fixture::start(test, Mode::Relay);
+        let (wake, wakes) = mpsc::channel();
+        let mut app = switch_app(CliArgs::default());
+        app.connection_geometry.received_frame = false;
+        app.show_errors = show_errors;
+        app.wake_reader = Arc::new(move |id| wake.send(id).is_ok());
+        let attachment = Arc::new(crate::remote::Attachment::default());
+        let worker = app
+            .start_remote(
+                "host".into(),
+                Box::new(move |_, _| Ok(prepared)),
+                attachment.clone(),
+                None,
+                Some(replacements.reattach()),
+            )
+            .unwrap();
+        assert_eq!(
+            wakes.recv_timeout(yinz_test_support::default_timeout()),
+            Ok(REMOTE_WAKE)
+        );
+        app.remote_wake(|| panic!("the attachment keeps the window open"));
+        let mut peer = RemotePeer::new(fixture.accept_peer());
+        peer.opened(&app.paints);
+        peer.send(advertisement(Some(
+            yinz_types::render_negotiation::REVISION,
+        )));
+        pump_wakes(&mut app, &wakes, "the offer", |app| {
+            matches!(app.handshake, session::Handshake::Offered(..))
+        });
+        peer.select();
+        peer.send(destination_frame());
+        pump_wakes(&mut app, &wakes, "the first frame", |app| {
+            app.connection_geometry.received_frame
+        });
+        assert!(matches!(
+            peer.recv(),
+            ClientToServerMsg::RenderFrameAck { seq: 9 }
+        ));
+        // The surface the harness measures, reported as the window reports it.
+        app.publish_geometry(Geometry {
+            cell: SizeInPixels {
+                width: 8,
+                height: 16,
+            },
+            grid: Size { rows: 2, cols: 18 },
+        })
+        .unwrap();
+        assert!(matches!(
+            peer.recv(),
+            ClientToServerMsg::TerminalPixelDimensions { .. }
+        ));
+        assert!(matches!(
+            peer.recv(),
+            ClientToServerMsg::TerminalResize { .. }
+        ));
+        // The tick that counts the attachment healthy from its first frame.
+        app.recovery_tick(Instant::now(), SystemTime::now());
+        Self {
+            app,
+            attachment,
+            worker: Some(worker),
+            wakes,
+            fixture,
+            peer: Some(peer),
+        }
+    }
+
+    /// Drop the session end, as a lost link does, and wait for the window to notice.
+    fn lose(&mut self) {
+        drop(self.peer.take());
+        let Self { app, wakes, .. } = self;
+        pump_wakes(app, wakes, "the loss", App::recovering);
+    }
+
+    /// Run the loop's recovery work at `now`, which starts a due attempt.
+    fn tick(&mut self, now: Instant) {
+        self.app.recovery_tick(now, SystemTime::now());
+    }
+
+    fn pump(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+        let Self { app, wakes, .. } = self;
+        pump_wakes(app, wakes, what, done);
+    }
+
+    fn overlay(&mut self) -> Option<RowScene> {
+        self.app.switch_overlay((768, 384), (0, 0))
+    }
+
+    fn notice(&mut self, text: &str) -> RowScene {
+        notice_scene(
+            Notice::Text(text),
+            &mut self.app.cache,
+            (768, 384),
+            (0, 0),
+            crate::render::scene::Margins::default(),
+        )
+    }
+
+    fn press(&mut self, key: Key, modifiers: ModifiersState, repeat: bool) {
+        self.app
+            .key_pressed(&keyboard::Press::new(key, modifiers), repeat)
+            .unwrap();
+    }
+
+    fn finish(mut self) {
+        let worker = self.worker.take();
+        self.app.finish_remote(&self.attachment, worker);
+    }
+}
+
+#[cfg(unix)]
+fn reconnecting_text(progress: &str) -> String {
+    format!(
+        "Reconnecting to host / work\n{progress}\nPress Ctrl+Shift+Q or close this window to stop \
+         reconnecting. Input is paused."
+    )
+}
+
+/// A forwarded window with a frame turns a lost forward into recovery, releasing the forward;
+/// local, Reattach-less and pre-first-frame losses stay fatal.
+#[cfg(unix)]
+#[test]
+fn remote_recovery_starts_on_a_lost_forward_after_the_first_frame() {
+    use crate::prepared_tests::stub_ssh;
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(
+        "window::tests::remote_recovery_starts_on_a_lost_forward_after_the_first_frame",
+        true,
+        &replacements,
+    );
+    assert!(window.app.recoverable());
+    window.lose();
+    assert!(!window.app.exit_requested && window.app.error.is_none());
+    assert!(window.app.sender.is_none() && window.app.messages.is_none());
+    assert!(window.app.prepared.is_none());
+    assert!(window.fixture.reaped(), "the lost forward was not released");
+    assert!(!window.fixture.socket().exists());
+    // The last frame stays on screen under the overlay.
+    assert_eq!(window.app.state.screen().cell(0, 0).character(), 'D');
+    let expected = window.notice(&reconnecting_text("Attempt 1 \u{b7} next retry 0s"));
+    assert_eq!(window.overlay(), Some(expected));
+    window.finish();
+
+    // Without a way to replace the forward, or before the first frame, a loss stays fatal.
+    let mut app = switch_app(CliArgs::default());
+    assert!(!app.recoverable(), "a local attachment");
+    app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
+    assert!(!app.recoverable(), "a forward without Reattach");
+    app.recovery = Some(Recovery::new("host".into(), replacements.reattach()));
+    assert!(app.recoverable());
+    app.connection_geometry.received_frame = false;
+    assert!(!app.recoverable(), "a loss before the first frame");
+    app.lose_connection("lost".into(), Instant::now());
+    assert!(!app.recovering());
+}
+
+/// Recovery reattaches to the renamed session at the grid measured offline, renegotiates and
+/// adopts only after a full first repaint. Input while recovering, including Esc while the
+/// attempt is staged, reaches neither connection, and Esc does not abort the attempt.
+#[cfg(unix)]
+#[test]
+fn remote_recovery_adopts_a_replacement_after_its_full_first_repaint() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    use yinz_types::data::BareKey;
+    const TEST: &str =
+        "window::tests::remote_recovery_adopts_a_replacement_after_its_full_first_repaint";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    window
+        .app
+        .handle_message(
+            ServerToClientMsg::RenamedSession {
+                name: "renamed".into(),
+            },
+            || panic!(),
+        )
+        .unwrap();
+    window.lose();
+    let offline = Geometry {
+        cell: SizeInPixels {
+            width: 8,
+            height: 16,
+        },
+        grid: Size { rows: 3, cols: 20 },
+    };
+    window.app.publish_geometry(offline).unwrap();
+    let typed = |window: &mut RemoteWindow| {
+        window.press(Key::Character("o".into()), ModifiersState::empty(), false);
+        window.press(Key::Named(NamedKey::Escape), ModifiersState::empty(), false);
+        window.press(Key::Named(NamedKey::Escape), ModifiersState::empty(), true);
+        window.press(Key::Character("c".into()), ModifiersState::CONTROL, false);
+        window.app.set_clipboard("offline paste".into());
+        window.app.paste().unwrap();
+    };
+    typed(&mut window);
+    let (replacement, prepared) = Fixture::start(TEST, Mode::Relay);
+    let replacement_socket = prepared.socket().to_owned();
+    replacements.push(Ok(prepared));
+    window.tick(Instant::now());
+    let pending = window
+        .app
+        .pending_switch
+        .as_ref()
+        .expect("a staged attempt");
+    assert!(pending.attempt.is_some());
+    let deadline = pending.deadline;
+    let mut peer = RemotePeer::new(replacement.accept_peer());
+    assert_eq!(peer.opened(&window.app.paints), offline.grid);
+    assert_eq!(*replacements.names.lock().unwrap(), ["renamed"]);
+    window.pump("the attempt to open", |app| {
+        app.pending_switch
+            .as_ref()
+            .is_some_and(|pending| pending.opening.is_none())
+    });
+    // A staged attempt reads as recovery, never as a switch, and Esc leaves it staged.
+    assert_eq!(
+        window
+            .app
+            .recovery_overlay(deadline - Duration::from_millis(29_500))
+            .as_deref(),
+        Some(
+            reconnecting_text("Attempt 1 \u{b7} connecting (30s left)")
+                .replace("host / work", "host / renamed")
+                .as_str()
+        )
+    );
+    let switching = notice_scene(
+        Notice::Pending {
+            destination: "renamed",
+            input_source: Some("renamed"),
+        },
+        &mut window.app.cache,
+        (768, 384),
+        (0, 0),
+        crate::render::scene::Margins::default(),
+    );
+    assert!(window.overlay().is_some_and(|overlay| overlay != switching));
+    typed(&mut window);
+    assert!(
+        window.app.pending_switch.is_some(),
+        "Esc aborted the attempt"
+    );
+    peer.send(advertisement(Some(
+        yinz_types::render_negotiation::REVISION,
+    )));
+    window.pump("the replacement's offer", |app| {
+        app.pending_switch
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.handshake, session::Handshake::Offered(..)))
+    });
+    peer.select();
+    window.pump("the selection", |app| {
+        app.pending_switch
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.handshake, session::Handshake::Selected(..)))
+    });
+    typed(&mut window);
+    peer.send(destination_frame());
+    window.pump("the adoption", |app| !app.recovering());
+    assert!(matches!(
+        peer.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    ));
+    assert!(matches!(
+        peer.recv(),
+        ClientToServerMsg::RenderFrameAck { seq: 9 }
+    ));
+    let ClientToServerMsg::TerminalPixelDimensions { pixel_dimensions } = peer.recv() else {
+        panic!("the replacement did not learn the cell size");
+    };
+    assert_eq!(pixel_dimensions.character_cell_size, Some(offline.cell));
+    assert_eq!(pixel_dimensions.text_area_grid_size, Some(offline.grid));
+    assert!(matches!(
+        peer.recv(),
+        ClientToServerMsg::TerminalResize { new_size } if new_size == offline.grid
+    ));
+    assert!(window.app.pending_switch.is_none());
+    assert!(window.overlay().is_none());
+    assert!(window.app.state.sixels().chunks().next().is_some());
+    assert!(matches!(
+        &window.app.endpoint,
+        session::Endpoint::Forwarded(Some(host)) if host == "host"
+    ));
+    assert_eq!(
+        window
+            .app
+            .prepared
+            .as_ref()
+            .map(|prepared| prepared.socket()),
+        Some(replacement_socket.as_path())
+    );
+    assert_eq!(window.app.connection_geometry.reported, Some(offline));
+    // Input resumes on the replacement only, and nothing typed offline went before it.
+    window.press(Key::Character("x".into()), ModifiersState::empty(), false);
+    assert!(matches!(
+        peer.recv(),
+        ClientToServerMsg::Key { key, .. } if key.bare_key == BareKey::Char('x')
+    ));
+    window.finish();
+    assert!(
+        replacement.reaped(),
+        "the adopted forward outlived the window"
+    );
+}
+
+/// After a loss, late wakes, frames and exits of the lost connection, and a superseded attempt,
+/// change nothing; the superseded attempt's forward is released and the next one scheduled.
+#[cfg(unix)]
+#[test]
+fn remote_recovery_ignores_stale_traffic_and_superseded_attempts() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    const TEST: &str =
+        "window::tests::remote_recovery_ignores_stale_traffic_and_superseded_attempts";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    // Traffic still queued from the old connection when a write fails.
+    let (queued, messages) = mpsc::sync_channel(4);
+    queued.send(destination_frame()).unwrap();
+    queued
+        .send(ServerToClientMsg::Exit {
+            exit_reason: ExitReason::Normal,
+        })
+        .unwrap();
+    let old = window.app.connection_id;
+    window.app.messages = Some(messages);
+    let error = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+    window
+        .app
+        .write_failed(session::mark_send_failure(error.into()))
+        .unwrap();
+    // Nothing more is written once a loss is pending.
+    window.app.send(ClientToServerMsg::ClientExited).unwrap();
+    window.app.take_write_loss(Instant::now());
+    assert!(window.app.recovering());
+    assert!(window.fixture.reaped());
+    let before = window.app.state.screen().cell(0, 0).character();
+    for _ in 0..3 {
+        deliver_wake(&mut window.app, old);
+    }
+    assert!(
+        queued.send(destination_frame()).is_err(),
+        "the old channel is gone"
+    );
+    assert!(!window.app.exit_requested && window.app.recovering());
+    assert_eq!(window.app.state.screen().cell(0, 0).character(), before);
+
+    let (superseded, prepared) = Fixture::start(TEST, Mode::Relay);
+    replacements.push(Ok(prepared));
+    let now = Instant::now();
+    window.tick(now);
+    let _peer = superseded.accept_peer();
+    let (id, deadline) = {
+        let pending = window.app.pending_switch.as_ref().unwrap();
+        (pending.id, pending.deadline)
+    };
+    window.pump("the attempt to open", |app| {
+        app.pending_switch
+            .as_ref()
+            .is_some_and(|pending| pending.opening.is_none())
+    });
+    let error = window
+        .app
+        .pending_switch
+        .as_ref()
+        .unwrap()
+        .check_deadline(deadline)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "reconnect attempt 1 to host / work timed out after 30s while waiting for the session to answer"
+    );
+    window.tick(deadline);
+    assert!(window.app.pending_switch.is_none());
+    assert!(window.app.switch_notice.is_none());
+    assert!(
+        superseded.reaped(),
+        "the superseded attempt kept its forward"
+    );
+    assert!(!superseded.socket().exists());
+    deliver_wake(&mut window.app, id);
+    assert!(window.app.recovering() && window.app.sender.is_none());
+    let reconnecting = window
+        .app
+        .recovery
+        .as_ref()
+        .and_then(|recovery| recovery.reconnecting.as_ref())
+        .unwrap();
+    let retry = reconnecting.next_retry.unwrap();
+    assert!(retry >= deadline + Duration::from_millis(800));
+    assert!(retry <= deadline + Duration::from_millis(1200));
+    window.finish();
+}
+
+/// Retryable failures follow the shared backoff with numbered attempts, and an attempt whose
+/// first frame is not a full repaint is retried without a switch notice. A minute of health
+/// resets the schedule.
+#[cfg(unix)]
+#[test]
+fn remote_recovery_retries_with_the_shared_backoff() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    use yinz_types::structured_render::FrameBuilder;
+    const TEST: &str = "window::tests::remote_recovery_retries_with_the_shared_backoff";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    window.lose();
+    let next_retry = |window: &RemoteWindow| {
+        window
+            .app
+            .recovery
+            .as_ref()
+            .and_then(|recovery| recovery.reconnecting.as_ref())
+            .and_then(|reconnecting| reconnecting.next_retry)
+    };
+    let mut now = Instant::now();
+    for (attempt, nominal) in [(1, 1u64), (2, 2), (3, 4)] {
+        window.tick(now);
+        assert!(window.app.pending_switch.is_some(), "attempt {attempt}");
+        // The failure is scheduled from when it arrives.
+        let failing = Instant::now();
+        window.pump("the attempt to fail", |app| app.pending_switch.is_none());
+        let failed = Instant::now();
+        let retry = next_retry(&window).unwrap();
+        assert!(
+            retry >= failing + Duration::from_millis(nominal * 800),
+            "attempt {attempt}"
+        );
+        assert!(
+            retry <= failed + Duration::from_millis(nominal * 1200),
+            "attempt {attempt}"
+        );
+        assert_eq!(
+            window.app.recovery.as_ref().unwrap().attempt_number,
+            attempt
+        );
+        assert!(window.app.switch_notice.is_none());
+        assert_eq!(
+            window
+                .app
+                .recovery_overlay(retry - Duration::from_millis(1500))
+                .as_deref(),
+            Some(
+                reconnecting_text(&format!("Attempt {} \u{b7} next retry 2s", attempt + 1))
+                    .as_str()
+            )
+        );
+        // Not yet due: nothing starts.
+        window.tick(retry - Duration::from_millis(1));
+        assert!(window.app.pending_switch.is_none());
+        now = retry;
+    }
+    // A replacement whose first frame is not a full repaint is retried.
+    let (partial, prepared) = Fixture::start(TEST, Mode::Relay);
+    replacements.push(Ok(prepared));
+    window.tick(now);
+    let mut peer = RemotePeer::new(partial.accept_peer());
+    peer.opened(&window.app.paints);
+    peer.send(advertisement(Some(
+        yinz_types::render_negotiation::REVISION,
+    )));
+    window.pump("the replacement's offer", |app| {
+        app.pending_switch
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.handshake, session::Handshake::Offered(..)))
+    });
+    peer.select();
+    let mut frame = FrameBuilder::new(18, 2, 3);
+    frame.set_full_repaint(false);
+    peer.send(ServerToClientMsg::RenderFrame {
+        frame: frame.finish(),
+    });
+    window.pump("the partial frame to fail", |app| {
+        app.pending_switch.is_none()
+    });
+    assert!(partial.reaped());
+    assert!(window.app.switch_notice.is_none());
+    assert!(window.app.recovering());
+    assert_eq!(window.app.recovery.as_ref().unwrap().attempt_number, 4);
+    // A failed confirmation of the first frame takes the same route as every other failure.
+    let (unconfirmed, prepared) = Fixture::start(TEST, Mode::Relay);
+    replacements.push(Ok(prepared));
+    window.tick(next_retry(&window).unwrap());
+    let _peer = unconfirmed.accept_peer();
+    window.pump("the attempt to open", |app| {
+        app.pending_switch
+            .as_ref()
+            .is_some_and(|pending| pending.opening.is_none())
+    });
+    window.app.pending_failed(
+        anyhow!("confirm destination connection: Broken pipe (os error 32)"),
+        Instant::now(),
+    );
+    assert!(unconfirmed.reaped());
+    assert!(window.app.switch_notice.is_none());
+    assert!(next_retry(&window).is_some());
+    assert_eq!(window.app.recovery.as_ref().unwrap().attempt_number, 5);
+    window.finish();
+
+    // A minute of health starts the schedule over at attempt 1, immediately.
+    let mut app = switch_app(CliArgs::default());
+    app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
+    let mut recovery = Recovery::new("host".into(), replacements.reattach());
+    recovery.attempt_number = 6;
+    for _ in 0..6 {
+        recovery.backoff.next_delay();
+    }
+    let now = Instant::now();
+    recovery.healthy_since = Some(now - Duration::from_secs(60));
+    app.recovery = Some(recovery);
+    app.lose_connection("lost".into(), now);
+    let recovery = app.recovery.as_ref().unwrap();
+    assert_eq!(recovery.attempt_number, 0);
+    assert_eq!(
+        recovery.reconnecting.as_ref().unwrap().next_retry,
+        Some(now)
+    );
+}
+
+/// Permanent failures, from the attempt or from the replacement's negotiation, stop recovery
+/// with the diagnostic and release every forward; a stop screen ignores an early Esc.
+#[cfg(unix)]
+#[test]
+fn remote_recovery_stops_on_permanent_failures() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    use yinz_types::render_negotiation as caps;
+    const TEST: &str = "window::tests::remote_recovery_stops_on_permanent_failures";
+    if stub_ssh() {
+        return;
+    }
+    let denied = "SSH bootstrap on host failed (exit status: 255): Permission denied (publickey).";
+    for show_errors in [true, false] {
+        let replacements = Replacements::default();
+        let mut window = RemoteWindow::attach(TEST, show_errors, &replacements);
+        window
+            .app
+            .handle_message(
+                ServerToClientMsg::RenamedSession {
+                    name: "night's work".into(),
+                },
+                || panic!("a rename closed the window"),
+            )
+            .unwrap();
+        window.lose();
+        replacements.push(Err(anyhow!("{denied}")));
+        window.tick(Instant::now());
+        window.pump("the attempt to fail", |app| app.pending_switch.is_none());
+        assert!(!window.app.recovering() && window.app.recovery.is_none());
+        assert_eq!(format!("{:#}", window.app.error.as_ref().unwrap()), denied);
+        if show_errors {
+            assert!(!window.app.exit_requested);
+            assert_eq!(window.app.error_title, "Yinz: stopped reconnecting");
+            let notice = window.app.startup_error.as_deref().unwrap();
+            assert!(notice.starts_with("Yinz stopped reconnecting to host / night's work."));
+            assert!(
+                notice.contains(r"yinz terminal --remote host -- 'night'\''s work'"),
+                "{notice}"
+            );
+            assert!(notice.contains(denied), "{notice}");
+            assert!(notice.contains(&window.app.paths.log_file().display().to_string()));
+            window
+                .app
+                .startup_error_key(&Key::Named(NamedKey::Escape), false, || {
+                    panic!("an early Esc hid the diagnostic")
+                });
+            window.app.error_shown_at = Some(Instant::now() - recovery::RECOVERY_CANCEL_ARMING);
+            window
+                .app
+                .startup_error_key(&Key::Named(NamedKey::Escape), true, || {
+                    panic!("a held Esc hid the diagnostic")
+                });
+            let mut exited = false;
+            window
+                .app
+                .startup_error_key(&Key::Named(NamedKey::Escape), false, || exited = true);
+            assert!(exited);
+        } else {
+            assert!(window.app.exit_requested && window.app.startup_error.is_none());
+        }
+        window.finish();
+    }
+
+    // A replacement refusing native rendering is a compatibility failure.
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, false, &replacements);
+    window.lose();
+    let (refusing, prepared) = Fixture::start(TEST, Mode::Relay);
+    replacements.push(Ok(prepared));
+    window.tick(Instant::now());
+    let mut peer = RemotePeer::new(refusing.accept_peer());
+    peer.opened(&window.app.paints);
+    peer.send(advertisement(Some(caps::REVISION)));
+    window.pump("the replacement's offer", |app| {
+        app.pending_switch
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.handshake, session::Handshake::Offered(..)))
+    });
+    let ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(_)) = peer.recv() else {
+        panic!("expected the native offer");
+    };
+    peer.send(ServerToClientMsg::NativeRenderResult(
+        caps::Decision::Rejected("unsupported".into()),
+    ));
+    window.pump("the refusal", |app| app.recovery.is_none());
+    assert!(window.app.exit_requested);
+    assert!(format!("{:#}", window.app.error.as_ref().unwrap())
+        .contains("rejected native rendering: unsupported"));
+    assert!(
+        refusing.reaped(),
+        "the refused replacement kept its forward"
+    );
+    window.finish();
+}
+
+/// Every refused or incompatible native negotiation is permanent for recovery.
+#[cfg(unix)]
+#[test]
+fn remote_recovery_classifies_refused_negotiation_as_permanent() {
+    use yinz_client::remote_failure::{ConnectionFailure, FailureKind};
+    use yinz_types::render_negotiation as caps;
+    let endpoint = session::Endpoint::Forwarded(Some("host".into()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let classify = |error: anyhow::Error| {
+        ConnectionFailure::classify(error, &std::sync::atomic::AtomicBool::new(false)).kind
+    };
+    let offered = |sender: &Sender| {
+        let mut handshake = session::Handshake::default();
+        handshake
+            .control(
+                &advertisement(Some(caps::REVISION)),
+                &endpoint,
+                "work",
+                sender,
+                deadline,
+                None,
+            )
+            .unwrap();
+        handshake
+    };
+    let (sender, mut peer) = switch_peer();
+    let sender = sender.0.clone();
+    for advertised in [None, Some(caps::REVISION + 1)] {
+        let error = session::Handshake::default()
+            .control(
+                &advertisement(advertised),
+                &endpoint,
+                "work",
+                &sender,
+                deadline,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(classify(error), FailureKind::Permanent, "{advertised:?}");
+    }
+    for decision in [
+        caps::Decision::Rejected("unsupported".into()),
+        caps::Decision::Withdrawn(0),
+    ] {
+        let error = offered(&sender)
+            .control(
+                &ServerToClientMsg::NativeRenderResult(decision),
+                &endpoint,
+                "work",
+                &sender,
+                deadline,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(classify(error), FailureKind::Permanent);
+    }
+    let mut handshake = offered(&sender);
+    let Some((ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer)), _)) =
+        peer.recv_client_msg().msg()
+    else {
+        panic!("expected the native offer");
+    };
+    let agreement = offer.select(None).unwrap();
+    handshake
+        .control(
+            &ServerToClientMsg::NativeRenderResult(caps::Decision::Selected(agreement)),
+            &endpoint,
+            "work",
+            &sender,
+            deadline,
+            None,
+        )
+        .unwrap();
+    let error = handshake
+        .control(
+            &ServerToClientMsg::NativeRenderResult(caps::Decision::Withdrawn(4)),
+            &endpoint,
+            "work",
+            &sender,
+            deadline,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(classify(error), FailureKind::Permanent);
+    let mut unoffered = offered(&sender);
+    let mut agreement = caps::Offer::reader(None).select(None).unwrap();
+    agreement.media = caps::SHARED;
+    let error = unoffered
+        .control(
+            &ServerToClientMsg::NativeRenderResult(caps::Decision::Selected(agreement)),
+            &endpoint,
+            "work",
+            &sender,
+            deadline,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(classify(error), FailureKind::Permanent);
+}
+
+/// Sleep loses a recoverable attachment; a throttled window, whose clocks advance alike, does
+/// not.
+#[cfg(unix)]
+#[test]
+fn remote_recovery_detects_suspend_but_not_throttling() {
+    use crate::prepared_tests::stub_ssh;
+    const TEST: &str = "window::tests::remote_recovery_detects_suspend_but_not_throttling";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    let now = Instant::now();
+    let wall = SystemTime::now();
+    window.app.recovery_tick(now, wall);
+    let throttled = Duration::from_secs(60);
+    window.app.recovery_tick(now + throttled, wall + throttled);
+    assert!(!window.app.recovering());
+    assert!(window.app.sender.is_some() && window.app.prepared.is_some());
+    assert!(window.fixture.alive());
+    let later = now + throttled + Duration::from_millis(500);
+    window
+        .app
+        .recovery_tick(later, wall + throttled + Duration::from_secs(30));
+    assert!(window.app.recovering());
+    assert!(window.app.sender.is_none());
+    assert!(window.fixture.reaped());
+    window.finish();
+}
+
+/// A write to a stalled forward fails within its bound and becomes a loss.
+#[cfg(unix)]
+#[test]
+fn remote_recovery_turns_a_stalled_write_into_a_loss() {
+    use crate::prepared_tests::stub_ssh;
+    const TEST: &str = "window::tests::remote_recovery_turns_a_stalled_write_into_a_loss";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    // The forward's connection opened with the recovery write bound.
+    assert_eq!(
+        window.app.write_timeout,
+        Some(yinz_client::remote_recovery::WRITE_TIMEOUT)
+    );
+    // The peer stops reading. Shorten the bound so the test need not wait three seconds.
+    window
+        .app
+        .sender
+        .as_ref()
+        .unwrap()
+        .0
+        .lock()
+        .unwrap()
+        .set_send_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let started = Instant::now();
+    while window.app.lost.borrow().is_none() {
+        assert!(
+            started.elapsed() < yinz_test_support::default_timeout(),
+            "writes never stalled"
+        );
+        window
+            .app
+            .send(ClientToServerMsg::Paste("x".repeat(64 * 1024)))
+            .unwrap();
+    }
+    window.app.recovery_tick(Instant::now(), SystemTime::now());
+    assert!(window.app.recovering());
+    assert!(window.fixture.reaped());
+    window.finish();
+}
+
+/// While recovering only Ctrl+Shift+Q, pressed fresh after a second of overlay, or a close
+/// cancels, with 130; Esc, Ctrl-C and other keys are discarded. A signal gives 128+N.
+#[cfg(unix)]
+#[test]
+fn remote_recovery_cancels_only_on_its_chord_close_or_a_signal() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    use yinz_types::data::{BareKey, KeyModifier};
+    const TEST: &str = "window::tests::remote_recovery_cancels_only_on_its_chord_close_or_a_signal";
+    if stub_ssh() {
+        return;
+    }
+    let chord = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    // Not recovering, the chord reaches the session as a key.
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    window.press(Key::Character("Q".into()), chord, false);
+    let peer = window.peer.as_mut().unwrap();
+    let key = peer.recv();
+    assert!(
+        matches!(
+            &key,
+            ClientToServerMsg::Key { key, .. }
+                if matches!(key.bare_key, BareKey::Char('q' | 'Q'))
+                    && key.key_modifiers.contains(&KeyModifier::Ctrl)
+        ),
+        "{key:?}"
+    );
+    window.lose();
+    let (staged, prepared) = Fixture::start(TEST, Mode::Relay);
+    replacements.push(Ok(prepared));
+    window.tick(Instant::now());
+    let _peer = staged.accept_peer();
+    for (key, modifiers, repeat) in [
+        (Key::Named(NamedKey::Escape), ModifiersState::empty(), false),
+        (Key::Named(NamedKey::Escape), ModifiersState::empty(), true),
+        (Key::Character("c".into()), ModifiersState::CONTROL, false),
+        (Key::Character("a".into()), ModifiersState::empty(), false),
+        // Before the overlay has been up for a second, the chord is ignored.
+        (Key::Character("Q".into()), chord, false),
+    ] {
+        window.press(key, modifiers, repeat);
+    }
+    assert!(!window.app.exit_requested && window.app.cancelled.is_none());
+    assert!(window.app.pending_switch.is_some());
+    // Armed, a held repeat still does nothing; a fresh press cancels.
+    window
+        .app
+        .recovery
+        .as_mut()
+        .unwrap()
+        .reconnecting
+        .as_mut()
+        .unwrap()
+        .since -= recovery::RECOVERY_CANCEL_ARMING;
+    window.press(Key::Character("Q".into()), chord, true);
+    assert!(!window.app.exit_requested);
+    window.press(Key::Character("Q".into()), chord, false);
+    assert!(window.app.exit_requested);
+    assert_eq!(
+        window.app.cancelled,
+        Some(yinz_client::INTERRUPTED_EXIT_STATUS)
+    );
+    assert!(window.app.pending_switch.is_none());
+    assert!(staged.reaped(), "the cancelled attempt kept its forward");
+    window.finish();
+
+    // A close cancels at any time.
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    window.lose();
+    let mut exited = false;
+    window
+        .app
+        .event(WindowEvent::CloseRequested, || exited = true)
+        .unwrap();
+    assert!(exited);
+    assert_eq!(
+        window.app.cancelled,
+        Some(yinz_client::INTERRUPTED_EXIT_STATUS)
+    );
+    window.finish();
+
+    // A signal ends the run with 128+N and releases the staged attempt's forward.
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    window.lose();
+    let (staged, prepared) = Fixture::start(TEST, Mode::Relay);
+    replacements.push(Ok(prepared));
+    window.tick(Instant::now());
+    let _peer = staged.accept_peer();
+    assert!(!window.attachment.cancel(143), "the run had attached");
+    deliver_wake(&mut window.app, REMOTE_WAKE);
+    assert!(window.app.exit_requested);
+    assert_eq!(window.app.cancelled, Some(143));
+    window.finish();
+    assert!(staged.reaped(), "the signalled attempt kept its forward");
 }

@@ -727,7 +727,9 @@ while True:
                     cancelled,
                     limit,
                 )
+                .map(|(prepared, _)| prepared)
             }),
+            None,
             TIMEOUT,
         )
         .unwrap();
@@ -916,5 +918,266 @@ while True:
             Signal::SIGTERM,
             "graphical-sigterm",
         );
+    }
+
+    /// Toxiproxy in front of the fixture's sshd: the alias reaches the far machine through it.
+    const PROXY_API: &str = "127.0.0.1:8474";
+    const PROXY_NAME: &str = "sshd";
+
+    /// Switch the proxy on or off. Disabling closes every open connection at once, as a
+    /// pulled cable does, and refuses new ones until it is enabled again.
+    fn proxy_set_enabled(enabled: bool) {
+        use std::io::{Read, Write};
+        let body = format!("{{\"enabled\":{enabled}}}");
+        let request = format!(
+            "POST /proxies/{PROXY_NAME} HTTP/1.1\r\nHost: {PROXY_API}\r\nContent-Type: \
+             application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = std::net::TcpStream::connect(PROXY_API).unwrap_or_else(|error| {
+            panic!("could not reach the toxiproxy API at {PROXY_API}: {error}")
+        });
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "toxiproxy refused enabled={enabled}: {response}"
+        );
+    }
+
+    /// Cut the link while `body` runs, restoring it afterwards even if `body` panics.
+    fn with_link_down<T>(body: impl FnOnce() -> T) -> T {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                proxy_set_enabled(true);
+            }
+        }
+        proxy_set_enabled(false);
+        let _restore = Restore;
+        body()
+    }
+
+    /// Run `script` on the far machine without SSH, for use while the link is cut.
+    fn far_direct(script: &str) {
+        let output = Command::new("docker")
+            .args(["exec", "--user", "test", HOST, "sh", "-lc", script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{script}: {output:?}");
+    }
+
+    /// How many sessions named `name` the far machine lists.
+    fn listed_times(local: &Local, name: &str) -> usize {
+        local
+            .run(&["list-sessions", "--remote", HOST], "list-sessions")
+            .lines()
+            .filter(|line| line.split_whitespace().any(|word| word.contains(name)))
+            .count()
+    }
+
+    /// The production remote window, display-free, with the launcher's preparation and its
+    /// Reattach sharing the SSH environment read once at launch.
+    fn recovering_window(local: &Local, name: &str) -> yinz_native_terminal::ForwardedWindow {
+        use std::sync::{Arc, OnceLock};
+        let config = local.root().join("config/config.kdl");
+        std::fs::write(
+            &config,
+            format!("env {{\n    PATH {:?}\n}}\n", local.path_env()),
+        )
+        .unwrap();
+        let opts = yinz_cli::args::CliArgs {
+            config: Some(config),
+            config_dir: Some(local.root().join("config")),
+            ..Default::default()
+        };
+        let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
+        let env = Arc::new(OnceLock::new());
+        let reattach = crate::native_remote::reattach(&paths, HOST.into(), env.clone());
+        let prepare_opts = opts.clone();
+        let session = name.to_owned();
+        yinz_native_terminal::ForwardedWindow::start_remote(
+            opts,
+            yinz_cli::args::TerminalArgs {
+                rows: Some(16),
+                cols: Some(60),
+                ..Default::default()
+            },
+            HOST.into(),
+            Box::new(move |cancelled: &AtomicBool, limit| {
+                let (prepared, read) = crate::native_remote::prepare(
+                    &paths,
+                    &prepare_opts,
+                    HOST,
+                    Some(&session),
+                    false,
+                    cancelled,
+                    limit,
+                )?;
+                let _ = env.set(read);
+                Ok(prepared)
+            }),
+            Some(reattach),
+            TIMEOUT,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn forwarded_window_recovers_after_network_cuts() {
+        let far = Far::new();
+        let local = Local::new();
+        let name = unique("ynt-recover");
+        let script = far.upload("input.py", INPUT);
+        far.create(&name, "python3", &[&script]);
+        let mut window = recovering_window(&local, &name);
+        window
+            .pump_until("the pane to be ready", TIMEOUT, |w| w.shows("INPUT-READY"))
+            .unwrap();
+        window.key("a").unwrap();
+        window
+            .pump_until("the marker", TIMEOUT, |w| w.shows("GOT-61"))
+            .unwrap();
+        let first = window.forward_socket().unwrap();
+        assert_eq!(local.forwards().len(), 1);
+        let resized = yinz_types::pane_size::Size { rows: 14, cols: 52 };
+        with_link_down(|| {
+            window
+                .pump_until("the loss", TIMEOUT, |w| w.recovering())
+                .unwrap();
+            // Input while cut must never reach the session, even after recovery.
+            window.resize(resized).unwrap();
+            window.key("q").unwrap();
+            window.paste("offline").unwrap();
+            window
+                .pump_until("a failed attempt", TIMEOUT, |w| w.recovery_attempts() >= 2)
+                .unwrap();
+        });
+        window
+            .pump_until("the recovery", TIMEOUT, |w| !w.recovering())
+            .unwrap();
+        assert_eq!(window.session_name(), Some(name.as_str()));
+        assert_eq!(window.reported_grid(), Some(resized));
+        window
+            .pump_until("the offline resize", TIMEOUT, |w| {
+                w.shows(&format!("SIZE-{}x{}", resized.rows, resized.cols))
+            })
+            .unwrap();
+        window.key("b").unwrap();
+        window
+            .pump_until("input after recovery", TIMEOUT, |w| w.shows("GOT-62"))
+            .unwrap();
+        assert!(
+            window.shows("GOT-61"),
+            "the marker is gone: not the same session"
+        );
+        assert!(!window.shows("GOT-71"), "an offline key was resent");
+        assert!(
+            !window.shows(&format!("GOT-{}", hex("offline"))),
+            "an offline paste was resent"
+        );
+        window.key("g").unwrap();
+        window
+            .pump_until("a Kitty and a Sixel image after recovery", TIMEOUT, |w| {
+                w.shows("IMAGES-DONE")
+                    && w.state().graphics().placements().next().is_some()
+                    && w.state().sixels().chunks().next().is_some()
+            })
+            .unwrap();
+        assert_eq!(listed_times(&local, &name), 1, "the session was recreated");
+        // Each replaced forward is released: only the adopted one is alive.
+        assert!(!first.exists(), "the lost forward kept its socket");
+        let current = window.forward_socket().unwrap();
+        assert!(current.exists() && current != first);
+        let forwards = local.forwards();
+        let alive: Vec<_> = forwards.iter().filter(|pid| !gone(**pid)).collect();
+        assert_eq!(alive.len(), 1, "forwards {forwards:?}, alive {alive:?}");
+        drop(window);
+        local.released();
+    }
+
+    fn hex(text: &str) -> String {
+        text.bytes().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn forwarded_window_never_recreates_a_killed_session() {
+        let far = Far::new();
+        let local = Local::new();
+        let name = unique("ynt-killed");
+        let script = far.upload("input.py", INPUT);
+        far.create(&name, "python3", &[&script]);
+        let mut window = recovering_window(&local, &name);
+        window
+            .pump_until("the pane to be ready", TIMEOUT, |w| w.shows("INPUT-READY"))
+            .unwrap();
+        with_link_down(|| {
+            window
+                .pump_until("the loss", TIMEOUT, |w| w.recovering())
+                .unwrap();
+            far_direct(&format!("yinz kill-session {name}"));
+        });
+        window
+            .pump_until("the permanent stop", TIMEOUT, |w| w.exited())
+            .unwrap();
+        let error = window.error().unwrap();
+        assert!(error.contains("does not exist"), "{error}");
+        assert!(!window.recovering());
+        assert_eq!(
+            listed_times(&local, &name),
+            0,
+            "recovery recreated the session"
+        );
+        assert_eq!(window.forward_socket(), None);
+        drop(window);
+        local.released();
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture and a graphical desktop"]
+    fn signal_during_recovery_releases_forwards() {
+        assert_graphical();
+        let far = Far::new();
+        let local = Local::new();
+        let name = unique("ynt-rsignal");
+        far.create(&name, "sh", &["-c", "echo READY; exec sleep 100000"]);
+        let capture = local.root().join("recovery.frames");
+        let (mut command, stderr) = local.terminal(
+            Mode::Pass,
+            &[&name, "--record", capture.to_str().unwrap()],
+            "recovery-signal",
+        );
+        let mut child = command.spawn().unwrap();
+        let mut replay = Replay::new();
+        watch(
+            &mut child,
+            &capture,
+            &mut replay,
+            "the first repaint",
+            |r| r.painted(),
+        );
+        local.forwarding();
+        let first = local.forwards()[0];
+        with_link_down(|| {
+            // The window releases the lost forward and keeps running while it reconnects.
+            wait_until("the lost forward to be released", || gone(first));
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "the window exited on the loss"
+            );
+            kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM).unwrap();
+            let status = wait_exit(&mut child, "the signalled window to exit");
+            let stderr = std::fs::read_to_string(&stderr).unwrap();
+            assert_eq!(status.code(), Some(143), "{stderr}");
+            assert!(!stderr.contains("Error:"), "{stderr}");
+        });
+        local.released();
+        assert!(local.listed(&name), "the remote session ended");
     }
 }

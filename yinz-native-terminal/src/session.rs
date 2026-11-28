@@ -30,6 +30,18 @@ pub struct Connection {
     pub receiver: IpcReceiverWithContext<ServerToClientMsg>,
     pub name: String,
     pub endpoint: Endpoint,
+    /// The bound every write keeps after the opening, chosen by the opener: only a window
+    /// that recovers a lost forward bounds its writes, so a stalled tunnel becomes a loss.
+    pub write_timeout: Option<Duration>,
+}
+
+/// How a forwarded attachment's writes and opening are bounded.
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    /// The bound writes keep once the attachment is open; `None` leaves them unbounded.
+    pub write_timeout: Option<Duration>,
+    /// When the opening message must be written by; `None` allows [`OPENING_TIMEOUT`].
+    pub open_by: Option<Instant>,
 }
 pub fn send(sender: &Sender, message: ClientToServerMsg) -> Result<()> {
     sender
@@ -127,7 +139,7 @@ pub fn connect_to(
     } else {
         yinz_ipc::consts::ipc_connect(&path).map_err(|error| connect_error(&name, &path, &error))?
     };
-    open(stream, name, Endpoint::Local, opening, deadline)
+    open(stream, name, Endpoint::Local, opening, deadline, None)
 }
 
 /// Why the client could not reach a session's socket, naming the session and what to retry.
@@ -203,11 +215,7 @@ impl Endpoint {
     /// `--` keeps a session name that starts with '-' positional; ssh refuses such hosts.
     pub fn native_attach(&self, name: &str) -> Option<String> {
         match self {
-            Self::Forwarded(Some(host)) => Some(format!(
-                "yinz terminal --remote {} -- {}",
-                shell_argument(host),
-                shell_argument(name)
-            )),
+            Self::Forwarded(Some(host)) => Some(native_remote_attach(host, name)),
             Self::Local | Self::Forwarded(None) => None,
         }
     }
@@ -219,6 +227,14 @@ impl Endpoint {
         };
         format!("update the {server} or use {}", self.ansi_attach(name))
     }
+}
+
+pub(crate) fn native_remote_attach(host: &str, name: &str) -> String {
+    format!(
+        "yinz terminal --remote {} -- {}",
+        shell_argument(host),
+        shell_argument(name)
+    )
 }
 
 fn shell_argument(value: &str) -> String {
@@ -240,6 +256,7 @@ pub(crate) fn forwarded(
     args: &TerminalArgs,
     focus: &yinz_types::data::SessionConnection,
     size: Size,
+    limits: Limits,
 ) -> Result<Connection> {
     let opening = ClientToServerMsg::AttachClient {
         cli_assets: yinz_types::input::cli_assets::CliAssets {
@@ -254,7 +271,14 @@ pub(crate) fn forwarded(
         pane_to_focus: focus.pane_id,
         tab_number_to_focus: focus.tab_position,
     };
-    open(stream, name, Endpoint::Forwarded(host), opening, None)
+    open(
+        stream,
+        name,
+        Endpoint::Forwarded(host),
+        opening,
+        limits.open_by,
+        limits.write_timeout,
+    )
 }
 
 fn open(
@@ -263,6 +287,7 @@ fn open(
     endpoint: Endpoint,
     opening: ClientToServerMsg,
     deadline: Option<Instant>,
+    write_timeout: Option<Duration>,
 ) -> Result<Connection> {
     let mut sender = IpcSenderWithContext::new(stream);
     let receiver = sender
@@ -271,19 +296,20 @@ fn open(
     sender
         .send_client_msg_until(
             opening,
-            deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10)),
+            deadline.unwrap_or_else(|| Instant::now() + OPENING_TIMEOUT),
         )
         .with_context(|| {
             format!("could not open the native attachment to session {name:?}; {BUSY_SERVER}")
         })?;
     sender
-        .set_send_timeout(None)
+        .set_send_timeout(write_timeout)
         .context("restore native IPC timeout")?;
     Ok(Connection {
         sender: Arc::new(Mutex::new(sender)),
         receiver,
         name,
         endpoint,
+        write_timeout,
     })
 }
 
@@ -314,12 +340,14 @@ impl Handshake {
 
     /// A server that answered without advertising native negotiation.
     pub fn incompatible(endpoint: &Endpoint, name: &str) -> anyhow::Error {
-        anyhow!(
+        refused(anyhow!(
             "session {name:?} did not advertise native negotiation for safe image transport; {}",
             endpoint.guidance(name)
-        )
+        ))
     }
 
+    /// Advance the negotiation on `message`, true when it was a negotiation message. Writes
+    /// return to `write_timeout`, the connection's own bound, after the bounded offer.
     pub fn control(
         &mut self,
         message: &ServerToClientMsg,
@@ -327,6 +355,7 @@ impl Handshake {
         name: &str,
         sender: &Sender,
         deadline: Instant,
+        write_timeout: Option<Duration>,
     ) -> Result<bool> {
         match message {
             ServerToClientMsg::Connected {
@@ -340,7 +369,9 @@ impl Handshake {
                 let Some(revision) = native_render_revision else {
                     return Err(Self::incompatible(endpoint, name));
                 };
-                ensure!(*revision == caps::REVISION, "session {name:?} advertised native negotiation revision {revision}, supported {}; {}", caps::REVISION, endpoint.guidance(name));
+                if *revision != caps::REVISION {
+                    return Err(refused(anyhow!("session {name:?} advertised native negotiation revision {revision}, supported {}; {}", caps::REVISION, endpoint.guidance(name))));
+                }
                 let probe = matches!(endpoint, Endpoint::Local)
                     .then(|| Probe::create(&native_media::directory()).ok())
                     .flatten();
@@ -353,14 +384,14 @@ impl Handshake {
                     deadline,
                 )
                 .context("offer native rendering")?;
-                tx.set_send_timeout(None)
+                tx.set_send_timeout(write_timeout)
                     .context("restore native IPC timeout")?;
                 *self = Self::Offered(offer, probe);
             },
             ServerToClientMsg::NativeRenderResult(caps::Decision::Withdrawn(high))
                 if matches!(self, Self::Selected(..)) =>
             {
-                bail!("session {name:?} withdrew native rendering after frame {high}; reattach for a new native repaint")
+                return Err(refused(anyhow!("session {name:?} withdrew native rendering after frame {high}; reattach for a new native repaint")))
             },
             ServerToClientMsg::NativeRenderResult(decision) => {
                 let Self::Offered(offer, probe) = self else {
@@ -368,7 +399,9 @@ impl Handshake {
                 };
                 match decision {
                     caps::Decision::Selected(agreement) => {
-                        ensure!(offer.accepts(agreement, probe.as_ref().map(|p| p.expected.as_slice())), "session {name:?} selected unoffered native capabilities or an invalid media proof");
+                        if !offer.accepts(agreement, probe.as_ref().map(|p| p.expected.as_slice())) {
+                            return Err(refused(anyhow!("session {name:?} selected unoffered native capabilities or an invalid media proof")));
+                        }
                         let root = probe
                             .take()
                             .filter(|_| agreement.media & caps::SHARED != 0)
@@ -376,10 +409,14 @@ impl Handshake {
                         *self = Self::Selected(agreement.clone(), root);
                     },
                     caps::Decision::Rejected(reason) => {
-                        bail!("session {name:?} rejected native rendering: {reason}")
+                        return Err(refused(anyhow!(
+                            "session {name:?} rejected native rendering: {reason}"
+                        )))
                     },
                     caps::Decision::Withdrawn(_) => {
-                        bail!("session {name:?} withdrew native rendering")
+                        return Err(refused(anyhow!(
+                            "session {name:?} withdrew native rendering"
+                        )))
                     },
                 }
             },
@@ -395,6 +432,16 @@ impl Handshake {
         state.negotiate(agreement.clone(), root.clone());
         Ok(())
     }
+}
+
+/// A native negotiation the server refused or could not hold to: a compatibility failure,
+/// which reconnecting cannot fix. The text is unchanged.
+fn refused(diagnostic: anyhow::Error) -> anyhow::Error {
+    yinz_client::remote_failure::BootstrapError {
+        category: yinz_client::remote_failure::BootstrapCategory::Compatibility,
+        diagnostic,
+    }
+    .into()
 }
 
 pub(crate) struct PreparedConnection {
@@ -767,6 +814,7 @@ pub fn headless_since(
                 &connection.name,
                 &connection.sender,
                 deadline,
+                connection.write_timeout,
             )? {
                 continue;
             }

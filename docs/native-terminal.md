@@ -42,17 +42,15 @@ that start a graphical client unattended should use one of them.
 
 The window covers configuration and recording-destination errors, session
 preparation and connection, handshake timeouts, and a session that exits or
-reports an error before its first repaint. Failures after the first repaint
-close the window, with one exception: a desktop `yinz terminal --remote` window
-whose connection to the host is lost (the forward closes or a write on it fails)
-stays open in a window titled "Yinz: lost connection to HOST". It names the
-session, says the session may still be running, and gives the command that
-reopens it, `yinz terminal --remote HOST -- NAME`. Press Esc or close the window
-to exit with status 1; the cause also goes to the client log and stderr. Runs
-from a terminal, `--headless` runs and `--duration-secs` captures exit at once
-instead. See [Remote sessions](REMOTE_SESSIONS.md#native-window). If no display, GPU driver, or font is available, the
-window cannot open. The error then goes to the client log and stderr only, and
-the original startup error is still the one reported. Without a display, that
+reports an error before its first repaint. After the first repaint, a graphical
+`yinz terminal --remote` window that loses its SSH connection shows a reconnecting
+overlay and retries the same session. If a permanent error stops recovery, the
+cause goes to the client log and stderr, and an unbounded desktop launch keeps it
+on screen until Esc or close. Headless captures end on a lost connection.
+See [Remote sessions](REMOTE_SESSIONS.md#native-window).
+
+If no display, GPU driver, or font is available, the window cannot open. The
+original startup error then goes to the client log and stderr. Without a display, that
 message names `DISPLAY`/`WAYLAND_DISPLAY` and suggests `--headless`.
 
 Each cause has its own message and suggested action:
@@ -1049,10 +1047,12 @@ installing signal handlers. `run_prepared` attaches through the returned forward
 releases it, killing its ssh and removing its local socket, when that attachment ends
 or fails. Each prepared attachment owns its forward apart from every other. The native
 CLI opens remote sessions with `yinz terminal --remote HOST [NAME] [--create]`, which
-prepares the forward off the window loop and shows a connecting window until it opens; see
-[Remote sessions](REMOTE_SESSIONS.md#native-window). Opening another remote destination requires a fresh forward,
-including when a local session happens to have the requested name. The source
-remains available for input and subsequent frames.
+prepares the forward off the window loop and shows a connecting window until it opens. A
+graphical window reconnects automatically when it loses that forward after its first frame,
+through a fresh forward to the same session. A request to switch to a different
+session leaves the active attachment in place, even if a local session has the requested
+name. Open a new forward to reach the other session. See
+[Remote sessions](REMOTE_SESSIONS.md#native-window).
 
 | Forwarded AttachClient fields | Values |
 |---|---|
@@ -1537,9 +1537,12 @@ to a named pipe, start its reader before the first repaint. If the pipe has no
 reader at that point, the capture exits with an error naming the pipe. A duration
 limit, normal detach or host-initiated disconnect before the first repaint
 produces a nonzero exit and names the untouched recording path. The message
-identifies a host-initiated disconnect. If a forwarded attachment loses its
-server connection and receives a disconnect reason, its recovery command
-addresses the remote session.
+identifies a host-initiated disconnect. A graphical `yinz terminal --remote`
+window that loses its forward after the first frame reconnects to the same
+session automatically; see [Remote sessions](REMOTE_SESSIONS.md#native-window).
+Headless captures, and forwarded attachments that receive a disconnect reason
+from the server, still end, and their reattach command addresses the remote
+session.
 A headless session switch ends the capture with a nonzero exit and reports the
 source, requested destination and last applied frame, or that the switch
 preceded the first repaint.

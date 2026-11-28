@@ -172,3 +172,65 @@ fn only_host_key_failures_gain_the_hint() {
         "SSH bootstrap on box failed: Permission denied (publickey)."
     );
 }
+
+/// A recovery reattaches to the session's existing name, whether or not the run started with
+/// `--create`: the launch target creates, the reattach target never does.
+#[test]
+fn reattach_always_attaches_even_after_create() {
+    let cancelled = AtomicBool::new(false);
+    let env = Default::default();
+    let past = Instant::now();
+    for create in [false, true] {
+        let launch = target("box", Some("demo"), create, &cancelled, past, &env).unwrap();
+        assert_eq!(launch == RemoteTarget::Create("demo".into()), create);
+        assert_eq!(reattach_target("demo"), RemoteTarget::Attach("demo".into()));
+    }
+}
+
+/// Each attempt reuses the environment the launch read, targets the name it is given (the
+/// window's current one, renames included), and never reads the configuration itself.
+#[test]
+fn reattach_reuses_the_launch_environment_and_attaches_by_name() {
+    use std::sync::Mutex;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let env = Arc::new(OnceLock::new());
+    let reattach = {
+        let seen = seen.clone();
+        reattach_with(
+            "box".into(),
+            env.clone(),
+            Arc::new(move |host, target, env, _, _| {
+                seen.lock()
+                    .unwrap()
+                    .push((host.to_owned(), target, env.clone()));
+                Err(anyhow!("Host key verification failed."))
+            }),
+        )
+    };
+    let cancelled = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // Before the launch read anything, an attempt fails permanently rather than retrying.
+    let error = reattach("demo", &cancelled, deadline).unwrap_err();
+    let failure = yinz_client::remote_failure::ConnectionFailure::classify(error, &cancelled);
+    assert_eq!(
+        failure.kind,
+        yinz_client::remote_failure::FailureKind::Permanent
+    );
+    assert!(seen.lock().unwrap().is_empty());
+    let captured = yinz_types::envs::EnvironmentVariables::from_data(
+        [("PATH".into(), "/captured/bin".into())].into(),
+    );
+    assert!(env.set(captured.clone()).is_ok());
+    for name in ["demo", "renamed"] {
+        let error = reattach(name, &cancelled, deadline).unwrap_err();
+        // Errors keep the launch's host-key hint.
+        assert!(format!("{error:#}").ends_with("then retry."), "{error:#}");
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for ((host, target, env), name) in seen.iter().zip(["demo", "renamed"]) {
+        assert_eq!(host, "box");
+        assert_eq!(target, &RemoteTarget::Attach(name.into()));
+        assert!(env == &captured, "the attempt used another environment");
+    }
+}

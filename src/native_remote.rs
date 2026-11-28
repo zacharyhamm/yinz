@@ -1,10 +1,11 @@
 //! `yinz terminal --remote HOST [SESSION] [--create]`: a native window over a forward this
 //! process prepares through OpenSSH, without prompts and off the window loop.
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use yinz_cli::args::{CliArgs, TerminalArgs};
 use yinz_client::remote_sessions::{self, Discovered, PreparedRemote, RemoteTarget};
-use yinz_native_terminal::{Ended, RemoteExit};
+use yinz_native_terminal::{Ended, Reattach, RemoteExit};
 use yinz_process::ssh;
 use yinz_runtime::errors::prelude::*;
 
@@ -109,6 +110,8 @@ fn target(
     }
 }
 
+/// Prepare the launch's forward, returning it with the SSH environment read for it, which
+/// recovery reuses rather than reading the configuration again.
 pub(crate) fn prepare(
     paths: &yinz_runtime::RuntimePaths,
     opts: &CliArgs,
@@ -117,19 +120,76 @@ pub(crate) fn prepare(
     create: bool,
     cancelled: &AtomicBool,
     limit: Option<Instant>,
-) -> Result<PreparedRemote> {
+) -> Result<(PreparedRemote, yinz_types::envs::EnvironmentVariables)> {
     let (discovery, deadline) = connect_deadlines(Instant::now(), limit);
     // Read here, so a configuration that cannot be read reaches the startup error window.
     let config =
         crate::remote_session::read_local_config(paths, opts).context("read SSH configuration")?;
     let target = target(host, session, create, cancelled, discovery, &config.env)?;
-    remote_sessions::prepare_remote(
+    let prepared = remote_sessions::prepare_remote(
         paths.socket_dir(),
         host,
         target,
         &config.env,
         deadline,
         cancelled,
+    )?;
+    Ok((prepared, config.env))
+}
+
+/// The session a recovery reattaches to: always the existing one, by its current name, even
+/// when the run started with `--create`. Recovery never creates or resurrects a session.
+pub(crate) fn reattach_target(name: &str) -> RemoteTarget {
+    RemoteTarget::Attach(name.to_owned())
+}
+
+/// How one recovery attempt prepares its forward: the host, target, captured environment,
+/// deadline and cancellation flag, as [`remote_sessions::prepare_remote`] takes them.
+pub(crate) type PrepareAttempt = dyn Fn(
+        &str,
+        RemoteTarget,
+        &yinz_types::envs::EnvironmentVariables,
+        Instant,
+        &AtomicBool,
+    ) -> Result<PreparedRemote>
+    + Send
+    + Sync;
+
+/// A window's [`Reattach`] for `host`: each attempt prepares a forward to the session's current
+/// name with the environment the launch captured, without reading the configuration again,
+/// as the terminal client's recovery does.
+pub(crate) fn reattach_with(
+    host: String,
+    env: Arc<OnceLock<yinz_types::envs::EnvironmentVariables>>,
+    prepare: Arc<PrepareAttempt>,
+) -> Reattach {
+    Arc::new(move |name, cancelled, deadline| {
+        // The window recovers only after a first frame, which a launch without an
+        // environment never reaches; retrying could not fix it either.
+        let env = env.get().ok_or_else(|| {
+            anyhow::Error::from(yinz_client::remote_failure::BootstrapError {
+                category: yinz_client::remote_failure::BootstrapCategory::Configuration,
+                diagnostic: anyhow!("the SSH configuration read at launch is unavailable"),
+            })
+        })?;
+        prepare(&host, reattach_target(name), env, deadline, cancelled)
+            .map_err(|error| with_host_key_hint(error, &host))
+    })
+}
+
+/// The production [`Reattach`], preparing forwards under this run's socket directory.
+pub(crate) fn reattach(
+    paths: &yinz_runtime::RuntimePaths,
+    host: String,
+    env: Arc<OnceLock<yinz_types::envs::EnvironmentVariables>>,
+) -> Reattach {
+    let sockets = paths.socket_dir().to_owned();
+    reattach_with(
+        host,
+        env,
+        Arc::new(move |host, target, env, deadline, cancelled| {
+            remote_sessions::prepare_remote(&sockets, host, target, env, deadline, cancelled)
+        }),
     )
 }
 
@@ -141,14 +201,17 @@ pub(crate) fn run(
     host: String,
 ) -> Result<Ended> {
     validate(&args, &opts, &host)?;
+    // The SSH environment is read once, at launch, and every reconnection reuses it.
+    let env = Arc::new(OnceLock::new());
     let launch = {
         let paths = paths.clone();
         let opts = opts.clone();
         let host = host.clone();
         let session = args.session_name.clone();
         let create = args.create;
+        let env = env.clone();
         Box::new(move |cancelled: &AtomicBool, limit: Option<Instant>| {
-            prepare(
+            let (prepared, read) = prepare(
                 &paths,
                 &opts,
                 &host,
@@ -157,15 +220,19 @@ pub(crate) fn run(
                 cancelled,
                 limit,
             )
-            .map_err(|error| with_host_key_hint(error, &host))
+            .map_err(|error| with_host_key_hint(error, &host))?;
+            let _ = env.set(read);
+            Ok(prepared)
         })
     };
+    let reattach = reattach(paths, host.clone(), env);
     yinz_native_terminal::run_remote(
         std::sync::Arc::new(paths.clone()),
         args,
         opts,
         host,
         launch,
+        reattach,
         RemoteExit {
             publish: crate::remote_commands::publish_exit_signal,
             terminate: crate::remote_commands::exit,

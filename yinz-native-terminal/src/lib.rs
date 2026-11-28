@@ -45,7 +45,7 @@ mod testing {
 mod remote;
 mod session;
 mod window;
-pub use remote::{run_remote, Ended, Prepare, RemoteExit};
+pub use remote::{run_remote, Ended, Prepare, Reattach, RemoteExit};
 /// Open a native window, or a headless connection, with the process's resolved `paths`.
 pub fn run(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
@@ -77,7 +77,17 @@ pub fn run_forwarded(
     name: String,
     focus: &yinz_types::data::SessionConnection,
 ) -> anyhow::Result<()> {
-    let connection = session::forwarded(stream, host, name, &args, focus, args.opening_size());
+    // Without a way to replace the forward, a timed-out write could only end the attachment,
+    // so the transport owner's forward keeps unbounded writes.
+    let connection = session::forwarded(
+        stream,
+        host,
+        name,
+        &args,
+        focus,
+        args.opening_size(),
+        session::Limits::default(),
+    );
     if args.headless {
         session::headless(connection?, &args)
     } else {
