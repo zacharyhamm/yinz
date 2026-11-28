@@ -156,7 +156,11 @@ impl PendingSwitch {
             std::thread::Builder::new()
                 .name("native-remote-reconnect".into())
                 .spawn(move || {
-                    let opened = (|| -> Result<(String, AttachedSender)> {
+                    let opened = (|| -> Result<(
+                        String,
+                        AttachedSender,
+                        yinz_ipc::ipc::IpcReceiverWithContext<ServerToClientMsg>,
+                    )> {
                         let prepared = reattach(&destination, &cancelled, deadline)?;
                         let host = prepared.host().to_owned();
                         let session = prepared.session().as_str().to_owned();
@@ -188,18 +192,39 @@ impl PendingSwitch {
                         for message in seeds {
                             session::send(&connection.sender, message)?;
                         }
-                        let sender = AttachedSender(connection.sender);
-                        let reader_wake = wake_reader.clone();
-                        std::thread::Builder::new()
-                            .name("native-session-reader".into())
-                            .spawn(move || {
-                                read_session(connection.receiver, tx, || reader_wake(id));
-                            })
-                            .context("spawn native session reader")?;
-                        Ok((connection.name, sender))
+                        Ok((
+                            connection.name,
+                            AttachedSender(connection.sender),
+                            connection.receiver,
+                        ))
                     })();
-                    // A window that dropped the attempt drops the result, and its sender, here.
-                    if opened_tx.send(opened).is_ok() {
+                    // Post the opened result, and its wake, before the reader can post any, as
+                    // a local switch does. A window that dropped the attempt drops the result,
+                    // and its sender, here.
+                    let receiver = match opened {
+                        Ok((name, sender, receiver)) => {
+                            if opened_tx.send(Ok((name, sender))).is_err() || !wake_reader(id) {
+                                return;
+                            }
+                            receiver
+                        },
+                        Err(error) => {
+                            if opened_tx.send(Err(error)).is_ok() {
+                                wake_reader(id);
+                            }
+                            return;
+                        },
+                    };
+                    let reader_wake = wake_reader.clone();
+                    // A reader that cannot start drops `tx`, so the attempt reads a loss.
+                    let reader = std::thread::Builder::new()
+                        .name("native-session-reader".into())
+                        .spawn(move || {
+                            read_session(receiver, tx, || reader_wake(id));
+                        })
+                        .context("spawn native session reader");
+                    if reader.is_err() {
+                        reader.non_fatal();
                         wake_reader(id);
                     }
                 })
@@ -253,7 +278,7 @@ pub(super) fn recovery_notice(
     };
     format!(
         "Reconnecting to {host} / {session}\n{progress}\nPress Ctrl+Shift+Q or close this window \
-         to stop reconnecting. Input is paused."
+         to stop reconnecting. Input is discarded, not sent later."
     )
 }
 

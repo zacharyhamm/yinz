@@ -384,18 +384,19 @@ impl PendingSwitch {
         self.check_deadline(now)?;
         if let Some(opening) = &self.opening {
             match opening.try_recv() {
+                // Read on in the same call: a wake handled before the connection opened read
+                // nothing, so a message it announced may already wait in the channel.
                 Ok(opened) => {
                     let (name, sender) = opened?;
                     self.destination = name;
                     self.sender = Some(sender);
                     self.opening = None;
                 },
-                Err(mpsc::TryRecvError::Empty) => {},
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     anyhow::bail!("the destination stopped opening its connection")
                 },
             }
-            return Ok(None);
         }
         let Some(message) = receive_message(Some(&self.messages))? else {
             return Ok(None);

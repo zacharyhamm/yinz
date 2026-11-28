@@ -53,8 +53,9 @@ reports the host's sessions and the command to run. `--create` requires a sessio
   while reconnecting, including Esc and Ctrl-C, is discarded and never resent. Input resumes
   once the replacement has repainted the whole window and negotiated rendering again, so
   images, size and colors match the window. Each replacement releases the forward it
-  replaces. A sleeping laptop reconnects when it wakes. A hidden or throttled window does not
-  reconnect on its own. The SSH configuration is read once, at launch.
+  replaces. A sleeping laptop reconnects when it wakes. Hiding, minimizing or throttling a
+  window is not mistaken for a loss, and a hidden window whose forward drops still
+  reconnects. The SSH configuration is read once, at launch.
 - **Stopping.** Ctrl+Shift+Q, once the overlay has been up for a second, or closing the
   window stops reconnecting and exits 130. A signal exits 128+N. Authentication, host-key,
   missing-Yinz, missing-session, compatibility and forwarding-permission failures stop

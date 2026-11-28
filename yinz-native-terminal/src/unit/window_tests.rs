@@ -8191,7 +8191,7 @@ impl RemoteWindow {
 fn reconnecting_text(progress: &str) -> String {
     format!(
         "Reconnecting to host / work\n{progress}\nPress Ctrl+Shift+Q or close this window to stop \
-         reconnecting. Input is paused."
+         reconnecting. Input is discarded, not sent later."
     )
 }
 
@@ -8386,6 +8386,60 @@ fn remote_recovery_adopts_a_replacement_after_its_full_first_repaint() {
         replacement.reaped(),
         "the adopted forward outlived the window"
     );
+}
+
+/// An attempt's opened result is announced before its reader's first message, and the wake
+/// that takes the opened result also reads what already waits, so a prompt advertisement is
+/// answered at once instead of stalling until the attempt deadline.
+#[cfg(unix)]
+#[test]
+fn remote_recovery_reads_a_prompt_advertisement_with_the_opened_result() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    const TEST: &str =
+        "window::tests::remote_recovery_reads_a_prompt_advertisement_with_the_opened_result";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    window.lose();
+    let (replacement, prepared) = Fixture::start(TEST, Mode::Relay);
+    replacements.push(Ok(prepared));
+    window.tick(Instant::now());
+    let id = window
+        .app
+        .pending_switch
+        .as_ref()
+        .expect("a staged attempt")
+        .id;
+    let mut peer = RemotePeer::new(replacement.accept_peer());
+    peer.opened(&window.app.paints);
+    peer.send(advertisement(Some(
+        yinz_types::render_negotiation::REVISION,
+    )));
+    // Hold both wakes, the opened result's and the advertisement's, until both were posted.
+    let limit = Instant::now() + yinz_test_support::default_timeout();
+    let mut held = 0;
+    while held < 2 {
+        let wake = window
+            .wakes
+            .recv_timeout(limit.saturating_duration_since(Instant::now()))
+            .expect("the attempt's wakes");
+        held += usize::from(wake == id);
+    }
+    deliver_wake(&mut window.app, id);
+    assert!(
+        window
+            .app
+            .pending_switch
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.handshake, session::Handshake::Offered(..))),
+        "the first wake left the advertisement unread"
+    );
+    // The second wake finds nothing more and changes nothing.
+    deliver_wake(&mut window.app, id);
+    assert!(window.app.recovering() && window.app.pending_switch.is_some());
+    window.finish();
 }
 
 /// After a loss, late wakes, frames and exits of the lost connection, and a superseded attempt,

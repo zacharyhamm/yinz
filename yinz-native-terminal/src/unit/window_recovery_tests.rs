@@ -42,7 +42,8 @@ fn suspend_detection_restarts_after_a_backwards_wall_clock_step() {
 #[test]
 fn recovery_notice_names_the_host_session_attempt_and_countdown() {
     let now = Instant::now();
-    let tail = "Press Ctrl+Shift+Q or close this window to stop reconnecting. Input is paused.";
+    let tail = "Press Ctrl+Shift+Q or close this window to stop reconnecting. Input is \
+                discarded, not sent later.";
     assert_eq!(
         recovery_notice(
             "box",
