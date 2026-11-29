@@ -340,6 +340,19 @@ impl App {
         self.lost.borrow_mut().take();
         // The reader's channel first, so nothing more from the lost connection is applied.
         self.messages = None;
+        // The replacement never saw presses on this attachment. Ignore their releases,
+        // just as we ignore releases for buttons pressed before the first repaint.
+        for (button, held) in [
+            (MouseButton::Left, self.buttons.0),
+            (MouseButton::Right, self.buttons.1),
+            (MouseButton::Middle, self.buttons.2),
+        ] {
+            if held {
+                self.buttons_pressed_before_repaint.insert(button);
+            }
+        }
+        self.buttons = (false, false, false);
+        self.scroll = ScrollAccumulator::default();
         // Bounded at 100ms by AttachedSender::drop, so a dead forward cannot block here.
         self.sender = None;
         if let Some(prepared) = self.prepared.take() {
@@ -570,15 +583,10 @@ impl App {
     }
 
     /// While recovering, only the cancel chord does anything: a fresh press once the overlay
-    /// has been up for [`RECOVERY_CANCEL_ARMING`]. True when the key was the chord.
-    pub(super) fn recovery_key(
-        &mut self,
-        press: &keyboard::Press,
-        repeat: bool,
-        now: Instant,
-    ) -> bool {
+    /// has been up for [`RECOVERY_CANCEL_ARMING`].
+    pub(super) fn recovery_key(&mut self, press: &keyboard::Press, repeat: bool, now: Instant) {
         if !is_cancel_chord(press) {
-            return false;
+            return;
         }
         let armed = self
             .recovery
@@ -588,7 +596,6 @@ impl App {
         if armed && !repeat {
             self.cancel_recovery();
         }
-        true
     }
 
     /// The overlay text while recovering.

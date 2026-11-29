@@ -104,9 +104,12 @@ pub(super) mod sequential_ssh {
                 "layout {{ pane borderless=true command=\"{command}\" {{ args {}; }}; }}",
                 args.join(" ")
             );
+            // An explicit config keeps a fresh fixture's setup wizard from taking input focus.
+            let config = self.upload("config.kdl", "show_startup_tips false\n");
             far(
                 &format!(
-                    "yinz --layout-string {} attach --create-background {name}",
+                    "yinz --config {} --layout-string {} attach --create-background {name}",
+                    quote(&config),
                     quote(&layout)
                 ),
                 None,
@@ -202,6 +205,12 @@ exec {shim} "$@""#,
         /// The spawned binary's `YINZ_SOCKET_DIR`.
         fn sockets(&self) -> PathBuf {
             self.root().join("sockets")
+        }
+
+        fn paths(&self) -> yinz_runtime::RuntimePaths {
+            let mut inputs = yinz_runtime::PathInputs::for_root(&self.root());
+            inputs.socket_dir = Some(self.sockets());
+            yinz_runtime::RuntimePaths::resolve(&inputs).unwrap()
         }
 
         /// Where the spawned binary opens its forwards' sockets: `client_socket` puts them
@@ -668,17 +677,27 @@ while True:
     /// on `g` draw a Kitty and a Sixel image, once the window has reported its cell size.
     const INPUT: &str = r#"import os, signal, struct, fcntl, termios, tty
 def size(*_):
-    rows, cols = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8)))[:2]
-    os.write(1, f"SIZE-{rows}x{cols}\r\n".encode())
+    rows, cols, width, height = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8)))
+    os.write(1, f"SIZE-{rows}x{cols}-{width}x{height}\r\n".encode())
 signal.signal(signal.SIGWINCH, size)
 tty.setraw(0)
 os.write(1, b"\033[?1000h\033[?1006hINPUT-READY\r\n")
+received = 0
 while True:
     try:
         data = os.read(0, 1024)
     except InterruptedError:
         continue
     os.write(1, f"GOT-{data.hex()}\r\n".encode())
+    received += len(data)
+    if data == b"b":
+        os.write(1, f"BYTES-{received}\r\n".encode())
+    if data in (b"c", b"p"):
+        os.write(1, b"\033[16t" if data == b"c" else b"\033[14t")
+        reply = bytearray()
+        while not reply.endswith(b"t"):
+            reply.extend(os.read(0, 1))
+        os.write(1, f"GEOMETRY-{reply.hex()}\r\n".encode())
     if data == b"g":
         os.write(1, b"\033_Ga=T,f=32,s=1,v=1,i=7;/////w==\033\\\r\n")
         os.write(1, b'\033P0;1;0q"1;1;8;6#0;2;100;0;0!8~\033\\\r\n')
@@ -706,7 +725,7 @@ while True:
             config_dir: Some(local.root().join("config")),
             ..Default::default()
         };
-        let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
+        let paths = local.paths();
         let prepare_opts = opts.clone();
         let session = name.clone();
         let mut window = ForwardedWindow::start_remote(
@@ -973,10 +992,18 @@ while True:
 
     /// How many sessions named `name` the far machine lists.
     fn listed_times(local: &Local, name: &str) -> usize {
-        local
-            .run(&["list-sessions", "--remote", HOST], "list-sessions")
-            .lines()
-            .filter(|line| line.split_whitespace().any(|word| word.contains(name)))
+        use yinz_cli::session_picker::Destination;
+        let env = yinz_types::envs::EnvironmentVariables::from_data(
+            [("PATH".into(), local.path_env())].into(),
+        );
+        let sessions = yinz_client::remote_sessions::discover(HOST, &AtomicBool::new(false), &env)
+            .expect("list sessions through the restored SSH connection");
+        sessions
+            .iter()
+            .filter(|row| {
+                matches!(&row.destination, Some(Destination::Remote { host, name: found })
+                if host == HOST && found.as_str() == name)
+            })
             .count()
     }
 
@@ -995,7 +1022,7 @@ while True:
             config_dir: Some(local.root().join("config")),
             ..Default::default()
         };
-        let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
+        let paths = local.paths();
         let env = Arc::new(OnceLock::new());
         let reattach = crate::native_remote::reattach(&paths, HOST.into(), env.clone());
         let prepare_opts = opts.clone();
@@ -1063,24 +1090,51 @@ while True:
             .unwrap();
         assert_eq!(window.session_name(), Some(name.as_str()));
         assert_eq!(window.reported_grid(), Some(resized));
+        let (cell_width, cell_height) = window.cell();
+        let expected = format!(
+            "SIZE-{}x{}-{}x{}",
+            resized.rows,
+            resized.cols,
+            resized.cols * cell_width,
+            resized.rows * cell_height
+        );
         window
-            .pump_until("the offline resize", TIMEOUT, |w| {
-                w.shows(&format!("SIZE-{}x{}", resized.rows, resized.cols))
-            })
+            .pump_until(
+                "the pane's grid and pixel size after recovery",
+                TIMEOUT,
+                |w| w.shows(&expected),
+            )
             .unwrap();
         window.key("b").unwrap();
         window
-            .pump_until("input after recovery", TIMEOUT, |w| w.shows("GOT-62"))
+            .pump_until("input after recovery", TIMEOUT, |w| w.shows("BYTES-"))
             .unwrap();
         assert!(
             window.shows("GOT-61"),
             "the marker is gone: not the same session"
         );
-        assert!(!window.shows("GOT-71"), "an offline key was resent");
-        assert!(
-            !window.shows(&format!("GOT-{}", hex("offline"))),
-            "an offline paste was resent"
+        assert_eq!(
+            window.row_with("BYTES-").unwrap().trim(),
+            "BYTES-2",
+            "the pane should have received only a and b, regardless of how SSH split the input"
         );
+        for (key, reply) in [
+            ("c", format!("\x1b[6;{cell_height};{cell_width}t")),
+            (
+                "p",
+                format!(
+                    "\x1b[4;{};{}t",
+                    resized.rows * cell_height,
+                    resized.cols * cell_width
+                ),
+            ),
+        ] {
+            window.key(key).unwrap();
+            let marker = format!("GEOMETRY-{}", hex(&reply));
+            window
+                .pump_until(&marker, TIMEOUT, |w| w.shows(&marker))
+                .unwrap();
+        }
         window.key("g").unwrap();
         window
             .pump_until("a Kitty and a Sixel image after recovery", TIMEOUT, |w| {
@@ -1094,6 +1148,7 @@ while True:
         assert!(!first.exists(), "the lost forward kept its socket");
         let current = window.forward_socket().unwrap();
         assert!(current.exists() && current != first);
+        assert_eq!(local.client_sockets(), [current]);
         let forwards = local.forwards();
         let alive: Vec<_> = forwards.iter().filter(|pid| !gone(**pid)).collect();
         assert_eq!(alive.len(), 1, "forwards {forwards:?}, alive {alive:?}");

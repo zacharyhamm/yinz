@@ -155,7 +155,7 @@ fn watch_signals(
 /// Attach a native window, or a headless capture, to the session `prepare` reaches on `host`.
 /// SIGINT, SIGTERM, SIGHUP and SIGQUIT are handled for the whole run. The forward is released
 /// when the attachment ends, however it ends. A window that loses its forward after its first
-/// frame replaces it through `reattach`; a headless capture ends on the loss instead.
+/// frame replaces it through `reattach`; headless and duration-limited captures end on loss.
 pub fn run_remote(
     paths: Arc<yinz_runtime::RuntimePaths>,
     args: yinz_cli::args::TerminalArgs,

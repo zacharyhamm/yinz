@@ -42,8 +42,8 @@ reports the host's sessions and the command to run. `--create` requires a sessio
   Losing the connection releases both before the first retry. Detaching, session exit,
   closing the window, a startup failure or a signal also releases them. Closing the forward
   leaves the remote session running.
-- **Reconnecting.** After its first frame, a graphical window keeps the last screen visible
-  if the forward closes, a socket write fails or stalls for 3 seconds, or the machine wakes
+- **Reconnecting.** After its first frame, a graphical window without a duration limit keeps the
+  last screen visible if the forward closes, a socket write fails or stalls for 3 seconds, or the machine wakes
   from sleep. An overlay shows the host, session, attempt number and time until the next
   retry or the current attempt's deadline. The first retry starts immediately. Further
   retries wait 1, 2, 4, 8, 16, then 30 seconds, with ±20% jitter and a maximum wait of
@@ -61,12 +61,11 @@ reports the host's sessions and the command to run. `--create` requires a sessio
   missing-Yinz, missing-session, compatibility and forwarding-permission failures stop
   retries and exit 1. The diagnostic goes to the client log and stderr. An unbounded desktop
   launch also shows the diagnostic, the log path and a command to reattach after correcting
-  the problem. Press Esc or close this window to exit. A graphical run with
-  `--duration-secs` keeps its original time limit during recovery.
+  the problem. Press Esc or close this window to exit.
 - **Other exits.** Detaching or normal session exit closes the window with status 0.
   An explicit disconnect from the server ends the attachment. Failures before the first
-  frame end startup. Headless captures and library attachments through `run_forwarded` or
-  `run_prepared` end when the connection drops.
+  frame end startup. Captures with `--headless` or `--duration-secs` and library attachments through
+  `run_forwarded` or `run_prepared` end when the connection drops.
 - **Switching.** A forwarded window refuses to switch sessions. Switching across hosts is
   tracked separately (#95).
 

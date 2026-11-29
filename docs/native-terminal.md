@@ -42,11 +42,12 @@ that start a graphical client unattended should use one of them.
 
 The window covers configuration and recording-destination errors, session
 preparation and connection, handshake timeouts, and a session that exits or
-reports an error before its first repaint. After the first repaint, a graphical
+reports an error before its first repaint. After the first repaint, an unbounded
 `yinz terminal --remote` window that loses its SSH connection shows a reconnecting
 overlay and retries the same session. If a permanent error stops recovery, the
 cause goes to the client log and stderr, and an unbounded desktop launch keeps it
-on screen until Esc or close. Headless captures end on a lost connection.
+on screen until Esc or close. Captures with `--headless` or `--duration-secs` end
+on a lost connection.
 See [Remote sessions](REMOTE_SESSIONS.md#native-window).
 
 If no display, GPU driver, or font is available, the window cannot open. The
@@ -1048,8 +1049,8 @@ releases it, killing its ssh and removing its local socket, when that attachment
 or fails. Each prepared attachment owns its forward apart from every other. The native
 CLI opens remote sessions with `yinz terminal --remote HOST [NAME] [--create]`, which
 prepares the forward off the window loop and shows a connecting window until it opens. A
-graphical window reconnects automatically when it loses that forward after its first frame,
-through a fresh forward to the same session. A request to switch to a different
+graphical window without a duration limit opens a fresh forward to the same session
+if it loses the connection after its first frame. A request to switch to a different
 session leaves the active attachment in place, even if a local session has the requested
 name. Open a new forward to reach the other session. See
 [Remote sessions](REMOTE_SESSIONS.md#native-window).
@@ -1538,11 +1539,10 @@ reader at that point, the capture exits with an error naming the pipe. A duratio
 limit, normal detach or host-initiated disconnect before the first repaint
 produces a nonzero exit and names the untouched recording path. The message
 identifies a host-initiated disconnect. A graphical `yinz terminal --remote`
-window that loses its forward after the first frame reconnects to the same
-session automatically; see [Remote sessions](REMOTE_SESSIONS.md#native-window).
-Headless captures, and forwarded attachments that receive a disconnect reason
-from the server, still end, and their reattach command addresses the remote
-session.
+window without a duration limit reconnects to the same session if its forward drops
+after the first frame. Captures with `--headless` or `--duration-secs` end on loss.
+An explicit disconnect from the server ends the attachment and gives the command
+to reattach to the remote session. See [Remote sessions](REMOTE_SESSIONS.md#native-window).
 A headless session switch ends the capture with a nonzero exit and reports the
 source, requested destination and last applied frame, or that the switch
 preceded the first repaint.

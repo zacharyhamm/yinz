@@ -1843,6 +1843,7 @@ impl App {
         limit: Option<Instant>,
         reattach: Option<crate::remote::Reattach>,
     ) -> Result<std::thread::JoinHandle<()>> {
+        let reattach = reattach.filter(|_| self.args.duration_secs.is_none());
         let limits = session::Limits {
             write_timeout: reattach
                 .is_some()
@@ -3268,6 +3269,7 @@ impl App {
                 _ => {},
             }
         }
+        let pane_ready = self.connection_geometry.received_frame && !self.recovering();
         match event {
             WindowEvent::CloseRequested => {
                 if let Some(surfaces) = &self.surfaces {
@@ -3343,19 +3345,17 @@ impl App {
                 .collect();
                 self.send(ClientToServerMsg::ModifiersHeld { modifiers })?;
             },
-            WindowEvent::Ime(event) if self.connection_geometry.received_frame => {
-                match self.composition.ime(event) {
-                    Reaction::Commit(chars) => {
-                        self.type_text(chars)?;
-                        self.retained.mark_everything();
-                        self.pacer.schedule();
-                    },
-                    Reaction::Redraw => {
-                        self.retained.mark_everything();
-                        self.pacer.schedule();
-                    },
-                    Reaction::Nothing => {},
-                }
+            WindowEvent::Ime(event) if pane_ready => match self.composition.ime(event) {
+                Reaction::Commit(chars) => {
+                    self.type_text(chars)?;
+                    self.retained.mark_everything();
+                    self.pacer.schedule();
+                },
+                Reaction::Redraw => {
+                    self.retained.mark_everything();
+                    self.pacer.schedule();
+                },
+                Reaction::Nothing => {},
             },
             WindowEvent::KeyboardInput {
                 event,
@@ -3375,7 +3375,7 @@ impl App {
             },
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = (position.x, position.y);
-                if !self.connection_geometry.received_frame {
+                if !pane_ready {
                     return Ok(());
                 }
                 if self.buttons.0 && (self.modifiers.shift_key() || !self.mouse_mode) {
@@ -3388,13 +3388,12 @@ impl App {
             },
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
-                if !self.connection_geometry.received_frame && pressed {
+                if !pane_ready && pressed {
                     self.buttons_pressed_before_repaint.insert(button);
                     return Ok(());
                 }
                 let pressed_before_repaint = self.buttons_pressed_before_repaint.remove(&button);
-                if !self.connection_geometry.received_frame || (!pressed && pressed_before_repaint)
-                {
+                if !pane_ready || (!pressed && pressed_before_repaint) {
                     return Ok(());
                 }
                 match button {
@@ -3449,7 +3448,7 @@ impl App {
                     result?;
                 }
             },
-            WindowEvent::MouseWheel { delta, .. } if self.connection_geometry.received_frame => {
+            WindowEvent::MouseWheel { delta, .. } if pane_ready => {
                 let metrics = self.cache.metrics();
                 let (x, y) = self
                     .scroll
@@ -3501,13 +3500,11 @@ impl App {
     }
 
     fn key_pressed(&mut self, press: &keyboard::Press, repeat: bool) -> Result<()> {
-        let escape = press.logical == Key::Named(NamedKey::Escape);
-        // While recovering, the cancel chord is the only key with an effect on the run. Esc
-        // neither cancels a staged attempt nor dismisses anything, and other keys reach no
-        // session: there is no sender to queue them on.
-        if self.recovering() && (self.recovery_key(press, repeat, Instant::now()) || escape) {
+        if self.recovering() {
+            self.recovery_key(press, repeat, Instant::now());
             return Ok(());
         }
+        let escape = press.logical == Key::Named(NamedKey::Escape);
         if escape {
             // A retry can begin while the key that canceled the last switch is still held.
             if repeat && self.canceled_switch_escape {
@@ -3769,9 +3766,11 @@ impl ApplicationHandler<u64> for App {
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        self.sample_suspend(Instant::now(), SystemTime::now());
         if let Err(error) = self.event(event, || event_loop.exit()) {
             self.fail(error, event_loop);
         }
+        self.take_write_loss(Instant::now());
         if self.exit_requested {
             event_loop.exit();
         }

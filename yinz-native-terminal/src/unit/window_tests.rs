@@ -8076,10 +8076,20 @@ struct RemoteWindow {
 #[cfg(unix)]
 impl RemoteWindow {
     fn attach(test: &str, show_errors: bool, replacements: &Replacements) -> Self {
+        Self::attach_with_duration(test, show_errors, replacements, None)
+    }
+
+    fn attach_with_duration(
+        test: &str,
+        show_errors: bool,
+        replacements: &Replacements,
+        duration_secs: Option<u64>,
+    ) -> Self {
         use crate::prepared_tests::{Fixture, Mode};
         let (fixture, prepared) = Fixture::start(test, Mode::Relay);
         let (wake, wakes) = mpsc::channel();
         let mut app = switch_app(CliArgs::default());
+        app.args.duration_secs = duration_secs;
         app.connection_geometry.received_frame = false;
         app.show_errors = show_errors;
         app.wake_reader = Arc::new(move |id| wake.send(id).is_ok());
@@ -8236,6 +8246,27 @@ fn remote_recovery_starts_on_a_lost_forward_after_the_first_frame() {
     assert!(!app.recovering());
 }
 
+#[cfg(unix)]
+#[test]
+fn remote_recovery_duration_limited_capture_ends_on_loss() {
+    if crate::prepared_tests::stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach_with_duration(
+        "window::tests::remote_recovery_duration_limited_capture_ends_on_loss",
+        false,
+        &replacements,
+        Some(60),
+    );
+    assert_eq!(window.app.write_timeout, None);
+    drop(window.peer.take());
+    window.pump("the capture to exit on loss", |app| app.exit_requested);
+    assert!(window.app.error.as_ref().is_some_and(connection_lost));
+    assert!(replacements.names.lock().unwrap().is_empty());
+    window.finish();
+}
+
 /// Recovery reattaches to the renamed session at the grid measured offline, renegotiates and
 /// adopts only after a full first repaint. Input while recovering, including Esc while the
 /// attempt is staged, reaches neither connection, and Esc does not abort the attempt.
@@ -8260,6 +8291,7 @@ fn remote_recovery_adopts_a_replacement_after_its_full_first_repaint() {
             || panic!(),
         )
         .unwrap();
+    window.app.buttons.0 = true; // A drag was in progress on the original connection.
     window.lose();
     let offline = Geometry {
         cell: SizeInPixels {
@@ -8274,6 +8306,13 @@ fn remote_recovery_adopts_a_replacement_after_its_full_first_repaint() {
         window.press(Key::Named(NamedKey::Escape), ModifiersState::empty(), false);
         window.press(Key::Named(NamedKey::Escape), ModifiersState::empty(), true);
         window.press(Key::Character("c".into()), ModifiersState::CONTROL, false);
+        let zoom = window.app.zoom;
+        window.press(
+            Key::Character("+".into()),
+            ModifiersState::CONTROL | ModifiersState::SHIFT,
+            false,
+        );
+        assert_eq!(window.app.zoom, zoom);
         window.app.set_clipboard("offline paste".into());
         window.app.paste().unwrap();
     };
@@ -8340,6 +8379,21 @@ fn remote_recovery_adopts_a_replacement_after_its_full_first_repaint() {
             .is_some_and(|pending| matches!(pending.handshake, session::Handshake::Selected(..)))
     });
     typed(&mut window);
+    let mouse = |window: &mut RemoteWindow, button, state| {
+        window
+            .app
+            .event(
+                WindowEvent::MouseInput {
+                    device_id: winit::event::DeviceId::dummy(),
+                    button,
+                    state,
+                },
+                || panic!("mouse input ended recovery"),
+            )
+            .unwrap();
+    };
+    mouse(&mut window, MouseButton::Right, ElementState::Pressed);
+    assert_eq!(window.app.buttons, (false, false, false));
     peer.send(destination_frame());
     window.pump("the adoption", |app| !app.recovering());
     assert!(matches!(
@@ -8376,6 +8430,8 @@ fn remote_recovery_adopts_a_replacement_after_its_full_first_repaint() {
     );
     assert_eq!(window.app.connection_geometry.reported, Some(offline));
     // Input resumes on the replacement only, and nothing typed offline went before it.
+    mouse(&mut window, MouseButton::Left, ElementState::Released);
+    mouse(&mut window, MouseButton::Right, ElementState::Released);
     window.press(Key::Character("x".into()), ModifiersState::empty(), false);
     assert!(matches!(
         peer.recv(),
