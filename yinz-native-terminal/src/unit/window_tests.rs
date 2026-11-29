@@ -7325,12 +7325,12 @@ fn startup_error_window_has_no_first_frame_deadline_and_exits_on_escape_or_close
     app.enter_startup_error(anyhow!("failed"));
     assert!(!app.first_frame_overdue(late));
 
-    app.startup_error_key(&Key::Character("x".into()), false, || {
+    app.startup_error_key(&Key::Character("x".into()), false, late, || {
         panic!("only Esc exits")
     });
     // A startup error has no typing to interrupt, so a repeating Esc still exits.
     let mut exited = false;
-    app.startup_error_key(&Key::Named(NamedKey::Escape), true, || exited = true);
+    app.startup_error_key(&Key::Named(NamedKey::Escape), true, late, || exited = true);
     assert!(exited);
     let mut exited = false;
     app.event(WindowEvent::CloseRequested, || exited = true)
@@ -7710,14 +7710,14 @@ fn connection_lost_after_first_frame_stays_open_until_escape_or_close() {
     let late = app.connection_geometry.first_frame_deadline + Duration::from_secs(60);
     assert!(!app.first_frame_overdue(late));
     // Typing reaches no session; an Esc held into the window only repeats and leaves it open.
-    app.startup_error_key(&Key::Character("x".into()), false, || {
+    app.startup_error_key(&Key::Character("x".into()), false, late, || {
         panic!("only Esc exits")
     });
-    app.startup_error_key(&Key::Named(NamedKey::Escape), true, || {
+    app.startup_error_key(&Key::Named(NamedKey::Escape), true, late, || {
         panic!("a held Esc does not close the explanation")
     });
     let mut exited = false;
-    app.startup_error_key(&Key::Named(NamedKey::Escape), false, || exited = true);
+    app.startup_error_key(&Key::Named(NamedKey::Escape), false, late, || exited = true);
     assert!(exited);
     let mut exited = false;
     app.event(WindowEvent::CloseRequested, || exited = true)
@@ -8215,7 +8215,7 @@ impl RemoteWindow {
 #[cfg(unix)]
 fn reconnecting_text(progress: &str) -> String {
     format!(
-        "Reconnecting to host / work\n{progress}\nPress Ctrl+Shift+Q or close this window to stop \
+        "Reconnecting to host / work\n{progress}\nClose this window to stop \
          reconnecting. Input is discarded, not sent later."
     )
 }
@@ -8246,6 +8246,21 @@ fn remote_recovery_starts_on_a_lost_forward_after_the_first_frame() {
     assert_eq!(window.app.state.screen().cell(0, 0).character(), 'D');
     let expected = window.notice(&reconnecting_text("Attempt 1 \u{b7} next retry 0s"));
     assert_eq!(window.overlay(), Some(expected));
+    let metrics = window.app.cache.metrics();
+    let inset = 2 * metrics.stroke.max(2);
+    let margins = window.app.padding_layout().margins;
+    let target = (
+        20 * metrics.width + inset + margins.right,
+        3 * metrics.height + inset + margins.bottom,
+    );
+    let expected = notice_scene(
+        Notice::Text("Retry host / work\nClose to stop\nInput discarded"),
+        &mut window.app.cache,
+        target,
+        (0, 0),
+        margins,
+    );
+    assert_eq!(window.app.switch_overlay(target, (0, 0)), Some(expected));
     window.finish();
 
     // Without a way to replace the forward, or before the first frame, a loss stays fatal.
@@ -8389,6 +8404,7 @@ fn check_recovery_presentation(event_loop: Option<&ActiveEventLoop>) {
         window
             .app
             .recovery_overlay(deadline - Duration::from_millis(29_500))
+            .map(|notice| notice.text(100, 12))
             .as_deref(),
         Some(
             reconnecting_text("Attempt 1 \u{b7} connecting (30s left)")
@@ -8801,6 +8817,7 @@ fn remote_recovery_retries_with_the_shared_backoff() {
             window
                 .app
                 .recovery_overlay(retry - Duration::from_millis(1500))
+                .map(|notice| notice.text(100, 12))
                 .as_deref(),
             Some(
                 reconnecting_text(&format!("Attempt {} \u{b7} next retry 2s", attempt + 1))
@@ -8886,8 +8903,36 @@ fn remote_recovery_retries_with_the_shared_backoff() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn remote_recovery_stop_screen_waits_for_first_presentation_before_arming_escape() {
+    let mut app = switch_app(Default::default());
+    app.show_errors = true;
+    app.recovery = Some(Recovery::new(
+        "host".into(),
+        Replacements::default().reattach(),
+    ));
+    app.stop_recovery("Permission denied".into());
+    let escape = Key::Named(NamedKey::Escape);
+    let shown = Instant::now() + Duration::from_secs(10);
+    let armed = shown + recovery::RECOVERY_CANCEL_ARMING;
+
+    // A queued Esc arriving well after the failure still cannot dismiss an unseen screen.
+    app.draw().unwrap(); // No surface to present to.
+    app.startup_error_key(&escape, false, shown, || panic!("Esc before presentation"));
+    app.recovery_frame_presented(shown);
+    app.startup_error_key(&escape, false, armed - Duration::from_nanos(1), || {
+        panic!("Esc before the diagnostic was visible for the arming period")
+    });
+    app.recovery_frame_presented(armed); // A redraw keeps the first presentation time.
+    app.startup_error_key(&escape, true, armed, || panic!("held Esc"));
+    let mut exited = false;
+    app.startup_error_key(&escape, false, armed, || exited = true);
+    assert!(exited);
+}
+
 /// Permanent failures, from the attempt or from the replacement's negotiation, stop recovery
-/// with the diagnostic and release every forward; a stop screen ignores an early Esc.
+/// with the diagnostic and release every forward.
 #[cfg(unix)]
 #[test]
 fn remote_recovery_stops_on_permanent_failures() {
@@ -8927,22 +8972,6 @@ fn remote_recovery_stops_on_permanent_failures() {
             );
             assert!(notice.contains(denied), "{notice}");
             assert!(notice.contains(&window.app.paths.log_file().display().to_string()));
-            window
-                .app
-                .startup_error_key(&Key::Named(NamedKey::Escape), false, || {
-                    panic!("an early Esc hid the diagnostic")
-                });
-            window.app.error_shown_at = Some(Instant::now() - recovery::RECOVERY_CANCEL_ARMING);
-            window
-                .app
-                .startup_error_key(&Key::Named(NamedKey::Escape), true, || {
-                    panic!("a held Esc hid the diagnostic")
-                });
-            let mut exited = false;
-            window
-                .app
-                .startup_error_key(&Key::Named(NamedKey::Escape), false, || exited = true);
-            assert!(exited);
         } else {
             assert!(window.app.exit_requested && window.app.startup_error.is_none());
         }
@@ -9177,14 +9206,13 @@ fn remote_recovery_bounds_a_partially_written_paste_by_one_deadline() {
 }
 
 #[cfg(unix)]
-#[test]
-fn remote_recovery_queued_chord_after_a_blocked_ack_waits_for_presentation() {
+fn stalled_sender() -> (AttachedSender, std::os::unix::net::UnixStream) {
     use interprocess::os::unix::uds_local_socket::Stream;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
-    let (mut socket, _unread) = UnixStream::pair().unwrap();
+    let (mut socket, unread) = UnixStream::pair().unwrap();
     socket.set_nonblocking(true).unwrap();
-    // Fill even the space for a one-byte write, so the frame ACK has to wait.
+    // Fill even the space for a one-byte write, so the next message has to wait.
     for chunk in [&[0u8; 8192][..], &[0][..]] {
         loop {
             match socket.write(chunk) {
@@ -9196,8 +9224,58 @@ fn remote_recovery_queued_chord_after_a_blocked_ack_waits_for_presentation() {
     }
     socket.set_nonblocking(false).unwrap();
     let sender = yinz_ipc::ipc::IpcSenderWithContext::new(Stream::from(socket).into());
+    (AttachedSender(Arc::new(Mutex::new(sender))), unread)
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_recovery_backoff_starts_after_a_staged_write_fails() {
+    for confirming_frame in [false, true] {
+        let mut app = switch_app(Default::default());
+        app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
+        app.recovery = Some(Recovery::new(
+            "host".into(),
+            Replacements::default().reattach(),
+        ));
+        let lost = Instant::now();
+        app.lose_connection("lost".into(), lost);
+        app.recovery_tick(lost, SystemTime::now());
+
+        // Install an open replacement with a full send buffer, then deliver a message
+        // whose reply is written in poll (the native offer) or report_ready (the frame).
+        let pending = app.pending_switch.as_mut().unwrap();
+        let (sender, _unread) = stalled_sender();
+        pending.opening = None;
+        pending.sender = Some(sender);
+        let (events, messages) = mpsc::channel();
+        pending.messages = messages;
+        let message = if confirming_frame {
+            pending.handshake = session::Handshake::Selected(Default::default(), None);
+            destination_frame()
+        } else {
+            advertisement(Some(yinz_types::render_negotiation::REVISION))
+        };
+        events.send(Ok(message)).unwrap();
+        let id = pending.id;
+        let wake = Instant::now();
+        // The first retry waits 800..=1200 ms. Blocking longer than that jitter range
+        // distinguishes backoff from the start and the end of the write for every sample.
+        let deadline = wake + Duration::from_millis(500);
+        pending.deadline = deadline;
+        app.receive_switch(id, wake).unwrap();
+        assert!(app.pending_switch.is_none());
+        let recovery = app.recovery.as_ref().unwrap();
+        let retry = recovery.reconnecting.as_ref().unwrap().next_retry.unwrap();
+        assert!(retry >= deadline + Duration::from_millis(800));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_recovery_queued_chord_after_a_blocked_ack_waits_for_presentation() {
+    let (sender, _unread) = stalled_sender();
     let mut app = switch_app(Default::default());
-    app.sender = Some(AttachedSender(Arc::new(Mutex::new(sender))));
+    app.sender = Some(sender);
     app.write_timeout = Some(Duration::from_millis(100));
     app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
     app.recovery = Some(Recovery::new(
@@ -9225,6 +9303,32 @@ fn remote_recovery_queued_chord_after_a_blocked_ack_waits_for_presentation() {
     app.key_pressed_at(&chord, false, queued + recovery::RECOVERY_CANCEL_ARMING)
         .unwrap();
     assert_eq!(app.cancelled, Some(yinz_client::INTERRUPTED_EXIT_STATUS));
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_recovery_close_remembers_the_resized_window() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = switch_app(Default::default());
+    let inputs = yinz_runtime::PathInputs::for_root(directory.path());
+    app.paths = Arc::new(yinz_runtime::RuntimePaths::resolve(&inputs).unwrap());
+    app.startup_mode = StartupMode::Remember;
+    let path = window_state_path(&app.paths);
+    std::fs::create_dir_all(app.paths.cache_dir()).unwrap();
+    std::fs::write(&path, "[800,600]").unwrap();
+
+    app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
+    app.recovery = Some(Recovery::new(
+        "host".into(),
+        Replacements::default().reattach(),
+    ));
+    app.lose_connection("lost".into(), Instant::now());
+    assert!(app.recovering());
+
+    let resized = (1000, 750);
+    app.close_window(Some(resized)).unwrap();
+    assert_eq!(app.cancelled, Some(yinz_client::INTERRUPTED_EXIT_STATUS));
+    assert_eq!(remembered_size(app.startup_mode, &path), Some(resized));
 }
 
 /// While recovering only Ctrl+Shift+Q, pressed fresh after a second of overlay, or a close
@@ -9262,6 +9366,12 @@ fn remote_recovery_cancels_only_on_its_chord_close_or_a_signal() {
     let shown = Instant::now();
     window.app.recovery_frame_presented(shown);
     let armed = shown + recovery::RECOVERY_CANCEL_ARMING;
+    for (at, advertised) in [(armed - Duration::from_nanos(1), false), (armed, true)] {
+        let prompt = window.app.recovery_overlay(at).unwrap().text(100, 12);
+        assert_eq!(prompt.contains("Ctrl+Shift+Q"), advertised);
+        assert!(prompt.to_lowercase().contains("close"));
+        assert!(prompt.contains("Input is discarded"));
+    }
     for (key, modifiers, repeat) in [
         (Key::Named(NamedKey::Escape), ModifiersState::empty(), false),
         (Key::Named(NamedKey::Escape), ModifiersState::empty(), true),

@@ -68,6 +68,13 @@ pub(super) struct Reconnecting {
     pub(super) next_retry: Option<Instant>,
 }
 
+impl Reconnecting {
+    fn cancel_armed(&self, now: Instant) -> bool {
+        self.presented_at
+            .is_some_and(|presented| now >= presented + RECOVERY_CANCEL_ARMING)
+    }
+}
+
 impl Recovery {
     pub(super) fn new(host: String, reattach: Reattach) -> Self {
         Self {
@@ -259,7 +266,8 @@ pub(super) fn recovery_notice(
     attempt: Option<(usize, Instant)>,
     next_retry: Option<(usize, Instant)>,
     now: Instant,
-) -> String {
+    cancel_armed: bool,
+) -> RecoveryNotice {
     let seconds_left = |deadline: Instant| {
         let remaining = deadline.saturating_duration_since(now);
         remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)
@@ -276,10 +284,11 @@ pub(super) fn recovery_notice(
         },
         (None, None) => "Connecting".into(),
     };
-    format!(
-        "Reconnecting to {host} / {session}\n{progress}\nPress Ctrl+Shift+Q or close this window \
-         to stop reconnecting. Input is discarded, not sent later."
-    )
+    RecoveryNotice {
+        destination: format!("{host} / {session}"),
+        progress,
+        cancel_armed,
+    }
 }
 
 /// What a recovery's stop screen shows: the way out first, as the startup error screen does.
@@ -545,7 +554,9 @@ impl App {
     fn retry_attempt(&mut self, number: usize, diagnostic: &str, now: Instant) {
         log::warn!("Remote attachment attempt {number} failed: {diagnostic}");
         if let Some(recovery) = &mut self.recovery {
-            recovery.schedule(now);
+            // A staged write or its forward's cleanup can block after the event-loop sample.
+            // Start the full delay once the attempt has finished.
+            recovery.schedule(Instant::now().max(now));
         }
         self.pacer.schedule();
     }
@@ -589,7 +600,7 @@ impl App {
                 &diagnostic,
                 self.paths.log_file(),
             ));
-            self.error_shown_at = Some(Instant::now());
+            self.error_screen = ErrorScreen::RecoveryStopped { presented_at: None };
             self.error_title = RECOVERY_STOPPED_TITLE.to_owned();
             self.show_error_window();
         } else {
@@ -612,6 +623,12 @@ impl App {
     }
 
     pub(super) fn recovery_frame_presented(&mut self, now: Instant) {
+        if self.startup_error.is_some() {
+            if let ErrorScreen::RecoveryStopped { presented_at } = &mut self.error_screen {
+                presented_at.get_or_insert(now);
+            }
+            return;
+        }
         let Some(recovery) = &mut self.recovery else {
             return;
         };
@@ -632,15 +649,14 @@ impl App {
             .recovery
             .as_ref()
             .and_then(|recovery| recovery.reconnecting.as_ref())
-            .and_then(|reconnecting| reconnecting.presented_at)
-            .is_some_and(|presented| now >= presented + RECOVERY_CANCEL_ARMING);
+            .is_some_and(|reconnecting| reconnecting.cancel_armed(now));
         if armed && !repeat {
             self.cancel_recovery();
         }
     }
 
     /// The overlay text while recovering.
-    pub(super) fn recovery_overlay(&self, now: Instant) -> Option<String> {
+    pub(super) fn recovery_overlay(&self, now: Instant) -> Option<RecoveryNotice> {
         if self.sender.is_some() {
             return None;
         }
@@ -661,6 +677,7 @@ impl App {
             attempt,
             next_retry,
             now,
+            reconnecting.cancel_armed(now),
         ))
     }
 

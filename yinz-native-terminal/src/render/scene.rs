@@ -93,6 +93,7 @@ impl RowScene {
 
 pub(crate) enum Notice<'a> {
     Text(&'a str),
+    Recovery(RecoveryNotice),
     /// A startup failure, which may use every row the window has.
     Startup(&'a str),
     Pending {
@@ -105,8 +106,10 @@ fn notice_char_width(character: char) -> u32 {
     character.width().unwrap_or(1).clamp(1, 2) as u32
 }
 
-fn push_pending_notice_line(text: &mut String, label: &str, name: &str, mut columns: u32) {
-    text.push('\n');
+fn push_notice_line(text: &mut String, label: &str, name: &str, mut columns: u32) {
+    if !text.is_empty() {
+        text.push('\n');
+    }
     for character in label.chars().chain(name.chars()) {
         let character = match character {
             '\u{2028}' | '\u{2029}' => ' ',
@@ -119,6 +122,70 @@ fn push_pending_notice_line(text: &mut String, label: &str, name: &str, mut colu
         }
         text.push(character);
         columns -= width;
+    }
+}
+
+pub(crate) struct RecoveryNotice {
+    pub(crate) destination: String,
+    pub(crate) progress: String,
+    pub(crate) cancel_armed: bool,
+}
+
+impl RecoveryNotice {
+    /// Keep the available action and input policy visible even if the destination is long.
+    pub(crate) fn text(&self, columns: u32, rows: u32) -> String {
+        let full_hint = if self.cancel_armed {
+            "Press Ctrl+Shift+Q or close this window to stop reconnecting. Input is discarded, not sent later."
+        } else {
+            "Close this window to stop reconnecting. Input is discarded, not sent later."
+        };
+        // The hints are ASCII. Use the full hint if it can wrap below the destination and
+        // progress. On a compact surface prefer instructions that fit without wrapping.
+        let full_rows = (full_hint.len() as u32).div_ceil(columns);
+        let (hint, hint_rows) = if columns >= 32 && full_rows + 2 <= rows {
+            (full_hint, full_rows)
+        } else {
+            let armed_hints = [
+                "Ctrl+Shift+Q or close | Input discarded",
+                "Ctrl+Shift+Q / close\nInput discarded",
+                "Ctrl+Shift+Q\nInput discarded",
+                "Ctrl+Shift+Q\nKeys lost",
+            ];
+            let mut hints = armed_hints
+                .into_iter()
+                .filter(|_| self.cancel_armed)
+                .chain([
+                    "Close to stop | Input discarded",
+                    "Close to stop\nInput discarded",
+                    "Close | input lost",
+                    "Close\nKeys lost",
+                    "Close",
+                ]);
+            let hint = hints
+                .find(|hint| {
+                    hint.lines().count() <= rows as usize
+                        && hint.lines().all(|line| line.len() <= columns as usize)
+                })
+                .unwrap_or("×");
+            (hint, hint.lines().count() as u32)
+        };
+        let mut text = String::new();
+        if rows > hint_rows {
+            let label = if columns >= 32 {
+                "Reconnecting to "
+            } else {
+                "Retry "
+            };
+            push_notice_line(&mut text, label, &self.destination, columns);
+        }
+        if rows > hint_rows + 1 {
+            push_notice_line(&mut text, "", &self.progress, columns);
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(hint);
+        text
     }
 }
 
@@ -154,6 +221,7 @@ pub(crate) fn notice_scene(
     }
     let text = match notice {
         Notice::Text(text) | Notice::Startup(text) => Cow::Borrowed(text),
+        Notice::Recovery(recovery) => Cow::Owned(recovery.text(columns, rows)),
         Notice::Pending {
             destination,
             input_source,
@@ -164,8 +232,8 @@ pub(crate) fn notice_scene(
                 _ => "Esc cancels",
             };
             let mut text = hint.to_owned();
-            push_pending_notice_line(&mut text, "Opening: ", destination, columns);
-            push_pending_notice_line(
+            push_notice_line(&mut text, "Opening: ", destination, columns);
+            push_notice_line(
                 &mut text,
                 "Input: ",
                 input_source.unwrap_or("waiting for first repaint"),

@@ -50,8 +50,10 @@ fn recovery_notice_names_the_host_session_attempt_and_countdown() {
             "work",
             None,
             Some((2, now + Duration::from_millis(1500))),
-            now
-        ),
+            now,
+            true,
+        )
+        .text(100, 12),
         format!("Reconnecting to box / work\nAttempt 2 \u{b7} next retry 2s\n{tail}")
     );
     assert_eq!(
@@ -60,9 +62,35 @@ fn recovery_notice_names_the_host_session_attempt_and_countdown() {
             "work",
             Some((3, now + Duration::from_secs(30))),
             None,
-            now
-        ),
+            now,
+            true,
+        )
+        .text(100, 12),
         format!("Reconnecting to box / work\nAttempt 3 \u{b7} connecting (30s left)\n{tail}")
+    );
+}
+
+#[test]
+fn recovery_notice_reserves_visible_rows_for_actions_and_discarded_input() {
+    let now = Instant::now();
+    let notice = |host, armed| recovery_notice(host, "work", None, None, now, armed);
+    assert_eq!(
+        notice("build", false).text(20, 3),
+        "Retry build / work\nClose to stop\nInput discarded"
+    );
+    assert_eq!(
+        notice("build", true).text(20, 3),
+        "Retry build / work\nCtrl+Shift+Q / close\nInput discarded"
+    );
+    // Wide characters use two cells. Newlines in a label cannot displace a hint.
+    assert_eq!(
+        notice("長\nlong-hostname-longer-than-the-window", true).text(20, 3),
+        "Retry 長 long-hostna\nCtrl+Shift+Q / close\nInput discarded"
+    );
+    assert_eq!(notice("build", true).text(20, 1), "Close | input lost");
+    assert_eq!(
+        notice("build", true).text(16, 2),
+        "Ctrl+Shift+Q\nInput discarded"
     );
 }
 

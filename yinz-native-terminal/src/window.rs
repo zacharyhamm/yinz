@@ -12,7 +12,8 @@ use crate::render::pacing::{Decision, Pacer};
 use crate::render::renderer::{Frame, Renderer};
 use crate::render::retained::RetainedScene;
 use crate::render::scene::{
-    notice_scene, BlinkPhase, CursorOptions, Margins, Notice, RowContext, RowScene, SceneInputs,
+    notice_scene, BlinkPhase, CursorOptions, Margins, Notice, RecoveryNotice, RowContext, RowScene,
+    SceneInputs,
 };
 use crate::render::scroll_animation::{ScrollAnimations, ScrollLayer, ScrollSettings};
 use crate::session::{self, Recorder, Sender};
@@ -105,6 +106,12 @@ impl Surfaces {
     }
 }
 
+enum ErrorScreen {
+    Startup,
+    ConnectionLost,
+    RecoveryStopped { presented_at: Option<Instant> },
+}
+
 struct App {
     endpoint: session::Endpoint,
     handshake: session::Handshake,
@@ -161,9 +168,8 @@ struct App {
     startup_error: Option<String>,
     /// The title shown with a startup failure, lost connection or stopped recovery.
     error_title: String,
-    /// Whether the error window explains a connection lost after attach, see
-    /// [`App::enter_connection_lost`]. A held key repeating into it does not close it.
-    connection_lost: bool,
+    /// Which Esc presses may dismiss the current error screen.
+    error_screen: ErrorScreen,
     /// Whether see-through pixels can reach the screen, see
     /// [`transparency_available`]. True until a window exists, so headless
     /// and test Apps draw the configured transparency.
@@ -200,8 +206,6 @@ struct App {
     write_timeout: Option<Duration>,
     /// Set when recovery ends the run, which the loop's handlers then exit.
     exit_requested: bool,
-    /// When a recovery's stop screen appeared; Esc there counts only after the arming period.
-    error_shown_at: Option<Instant>,
 }
 
 /// The wake a remote run's worker and signal handler post; connection ids never reach it.
@@ -1796,7 +1800,7 @@ impl App {
             show_errors: false,
             startup_error: None,
             error_title: STARTUP_FAILED_TITLE.to_owned(),
-            connection_lost: false,
+            error_screen: ErrorScreen::Startup,
             transparency_available: true,
             config_transparency: None,
             x11: false,
@@ -1811,7 +1815,6 @@ impl App {
             lost: RefCell::new(None),
             write_timeout: None,
             exit_requested: false,
-            error_shown_at: None,
         })
     }
 
@@ -2027,7 +2030,7 @@ impl App {
         log::error!("yinz terminal startup failed: {error:#}");
         self.startup_error = Some(startup_error_text(&error, self.paths.log_file()));
         self.error_title = STARTUP_FAILED_TITLE.to_owned();
-        self.connection_lost = false;
+        self.error_screen = ErrorScreen::Startup;
         self.error = Some(error);
         self.release_error_window_state();
         self.show_error_window();
@@ -2046,7 +2049,7 @@ impl App {
             self.paths.log_file(),
         ));
         self.error_title = format!("Yinz: lost connection to {host}");
-        self.connection_lost = true;
+        self.error_screen = ErrorScreen::ConnectionLost;
         self.error = Some(error);
         self.release_error_window_state();
         self.show_error_window();
@@ -3123,12 +3126,11 @@ impl App {
     }
 
     fn switch_overlay(&mut self, size: (u32, u32), origin: (i32, i32)) -> Option<RowScene> {
-        let recovering = self.recovery_overlay(Instant::now());
         let notice = if let Some(text) = self.startup_error.as_deref() {
             Notice::Startup(text)
-        } else if let Some(text) = recovering.as_deref() {
+        } else if let Some(recovery) = self.recovery_overlay(Instant::now()) {
             // A staged recovery attempt never reads as a switch.
-            Notice::Text(text)
+            Notice::Recovery(recovery)
         } else if let Some(connecting) = &self.connecting {
             Notice::Text(&connecting.notice)
         } else if let Some(text) = self.switch_notice.as_deref() {
@@ -3226,7 +3228,12 @@ impl App {
                 .context("present native terminal frame")?;
             let presented = Instant::now();
             self.pacer.drawn(presented);
-            if self.startup_error.is_none() {
+            // A tiny surface can swap successfully with no room to draw its notice.
+            // Only an actual notice arms its keys. The replacement frame has no notice.
+            if notice
+                .as_ref()
+                .is_none_or(|notice| !notice.rects.is_empty())
+            {
                 self.recovery_frame_presented(presented);
             }
             if trail_active || scrolling {
@@ -3271,14 +3278,29 @@ impl App {
         self.pacer.schedule();
     }
 
+    /// Close an established window, saving its current physical size for the next launch.
+    fn close_window(&mut self, size: Option<(u32, u32)>) -> Result<()> {
+        if self.recovery_blocks_input() {
+            self.cancel_recovery();
+        }
+        if let Some(size) = size {
+            let path = window_state_path(&self.paths);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .context("create native window state directory")
+                    .non_fatal();
+            }
+            let bytes = serde_json::to_vec(&size).context("encode native window size")?;
+            std::fs::write(path, bytes)
+                .context("remember native window size")
+                .non_fatal();
+        }
+        Ok(())
+    }
+
     fn event(&mut self, event: WindowEvent, exit: impl FnOnce()) -> Result<()> {
         if self.startup_error.is_some() {
             return self.startup_error_event(event, exit);
-        }
-        if self.recovery_blocks_input() && matches!(event, WindowEvent::CloseRequested) {
-            self.cancel_recovery();
-            exit();
-            return Ok(());
         }
         if self.connecting.is_some() {
             match &event {
@@ -3300,19 +3322,7 @@ impl App {
         let pane_ready = self.connection_geometry.received_frame && !self.recovery_blocks_input();
         match event {
             WindowEvent::CloseRequested => {
-                if let Some(surfaces) = &self.surfaces {
-                    let size = surfaces.window.inner_size();
-                    if let Some(parent) = window_state_path(&self.paths).parent() {
-                        std::fs::create_dir_all(parent)
-                            .context("create native window state directory")
-                            .non_fatal();
-                    }
-                    let bytes = serde_json::to_vec(&(size.width, size.height))
-                        .context("encode native window size")?;
-                    std::fs::write(window_state_path(&self.paths), bytes)
-                        .context("remember native window size")
-                        .non_fatal();
-                }
+                self.close_window(self.surfaces.as_ref().map(Surfaces::size))?;
                 exit();
             },
             WindowEvent::Resized(_) => {
@@ -3506,7 +3516,7 @@ impl App {
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed => {
-                self.startup_error_key(&event.logical_key, event.repeat, exit)
+                self.startup_error_key(&event.logical_key, event.repeat, Instant::now(), exit)
             },
             WindowEvent::Resized(_) => self.resize()?,
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -3520,12 +3530,16 @@ impl App {
 
     /// Error screens appearing mid-typing require a fresh Esc. A recovery's stop screen also
     /// ignores an early press so the diagnostic remains visible.
-    fn startup_error_key(&self, key: &Key, repeat: bool, exit: impl FnOnce()) {
-        let armed = self
-            .error_shown_at
-            .is_none_or(|shown| Instant::now() >= shown + recovery::RECOVERY_CANCEL_ARMING);
-        let held = repeat && (self.connection_lost || self.error_shown_at.is_some());
-        if *key == Key::Named(NamedKey::Escape) && armed && !held {
+    fn startup_error_key(&self, key: &Key, repeat: bool, now: Instant, exit: impl FnOnce()) {
+        let armed = match self.error_screen {
+            ErrorScreen::Startup => true,
+            ErrorScreen::ConnectionLost => !repeat,
+            ErrorScreen::RecoveryStopped { presented_at } => {
+                !repeat
+                    && presented_at.is_some_and(|at| now >= at + recovery::RECOVERY_CANCEL_ARMING)
+            },
+        };
+        if *key == Key::Named(NamedKey::Escape) && armed {
             exit();
         }
     }

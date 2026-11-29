@@ -242,7 +242,8 @@ fn interrupted_probe_classifies_ssh_diagnostics_without_the_session_label() {
     use yinz_runtime::consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION};
 
     let name = "host key verification failed";
-    let dir = tempfile::tempdir().unwrap();
+    // The canonical macOS TMPDIR can leave too little room for the client socket name.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let root = dir.path().canonicalize().unwrap();
     let endpoint = remote_sessions::Endpoint {
         session_name: name.into(),
