@@ -122,7 +122,7 @@ struct App {
     retained: RetainedScene,
     state: TerminalState,
     sender: Option<AttachedSender>,
-    messages: Option<Receiver<ServerToClientMsg>>,
+    messages: Option<Receiver<ReaderResult>>,
     connection_id: u64,
     next_connection_id: u64,
     pending_switch: Option<PendingSwitch>,
@@ -232,6 +232,8 @@ const STARTUP_FAILED_TITLE: &str = "Yinz: startup failed";
 const NO_DISPLAY: &str =
     "could not open a graphical display (DISPLAY/WAYLAND_DISPLAY); run from a \
      desktop session or use --headless";
+/// A decoded server message or a local failure to read one.
+type ReaderResult = Result<ServerToClientMsg>;
 type ReaderWake = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
 struct AttachedSender(Sender);
@@ -256,23 +258,21 @@ impl Drop for AttachedSender {
 
 fn read_session(
     mut reader: yinz_ipc::ipc::IpcReceiverWithContext<ServerToClientMsg>,
-    tx: mpsc::SyncSender<ServerToClientMsg>,
+    tx: mpsc::SyncSender<ReaderResult>,
     wake: impl Fn() -> bool,
 ) {
-    use yinz_ipc::ipc::{ExitReason, IpcRecv};
+    use yinz_ipc::ipc::IpcRecv;
     loop {
         let message = match reader.recv_native_server_msg(None) {
             IpcRecv::Msg(message, _) => message,
             IpcRecv::Idle => continue,
             IpcRecv::Eof => break,
             IpcRecv::Malformed => {
-                let _ = tx.send(ServerToClientMsg::Exit {
-                    exit_reason: ExitReason::Error("Malformed native attachment message".into()),
-                });
+                let _ = tx.send(Err(anyhow!("Malformed native attachment message")));
                 break;
             },
         };
-        if tx.send(message).is_err() || !wake() {
+        if tx.send(Ok(message)).is_err() || !wake() {
             return;
         }
     }
@@ -287,7 +287,7 @@ struct PendingSwitch {
     destination: String,
     opening: Option<Receiver<Result<(String, AttachedSender)>>>,
     sender: Option<AttachedSender>,
-    messages: Receiver<ServerToClientMsg>,
+    messages: Receiver<ReaderResult>,
     mouse_mode: bool,
     reload: bool,
     /// The recovery attempt this stages; `None` for a local session switch. Declared last, so
@@ -1725,20 +1725,19 @@ impl std::error::Error for Lost {}
 
 // Consume one message per wake, keeping recoverable diagnostics out of the
 // window's fatal-error path while preserving connection and explicit exit errors.
-fn receive_message(
-    messages: Option<&Receiver<ServerToClientMsg>>,
-) -> Result<Option<ServerToClientMsg>> {
-    match messages.map(|messages| messages.try_recv()) {
-        Some(Ok(ServerToClientMsg::LogError { lines })) => {
-            for line in lines {
-                log::error!("{line}");
-            }
-            Ok(None)
-        },
-        Some(Ok(message)) => Ok(Some(message)),
-        Some(Err(mpsc::TryRecvError::Disconnected)) => Err(Lost.into()),
-        _ => Ok(None),
+fn receive_message(messages: Option<&Receiver<ReaderResult>>) -> Result<Option<ServerToClientMsg>> {
+    let message = match messages.map(Receiver::try_recv) {
+        Some(Ok(result)) => result?,
+        Some(Err(mpsc::TryRecvError::Disconnected)) => return Err(Lost.into()),
+        _ => return Ok(None),
+    };
+    if let ServerToClientMsg::LogError { lines } = message {
+        for line in lines {
+            log::error!("{line}");
+        }
+        return Ok(None);
     }
+    Ok(Some(message))
 }
 
 impl App {

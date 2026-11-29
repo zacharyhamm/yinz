@@ -21,9 +21,9 @@ fn a_render_frame_is_applied_after_a_recoverable_error() {
 
     let (sender, messages) = mpsc::sync_channel(2);
     sender
-        .send(ServerToClientMsg::LogError {
+        .send(Ok(ServerToClientMsg::LogError {
             lines: vec!["recoverable server error".into()],
-        })
+        }))
         .unwrap();
     let mut frame = FrameBuilder::new(8, 2, 1);
     frame.push_row(
@@ -35,9 +35,9 @@ fn a_render_frame_is_applied_after_a_recoverable_error() {
         }],
     );
     sender
-        .send(ServerToClientMsg::RenderFrame {
+        .send(Ok(ServerToClientMsg::RenderFrame {
             frame: frame.finish(),
-        })
+        }))
         .unwrap();
 
     assert!(receive_message(Some(&messages)).unwrap().is_none());
@@ -54,12 +54,12 @@ fn a_render_frame_is_applied_after_a_recoverable_error() {
 fn recoverable_errors_allow_subsequent_messages() {
     let (sender, messages) = mpsc::channel();
     sender
-        .send(ServerToClientMsg::LogError {
+        .send(Ok(ServerToClientMsg::LogError {
             lines: vec!["plugin failed to load".into(), "layout rejected".into()],
-        })
+        }))
         .unwrap();
     sender
-        .send(ServerToClientMsg::SetMouseMode { enabled: true })
+        .send(Ok(ServerToClientMsg::SetMouseMode { enabled: true }))
         .unwrap();
     assert!(receive_message(Some(&messages)).unwrap().is_none());
     assert!(matches!(
@@ -73,9 +73,9 @@ fn recoverable_errors_allow_subsequent_messages() {
 fn explicit_error_exit_remains_fatal() {
     let (sender, messages) = mpsc::channel();
     sender
-        .send(ServerToClientMsg::Exit {
+        .send(Ok(ServerToClientMsg::Exit {
             exit_reason: ExitReason::Error("connection failed".into()),
-        })
+        }))
         .unwrap();
     let message = receive_message(Some(&messages)).unwrap().unwrap();
     let mut app = switch_app(Default::default());
@@ -101,9 +101,9 @@ fn disconnected_connection_remains_fatal() {
 fn normal_exit_is_forwarded_to_the_window() {
     let (sender, messages) = mpsc::channel();
     sender
-        .send(ServerToClientMsg::Exit {
+        .send(Ok(ServerToClientMsg::Exit {
             exit_reason: ExitReason::Normal,
-        })
+        }))
         .unwrap();
     assert!(matches!(
         receive_message(Some(&messages)).unwrap(),
@@ -158,7 +158,7 @@ fn stage_test_switch(
     id: u64,
     now: Instant,
     opened: Result<(String, AttachedSender)>,
-) -> mpsc::Sender<ServerToClientMsg> {
+) -> mpsc::Sender<ReaderResult> {
     let (opening_tx, opening) = mpsc::channel();
     opening_tx.send(opened).unwrap();
     let (tx, messages) = mpsc::channel();
@@ -217,7 +217,7 @@ fn begin_test_switch(
     now: Instant,
 ) -> (
     mpsc::Sender<Result<(String, AttachedSender)>>,
-    mpsc::Sender<ServerToClientMsg>,
+    mpsc::Sender<ReaderResult>,
 ) {
     let (opened, opening) = mpsc::channel();
     let (events, messages) = mpsc::channel();
@@ -358,7 +358,7 @@ fn native_switch_pending_escape_cancels_without_detaching_source() {
         .send(Ok(("destination".into(), destination)))
         .unwrap();
     app.receive_switch(1, now).unwrap();
-    events.send(destination_frame()).unwrap();
+    events.send(Ok(destination_frame())).unwrap();
 
     let modified = keyboard::Press::new(Key::Named(NamedKey::Escape), ModifiersState::SHIFT);
     app.key_pressed(&modified, false).unwrap();
@@ -382,7 +382,7 @@ fn native_switch_pending_escape_cancels_without_detaching_source() {
     app.receive_switch(1, now).unwrap();
     assert!(app.pending_switch.is_none());
     assert!(app.switch_notice.is_none());
-    assert!(events.send(destination_frame()).is_err());
+    assert!(events.send(Ok(destination_frame())).is_err());
     assert!(matches!(
         destination_peer.recv_client_msg().msg(),
         Some((ClientToServerMsg::ClientExited, _))
@@ -443,7 +443,7 @@ fn native_switch_pending_escape_discards_late_open_and_allows_retry() {
     let (late, mut late_peer) = switch_peer();
     let rejected = old_opened.send(Ok(("canceled".into(), late))).unwrap_err();
     drop(rejected);
-    assert!(old_events.send(destination_frame()).is_err());
+    assert!(old_events.send(Ok(destination_frame())).is_err());
     assert!(matches!(
         late_peer.recv_client_msg().msg(),
         Some((ClientToServerMsg::ClientExited, _))
@@ -454,7 +454,7 @@ fn native_switch_pending_escape_discards_late_open_and_allows_retry() {
     opened.send(Ok(("retry".into(), retry))).unwrap();
     app.receive_switch(1, now + FIRST_FRAME_TIMEOUT).unwrap();
     app.receive_switch(2, now).unwrap();
-    events.send(destination_frame()).unwrap();
+    events.send(Ok(destination_frame())).unwrap();
     app.receive_switch(1, now).unwrap();
     assert_eq!(app.connection_id, 0);
     app.receive_switch(2, now).unwrap();
@@ -597,7 +597,7 @@ fn native_switch_refusal_retains_source_and_supports_retry() {
     let (destination, mut destination_peer) = switch_peer();
     let events = stage_test_switch(&mut app, 2, now, Ok(("destination".into(), destination)));
     app.receive_switch(2, now).unwrap();
-    events.send(destination_frame()).unwrap();
+    events.send(Ok(destination_frame())).unwrap();
     app.receive_switch(2, now).unwrap();
     assert_eq!(app.connection_id, 2);
     assert_eq!(app.args.session_name.as_deref(), Some("destination"));
@@ -633,9 +633,9 @@ fn native_switch_target_failure_keeps_source_until_retry() {
     let (destination, mut destination_peer) = switch_peer();
     let events = stage_test_switch(&mut app, 1, now, Ok(("destination".into(), destination)));
     app.receive_switch(1, now).unwrap();
-    events.send(ServerToClientMsg::Exit {
+    events.send(Ok(ServerToClientMsg::Exit {
         exit_reason: ExitReason::Error("failed to load native session configuration and layout: /fixture/selected.kdl: not a regular file".into()),
-    }).unwrap();
+    })).unwrap();
     app.receive_switch(1, now).unwrap();
     assert!(app
         .switch_notice
@@ -679,7 +679,7 @@ fn native_switch_pending_cleanup_and_stale_events() {
     app.receive_switch(1, now).unwrap();
     app.receive_switch(1, now + FIRST_FRAME_TIMEOUT).unwrap();
     assert!(app.switch_notice.as_deref().unwrap().contains("timed out"));
-    assert!(stale.send(destination_frame()).is_err());
+    assert!(stale.send(Ok(destination_frame())).is_err());
     assert!(matches!(
         pending_peer.recv_client_msg().msg(),
         Some((ClientToServerMsg::ClientExited, _))
@@ -690,7 +690,7 @@ fn native_switch_pending_cleanup_and_stale_events() {
     let (pending, mut pending_peer) = switch_peer();
     let events = stage_test_switch(&mut app, 2, now, Ok(("destination".into(), pending)));
     app.receive_switch(2, now).unwrap();
-    events.send(destination_frame()).unwrap();
+    events.send(Ok(destination_frame())).unwrap();
     app.receive_switch(1, now).unwrap();
     assert_eq!(app.connection_id, 0);
     assert!(app.pending_switch.is_some());
@@ -3179,14 +3179,14 @@ fn native_startup_switch_uses_measured_geometry() {
 fn native_opening_layout_error_is_fatal() {
     use yinz_ipc::ipc::ExitReason;
     let (tx, rx) = mpsc::channel();
-    tx.send(ServerToClientMsg::LogError {
+    tx.send(Ok(ServerToClientMsg::LogError {
         lines: vec!["recoverable layout failure".into()],
-    })
+    }))
     .unwrap();
     assert!(receive_message(Some(&rx)).unwrap().is_none());
-    tx.send(ServerToClientMsg::Exit {
+    tx.send(Ok(ServerToClientMsg::Exit {
         exit_reason: ExitReason::Normal,
-    })
+    }))
     .unwrap();
     assert!(matches!(
         receive_message(Some(&rx)).unwrap(),
@@ -3194,11 +3194,11 @@ fn native_opening_layout_error_is_fatal() {
             exit_reason: ExitReason::Normal
         })
     ));
-    tx.send(ServerToClientMsg::Exit {
+    tx.send(Ok(ServerToClientMsg::Exit {
         exit_reason: ExitReason::Error(
             "Initial layout failed at 120 columns by 40 rows: Not enough room for panes".into(),
         ),
-    })
+    }))
     .unwrap();
     let mut app = switch_app(Default::default());
     let (sender, _peer) = switch_peer();
@@ -4430,7 +4430,7 @@ fn render_negotiation_staged_host_query_replies_on_destination_before_promotion(
     let events = stage_test_switch(&mut app, 1, now, Ok(("destination".into(), target)));
     app.pending_switch.as_mut().unwrap().handshake = Default::default();
     app.receive_switch(1, now).unwrap();
-    events.send(advertisement(Some(1))).unwrap();
+    events.send(Ok(advertisement(Some(1)))).unwrap();
     app.receive_switch(1, now).unwrap();
     let Some((ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer)), _)) =
         target_peer.recv_client_msg().msg()
@@ -4441,11 +4441,11 @@ fn render_negotiation_staged_host_query_replies_on_destination_before_promotion(
     let expected = format!("\x1b[6;{};{}t", cell.height, cell.width).into_bytes();
     for token in [17, 18] {
         events
-            .send(ServerToClientMsg::ForwardQueryToHost {
+            .send(Ok(ServerToClientMsg::ForwardQueryToHost {
                 token,
                 query_bytes: b"\x1b[16t".to_vec(),
                 resolve_async: false,
-            })
+            }))
             .unwrap();
         app.receive_switch(1, now).unwrap();
         assert!(matches!(target_peer.recv_client_msg().msg(), Some((
@@ -4453,9 +4453,9 @@ fn render_negotiation_staged_host_query_replies_on_destination_before_promotion(
         )) if received == token && reply_bytes == expected));
         if token == 17 {
             events
-                .send(ServerToClientMsg::NativeRenderResult(
+                .send(Ok(ServerToClientMsg::NativeRenderResult(
                     caps::Decision::Selected(offer.select(None).unwrap()),
-                ))
+                )))
                 .unwrap();
             app.receive_switch(1, now).unwrap();
         }
@@ -4465,7 +4465,7 @@ fn render_negotiation_staged_host_query_replies_on_destination_before_promotion(
     assert!(
         matches!(source_peer.recv_client_msg().msg(), Some((ClientToServerMsg::Text(text), _)) if text == "source input")
     );
-    events.send(destination_frame()).unwrap();
+    events.send(Ok(destination_frame())).unwrap();
     app.receive_switch(1, now).unwrap();
     assert_eq!(app.connection_id, 1);
 }
@@ -4482,7 +4482,7 @@ fn render_negotiation_staged_refusal_preserves_source_mouse_input() {
         let events = stage_test_switch(&mut app, 1, now, Ok(("destination".into(), target)));
         app.pending_switch.as_mut().unwrap().handshake = Default::default();
         app.receive_switch(1, now).unwrap();
-        events.send(advertisement(Some(revision))).unwrap();
+        events.send(Ok(advertisement(Some(revision)))).unwrap();
         app.receive_switch(1, now).unwrap();
         if revision == 1 {
             assert!(matches!(
@@ -4493,13 +4493,13 @@ fn render_negotiation_staged_refusal_preserves_source_mouse_input() {
                 ))
             ));
             events
-                .send(ServerToClientMsg::SetMouseMode { enabled: false })
+                .send(Ok(ServerToClientMsg::SetMouseMode { enabled: false }))
                 .unwrap();
             app.receive_switch(1, now).unwrap();
             events
-                .send(ServerToClientMsg::NativeRenderResult(
+                .send(Ok(ServerToClientMsg::NativeRenderResult(
                     caps::Decision::Rejected("no common frame version".into()),
-                ))
+                )))
                 .unwrap();
             app.receive_switch(1, now).unwrap();
         }
@@ -4544,7 +4544,7 @@ fn native_refusal_prefix_window() {
     app.pending_switch.as_mut().unwrap().handshake = Default::default();
     let reason = "native frame of 67125248 bytes charged 67125248 bytes exceeds the send queue limit of 67108864 bytes";
     app.receive_switch(7, now).unwrap();
-    messages.send(advertisement(Some(1))).unwrap();
+    messages.send(Ok(advertisement(Some(1)))).unwrap();
     app.receive_switch(7, now).unwrap();
     let Some((ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer)), _)) =
         peer.recv_client_msg().msg()
@@ -4553,21 +4553,21 @@ fn native_refusal_prefix_window() {
     };
     for enabled in [true, false] {
         messages
-            .send(ServerToClientMsg::SetMouseMode { enabled })
+            .send(Ok(ServerToClientMsg::SetMouseMode { enabled }))
             .unwrap();
         app.receive_switch(7, now).unwrap();
         assert!(app.mouse_mode);
     }
     messages
-        .send(ServerToClientMsg::NativeRenderResult(
+        .send(Ok(ServerToClientMsg::NativeRenderResult(
             caps::Decision::Selected(offer.select(None).unwrap()),
-        ))
+        )))
         .unwrap();
-    messages.send(destination_frame()).unwrap();
+    messages.send(Ok(destination_frame())).unwrap();
     messages
-        .send(ServerToClientMsg::Exit {
+        .send(Ok(ServerToClientMsg::Exit {
             exit_reason: ExitReason::Error(reason.into()),
-        })
+        }))
         .unwrap();
     app.receive_switch(7, now).unwrap();
     app.receive_switch(7, now).unwrap();
@@ -7647,7 +7647,7 @@ fn connection_lost_app(
 ) -> (
     App,
     yinz_ipc::ipc::IpcReceiverWithContext<ClientToServerMsg>,
-    mpsc::SyncSender<ServerToClientMsg>,
+    mpsc::SyncSender<ReaderResult>,
 ) {
     let mut app = switch_app(CliArgs::default());
     app.show_errors = show_errors;
@@ -7663,7 +7663,7 @@ fn connection_lost_app(
 
 /// The reader's error once its queue closed.
 #[cfg(unix)]
-fn closed_reader(app: &App, tx: mpsc::SyncSender<ServerToClientMsg>) -> anyhow::Error {
+fn closed_reader(app: &App, tx: mpsc::SyncSender<ReaderResult>) -> anyhow::Error {
     drop(tx);
     receive_message(app.messages.as_ref()).unwrap_err()
 }
@@ -8463,6 +8463,37 @@ fn remote_recovery_adopts_a_replacement_after_its_full_first_repaint() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn remote_recovery_retries_a_staged_reader_failure() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    use std::io::Write;
+    const TEST: &str = "window::tests::remote_recovery_retries_a_staged_reader_failure";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    window.lose();
+    let (replacement, prepared) = Fixture::start(TEST, Mode::Relay);
+    replacements.push(Ok(prepared));
+    window.tick(Instant::now());
+    let mut peer = replacement.accept_peer();
+    // A complete, empty IPC envelope has no server message to decode.
+    peer.write_all(&0u32.to_le_bytes()).unwrap();
+    window.pump("the reader to reject the envelope", |app| {
+        app.pending_switch.is_none()
+    });
+    assert!(!window.app.exit_requested && window.app.error.is_none());
+    assert!(replacement.reaped() && !replacement.socket().exists());
+    let recovery = window.app.recovery.as_ref().unwrap();
+    let retry = recovery.reconnecting.as_ref().unwrap().next_retry.unwrap();
+    window.tick(retry);
+    assert!(window.app.pending_switch.is_some());
+    assert_eq!(window.app.recovery.as_ref().unwrap().attempt_number, 2);
+    window.finish();
+}
+
 /// The session can detach this client before or after the replacement's first frame.
 #[cfg(unix)]
 #[test]
@@ -8588,11 +8619,11 @@ fn remote_recovery_ignores_stale_traffic_and_superseded_attempts() {
     let mut window = RemoteWindow::attach(TEST, true, &replacements);
     // Traffic still queued from the old connection when a write fails.
     let (queued, messages) = mpsc::sync_channel(4);
-    queued.send(destination_frame()).unwrap();
+    queued.send(Ok(destination_frame())).unwrap();
     queued
-        .send(ServerToClientMsg::Exit {
+        .send(Ok(ServerToClientMsg::Exit {
             exit_reason: ExitReason::Normal,
-        })
+        }))
         .unwrap();
     let old = window.app.connection_id;
     window.app.messages = Some(messages);
@@ -8611,7 +8642,7 @@ fn remote_recovery_ignores_stale_traffic_and_superseded_attempts() {
         deliver_wake(&mut window.app, old);
     }
     assert!(
-        queued.send(destination_frame()).is_err(),
+        queued.send(Ok(destination_frame())).is_err(),
         "the old channel is gone"
     );
     assert!(!window.app.exit_requested && window.app.recovering());
