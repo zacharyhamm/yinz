@@ -2,7 +2,10 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        LazyLock,
+    },
 };
 
 const MARKER: &str = "YINZ_REMOTE_ERROR ";
@@ -109,7 +112,17 @@ pub fn host_key_diagnostic(stderr: &str) -> bool {
 }
 
 fn host_key_line(line: &str) -> bool {
+    // LogVerbose prepends file:function():line and can include the executable and process ID.
+    static LOG_LOCATION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"^[A-Za-z0-9_.-]+\.c:[A-Za-z0-9_]+\(\):[0-9]+(?: \((?:bin=.+?, )?pid=[0-9]+\))?: ",
+        )
+        .expect("valid OpenSSH log location pattern")
+    });
     let line = line.trim();
+    let line = LOG_LOCATION
+        .find(line)
+        .map_or(line, |prefix| &line[prefix.end()..]);
     line.trim_end_matches('.')
         .eq_ignore_ascii_case("Host key verification failed")
         || line

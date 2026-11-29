@@ -783,13 +783,15 @@ fn recovery_status_uses_current_terminal_geometry_and_permanent_failures_do_not_
     let output = String::from_utf8(narrow.stdout_bytes()).unwrap();
     assert!(output.contains("host / work"));
     assert!(output.contains("Ctrl-C to cancel"));
-    recovery.control.state.lock().unwrap().failure = Some("Host key verification failed".into());
+    let diagnostic =
+        "sshconnect2.c:verify_host_key_callback():104 (bin=/usr/bin/ssh, pid=3395006): Host key verification failed.";
+    recovery.control.state.lock().unwrap().failure = Some(diagnostic.into());
     recovery.control.reader_drained(0);
     let error = recovery
         .poll(&os, &crate::test_support::test_paths(), "renamed", now)
         .err()
         .unwrap();
-    assert!(error.to_string().contains("Host key verification failed"));
+    assert!(error.to_string().contains(diagnostic));
     assert!(recovery.attempt.is_none());
 }
 

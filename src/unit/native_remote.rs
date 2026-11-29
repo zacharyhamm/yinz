@@ -327,6 +327,12 @@ exec /bin/cat "$STUB/endpoint"
             FailureKind::Permanent,
             true,
         ),
+        (
+            "No ED25519 host key is known for box and you have requested strict checking.\n\
+             sshconnect2.c:verify_host_key_callback():104 (bin=/usr/bin/ssh, pid=3395006): Host key verification failed.",
+            FailureKind::Permanent,
+            true,
+        ),
     ] {
         std::fs::write(root.join("stderr"), stderr).unwrap();
         let error = reattach(

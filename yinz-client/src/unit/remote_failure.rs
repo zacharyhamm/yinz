@@ -35,6 +35,27 @@ fn only_confirmed_ssh_failures_are_permanent() {
 }
 
 #[test]
+fn logverbose_matches_the_host_key_diagnostic_after_its_location() {
+    for prefix in [
+        "",
+        "sshconnect2.c:verify_host_key_callback():104: ",
+        "sshconnect2.c:verify_host_key_callback():104 (pid=3395006): ",
+        "sshconnect2.c:verify_host_key_callback():104 (bin=/usr/bin/ssh, pid=3395006): ",
+    ] {
+        for (message, permanent) in [
+            ("Host key verification failed.", true),
+            ("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @", true),
+            ("Connection to port -2 forwarding to /tmp/Host key verification failed. port -2 requested.", false),
+            ("forwarding to /tmp/WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!", false),
+        ] {
+            let line = format!("{prefix}{message}");
+            assert_eq!(host_key_diagnostic(&line), permanent, "{line}");
+            assert_eq!(permanent_diagnostic(&line), permanent, "{line}");
+        }
+    }
+}
+
+#[test]
 fn cancellation_wins_over_permanent_diagnostics_and_unknown_diagnostics_are_retained() {
     let stop = AtomicBool::new(true);
     let failure =
