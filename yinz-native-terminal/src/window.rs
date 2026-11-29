@@ -367,28 +367,12 @@ impl PendingSwitch {
             .map(|_| yinz_client::remote_recovery::WRITE_TIMEOUT)
     }
 
-    fn check_deadline(&self, now: Instant) -> Result<()> {
-        if now < self.deadline {
-            return Ok(());
-        }
-        match &self.attempt {
-            Some(attempt) => Err(App::attempt_timeout(self, attempt)),
-            None => Err(anyhow!(
-                "timed out waiting for destination: {}",
-                self.handshake
-                    .timeout(&session::Endpoint::Local, &self.destination)
-            )),
-        }
-    }
-
     fn poll(
         &mut self,
-        now: Instant,
         size: Size,
         cell: crate::text::font::CellMetrics,
         paints: &Paints,
     ) -> Result<StagedUpdate> {
-        self.check_deadline(now)?;
         if let Some(opening) = &self.opening {
             match opening.try_recv() {
                 // Read on in the same call: a wake handled before the connection opened read
@@ -3035,6 +3019,9 @@ impl App {
         else {
             return Ok(());
         };
+        if self.expire_pending(now) {
+            return Ok(());
+        }
         let geometry = match self.live_geometry()? {
             // A recovery reports the geometry last measured when no surface can be measured,
             // so the session always learns the window's grid and cell size.
@@ -3048,7 +3035,7 @@ impl App {
             .as_mut()
             .context("poll pending native switch")?;
         let was_opening = pending.opening.is_some();
-        let first = match pending.poll(now, size, cell, &self.paints) {
+        let first = match pending.poll(size, cell, &self.paints) {
             Ok(StagedUpdate::Frame(first)) => *first,
             Ok(StagedUpdate::Renamed(name)) => {
                 pending.destination.clone_from(&name);

@@ -440,11 +440,7 @@ impl App {
     pub(crate) fn recovery_tick(&mut self, now: Instant, wall: SystemTime) {
         self.take_write_loss(now);
         self.sample_suspend(now, wall);
-        if let Some(pending) = &self.pending_switch
-            && let Err(error) = pending.check_deadline(now)
-        {
-            self.pending_failed(error, now);
-        }
+        self.expire_pending(now);
         let Some(recovery) = &mut self.recovery else {
             return;
         };
@@ -488,8 +484,30 @@ impl App {
         self.pacer.schedule();
     }
 
-    /// Every way a staged switch fails ends here: a local switch shows its notice as before; a
-    /// recovery attempt releases its forward and is retried or stops.
+    /// Release an expired destination. A local recovery deadline always schedules a retry,
+    /// even when its session label happens to contain an SSH diagnostic.
+    pub(super) fn expire_pending(&mut self, now: Instant) -> bool {
+        let Some(pending) = self.pending_switch.take_if(|p| now >= p.deadline) else {
+            return false;
+        };
+        if let Some(attempt) = &pending.attempt {
+            let number = attempt.number;
+            let diagnostic = Self::attempt_timeout(&pending, attempt);
+            drop(pending);
+            self.retry_attempt(number, &diagnostic, now);
+        } else {
+            let error = anyhow!(
+                "timed out waiting for destination: {}",
+                pending
+                    .handshake
+                    .timeout(&session::Endpoint::Local, &pending.destination)
+            );
+            self.show_switch_notice(&pending.destination, &error);
+        }
+        true
+    }
+
+    /// Handle an error opening, negotiating or confirming the staged attachment.
     pub(super) fn pending_failed(&mut self, error: anyhow::Error, now: Instant) {
         let Some(pending) = self.pending_switch.take() else {
             return;
@@ -511,10 +529,11 @@ impl App {
             self.stop_recovery(failure.diagnostic);
             return;
         }
-        log::warn!(
-            "Remote attachment attempt {number} failed: {}",
-            failure.diagnostic
-        );
+        self.retry_attempt(number, &failure.diagnostic, now);
+    }
+
+    fn retry_attempt(&mut self, number: usize, diagnostic: &str, now: Instant) {
+        log::warn!("Remote attachment attempt {number} failed: {diagnostic}");
         if let Some(recovery) = &mut self.recovery {
             recovery.schedule(now);
         }
@@ -522,7 +541,7 @@ impl App {
     }
 
     /// The deadline message of a recovery attempt, naming the attempt deadline and its phase.
-    pub(super) fn attempt_timeout(pending: &PendingSwitch, attempt: &Attempt) -> anyhow::Error {
+    pub(super) fn attempt_timeout(pending: &PendingSwitch, attempt: &Attempt) -> String {
         let phase = if pending.opening.is_some() {
             "preparing its forward"
         } else {
@@ -532,7 +551,7 @@ impl App {
                 session::Handshake::Selected(..) => "waiting for the first repaint",
             }
         };
-        anyhow!(
+        format!(
             "reconnect attempt {} to {} / {} timed out after {}s while {phase}",
             attempt.number,
             attempt.host,

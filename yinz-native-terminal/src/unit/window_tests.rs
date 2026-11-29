@@ -8652,27 +8652,31 @@ fn remote_recovery_ignores_stale_traffic_and_superseded_attempts() {
     replacements.push(Ok(prepared));
     let now = Instant::now();
     window.tick(now);
-    let _peer = superseded.accept_peer();
-    let (id, deadline) = {
-        let pending = window.app.pending_switch.as_ref().unwrap();
-        (pending.id, pending.deadline)
-    };
-    window.pump("the attempt to open", |app| {
+    let mut peer = RemotePeer::new(superseded.accept_peer());
+    peer.opened(&window.app.paints);
+    peer.send(advertisement(Some(
+        yinz_types::render_negotiation::REVISION,
+    )));
+    window.pump("the replacement's offer", |app| {
         app.pending_switch
             .as_ref()
-            .is_some_and(|pending| pending.opening.is_none())
+            .is_some_and(|pending| matches!(pending.handshake, session::Handshake::Offered(..)))
     });
-    let error = window
-        .app
-        .pending_switch
-        .as_ref()
-        .unwrap()
-        .check_deadline(deadline)
-        .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "reconnect attempt 1 to host / work timed out after 30s while waiting for the session to answer"
-    );
+    peer.select();
+    // The name in a timeout message can look exactly like an SSH denial.
+    let name = "administratively prohibited";
+    peer.send(ServerToClientMsg::RenamedSession { name: name.into() });
+    window.pump("the replacement's rename", |app| {
+        app.args.session_name.as_deref() == Some(name)
+    });
+    let (id, deadline) = {
+        let pending = window.app.pending_switch.as_ref().unwrap();
+        assert_eq!(
+            App::attempt_timeout(pending, pending.attempt.as_ref().unwrap()),
+            "reconnect attempt 1 to host / administratively prohibited timed out after 30s while waiting for the first repaint"
+        );
+        (pending.id, pending.deadline)
+    };
     window.tick(deadline);
     assert!(window.app.pending_switch.is_none());
     assert!(window.app.switch_notice.is_none());
@@ -8692,6 +8696,14 @@ fn remote_recovery_ignores_stale_traffic_and_superseded_attempts() {
     let retry = reconnecting.next_retry.unwrap();
     assert!(retry >= deadline + Duration::from_millis(800));
     assert!(retry <= deadline + Duration::from_millis(1200));
+    window.tick(retry);
+    window.pump("the second attempt to finish", |app| {
+        app.pending_switch.is_none()
+    });
+    assert_eq!(
+        replacements.names.lock().unwrap().as_slice(),
+        ["work", name]
+    );
     window.finish();
 }
 
