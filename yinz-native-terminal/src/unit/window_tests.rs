@@ -7415,6 +7415,40 @@ fn indexed_graphical_startup_reports_close_refusal_and_capture_expiry() {
 }
 
 #[test]
+fn indexed_graphical_startup_cannot_promote_a_switch_after_capture_deadline() {
+    for expired in [false, true] {
+        let (_directory, mut app) = startup_error_app(false);
+        app.args.session_name = Some("selected".into());
+        app.indexed_startup = app.args.session_name.clone();
+        app.args.duration_secs = Some(1);
+        let deadline = app.capture_deadline().unwrap();
+        let before = deadline - Duration::from_nanos(1);
+        let (sender, _peer) = switch_peer();
+        let events = stage_test_switch(&mut app, 1, before, Ok(("destination".into(), sender)));
+        app.receive_switch(1, before).unwrap();
+        events.send(Ok(destination_frame())).unwrap();
+
+        let result = app.receive_switch(1, if expired { deadline } else { before });
+        if expired {
+            let mut exited = false;
+            app.fail_with(result.unwrap_err(), || exited = true);
+            assert!(exited);
+            assert!(!app.connection_geometry.received_frame);
+            assert_eq!(app.args.session_name.as_deref(), Some("selected"));
+            let error = format!("{:#}", app.error.unwrap());
+            for expected in ["selected", "yinz list-sessions", "Capture duration elapsed"] {
+                assert!(error.contains(expected), "{error}");
+            }
+        } else {
+            result.unwrap();
+            assert!(app.connection_geometry.received_frame);
+            assert_eq!(app.args.session_name.as_deref(), Some("destination"));
+            assert!(app.indexed_startup.is_none());
+        }
+    }
+}
+
+#[test]
 fn indexed_graphical_startup_dispatches_first_frame_only_before_capture_deadline() {
     use std::cell::Cell;
 

@@ -3077,6 +3077,10 @@ impl App {
         else {
             return Ok(());
         };
+        // A switch can deliver the window's first repaint before the timer is checked.
+        if self.indexed_startup.is_some() {
+            self.duration_elapsed(now)?;
+        }
         if self.expire_pending(now) {
             return Ok(());
         }
