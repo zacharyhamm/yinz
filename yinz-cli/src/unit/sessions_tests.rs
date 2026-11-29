@@ -64,6 +64,19 @@ fn ansi_index_diagnostic_escapes_control_characters_and_literal_escape_syntax() 
         ("\x1b\r\t", r#"0: "\u{1b}\r\t" (current)"#),
         (r#""dev""#, r#"0: "\"dev\"" (current)"#),
     ] {
-        assert_eq!(indexed_session_line(0, name, " (current)"), expected);
+        assert_eq!(indexed_session_line(0, name, true), expected);
     }
+}
+
+#[test]
+fn ansi_index_diagnostic_distinguishes_literal_current_suffix() {
+    assert_eq!(indexed_session_line(0, "dev", true), "0: dev (current)");
+    assert_eq!(
+        indexed_session_line(1, "dev (current)", false),
+        r#"1: "dev (current)""#
+    );
+    assert_eq!(
+        indexed_session_line(1, "dev (current)", true),
+        r#"1: "dev (current)" (current)"#
+    );
 }

@@ -3822,7 +3822,8 @@ impl App {
                 return;
             }
         }
-        if self.show_errors && (indexed_startup.is_some() || !self.connection_geometry.received_frame)
+        if self.show_errors
+            && (indexed_startup.is_some() || !self.connection_geometry.received_frame)
         {
             self.enter_startup_error(error);
         } else {
@@ -3908,8 +3909,14 @@ impl App {
         Ok(duration_elapsed)
     }
 
-    fn receive_active_message(&mut self, exit: impl Fn() + Copy) {
+    fn receive_active_message(&mut self, now: Instant, exit: impl Fn() + Copy) {
         let result = match receive_message(self.messages.as_ref()) {
+            // A queued frame can be dispatched before about_to_wait checks the deadline.
+            Ok(Some(ServerToClientMsg::RenderFrame { .. }))
+                if self.indexed_startup.is_some() && self.finish_capture_if_due(now, exit) =>
+            {
+                return;
+            },
             Ok(Some(message)) => self.handle_message(message, exit),
             Err(error) => Err(error),
             Ok(None) => return,
@@ -3978,7 +3985,7 @@ impl ApplicationHandler<u64> for App {
             // The reader posts one wake for each bounded-queue message. Handle one
             // per event so continuous output cannot grow a backlog of stale wakes
             // while an unbounded drain loop keeps the window from drawing.
-            self.receive_active_message(|| event_loop.exit());
+            self.receive_active_message(Instant::now(), || event_loop.exit());
         }
         self.take_write_loss(Instant::now());
         if self.exit_requested {

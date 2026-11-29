@@ -14,7 +14,8 @@ Commands:
   options              Change the behaviour of yinz
   setup                Setup yinz and check its configuration
   action               Send actions to a specific session [alias: ac]
-  list-sessions        List active sessions [alias: ls]
+  list-sessions        List sessions with responding sessions first, oldest socket modification time
+                       first [alias: ls]
   list-aliases         List existing plugin aliases [alias: la]
   attach               Attach to a session [alias: a]
   watch                Watch a session (read-only) [alias: w]

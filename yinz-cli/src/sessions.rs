@@ -163,19 +163,20 @@ fn listing_lines<'a>(
 }
 pub fn print_sessions_with_index(sessions: Vec<SessionName>, current: Option<&SessionName>) {
     for (i, session) in sessions.iter().enumerate() {
-        let suffix = if current == Some(session) {
-            " (current)"
-        } else {
-            ""
-        };
-        println!("{}", indexed_session_line(i, session.as_str(), suffix));
+        println!(
+            "{}",
+            indexed_session_line(i, session.as_str(), current == Some(session))
+        );
     }
 }
 
-fn indexed_session_line(index: usize, name: &str, suffix: &str) -> String {
-    if name
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}'))
+fn indexed_session_line(index: usize, name: &str, current: bool) -> String {
+    const CURRENT_SUFFIX: &str = " (current)";
+    let suffix = if current { CURRENT_SUFFIX } else { "" };
+    if name.ends_with(CURRENT_SUFFIX)
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}'))
     {
         format!("{index}: {name:?}{suffix}")
     } else {

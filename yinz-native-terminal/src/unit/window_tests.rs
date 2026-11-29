@@ -7358,7 +7358,7 @@ fn indexed_graphical_startup_installs_context_for_normal_exit() {
                 Ok(app.connection_id)
             );
             let exited = Cell::new(false);
-            app.receive_active_message(|| exited.set(true));
+            app.receive_active_message(Instant::now(), || exited.set(true));
             assert_eq!(exited.get(), !show_errors);
             assert_eq!(app.startup_error.is_some(), show_errors);
             let error = format!("{:#}", app.error.as_ref().unwrap());
@@ -7396,7 +7396,7 @@ fn indexed_graphical_startup_reports_close_refusal_and_capture_expiry() {
                     name: "renamed".into(),
                 }))
                 .unwrap();
-                app.receive_active_message(|| panic!("rename ended startup"));
+                app.receive_active_message(Instant::now(), || panic!("rename ended startup"));
                 assert_eq!(app.args.session_name.as_deref(), Some("renamed"));
                 send.send(Ok(ServerToClientMsg::Exit {
                     exit_reason: ExitReason::Error(cause.into()),
@@ -7404,7 +7404,7 @@ fn indexed_graphical_startup_reports_close_refusal_and_capture_expiry() {
                 .unwrap();
             }
             drop(send);
-            app.receive_active_message(|| exited.set(true));
+            app.receive_active_message(Instant::now(), || exited.set(true));
         }
         assert!(exited.get());
         let error = format!("{:#}", app.error.as_ref().unwrap());
@@ -7415,38 +7415,60 @@ fn indexed_graphical_startup_reports_close_refusal_and_capture_expiry() {
 }
 
 #[test]
-fn indexed_graphical_startup_releases_context_after_first_repaint() {
-    let (_directory, mut app) = startup_error_app(false);
-    let (sender, _peer) = switch_peer();
-    app.sender = Some(sender);
-    app.indexed_startup = app.args.session_name.clone();
-    app.handshake = session::Handshake::Selected(
-        yinz_types::render_negotiation::Offer::reader(None)
-            .select(None)
-            .unwrap(),
-        None,
-    );
-    let mut frame = yinz_types::structured_render::FrameBuilder::new(18, 2, 1);
-    frame.set_full_repaint(true);
-    app.handle_message(
-        ServerToClientMsg::RenderFrame {
+fn indexed_graphical_startup_dispatches_first_frame_only_before_capture_deadline() {
+    use std::cell::Cell;
+
+    for expired in [false, true] {
+        let (_directory, mut app) = startup_error_app(false);
+        let (sender, _peer) = switch_peer();
+        app.sender = Some(sender);
+        app.args.session_name = Some("selected".into());
+        app.args.duration_secs = Some(1);
+        app.indexed_startup = app.args.session_name.clone();
+        assert!(matches!(app.recorder, Recorder::Disabled));
+        app.handshake = session::Handshake::Selected(
+            yinz_types::render_negotiation::Offer::reader(None)
+                .select(None)
+                .unwrap(),
+            None,
+        );
+        let mut frame = yinz_types::structured_render::FrameBuilder::new(18, 2, 1);
+        frame.set_full_repaint(true);
+        let (send, messages) = mpsc::channel();
+        app.messages = Some(messages);
+        send.send(Ok(ServerToClientMsg::RenderFrame {
             frame: frame.finish(),
-        },
-        || panic!("unexpected exit"),
-    )
-    .unwrap();
-    assert!(app.connection_geometry.received_frame);
-    assert!(app.indexed_startup.is_none());
-    let mut exited = false;
-    app.handle_message(
-        ServerToClientMsg::Exit {
-            exit_reason: ExitReason::Normal,
-        },
-        || exited = true,
-    )
-    .unwrap();
-    assert!(exited);
-    assert!(app.error.is_none());
+        }))
+        .unwrap();
+
+        // Dispatch the wake directly, before the event loop has checked its timers.
+        let deadline = app.capture_deadline().unwrap();
+        let now = if expired {
+            deadline
+        } else {
+            deadline - Duration::from_nanos(1)
+        };
+        let exited = Cell::new(false);
+        app.receive_active_message(now, || exited.set(true));
+        assert_eq!(exited.get(), expired);
+        assert_eq!(app.connection_geometry.received_frame, !expired);
+        assert!(app.indexed_startup.is_none());
+
+        if expired {
+            let error = format!("{:#}", app.error.as_ref().unwrap());
+            for expected in ["selected", "yinz list-sessions", "Capture duration elapsed"] {
+                assert!(error.contains(expected), "{error}");
+            }
+        } else {
+            send.send(Ok(ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Normal,
+            }))
+            .unwrap();
+            app.receive_active_message(deadline, || exited.set(true));
+            assert!(exited.get());
+            assert!(app.error.is_none());
+        }
+    }
 }
 
 #[cfg(unix)]

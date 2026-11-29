@@ -151,7 +151,14 @@ pub fn connect_to(
             yinz_ipc::consts::ipc_connect(&path)
                 .map_err(|error| connect_error(&name, &path, &error))?
         };
-        open(stream, name.clone(), Endpoint::Local, opening, deadline, None)
+        open(
+            stream,
+            name.clone(),
+            Endpoint::Local,
+            opening,
+            deadline,
+            None,
+        )
     };
     if indexed {
         let mut connection = attach().map_err(|error| indexed_attachment_error(&name, error))?;
