@@ -19,11 +19,13 @@ fn quality_pass_session_candidates_ignore_non_utf8_names() {
 }
 
 #[test]
-fn the_pty_broker_socket_is_not_a_session_candidate() {
+fn session_candidates_exclude_auxiliary_endpoints_and_non_sockets() {
     let sock_dir = tempfile::tempdir().unwrap();
     let broker_name = yinz_ipc::consts::pty_broker_socket_name(8);
     let _broker = UnixListener::bind(sock_dir.path().join(&broker_name)).unwrap();
     let _session = UnixListener::bind(sock_dir.path().join("live-session")).unwrap();
+    fs::write(sock_dir.path().join("file"), "").unwrap();
+    std::os::unix::fs::symlink("live-session", sock_dir.path().join("symlink")).unwrap();
 
     let names: Vec<_> = session_socket_candidates_in(sock_dir.path())
         .unwrap()
@@ -32,6 +34,85 @@ fn the_pty_broker_socket_is_not_a_session_candidate() {
         .collect();
 
     assert_eq!(names, vec!["live-session"]);
+}
+
+#[test]
+fn session_candidates_distinguish_missing_directory_and_directory_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(session_socket_candidates_in(&dir.path().join("missing"))
+        .unwrap()
+        .is_empty());
+    let file = dir.path().join("file");
+    fs::write(&file, "").unwrap();
+    assert!(matches!(
+        session_socket_candidates_in(&file),
+        Err(io::ErrorKind::NotADirectory)
+    ));
+}
+
+#[test]
+fn session_index_order_uses_precise_mtime_then_name_and_only_ranks_responders() {
+    use SessionProbe::{Absent, Alive, Denied, Unresponsive};
+    let rows = [
+        ("unknown-z", None, 200, Alive),
+        ("young", Some(900), 300, Alive),
+        ("first-alphabetically", Some(500), 20, Alive),
+        ("unresponsive", Some(1), 600, Unresponsive),
+        ("old-z", Some(100), 20, Alive),
+        ("absent", Some(1), 70, Absent),
+        ("old-a", Some(100), 20, Alive),
+        ("denied", Some(1), 40, Denied),
+        ("unknown-a", None, 1, Alive),
+    ];
+    let candidates: Vec<_> = rows
+        .into_iter()
+        .map(|(name, nanos, seconds, status)| {
+            (
+                SessionName::new(name),
+                SocketTimes {
+                    modified: nanos.map(|ns| SystemTime::UNIX_EPOCH + Duration::from_nanos(ns)),
+                    age: Duration::from_secs(seconds),
+                },
+                status,
+            )
+        })
+        .collect();
+    let ordered = session_index_order(candidates.clone());
+    assert_eq!(
+        ordered,
+        session_index_order(candidates.into_iter().rev().collect())
+    );
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|(name, _, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "absent",
+            "denied",
+            "unresponsive",
+            "old-a",
+            "old-z",
+            "first-alphabetically",
+            "young",
+            "unknown-a",
+            "unknown-z"
+        ]
+    );
+    assert_eq!(
+        responding_sessions(ordered)
+            .iter()
+            .map(|(name, age)| (name.as_str(), age.as_secs()))
+            .collect::<Vec<_>>(),
+        [
+            ("old-a", 20),
+            ("old-z", 20),
+            ("first-alphabetically", 20),
+            ("young", 300),
+            ("unknown-a", 1),
+            ("unknown-z", 200)
+        ]
+    );
 }
 
 #[test]

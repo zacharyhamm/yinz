@@ -169,6 +169,8 @@ struct App {
     show_errors: bool,
     /// The text of the startup failure this window shows; set, the window only waits to be closed.
     startup_error: Option<String>,
+    /// The name selected by index, kept through the initial attachment's first repaint.
+    indexed_startup: Option<String>,
     /// The title shown with a startup failure, lost connection or stopped recovery.
     error_title: String,
     /// Which Esc presses may dismiss the current error screen.
@@ -1821,6 +1823,7 @@ impl App {
             error: None,
             show_errors: false,
             startup_error: None,
+            indexed_startup: None,
             error_title: STARTUP_FAILED_TITLE.to_owned(),
             error_screen: ErrorScreen::Startup,
             transparency_available: true,
@@ -2115,8 +2118,16 @@ impl App {
             .spawn(move || {
                 read_session(connection.receiver, tx, || wake_reader(id));
             })
-            .context("spawn native session reader")?;
+            .context("spawn native session reader")
+            .map_err(|error| {
+                if connection.indexed {
+                    session::indexed_attachment_error(&connection.name, error)
+                } else {
+                    error
+                }
+            })?;
         self.sender = Some(sender);
+        self.indexed_startup = connection.indexed.then(|| connection.name.clone());
         self.args.session_name = Some(connection.name);
         self.messages = Some(rx);
         Ok(())
@@ -2769,8 +2780,10 @@ impl App {
             return Err(session::exit_error(message));
         }
         let reason = self.endpoint.attachment_end(self.session_label(), &reason);
-        // A desktop startup failure stays visible when stderr may be unread.
-        if self.show_errors && !self.connection_geometry.received_frame {
+        // An indexed startup requires a repaint even when no window shows the error.
+        if (self.show_errors || self.indexed_startup.is_some())
+            && !self.connection_geometry.received_frame
+        {
             return Err(self.recorder.before_first_repaint(&reason));
         }
         self.recorder.finish(&reason)
@@ -2824,6 +2837,7 @@ impl App {
                     self.refresh_geometry()?;
                 }
                 self.present_frame(applied);
+                self.indexed_startup = None;
             },
             ServerToClientMsg::Exit { exit_reason } => {
                 self.finish_attachment(exit_reason)?;
@@ -3137,6 +3151,7 @@ impl App {
         self.messages = Some(pending.messages);
         self.sender = pending.sender;
         self.handshake = pending.handshake;
+        self.indexed_startup = None;
         self.args.session_name = Some(pending.destination);
         if let Some(attempt) = &pending.attempt {
             self.adopted_recovery(attempt, now);
@@ -3777,6 +3792,12 @@ impl App {
     /// without a replacement forward explains the loss. A signal keeps its exit status even
     /// when the forward closes before the signal's wake arrives.
     fn fail_with(&mut self, error: anyhow::Error, exit: impl FnOnce()) {
+        let indexed_startup = self.indexed_startup.take();
+        let error = if let Some(name) = &indexed_startup {
+            session::indexed_attachment_error(name, error)
+        } else {
+            error
+        };
         if self.startup_error.is_some() {
             log::error!("native window error after a startup failure: {error:#}");
             return;
@@ -3801,7 +3822,8 @@ impl App {
                 return;
             }
         }
-        if self.show_errors && !self.connection_geometry.received_frame {
+        if self.show_errors && (indexed_startup.is_some() || !self.connection_geometry.received_frame)
+        {
             self.enter_startup_error(error);
         } else {
             self.error = Some(error);
@@ -3867,14 +3889,48 @@ impl App {
         event_loop.set_control_flow(flow);
     }
 
+    fn capture_deadline(&self) -> Option<Instant> {
+        self.args
+            .duration_secs
+            .and_then(|seconds| self.started.checked_add(Duration::from_secs(seconds)))
+    }
+
     fn duration_elapsed(&self, now: Instant) -> Result<bool> {
-        let duration_elapsed = self.args.duration_secs.is_some_and(|seconds| {
-            now.duration_since(self.started) >= Duration::from_secs(seconds)
-        });
+        let duration_elapsed = self.capture_deadline().is_some_and(|end| now >= end);
         if duration_elapsed {
+            if self.indexed_startup.is_some() {
+                return Err(self
+                    .recorder
+                    .before_first_repaint("Capture duration elapsed"));
+            }
             self.recorder.finish("Capture duration elapsed")?;
         }
         Ok(duration_elapsed)
+    }
+
+    fn receive_active_message(&mut self, exit: impl Fn() + Copy) {
+        let result = match receive_message(self.messages.as_ref()) {
+            Ok(Some(message)) => self.handle_message(message, exit),
+            Err(error) => Err(error),
+            Ok(None) => return,
+        };
+        if let Err(error) = result {
+            self.fail_with(error, exit);
+        }
+    }
+
+    fn finish_capture_if_due(&mut self, now: Instant, exit: impl FnOnce()) -> bool {
+        match self.duration_elapsed(now) {
+            Ok(false) => false,
+            Ok(true) => {
+                exit();
+                true
+            },
+            Err(error) => {
+                self.fail_with(error, exit);
+                true
+            },
+        }
     }
 }
 impl ApplicationHandler<u64> for App {
@@ -3922,15 +3978,7 @@ impl ApplicationHandler<u64> for App {
             // The reader posts one wake for each bounded-queue message. Handle one
             // per event so continuous output cannot grow a backlog of stale wakes
             // while an unbounded drain loop keeps the window from drawing.
-            match receive_message(self.messages.as_ref()) {
-                Ok(Some(message)) => {
-                    if let Err(error) = self.handle_message(message, || event_loop.exit()) {
-                        self.fail(error, event_loop);
-                    }
-                },
-                Err(error) => self.fail(error, event_loop),
-                Ok(None) => {},
-            }
+            self.receive_active_message(|| event_loop.exit());
         }
         self.take_write_loss(Instant::now());
         if self.exit_requested {
@@ -3972,16 +4020,8 @@ impl ApplicationHandler<u64> for App {
             self.wait_in_startup_error(event_loop, now);
             return;
         }
-        match self.duration_elapsed(now) {
-            Ok(true) => {
-                event_loop.exit();
-                return;
-            },
-            Err(error) => {
-                self.fail(error, event_loop);
-                return;
-            },
-            Ok(false) => {},
+        if self.finish_capture_if_due(now, || event_loop.exit()) {
+            return;
         }
         self.advance_scroll_animations(now);
         if now >= self.next_blink {
@@ -4009,6 +4049,9 @@ impl ApplicationHandler<u64> for App {
                 .unwrap_or_else(|error| error.into_inner()) = grid;
         } else if !self.connection_geometry.received_frame {
             wake = wake.min(self.connection_geometry.first_frame_deadline);
+        }
+        if let Some(deadline) = self.capture_deadline() {
+            wake = wake.min(deadline);
         }
         if let Some(pending) = &self.pending_switch {
             wake = wake.min(pending.deadline);

@@ -7275,6 +7275,180 @@ fn startup_error_exit_before_first_frame_is_reported_only_with_the_window() {
     }
 }
 
+#[test]
+fn indexed_graphical_startup_installs_context_for_normal_exit() {
+    use interprocess::os::unix::uds_local_socket::Stream;
+    use std::cell::Cell;
+    use std::os::unix::net::UnixListener;
+    use yinz_ipc::ipc::{IpcReceiverWithContext, IpcRecv};
+
+    for show_errors in [false, true] {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+                .unwrap();
+        std::fs::create_dir_all(paths.socket_dir()).unwrap();
+        let listener = UnixListener::bind(paths.socket_dir().join("selected")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (wake, ready) = mpsc::channel();
+        let mut config = Config::default();
+        config.terminal.system_fonts = Some(false);
+        let args = TerminalArgs {
+            index: Some(0),
+            duration_secs: (!show_errors).then_some(15),
+            ..Default::default()
+        };
+        let mut app = App::new(
+            Arc::new(paths),
+            args,
+            CliArgs::default(),
+            (config, Options::default()),
+            Arc::new(move |id| wake.send(id).is_ok()),
+            Clipboard::in_memory,
+        )
+        .unwrap();
+        app.show_errors = show_errors;
+        assert!(matches!(app.recorder, Recorder::Disabled));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let accept = || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(Instant::now() < deadline, "client did not connect");
+                                std::thread::park_timeout(Duration::from_millis(5));
+                            },
+                            Err(error) => panic!("accept indexed client: {error}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let peer = IpcReceiverWithContext::<ClientToServerMsg>::new(
+                        Stream::from(stream).into(),
+                    );
+                    peer.set_recv_timeout(Some(Duration::from_secs(5))).unwrap();
+                    peer
+                };
+                let mut probe = accept();
+                assert!(matches!(
+                    probe.recv_client_msg(),
+                    IpcRecv::Msg(ClientToServerMsg::ConnStatus, _)
+                ));
+                probe
+                    .get_sender::<ServerToClientMsg>()
+                    .unwrap()
+                    .send_server_msg(advertisement(None))
+                    .unwrap();
+                let mut peer = accept();
+                assert!(matches!(
+                    peer.recv_client_msg(),
+                    IpcRecv::Msg(ClientToServerMsg::AttachClient { .. }, _)
+                ));
+                peer.get_sender::<ServerToClientMsg>()
+                    .unwrap()
+                    .send_server_msg(ServerToClientMsg::Exit {
+                        exit_reason: ExitReason::Normal,
+                    })
+                    .unwrap();
+            });
+            app.start_session(None).unwrap();
+            assert_eq!(
+                ready.recv_timeout(Duration::from_secs(5)),
+                Ok(app.connection_id)
+            );
+            let exited = Cell::new(false);
+            app.receive_active_message(|| exited.set(true));
+            assert_eq!(exited.get(), !show_errors);
+            assert_eq!(app.startup_error.is_some(), show_errors);
+            let error = format!("{:#}", app.error.as_ref().unwrap());
+            for expected in ["selected", "yinz list-sessions", "before the first repaint"] {
+                assert!(error.contains(expected), "{error}");
+            }
+        });
+    }
+}
+
+#[test]
+fn indexed_graphical_startup_reports_close_refusal_and_capture_expiry() {
+    use std::cell::Cell;
+
+    for cause in ["closed", "refused", "Capture duration elapsed"] {
+        let (_directory, mut app) = startup_error_app(false);
+        let (sender, _peer) = switch_peer();
+        app.sender = Some(sender);
+        app.args.session_name = Some("selected".into());
+        app.indexed_startup = app.args.session_name.clone();
+        let exited = Cell::new(false);
+        let (send, messages) = mpsc::channel();
+        app.messages = Some(messages);
+        if cause == "Capture duration elapsed" {
+            app.args.duration_secs = Some(1);
+            let end = app.started + Duration::from_secs(1);
+            assert_eq!(app.capture_deadline(), Some(end));
+            assert!(
+                !app.finish_capture_if_due(end - Duration::from_nanos(1), || panic!("too soon"))
+            );
+            assert!(app.finish_capture_if_due(end, || exited.set(true)));
+        } else {
+            if cause == "refused" {
+                send.send(Ok(ServerToClientMsg::RenamedSession {
+                    name: "renamed".into(),
+                }))
+                .unwrap();
+                app.receive_active_message(|| panic!("rename ended startup"));
+                assert_eq!(app.args.session_name.as_deref(), Some("renamed"));
+                send.send(Ok(ServerToClientMsg::Exit {
+                    exit_reason: ExitReason::Error(cause.into()),
+                }))
+                .unwrap();
+            }
+            drop(send);
+            app.receive_active_message(|| exited.set(true));
+        }
+        assert!(exited.get());
+        let error = format!("{:#}", app.error.as_ref().unwrap());
+        for expected in ["selected", "yinz list-sessions", cause] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+}
+
+#[test]
+fn indexed_graphical_startup_releases_context_after_first_repaint() {
+    let (_directory, mut app) = startup_error_app(false);
+    let (sender, _peer) = switch_peer();
+    app.sender = Some(sender);
+    app.indexed_startup = app.args.session_name.clone();
+    app.handshake = session::Handshake::Selected(
+        yinz_types::render_negotiation::Offer::reader(None)
+            .select(None)
+            .unwrap(),
+        None,
+    );
+    let mut frame = yinz_types::structured_render::FrameBuilder::new(18, 2, 1);
+    frame.set_full_repaint(true);
+    app.handle_message(
+        ServerToClientMsg::RenderFrame {
+            frame: frame.finish(),
+        },
+        || panic!("unexpected exit"),
+    )
+    .unwrap();
+    assert!(app.connection_geometry.received_frame);
+    assert!(app.indexed_startup.is_none());
+    let mut exited = false;
+    app.handle_message(
+        ServerToClientMsg::Exit {
+            exit_reason: ExitReason::Normal,
+        },
+        || exited = true,
+    )
+    .unwrap();
+    assert!(exited);
+    assert!(app.error.is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn startup_error_failures_after_first_frame_or_without_window_exit() {

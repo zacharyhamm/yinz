@@ -633,7 +633,7 @@ fn render_negotiation_established_forward_uses_portable_pixels_and_terminal_asse
         .any(|p| p.image_id == image_id));
 }
 
-fn advertisement(revision: Option<u32>) -> Vec<u8> {
+pub(super) fn advertisement(revision: Option<u32>) -> Vec<u8> {
     advertisement_with_generation(revision, None)
 }
 
@@ -664,6 +664,18 @@ fn scripted_listener(session: &str) -> (tempfile::TempDir, UnixListener) {
     (proxy, listener)
 }
 
+pub(super) fn accept_scripted(listener: &UnixListener) -> UnixStream {
+    use nix::poll::{poll, PollFd, PollFlags};
+    use std::os::fd::AsFd;
+    let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+    assert_ne!(
+        poll(&mut fds, 25_000u16).unwrap(),
+        0,
+        "client did not connect"
+    );
+    bounded(listener.accept().unwrap().0)
+}
+
 fn scripted_attachment(
     fixture: &NativeFixture,
     proxy: &Path,
@@ -671,18 +683,18 @@ fn scripted_attachment(
     session: &str,
     capture: &Path,
     duration: &str,
-) -> (Child, UnixStream) {
-    let child = fixture
-        .terminal(session, false, capture)
-        .env("YINZ_SOCKET_DIR", proxy)
-        .args(["--headless", "--duration-secs", duration])
-        .spawn()
-        .unwrap();
-    let mut probe = bounded(listener.accept().unwrap().0);
+) -> (GuardedChild, UnixStream) {
+    let child = GuardedChild::spawn(
+        fixture
+            .terminal(session, false, capture)
+            .env("YINZ_SOCKET_DIR", proxy)
+            .args(["--headless", "--duration-secs", duration]),
+    );
+    let mut probe = accept_scripted(listener);
     assert_eq!(client_message(&read_packet(&mut probe)), Client::ConnStatus);
     write_packet(&mut probe, &advertisement(Some(1)));
     drop(probe);
-    let mut peer = bounded(listener.accept().unwrap().0);
+    let mut peer = accept_scripted(listener);
     assert!(matches!(
         client_message(&read_packet(&mut peer)),
         Client::AttachClient { .. }

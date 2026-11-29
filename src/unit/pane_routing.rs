@@ -352,6 +352,46 @@ fn listing_multiple_sessions_still_succeeds() {
 }
 
 #[test]
+fn ansi_unnamed_attach_keeps_age_order() {
+    use std::time::{Instant, SystemTime};
+    let dir = tempfile::tempdir().unwrap();
+    let stalled = Session::with_unresponsive_probes(dir.path(), "oldest", 2);
+    let metadata = std::fs::metadata(&stalled.path).unwrap();
+    let old = metadata
+        .created()
+        .unwrap_or_else(|_| metadata.modified().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while SystemTime::now() < old + Duration::from_millis(1250) {
+        assert!(
+            Instant::now() < deadline,
+            "clock did not separate the session ages"
+        );
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+    let _one = Session::new(dir.path(), "one");
+    let _two = Session::new(dir.path(), "two");
+    let output = outside_command(dir.path()).arg("attach").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.starts_with("Please specify the session to attach to"),
+        "{text}"
+    );
+    for name in ["one", "two"] {
+        assert!(
+            text.find(name).unwrap() < text.find("oldest").unwrap(),
+            "{text}"
+        );
+    }
+    let last = text.lines().last().unwrap();
+    assert!(
+        last.contains("oldest") && last.contains("UNRESPONSIVE"),
+        "{text}"
+    );
+}
+
+#[test]
 fn repl_requires_an_unambiguous_running_session() {
     let dir = tempfile::tempdir().unwrap();
     let outside = || outside_command(dir.path());

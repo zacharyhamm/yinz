@@ -66,42 +66,54 @@ pub fn format_session_line(
     current: bool,
     formatted: bool,
 ) -> String {
-    if !formatted {
-        let suffix = if current {
-            "(current)".to_string()
-        } else {
-            match kind {
-                SessionListing::Exited => "(EXITED - attach to resurrect)".to_string(),
-                SessionListing::Unresponsive => {
-                    format!("(UNRESPONSIVE - run `yinz kill-session {}`)", session_name)
-                },
-                SessionListing::Denied => DENIED_LISTING.to_string(),
-                SessionListing::Running => String::new(),
-            }
-        };
-        let timestamp = format!("[Created {} ago]", format_duration(age));
-        format!("{} {} {}", session_name, timestamp, suffix)
+    let kind = if current {
+        SessionListing::Running
     } else {
-        let formatted_session_name = format!("\u{1b}[32;1m{}\u{1b}[m", session_name);
-        let suffix = if current {
-            "(current)".to_string()
-        } else {
-            match kind {
-                SessionListing::Exited => {
-                    "(\u{1b}[31;1mEXITED\u{1b}[m - attach to resurrect)".to_string()
-                },
-                SessionListing::Unresponsive => format!(
-                    "(\u{1b}[31;1mUNRESPONSIVE\u{1b}[m - run `yinz kill-session {}`)",
-                    session_name
-                ),
-                SessionListing::Denied => {
-                    DENIED_LISTING.replace("UNREACHABLE", "\u{1b}[31;1mUNREACHABLE\u{1b}[m")
-                },
-                SessionListing::Running => String::new(),
-            }
+        kind
+    };
+    format_listed_session_line(session_name, age, kind, current, formatted)
+}
+
+fn format_listed_session_line(
+    session_name: &str,
+    age: Duration,
+    kind: SessionListing,
+    current: bool,
+    formatted: bool,
+) -> String {
+    let mut suffix = match kind {
+        SessionListing::Exited => "(EXITED - attach to resurrect)".to_string(),
+        SessionListing::Unresponsive => {
+            format!("(UNRESPONSIVE - run `yinz kill-session {session_name}`)")
+        },
+        SessionListing::Denied => DENIED_LISTING.to_string(),
+        SessionListing::Running => String::new(),
+    };
+    if formatted && kind != SessionListing::Running {
+        let status = match kind {
+            SessionListing::Exited => "EXITED",
+            SessionListing::Unresponsive => "UNRESPONSIVE",
+            SessionListing::Denied => "UNREACHABLE",
+            SessionListing::Running => "",
         };
-        let timestamp = format!("[Created \u{1b}[35;1m{}\u{1b}[m ago]", format_duration(age));
-        format!("{} {} {}", formatted_session_name, timestamp, suffix)
+        suffix = suffix.replacen(status, &format!("\u{1b}[31;1m{status}\u{1b}[m"), 1);
+    }
+    if current {
+        if !suffix.is_empty() {
+            suffix.push(' ');
+        }
+        suffix.push_str("(current)");
+    }
+    if formatted {
+        format!(
+            "\u{1b}[32;1m{session_name}\u{1b}[m [Created \u{1b}[35;1m{}\u{1b}[m ago] {suffix}",
+            format_duration(age)
+        )
+    } else {
+        format!(
+            "{session_name} [Created {} ago] {suffix}",
+            format_duration(age)
+        )
     }
 }
 pub fn print_sessions(
@@ -112,21 +124,41 @@ pub fn print_sessions(
     current: Option<&SessionName>,
 ) {
     sort_sessions(&mut sessions, reverse);
-    sessions.iter().for_each(|(session_name, timestamp, kind)| {
+    for (name, age, kind) in sessions {
         if short {
-            println!("{}", session_name);
-            return;
+            println!("{name}");
+        } else {
+            println!(
+                "{}",
+                format_session_line(
+                    name.as_str(),
+                    age,
+                    kind,
+                    current == Some(&name),
+                    !no_formatting
+                )
+            );
         }
-        println!(
-            "{}",
-            format_session_line(
-                session_name.as_str(),
-                *timestamp,
-                *kind,
-                current == Some(session_name),
-                !no_formatting,
-            )
-        );
+    }
+}
+
+fn listing_lines<'a>(
+    sessions: &'a [(SessionName, Duration, SessionListing)],
+    no_formatting: bool,
+    short: bool,
+    current: Option<&'a SessionName>,
+) -> impl Iterator<Item = String> + 'a {
+    sessions.iter().map(move |(session_name, timestamp, kind)| {
+        if short {
+            return session_name.to_string();
+        }
+        format_listed_session_line(
+            session_name.as_str(),
+            *timestamp,
+            *kind,
+            current == Some(session_name),
+            !no_formatting,
+        )
     })
 }
 pub fn print_sessions_with_index(sessions: Vec<SessionName>, current: Option<&SessionName>) {
@@ -136,7 +168,18 @@ pub fn print_sessions_with_index(sessions: Vec<SessionName>, current: Option<&Se
         } else {
             ""
         };
-        println!("{}: {}{}", i, session, suffix);
+        println!("{}", indexed_session_line(i, session.as_str(), suffix));
+    }
+}
+
+fn indexed_session_line(index: usize, name: &str, suffix: &str) -> String {
+    if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}'))
+    {
+        format!("{index}: {name:?}{suffix}")
+    } else {
+        format!("{index}: {name}{suffix}")
     }
 }
 pub fn get_active_session(paths: &RuntimePaths) -> ActiveSession {
@@ -206,9 +249,7 @@ pub fn merge_listings(
             SessionProbe::Alive => SessionListing::Running,
             SessionProbe::Unresponsive => SessionListing::Unresponsive,
             SessionProbe::Denied => SessionListing::Denied,
-            // Nothing behind the socket by the time it was probed —
-            // `assert_socket` has already unlinked it, so there is no
-            // session here to list.
+            // No server was behind the socket when it was probed.
             SessionProbe::Absent => continue,
         };
         all_sessions.insert(session_name, (duration, listing));
@@ -218,6 +259,33 @@ pub fn merge_listings(
         .map(|(name, (timestamp, listing))| (name, timestamp, listing))
         .collect()
 }
+
+fn order_listings_by_index(
+    live: Vec<(SessionName, Duration, SessionProbe)>,
+    resurrectable: Vec<(SessionName, Duration)>,
+    reverse: bool,
+) -> Vec<(SessionName, Duration, SessionListing)> {
+    let ranks: HashMap<_, _> = live
+        .iter()
+        .filter(|(_, _, status)| *status == SessionProbe::Alive)
+        .enumerate()
+        .map(|(rank, (name, _, _))| (name.clone(), rank))
+        .collect();
+    let mut listings = merge_listings(live, resurrectable);
+    listings.sort_by(|(a, a_age, _), (b, b_age, _)| {
+        let a_rank = ranks.get(a).copied().unwrap_or(usize::MAX);
+        let b_rank = ranks.get(b).copied().unwrap_or(usize::MAX);
+        a_rank
+            .cmp(&b_rank)
+            .then_with(|| b_age.cmp(a_age))
+            .then_with(|| a.as_str().cmp(b.as_str()))
+    });
+    if reverse {
+        listings.reverse();
+    }
+    listings
+}
+
 pub fn list_sessions(
     paths: &RuntimePaths,
     no_formatting: bool,
@@ -226,13 +294,21 @@ pub fn list_sessions(
     exited: bool,
     current: Option<&SessionName>,
 ) {
-    let exit_code = match collect_sessions(paths, exited) {
-        Ok(all_sessions) => {
+    let exit_code = match get_sessions_with_status_in_index_order(paths) {
+        Ok(live) => {
+            let resurrectable = if exited {
+                get_resurrectable_sessions(paths)
+            } else {
+                Vec::new()
+            };
+            let all_sessions = order_listings_by_index(live, resurrectable, reverse);
             if all_sessions.is_empty() {
                 eprintln!("No active yinz sessions found.");
                 1
             } else {
-                print_sessions(all_sessions, no_formatting, short, reverse, current);
+                for line in listing_lines(&all_sessions, no_formatting, short, current) {
+                    println!("{line}");
+                }
                 0
             }
         },
@@ -377,3 +453,7 @@ pub enum ActiveSession {
     One(SessionName),
     Many,
 }
+
+#[cfg(test)]
+#[path = "unit/sessions_tests.rs"]
+mod tests;

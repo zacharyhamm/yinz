@@ -1,0 +1,69 @@
+use super::*;
+
+#[test]
+fn local_list_index_order_survives_merge_rendering_and_reverse() {
+    use SessionProbe::{Absent, Alive, Denied, Unresponsive};
+    let candidates = [
+        ("wedged", 60, Unresponsive),
+        ("beta", 5, Alive),
+        ("denied", 45, Denied),
+        ("alpha\ntools", 15, Alive),
+        ("stale", 15, Absent),
+    ]
+    .map(|(name, age, status)| (name.into(), Duration::from_secs(age), status));
+    let checkpoints =
+        ["beta", "exited", "stale", "wedged"].map(|name| (name.into(), Duration::from_secs(45)));
+    let rows = order_listings_by_index(candidates.to_vec(), checkpoints.to_vec(), false);
+    assert_eq!(
+        rows.iter()
+            .map(|(name, age, status)| (name.as_str(), age.as_secs(), *status))
+            .collect::<Vec<_>>(),
+        [
+            ("beta", 5, SessionListing::Running),
+            ("alpha\ntools", 15, SessionListing::Running),
+            ("wedged", 60, SessionListing::Unresponsive),
+            ("denied", 45, SessionListing::Denied),
+            ("exited", 45, SessionListing::Exited),
+            ("stale", 45, SessionListing::Exited),
+        ]
+    );
+    let reversed = order_listings_by_index(candidates.to_vec(), checkpoints.to_vec(), true);
+    assert!(reversed.iter().eq(rows.iter().rev()));
+    let current = SessionName::new("wedged");
+    for (no_formatting, short) in [(false, false), (true, false), (false, true)] {
+        let lines: Vec<_> = listing_lines(&rows, no_formatting, short, Some(&current)).collect();
+        assert!(lines[0].contains("beta"));
+        assert!(lines[1].contains("alpha\ntools"));
+        if short {
+            assert_eq!(
+                lines,
+                [
+                    "beta",
+                    "alpha\ntools",
+                    "wedged",
+                    "denied",
+                    "exited",
+                    "stale"
+                ]
+            );
+        } else {
+            assert!(lines[2].contains("UNRESPONSIVE") && lines[2].ends_with("(current)"));
+            assert!(lines[3].contains("UNREACHABLE"));
+            assert!(lines[4].contains("EXITED"));
+            assert_eq!(lines[0].contains('\x1b'), !no_formatting);
+        }
+    }
+}
+
+#[test]
+fn ansi_index_diagnostic_escapes_control_characters_and_literal_escape_syntax() {
+    for (name, expected) in [
+        ("ordinary-name", "0: ordinary-name (current)"),
+        ("dev\n1: tools", r#"0: "dev\n1: tools" (current)"#),
+        (r"dev\n1: tools", r#"0: "dev\\n1: tools" (current)"#),
+        ("\x1b\r\t", r#"0: "\u{1b}\r\t" (current)"#),
+        (r#""dev""#, r#"0: "\"dev\"" (current)"#),
+    ] {
+        assert_eq!(indexed_session_line(0, name, " (current)"), expected);
+    }
+}

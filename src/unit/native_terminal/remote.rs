@@ -287,6 +287,52 @@ fn headless_failures_keep_their_messages() {
 }
 
 #[test]
+fn remote_terminal_index_is_rejected_before_ssh() {
+    let fixture = RemoteFixture::new();
+    fixture.set(Stub::Auth);
+    for args in [
+        [
+            "terminal",
+            "--remote",
+            "loopback",
+            "--index",
+            "0",
+            "--headless",
+        ],
+        [
+            "--remote",
+            "loopback",
+            "terminal",
+            "--index",
+            "0",
+            "--headless",
+        ],
+    ] {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(fixture.stub.clone()).chain(std::env::split_paths(&path));
+        let output = fixture
+            .native
+            .command_without_data_dir()
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("--index selects local sessions and cannot be used with --remote"),
+            "{stderr}"
+        );
+        for marker in ["bootstrap.pid", "forward.pid"] {
+            assert!(
+                !fixture.stub.join(marker).exists(),
+                "invoked fixture ssh ({marker})"
+            );
+        }
+    }
+}
+
+#[test]
 fn local_overrides_are_refused_before_ssh() {
     let fixture = RemoteFixture::new();
     for (args, expected) in [

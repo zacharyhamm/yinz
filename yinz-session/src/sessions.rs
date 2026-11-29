@@ -78,52 +78,62 @@ fn probe_sockets_with<T: Send + 'static>(
         .collect()
 }
 
-/// Every socket in the session directory, paired with its session's age.
+#[derive(Clone, Copy)]
+struct SocketTimes {
+    modified: Option<SystemTime>,
+    age: Duration,
+}
+
+/// Every candidate socket in the session directory, with its ordering and display times.
 ///
-/// Unprobed: this is the candidate list the probe sweeps, shared by the two
-/// entry points below so that they cannot disagree about what a session is.
+/// Shared by the indexed and age-based discovery sweeps.
 fn session_socket_candidates(
     paths: &RuntimePaths,
-) -> Result<Vec<(SessionName, Duration)>, io::ErrorKind> {
+) -> Result<Vec<(SessionName, SocketTimes)>, io::ErrorKind> {
     session_socket_candidates_in(paths.socket_dir())
 }
 
 fn session_socket_candidates_in(
     sock_dir: &Path,
-) -> Result<Vec<(SessionName, Duration)>, io::ErrorKind> {
-    match fs::read_dir(sock_dir) {
-        Ok(files) => {
-            let mut candidates = Vec::new();
-            files.for_each(|file| {
-                if let Ok(file) = file {
-                    let Ok(file_name) = file.file_name().into_string() else {
-                        return;
-                    };
-                    // try to get creation time, fall back to modification time on platforms where it's not supported (e.g., musl)
-                    // for session creation time these are almost always identical (notable
-                    // exceptions are session name changes)
-                    let ctime = std::fs::metadata(file.path())
-                        .ok()
-                        .and_then(|f| f.created().ok().or_else(|| f.modified().ok()))
-                        .and_then(|d| d.elapsed().ok())
-                        .unwrap_or_default();
-                    let duration = Duration::from_secs(ctime.as_secs());
-                    if file.file_type().is_ok_and(|kind| is_ipc_socket(&kind))
-                        && is_session_socket_name(&file_name)
-                    {
-                        candidates.push((SessionName::new(file_name), duration));
-                    }
-                }
-            });
-            Ok(candidates)
-        },
-        Err(err) if io::ErrorKind::NotFound != err.kind() => Err(err.kind()),
-        Err(_) => Ok(Vec::with_capacity(0)),
-    }
+) -> Result<Vec<(SessionName, SocketTimes)>, io::ErrorKind> {
+    let files = match fs::read_dir(sock_dir) {
+        Ok(files) => files,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.kind()),
+    };
+    // Individual entries can disappear during enumeration. A missing timestamp
+    // still allows a candidate to answer and be ranked after known timestamps.
+    Ok(files
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            if !is_session_socket_name(&name) || !is_ipc_socket(&entry.file_type().ok()?) {
+                return None;
+            }
+            let metadata = entry.metadata().ok();
+            let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
+            // Keep display age based on creation time where the filesystem supplies it.
+            let age = metadata
+                .and_then(|meta| meta.created().ok())
+                .or(modified)
+                .and_then(|time| time.elapsed().ok())
+                .unwrap_or_default();
+            Some((
+                SessionName::new(name),
+                SocketTimes {
+                    modified,
+                    age: Duration::from_secs(age.as_secs()),
+                },
+            ))
+        })
+        .collect())
 }
 
 pub fn get_sessions(paths: &RuntimePaths) -> Result<Vec<(SessionName, Duration)>, io::ErrorKind> {
-    Ok(probe_sockets(paths, session_socket_candidates(paths)?))
+    Ok(probe_sockets(paths, session_socket_candidates(paths)?)
+        .into_iter()
+        .map(|(name, times)| (name, times.age))
+        .collect())
 }
 
 /// Every session with a socket, answering or not.
@@ -136,10 +146,12 @@ pub fn get_sessions(paths: &RuntimePaths) -> Result<Vec<(SessionName, Duration)>
 pub fn get_sessions_with_status(
     paths: &RuntimePaths,
 ) -> Result<Vec<(SessionName, Duration, SessionProbe)>, io::ErrorKind> {
-    Ok(probe_sockets_with_status(
-        paths,
-        session_socket_candidates(paths)?,
-    ))
+    Ok(
+        probe_sockets_with_status(paths, session_socket_candidates(paths)?)
+            .into_iter()
+            .map(|(name, times, status)| (name, times.age, status))
+            .collect(),
+    )
 }
 
 pub fn get_resurrectable_sessions(paths: &RuntimePaths) -> Vec<(SessionName, Duration)> {
@@ -217,28 +229,53 @@ pub fn get_resurrectable_session_names(paths: &RuntimePaths) -> Vec<SessionName>
 }
 
 pub fn get_sessions_sorted_by_mtime(paths: &RuntimePaths) -> anyhow::Result<Vec<SessionName>> {
-    match fs::read_dir(paths.socket_dir()) {
-        Ok(files) => {
-            let mut candidates: Vec<(SessionName, SystemTime)> = Vec::new();
-            for file in files {
-                let file = file?;
-                let Ok(file_name) = file.file_name().into_string() else {
-                    continue;
-                };
-                let file_modified_at = file.metadata()?.modified()?;
-                if is_ipc_socket(&file.file_type()?) && is_session_socket_name(&file_name) {
-                    candidates.push((SessionName::new(file_name), file_modified_at));
-                }
-            }
-            let mut sessions_with_mtime = probe_sockets(paths, candidates);
-            sessions_with_mtime.sort_by_key(|x| x.1); // the oldest one will be the first
+    Ok(get_responding_sessions_in_index_order(paths)
+        .map_err(io::Error::from)
+        .context("read session socket directory")?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
+}
 
-            let sessions = sessions_with_mtime.iter().map(|x| x.0.clone()).collect();
-            Ok(sessions)
-        },
-        Err(err) if io::ErrorKind::NotFound != err.kind() => Err(err.into()),
-        Err(_) => Ok(Vec::with_capacity(0)),
-    }
+pub fn get_responding_sessions_in_index_order(
+    paths: &RuntimePaths,
+) -> Result<Vec<(SessionName, Duration)>, io::ErrorKind> {
+    Ok(responding_sessions(
+        get_sessions_with_status_in_index_order(paths)?,
+    ))
+}
+
+/// One discovery sweep shared by the indexed selectors and the explicit list.
+pub fn get_sessions_with_status_in_index_order(
+    paths: &RuntimePaths,
+) -> Result<Vec<(SessionName, Duration, SessionProbe)>, io::ErrorKind> {
+    Ok(session_index_order(probe_sockets_with_status(
+        paths,
+        session_socket_candidates(paths)?,
+    )))
+}
+
+fn session_index_order(
+    mut sessions: Vec<(SessionName, SocketTimes, SessionProbe)>,
+) -> Vec<(SessionName, Duration, SessionProbe)> {
+    sessions.sort_by(|(a, a_times, _), (b, b_times, _)| {
+        let a_mtime = a_times.modified;
+        let b_mtime = b_times.modified;
+        (a_mtime.is_none(), a_mtime, a.as_str()).cmp(&(b_mtime.is_none(), b_mtime, b.as_str()))
+    });
+    sessions
+        .into_iter()
+        .map(|(name, times, status)| (name, times.age, status))
+        .collect()
+}
+
+fn responding_sessions(
+    sessions: Vec<(SessionName, Duration, SessionProbe)>,
+) -> Vec<(SessionName, Duration)> {
+    sessions
+        .into_iter()
+        .filter_map(|(name, age, status)| (status == SessionProbe::Alive).then_some((name, age)))
+        .collect()
 }
 
 /// How long to wait for a server to answer a liveness probe.

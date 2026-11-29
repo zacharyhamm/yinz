@@ -850,8 +850,26 @@ fn attach_with_session_name(
                 ),
                 None => {
                     println!("Please specify the session to attach to, either by using the full name or a unique prefix.\nThe following sessions are active:");
-                    list_sessions(paths, false, false, true, false);
-                    crate::remote_commands::exit(1);
+                    match yinz_cli::sessions::collect_sessions(paths, false) {
+                        Ok(sessions) if sessions.is_empty() => {
+                            eprintln!("No active yinz sessions found.");
+                            crate::remote_commands::exit(1);
+                        },
+                        Ok(sessions) => {
+                            print_sessions(
+                                sessions,
+                                false,
+                                false,
+                                true,
+                                current_session(paths).as_ref(),
+                            );
+                            crate::remote_commands::exit(0);
+                        },
+                        Err(error) => {
+                            eprintln!("Error occurred: {error:?}");
+                            crate::remote_commands::exit(1);
+                        },
+                    }
                 },
             },
         },

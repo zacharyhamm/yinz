@@ -7,8 +7,32 @@ sessions exist, specify the session name:
 ```sh
 yinz terminal my-session
 yinz terminal my-session --create
+yinz terminal --index 0
 yinz terminal --working-directory ~/project --startup-mode maximized
 ```
+
+`yinz terminal --index N` and `yinz attach --index N` count responding local
+sessions from zero. The default `yinz list-sessions` shows those sessions first
+in index order. It sorts by the socket's full-precision modification time,
+oldest first, and breaks ties by session name. Sockets without a modification
+timestamp follow those with one. The displayed age comes from the socket's
+creation time where available. Unresponsive and unreachable sessions appear
+after the responding sessions, along with exited sessions if you pass
+`--exited`. These entries have no index. `--reverse` reverses
+the display without changing which session an index selects.
+
+Indices count sessions. Both the ordinary listing and `--short` print literal
+names, which can contain newlines. To see one escaped name per numbered entry,
+run `yinz attach --index N` with an out-of-range index and without a creation
+flag. The order can change between invocations as sessions change.
+
+The native flag works in graphical windows and with `--headless`. Use it
+without a positional session name, `--session`, `--create` or `--remote`.
+An invalid index reports how many sessions responded. If an attachment fails
+after selection, the error names the chosen session and suggests refreshing
+`yinz list-sessions`. The attempt ends without creating or resurrecting a
+session. If another server takes the selected name between discovery and
+connection, the attachment can reach that server.
 
 Bare `yinz` continues to run inside the current terminal. Native and terminal
 clients can attach to the same session. A native window needs a server that advertises native render negotiation on

@@ -200,6 +200,41 @@ fn while_running<T>(
     }
 }
 
+struct GuardedChild(Option<Child>);
+
+impl GuardedChild {
+    fn spawn(command: &mut Command) -> Self {
+        Self(Some(command.spawn().unwrap()))
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+
+    fn wait_with_output(mut self) -> std::io::Result<Output> {
+        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        while self.child().try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "fixture client did not exit",
+                ));
+            }
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        self.0.take().unwrap().wait_with_output()
+    }
+}
+
+impl Drop for GuardedChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Recording {
     frames: Vec<FrameHeader>,
@@ -1694,6 +1729,8 @@ fn native_graphical_startup_error_without_display_falls_back() {
 
 #[path = "native_terminal/forwarded.rs"]
 mod forwarded;
+#[path = "native_terminal/index.rs"]
+mod index;
 #[path = "native_terminal/negotiation.rs"]
 mod negotiation;
 #[path = "native_terminal/remote.rs"]

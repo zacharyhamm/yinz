@@ -205,6 +205,7 @@ fn unnamed_reconnect_creates_a_fresh_name_regardless_of_sessions_or_startup_args
             for cli_name in [None, Some("stale-cli")] {
                 let args = TerminalArgs {
                     session_name: terminal_name.map(str::to_owned),
+                    index: Some(usize::MAX),
                     ..Default::default()
                 };
                 let opts = CliArgs {
@@ -232,6 +233,7 @@ fn unnamed_reconnect_creates_a_fresh_name_regardless_of_sessions_or_startup_args
 fn named_reconnect_uses_its_target_instead_of_startup_args() {
     let args = TerminalArgs {
         session_name: Some("stale-terminal".into()),
+        index: Some(usize::MAX),
         ..Default::default()
     };
     let opts = CliArgs {
@@ -251,6 +253,67 @@ fn named_reconnect_uses_its_target_instead_of_startup_args() {
             select_session_name(&args, &opts, &sessions(&names), Some(&target)).unwrap(),
             "destination"
         );
+    }
+}
+
+#[test]
+fn terminal_index_selects_first_and_last_and_reports_the_responding_count() {
+    let opts = CliArgs::default();
+    let ranked = sessions(&["beta", "alpha"]);
+    for (index, expected) in [(0, "beta"), (1, "alpha")] {
+        let args = TerminalArgs {
+            index: Some(index),
+            ..Default::default()
+        };
+        assert_eq!(
+            select_session_name(&args, &opts, &ranked, None).unwrap(),
+            expected
+        );
+    }
+    for (index, ranked) in [(2, ranked.as_slice()), (0, &[][..])] {
+        let args = TerminalArgs {
+            index: Some(index),
+            ..Default::default()
+        };
+        let error = select_session_name(&args, &opts, ranked, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!("index {index}")), "{error}");
+        assert!(
+            error.contains(&format!("Responding sessions: {}", ranked.len())),
+            "{error}"
+        );
+        assert!(error.contains("yinz list-sessions"), "{error}");
+    }
+}
+
+#[test]
+fn terminal_index_prepares_an_existing_attachment_in_both_modes() {
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
+    for headless in [false, true] {
+        let args = TerminalArgs {
+            index: Some(1),
+            headless,
+            ..Default::default()
+        };
+        let prepared = prepare_connection(
+            &paths,
+            &args,
+            &CliArgs::default(),
+            SIZE,
+            None,
+            &sessions(&["beta", "selected"]),
+        )
+        .unwrap();
+        assert_eq!(prepared.name, "selected");
+        assert!(!prepared.new);
+        let ClientToServerMsg::AttachClient { cli_assets, .. } = prepared.opening else {
+            panic!("expected an existing attachment");
+        };
+        assert_eq!(cli_assets.retains_source_on_switch, !headless);
     }
 }
 

@@ -1156,7 +1156,7 @@ pub enum SessionCommand {
 
 #[derive(Debug, Subcommand, Clone, Serialize, Deserialize)]
 pub enum Sessions {
-    /// List active sessions
+    /// List sessions with responding sessions first, oldest socket modification time first
     #[clap(visible_alias = "ls")]
     ListSessions {
         /// Do not add colors and formatting to the list (useful for parsing)
@@ -1171,7 +1171,7 @@ pub enum Sessions {
         #[clap(long)]
         exited: bool,
 
-        /// List the sessions in reverse order (default is ascending order)
+        /// Reverse the display order without changing attachment indices
         #[clap(short, long)]
         reverse: bool,
     },
@@ -1196,7 +1196,7 @@ pub enum Sessions {
         #[clap(short('b'), long, value_parser)]
         create_background: bool,
 
-        /// Number of the session index in the active sessions ordered creation date.
+        /// Zero-based index of a responding local session, oldest socket modification time first
         #[clap(long, value_parser)]
         index: Option<usize>,
 
@@ -2743,6 +2743,9 @@ pub struct TerminalArgs {
     /// Session name, local or on the --remote host; without one, attach to the only running
     /// session (locally, create one when none is running).
     pub session_name: Option<String>,
+    /// Zero-based index of a responding local session, oldest socket modification time first
+    #[clap(long, value_name = "N", conflicts_with_all = ["session_name", "create"])]
+    pub index: Option<usize>,
     /// Create the named session if it does not exist (on the --remote host with --remote).
     #[clap(short, long)]
     pub create: bool,

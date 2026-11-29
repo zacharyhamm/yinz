@@ -1,6 +1,71 @@
 use crate::actions::PathResolution;
 
 #[test]
+fn terminal_index_parses_and_conflicts_with_other_selectors() {
+    use clap::error::ErrorKind;
+    let args = try_parse_cli(["yinz", "terminal", "--index", "0", "--headless"]).unwrap();
+    let Some(Command::Terminal(args)) = args.command else {
+        panic!("expected native terminal command");
+    };
+    assert_eq!(args.index, Some(0));
+    for other in ["named", "--create"] {
+        let error = try_parse_cli(["yinz", "terminal", "--index", "0", other]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+    }
+    for invalid in ["-1", "1.0", "abc", "18446744073709551616"] {
+        assert!(try_parse_cli(["yinz", "terminal", &format!("--index={invalid}")]).is_err());
+    }
+}
+
+#[test]
+fn terminal_index_help_describes_the_local_order() {
+    let help = try_parse_cli(["yinz", "terminal", "--help"])
+        .unwrap_err()
+        .to_string();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("--index <N>"), "{help}");
+    assert!(
+        help.contains("Zero-based index of a responding local session"),
+        "{help}"
+    );
+    assert!(
+        help.contains("oldest socket modification time first"),
+        "{help}"
+    );
+}
+
+#[test]
+fn ansi_attach_index_help_describes_the_local_order() {
+    let help = try_parse_cli(["yinz", "attach", "--help"])
+        .unwrap_err()
+        .to_string();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        help.contains("Zero-based index of a responding local session"),
+        "{help}"
+    );
+    assert!(
+        help.contains("oldest socket modification time first"),
+        "{help}"
+    );
+}
+
+#[test]
+fn list_sessions_order_help_describes_default_and_reverse() {
+    let help = try_parse_cli(["yinz", "list-sessions", "--help"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        help.contains("responding sessions first, oldest socket modification time first"),
+        "{help}"
+    );
+    assert!(
+        help.contains("Reverse the display order without changing attachment indices"),
+        "{help}"
+    );
+}
+
+#[test]
 fn native_startup_dimensions_flags() {
     let omitted = try_parse_cli(["yinz", "terminal"]).unwrap();
     let explicit = try_parse_cli(["yinz", "terminal", "--cols", "120", "--rows", "40"]).unwrap();

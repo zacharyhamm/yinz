@@ -32,6 +32,7 @@ pub struct Connection {
     /// The bound every write keeps after the opening, chosen by the opener: only a window
     /// that recovers a lost forward bounds its writes, so a stalled tunnel becomes a loss.
     pub write_timeout: Option<Duration>,
+    pub(crate) indexed: bool,
 }
 
 /// How a forwarded attachment's writes and opening are bounded.
@@ -97,7 +98,18 @@ pub fn connect_to(
     target: Option<&yinz_types::data::SessionConnection>,
     deadline: Option<Instant>,
 ) -> Result<Connection> {
-    let sessions = yinz_session::sessions::get_sessions(paths).map_err(|kind| {
+    use yinz_session::sessions::{get_responding_sessions_in_index_order, get_sessions};
+    let indexed = startup_index(args, target).is_some();
+    ensure!(
+        !indexed || original_opts.session.is_none(),
+        "yinz terminal --index cannot be used with --session"
+    );
+    let sessions = if indexed {
+        get_responding_sessions_in_index_order(paths)
+    } else {
+        get_sessions(paths)
+    }
+    .map_err(|kind| {
         anyhow!(
             "{}",
             yinz_cli::sessions::session_listing_error_message(paths, kind)
@@ -109,34 +121,51 @@ pub fn connect_to(
         env,
         opening,
     } = prepare_connection(paths, args, original_opts, size, target, &sessions)?;
-    anyhow::ensure!(
-        deadline.is_none_or(|deadline| Instant::now() < deadline),
-        "timed out preparing session {name:?}"
-    );
-    let path = paths.socket_dir().join(&name);
-    let stream = if new {
-        std::fs::create_dir_all(paths.socket_dir()).context("create session socket directory")?;
-        yinz_client::spawn_server_with_termios(
-            &path,
-            original_opts.debug,
-            &name.clone().into(),
-            &env,
-            Some(&None),
-        )
-        .map_err(|error| anyhow!("{}", yinz_client::spawn_server_failure_message(&error)))?;
-        // The double-fork launcher can exit before the daemon binds its socket.
-        connect_with_deadline(
-            &path,
-            deadline.map_or(CONNECT_TO_SERVER_TIMEOUT, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            }),
-            CONNECT_TO_SERVER_RETRY_INTERVAL,
-        )
-        .map_err(|error| spawned_server_connect_error(&name, &path, &error, paths.log_file()))?
-    } else {
-        yinz_ipc::consts::ipc_connect(&path).map_err(|error| connect_error(&name, &path, &error))?
+    let attach = || {
+        ensure!(
+            deadline.is_none_or(|deadline| Instant::now() < deadline),
+            "timed out preparing session {name:?}"
+        );
+        let path = paths.socket_dir().join(&name);
+        let stream = if new {
+            std::fs::create_dir_all(paths.socket_dir())
+                .context("create session socket directory")?;
+            yinz_client::spawn_server_with_termios(
+                &path,
+                original_opts.debug,
+                &name.clone().into(),
+                &env,
+                Some(&None),
+            )
+            .map_err(|error| anyhow!("{}", yinz_client::spawn_server_failure_message(&error)))?;
+            // The double-fork launcher can exit before the daemon binds its socket.
+            connect_with_deadline(
+                &path,
+                deadline.map_or(CONNECT_TO_SERVER_TIMEOUT, |deadline| {
+                    deadline.saturating_duration_since(Instant::now())
+                }),
+                CONNECT_TO_SERVER_RETRY_INTERVAL,
+            )
+            .map_err(|error| spawned_server_connect_error(&name, &path, &error, paths.log_file()))?
+        } else {
+            yinz_ipc::consts::ipc_connect(&path)
+                .map_err(|error| connect_error(&name, &path, &error))?
+        };
+        open(stream, name.clone(), Endpoint::Local, opening, deadline, None)
     };
-    open(stream, name, Endpoint::Local, opening, deadline, None)
+    if indexed {
+        let mut connection = attach().map_err(|error| indexed_attachment_error(&name, error))?;
+        connection.indexed = true;
+        Ok(connection)
+    } else {
+        attach()
+    }
+}
+
+pub(crate) fn indexed_attachment_error(name: &str, error: anyhow::Error) -> anyhow::Error {
+    error.context(format!(
+        "Indexed attachment to session {name:?} failed. Refresh the session order with `yinz list-sessions`"
+    ))
 }
 
 /// Why the client could not reach a session's socket, naming the session and what to retry.
@@ -335,6 +364,7 @@ fn open(
         name,
         endpoint,
         write_timeout,
+        indexed: false,
     })
 }
 
@@ -505,7 +535,8 @@ pub(crate) fn prepare_connection(
         args.session_name.is_some() || opts.session.is_some(),
         |target| target.name.is_some(),
     );
-    let new = !sessions.iter().any(|(session, _)| session.as_str() == name)
+    let new = startup_index(args, target).is_none()
+        && !sessions.iter().any(|(session, _)| session.as_str() == name)
         && !(named && exists_without_answering(paths, &name)?);
     let resurrection = if new && named {
         let session_name = SessionName::new(&name);
@@ -633,12 +664,30 @@ pub(crate) fn ambiguous_session_message(sessions: &[(SessionName, Duration)]) ->
     )
 }
 
+fn startup_index(
+    args: &TerminalArgs,
+    target: Option<&yinz_types::data::SessionConnection>,
+) -> Option<usize> {
+    target.is_none().then_some(args.index).flatten()
+}
+
 fn select_session_name(
     args: &TerminalArgs,
     opts: &CliArgs,
     sessions: &[(yinz_types::internal_ids::SessionName, Duration)],
     target: Option<&yinz_types::data::SessionConnection>,
 ) -> Result<String> {
+    if let Some(index) = startup_index(args, target) {
+        return sessions
+            .get(index)
+            .map(|(name, _)| name.to_string())
+            .with_context(|| {
+                format!(
+                    "No local session at index {index}. Responding sessions: {}. Check `yinz list-sessions`.",
+                    sessions.len()
+                )
+            });
+    }
     let explicit = match target {
         Some(target) => target.name.as_ref().map(|name| name.as_str()),
         None => args.session_name.as_deref().or(opts.session.as_deref()),
@@ -795,6 +844,19 @@ pub fn headless_since(
     args: &TerminalArgs,
     started: Instant,
 ) -> Result<()> {
+    let result = capture_headless(&mut connection, args, started);
+    if connection.indexed {
+        result.map_err(|error| indexed_attachment_error(&connection.name, error))
+    } else {
+        result
+    }
+}
+
+fn capture_headless(
+    connection: &mut Connection,
+    args: &TerminalArgs,
+    started: Instant,
+) -> Result<()> {
     let size = args.opening_size();
     let mut state = TerminalState::new(size.rows, size.cols);
     let mut recorder = Recorder::new(args.record.as_deref());
@@ -853,6 +915,7 @@ pub fn headless_since(
                         .context("apply headless native frame")?;
                     recorder.frame(&frame)?;
                     last_frame = Some(applied.seq);
+                    connection.indexed = false;
                     send(
                         &connection.sender,
                         ClientToServerMsg::RenderFrameAck { seq: applied.seq },
