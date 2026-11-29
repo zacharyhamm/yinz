@@ -20,6 +20,7 @@ pub(super) mod sequential_ssh {
     use yinz_native_terminal::emulation::terminal::TerminalState;
 
     const HOST: &str = "yinz-remote-pane";
+    const GUEST_CONFIG: &str = "~/.config/yinz/config.kdl";
     const TIMEOUT: Duration = Duration::from_secs(120);
 
     #[test]
@@ -79,7 +80,16 @@ pub(super) mod sequential_ssh {
     impl Far {
         fn new() -> Self {
             let root = format!("/tmp/{}", unique("yntr"));
-            far(&format!("mkdir -p {root}"), None);
+            // Direct `terminal --remote --create` sessions load the guest's default config.
+            // Provide one on a fresh guest so the first-run wizard cannot take input focus.
+            far(
+                &format!(
+                    "mkdir -p {root} ~/.config/yinz && cat > {root}/config.kdl && \
+                     if [ ! -e {GUEST_CONFIG} ] && [ ! -L {GUEST_CONFIG} ]; then \
+                     ln -s {root}/config.kdl {GUEST_CONFIG}; fi"
+                ),
+                Some("show_startup_tips false\n"),
+            );
             Self {
                 sessions: Default::default(),
                 root,
@@ -104,8 +114,7 @@ pub(super) mod sequential_ssh {
                 "layout {{ pane borderless=true command=\"{command}\" {{ args {}; }}; }}",
                 args.join(" ")
             );
-            // An explicit config keeps a fresh fixture's setup wizard from taking input focus.
-            let config = self.upload("config.kdl", "show_startup_tips false\n");
+            let config = format!("{}/config.kdl", self.root);
             far(
                 &format!(
                     "yinz --config {} --layout-string {} attach --create-background {name}",
@@ -127,7 +136,10 @@ pub(super) mod sequential_ssh {
     impl Drop for Far {
         fn drop(&mut self) {
             let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let mut script = format!("rm -rf {}", self.root);
+            let root = &self.root;
+            let mut script = format!(
+                "if [ {GUEST_CONFIG} -ef {root}/config.kdl ]; then rm {GUEST_CONFIG}; fi; rm -rf {root}"
+            );
             for name in sessions.iter() {
                 script.push_str(&format!("; yinz kill-session {name} >/dev/null 2>&1"));
             }
