@@ -7275,97 +7275,142 @@ fn startup_error_exit_before_first_frame_is_reported_only_with_the_window() {
     }
 }
 
-#[test]
-fn indexed_graphical_startup_installs_context_for_normal_exit() {
+fn start_indexed_graphical_app(
+    desktop: bool,
+    exit_reason: Option<ExitReason>,
+) -> (tempfile::TempDir, App, mpsc::Receiver<u64>) {
     use interprocess::os::unix::uds_local_socket::Stream;
-    use std::cell::Cell;
     use std::os::unix::net::UnixListener;
     use yinz_ipc::ipc::{IpcReceiverWithContext, IpcRecv};
 
-    for show_errors in [false, true] {
-        let root = tempfile::tempdir_in("/tmp").unwrap();
-        let paths =
-            yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
-                .unwrap();
-        std::fs::create_dir_all(paths.socket_dir()).unwrap();
-        let listener = UnixListener::bind(paths.socket_dir().join("selected")).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let (wake, ready) = mpsc::channel();
-        let mut config = Config::default();
-        config.terminal.system_fonts = Some(false);
-        let args = TerminalArgs {
-            index: Some(0),
-            duration_secs: (!show_errors).then_some(15),
-            ..Default::default()
-        };
-        let mut app = App::new(
-            Arc::new(paths),
-            args,
-            CliArgs::default(),
-            (config, Options::default()),
-            Arc::new(move |id| wake.send(id).is_ok()),
-            Clipboard::in_memory,
-        )
-        .unwrap();
-        app.show_errors = show_errors;
-        assert!(matches!(app.recorder, Recorder::Disabled));
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let accept = || {
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    let stream = loop {
-                        match listener.accept() {
-                            Ok((stream, _)) => break stream,
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                assert!(Instant::now() < deadline, "client did not connect");
-                                std::thread::park_timeout(Duration::from_millis(5));
-                            },
-                            Err(error) => panic!("accept indexed client: {error}"),
-                        }
-                    };
-                    stream.set_nonblocking(false).unwrap();
-                    let peer = IpcReceiverWithContext::<ClientToServerMsg>::new(
-                        Stream::from(stream).into(),
-                    );
-                    peer.set_recv_timeout(Some(Duration::from_secs(5))).unwrap();
-                    peer
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
+    std::fs::create_dir_all(paths.socket_dir()).unwrap();
+    let listener = UnixListener::bind(paths.socket_dir().join("selected")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (wake, ready) = mpsc::channel();
+    let mut config = Config::default();
+    config.terminal.system_fonts = Some(false);
+    let args = TerminalArgs {
+        index: Some(0),
+        duration_secs: (!desktop).then_some(15),
+        ..Default::default()
+    };
+    let show_errors = shows_startup_errors(&args, false);
+    let mut app = App::new(
+        Arc::new(paths),
+        args,
+        CliArgs::default(),
+        (config, Options::default()),
+        Arc::new(move |id| wake.send(id).is_ok()),
+        Clipboard::in_memory,
+    )
+    .unwrap();
+    app.show_errors = show_errors;
+    assert!(matches!(app.recorder, Recorder::Disabled));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let accept = || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "client did not connect");
+                            std::thread::park_timeout(Duration::from_millis(5));
+                        },
+                        Err(error) => panic!("accept indexed client: {error}"),
+                    }
                 };
-                let mut probe = accept();
-                assert!(matches!(
-                    probe.recv_client_msg(),
-                    IpcRecv::Msg(ClientToServerMsg::ConnStatus, _)
-                ));
-                probe
-                    .get_sender::<ServerToClientMsg>()
-                    .unwrap()
-                    .send_server_msg(advertisement(None))
-                    .unwrap();
-                let mut peer = accept();
-                assert!(matches!(
-                    peer.recv_client_msg(),
-                    IpcRecv::Msg(ClientToServerMsg::AttachClient { .. }, _)
-                ));
+                stream.set_nonblocking(false).unwrap();
+                let peer =
+                    IpcReceiverWithContext::<ClientToServerMsg>::new(Stream::from(stream).into());
+                peer.set_recv_timeout(Some(Duration::from_secs(5))).unwrap();
+                peer
+            };
+            let mut probe = accept();
+            assert!(matches!(
+                probe.recv_client_msg(),
+                IpcRecv::Msg(ClientToServerMsg::ConnStatus, _)
+            ));
+            probe
+                .get_sender::<ServerToClientMsg>()
+                .unwrap()
+                .send_server_msg(advertisement(None))
+                .unwrap();
+            drop(probe);
+            let mut peer = accept();
+            assert!(matches!(
+                peer.recv_client_msg(),
+                IpcRecv::Msg(ClientToServerMsg::AttachClient { .. }, _)
+            ));
+            if let Some(exit_reason) = exit_reason {
                 peer.get_sender::<ServerToClientMsg>()
                     .unwrap()
-                    .send_server_msg(ServerToClientMsg::Exit {
-                        exit_reason: ExitReason::Normal,
-                    })
+                    .send_server_msg(ServerToClientMsg::Exit { exit_reason })
                     .unwrap();
-            });
-            app.start_session(None).unwrap();
-            assert_eq!(
-                ready.recv_timeout(Duration::from_secs(5)),
-                Ok(app.connection_id)
-            );
-            let exited = Cell::new(false);
-            app.receive_active_message(Instant::now(), || exited.set(true));
-            assert_eq!(exited.get(), !show_errors);
-            assert_eq!(app.startup_error.is_some(), show_errors);
-            let error = format!("{:#}", app.error.as_ref().unwrap());
-            for expected in ["selected", "yinz list-sessions", "before the first repaint"] {
-                assert!(error.contains(expected), "{error}");
             }
         });
+        app.start_session(None).unwrap();
+    });
+    (root, app, ready)
+}
+
+#[test]
+fn indexed_graphical_startup_installs_context_for_normal_exit() {
+    for desktop in [false, true] {
+        let (_root, mut app, ready) =
+            start_indexed_graphical_app(desktop, Some(ExitReason::Normal));
+        assert_eq!(
+            ready.recv_timeout(Duration::from_secs(5)),
+            Ok(app.connection_id)
+        );
+        let exited = std::cell::Cell::new(false);
+        app.receive_active_message(Instant::now(), || exited.set(true));
+        assert_eq!(exited.get(), !desktop);
+        assert_eq!(app.startup_error.is_some(), desktop);
+        let error = format!("{:#}", app.error.as_ref().unwrap());
+        for expected in ["selected", "yinz list-sessions", "before the first repaint"] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+}
+
+#[test]
+fn indexed_graphical_startup_routes_initial_palette_write_failure() {
+    for desktop in [false, true] {
+        let (_root, mut app, _ready) = start_indexed_graphical_app(desktop, None);
+        // The peer has closed after reading AttachClient. Run the same publication as
+        // resumed, before dispatching the reader's close. Without a display the palette
+        // supplies the first write.
+        let mut exited = false;
+        app.publish_initial_attachment_state(|| exited = true);
+        assert_eq!(exited, !desktop);
+        assert!(!app.connection_geometry.received_frame);
+        assert_eq!(app.startup_error.is_some(), desktop);
+        let error = app.error.as_ref().unwrap();
+        assert!(error.is::<session::SendFailed>(), "{error:#}");
+        assert!(
+            error.downcast_ref::<std::io::Error>().is_some(),
+            "{error:#}"
+        );
+        let diagnostic = format!("{error:#}");
+        for expected in [
+            "selected",
+            "yinz list-sessions",
+            "send native client message",
+        ] {
+            assert!(diagnostic.contains(expected), "{diagnostic}");
+            if let Some(text) = &app.startup_error {
+                assert!(text.contains(expected), "{text}");
+            }
+        }
+        if desktop {
+            assert_eq!(app.error_title, STARTUP_FAILED_TITLE);
+            assert!(app.sender.is_none());
+        }
     }
 }
 

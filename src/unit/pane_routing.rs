@@ -356,20 +356,37 @@ fn ansi_unnamed_attach_keeps_age_order() {
     use std::time::{Instant, SystemTime};
     let dir = tempfile::tempdir().unwrap();
     let stalled = Session::with_unresponsive_probes(dir.path(), "oldest", 2);
-    let metadata = std::fs::metadata(&stalled.path).unwrap();
-    let old = metadata
-        .created()
-        .unwrap_or_else(|_| metadata.modified().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while SystemTime::now() < old + Duration::from_millis(1250) {
+    let display_timestamp = |metadata: &std::fs::Metadata| {
+        metadata
+            .created()
+            .unwrap_or_else(|_| metadata.modified().unwrap())
+    };
+    let bind_newer = |previous: &Session, name| {
+        let earlier = std::fs::metadata(&previous.path).unwrap();
+        let after = display_timestamp(&earlier).max(earlier.modified().unwrap())
+            + Duration::from_millis(1250);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while SystemTime::now() < after {
+            assert!(
+                Instant::now() < deadline,
+                "clock did not separate the session ages"
+            );
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        let session = Session::new(dir.path(), name);
+        let later = std::fs::metadata(&session.path).unwrap();
         assert!(
-            Instant::now() < deadline,
-            "clock did not separate the session ages"
+            display_timestamp(&later)
+                .duration_since(display_timestamp(&earlier))
+                .unwrap()
+                > Duration::from_secs(1)
         );
-        std::thread::park_timeout(Duration::from_millis(10));
-    }
-    let _one = Session::new(dir.path(), "one");
-    let _two = Session::new(dir.path(), "two");
+        assert!(earlier.modified().unwrap() < later.modified().unwrap());
+        session
+    };
+    // Newest-first display order now opposes oldest-first index order.
+    let one = bind_newer(&stalled, "one");
+    let _two = bind_newer(&one, "two");
     let output = outside_command(dir.path()).arg("attach").output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
@@ -378,17 +395,15 @@ fn ansi_unnamed_attach_keeps_age_order() {
         text.starts_with("Please specify the session to attach to"),
         "{text}"
     );
-    for name in ["one", "two"] {
+    let rows: Vec<_> = text.lines().skip(2).collect();
+    assert_eq!(rows.len(), 3, "{text}");
+    for (row, name) in rows.iter().zip(["two", "one", "oldest"]) {
         assert!(
-            text.find(name).unwrap() < text.find("oldest").unwrap(),
+            row.starts_with(&format!("\x1b[32;1m{name}\x1b[m [Created ")),
             "{text}"
         );
     }
-    let last = text.lines().last().unwrap();
-    assert!(
-        last.contains("oldest") && last.contains("UNRESPONSIVE"),
-        "{text}"
-    );
+    assert!(rows[2].contains("UNRESPONSIVE"), "{text}");
 }
 
 #[test]

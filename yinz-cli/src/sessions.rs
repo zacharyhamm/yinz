@@ -83,6 +83,9 @@ fn format_listed_session_line(
 ) -> String {
     let mut suffix = match kind {
         SessionListing::Exited => "(EXITED - attach to resurrect)".to_string(),
+        SessionListing::Unresponsive if current => {
+            "(UNRESPONSIVE - see `yinz kill-session --help`)".to_string()
+        },
         SessionListing::Unresponsive => {
             format!("(UNRESPONSIVE - run `yinz kill-session {session_name}`)")
         },

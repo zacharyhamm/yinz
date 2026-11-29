@@ -1,9 +1,13 @@
 use super::*;
 use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
+use prost::Message;
 use std::io::Read;
 use std::os::unix::net::UnixListener;
 use std::time::SystemTime;
-use yinz_ipc::ipc::ClientToServerMsg;
+use yinz_ipc::{
+    client_server_contract::client_server_contract as wire,
+    ipc::{ClientToServerMsg, ExitReason, ServerToClientMsg},
+};
 use yinz_runtime::session_checkpoint::{write_checkpoint, SessionCheckpoint};
 
 fn socket_directory(fixture: &NativeFixture) -> PathBuf {
@@ -275,6 +279,48 @@ fn native_headless_index_never_resurrects_a_disappearing_responder() {
         |recording| recording.grid_and_marker("resurrected-marker").is_some(),
     );
     assert!(recording.grid_and_marker("resurrected-marker").is_some());
+}
+
+#[test]
+fn native_headless_index_reports_normal_exit_after_attach_before_repaint() {
+    let fixture = NativeFixture::new();
+    let name = "selected";
+    let sockets = socket_directory(&fixture);
+    fs::create_dir_all(&sockets).unwrap();
+    let listener = UnixListener::bind(sockets.join(name)).unwrap();
+    let capture = fixture.fixture.path().join("early-exit.frames");
+    let child = GuardedChild::spawn(
+        fixture
+            .command()
+            .args([
+                "terminal",
+                "--index",
+                "0",
+                "--headless",
+                "--duration-secs",
+                "25",
+                "--record",
+            ])
+            .arg(&capture),
+    );
+    let mut peer = negotiation::accept_scripted_attachment(&listener);
+    let exit = wire::ServerToClientMsg::from(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Normal,
+    });
+    negotiation::write_packet(&mut peer, &exit.encode_to_vec());
+    drop(peer);
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    for expected in [
+        "Indexed attachment to session \"selected\" failed",
+        "yinz list-sessions",
+        "Attachment ended before the first repaint",
+    ] {
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    assert!(!capture.exists());
 }
 
 fn ansi_client(command: &mut Command) -> (GuardedChild, fs::File) {

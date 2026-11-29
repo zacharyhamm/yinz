@@ -690,6 +690,10 @@ fn scripted_attachment(
             .env("YINZ_SOCKET_DIR", proxy)
             .args(["--headless", "--duration-secs", duration]),
     );
+    (child, accept_scripted_attachment(listener))
+}
+
+pub(super) fn accept_scripted_attachment(listener: &UnixListener) -> UnixStream {
     let mut probe = accept_scripted(listener);
     assert_eq!(client_message(&read_packet(&mut probe)), Client::ConnStatus);
     write_packet(&mut probe, &advertisement(Some(1)));
@@ -699,7 +703,7 @@ fn scripted_attachment(
         client_message(&read_packet(&mut peer)),
         Client::AttachClient { .. }
     ));
-    (child, peer)
+    peer
 }
 
 /// What one native frame carried for chunked portable delivery. Construction asserts

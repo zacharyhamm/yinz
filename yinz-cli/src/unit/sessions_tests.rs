@@ -56,6 +56,37 @@ fn local_list_index_order_survives_merge_rendering_and_reverse() {
 }
 
 #[test]
+fn local_list_index_order_gives_a_targetless_hint_for_an_unresponsive_current_session() {
+    let current = SessionName::new("wedged ");
+    let rows = [
+        ("wedged".into(), Duration::ZERO, SessionListing::Running),
+        (
+            current.clone(),
+            Duration::ZERO,
+            SessionListing::Unresponsive,
+        ),
+    ];
+    for no_formatting in [false, true] {
+        let mut lines = listing_lines(&rows, no_formatting, false, Some(&current));
+        let other = lines.next().unwrap();
+        assert!(!other.contains("kill-session") && !other.contains("(current)"));
+
+        let line = lines.next().unwrap();
+        let status = if no_formatting {
+            "UNRESPONSIVE"
+        } else {
+            "\x1b[31;1mUNRESPONSIVE\x1b[m"
+        };
+        assert!(
+            line.ends_with(&format!(
+                "({status} - see `yinz kill-session --help`) (current)"
+            )),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn ansi_index_diagnostic_escapes_control_characters_and_literal_escape_syntax() {
     for (name, expected) in [
         ("ordinary-name", "0: ordinary-name (current)"),

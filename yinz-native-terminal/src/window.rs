@@ -2323,8 +2323,20 @@ impl App {
         });
         // Before the first present, which commits Wayland's blur object.
         self.sync_blur();
-        self.refresh_geometry()?;
-        self.publish_palette()
+        Ok(())
+    }
+
+    fn publish_initial_attachment_state(&mut self, exit: impl FnOnce()) {
+        if let Err(error) = self
+            .refresh_geometry()
+            .and_then(|()| self.publish_palette())
+        {
+            if self.indexed_startup.is_some() {
+                self.fail_with(error, exit);
+            } else {
+                self.open_failed(error, exit);
+            }
+        }
     }
 
     fn publish_palette(&self) -> Result<()> {
@@ -3946,10 +3958,13 @@ impl App {
 }
 impl ApplicationHandler<u64> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.surfaces.is_none()
-            && let Err(error) = self.open(event_loop)
-        {
+        if self.surfaces.is_some() {
+            return;
+        }
+        if let Err(error) = self.open(event_loop) {
             self.open_failed(error, || event_loop.exit());
+        } else {
+            self.publish_initial_attachment_state(|| event_loop.exit());
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
