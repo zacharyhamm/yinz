@@ -285,6 +285,24 @@ fn read_session(
     wake();
 }
 
+/// Apply queued renames up to the first exit before retiring a failed writer.
+/// Read at most one queueful so a busy reader cannot delay recovery.
+fn queued_attachment_exit(
+    messages: &Receiver<ReaderResult>,
+    session_name: &mut Option<String>,
+) -> Option<ExitReason> {
+    for message in messages.try_iter().take(READER_QUEUE_CAPACITY) {
+        match message {
+            Ok(ServerToClientMsg::RenamedSession { name }) => {
+                *session_name = Some(name.as_str().to_owned());
+            },
+            Ok(ServerToClientMsg::Exit { exit_reason }) => return Some(exit_reason),
+            _ => {},
+        }
+    }
+    None
+}
+
 struct PendingSwitch {
     handshake: session::Handshake,
     id: u64,
@@ -3047,13 +3065,7 @@ impl App {
                 self.pacer.schedule();
                 return Ok(());
             },
-            Ok(StagedUpdate::Exit(reason)) => {
-                self.pending_switch = None;
-                self.recovery = None;
-                self.finish_attachment(reason)?;
-                self.exit_requested = true;
-                return Ok(());
-            },
+            Ok(StagedUpdate::Exit(reason)) => return self.finish_staged_exit(reason),
             Ok(StagedUpdate::Waiting) => {
                 if was_opening && pending.opening.is_none() {
                     self.pacer.schedule();
@@ -3065,16 +3077,29 @@ impl App {
                 return Ok(());
             },
         };
+        if let Err(error) = pending.report_ready(geometry, self.focused, first.applied.seq) {
+            if recovering
+                && let Some(reason) =
+                    queued_attachment_exit(&pending.messages, &mut self.args.session_name)
+            {
+                return self.finish_staged_exit(reason);
+            }
+            self.pending_failed(error, now);
+            return Ok(());
+        }
         let pending = self
             .pending_switch
             .take()
             .context("finish pending native switch")?;
-        if let Err(error) = pending.report_ready(geometry, self.focused, first.applied.seq) {
-            self.pending_switch = Some(pending);
-            self.pending_failed(error, now);
-            return Ok(());
-        }
         self.adopt_pending(pending, first, geometry, size, now)
+    }
+
+    fn finish_staged_exit(&mut self, reason: ExitReason) -> Result<()> {
+        self.pending_switch = None;
+        self.recovery = None;
+        self.finish_attachment(reason)?;
+        self.exit_requested = true;
+        Ok(())
     }
 
     /// Make a staged destination, a local switch or a recovery attempt, the active attachment

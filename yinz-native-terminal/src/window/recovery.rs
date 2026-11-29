@@ -442,17 +442,12 @@ impl App {
         if !self.recoverable() {
             return;
         }
-        // The server can send its final frame and detach before it closes our write side.
-        // Honor an exit already queued on this attachment even if its last ACK failed.
-        // Limit the scan to one queueful so a busy reader cannot delay recovery.
-        if let Some(messages) = &self.messages {
-            for message in messages.try_iter().take(READER_QUEUE_CAPACITY) {
-                if let Ok(ServerToClientMsg::Exit { exit_reason }) = message {
-                    self.error = self.finish_attachment(exit_reason).err();
-                    self.exit_requested = true;
-                    return;
-                }
-            }
+        if let Some(messages) = &self.messages
+            && let Some(reason) = queued_attachment_exit(messages, &mut self.args.session_name)
+        {
+            self.error = self.finish_attachment(reason).err();
+            self.exit_requested = true;
+            return;
         }
         self.lose_connection(diagnostic, now);
     }

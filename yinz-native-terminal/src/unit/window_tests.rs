@@ -8646,6 +8646,66 @@ fn remote_recovery_honors_a_queued_exit_when_the_final_frame_ack_fails() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn remote_recovery_honors_a_queued_exit_when_staged_confirmation_fails() {
+    for reason in [ExitReason::KickedByHost, ExitReason::Normal] {
+        let (mut app, _active_peer, _active_queue) = connection_lost_app(true);
+        let replacements = Replacements::default();
+        app.recovery = Some(Recovery::new("build host".into(), replacements.reattach()));
+        let now = Instant::now();
+        app.lose_connection("lost".into(), now);
+        app.recovery_tick(now, SystemTime::now());
+
+        let pending = app.pending_switch.as_mut().unwrap();
+        let id = pending.id;
+        let (sender, peer) = switch_peer();
+        pending.opening = None;
+        pending.sender = Some(sender);
+        pending.handshake = session::Handshake::Selected(Default::default(), None);
+        let (queued, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
+        pending.messages = messages;
+        queued.send(Ok(destination_frame())).unwrap();
+        queued
+            .send(Ok(ServerToClientMsg::Exit {
+                exit_reason: reason,
+            }))
+            .unwrap();
+        drop(peer);
+
+        deliver_wake(&mut app, id);
+        assert!(app.exit_requested && app.error.is_none());
+        assert!(app.pending_switch.is_none() && app.sender.is_none());
+        app.recovery_tick(now + FIRST_FRAME_TIMEOUT, SystemTime::now());
+        assert!(app.pending_switch.is_none());
+        assert_eq!(*replacements.names.lock().unwrap(), ["work"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_recovery_reattaches_to_the_last_queued_name_after_a_failed_write() {
+    let (mut app, peer, queued) = connection_lost_app(true);
+    let replacements = Replacements::default();
+    app.recovery = Some(Recovery::new("build host".into(), replacements.reattach()));
+    let (wake, wakes) = mpsc::channel();
+    app.wake_reader = Arc::new(move |id| wake.send(id).is_ok());
+    for name in ["renamed-once", "renamed-twice"] {
+        queued
+            .send(Ok(ServerToClientMsg::RenamedSession { name: name.into() }))
+            .unwrap();
+    }
+    drop(peer);
+    app.send(ClientToServerMsg::Paste("uncertain".into()))
+        .unwrap();
+    assert!(app.lost.borrow().is_some());
+    app.recovery_tick(Instant::now(), SystemTime::now());
+    pump_wakes(&mut app, &wakes, "the reattach request", |app| {
+        app.pending_switch.is_none()
+    });
+    assert_eq!(*replacements.names.lock().unwrap(), ["renamed-twice"]);
+}
+
 /// An attempt's opened result is announced before its reader's first message, and the wake
 /// that takes the opened result also reads what already waits, so a prompt advertisement is
 /// answered at once instead of stalling until the attempt deadline.
