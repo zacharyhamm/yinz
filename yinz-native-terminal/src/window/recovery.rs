@@ -359,8 +359,14 @@ impl App {
             return;
         }
         self.lost.borrow_mut().take();
-        // The reader's channel first, so nothing more from the lost connection is applied.
-        self.messages = None;
+        // Retire the reader before releasing the forward. A rename or detach may already
+        // be queued when a write fails or the machine wakes from sleep.
+        if let Some(messages) = self.messages.take()
+            && let Some(reason) = queued_attachment_exit(&messages, &mut self.args.session_name)
+        {
+            self.finish_recovery_exit(reason);
+            return;
+        }
         // The replacement never saw presses on this attachment. Ignore their releases,
         // just as we ignore releases for buttons pressed before the first repaint.
         for (button, held) in [
@@ -439,16 +445,6 @@ impl App {
         let Some(diagnostic) = self.lost.borrow_mut().take() else {
             return;
         };
-        if !self.recoverable() {
-            return;
-        }
-        if let Some(messages) = &self.messages
-            && let Some(reason) = queued_attachment_exit(messages, &mut self.args.session_name)
-        {
-            self.error = self.finish_attachment(reason).err();
-            self.exit_requested = true;
-            return;
-        }
         self.lose_connection(diagnostic, now);
     }
 
@@ -522,8 +518,15 @@ impl App {
     /// Release an expired destination. A local recovery deadline always schedules a retry,
     /// even when its session label happens to contain an SSH diagnostic.
     pub(super) fn expire_pending(&mut self, now: Instant) -> bool {
-        let Some(pending) = self.pending_switch.take_if(|p| now >= p.deadline) else {
+        if self
+            .pending_switch
+            .as_ref()
+            .is_none_or(|p| now < p.deadline)
+        {
             return false;
+        }
+        let Some(pending) = self.take_failed_switch() else {
+            return true;
         };
         if let Some(attempt) = &pending.attempt {
             let number = attempt.number;
@@ -542,9 +545,23 @@ impl App {
         true
     }
 
+    /// Retire a failed or expired switch. A recovery is still attached to the same session,
+    /// so its queued renames and exit take effect before deciding whether to retry.
+    fn take_failed_switch(&mut self) -> Option<PendingSwitch> {
+        let pending = self.pending_switch.take()?;
+        if pending.attempt.is_some()
+            && let Some(reason) =
+                queued_attachment_exit(&pending.messages, &mut self.args.session_name)
+        {
+            self.finish_recovery_exit(reason);
+            return None;
+        }
+        Some(pending)
+    }
+
     /// Handle an error opening, negotiating or confirming the staged attachment.
     pub(super) fn pending_failed(&mut self, error: anyhow::Error, now: Instant) {
-        let Some(pending) = self.pending_switch.take() else {
+        let Some(pending) = self.take_failed_switch() else {
             return;
         };
         match &pending.attempt {

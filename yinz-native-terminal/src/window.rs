@@ -285,7 +285,7 @@ fn read_session(
     wake();
 }
 
-/// Apply queued renames up to the first exit before retiring a failed writer.
+/// Apply queued renames up to the first exit before retiring an attachment.
 /// Read at most one queueful so a busy reader cannot delay recovery.
 fn queued_attachment_exit(
     messages: &Receiver<ReaderResult>,
@@ -3065,7 +3065,11 @@ impl App {
                 self.pacer.schedule();
                 return Ok(());
             },
-            Ok(StagedUpdate::Exit(reason)) => return self.finish_staged_exit(reason),
+            Ok(StagedUpdate::Exit(reason)) => {
+                self.pending_switch = None;
+                self.finish_recovery_exit(reason);
+                return Ok(());
+            },
             Ok(StagedUpdate::Waiting) => {
                 if was_opening && pending.opening.is_none() {
                     self.pacer.schedule();
@@ -3078,12 +3082,6 @@ impl App {
             },
         };
         if let Err(error) = pending.report_ready(geometry, self.focused, first.applied.seq) {
-            if recovering
-                && let Some(reason) =
-                    queued_attachment_exit(&pending.messages, &mut self.args.session_name)
-            {
-                return self.finish_staged_exit(reason);
-            }
             self.pending_failed(error, now);
             return Ok(());
         }
@@ -3094,12 +3092,10 @@ impl App {
         self.adopt_pending(pending, first, geometry, size, now)
     }
 
-    fn finish_staged_exit(&mut self, reason: ExitReason) -> Result<()> {
-        self.pending_switch = None;
+    fn finish_recovery_exit(&mut self, reason: ExitReason) {
         self.recovery = None;
-        self.finish_attachment(reason)?;
+        self.error = self.finish_attachment(reason).err();
         self.exit_requested = true;
-        Ok(())
     }
 
     /// Make a staged destination, a local switch or a recovery attempt, the active attachment
@@ -3848,6 +3844,10 @@ impl ApplicationHandler<u64> for App {
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         self.sample_suspend(Instant::now(), SystemTime::now());
+        if self.exit_requested {
+            event_loop.exit();
+            return;
+        }
         if let Err(error) = self.event(event, || event_loop.exit()) {
             self.fail(error, event_loop);
         }
@@ -3867,6 +3867,10 @@ impl ApplicationHandler<u64> for App {
         let now = Instant::now();
         // A wake after a sleep must not apply anything from a forward the sleep made stale.
         self.sample_suspend(now, SystemTime::now());
+        if self.exit_requested {
+            event_loop.exit();
+            return;
+        }
         if id != self.connection_id {
             if let Err(error) = self.receive_switch(id, now) {
                 self.fail(error, event_loop);

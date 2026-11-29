@@ -8649,7 +8649,14 @@ fn remote_recovery_honors_a_queued_exit_when_the_final_frame_ack_fails() {
 #[cfg(unix)]
 #[test]
 fn remote_recovery_honors_a_queued_exit_when_staged_confirmation_fails() {
-    for reason in [ExitReason::KickedByHost, ExitReason::Normal] {
+    for (message, reason) in [
+        (destination_frame(), ExitReason::KickedByHost),
+        (destination_frame(), ExitReason::Normal),
+        (
+            advertisement(Some(yinz_types::render_negotiation::REVISION)),
+            ExitReason::KickedByHost,
+        ),
+    ] {
         let (mut app, _active_peer, _active_queue) = connection_lost_app(true);
         let replacements = Replacements::default();
         app.recovery = Some(Recovery::new("build host".into(), replacements.reattach()));
@@ -8662,10 +8669,12 @@ fn remote_recovery_honors_a_queued_exit_when_staged_confirmation_fails() {
         let (sender, peer) = switch_peer();
         pending.opening = None;
         pending.sender = Some(sender);
-        pending.handshake = session::Handshake::Selected(Default::default(), None);
+        if matches!(&message, ServerToClientMsg::RenderFrame { .. }) {
+            pending.handshake = session::Handshake::Selected(Default::default(), None);
+        }
         let (queued, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
         pending.messages = messages;
-        queued.send(Ok(destination_frame())).unwrap();
+        queued.send(Ok(message)).unwrap();
         queued
             .send(Ok(ServerToClientMsg::Exit {
                 exit_reason: reason,
@@ -8679,6 +8688,68 @@ fn remote_recovery_honors_a_queued_exit_when_staged_confirmation_fails() {
         app.recovery_tick(now + FIRST_FRAME_TIMEOUT, SystemTime::now());
         assert!(app.pending_switch.is_none());
         assert_eq!(*replacements.names.lock().unwrap(), ["work"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_recovery_honors_queued_rename_and_exit_at_the_attempt_deadline() {
+    let (mut app, _peer, _queue) = connection_lost_app(true);
+    let replacements = Replacements::default();
+    app.recovery = Some(Recovery::new("build host".into(), replacements.reattach()));
+    let now = Instant::now();
+    app.lose_connection("lost".into(), now);
+    app.recovery_tick(now, SystemTime::now());
+
+    let pending = app.pending_switch.as_mut().unwrap();
+    let deadline = pending.deadline;
+    let (queued, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
+    pending.messages = messages;
+    queued
+        .send(Ok(ServerToClientMsg::RenamedSession {
+            name: "renamed".into(),
+        }))
+        .unwrap();
+    queued
+        .send(Ok(ServerToClientMsg::Exit {
+            exit_reason: ExitReason::Error("ended".into()),
+        }))
+        .unwrap();
+
+    app.recovery_tick(deadline, SystemTime::now());
+    assert_eq!(app.session_label(), "renamed");
+    assert!(app.exit_requested && app.recovery.is_none() && app.pending_switch.is_none());
+    assert_eq!(app.error.unwrap().to_string(), "ended");
+    assert_eq!(*replacements.names.lock().unwrap(), ["work"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_recovery_preserves_queued_control_messages_across_suspend() {
+    for exit in [false, true] {
+        let (mut app, _peer, queued) = connection_lost_app(true);
+        let replacements = Replacements::default();
+        app.recovery = Some(Recovery::new("build host".into(), replacements.reattach()));
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        app.sample_suspend(now, wall);
+        queued
+            .send(Ok(ServerToClientMsg::RenamedSession {
+                name: "renamed".into(),
+            }))
+            .unwrap();
+        if exit {
+            queued
+                .send(Ok(ServerToClientMsg::Exit {
+                    exit_reason: ExitReason::Normal,
+                }))
+                .unwrap();
+        }
+        app.sample_suspend(now, wall + Duration::from_secs(6));
+        assert_eq!(app.session_label(), "renamed");
+        assert_eq!(app.exit_requested, exit);
+        assert_eq!(app.recovering(), !exit);
+        assert!(app.messages.is_none() && app.error.is_none());
     }
 }
 
