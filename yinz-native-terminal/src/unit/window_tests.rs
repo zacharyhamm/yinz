@@ -8611,6 +8611,41 @@ fn remote_recovery_honors_server_exit_on_either_side_of_adoption() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn remote_recovery_honors_a_queued_exit_when_the_final_frame_ack_fails() {
+    for reason in [
+        ExitReason::KickedByHost,
+        ExitReason::Normal,
+        ExitReason::Disconnect,
+        ExitReason::Error("operator ended the attachment".into()),
+    ] {
+        let (mut app, peer, queued) = connection_lost_app(true);
+        app.recovery = Some(Recovery::new(
+            "build host".into(),
+            Replacements::default().reattach(),
+        ));
+        queued.send(Ok(destination_frame())).unwrap();
+        queued
+            .send(Ok(ServerToClientMsg::Exit {
+                exit_reason: reason.clone(),
+            }))
+            .unwrap();
+        drop(peer);
+        let frame = receive_message(app.messages.as_ref()).unwrap().unwrap();
+        app.handle_message(frame, || panic!("unexpected exit on frame"))
+            .unwrap();
+        assert!(app.lost.borrow().is_some(), "the final ACK must fail");
+        app.recovery_tick(Instant::now(), SystemTime::now());
+        assert!(app.exit_requested);
+        assert!(!app.recovering() && app.pending_switch.is_none());
+        match reason {
+            ExitReason::Error(message) => assert_eq!(app.error.unwrap().to_string(), message),
+            _ => assert!(app.error.is_none()),
+        }
+    }
+}
+
 /// An attempt's opened result is announced before its reader's first message, and the wake
 /// that takes the opened result also reads what already waits, so a prompt advertisement is
 /// answered at once instead of stalling until the attempt deadline.
@@ -8679,13 +8714,8 @@ fn remote_recovery_ignores_stale_traffic_and_superseded_attempts() {
     let replacements = Replacements::default();
     let mut window = RemoteWindow::attach(TEST, true, &replacements);
     // Traffic still queued from the old connection when a write fails.
-    let (queued, messages) = mpsc::sync_channel(4);
+    let (queued, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
     queued.send(Ok(destination_frame())).unwrap();
-    queued
-        .send(Ok(ServerToClientMsg::Exit {
-            exit_reason: ExitReason::Normal,
-        }))
-        .unwrap();
     let old = window.app.connection_id;
     window.app.messages = Some(messages);
     let error = std::io::Error::from(std::io::ErrorKind::WouldBlock);
@@ -8703,8 +8733,12 @@ fn remote_recovery_ignores_stale_traffic_and_superseded_attempts() {
         deliver_wake(&mut window.app, old);
     }
     assert!(
-        queued.send(Ok(destination_frame())).is_err(),
-        "the old channel is gone"
+        queued
+            .send(Ok(ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Normal,
+            }))
+            .is_err(),
+        "an exit from the retired reader cannot reach the window"
     );
     assert!(!window.app.exit_requested && window.app.recovering());
     assert_eq!(window.app.state.screen().cell(0, 0).character(), before);

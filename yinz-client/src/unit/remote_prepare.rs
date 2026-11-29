@@ -326,6 +326,25 @@ fn discovery_attaches_the_only_running_session_and_keeps_its_bootstrap_category(
 }
 
 #[test]
+fn unresponsive_bootstrap_keeps_retrying_when_the_name_matches_a_permanent_error() {
+    use crate::remote_failure::{ConnectionFailure, FailureKind};
+    let cancelled = AtomicBool::new(false);
+    for name in ["administratively prohibited", "Yinz compatibility mismatch"] {
+        let message = format!("remote session {name:?} is unresponsive; refusing to replace it");
+        let stub = Stub::new(&format!(
+            r#"echo 'YINZ_REMOTE_ERROR "unresponsive"' >&2; echo 'Error: {message}' >&2; exit 1"#
+        ));
+        let error = stub
+            .prepare(RemoteTarget::Attach(name.into()), later(), &cancelled)
+            .unwrap_err();
+        let failure = ConnectionFailure::classify(error, &cancelled);
+        assert_eq!(failure.kind, FailureKind::Retryable);
+        assert_eq!(failure.diagnostic, format!("{HOST} reported: {message}"));
+        assert_eq!(stub.calls().len(), 1, "only the requested bootstrap runs");
+    }
+}
+
+#[test]
 fn a_category_without_the_remote_error_line_is_a_generic_bootstrap_failure() {
     let stub = Stub::new(r#"echo 'YINZ_REMOTE_ERROR "session_missing"' >&2; exit 1"#);
     let idle = AtomicBool::new(false);

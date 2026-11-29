@@ -73,16 +73,18 @@ impl ConnectionFailure {
         let diagnostic = format!("{error:#}");
         let kind = if cancelled.load(Ordering::Acquire) {
             FailureKind::Cancelled
-        } else if error.downcast_ref::<BootstrapError>().is_some_and(|error| {
-            !matches!(
-                error.category,
-                BootstrapCategory::Unresponsive | BootstrapCategory::Other
-            )
-        }) || permanent_diagnostic(&error.root_cause().to_string())
-        {
-            FailureKind::Permanent
         } else {
-            FailureKind::Retryable
+            match error.downcast_ref::<BootstrapError>().map(|e| e.category) {
+                Some(BootstrapCategory::Unresponsive) => FailureKind::Retryable,
+                None | Some(BootstrapCategory::Other) => {
+                    if permanent_diagnostic(&error.root_cause().to_string()) {
+                        FailureKind::Permanent
+                    } else {
+                        FailureKind::Retryable
+                    }
+                },
+                Some(_) => FailureKind::Permanent,
+            }
         };
         Self { kind, diagnostic }
     }

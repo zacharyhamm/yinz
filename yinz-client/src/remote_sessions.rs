@@ -1,4 +1,5 @@
 //! SSH discovery and forwarding shared by startup and the attached session picker.
+use crate::remote_failure::{reported_error, BootstrapCategory, BootstrapError};
 use interprocess::local_socket::prelude::*;
 use serde::{Deserialize, Serialize};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
@@ -104,13 +105,14 @@ fn ssh_failure(what: &str, host: &str, output: &std::process::Output) -> anyhow:
 /// Explain a failed remote bootstrap or discovery from its stderr. A remote that rejects
 /// `--bootstrap-version` or the subcommand predates [`REMOTE_BOOTSTRAP_VERSION`]; one that
 /// rejects another flag is older but versioned; one that parsed it but disagrees says so.
-/// A missing or already existing session is reported in the remote's own words.
+/// A missing, already existing or unresponsive session is reported in the remote's own words.
 pub fn bootstrap_failure(host: &str, stderr: &[u8]) -> Option<anyhow::Error> {
-    use crate::remote_failure::{reported_error, BootstrapCategory, BootstrapError};
     let stderr = String::from_utf8_lossy(stderr);
     let mut lines = stderr.lines().map(str::trim);
     if let Some((
-        category @ (BootstrapCategory::SessionMissing | BootstrapCategory::SessionExists),
+        category @ (BootstrapCategory::SessionMissing
+        | BootstrapCategory::SessionExists
+        | BootstrapCategory::Unresponsive),
         reported,
     )) = reported_error(&stderr)
     {
@@ -412,8 +414,13 @@ fn compatible_bootstrap_with_version(
         Some(cancelled),
     )
     .context("run versioned SSH bootstrap")?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if output.status.success()
-        || !String::from_utf8_lossy(&output.stderr).contains("Yinz compatibility mismatch")
+        || !stderr.contains("Yinz compatibility mismatch")
+        || matches!(
+            reported_error(&stderr),
+            Some((BootstrapCategory::Unresponsive, _))
+        )
     {
         return Ok((output, original));
     }

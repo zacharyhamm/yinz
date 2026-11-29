@@ -238,6 +238,7 @@ const NO_DISPLAY: &str =
      desktop session or use --headless";
 /// A decoded server message or a local failure to read one.
 type ReaderResult = Result<ServerToClientMsg>;
+const READER_QUEUE_CAPACITY: usize = 2;
 type ReaderWake = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
 struct AttachedSender(Sender);
@@ -316,7 +317,7 @@ impl PendingSwitch {
     fn stage(app: &App, id: u64, target: SessionConnection, destination: String) -> Result<Self> {
         let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
         let (opened_tx, opened_rx) = mpsc::sync_channel(1);
-        let (tx, messages) = mpsc::sync_channel(2);
+        let (tx, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
         let paths = app.paths.clone();
         let args = app.args.clone();
         let opts = app.opts.clone();
@@ -2087,7 +2088,7 @@ impl App {
         };
         self.endpoint = connection.endpoint;
         self.write_timeout = connection.write_timeout;
-        let (tx, rx) = mpsc::sync_channel(2);
+        let (tx, rx) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
         let sender = AttachedSender(connection.sender);
         let wake_reader = self.wake_reader.clone();
         let id = self.connection_id;

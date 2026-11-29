@@ -1541,8 +1541,11 @@ produces a nonzero exit and names the untouched recording path. The message
 identifies a host-initiated disconnect. A graphical `yinz terminal --remote`
 window without a duration limit reconnects to the same session if its forward drops
 after the first frame. Captures with `--headless` or `--duration-secs` end on loss.
-An explicit disconnect from the server ends the attachment and gives the command
-to reattach to the remote session. See [Remote sessions](REMOTE_SESSIONS.md#native-window).
+An explicit disconnect from the server after the first repaint closes the window
+or ends the capture successfully. To reopen the window, run
+`yinz terminal --remote HOST -- SESSION`. If a disconnect is reported as an
+error before the first repaint, the diagnostic includes a command to reattach.
+See [Remote sessions](REMOTE_SESSIONS.md#native-window).
 A headless session switch ends the capture with a nonzero exit and reports the
 source, requested destination and last applied frame, or that the switch
 preceded the first repaint.

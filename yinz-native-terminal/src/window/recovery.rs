@@ -147,7 +147,7 @@ impl PendingSwitch {
     ) -> Result<Self> {
         let name = app.args.session_name.clone().unwrap_or_default();
         let (opened_tx, opened_rx) = mpsc::sync_channel(1);
-        let (tx, messages) = mpsc::sync_channel(2);
+        let (tx, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
         let cancelled = Arc::new(AtomicBool::new(false));
         let forward = Arc::new(Mutex::new(None));
         let grid = Arc::new(Mutex::new(app.switch_grid(app.live_geometry()?)));
@@ -430,10 +430,25 @@ impl App {
 
     /// Act on a loss a failed write recorded.
     pub(super) fn take_write_loss(&mut self, now: Instant) {
-        let lost = self.lost.borrow_mut().take();
-        if let Some(diagnostic) = lost {
-            self.lose_connection(diagnostic, now);
+        let Some(diagnostic) = self.lost.borrow_mut().take() else {
+            return;
+        };
+        if !self.recoverable() {
+            return;
         }
+        // The server can send its final frame and detach before it closes our write side.
+        // Honor an exit already queued on this attachment even if its last ACK failed.
+        // Limit the scan to one queueful so a busy reader cannot delay recovery.
+        if let Some(messages) = &self.messages {
+            for message in messages.try_iter().take(READER_QUEUE_CAPACITY) {
+                if let Ok(ServerToClientMsg::Exit { exit_reason }) = message {
+                    self.error = self.finish_attachment(exit_reason).err();
+                    self.exit_requested = true;
+                    return;
+                }
+            }
+        }
+        self.lose_connection(diagnostic, now);
     }
 
     /// Sample the suspend detector; a sleep loses a recoverable attachment.
