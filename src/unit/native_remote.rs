@@ -246,7 +246,7 @@ fn interrupted_probe_classifies_ssh_diagnostics_without_the_session_label() {
     let root = dir.path().canonicalize().unwrap();
     let endpoint = remote_sessions::Endpoint {
         session_name: name.into(),
-        socket: "/remote/socket".into(),
+        socket: format!("/remote/{name}").into(),
         yinz_version: VERSION.into(),
         build_version: None,
         contract_version: CLIENT_SERVER_CONTRACT_VERSION,
@@ -263,9 +263,11 @@ fn interrupted_probe_classifies_ssh_diagnostics_without_the_session_label() {
         r#"
 import pathlib, socket, sys
 directory = pathlib.Path(__file__).parent
-print((directory / "stderr").read_text(), file=sys.stderr, flush=True)
+local, remote = sys.argv[1].split(":", 1)
+stderr = (directory / "stderr").read_text().replace("{remote}", remote)
+print(stderr, file=sys.stderr, flush=True)
 listener = socket.socket(socket.AF_UNIX)
-listener.bind(sys.argv[1].split(":", 1)[0])
+listener.bind(local)
 listener.listen()
 listener.accept()[0].close()
 with listener.accept()[0] as probe:
@@ -302,12 +304,25 @@ exec /bin/cat "$STUB/endpoint"
     for (stderr, kind, hint) in [
         ("", FailureKind::Retryable, false),
         (
+            "debug1: Local connections to /local/socket:-2 forwarded to remote address {remote}:-2\n\
+             debug1: Connection to port -2 forwarding to {remote} port -2 requested.\n\
+             channel 2: open failed: connect failed: open failed",
+            FailureKind::Retryable,
+            false,
+        ),
+        (
             "open failed: administratively prohibited",
             FailureKind::Permanent,
             false,
         ),
         (
             "Host key verification failed.",
+            FailureKind::Permanent,
+            true,
+        ),
+        (
+            "debug1: Local connections to /local/socket:-2 forwarded to remote address {remote}:-2\n\
+             Host key verification failed.",
             FailureKind::Permanent,
             true,
         ),
@@ -320,6 +335,8 @@ exec /bin/cat "$STUB/endpoint"
         )
         .unwrap_err();
         let failure = ConnectionFailure::classify(error, &cancelled);
+        let expected_stderr = stderr.replace("{remote}", endpoint.socket.to_str().unwrap());
+        assert!(failure.diagnostic.contains(&expected_stderr), "{}", failure.diagnostic);
         assert_eq!(failure.kind, kind, "{}", failure.diagnostic);
         assert!(
             failure.diagnostic.contains(&format!(

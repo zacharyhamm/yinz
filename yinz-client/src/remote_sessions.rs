@@ -95,11 +95,10 @@ pub fn check_versions(version: &str, contract: usize, bootstrap: usize) -> Resul
 /// own stderr (authentication, host key, a missing remote `yinz`) is kept with the suggested
 /// action, so every remote command reports these failures the same way.
 fn ssh_failure(what: &str, host: &str, output: &std::process::Output) -> anyhow::Error {
-    anyhow!(
-        "SSH {what} on {host} failed ({}). Check key/agent authentication and that compatible Yinz is on the remote PATH: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    )
+    anyhow!("{}", String::from_utf8_lossy(&output.stderr).trim()).context(format!(
+        "SSH {what} on {host} failed ({}). Check key/agent authentication and that compatible Yinz is on the remote PATH",
+        output.status
+    ))
 }
 
 /// Explain a failed remote bootstrap or discovery from its stderr. A remote that rejects
@@ -530,8 +529,13 @@ fn bootstrap_until(
     let probed = probe_until(forward.socket(), cancelled, deadline);
     ssh::check_cancelled(Some(cancelled))?;
     if let Err(error) = probed {
-        let diagnostic = anyhow!("{error:#}. {}", forward.diagnostics()?);
-        return Err(diagnostic).with_context(|| {
+        let stderr = forward.diagnostics()?;
+        let error = if stderr.is_empty() {
+            error
+        } else {
+            anyhow!(stderr).context(format!("{error:#}"))
+        };
+        return Err(error).with_context(|| {
             format!("remote session {name:?} on {host} is unreachable through SSH")
         });
     }

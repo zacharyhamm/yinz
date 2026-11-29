@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use yinz_cli::args::{CliArgs, TerminalArgs};
+use yinz_client::remote_failure::{host_key_diagnostic, BootstrapCategory, BootstrapError};
 use yinz_client::remote_sessions::{self, Discovered, PreparedRemote, RemoteTarget};
 use yinz_native_terminal::{Ended, Reattach, RemoteExit};
 use yinz_process::ssh;
@@ -73,19 +74,16 @@ fn choose_session(host: &str, rows: &[yinz_cli::session_picker::PickerRow]) -> a
 
 /// The one-line hint a host-key failure gains; other failures keep their text unchanged.
 pub(crate) fn with_host_key_hint(error: anyhow::Error, host: &str) -> anyhow::Error {
-    if error.is::<yinz_client::remote_failure::BootstrapError>() {
+    if error.is::<BootstrapError>() || !host_key_diagnostic(&error.root_cause().to_string()) {
         return error;
     }
-    let lower = error.root_cause().to_string().to_ascii_lowercase();
-    if lower.contains("host key verification failed")
-        || lower.contains("remote host identification has changed")
-    {
-        anyhow!(
+    BootstrapError {
+        category: BootstrapCategory::Permission,
+        diagnostic: anyhow!(
             "{error:#}\nVerify {host}'s host key by connecting once with `ssh {host}` in a terminal, then retry."
-        )
-    } else {
-        error
+        ),
     }
+    .into()
 }
 
 /// The session the arguments name, or the host's only running one.
@@ -169,8 +167,8 @@ pub(crate) fn reattach_with(
         // The window recovers only after a first frame, which a launch without an
         // environment never reaches; retrying could not fix it either.
         let env = env.get().ok_or_else(|| {
-            anyhow::Error::from(yinz_client::remote_failure::BootstrapError {
-                category: yinz_client::remote_failure::BootstrapCategory::Configuration,
+            anyhow::Error::from(BootstrapError {
+                category: BootstrapCategory::Configuration,
                 diagnostic: anyhow!("the SSH configuration read at launch is unavailable"),
             })
         })?;

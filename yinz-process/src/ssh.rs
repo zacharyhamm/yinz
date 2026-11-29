@@ -386,11 +386,9 @@ impl HostForward {
                     .transpose()?
                     .unwrap_or_default();
                 let stderr = String::from_utf8_lossy(&stderr);
-                return Err(anyhow!(
-                    "the ssh forward to {} exited ({status}): {}",
-                    forward.host,
-                    stderr.trim()
-                ));
+                return Err(anyhow!("{}", stderr.trim())).with_context(|| {
+                    format!("the ssh forward to {} exited ({status})", forward.host)
+                });
             }
             if Instant::now() >= deadline {
                 return Err(anyhow!(

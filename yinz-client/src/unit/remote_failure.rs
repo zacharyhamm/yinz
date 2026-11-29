@@ -9,6 +9,9 @@ fn only_confirmed_ssh_failures_are_permanent() {
         "ssh exited (255): unknown proxy failure",
         "Permission denied opening a local log",
         "forwarding permissions and server responsiveness",
+        "ssh: connect to /tmp/host key verification failed: Connection refused",
+        "debug1: Connection to port -2 forwarding to /tmp/administratively prohibited port -2 requested.",
+        "debug1: forwarding to /tmp/WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!",
         "YINZ_REMOTE_ERROR \"unresponsive\"",
         "YINZ_REMOTE_ERROR \"other\"",
     ] {

@@ -102,13 +102,35 @@ pub(crate) fn reported_error(stderr: &str) -> Option<(BootstrapCategory, &str)> 
         .map(|error| (category, error))
 }
 
+/// Match OpenSSH's failure line or changed-key banner. Forwarding traces can quote
+/// either phrase in the path of a session socket.
+pub fn host_key_diagnostic(stderr: &str) -> bool {
+    stderr.lines().any(host_key_line)
+}
+
+fn host_key_line(line: &str) -> bool {
+    let line = line.trim();
+    line.trim_end_matches('.')
+        .eq_ignore_ascii_case("Host key verification failed")
+        || line
+            .trim_matches('@')
+            .trim()
+            .eq_ignore_ascii_case("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")
+}
+
 /// Whether a diagnostic reports a failure that retrying cannot fix, such as authentication,
 /// a host key, a missing yinz or session, or an incompatible peer.
 pub fn permanent_diagnostic(diagnostic: &str) -> bool {
-    if diagnostic
-        .lines()
-        .filter_map(line_category)
-        .any(|category| {
+    diagnostic.lines().any(permanent_line)
+}
+
+fn permanent_line(line: &str) -> bool {
+    let line = line.trim();
+    if line.starts_with("debug1:") || line.starts_with("debug2:") || line.starts_with("debug3:") {
+        return false;
+    }
+    if host_key_line(line)
+        || line_category(line).is_some_and(|category| {
             !matches!(
                 category,
                 BootstrapCategory::Unresponsive | BootstrapCategory::Other
@@ -117,29 +139,26 @@ pub fn permanent_diagnostic(diagnostic: &str) -> bool {
     {
         return true;
     }
-    let diagnostic = diagnostic.to_ascii_lowercase();
+    let line = line.to_ascii_lowercase();
     // Compatible older peers do not emit the category marker. Match their specific
     // bootstrap diagnostics rather than treating arbitrary missing files as permanent.
-    if diagnostic.lines().any(|line| {
-        line.contains("permission denied probing remote session ")
-            || line
-                .split_once("remote session ")
-                .and_then(|(_, rest)| {
-                    rest.split_once(" does not exist; use --create to create or resurrect it")
-                })
-                .is_some_and(|(name, _)| {
-                    (name.starts_with('"') && name.ends_with('"'))
-                        || (name.starts_with("sessionname(\"") && name.ends_with("\")"))
-                })
-    }) {
+    if line.contains("permission denied probing remote session ")
+        || line
+            .split_once("remote session ")
+            .and_then(|(_, rest)| {
+                rest.split_once(" does not exist; use --create to create or resurrect it")
+            })
+            .is_some_and(|(name, _)| {
+                (name.starts_with('"') && name.ends_with('"'))
+                    || (name.starts_with("sessionname(\"") && name.ends_with("\")"))
+            })
+    {
         return true;
     }
     [
         "yinz compatibility mismatch",
         "permission denied (",
         "too many authentication failures",
-        "host key verification failed",
-        "remote host identification has changed",
         "administratively prohibited",
         "yinz: command not found",
         "command not found: yinz",
@@ -151,7 +170,7 @@ pub fn permanent_diagnostic(diagnostic: &str) -> bool {
         "yinz: exec format error",
     ]
     .iter()
-    .any(|message| diagnostic.contains(message))
+    .any(|message| line.contains(message))
 }
 
 #[cfg(test)]
