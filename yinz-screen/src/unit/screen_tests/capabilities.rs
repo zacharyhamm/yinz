@@ -1535,6 +1535,123 @@ fn watcher_sixel_change_repaints_and_removal_forgets_the_answer() {
 }
 
 #[test]
+fn palette_report_recolors_an_idle_translucent_pane_in_the_next_native_frame() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use yinz_types::colors::PaletteColor;
+    use yinz_types::data::NewPanePlacement;
+    use yinz_types::geometry::FloatingPaneCoordinates;
+    use yinz_types::render_negotiation::{Offer, Request};
+    use yinz_types::structured_render::{decode, WireCell, WireColor};
+
+    let size = Size { cols: 80, rows: 24 };
+    let (mut screen, _, frames) = create_new_screen_with_capture(size, true, true, true, false);
+    new_tab(&mut screen, 1, TabId::new(0));
+    screen
+        .core
+        .bus
+        .senders
+        .session
+        .register_attachment(CLIENT_1);
+    let mut config = test_screen_config();
+    config.background_opacity = 50;
+    config.theme.text_unselected.background = PaletteColor::Rgb((0, 0, 0));
+    screen
+        .reconfigure(config, Keybinds::default(), CLIENT_1)
+        .unwrap();
+    let tab = screen.get_active_tab_mut(CLIENT_1).unwrap();
+    // Both characters sit under the empty overlay. One uses the default foreground,
+    // the other uses register 1, and both have the default background.
+    tab.handle_pty_bytes(TerminalId::new(1), b"\x1b[7;30HD\x1b[38;5;1mR".to_vec())
+        .unwrap();
+    tab.new_pane(
+        PaneId::Terminal(TerminalId::new(2)),
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::Overlay(OverlayPlacement {
+            background_opacity: Some(50),
+            coordinates: Some(FloatingPaneCoordinates {
+                x: Some(PercentOrFixed::Fixed(8)),
+                y: Some(PercentOrFixed::Fixed(3)),
+                width: Some(PercentOrFixed::Fixed(64)),
+                height: Some(PercentOrFixed::Fixed(11)),
+                borderless: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        Some(CLIENT_1),
+        None,
+    )
+    .unwrap();
+
+    let mut state = EventLoopState::default();
+    let mut report = |screen: &mut Screen, report| {
+        assert!(process_instruction(screen, &mut state, report)
+            .unwrap()
+            .is_continue());
+    };
+    let mut cells = vec![WireCell::BLANK; size.cols * size.rows];
+    let mut sample = || {
+        for (event, _) in frames.try_iter() {
+            if let ServerInstruction::RenderFrames(frames) = event
+                && let Some(bytes) = frames.get(&CLIENT_1)
+            {
+                decode(bytes)
+                    .unwrap()
+                    .apply(&mut cells, size.cols, size.rows);
+            }
+        }
+        let pair = cells
+            .windows(2)
+            .find(|pair| pair[0].character() == 'D' && pair[1].character() == 'R')
+            .expect("static text visible through the overlay");
+        [pair[0].fg, pair[1].fg, pair[0].bg].map(WireColor::unpack)
+    };
+    let foreground =
+        |color: &str| ScreenInstruction::TerminalForegroundColor(CLIENT_1, color.into());
+    let background =
+        |color: &str| ScreenInstruction::TerminalBackgroundColor(CLIENT_1, color.into());
+    let register =
+        |color: &str| ScreenInstruction::TerminalColorRegisters(CLIENT_1, vec![(1, color.into())]);
+    let (red, green) = (WireColor::Rgb(100, 0, 0), WireColor::Rgb(0, 100, 0));
+    for initial in [
+        foreground("rgb:c8/00/00"),
+        background("rgb:c8/00/00"),
+        register("rgb:c8/00/00"),
+    ] {
+        report(&mut screen, initial);
+    }
+    screen
+        .negotiate_render(CLIENT_1, Request::Offer(Offer::reader(None)))
+        .unwrap();
+    screen.render_to_clients().unwrap();
+    assert_eq!(sample(), [red, red, red]);
+
+    // Only palette reports arrive after the static frame. Service the render job they request.
+    let (sender, jobs) = channels::unbounded();
+    screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(sender));
+    let requested = || {
+        drain_background_jobs(&jobs)
+            .iter()
+            .any(|job| matches!(job, BackgroundJob::RenderToClients))
+    };
+    for (changed, expected) in [
+        (register("rgb:00/c8/00"), [red, green, red]),
+        (foreground("rgb:00/c8/00"), [green, green, red]),
+        (background("rgb:00/c8/00"), [green, green, green]),
+    ] {
+        report(&mut screen, changed.clone());
+        assert!(requested(), "changed color did not schedule a repaint");
+        screen.render_to_clients().unwrap();
+        assert_eq!(sample(), expected);
+        report(&mut screen, changed);
+        assert!(!requested(), "an unchanged color scheduled another repaint");
+    }
+}
+
+#[test]
 fn attachment_generation_superseded_reports_cannot_override_shared_colors() {
     use crate::screen::thread_main::{process_instruction, EventLoopState};
     use yinz_types::{colors::PaletteColor, render_negotiation::AttachmentGeneration};

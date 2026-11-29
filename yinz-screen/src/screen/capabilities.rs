@@ -462,29 +462,39 @@ impl Screen {
         }
     }
 
-    pub fn update_terminal_background_color(&mut self, background_color_instruction: String) {
-        if let Some(AnsiCode::RgbCode((r, g, b))) =
-            xparse_color(background_color_instruction.as_bytes())
-        {
-            let bg_palette_color = PaletteColor::Rgb((r, g, b));
-            self.core.terminal_emulator_colors.borrow_mut().bg = bg_palette_color;
-        }
+    pub fn update_terminal_background_color(&mut self, report: String) -> bool {
+        update_host_color(
+            &mut self.core.terminal_emulator_colors.borrow_mut().bg,
+            &report,
+        )
     }
 
-    pub fn update_terminal_foreground_color(&mut self, foreground_color_instruction: String) {
-        if let Some(AnsiCode::RgbCode((r, g, b))) =
-            xparse_color(foreground_color_instruction.as_bytes())
-        {
-            let fg_palette_color = PaletteColor::Rgb((r, g, b));
-            self.core.terminal_emulator_colors.borrow_mut().fg = fg_palette_color;
-        }
+    pub fn update_terminal_foreground_color(&mut self, report: String) -> bool {
+        update_host_color(
+            &mut self.core.terminal_emulator_colors.borrow_mut().fg,
+            &report,
+        )
     }
 
-    pub fn update_terminal_color_registers(&mut self, color_registers: Vec<(usize, String)>) {
-        let mut terminal_emulator_color_codes =
-            self.core.terminal_emulator_color_codes.borrow_mut();
-        for (color_register, color_sequence) in color_registers {
-            terminal_emulator_color_codes.insert(color_register, color_sequence);
+    pub fn update_terminal_color_registers(&mut self, reports: Vec<(usize, String)>) -> bool {
+        // The last report for each register wins, including within one message.
+        let updates: std::collections::HashMap<_, _> = reports.into_iter().collect();
+        let mut codes = self.core.terminal_emulator_color_codes.borrow_mut();
+        if updates
+            .iter()
+            .all(|(index, color)| codes.get(index) == Some(color))
+        {
+            return false;
         }
+        codes.extend(updates);
+        true
     }
+}
+
+fn update_host_color(current: &mut PaletteColor, report: &str) -> bool {
+    let Some(AnsiCode::RgbCode(rgb)) = xparse_color(report.as_bytes()) else {
+        return false;
+    };
+    let color = PaletteColor::Rgb(rgb);
+    std::mem::replace(current, color) != color
 }

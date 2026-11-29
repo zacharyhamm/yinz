@@ -670,14 +670,22 @@ pub(super) fn dispatch(
                 screen.render()?;
             }
         },
-        ScreenInstruction::TerminalBackgroundColor(_, background_color_instruction) => {
-            screen.update_terminal_background_color(background_color_instruction);
+        // The stored host palette is shared. A normal render recomposes translucent layers
+        // for interactive clients and watchers, including on an otherwise idle screen.
+        ScreenInstruction::TerminalBackgroundColor(_, color) => {
+            if screen.update_terminal_background_color(color) {
+                screen.schedule_render()?;
+            }
         },
-        ScreenInstruction::TerminalForegroundColor(_, background_color_instruction) => {
-            screen.update_terminal_foreground_color(background_color_instruction);
+        ScreenInstruction::TerminalForegroundColor(_, color) => {
+            if screen.update_terminal_foreground_color(color) {
+                screen.schedule_render()?;
+            }
         },
-        ScreenInstruction::TerminalColorRegisters(_, color_registers) => {
-            screen.update_terminal_color_registers(color_registers);
+        ScreenInstruction::TerminalColorRegisters(_, registers) => {
+            if screen.update_terminal_color_registers(registers) {
+                screen.schedule_render()?;
+            }
         },
         ScreenInstruction::SetKittyGraphicsSupport {
             client_id,
