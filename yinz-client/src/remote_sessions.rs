@@ -530,10 +530,10 @@ fn bootstrap_until(
     let probed = probe_until(forward.socket(), cancelled, deadline);
     ssh::check_cancelled(Some(cancelled))?;
     if let Err(error) = probed {
-        bail!(
-            "remote session {name:?} on {host} is unreachable through SSH: {error:#}. {}",
-            forward.diagnostics()?
-        );
+        let diagnostic = anyhow!("{error:#}. {}", forward.diagnostics()?);
+        return Err(diagnostic).with_context(|| {
+            format!("remote session {name:?} on {host} is unreachable through SSH")
+        });
     }
     Ok((forward, name))
 }

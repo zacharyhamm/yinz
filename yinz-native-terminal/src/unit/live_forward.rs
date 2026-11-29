@@ -176,6 +176,8 @@ impl ForwardedWindow {
             // The loop's `about_to_wait` work, which the event loop runs between wakes.
             self.app
                 .recovery_tick(Instant::now(), std::time::SystemTime::now());
+            // The virtual surface presents the recovered screen at the end of this turn.
+            self.app.recovery_frame_presented(Instant::now());
             self.exited |= self.app.exit_requested;
         }
     }

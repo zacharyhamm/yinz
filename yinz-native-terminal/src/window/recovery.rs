@@ -56,7 +56,7 @@ pub(super) struct Recovery {
     /// Since when the current attachment has been healthy.
     pub(super) healthy_since: Option<Instant>,
     suspend: SuspendDetector,
-    /// Set while the attachment is lost.
+    /// From loss until the replacement has been presented, including after adoption.
     pub(super) reconnecting: Option<Reconnecting>,
 }
 
@@ -308,6 +308,12 @@ fn is_cancel_chord(press: &keyboard::Press) -> bool {
 impl App {
     /// Whether the window is between losing its attachment and adopting a replacement.
     pub(super) fn recovering(&self) -> bool {
+        self.sender.is_none() && self.recovery_blocks_input()
+    }
+
+    /// The adopted sender can exchange protocol messages while the window still displays
+    /// the previous frame. Pane input waits for the first swap of the replacement.
+    pub(super) fn recovery_blocks_input(&self) -> bool {
         self.recovery
             .as_ref()
             .is_some_and(|recovery| recovery.reconnecting.is_some())
@@ -444,7 +450,11 @@ impl App {
         let Some(recovery) = &mut self.recovery else {
             return;
         };
-        let Some(reconnecting) = &recovery.reconnecting else {
+        let Some(reconnecting) = recovery
+            .reconnecting
+            .as_ref()
+            .filter(|_| self.sender.is_none())
+        else {
             if self.connection_geometry.received_frame && recovery.healthy_since.is_none() {
                 recovery.healthy_since = Some(now);
             }
@@ -601,8 +611,13 @@ impl App {
         self.exit_requested = true;
     }
 
-    pub(super) fn recovery_overlay_presented(&mut self, now: Instant) {
-        if let Some(reconnecting) = self.recovery.as_mut().and_then(|r| r.reconnecting.as_mut()) {
+    pub(super) fn recovery_frame_presented(&mut self, now: Instant) {
+        let Some(recovery) = &mut self.recovery else {
+            return;
+        };
+        if self.sender.is_some() {
+            recovery.reconnecting = None;
+        } else if let Some(reconnecting) = &mut recovery.reconnecting {
             reconnecting.presented_at.get_or_insert(now);
         }
     }
@@ -626,6 +641,9 @@ impl App {
 
     /// The overlay text while recovering.
     pub(super) fn recovery_overlay(&self, now: Instant) -> Option<String> {
+        if self.sender.is_some() {
+            return None;
+        }
         let recovery = self.recovery.as_ref()?;
         let reconnecting = recovery.reconnecting.as_ref()?;
         let attempt = self.pending_switch.as_ref().and_then(|pending| {
@@ -649,6 +667,9 @@ impl App {
     /// When the loop must wake for recovery: the next retry, the arming instant and the next
     /// second of the countdown.
     pub(super) fn recovery_wake(&self, now: Instant) -> Option<Instant> {
+        if self.sender.is_some() {
+            return None;
+        }
         let reconnecting = self.recovery.as_ref()?.reconnecting.as_ref()?;
         let mut wake = now + Duration::from_secs(1);
         if let Some(at) = reconnecting.next_retry {
@@ -670,7 +691,6 @@ impl App {
         self.write_timeout = Some(WRITE_TIMEOUT);
         self.endpoint = session::Endpoint::Forwarded(Some(attempt.host.clone()));
         if let Some(recovery) = &mut self.recovery {
-            recovery.reconnecting = None;
             recovery.healthy_since = Some(now);
         }
         log::info!(

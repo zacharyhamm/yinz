@@ -73,13 +73,15 @@ fn choose_session(host: &str, rows: &[yinz_cli::session_picker::PickerRow]) -> a
 
 /// The one-line hint a host-key failure gains; other failures keep their text unchanged.
 pub(crate) fn with_host_key_hint(error: anyhow::Error, host: &str) -> anyhow::Error {
-    let text = format!("{error:#}");
-    let lower = text.to_ascii_lowercase();
+    if error.is::<yinz_client::remote_failure::BootstrapError>() {
+        return error;
+    }
+    let lower = error.root_cause().to_string().to_ascii_lowercase();
     if lower.contains("host key verification failed")
         || lower.contains("remote host identification has changed")
     {
         anyhow!(
-            "{text}\nVerify {host}'s host key by connecting once with `ssh {host}` in a terminal, then retry."
+            "{error:#}\nVerify {host}'s host key by connecting once with `ssh {host}` in a terminal, then retry."
         )
     } else {
         error

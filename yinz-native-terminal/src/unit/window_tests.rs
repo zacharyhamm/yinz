@@ -8288,13 +8288,42 @@ fn remote_recovery_duration_limited_capture_ends_on_loss() {
 #[cfg(unix)]
 #[test]
 fn remote_recovery_adopts_a_replacement_after_its_full_first_repaint() {
-    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
-    use yinz_types::data::BareKey;
-    const TEST: &str =
-        "window::tests::remote_recovery_adopts_a_replacement_after_its_full_first_repaint";
+    use crate::prepared_tests::stub_ssh;
     if stub_ssh() {
         return;
     }
+    check_recovery_presentation(None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a graphical desktop"]
+fn remote_recovery_gates_input_until_buffer_swap() {
+    use winit::platform::wayland::EventLoopBuilderExtWayland;
+
+    struct GraphicalCheck;
+    impl ApplicationHandler for GraphicalCheck {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            check_recovery_presentation(Some(event_loop));
+            event_loop.exit();
+        }
+
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+    }
+    EventLoop::builder()
+        .with_any_thread(true)
+        .build()
+        .unwrap()
+        .run_app(&mut GraphicalCheck)
+        .unwrap();
+}
+
+#[cfg(unix)]
+fn check_recovery_presentation(event_loop: Option<&ActiveEventLoop>) {
+    use crate::prepared_tests::{Fixture, Mode};
+    use yinz_types::data::BareKey;
+    const TEST: &str =
+        "window::tests::remote_recovery_adopts_a_replacement_after_its_full_first_repaint";
     let replacements = Replacements::default();
     let mut window = RemoteWindow::attach(TEST, true, &replacements);
     window
@@ -8308,13 +8337,17 @@ fn remote_recovery_adopts_a_replacement_after_its_full_first_repaint() {
         .unwrap();
     window.app.buttons.0 = true; // A drag was in progress on the original connection.
     window.lose();
-    let offline = Geometry {
+    if let Some(event_loop) = event_loop {
+        window.app.open(event_loop).unwrap();
+        window.app.draw().unwrap(); // Present the recovery overlay on this surface.
+    }
+    let offline = window.app.live_geometry().unwrap().unwrap_or(Geometry {
         cell: SizeInPixels {
             width: 8,
             height: 16,
         },
         grid: Size { rows: 3, cols: 20 },
-    };
+    });
     window.app.publish_geometry(offline).unwrap();
     let typed = |window: &mut RemoteWindow| {
         window.press(Key::Character("o".into()), ModifiersState::empty(), false);
@@ -8448,7 +8481,19 @@ fn remote_recovery_adopts_a_replacement_after_its_full_first_repaint() {
         Some(replacement_socket.as_path())
     );
     assert_eq!(window.app.connection_geometry.reported, Some(offline));
-    // Input resumes on the replacement only, and nothing typed offline went before it.
+    // Adoption scheduled a redraw. Input still belongs to the screen last presented.
+    if event_loop.is_none() {
+        window.app.draw().unwrap(); // No drawable, so the gate must stay closed.
+    }
+    typed(&mut window);
+    mouse(&mut window, MouseButton::Middle, ElementState::Pressed);
+    if event_loop.is_some() {
+        window.app.draw().unwrap(); // Swap in the replacement on the same surface.
+    } else {
+        window.app.recovery_frame_presented(Instant::now());
+    }
+    // Even releases of buttons pressed while the overlay was visible are discarded.
+    mouse(&mut window, MouseButton::Middle, ElementState::Released);
     mouse(&mut window, MouseButton::Left, ElementState::Released);
     mouse(&mut window, MouseButton::Right, ElementState::Released);
     window.press(Key::Character("x".into()), ModifiersState::empty(), false);
@@ -9174,7 +9219,7 @@ fn remote_recovery_queued_chord_after_a_blocked_ack_waits_for_presentation() {
     app.draw().unwrap(); // No surface, so no overlay was presented.
     app.key_pressed_at(&chord, false, queued).unwrap();
     assert!(!app.exit_requested);
-    app.recovery_overlay_presented(queued);
+    app.recovery_frame_presented(queued);
     app.key_pressed_at(&chord, false, queued).unwrap();
     assert!(!app.exit_requested);
     app.key_pressed_at(&chord, false, queued + recovery::RECOVERY_CANCEL_ARMING)
@@ -9215,7 +9260,7 @@ fn remote_recovery_cancels_only_on_its_chord_close_or_a_signal() {
     window.tick(Instant::now());
     let _peer = staged.accept_peer();
     let shown = Instant::now();
-    window.app.recovery_overlay_presented(shown);
+    window.app.recovery_frame_presented(shown);
     let armed = shown + recovery::RECOVERY_CANCEL_ARMING;
     for (key, modifiers, repeat) in [
         (Key::Named(NamedKey::Escape), ModifiersState::empty(), false),
@@ -9238,7 +9283,7 @@ fn remote_recovery_cancels_only_on_its_chord_close_or_a_signal() {
     assert!(window.app.pending_switch.is_some());
     // Armed, a held repeat still does nothing; a fresh press cancels.
     let press = keyboard::Press::new(Key::Character("Q".into()), chord);
-    window.app.recovery_overlay_presented(armed); // A countdown redraw keeps the original time.
+    window.app.recovery_frame_presented(armed); // A countdown redraw keeps the original time.
     window.app.key_pressed_at(&press, true, armed).unwrap();
     assert!(!window.app.exit_requested);
     window.app.key_pressed_at(&press, false, armed).unwrap();

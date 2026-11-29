@@ -234,3 +234,105 @@ fn reattach_reuses_the_launch_environment_and_attaches_by_name() {
         assert!(env == &captured, "the attempt used another environment");
     }
 }
+
+/// The replacement completes bootstrap and loses the probe reply through its new forward.
+#[test]
+fn interrupted_probe_classifies_ssh_diagnostics_without_the_session_label() {
+    use yinz_client::remote_failure::{ConnectionFailure, FailureKind};
+    use yinz_runtime::consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION};
+
+    let name = "host key verification failed";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let endpoint = remote_sessions::Endpoint {
+        session_name: name.into(),
+        socket: "/remote/socket".into(),
+        yinz_version: VERSION.into(),
+        build_version: None,
+        contract_version: CLIENT_SERVER_CONTRACT_VERSION,
+        bootstrap_version: REMOTE_BOOTSTRAP_VERSION,
+    };
+    std::fs::write(
+        root.join("endpoint"),
+        serde_json::to_vec(&endpoint).unwrap(),
+    )
+    .unwrap();
+    // Accept the forward readiness check, then read the probe and close without answering.
+    std::fs::write(
+        root.join("forward.py"),
+        r#"
+import pathlib, socket, sys
+directory = pathlib.Path(__file__).parent
+print((directory / "stderr").read_text(), file=sys.stderr, flush=True)
+listener = socket.socket(socket.AF_UNIX)
+listener.bind(sys.argv[1].split(":", 1)[0])
+listener.listen()
+listener.accept()[0].close()
+with listener.accept()[0] as probe:
+    probe.recv(4096)
+"#,
+    )
+    .unwrap();
+    yinz_test_support::write_warm_script(
+        &root.join("ssh"),
+        r#"
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-L" ]; then exec /usr/bin/python3 "$STUB/forward.py" "$2"; fi
+    shift
+done
+exec /bin/cat "$STUB/endpoint"
+"#,
+    );
+    let sockets = root.join("sessions");
+    let env = yinz_types::envs::EnvironmentVariables::from_data(
+        [
+            ("PATH".into(), root.to_str().unwrap().into()),
+            ("STUB".into(), root.to_str().unwrap().into()),
+        ]
+        .into(),
+    );
+    let reattach = reattach_with(
+        "box".into(),
+        Arc::new(OnceLock::from(env)),
+        Arc::new(move |host, target, env, deadline, cancelled| {
+            remote_sessions::prepare_remote(&sockets, host, target, env, deadline, cancelled)
+        }),
+    );
+    let cancelled = AtomicBool::new(false);
+    for (stderr, kind, hint) in [
+        ("", FailureKind::Retryable, false),
+        (
+            "open failed: administratively prohibited",
+            FailureKind::Permanent,
+            false,
+        ),
+        (
+            "Host key verification failed.",
+            FailureKind::Permanent,
+            true,
+        ),
+    ] {
+        std::fs::write(root.join("stderr"), stderr).unwrap();
+        let error = reattach(
+            name,
+            &cancelled,
+            Instant::now() + yinz_test_support::default_timeout(),
+        )
+        .unwrap_err();
+        let failure = ConnectionFailure::classify(error, &cancelled);
+        assert_eq!(failure.kind, kind, "{}", failure.diagnostic);
+        assert!(
+            failure.diagnostic.contains(&format!(
+                "remote session {name:?} on box is unreachable through SSH"
+            )),
+            "{}",
+            failure.diagnostic
+        );
+        assert_eq!(
+            failure.diagnostic.contains("Verify box's host key"),
+            hint,
+            "{}",
+            failure.diagnostic
+        );
+    }
+}

@@ -65,6 +65,8 @@ pub struct ConnectionFailure {
 
 impl ConnectionFailure {
     pub fn classify(error: anyhow::Error, cancelled: &AtomicBool) -> Self {
+        // Display the full chain, but match SSH diagnostics on the cause. Caller context
+        // can legitimately name a session "host key verification failed".
         let diagnostic = format!("{error:#}");
         let kind = if cancelled.load(Ordering::Acquire) {
             FailureKind::Cancelled
@@ -73,7 +75,7 @@ impl ConnectionFailure {
                 error.category,
                 BootstrapCategory::Unresponsive | BootstrapCategory::Other
             )
-        }) || permanent_diagnostic(&diagnostic)
+        }) || permanent_diagnostic(&error.root_cause().to_string())
         {
             FailureKind::Permanent
         } else {

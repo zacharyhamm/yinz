@@ -3226,8 +3226,8 @@ impl App {
                 .context("present native terminal frame")?;
             let presented = Instant::now();
             self.pacer.drawn(presented);
-            if notice.is_some() && self.startup_error.is_none() {
-                self.recovery_overlay_presented(presented);
+            if self.startup_error.is_none() {
+                self.recovery_frame_presented(presented);
             }
             if trail_active || scrolling {
                 self.pacer.schedule();
@@ -3275,7 +3275,7 @@ impl App {
         if self.startup_error.is_some() {
             return self.startup_error_event(event, exit);
         }
-        if self.recovering() && matches!(event, WindowEvent::CloseRequested) {
+        if self.recovery_blocks_input() && matches!(event, WindowEvent::CloseRequested) {
             self.cancel_recovery();
             exit();
             return Ok(());
@@ -3297,7 +3297,7 @@ impl App {
                 _ => {},
             }
         }
-        let pane_ready = self.connection_geometry.received_frame && !self.recovering();
+        let pane_ready = self.connection_geometry.received_frame && !self.recovery_blocks_input();
         match event {
             WindowEvent::CloseRequested => {
                 if let Some(surfaces) = &self.surfaces {
@@ -3361,6 +3361,9 @@ impl App {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
                 self.alt_keys = keyboard::AltKeys::of(&modifiers);
+                if self.recovery_blocks_input() {
+                    return Ok(());
+                }
                 use yinz_types::keys::KeyModifier;
                 let modifiers = [
                     (self.modifiers.shift_key(), KeyModifier::Shift),
@@ -3537,7 +3540,7 @@ impl App {
         repeat: bool,
         now: Instant,
     ) -> Result<()> {
-        if self.recovering() {
+        if self.recovery_blocks_input() {
             self.recovery_key(press, repeat, now);
             return Ok(());
         }
@@ -3669,6 +3672,7 @@ impl App {
     }
     fn paste(&mut self) -> Result<()> {
         if self.connection_geometry.received_frame
+            && !self.recovery_blocks_input()
             && let Some(chars) = self.get_clipboard()
         {
             self.selection.clear();
