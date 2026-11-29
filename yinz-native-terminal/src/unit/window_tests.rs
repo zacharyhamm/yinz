@@ -8527,6 +8527,34 @@ fn check_recovery_presentation(event_loop: Option<&ActiveEventLoop>) {
 #[cfg(unix)]
 #[test]
 fn remote_recovery_publishes_the_palette_from_a_staged_reload() {
+    check_recovery_palette(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_recovery_publishes_the_palette_after_adoption_before_presentation() {
+    check_recovery_palette(false);
+}
+
+#[cfg(unix)]
+fn lose_initial_frame_ack(app: &mut App) {
+    app.connection_geometry.received_frame = false;
+    app.handshake = session::Handshake::Selected(Default::default(), None);
+    let (sender, peer) = switch_peer();
+    app.sender = Some(sender);
+    let (queued, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
+    app.messages = Some(messages);
+    drop(peer);
+    queued.send(Ok(destination_frame())).unwrap();
+    let id = app.connection_id;
+    deliver_wake(app, id);
+    assert_eq!(app.state.screen().cell(0, 0).character(), 'D');
+    assert!(app.recovering());
+    assert!(app.error.is_none() && app.startup_error.is_none() && !app.exit_requested);
+}
+
+#[cfg(unix)]
+fn check_recovery_palette(reload_before_frame: bool) {
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path().join("config.kdl");
     let mut colors = String::from("foreground 1 2 3; background 4 5 6; ");
@@ -8546,25 +8574,29 @@ fn remote_recovery_publishes_the_palette_from_a_staged_reload() {
         "host".into(),
         Replacements::default().reattach(),
     ));
+    lose_initial_frame_ack(&mut app);
     let now = Instant::now();
-    app.lose_connection("lost".into(), now);
     app.recovery_tick(now, SystemTime::now());
 
     let (sender, mut peer) = switch_peer();
     let pending = app.pending_switch.as_mut().unwrap();
+    assert_eq!(pending.destination, "source");
     let id = pending.id;
     let (queued, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
     pending.messages = messages;
     pending.opening = None;
     pending.sender = Some(sender);
     pending.handshake = session::Handshake::Selected(Default::default(), None);
-    queued
-        .send(Ok(ServerToClientMsg::ConfigFileUpdated))
-        .unwrap();
-    queued.send(Ok(destination_frame())).unwrap();
     let initial = app.paints;
-    app.receive_switch(id, now).unwrap();
-    assert_eq!(app.paints, initial, "reload waits for adoption");
+    let reload = ServerToClientMsg::ConfigFileUpdated;
+    let messages = if reload_before_frame {
+        [reload, destination_frame()]
+    } else {
+        [destination_frame(), reload]
+    };
+    for message in messages {
+        queued.send(Ok(message)).unwrap();
+    }
     let expected = Paints {
         foreground: [1, 2, 3],
         background: [4, 5, 6],
@@ -8581,18 +8613,35 @@ fn remote_recovery_publishes_the_palette_from_a_staged_reload() {
         ]
         .into_iter()
         .chain(crate::emulation::palette::seed_messages(&expected))
-        .chain([ClientToServerMsg::HostTerminalFocusChanged { focused: false }])
         {
             assert_eq!(peer.recv_client_msg().msg().unwrap().0, message);
         }
+        assert!(matches!(
+            peer.recv_client_msg().msg().unwrap().0,
+            ClientToServerMsg::Key { key, .. } if key.bare_key == yinz_types::data::BareKey::Char('x')
+        ));
     });
-    app.receive_switch(id, now).unwrap();
+    deliver_wake(&mut app, id);
+    assert_eq!(app.paints, initial);
+    deliver_wake(&mut app, id);
+    assert_eq!(app.connection_id, id);
     assert_eq!(app.paints, expected);
-    // An identical active reload must not duplicate seeds before the next message.
+    // An identical reload and offline input add nothing to the peer's message stream.
     app.handle_message(ServerToClientMsg::ConfigFileUpdated, || panic!())
         .unwrap();
-    app.send(ClientToServerMsg::HostTerminalFocusChanged { focused: false })
+    let press = |app: &mut App, ch: &str| {
+        app.key_pressed(
+            &keyboard::Press::new(Key::Character(ch.into()), ModifiersState::empty()),
+            false,
+        )
         .unwrap();
+    };
+    assert!(app.recovery_blocks_input());
+    press(&mut app, "o");
+    app.set_clipboard("offline paste".into());
+    app.paste().unwrap();
+    app.recovery_frame_presented(Instant::now());
+    press(&mut app, "x");
     received.join().unwrap();
 }
 
@@ -8686,34 +8735,38 @@ fn remote_recovery_honors_server_exit_on_either_side_of_adoption() {
 #[cfg(unix)]
 #[test]
 fn remote_recovery_honors_a_queued_exit_when_the_final_frame_ack_fails() {
-    for reason in [
-        ExitReason::KickedByHost,
-        ExitReason::Normal,
-        ExitReason::Disconnect,
-        ExitReason::Error("operator ended the attachment".into()),
-    ] {
-        let (mut app, peer, queued) = connection_lost_app(true);
-        app.recovery = Some(Recovery::new(
-            "build host".into(),
-            Replacements::default().reattach(),
-        ));
-        queued.send(Ok(destination_frame())).unwrap();
-        queued
-            .send(Ok(ServerToClientMsg::Exit {
-                exit_reason: reason.clone(),
-            }))
-            .unwrap();
-        drop(peer);
-        let frame = receive_message(app.messages.as_ref()).unwrap().unwrap();
-        app.handle_message(frame, || panic!("unexpected exit on frame"))
-            .unwrap();
-        assert!(app.lost.borrow().is_some(), "the final ACK must fail");
-        app.recovery_tick(Instant::now(), SystemTime::now());
-        assert!(app.exit_requested);
-        assert!(!app.recovering() && app.pending_switch.is_none());
-        match reason {
-            ExitReason::Error(message) => assert_eq!(app.error.unwrap().to_string(), message),
-            _ => assert!(app.error.is_none()),
+    for had_frame in [false, true] {
+        for reason in [
+            ExitReason::KickedByHost,
+            ExitReason::Normal,
+            ExitReason::Disconnect,
+            ExitReason::Error("operator ended the attachment".into()),
+        ] {
+            let (mut app, peer, queued) = connection_lost_app(true);
+            app.connection_geometry.received_frame = had_frame;
+            app.handshake = session::Handshake::Selected(Default::default(), None);
+            app.recovery = Some(Recovery::new(
+                "build host".into(),
+                Replacements::default().reattach(),
+            ));
+            queued.send(Ok(destination_frame())).unwrap();
+            queued
+                .send(Ok(ServerToClientMsg::Exit {
+                    exit_reason: reason.clone(),
+                }))
+                .unwrap();
+            drop(peer);
+            let frame = receive_message(app.messages.as_ref()).unwrap().unwrap();
+            app.handle_message(frame, || panic!("unexpected exit on frame"))
+                .unwrap();
+            assert!(app.lost.borrow().is_some(), "the final ACK must fail");
+            app.recovery_tick(Instant::now(), SystemTime::now());
+            assert!(app.exit_requested);
+            assert!(!app.recovering() && app.pending_switch.is_none());
+            match reason {
+                ExitReason::Error(message) => assert_eq!(app.error.unwrap().to_string(), message),
+                _ => assert!(app.error.is_none()),
+            }
         }
     }
 }

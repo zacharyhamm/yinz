@@ -2715,6 +2715,7 @@ impl App {
             },
         };
         let previous_metrics = self.cache.metrics();
+        let seeded = self.paints;
         let had_trail = self.cursor_trail.is_active();
         let previous_cursor = self.cursor_options();
         let previous_scroll = self.scroll_settings();
@@ -2751,7 +2752,17 @@ impl App {
                 ));
             }
         }
-        self.refresh_geometry()
+        self.refresh_geometry()?;
+        // The replacement seeded its palette at open. A reload on either side of adoption
+        // must update those colors while the replacement is waiting for its first swap.
+        if self.recovery_blocks_input()
+            && (self.paints.foreground != seeded.foreground
+                || self.paints.background != seeded.background
+                || self.paints.ansi != seeded.ansi)
+        {
+            self.publish_palette()?;
+        }
+        Ok(())
     }
     fn finish_attachment(&self, reason: ExitReason) -> Result<()> {
         if let ExitReason::Error(message) = reason {
@@ -2798,10 +2809,17 @@ impl App {
                     },
                 };
                 self.recorder.frame(&frame)?;
-                self.send(ClientToServerMsg::RenderFrameAck { seq: applied.seq })?;
-                let first = !self.connection_geometry.received_frame;
-                self.connection_geometry.received_frame = true;
-                if first {
+                let had_frame =
+                    std::mem::replace(&mut self.connection_geometry.received_frame, true);
+                // A failed first ACK can now trigger recovery with the applied frame visible.
+                // Keep the existing startup-error path when the ACK failure is fatal.
+                if let Err(error) =
+                    self.send(ClientToServerMsg::RenderFrameAck { seq: applied.seq })
+                {
+                    self.connection_geometry.received_frame = had_frame;
+                    return Err(error);
+                }
+                if !had_frame {
                     self.cursor_trail.reset();
                     self.refresh_geometry()?;
                 }
@@ -3146,15 +3164,7 @@ impl App {
         }
         self.present_frame(first.applied);
         if pending.reload {
-            let seeded = self.paints;
             self.reload()?;
-            if pending.attempt.is_some()
-                && (self.paints.foreground != seeded.foreground
-                    || self.paints.background != seeded.background
-                    || self.paints.ansi != seeded.ansi)
-            {
-                self.publish_palette()?;
-            }
         }
         Ok(())
     }
