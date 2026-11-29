@@ -63,7 +63,9 @@ reports the host's sessions and the command to run. `--create` requires a sessio
   missing-Yinz, missing-session, compatibility and forwarding-permission failures stop
   retries and exit 1. The diagnostic goes to the client log and stderr. An unbounded desktop
   launch also shows the diagnostic, the log path and a command to reattach after correcting
-  the problem. Press Esc or close this window to exit.
+  the problem. The command includes the launch’s `--config` and `--config-dir` selections.
+  Use the Up and Down arrow keys to scroll, or End to jump to the command and log path.
+  Press Esc or close the window to exit.
 - **Other exits.** Detaching or normal session exit closes the window with status 0.
   An explicit disconnect from the server ends the attachment. Failures before the first
   frame end startup. Captures with `--headless` or `--duration-secs` and library attachments through

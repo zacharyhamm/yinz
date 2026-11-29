@@ -210,9 +210,9 @@ impl Endpoint {
 
     /// The native window command that reopens `name` on a forward's host, if the host is known.
     /// `--` keeps a session name that starts with '-' positional; ssh refuses such hosts.
-    pub fn native_attach(&self, name: &str) -> Option<String> {
+    pub fn native_attach(&self, name: &str, opts: &CliArgs) -> Option<String> {
         match self {
-            Self::Forwarded(Some(host)) => Some(native_remote_attach(host, name)),
+            Self::Forwarded(Some(host)) => Some(native_remote_attach(host, name, opts)),
             Self::Local | Self::Forwarded(None) => None,
         }
     }
@@ -226,12 +226,37 @@ impl Endpoint {
     }
 }
 
-pub(crate) fn native_remote_attach(host: &str, name: &str) -> String {
+pub(crate) fn native_remote_attach(host: &str, name: &str, opts: &CliArgs) -> String {
+    let mut command = String::from("yinz");
+    for (flag, path) in [
+        ("--config", &opts.config),
+        ("--config-dir", &opts.config_dir),
+    ] {
+        if let Some(path) = path {
+            // The user may reopen the window from another working directory.
+            let absolute = std::path::absolute(path);
+            let path = absolute.as_deref().unwrap_or(path);
+            command.push_str(&format!(" {flag}={}", shell_path(path)));
+        }
+    }
     format!(
-        "yinz terminal --remote {} -- {}",
+        "{command} terminal --remote {} -- {}",
         shell_argument(host),
         shell_argument(name)
     )
+}
+
+fn shell_path(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut argument = String::new();
+    for chunk in path.as_os_str().as_bytes().utf8_chunks() {
+        argument.push_str(&shell_argument(chunk.valid()));
+        // Shell arguments can contain filename bytes that a window cannot display.
+        for byte in chunk.invalid() {
+            argument.push_str(&format!("\"$(printf '\\{byte:03o}')\""));
+        }
+    }
+    argument
 }
 
 fn shell_argument(value: &str) -> String {

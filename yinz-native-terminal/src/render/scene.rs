@@ -91,11 +91,19 @@ impl RowScene {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct NoticeScroll {
+    pub(crate) first: usize,
+    /// Last possible first row at the current window size.
+    pub(crate) max: usize,
+}
+
 pub(crate) enum Notice<'a> {
     Text(&'a str),
     Recovery(RecoveryNotice),
     /// A startup failure, which may use every row the window has.
     Startup(&'a str),
+    Stopped(&'a str, &'a mut NoticeScroll),
     Pending {
         destination: &'a str,
         input_source: Option<&'a str>,
@@ -104,6 +112,26 @@ pub(crate) enum Notice<'a> {
 
 fn notice_char_width(character: char) -> u32 {
     character.width().unwrap_or(1).clamp(1, 2) as u32
+}
+
+/// Physical rows in the notice grid, including empty lines and hard wraps.
+fn notice_rows(text: &str, columns: u32) -> impl Iterator<Item = &str> {
+    text.split('\n').flat_map(move |line| {
+        let mut remaining = Some(line);
+        std::iter::from_fn(move || {
+            let line = remaining.take()?;
+            let mut width = 0;
+            for (index, character) in line.char_indices() {
+                width += notice_char_width(character);
+                if width > columns {
+                    let (row, rest) = line.split_at(index);
+                    remaining = Some(rest);
+                    return Some(row);
+                }
+            }
+            Some(line)
+        })
+    })
 }
 
 fn push_notice_lines(text: &mut String, label: &str, name: &str, columns: u32, mut rows: u32) {
@@ -264,7 +292,7 @@ pub(crate) fn notice_scene(
         )
     };
     let columns = (available(target.0, origin.0, margins.right) / metrics.width.max(1)).min(100);
-    let row_limit = if matches!(notice, Notice::Startup(_)) {
+    let row_limit = if matches!(notice, Notice::Startup(_) | Notice::Stopped(..)) {
         u32::MAX
     } else {
         12
@@ -275,8 +303,17 @@ pub(crate) fn notice_scene(
     if columns < 2 || rows == 0 {
         return scene;
     }
+    let mut first_row = 0;
     let text = match notice {
         Notice::Text(text) | Notice::Startup(text) => Cow::Borrowed(text),
+        Notice::Stopped(text, scroll) => {
+            scroll.max = notice_rows(text, columns)
+                .count()
+                .saturating_sub(rows as usize);
+            scroll.first = scroll.first.min(scroll.max);
+            first_row = scroll.first;
+            Cow::Borrowed(text)
+        },
         Notice::Recovery(recovery) => Cow::Owned(recovery.text(columns, rows)),
         Notice::Pending {
             destination,
@@ -309,58 +346,52 @@ pub(crate) fn notice_scene(
         draw_glyph: true,
         hidden: false,
     };
-    let (mut row, mut column, mut used_columns) = (0, 0, 0);
-    for character in text.chars() {
-        if character == '\n' {
-            row += 1;
-            column = 0;
-            if row == rows {
-                break;
-            }
-            continue;
+    let mut used_rows = 0;
+    let mut used_columns = 0;
+    for line in notice_rows(&text, columns)
+        .skip(first_row)
+        .take(rows as usize)
+    {
+        let row = used_rows;
+        used_rows += 1;
+        let mut column = 0;
+        for character in line.chars() {
+            let width = notice_char_width(character);
+            let cell = RowCell {
+                cell: WireCell {
+                    ch: character as u32,
+                    width: width as u8,
+                    ..WireCell::BLANK
+                },
+                occupancy: if width == 2 {
+                    Occupancy::WideHead
+                } else {
+                    Occupancy::Single
+                },
+                paint,
+                explicit_background: false,
+                on_cursor: false,
+                inverted_by_cursor: false,
+                composing: false,
+                held: false,
+                cluster: false,
+                continuation: false,
+                complex: false,
+                unit_end: 0,
+            };
+            push_glyphs(
+                &mut scene,
+                cache,
+                &cell,
+                (
+                    (inset + column * metrics.width) as i32,
+                    (inset + row * metrics.height) as i32,
+                ),
+                metrics,
+                0,
+            );
+            column += width;
         }
-        let width = notice_char_width(character);
-        if column + width > columns {
-            row += 1;
-            column = 0;
-            if row == rows {
-                break;
-            }
-        }
-        let cell = RowCell {
-            cell: WireCell {
-                ch: character as u32,
-                width: width as u8,
-                ..WireCell::BLANK
-            },
-            occupancy: if width == 2 {
-                Occupancy::WideHead
-            } else {
-                Occupancy::Single
-            },
-            paint,
-            explicit_background: false,
-            on_cursor: false,
-            inverted_by_cursor: false,
-            composing: false,
-            held: false,
-            cluster: false,
-            continuation: false,
-            complex: false,
-            unit_end: 0,
-        };
-        push_glyphs(
-            &mut scene,
-            cache,
-            &cell,
-            (
-                (inset + column * metrics.width) as i32,
-                (inset + row * metrics.height) as i32,
-            ),
-            metrics,
-            0,
-        );
-        column += width;
         used_columns = used_columns.max(column);
     }
     scene.rects.insert(
@@ -369,7 +400,7 @@ pub(crate) fn notice_scene(
             x: 0,
             y: 0,
             width: used_columns * metrics.width + 2 * inset,
-            height: (row + 1).min(rows) * metrics.height + 2 * inset,
+            height: used_rows * metrics.height + 2 * inset,
             color: background,
         },
     );

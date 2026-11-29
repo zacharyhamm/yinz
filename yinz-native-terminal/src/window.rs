@@ -12,8 +12,8 @@ use crate::render::pacing::{Decision, Pacer};
 use crate::render::renderer::{Frame, Renderer};
 use crate::render::retained::RetainedScene;
 use crate::render::scene::{
-    notice_scene, BlinkPhase, CursorOptions, Margins, Notice, RecoveryNotice, RowContext, RowScene,
-    SceneInputs,
+    notice_scene, BlinkPhase, CursorOptions, Margins, Notice, NoticeScroll, RecoveryNotice,
+    RowContext, RowScene, SceneInputs,
 };
 use crate::render::scroll_animation::{ScrollAnimations, ScrollLayer, ScrollSettings};
 use crate::session::{self, Recorder, Sender};
@@ -109,7 +109,10 @@ impl Surfaces {
 enum ErrorScreen {
     Startup,
     ConnectionLost,
-    RecoveryStopped { presented_at: Option<Instant> },
+    RecoveryStopped {
+        presented_at: Option<Instant>,
+        scroll: NoticeScroll,
+    },
 }
 
 struct App {
@@ -1993,12 +1996,9 @@ impl App {
             return;
         }
         self.prepared = Some(prepared);
-        let opened = self.open_connection(Some(connection)).and_then(|()| {
-            for message in crate::emulation::palette::seed_messages(&self.paints) {
-                self.send(message)?;
-            }
-            Ok(())
-        });
+        let opened = self
+            .open_connection(Some(connection))
+            .and_then(|()| self.publish_palette());
         // The session's first repaint is due from now, not from when the window opened.
         self.connection_geometry.first_frame_deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
         self.restore_title();
@@ -2313,6 +2313,10 @@ impl App {
         // Before the first present, which commits Wayland's blur object.
         self.sync_blur();
         self.refresh_geometry()?;
+        self.publish_palette()
+    }
+
+    fn publish_palette(&self) -> Result<()> {
         for message in crate::emulation::palette::seed_messages(&self.paints) {
             self.send(message)?;
         }
@@ -3142,14 +3146,26 @@ impl App {
         }
         self.present_frame(first.applied);
         if pending.reload {
+            let seeded = self.paints;
             self.reload()?;
+            if pending.attempt.is_some()
+                && (self.paints.foreground != seeded.foreground
+                    || self.paints.background != seeded.background
+                    || self.paints.ansi != seeded.ansi)
+            {
+                self.publish_palette()?;
+            }
         }
         Ok(())
     }
 
     fn switch_overlay(&mut self, size: (u32, u32), origin: (i32, i32)) -> Option<RowScene> {
+        let margins = self.padding_layout().margins;
         let notice = if let Some(text) = self.startup_error.as_deref() {
-            Notice::Startup(text)
+            match &mut self.error_screen {
+                ErrorScreen::RecoveryStopped { scroll, .. } => Notice::Stopped(text, scroll),
+                _ => Notice::Startup(text),
+            }
         } else if let Some(recovery) = self.recovery_overlay(Instant::now()) {
             // A staged recovery attempt never reads as a switch.
             Notice::Recovery(recovery)
@@ -3174,7 +3190,6 @@ impl App {
         } else {
             return None;
         };
-        let margins = self.padding_layout().margins;
         Some(notice_scene(notice, &mut self.cache, size, origin, margins))
     }
 
@@ -3529,7 +3544,7 @@ impl App {
         }
         Ok(())
     }
-    /// The error window only redraws and waits for Esc or close; the size is not remembered.
+    /// Error windows can be dismissed with Esc or close. A stopped recovery also scrolls.
     fn startup_error_event(&mut self, event: WindowEvent, exit: impl FnOnce()) -> Result<()> {
         match event {
             WindowEvent::CloseRequested => exit(),
@@ -3552,11 +3567,27 @@ impl App {
 
     /// Error screens appearing mid-typing require a fresh Esc. A recovery's stop screen also
     /// ignores an early press so the diagnostic remains visible.
-    fn startup_error_key(&self, key: &Key, repeat: bool, now: Instant, exit: impl FnOnce()) {
-        let armed = match self.error_screen {
+    fn startup_error_key(&mut self, key: &Key, repeat: bool, now: Instant, exit: impl FnOnce()) {
+        let armed = match &mut self.error_screen {
             ErrorScreen::Startup => true,
             ErrorScreen::ConnectionLost => !repeat,
-            ErrorScreen::RecoveryStopped { presented_at } => {
+            ErrorScreen::RecoveryStopped {
+                scroll,
+                presented_at,
+            } => {
+                let first = match key {
+                    Key::Named(NamedKey::ArrowUp) => scroll.first.saturating_sub(1),
+                    Key::Named(NamedKey::ArrowDown) => {
+                        scroll.first.saturating_add(1).min(scroll.max)
+                    },
+                    Key::Named(NamedKey::Home) => 0,
+                    Key::Named(NamedKey::End) => scroll.max,
+                    _ => scroll.first,
+                };
+                if scroll.first != first {
+                    scroll.first = first;
+                    self.pacer.schedule();
+                }
                 !repeat
                     && presented_at.is_some_and(|at| now >= at + recovery::RECOVERY_CANCEL_ARMING)
             },
@@ -3781,7 +3812,9 @@ impl App {
         let session::Endpoint::Forwarded(Some(host)) = &self.endpoint else {
             return None;
         };
-        let relaunch = self.endpoint.native_attach(self.session_label())?;
+        let relaunch = self
+            .endpoint
+            .native_attach(self.session_label(), &self.opts)?;
         Some((host.clone(), relaunch))
     }
 

@@ -302,12 +302,13 @@ pub(super) fn recovery_stopped_text(
     host: &str,
     session: &str,
     diagnostic: &str,
+    opts: &CliArgs,
     log_file: &std::path::Path,
 ) -> String {
-    let relaunch = session::native_remote_attach(host, session);
+    let relaunch = session::native_remote_attach(host, session, opts);
     format!(
-        "Yinz stopped reconnecting to {host} / {session}. Press Esc or close this window to \
-         exit.\n{diagnostic}\nAfter resolving the problem, reopen the session with: {relaunch}\nDetails: {}",
+        "Up/Down to scroll. Esc or close to exit.\nYinz stopped reconnecting to {host} / {session}.\n\
+         {diagnostic}\nAfter resolving the problem, reopen the session with:\n{relaunch}\nDetails: {}",
         log_file.display()
     )
 }
@@ -631,9 +632,13 @@ impl App {
                 &host,
                 &session,
                 &diagnostic,
+                &self.opts,
                 self.paths.log_file(),
             ));
-            self.error_screen = ErrorScreen::RecoveryStopped { presented_at: None };
+            self.error_screen = ErrorScreen::RecoveryStopped {
+                presented_at: None,
+                scroll: NoticeScroll::default(),
+            };
             self.error_title = RECOVERY_STOPPED_TITLE.to_owned();
             self.show_error_window();
         } else {
@@ -657,7 +662,7 @@ impl App {
 
     pub(super) fn recovery_frame_presented(&mut self, now: Instant) {
         if self.startup_error.is_some() {
-            if let ErrorScreen::RecoveryStopped { presented_at } = &mut self.error_screen {
+            if let ErrorScreen::RecoveryStopped { presented_at, .. } = &mut self.error_screen {
                 presented_at.get_or_insert(now);
             }
             return;

@@ -8526,6 +8526,78 @@ fn check_recovery_presentation(event_loop: Option<&ActiveEventLoop>) {
 
 #[cfg(unix)]
 #[test]
+fn remote_recovery_publishes_the_palette_from_a_staged_reload() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.kdl");
+    let mut colors = String::from("foreground 1 2 3; background 4 5 6; ");
+    for name in yinz_types::style::TerminalTheme::ANSI_NAMES {
+        colors.push_str(&format!("{name} 10 20 30; "));
+    }
+    std::fs::write(&config, format!(
+        "theme \"reloaded\"\nterminal {{ system_fonts false; }}\nthemes {{ reloaded {{ terminal {{ {colors} }}; }}; }}"
+    )).unwrap();
+    let mut app = switch_app(CliArgs {
+        config: Some(config),
+        config_dir: Some(directory.path().to_owned()),
+        ..Default::default()
+    });
+    app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
+    app.recovery = Some(Recovery::new(
+        "host".into(),
+        Replacements::default().reattach(),
+    ));
+    let now = Instant::now();
+    app.lose_connection("lost".into(), now);
+    app.recovery_tick(now, SystemTime::now());
+
+    let (sender, mut peer) = switch_peer();
+    let pending = app.pending_switch.as_mut().unwrap();
+    let id = pending.id;
+    let (queued, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
+    pending.messages = messages;
+    pending.opening = None;
+    pending.sender = Some(sender);
+    pending.handshake = session::Handshake::Selected(Default::default(), None);
+    queued
+        .send(Ok(ServerToClientMsg::ConfigFileUpdated))
+        .unwrap();
+    queued.send(Ok(destination_frame())).unwrap();
+    let initial = app.paints;
+    app.receive_switch(id, now).unwrap();
+    assert_eq!(app.paints, initial, "reload waits for adoption");
+    let expected = Paints {
+        foreground: [1, 2, 3],
+        background: [4, 5, 6],
+        ansi: [[10, 20, 30]; 16],
+        cursor: None,
+    };
+    // Drain concurrently so the full register table can cross a small socket buffer.
+    let received = std::thread::spawn(move || {
+        peer.set_recv_timeout(Some(yinz_test_support::default_timeout()))
+            .unwrap();
+        for message in [
+            ClientToServerMsg::HostTerminalFocusChanged { focused: true },
+            ClientToServerMsg::RenderFrameAck { seq: 9 },
+        ]
+        .into_iter()
+        .chain(crate::emulation::palette::seed_messages(&expected))
+        .chain([ClientToServerMsg::HostTerminalFocusChanged { focused: false }])
+        {
+            assert_eq!(peer.recv_client_msg().msg().unwrap().0, message);
+        }
+    });
+    app.receive_switch(id, now).unwrap();
+    assert_eq!(app.paints, expected);
+    // An identical active reload must not duplicate seeds before the next message.
+    app.handle_message(ServerToClientMsg::ConfigFileUpdated, || panic!())
+        .unwrap();
+    app.send(ClientToServerMsg::HostTerminalFocusChanged { focused: false })
+        .unwrap();
+    received.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn remote_recovery_retries_a_staged_reader_failure() {
     use crate::prepared_tests::{stub_ssh, Fixture, Mode};
     use std::io::Write;
@@ -9096,6 +9168,88 @@ fn remote_recovery_stop_screen_waits_for_first_presentation_before_arming_escape
     assert!(exited);
 }
 
+#[cfg(unix)]
+const SSH_DENIED: &str =
+    "SSH bootstrap on host failed (exit status: 255): Permission denied (publickey).";
+
+#[cfg(unix)]
+#[test]
+fn remote_recovery_stop_guidance_scrolls_through_wrapped_visible_rows() {
+    let mut app = switch_app(CliArgs {
+        config: Some("/team's config.kdl".into()),
+        config_dir: Some("/team settings".into()),
+        ..Default::default()
+    });
+    // Fix the displayed log path so the expected 40-column wrap is host-independent.
+    let paths = yinz_runtime::PathInputs::for_root(std::path::Path::new("/test"));
+    app.paths = Arc::new(yinz_runtime::RuntimePaths::resolve(&paths).unwrap());
+    app.show_errors = true;
+    app.recovery = Some(Recovery::new(
+        "host".into(),
+        Replacements::default().reattach(),
+    ));
+    app.stop_recovery(format!(
+        "{}{SSH_DENIED}",
+        "debug1: trying public key\n".repeat(25)
+    ));
+    let notice = app.startup_error.clone().unwrap();
+    assert!(notice.starts_with("Up/Down to scroll."));
+    assert!(notice.contains(SSH_DENIED));
+    assert!(notice.contains(r"yinz --config='/team'\''s config.kdl' --config-dir='/team settings' terminal --remote host -- source"));
+    assert!(notice.ends_with(&format!("Details: {}", app.paths.log_file().display())));
+
+    let columns = 40;
+    let rows = 6;
+    let lines: Vec<&str> = notice
+        .lines()
+        .flat_map(|line| {
+            // These ASCII fixture lines each occupy one cell per character.
+            line.as_bytes()
+                .chunks(columns)
+                .map(|chunk| std::str::from_utf8(chunk).unwrap())
+        })
+        .collect();
+    let metrics = app.cache.metrics();
+    let inset = 2 * metrics.stroke.max(2);
+    let margins = app.padding_layout().margins;
+    let target = (
+        columns as u32 * metrics.width + inset + margins.right,
+        rows as u32 * metrics.height + inset + margins.bottom,
+    );
+    let check_page = |app: &mut App, first: usize| {
+        let expected = notice_scene(
+            Notice::Text(&lines[first..first + rows].join("\n")),
+            &mut app.cache,
+            target,
+            (0, 0),
+            margins,
+        );
+        assert_eq!(
+            app.switch_overlay(target, (0, 0)),
+            Some(expected),
+            "first row {first}"
+        );
+    };
+    let key = |app: &mut App, key| {
+        app.startup_error_key(&Key::Named(key), false, Instant::now(), || {
+            panic!("scroll closed the window")
+        })
+    };
+    let last = lines.len() - rows;
+    check_page(&mut app, 0);
+    key(&mut app, NamedKey::End);
+    check_page(&mut app, last);
+    key(&mut app, NamedKey::Home);
+    for first in 0..last {
+        check_page(&mut app, first);
+        key(&mut app, NamedKey::ArrowDown);
+    }
+    key(&mut app, NamedKey::ArrowDown);
+    check_page(&mut app, last);
+    key(&mut app, NamedKey::ArrowUp);
+    check_page(&mut app, last - 1);
+}
+
 /// Permanent failures, from the attempt or from the replacement's negotiation, stop recovery
 /// with the diagnostic and release every forward.
 #[cfg(unix)]
@@ -9107,7 +9261,7 @@ fn remote_recovery_stops_on_permanent_failures() {
     if stub_ssh() {
         return;
     }
-    let denied = "SSH bootstrap on host failed (exit status: 255): Permission denied (publickey).";
+    let denied = SSH_DENIED;
     for show_errors in [true, false] {
         let replacements = Replacements::default();
         let mut window = RemoteWindow::attach(TEST, show_errors, &replacements);
@@ -9130,7 +9284,7 @@ fn remote_recovery_stops_on_permanent_failures() {
             assert!(!window.app.exit_requested);
             assert_eq!(window.app.error_title, "Yinz: stopped reconnecting");
             let notice = window.app.startup_error.as_deref().unwrap();
-            assert!(notice.starts_with("Yinz stopped reconnecting to host / night's work."));
+            assert!(notice.contains("Yinz stopped reconnecting to host / night's work."));
             assert!(
                 notice.contains(r"yinz terminal --remote host -- 'night'\''s work'"),
                 "{notice}"
@@ -9390,6 +9544,40 @@ fn stalled_sender() -> (AttachedSender, std::os::unix::net::UnixStream) {
     socket.set_nonblocking(false).unwrap();
     let sender = yinz_ipc::ipc::IpcSenderWithContext::new(Stream::from(socket).into());
     (AttachedSender(Arc::new(Mutex::new(sender))), unread)
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_confirmation_restores_the_destinations_socket_write_timeout() {
+    use interprocess::os::unix::uds_local_socket::Stream;
+    use std::os::unix::net::UnixStream;
+    use yinz_client::remote_recovery::WRITE_TIMEOUT;
+
+    let mut app = switch_app(Default::default());
+    let now = Instant::now();
+    let _ = begin_test_switch(&mut app, Some("destination"), now);
+    let local_switch = app.pending_switch.take().unwrap();
+    let recovery = PendingSwitch::stage_recovery(
+        &app,
+        Replacements::default().reattach(),
+        "host".into(),
+        2,
+        1,
+        now + FIRST_FRAME_TIMEOUT,
+    )
+    .unwrap();
+
+    for (mut pending, timeout) in [(local_switch, None), (recovery, Some(WRITE_TIMEOUT))] {
+        let (local, _peer) = UnixStream::pair().unwrap();
+        let socket = local.try_clone().unwrap();
+        let sender = yinz_ipc::ipc::IpcSenderWithContext::new(Stream::from(local).into());
+        pending.opening = None;
+        pending.sender = Some(AttachedSender(Arc::new(Mutex::new(sender))));
+        // A successful confirmation writes using the shorter remaining attempt deadline.
+        pending.deadline = Instant::now() + WRITE_TIMEOUT / 2;
+        pending.report_ready(None, true, 9).unwrap();
+        assert_eq!(socket.write_timeout().unwrap(), timeout);
+    }
 }
 
 #[cfg(unix)]

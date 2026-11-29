@@ -103,7 +103,7 @@ fn connection_lost_native_attach_passes_literal_shell_arguments() {
         ),
     ] {
         let command = Endpoint::Forwarded(Some(host.into()))
-            .native_attach(name)
+            .native_attach(name, &CliArgs::default())
             .unwrap();
         assert_eq!(command, expected);
         // Capture argv from the literal command displayed to the user.
@@ -121,8 +121,55 @@ fn connection_lost_native_attach_passes_literal_shell_arguments() {
             vec!["terminal", "--remote", host, "--", name]
         );
     }
-    assert_eq!(Endpoint::Local.native_attach("work"), None);
-    assert_eq!(Endpoint::Forwarded(None).native_attach("work"), None);
+    assert_eq!(
+        Endpoint::Local.native_attach("work", &CliArgs::default()),
+        None
+    );
+    assert_eq!(
+        Endpoint::Forwarded(None).native_attach("work", &CliArgs::default()),
+        None
+    );
+}
+
+#[test]
+fn native_relaunch_preserves_literal_config_selectors() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let file = Path::new("team's $config.kdl");
+    let dir = Path::new(OsStr::from_bytes(b"/settings/\xff group"));
+    for (file, dir) in [
+        (Some(file), None),
+        (None, Some(dir)),
+        (Some(file), Some(dir)),
+    ] {
+        let opts = CliArgs {
+            config: file.map(Path::to_owned),
+            config_dir: dir.map(Path::to_owned),
+            ..Default::default()
+        };
+        let command = native_remote_attach("build", "-night's work", &opts);
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                r#"yinz() {{ printf '%s\0' "$@"; }}
+{command}"#
+            ))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let mut expected = Vec::new();
+        for (flag, path) in [("--config=", file), ("--config-dir=", dir)] {
+            if let Some(path) = path {
+                expected.extend_from_slice(flag.as_bytes());
+                expected
+                    .extend_from_slice(std::path::absolute(path).unwrap().as_os_str().as_bytes());
+                expected.push(0);
+            }
+        }
+        expected.extend_from_slice(b"terminal\0--remote\0build\0--\0-night's work\0");
+        assert_eq!(output.stdout, expected);
+    }
 }
 
 #[test]
@@ -864,9 +911,13 @@ fn checked_native_preparation_and_server_loader_agree_on_bare_default() {
 #[test]
 fn forwarded_writes_keep_the_bound_their_opener_chose() {
     use interprocess::os::unix::uds_local_socket::Stream as UnixLocal;
-    use std::sync::mpsc;
-    let open = |write_timeout: Option<Duration>| {
-        let (local, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    use yinz_client::remote_recovery::WRITE_TIMEOUT;
+
+    for write_timeout in [None, Some(WRITE_TIMEOUT)] {
+        let (local, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = local.try_clone().unwrap();
+        // Both exchanges temporarily install a deadline shorter than the bounded policy.
+        let exchange = WRITE_TIMEOUT / 2;
         let connection = forwarded(
             UnixLocal::from(local).into(),
             Some("host".into()),
@@ -876,11 +927,16 @@ fn forwarded_writes_keep_the_bound_their_opener_chose() {
             Size { rows: 2, cols: 10 },
             Limits {
                 write_timeout,
-                open_by: None,
+                open_by: Some(Instant::now() + exchange),
             },
         )
         .unwrap();
         assert_eq!(connection.write_timeout, write_timeout);
+        assert_eq!(
+            socket.write_timeout().unwrap(),
+            write_timeout,
+            "after opening"
+        );
         let mut handshake = Handshake::default();
         let advertised = ServerToClientMsg::Connected {
             native_render_revision: Some(caps::REVISION),
@@ -899,43 +955,14 @@ fn forwarded_writes_keep_the_bound_their_opener_chose() {
                 &connection.endpoint,
                 &connection.name,
                 &connection.sender,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + exchange,
                 connection.write_timeout,
             )
             .unwrap());
-        (connection, peer)
-    };
-    // Nobody reads the peer, so writes stall once the socket buffer fills.
-    let fill = |sender: Sender, timeout: Option<Duration>| loop {
-        if let Err(error) = send(
-            &sender,
-            ClientToServerMsg::Paste("x".repeat(64 * 1024)),
-            timeout.map(|bound| Instant::now() + bound),
-        ) {
-            return error;
-        }
-    };
-    let (bounded, _peer) = open(Some(Duration::from_millis(200)));
-    let started = Instant::now();
-    let error = fill(bounded.sender.clone(), bounded.write_timeout);
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "a bounded write stalled for {:?}: {error:#}",
-        started.elapsed()
-    );
-    let (unbounded, peer) = open(None);
-    let (done, stalled) = mpsc::channel();
-    let sender = unbounded.sender.clone();
-    let writer =
-        std::thread::spawn(move || done.send(fill(sender, unbounded.write_timeout)).unwrap());
-    assert_eq!(
-        stalled.recv_timeout(Duration::from_secs(1)).unwrap_err(),
-        mpsc::RecvTimeoutError::Timeout,
-        "an unbounded write gave up on a live peer"
-    );
-    drop(peer);
-    stalled
-        .recv_timeout(yinz_test_support::default_timeout())
-        .expect("the write ends when the peer closes");
-    writer.join().unwrap();
+        assert_eq!(
+            socket.write_timeout().unwrap(),
+            write_timeout,
+            "after the offer"
+        );
+    }
 }
