@@ -95,6 +95,55 @@ fn recovery_notice_reserves_visible_rows_for_actions_and_discarded_input() {
 }
 
 #[test]
+fn recovery_notice_wraps_the_destination_and_keeps_countdown_digits_together() {
+    let now = Instant::now();
+    let retry = Some((6, now + Duration::from_secs(12)));
+    let notice = recovery_notice("build-east.example.com", "release", None, retry, now, true);
+    let hints = "Ctrl+Shift+Q / close\nInput discarded";
+    assert_eq!(
+        notice.text(24, 12),
+        format!("Retry build-east.example\n.com / release\nAttempt 6 · next retry\n12s\n{hints}")
+    );
+    assert_eq!(
+        notice.text(24, 5),
+        format!("Retry build-east.example\n.com / release\n#6 in 12s\n{hints}")
+    );
+    assert_eq!(
+        notice.text(24, 4),
+        format!("Retry build-east.example\n#6 in 12s\n{hints}")
+    );
+    assert_eq!(
+        notice.text(24, 3),
+        format!("Retry build-east.example\n{hints}")
+    );
+    assert_eq!(notice.text(24, 2), hints);
+
+    let active = recovery_notice("build", "release", retry, None, now, true);
+    assert_eq!(
+        active.text(24, 4),
+        format!("Retry build / release\n#6: 12s left\n{hints}")
+    );
+}
+
+#[test]
+fn recovery_notice_wraps_wide_characters_and_sanitizes_label_breaks() {
+    let now = Instant::now();
+    let notice = recovery_notice(
+        "abcde界\u{2028}z",
+        "work",
+        None,
+        Some((6, now + Duration::from_secs(12))),
+        now,
+        true,
+    );
+    // Only one cell remains on the first row. The wide character starts on the next.
+    assert_eq!(
+        notice.text(12, 8),
+        "Retry abcde\n界 z / work\nAttempt 6 ·\nnext retry\n12s\nCtrl+Shift+Q\nKeys lost"
+    );
+}
+
+#[test]
 fn only_a_bare_ctrl_shift_q_is_the_cancel_chord() {
     let press = |key: &str, modifiers| keyboard::Press::new(Key::Character(key.into()), modifiers);
     let chord = ModifiersState::CONTROL | ModifiersState::SHIFT;

@@ -272,21 +272,27 @@ pub(super) fn recovery_notice(
         let remaining = deadline.saturating_duration_since(now);
         remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)
     };
-    let progress = match (attempt, next_retry) {
+    let (progress, compact_progress) = match (attempt, next_retry) {
         (Some((number, deadline)), _) => {
-            format!(
-                "Attempt {number} \u{b7} connecting ({}s left)",
-                seconds_left(deadline)
+            let left = seconds_left(deadline);
+            (
+                format!("Attempt {number} · connecting ({left}s left)"),
+                format!("#{number}: {left}s left"),
             )
         },
         (None, Some((number, at))) => {
-            format!("Attempt {number} \u{b7} next retry {}s", seconds_left(at))
+            let left = seconds_left(at);
+            (
+                format!("Attempt {number} · next retry {left}s"),
+                format!("#{number} in {left}s"),
+            )
         },
-        (None, None) => "Connecting".into(),
+        (None, None) => ("Connecting".into(), "Connecting".into()),
     };
     RecoveryNotice {
         destination: format!("{host} / {session}"),
         progress,
+        compact_progress,
         cancel_armed,
     }
 }

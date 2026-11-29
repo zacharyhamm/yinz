@@ -106,7 +106,11 @@ fn notice_char_width(character: char) -> u32 {
     character.width().unwrap_or(1).clamp(1, 2) as u32
 }
 
-fn push_notice_line(text: &mut String, label: &str, name: &str, mut columns: u32) {
+fn push_notice_lines(text: &mut String, label: &str, name: &str, columns: u32, mut rows: u32) {
+    if rows == 0 {
+        return;
+    }
+    let mut remaining = columns;
     if !text.is_empty() {
         text.push('\n');
     }
@@ -117,17 +121,49 @@ fn push_notice_line(text: &mut String, label: &str, name: &str, mut columns: u32
             character => character,
         };
         let width = notice_char_width(character);
-        if width > columns {
-            break;
+        if width > remaining {
+            if rows == 1 {
+                break;
+            }
+            rows -= 1;
+            remaining = columns;
+            text.push('\n');
         }
         text.push(character);
-        columns -= width;
+        remaining -= width;
     }
+}
+
+/// Wrap generated status words as units so a countdown such as `12s` stays intact.
+fn progress_lines(progress: &str, columns: u32, rows: usize) -> Option<Vec<String>> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut remaining = 0;
+    for word in progress.split_ascii_whitespace() {
+        let width = word.chars().map(notice_char_width).sum::<u32>();
+        if width > columns {
+            return None;
+        }
+        if let Some(line) = lines.last_mut()
+            && remaining > width
+        {
+            line.push(' ');
+            line.push_str(word);
+            remaining -= 1 + width;
+        } else {
+            if lines.len() == rows {
+                return None;
+            }
+            lines.push(word.to_owned());
+            remaining = columns - width;
+        }
+    }
+    Some(lines)
 }
 
 pub(crate) struct RecoveryNotice {
     pub(crate) destination: String,
     pub(crate) progress: String,
+    pub(crate) compact_progress: String,
     pub(crate) cancel_armed: bool,
 }
 
@@ -169,23 +205,43 @@ impl RecoveryNotice {
                 .unwrap_or("×");
             (hint, hint.lines().count() as u32)
         };
-        let mut text = String::new();
-        if rows > hint_rows {
-            let label = if columns >= 32 {
-                "Reconnecting to "
-            } else {
-                "Retry "
-            };
-            push_notice_line(&mut text, label, &self.destination, columns);
-        }
-        if rows > hint_rows + 1 {
-            push_notice_line(&mut text, "", &self.progress, columns);
-        }
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(hint);
-        text
+        let context_rows = rows - hint_rows;
+        let label = if columns >= 32 {
+            "Reconnecting to "
+        } else {
+            "Retry "
+        };
+        let mut destination = String::new();
+        push_notice_lines(
+            &mut destination,
+            label,
+            &self.destination,
+            columns,
+            context_rows,
+        );
+        let context_rows = context_rows as usize;
+        // Prefer the full status when it leaves room for the whole destination. With
+        // fewer rows, keep a complete compact countdown and at least one destination row.
+        let progress = progress_lines(
+            &self.progress,
+            columns,
+            context_rows - destination.lines().count(),
+        )
+        .or_else(|| {
+            progress_lines(
+                &self.compact_progress,
+                columns,
+                context_rows.saturating_sub(1),
+            )
+        })
+        .unwrap_or_default();
+        destination
+            .lines()
+            .take(context_rows - progress.len())
+            .chain(progress.iter().map(String::as_str))
+            .chain([hint])
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -232,12 +288,13 @@ pub(crate) fn notice_scene(
                 _ => "Esc cancels",
             };
             let mut text = hint.to_owned();
-            push_notice_line(&mut text, "Opening: ", destination, columns);
-            push_notice_line(
+            push_notice_lines(&mut text, "Opening: ", destination, columns, 1);
+            push_notice_lines(
                 &mut text,
                 "Input: ",
                 input_source.unwrap_or("waiting for first repaint"),
                 columns,
+                1,
             );
             Cow::Owned(text)
         },
