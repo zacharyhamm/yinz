@@ -62,9 +62,8 @@ pub(super) struct Recovery {
 
 /// A lost attachment waiting for, or running, its next attempt.
 pub(super) struct Reconnecting {
-    /// When the overlay appeared; the cancel chord counts only from [`RECOVERY_CANCEL_ARMING`]
-    /// after it.
-    pub(super) since: Instant,
+    /// The first successful presentation of this recovery overlay.
+    presented_at: Option<Instant>,
     /// When the next attempt starts; `None` while one is staged.
     pub(super) next_retry: Option<Instant>,
 }
@@ -190,7 +189,8 @@ impl PendingSwitch {
                             },
                         )?;
                         for message in seeds {
-                            session::send(&connection.sender, message)?;
+                            let by = session::write_deadline(deadline, connection.write_timeout);
+                            session::send(&connection.sender, message, Some(by))?;
                         }
                         Ok((
                             connection.name,
@@ -382,7 +382,7 @@ impl App {
             }
         }
         recovery.reconnecting = Some(Reconnecting {
-            since: now,
+            presented_at: None,
             next_retry: None,
         });
         let title = format!("Yinz: reconnecting to {}", recovery.host);
@@ -582,6 +582,12 @@ impl App {
         self.exit_requested = true;
     }
 
+    pub(super) fn recovery_overlay_presented(&mut self, now: Instant) {
+        if let Some(reconnecting) = self.recovery.as_mut().and_then(|r| r.reconnecting.as_mut()) {
+            reconnecting.presented_at.get_or_insert(now);
+        }
+    }
+
     /// While recovering, only the cancel chord does anything: a fresh press once the overlay
     /// has been up for [`RECOVERY_CANCEL_ARMING`].
     pub(super) fn recovery_key(&mut self, press: &keyboard::Press, repeat: bool, now: Instant) {
@@ -592,7 +598,8 @@ impl App {
             .recovery
             .as_ref()
             .and_then(|recovery| recovery.reconnecting.as_ref())
-            .is_some_and(|reconnecting| now >= reconnecting.since + RECOVERY_CANCEL_ARMING);
+            .and_then(|reconnecting| reconnecting.presented_at)
+            .is_some_and(|presented| now >= presented + RECOVERY_CANCEL_ARMING);
         if armed && !repeat {
             self.cancel_recovery();
         }
@@ -628,9 +635,11 @@ impl App {
         if let Some(at) = reconnecting.next_retry {
             wake = wake.min(at.max(now));
         }
-        let armed = reconnecting.since + RECOVERY_CANCEL_ARMING;
-        if armed > now {
-            wake = wake.min(armed);
+        if let Some(presented) = reconnecting.presented_at {
+            let armed = presented + RECOVERY_CANCEL_ARMING;
+            if armed > now {
+                wake = wake.min(armed);
+            }
         }
         Some(wake)
     }

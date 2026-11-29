@@ -906,14 +906,18 @@ fn forwarded_writes_keep_the_bound_their_opener_chose() {
         (connection, peer)
     };
     // Nobody reads the peer, so writes stall once the socket buffer fills.
-    let fill = |sender: Sender| loop {
-        if let Err(error) = send(&sender, ClientToServerMsg::Paste("x".repeat(64 * 1024))) {
+    let fill = |sender: Sender, timeout: Option<Duration>| loop {
+        if let Err(error) = send(
+            &sender,
+            ClientToServerMsg::Paste("x".repeat(64 * 1024)),
+            timeout.map(|bound| Instant::now() + bound),
+        ) {
             return error;
         }
     };
     let (bounded, _peer) = open(Some(Duration::from_millis(200)));
     let started = Instant::now();
-    let error = fill(bounded.sender.clone());
+    let error = fill(bounded.sender.clone(), bounded.write_timeout);
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "a bounded write stalled for {:?}: {error:#}",
@@ -922,7 +926,8 @@ fn forwarded_writes_keep_the_bound_their_opener_chose() {
     let (unbounded, peer) = open(None);
     let (done, stalled) = mpsc::channel();
     let sender = unbounded.sender.clone();
-    let writer = std::thread::spawn(move || done.send(fill(sender)).unwrap());
+    let writer =
+        std::thread::spawn(move || done.send(fill(sender, unbounded.write_timeout)).unwrap());
     assert_eq!(
         stalled.recv_timeout(Duration::from_secs(1)).unwrap_err(),
         mpsc::RecvTimeoutError::Timeout,

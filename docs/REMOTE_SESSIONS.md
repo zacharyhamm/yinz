@@ -55,7 +55,9 @@ reports the host's sessions and the command to run. `--create` requires a sessio
   images, size and colors match the window. Each replacement releases the forward it
   replaces. A sleeping laptop reconnects when it wakes. Hiding, minimizing or throttling a
   window is not mistaken for a loss, and a hidden window whose forward drops still
-  reconnects. The SSH configuration is read once, at launch.
+  reconnects. Retries reuse the original host argument and the environment settings read from
+  Yinz configuration at launch. Each new SSH process reads the current OpenSSH configuration,
+  so changes to a host alias or its identity file setting can affect the next attempt.
 - **Stopping.** Ctrl+Shift+Q, once the overlay has been up for a second, or closing the
   window stops reconnecting and exits 130. A signal exits 128+N. Authentication, host-key,
   missing-Yinz, missing-session, compatibility and forwarding-permission failures stop

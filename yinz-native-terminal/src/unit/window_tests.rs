@@ -77,7 +77,13 @@ fn explicit_error_exit_remains_fatal() {
             exit_reason: ExitReason::Error("connection failed".into()),
         })
         .unwrap();
-    let error = receive_message(Some(&messages)).unwrap_err();
+    let message = receive_message(Some(&messages)).unwrap().unwrap();
+    let mut app = switch_app(Default::default());
+    let (sender, _peer) = switch_peer();
+    app.sender = Some(sender);
+    let error = app
+        .handle_message(message, || panic!("unexpected success"))
+        .unwrap_err();
     assert_eq!(error.to_string(), "connection failed");
 }
 
@@ -3194,7 +3200,15 @@ fn native_opening_layout_error_is_fatal() {
         ),
     })
     .unwrap();
-    let reason = receive_message(Some(&rx)).unwrap_err().to_string();
+    let mut app = switch_app(Default::default());
+    let (sender, _peer) = switch_peer();
+    app.sender = Some(sender);
+    app.connection_geometry.received_frame = false;
+    let message = receive_message(Some(&rx)).unwrap().unwrap();
+    let reason = app
+        .handle_message(message, || panic!("unexpected success"))
+        .unwrap_err()
+        .to_string();
     assert!(reason.contains("Not enough room for panes") && reason.contains("--rows or --cols"));
 }
 
@@ -4572,8 +4586,9 @@ fn native_refusal_prefix_window() {
         peer.recv_client_msg().msg(),
         Some((ClientToServerMsg::RenderFrameAck { seq: 9 }, _))
     ));
+    let message = receive_message(app.messages.as_ref()).unwrap().unwrap();
     assert_eq!(
-        receive_message(app.messages.as_ref())
+        app.handle_message(message, || panic!("unexpected success"))
             .unwrap_err()
             .to_string(),
         reason
@@ -8003,22 +8018,22 @@ fn deliver_wake(app: &mut App, id: u64) {
         let mut exited = false;
         app.remote_wake(|| exited = true);
         app.exit_requested |= exited;
-    } else if id != app.connection_id {
-        app.receive_switch(id, now).unwrap();
     } else {
-        match receive_message(app.messages.as_ref()) {
-            Ok(Some(message)) => app
-                .handle_message(message, || panic!("the session exited"))
-                .unwrap(),
-            Err(error) => {
-                let mut exited = false;
-                app.fail_with(error, || exited = true);
-                app.exit_requested |= exited;
-            },
-            Ok(None) => {},
+        let mut exited = false;
+        let result = if id != app.connection_id {
+            app.receive_switch(id, now)
+        } else {
+            receive_message(app.messages.as_ref()).and_then(|message| match message {
+                Some(message) => app.handle_message(message, || exited = true),
+                None => Ok(()),
+            })
+        };
+        if let Err(error) = result {
+            app.fail_with(error, || exited = true);
         }
+        app.exit_requested |= exited;
     }
-    app.take_write_loss(now);
+    app.take_write_loss(Instant::now());
 }
 
 #[cfg(unix)]
@@ -8394,6 +8409,9 @@ fn remote_recovery_adopts_a_replacement_after_its_full_first_repaint() {
     };
     mouse(&mut window, MouseButton::Right, ElementState::Pressed);
     assert_eq!(window.app.buttons, (false, false, false));
+    peer.send(ServerToClientMsg::RenamedSession {
+        name: "during-repaint".into(),
+    });
     peer.send(destination_frame());
     window.pump("the adoption", |app| !app.recovering());
     assert!(matches!(
@@ -8413,6 +8431,7 @@ fn remote_recovery_adopts_a_replacement_after_its_full_first_repaint() {
         peer.recv(),
         ClientToServerMsg::TerminalResize { new_size } if new_size == offline.grid
     ));
+    assert_eq!(window.app.session_label(), "during-repaint");
     assert!(window.app.pending_switch.is_none());
     assert!(window.overlay().is_none());
     assert!(window.app.state.sixels().chunks().next().is_some());
@@ -8442,6 +8461,62 @@ fn remote_recovery_adopts_a_replacement_after_its_full_first_repaint() {
         replacement.reaped(),
         "the adopted forward outlived the window"
     );
+}
+
+/// The session can detach this client before or after the replacement's first frame.
+#[cfg(unix)]
+#[test]
+fn remote_recovery_honors_server_exit_on_either_side_of_adoption() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    const TEST: &str =
+        "window::tests::remote_recovery_honors_server_exit_on_either_side_of_adoption";
+    if stub_ssh() {
+        return;
+    }
+    for adopted in [false, true] {
+        for reason in [
+            ExitReason::KickedByHost,
+            ExitReason::Normal,
+            ExitReason::Disconnect,
+            ExitReason::Error("operator ended the attachment".into()),
+        ] {
+            let replacements = Replacements::default();
+            let mut window = RemoteWindow::attach(TEST, true, &replacements);
+            window.lose();
+            let (replacement, prepared) = Fixture::start(TEST, Mode::Relay);
+            replacements.push(Ok(prepared));
+            window.tick(Instant::now());
+            let mut peer = RemotePeer::new(replacement.accept_peer());
+            peer.opened(&window.app.paints);
+            if adopted {
+                peer.send(advertisement(Some(
+                    yinz_types::render_negotiation::REVISION,
+                )));
+                window.pump("the replacement's offer", |app| {
+                    app.pending_switch.as_ref().is_some_and(|pending| {
+                        matches!(pending.handshake, session::Handshake::Offered(..))
+                    })
+                });
+                peer.select();
+                peer.send(destination_frame());
+                window.pump("the replacement's first frame", |app| !app.recovering());
+            }
+            peer.send(ServerToClientMsg::Exit {
+                exit_reason: reason.clone(),
+            });
+            window.pump("the server exit", |app| app.exit_requested);
+            assert!(!window.app.recovering() && window.app.pending_switch.is_none());
+            match reason {
+                ExitReason::Error(message) => {
+                    assert_eq!(window.app.error.as_ref().unwrap().to_string(), message)
+                },
+                _ => assert!(window.app.error.is_none() && window.app.cancelled.is_none()),
+            }
+            assert_eq!(*replacements.names.lock().unwrap(), ["work"]);
+            window.finish();
+            assert!(replacement.reaped());
+        }
+    }
 }
 
 /// An attempt's opened result is announced before its reader's first message, and the wake
@@ -8664,6 +8739,9 @@ fn remote_recovery_retries_with_the_shared_backoff() {
             .is_some_and(|pending| matches!(pending.handshake, session::Handshake::Offered(..)))
     });
     peer.select();
+    peer.send(ServerToClientMsg::RenamedSession {
+        name: "renamed-before-failure".into(),
+    });
     let mut frame = FrameBuilder::new(18, 2, 3);
     frame.set_full_repaint(false);
     peer.send(ServerToClientMsg::RenderFrame {
@@ -8681,6 +8759,10 @@ fn remote_recovery_retries_with_the_shared_backoff() {
     replacements.push(Ok(prepared));
     window.tick(next_retry(&window).unwrap());
     let _peer = unconfirmed.accept_peer();
+    assert_eq!(
+        replacements.names.lock().unwrap().last().unwrap(),
+        "renamed-before-failure"
+    );
     window.pump("the attempt to open", |app| {
         app.pending_switch
             .as_ref()
@@ -8958,16 +9040,7 @@ fn remote_recovery_turns_a_stalled_write_into_a_loss() {
         Some(yinz_client::remote_recovery::WRITE_TIMEOUT)
     );
     // The peer stops reading. Shorten the bound so the test need not wait three seconds.
-    window
-        .app
-        .sender
-        .as_ref()
-        .unwrap()
-        .0
-        .lock()
-        .unwrap()
-        .set_send_timeout(Some(Duration::from_millis(100)))
-        .unwrap();
+    window.app.write_timeout = Some(Duration::from_millis(100));
     let started = Instant::now();
     while window.app.lost.borrow().is_none() {
         assert!(
@@ -8983,6 +9056,87 @@ fn remote_recovery_turns_a_stalled_write_into_a_loss() {
     assert!(window.app.recovering());
     assert!(window.fixture.reaped());
     window.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_recovery_bounds_a_partially_written_paste_by_one_deadline() {
+    use interprocess::os::unix::uds_local_socket::Stream;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    let mut app = switch_app(Default::default());
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    // Partial progress can consume this entire socket timeout before the first write returns.
+    let bound = Duration::from_secs(2);
+    socket.set_write_timeout(Some(bound)).unwrap();
+    let sender = yinz_ipc::ipc::IpcSenderWithContext::new(Stream::from(socket).into());
+    app.sender = Some(AttachedSender(Arc::new(Mutex::new(sender))));
+    app.write_timeout = Some(bound);
+    let bytes = 4 * 1024 * 1024;
+    let paste = ClientToServerMsg::Paste("x".repeat(bytes));
+    let start = Instant::now();
+    let error = app.send(paste).unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(connection_lost(&error), "{error:#}");
+    assert!(
+        elapsed < bound + Duration::from_secs(1),
+        "one paste took {elapsed:?}"
+    );
+    drop(app.sender.take());
+    let mut partial = Vec::new();
+    peer.read_to_end(&mut partial).unwrap();
+    assert!(!partial.is_empty() && partial.len() < bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_recovery_queued_chord_after_a_blocked_ack_waits_for_presentation() {
+    use interprocess::os::unix::uds_local_socket::Stream;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    let (mut socket, _unread) = UnixStream::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    // Fill even the space for a one-byte write, so the frame ACK has to wait.
+    for chunk in [&[0u8; 8192][..], &[0][..]] {
+        loop {
+            match socket.write(chunk) {
+                Ok(count) => assert!(count > 0),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("fill the socket: {error}"),
+            }
+        }
+    }
+    socket.set_nonblocking(false).unwrap();
+    let sender = yinz_ipc::ipc::IpcSenderWithContext::new(Stream::from(socket).into());
+    let mut app = switch_app(Default::default());
+    app.sender = Some(AttachedSender(Arc::new(Mutex::new(sender))));
+    app.write_timeout = Some(Duration::from_millis(100));
+    app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
+    app.recovery = Some(Recovery::new(
+        "host".into(),
+        Replacements::default().reattach(),
+    ));
+    app.handle_message(destination_frame(), || panic!("frame ended the attachment"))
+        .unwrap();
+    assert!(app.lost.borrow().is_some(), "the ACK should have timed out");
+    let lost = Instant::now();
+    app.take_write_loss(lost);
+    let queued = lost + recovery::RECOVERY_CANCEL_ARMING;
+    let chord = keyboard::Press::new(
+        Key::Character("q".into()),
+        ModifiersState::CONTROL | ModifiersState::SHIFT,
+    );
+    app.key_pressed_at(&chord, false, queued).unwrap();
+    assert!(app.recovering() && !app.exit_requested);
+    app.draw().unwrap(); // No surface, so no overlay was presented.
+    app.key_pressed_at(&chord, false, queued).unwrap();
+    assert!(!app.exit_requested);
+    app.recovery_overlay_presented(queued);
+    app.key_pressed_at(&chord, false, queued).unwrap();
+    assert!(!app.exit_requested);
+    app.key_pressed_at(&chord, false, queued + recovery::RECOVERY_CANCEL_ARMING)
+        .unwrap();
+    assert_eq!(app.cancelled, Some(yinz_client::INTERRUPTED_EXIT_STATUS));
 }
 
 /// While recovering only Ctrl+Shift+Q, pressed fresh after a second of overlay, or a close
@@ -9017,6 +9171,9 @@ fn remote_recovery_cancels_only_on_its_chord_close_or_a_signal() {
     replacements.push(Ok(prepared));
     window.tick(Instant::now());
     let _peer = staged.accept_peer();
+    let shown = Instant::now();
+    window.app.recovery_overlay_presented(shown);
+    let armed = shown + recovery::RECOVERY_CANCEL_ARMING;
     for (key, modifiers, repeat) in [
         (Key::Named(NamedKey::Escape), ModifiersState::empty(), false),
         (Key::Named(NamedKey::Escape), ModifiersState::empty(), true),
@@ -9025,23 +9182,23 @@ fn remote_recovery_cancels_only_on_its_chord_close_or_a_signal() {
         // Before the overlay has been up for a second, the chord is ignored.
         (Key::Character("Q".into()), chord, false),
     ] {
-        window.press(key, modifiers, repeat);
+        window
+            .app
+            .key_pressed_at(
+                &keyboard::Press::new(key, modifiers),
+                repeat,
+                armed - Duration::from_nanos(1),
+            )
+            .unwrap();
     }
     assert!(!window.app.exit_requested && window.app.cancelled.is_none());
     assert!(window.app.pending_switch.is_some());
     // Armed, a held repeat still does nothing; a fresh press cancels.
-    window
-        .app
-        .recovery
-        .as_mut()
-        .unwrap()
-        .reconnecting
-        .as_mut()
-        .unwrap()
-        .since -= recovery::RECOVERY_CANCEL_ARMING;
-    window.press(Key::Character("Q".into()), chord, true);
+    let press = keyboard::Press::new(Key::Character("Q".into()), chord);
+    window.app.recovery_overlay_presented(armed); // A countdown redraw keeps the original time.
+    window.app.key_pressed_at(&press, true, armed).unwrap();
     assert!(!window.app.exit_requested);
-    window.press(Key::Character("Q".into()), chord, false);
+    window.app.key_pressed_at(&press, false, armed).unwrap();
     assert!(window.app.exit_requested);
     assert_eq!(
         window.app.cancelled,

@@ -295,6 +295,13 @@ struct PendingSwitch {
     attempt: Option<Attempt>,
 }
 
+enum StagedUpdate {
+    Waiting,
+    Frame(Box<SwitchFrame>),
+    Exit(ExitReason),
+    Renamed(String),
+}
+
 struct SwitchFrame {
     state: TerminalState,
     frame: Vec<u8>,
@@ -380,7 +387,7 @@ impl PendingSwitch {
         size: Size,
         cell: crate::text::font::CellMetrics,
         paints: &Paints,
-    ) -> Result<Option<SwitchFrame>> {
+    ) -> Result<StagedUpdate> {
         self.check_deadline(now)?;
         if let Some(opening) = &self.opening {
             match opening.try_recv() {
@@ -392,14 +399,14 @@ impl PendingSwitch {
                     self.sender = Some(sender);
                     self.opening = None;
                 },
-                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::TryRecvError::Empty) => return Ok(StagedUpdate::Waiting),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     anyhow::bail!("the destination stopped opening its connection")
                 },
             }
         }
         let Some(message) = receive_message(Some(&self.messages))? else {
-            return Ok(None);
+            return Ok(StagedUpdate::Waiting);
         };
         let sender = &self
             .sender
@@ -414,7 +421,7 @@ impl PendingSwitch {
             self.deadline,
             self.write_timeout(),
         )? {
-            return Ok(None);
+            return Ok(StagedUpdate::Waiting);
         }
         match message {
             ServerToClientMsg::RenderFrame { frame } => {
@@ -431,22 +438,31 @@ impl PendingSwitch {
                 let applied = state
                     .apply_frame(&frame)
                     .context("apply the destination's first frame")?;
-                Ok(Some(SwitchFrame {
+                Ok(StagedUpdate::Frame(Box::new(SwitchFrame {
                     state,
                     frame,
                     applied,
-                }))
+                })))
             },
+            ServerToClientMsg::RenamedSession { name } if self.attempt.is_some() => {
+                Ok(StagedUpdate::Renamed(name.as_str().to_owned()))
+            },
+            ServerToClientMsg::Exit { exit_reason } if self.attempt.is_some() => {
+                Ok(StagedUpdate::Exit(exit_reason))
+            },
+            ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Error(message),
+            } => Err(session::exit_error(message)),
             ServerToClientMsg::Exit { exit_reason } => {
                 anyhow::bail!("the destination exited before rendering: {exit_reason}")
             },
             ServerToClientMsg::SetMouseMode { enabled } => {
                 self.mouse_mode = enabled;
-                Ok(None)
+                Ok(StagedUpdate::Waiting)
             },
             ServerToClientMsg::ConfigFileUpdated => {
                 self.reload = true;
-                Ok(None)
+                Ok(StagedUpdate::Waiting)
             },
             ServerToClientMsg::ForwardQueryToHost {
                 token, query_bytes, ..
@@ -460,11 +476,14 @@ impl PendingSwitch {
                 sender
                     .lock()
                     .map_err(|_| anyhow!("destination IPC sender lock poisoned"))?
-                    .send_client_msg_until(reply, self.deadline)
+                    .send_client_msg_until(
+                        reply,
+                        session::write_deadline(self.deadline, self.write_timeout()),
+                    )
                     .context("answer destination host query")?;
-                Ok(None)
+                Ok(StagedUpdate::Waiting)
             },
-            _ => Ok(None),
+            _ => Ok(StagedUpdate::Waiting),
         }
     }
 
@@ -488,7 +507,10 @@ impl PendingSwitch {
                 .flat_map(|geometry| geometry.messages(None)),
         ) {
             sender
-                .send_client_msg_until(message, self.deadline)
+                .send_client_msg_until(
+                    message,
+                    session::write_deadline(self.deadline, self.write_timeout()),
+                )
                 .context("confirm destination connection")?;
         }
         sender
@@ -1713,9 +1735,6 @@ fn receive_message(
             }
             Ok(None)
         },
-        Some(Ok(ServerToClientMsg::Exit {
-            exit_reason: ExitReason::Error(message),
-        })) => Err(session::exit_error(message)),
         Some(Ok(message)) => Ok(Some(message)),
         Some(Err(mpsc::TryRecvError::Disconnected)) => Err(Lost.into()),
         _ => Ok(None),
@@ -2105,22 +2124,23 @@ impl App {
             return Ok(());
         }
         if let Some(sender) = &self.sender
-            && let Err(error) = session::send(&sender.0, message)
+            && let Err(error) = session::send(
+                &sender.0,
+                message,
+                self.write_timeout.map(|bound| Instant::now() + bound),
+            )
         {
             return self.write_failed(error);
         }
         Ok(())
     }
     fn action(&self, action: Action) -> Result<()> {
-        if self.lost.borrow().is_some() {
-            return Ok(());
-        }
-        if let Some(sender) = &self.sender
-            && let Err(error) = session::action(&sender.0, action)
-        {
-            return self.write_failed(error);
-        }
-        Ok(())
+        self.send(ClientToServerMsg::Action {
+            action,
+            terminal_id: None,
+            client_id: None,
+            is_cli_client: false,
+        })
     }
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let metrics = self.cache.metrics();
@@ -2724,6 +2744,18 @@ impl App {
         }
         self.refresh_geometry()
     }
+    fn finish_attachment(&self, reason: ExitReason) -> Result<()> {
+        if let ExitReason::Error(message) = reason {
+            return Err(session::exit_error(message));
+        }
+        let reason = self.endpoint.attachment_end(self.session_label(), &reason);
+        // A desktop startup failure stays visible when stderr may be unread.
+        if self.show_errors && !self.connection_geometry.received_frame {
+            return Err(self.recorder.before_first_repaint(&reason));
+        }
+        self.recorder.finish(&reason)
+    }
+
     fn handle_message(&mut self, message: ServerToClientMsg, exit: impl FnOnce()) -> Result<()> {
         if self.handshake.control(
             &message,
@@ -2767,14 +2799,7 @@ impl App {
                 self.present_frame(applied);
             },
             ServerToClientMsg::Exit { exit_reason } => {
-                let name = self.args.session_name.as_deref().unwrap_or("session");
-                let reason = self.endpoint.attachment_end(name, &exit_reason);
-                // A window that shows startup errors reports a session that ended before
-                // appearing, as headless does, instead of vanishing with success.
-                if self.show_errors && !self.connection_geometry.received_frame {
-                    return Err(self.recorder.before_first_repaint(&reason));
-                }
-                self.recorder.finish(&reason)?;
+                self.finish_attachment(exit_reason)?;
                 exit();
             },
             ServerToClientMsg::SwitchSession { connect_to_session } => {
@@ -3025,8 +3050,21 @@ impl App {
             .context("poll pending native switch")?;
         let was_opening = pending.opening.is_some();
         let first = match pending.poll(now, size, cell, &self.paints) {
-            Ok(Some(first)) => first,
-            Ok(None) => {
+            Ok(StagedUpdate::Frame(first)) => *first,
+            Ok(StagedUpdate::Renamed(name)) => {
+                pending.destination.clone_from(&name);
+                self.args.session_name = Some(name);
+                self.pacer.schedule();
+                return Ok(());
+            },
+            Ok(StagedUpdate::Exit(reason)) => {
+                self.pending_switch = None;
+                self.recovery = None;
+                self.finish_attachment(reason)?;
+                self.exit_requested = true;
+                return Ok(());
+            },
+            Ok(StagedUpdate::Waiting) => {
                 if was_opening && pending.opening.is_none() {
                     self.pacer.schedule();
                 }
@@ -3200,7 +3238,11 @@ impl App {
                 .surface
                 .swap_buffers(&surfaces.context)
                 .context("present native terminal frame")?;
-            self.pacer.drawn(Instant::now());
+            let presented = Instant::now();
+            self.pacer.drawn(presented);
+            if notice.is_some() && self.startup_error.is_none() {
+                self.recovery_overlay_presented(presented);
+            }
             if trail_active || scrolling {
                 self.pacer.schedule();
             }
@@ -3500,8 +3542,17 @@ impl App {
     }
 
     fn key_pressed(&mut self, press: &keyboard::Press, repeat: bool) -> Result<()> {
+        self.key_pressed_at(press, repeat, Instant::now())
+    }
+
+    fn key_pressed_at(
+        &mut self,
+        press: &keyboard::Press,
+        repeat: bool,
+        now: Instant,
+    ) -> Result<()> {
         if self.recovering() {
-            self.recovery_key(press, repeat, Instant::now());
+            self.recovery_key(press, repeat, now);
             return Ok(());
         }
         let escape = press.logical == Key::Named(NamedKey::Escape);
@@ -3804,7 +3855,7 @@ impl ApplicationHandler<u64> for App {
                 Ok(None) => {},
             }
         }
-        self.take_write_loss(now);
+        self.take_write_loss(Instant::now());
         if self.exit_requested {
             event_loop.exit();
         }

@@ -19,7 +19,6 @@ use yinz_runtime::errors::prelude::*;
 use yinz_runtime::native_media::{self, MediaRoot, Probe};
 use yinz_types::data::LayoutInfo;
 use yinz_types::envs::EnvironmentVariables;
-use yinz_types::input::actions::Action;
 use yinz_types::internal_ids::SessionName;
 use yinz_types::pane_size::Size;
 use yinz_types::render_negotiation as caps;
@@ -43,12 +42,21 @@ pub(crate) struct Limits {
     /// When the opening message must be written by; `None` allows [`OPENING_TIMEOUT`].
     pub open_by: Option<Instant>,
 }
-pub fn send(sender: &Sender, message: ClientToServerMsg) -> Result<()> {
-    sender
+
+/// A message in a bounded exchange must fit both its write budget and the exchange deadline.
+pub(crate) fn write_deadline(deadline: Instant, timeout: Option<Duration>) -> Instant {
+    timeout.map_or(deadline, |bound| deadline.min(Instant::now() + bound))
+}
+
+pub fn send(sender: &Sender, message: ClientToServerMsg, deadline: Option<Instant>) -> Result<()> {
+    let mut sender = sender
         .lock()
-        .map_err(|_| anyhow!("native IPC sender lock poisoned"))?
-        .send_client_msg(message)
-        .map_err(mark_send_failure)
+        .map_err(|_| anyhow!("native IPC sender lock poisoned"))?;
+    match deadline {
+        Some(deadline) => sender.send_client_msg_until(message, deadline),
+        None => sender.send_client_msg(message),
+    }
+    .map_err(mark_send_failure)
 }
 
 /// A send that failed because the connection is gone; displays as the unmarked send context.
@@ -72,17 +80,6 @@ pub(crate) fn mark_send_failure(error: anyhow::Error) -> anyhow::Error {
     } else {
         error.context("send native client message")
     }
-}
-pub fn action(sender: &Sender, action: Action) -> Result<()> {
-    send(
-        sender,
-        ClientToServerMsg::Action {
-            action,
-            terminal_id: None,
-            client_id: None,
-            is_cli_client: false,
-        },
-    )
 }
 pub fn connect(
     paths: &yinz_runtime::RuntimePaths,
@@ -296,7 +293,10 @@ fn open(
     sender
         .send_client_msg_until(
             opening,
-            deadline.unwrap_or_else(|| Instant::now() + OPENING_TIMEOUT),
+            write_deadline(
+                deadline.unwrap_or_else(|| Instant::now() + OPENING_TIMEOUT),
+                write_timeout,
+            ),
         )
         .with_context(|| {
             format!("could not open the native attachment to session {name:?}; {BUSY_SERVER}")
@@ -381,7 +381,7 @@ impl Handshake {
                     .map_err(|_| anyhow!("native IPC sender lock poisoned"))?;
                 tx.send_client_msg_until(
                     ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer.clone())),
-                    deadline,
+                    write_deadline(deadline, write_timeout),
                 )
                 .context("offer native rendering")?;
                 tx.set_send_timeout(write_timeout)
@@ -831,6 +831,7 @@ pub fn headless_since(
                     send(
                         &connection.sender,
                         ClientToServerMsg::RenderFrameAck { seq: applied.seq },
+                        connection.write_timeout.map(|bound| Instant::now() + bound),
                     )?;
                 },
                 ServerToClientMsg::Exit {
@@ -866,7 +867,12 @@ pub fn headless_since(
             }
         }
     }
-    send(&connection.sender, ClientToServerMsg::ClientExited).non_fatal();
+    send(
+        &connection.sender,
+        ClientToServerMsg::ClientExited,
+        connection.write_timeout.map(|bound| Instant::now() + bound),
+    )
+    .non_fatal();
     Ok(())
 }
 
