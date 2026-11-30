@@ -54,9 +54,10 @@ reports the host's sessions and the command to run. `--create` requires a sessio
   known name, following renames. Even with `--create`, retries require a running session. Input
   while reconnecting, including Esc and Ctrl-C, is discarded and never resent. Input resumes
   after the replacement negotiates native rendering and the window displays its first
-  complete repaint, so images, size and colors match the window. Each replacement releases the forward it
-  replaces. A sleeping laptop reconnects when it wakes. Hiding, minimizing or throttling a
-  window is not mistaken for a loss, and a hidden window whose forward drops still
+  complete repaint, so images, size and colors match the window. If recovery discarded input
+  from a held key, release it and press it again after the repaint. Each replacement releases
+  the forward it replaces. A sleeping laptop reconnects when it wakes. Hiding, minimizing
+  or throttling a window is not mistaken for a loss, and a hidden window whose forward drops still
   reconnects. Retries reuse the original host argument and the environment settings read from
   Yinz configuration at launch. Each new SSH process reads the current OpenSSH configuration,
   so changes to a host alias or its identity file setting can affect the next attempt.

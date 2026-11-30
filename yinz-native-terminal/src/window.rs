@@ -141,7 +141,7 @@ struct App {
     pending_switch: Option<PendingSwitch>,
     switch_notice: Option<String>,
     canceled_switch_escape: bool,
-    consumed_retry_keys: HashSet<PhysicalKey>,
+    recovery_consumed_keys: HashSet<PhysicalKey>,
     recorder: Recorder,
     modifiers: ModifiersState,
     alt_keys: keyboard::AltKeys,
@@ -1849,7 +1849,7 @@ impl App {
             pending_switch: None,
             switch_notice: None,
             canceled_switch_escape: false,
-            consumed_retry_keys: HashSet::new(),
+            recovery_consumed_keys: HashSet::new(),
             recorder,
             clipboard: Arc::new(Mutex::new(clipboard())),
             modifiers: ModifiersState::empty(),
@@ -3742,19 +3742,17 @@ impl App {
         if synthetic {
             return Ok(());
         }
+        if state == ElementState::Released || !repeat {
+            self.recovery_consumed_keys.remove(&physical);
+        }
         if state == ElementState::Released {
-            self.consumed_retry_keys.remove(&physical);
             return Ok(());
         }
-        if repeat {
-            if self.consumed_retry_keys.contains(&physical) {
-                return Ok(());
-            }
-        } else {
-            self.consumed_retry_keys.remove(&physical);
-            if self.recovery_blocks_input() && recovery::is_retry_chord(press) {
-                self.consumed_retry_keys.insert(physical);
-            }
+        // A held key whose press or repeat was discarded stays local across the swap.
+        if self.recovery_blocks_input() {
+            self.recovery_consumed_keys.insert(physical);
+        } else if self.recovery_consumed_keys.contains(&physical) {
+            return Ok(());
         }
         self.key_pressed_at(press, repeat, now)
     }

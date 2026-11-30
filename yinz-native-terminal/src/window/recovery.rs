@@ -341,24 +341,6 @@ pub(super) fn recovery_notice(
     }
 }
 
-/// What a recovery's stop screen shows: the way out first, as the startup error screen does.
-pub(super) fn recovery_stopped_text(
-    host: &str,
-    session: &str,
-    diagnostic: &str,
-    opts: &CliArgs,
-    log_file: &std::path::Path,
-) -> String {
-    let relaunch = session::native_remote_attach(host, session, opts);
-    format!(
-        "Up/Down to scroll. Esc or close to exit.\nYinz stopped reconnecting to {host} / {session}.\n\
-         {diagnostic}\nAfter resolving the problem, reopen the session with:\n{relaunch}\nDetails: {}",
-        log_file.display()
-    )
-}
-
-const RECOVERY_STOPPED_TITLE: &str = "Yinz: stopped reconnecting";
-
 /// Recovery chords require Ctrl and Shift with no other modifier.
 fn is_recovery_chord(press: &keyboard::Press, letter: &str) -> bool {
     press.modifiers == (ModifiersState::CONTROL | ModifiersState::SHIFT)
@@ -369,7 +351,7 @@ fn is_cancel_chord(press: &keyboard::Press) -> bool {
     is_recovery_chord(press, "q")
 }
 
-pub(super) fn is_retry_chord(press: &keyboard::Press) -> bool {
+fn is_retry_chord(press: &keyboard::Press) -> bool {
     is_recovery_chord(press, "r")
 }
 
@@ -707,8 +689,8 @@ impl App {
         )
     }
 
-    /// A permanent failure ends recovery: every forward is released, and the run ends with the
-    /// diagnostic, shown in the window until it is closed when its stderr may go unread.
+    /// A permanent failure ends the attachment or its recovery. Release every forward and
+    /// keep the diagnostic on screen until dismissal when stderr may go unread.
     pub(super) fn stop_recovery(&mut self, error: anyhow::Error) {
         if self.stop_if_recovery_cancelled() {
             return;
@@ -719,23 +701,33 @@ impl App {
             .as_ref()
             .map_or_else(String::new, |recovery| recovery.host.clone());
         let session = self.session_label().to_owned();
-        log::error!("Yinz stopped reconnecting to {host} / {session}: {diagnostic}");
+        let (title, status) = if self.recovery_blocks_input() {
+            (
+                "Yinz: stopped reconnecting",
+                format!("Yinz stopped reconnecting to {host} / {session}"),
+            )
+        } else {
+            (
+                "Yinz: SSH attachment ended",
+                format!("The SSH attachment to {host} / {session} ended"),
+            )
+        };
+        log::error!("{status}: {diagnostic}");
         self.release_error_window_state();
         self.recovery = None;
         self.error = Some(error);
         if self.show_errors {
-            self.startup_error = Some(recovery_stopped_text(
-                &host,
-                &session,
-                &diagnostic,
-                &self.opts,
-                self.paths.log_file(),
+            let relaunch = session::native_remote_attach(&host, &session, &self.opts);
+            self.startup_error = Some(format!(
+                "Up/Down to scroll. Esc or close to exit.\n{status}.\n{diagnostic}\n\
+                 After resolving the problem, reopen the session with:\n{relaunch}\nDetails: {}",
+                self.paths.log_file().display()
             ));
             self.error_screen = ErrorScreen::RecoveryStopped {
                 presented_at: None,
                 scroll: NoticeScroll::default(),
             };
-            self.error_title = RECOVERY_STOPPED_TITLE.to_owned();
+            self.error_title = title.to_owned();
             self.show_error_window();
         } else {
             self.exit_requested = true;

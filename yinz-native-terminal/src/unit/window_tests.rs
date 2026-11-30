@@ -8569,7 +8569,7 @@ fn remote_recovery_retry_advances_backoff_without_replaying_held_keys() {
     let early = shown.min(first_delay - Duration::from_millis(1));
     press(&mut window.app, false, false, &retry, early);
     assert_eq!(deadline(&window.app), Some(first_delay));
-    assert!(window.app.consumed_retry_keys.contains(&physical));
+    assert!(window.app.recovery_consumed_keys.contains(&physical));
     assert!(!window
         .app
         .recovery_overlay(early)
@@ -8592,7 +8592,7 @@ fn remote_recovery_retry_advances_backoff_without_replaying_held_keys() {
         .app
         .dispatch_key(physical, ElementState::Released, false, false, &plain_r, at)
         .unwrap();
-    assert!(!window.app.consumed_retry_keys.contains(&physical));
+    assert!(!window.app.recovery_consumed_keys.contains(&physical));
     press(&mut window.app, true, false, &retry, at);
     press(&mut window.app, false, true, &retry, at);
     assert_eq!(deadline(&window.app), Some(second_delay));
@@ -8799,11 +8799,40 @@ fn remote_recovery_gates_input_until_buffer_swap() {
 #[cfg(unix)]
 fn check_recovery_presentation(event_loop: Option<&ActiveEventLoop>) {
     use crate::prepared_tests::{Fixture, Mode};
+    use winit::keyboard::KeyCode;
     use yinz_types::data::BareKey;
     const TEST: &str =
         "window::tests::remote_recovery_adopts_a_replacement_after_its_full_first_repaint";
     let replacements = Replacements::default();
     let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    let key = |app: &mut App, physical, logical, state, repeat| {
+        app.dispatch_key(
+            PhysicalKey::Code(physical),
+            state,
+            false,
+            repeat,
+            &keyboard::Press::new(Key::Named(logical), ModifiersState::empty()),
+            Instant::now(),
+        )
+        .unwrap();
+    };
+    let enter = |app: &mut App, repeat| {
+        key(
+            app,
+            KeyCode::Enter,
+            NamedKey::Enter,
+            ElementState::Pressed,
+            repeat,
+        );
+    };
+    let backspace = |app: &mut App, state, repeat| {
+        key(app, KeyCode::Backspace, NamedKey::Backspace, state, repeat);
+    };
+    enter(&mut window.app, false);
+    assert!(matches!(
+        window.peer.as_mut().unwrap().recv(),
+        ClientToServerMsg::Key { key, .. } if key.bare_key == BareKey::Enter
+    ));
     window
         .app
         .handle_message(
@@ -8815,6 +8844,9 @@ fn check_recovery_presentation(event_loop: Option<&ActiveEventLoop>) {
         .unwrap();
     window.app.buttons.0 = true; // A drag was in progress on the original connection.
     window.lose();
+    // Recovery first sees Enter as a repeat, and Backspace as a fresh press.
+    enter(&mut window.app, true);
+    backspace(&mut window.app, ElementState::Pressed, false);
     if let Some(event_loop) = event_loop {
         window.app.open(event_loop).unwrap();
         window.app.draw().unwrap(); // Present the recovery overlay on this surface.
@@ -8965,12 +8997,20 @@ fn check_recovery_presentation(event_loop: Option<&ActiveEventLoop>) {
         window.app.draw().unwrap(); // No drawable, so the gate must stay closed.
     }
     typed(&mut window);
+    backspace(&mut window.app, ElementState::Pressed, true);
     mouse(&mut window, MouseButton::Middle, ElementState::Pressed);
     if event_loop.is_some() {
         window.app.draw().unwrap(); // Swap in the replacement on the same surface.
     } else {
         window.app.recovery_frame_presented(Instant::now());
     }
+    enter(&mut window.app, true);
+    backspace(&mut window.app, ElementState::Pressed, true);
+    backspace(&mut window.app, ElementState::Released, false);
+    assert!(!window
+        .app
+        .recovery_consumed_keys
+        .contains(&PhysicalKey::Code(KeyCode::Backspace)));
     // Even releases of buttons pressed while the overlay was visible are discarded.
     mouse(&mut window, MouseButton::Middle, ElementState::Released);
     mouse(&mut window, MouseButton::Left, ElementState::Released);
@@ -8980,6 +9020,16 @@ fn check_recovery_presentation(event_loop: Option<&ActiveEventLoop>) {
         peer.recv(),
         ClientToServerMsg::Key { key, .. } if key.bare_key == BareKey::Char('x')
     ));
+    // A genuine new press resumes normal input even if focus changes hid the release.
+    enter(&mut window.app, false);
+    enter(&mut window.app, true);
+    backspace(&mut window.app, ElementState::Pressed, false);
+    for expected in [BareKey::Enter, BareKey::Enter, BareKey::Backspace] {
+        assert!(matches!(
+            peer.recv(),
+            ClientToServerMsg::Key { key, .. } if key.bare_key == expected
+        ));
+    }
     window.finish();
     assert!(
         replacement.reaped(),
@@ -11026,6 +11076,9 @@ fn remote_recovery_displays_definitive_active_protocol_faults() {
                 .unwrap();
             deliver_wake(&mut app, id);
             assert_stopped(&app, show_errors, cause);
+            if show_errors {
+                assert_live_attachment_ended_notice(&app);
+            }
             assert!(recovery::definitive_native_fault(
                 app.error.as_ref().unwrap()
             ));
@@ -11033,6 +11086,53 @@ fn remote_recovery_displays_definitive_active_protocol_faults() {
             assert_stopped(&app, show_errors, cause);
         }
     }
+}
+
+#[cfg(unix)]
+fn assert_live_attachment_ended_notice(app: &App) {
+    assert_eq!(app.error_title, "Yinz: SSH attachment ended");
+    let notice = app.startup_error.as_deref().unwrap();
+    assert_eq!(
+        notice.lines().nth(1).unwrap(),
+        format!(
+            "The SSH attachment to host / {} ended.",
+            app.session_label()
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_recovery_describes_a_live_server_error_as_an_ended_attachment() {
+    use crate::prepared_tests::stub_ssh;
+    const TEST: &str =
+        "window::tests::remote_recovery_describes_a_live_server_error_as_an_ended_attachment";
+    const CAUSE: &str = "operator ended the attachment";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    let peer = window.peer.as_mut().unwrap();
+    peer.send(ServerToClientMsg::RenamedSession {
+        name: "renamed".into(),
+    });
+    peer.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Error(CAUSE.into()),
+    });
+    window.pump("the server exit", |app| app.recovery.is_none());
+    assert_stopped(&window.app, true, CAUSE);
+    assert_eq!(window.app.session_label(), "renamed");
+    assert_live_attachment_ended_notice(&window.app);
+    assert!(window
+        .app
+        .startup_error
+        .as_deref()
+        .unwrap()
+        .contains("yinz terminal --remote host -- renamed"));
+    assert!(window.fixture.reaped() && !window.fixture.socket().exists());
+    assert!(replacements.names.lock().unwrap().is_empty());
+    window.finish();
 }
 
 #[cfg(unix)]

@@ -75,9 +75,10 @@ overlay has been visible for a second, Ctrl+Shift+R skips a pending retry delay
 and Ctrl+Shift+Q cancels recovery. Closing the window cancels immediately when
 the event is handled. Staged IPC writes can delay control handling until their
 write timeout. Pane input during recovery is discarded until the window displays
-a complete repaint from the replacement. Permanent SSH failures, server-reported
-attachment errors and definitive native protocol errors go to the client log and
-stderr. An unbounded desktop launch keeps the diagnostic and reattach command
+a complete repaint from the replacement. If recovery discarded input from a held
+key, release it and press it again after the repaint. Permanent SSH failures,
+server-reported attachment errors and definitive native protocol errors go to the
+client log and stderr. An unbounded desktop launch keeps the diagnostic and reattach command
 on screen until Esc or close. Captures with `--headless` or `--duration-secs` end
 on a lost connection.
 See [Remote sessions](REMOTE_SESSIONS.md#native-window).
