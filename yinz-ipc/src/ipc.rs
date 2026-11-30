@@ -775,6 +775,22 @@ impl<T> IpcRecv<T> {
     }
 }
 
+/// A complete length prefix declared a frame larger than the receiver accepts.
+#[derive(Debug)]
+pub struct OversizedIpcFrame(usize);
+
+impl std::fmt::Display for OversizedIpcFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing a {} byte IPC frame, over the {MAX_IPC_FRAME_LEN} byte limit",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for OversizedIpcFrame {}
+
 /// Decide whether a failed read means "the peer hung up" or "that frame was bad".
 ///
 /// Only a complete frame with an invalid protobuf can be skipped safely.
@@ -852,6 +868,7 @@ where
             |bytes| convert_client_message(decode_protobuf(bytes)?, bytes).map(Some),
             "ClientToServerMsg",
         )
+        .unwrap_or(IpcRecv::Eof)
     }
 
     /// The router handles an invalid Offer echo as a connection-local negotiation failure.
@@ -899,18 +916,20 @@ where
         if invalid_echo {
             Err(InvalidOfferEcho)
         } else {
-            Ok(received)
+            Ok(received.unwrap_or(IpcRecv::Eof))
         }
     }
 
     pub fn recv_server_msg(&mut self) -> IpcRecv<ServerToClientMsg> {
         self.recv_server_msg_with_deadline(None, false)
+            .unwrap_or(IpcRecv::Eof)
     }
 
     /// Receive until an absolute deadline, retaining any partial frame on expiry.
     /// This replaces the socket's read timeout; call `set_recv_timeout` to reset it afterwards.
     pub fn recv_server_msg_until(&mut self, deadline: Instant) -> IpcRecv<ServerToClientMsg> {
         self.recv_server_msg_with_deadline(Some(deadline), false)
+            .unwrap_or(IpcRecv::Eof)
     }
 
     /// Read messages for one native viewer. This reader alone establishes its advertised
@@ -920,13 +939,22 @@ where
         deadline: Option<Instant>,
     ) -> IpcRecv<ServerToClientMsg> {
         self.recv_server_msg_with_deadline(deadline, true)
+            .unwrap_or(IpcRecv::Eof)
+    }
+
+    /// Receive for a recoverable native window that needs to distinguish a rejected length
+    /// from transport loss. A rejected length closes the receiver; later reads return EOF.
+    pub fn recv_recoverable_native_server_msg(
+        &mut self,
+    ) -> Result<IpcRecv<ServerToClientMsg>, OversizedIpcFrame> {
+        self.recv_server_msg_with_deadline(None, true)
     }
 
     fn recv_server_msg_with_deadline(
         &mut self,
         deadline: Option<Instant>,
         native: bool,
-    ) -> IpcRecv<ServerToClientMsg> {
+    ) -> Result<IpcRecv<ServerToClientMsg>, OversizedIpcFrame> {
         let negotiation = self.negotiation.clone();
         let mut required = self.tags_required;
         let received = self.receive(
@@ -972,9 +1000,9 @@ where
         deadline: Option<Instant>,
         mut decode: impl FnMut(&[u8]) -> Result<Option<M>>,
         kind: &str,
-    ) -> IpcRecv<M> {
+    ) -> Result<IpcRecv<M>, OversizedIpcFrame> {
         if self.closed {
-            return IpcRecv::Eof;
+            return Ok(IpcRecv::Eof);
         }
         loop {
             let result = self.frame.read_message(
@@ -991,12 +1019,19 @@ where
                 &mut decode,
             );
             match result {
-                Ok(Some(message)) => return IpcRecv::Msg(message, ErrorContext::default()),
+                Ok(Some(message)) => return Ok(IpcRecv::Msg(message, ErrorContext::default())),
                 Ok(None) => continue,
-                Err(error) => {
-                    let received = classify_read_error(error, kind);
-                    self.closed = received.is_eof();
-                    return received;
+                Err(error) => match error.downcast::<OversizedIpcFrame>() {
+                    Ok(error) => {
+                        self.closed = true;
+                        warn!("Error reading {kind}: {error}");
+                        return Err(error);
+                    },
+                    Err(error) => {
+                        let received = classify_read_error(error, kind);
+                        self.closed = received.is_eof();
+                        return Ok(received);
+                    },
                 },
             }
         }
@@ -1087,11 +1122,7 @@ impl IncomingFrame {
             .context("read IPC frame length")?;
         let len = u32::from_le_bytes(self.length) as usize;
         if len > MAX_IPC_FRAME_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("refusing a {len} byte IPC frame, over the {MAX_IPC_FRAME_LEN} byte limit"),
-            )
-            .into());
+            return Err(OversizedIpcFrame(len).into());
         }
         self.payload.resize(len, 0);
         read_partial(&mut read, &mut self.payload, &mut self.payload_read)

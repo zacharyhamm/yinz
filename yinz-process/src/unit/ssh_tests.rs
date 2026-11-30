@@ -361,3 +361,40 @@ fn forward_readiness_times_out_with_the_backlog_held_full() {
 fn forward_readiness_connects_when_a_backlog_slot_frees() {
     check_forward_readiness(BacklogOutcome::Relieve);
 }
+
+#[test]
+fn forward_readiness_preserves_an_exited_childs_diagnostic_at_the_deadline() {
+    let dir = tempfile::Builder::new()
+        .prefix("yssh-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    yinz_test_support::write_warm_script(
+        &dir.path().join("ssh"),
+        "printf 'Host key verification failed.\\n' >&2\nexit 255",
+    );
+    let env = yinz_types::envs::EnvironmentVariables::from_data(
+        [("PATH".into(), dir.path().to_str().unwrap().into())].into(),
+    );
+    for is_cancelled in [false, true] {
+        let path = dir.path().join("forward.sock");
+        let mut forward =
+            HostForward::spawn("example", &SshOptions::default(), &path, "/remote", &env).unwrap();
+        assert_eq!(forward.ssh.wait().unwrap().code(), Some(255));
+        let cancelled = AtomicBool::new(is_cancelled);
+        let error = forward
+            .wait_until(Instant::now(), Some(&cancelled), |_| {
+                panic!("readiness must not probe after the deadline")
+            })
+            .err()
+            .expect("expired forward cannot become ready");
+        if is_cancelled {
+            assert!(error.to_string().contains("Interrupted"));
+        } else {
+            assert_eq!(
+                error.root_cause().to_string(),
+                "Host key verification failed."
+            );
+        }
+        assert!(!path.exists());
+    }
+}

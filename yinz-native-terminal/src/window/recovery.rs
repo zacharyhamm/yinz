@@ -18,7 +18,7 @@ use yinz_client::remote_recovery::{Backoff, ATTEMPT_TIMEOUT, WRITE_TIMEOUT};
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RecoveryEvent {
-    ReaderSending(u64),
+    ReaderWaitingForSpace(u64),
     ReaderFinished(u64),
     WorkerJoined(u64),
     CancelClaimed,
@@ -167,7 +167,7 @@ impl PendingSwitch {
     ) -> Result<Self> {
         let name = app.args.session_name.clone().unwrap_or_default();
         let (opened_tx, opened_rx) = mpsc::sync_channel(1);
-        let (tx, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
+        let (tx, messages) = reader_queue();
         let cancelled = Arc::new(AtomicBool::new(false));
         let forward = Arc::new(Mutex::new(None));
         let grid = Arc::new(Mutex::new(app.switch_grid(app.live_geometry()?)));
@@ -259,14 +259,15 @@ impl PendingSwitch {
                                     receiver,
                                     tx,
                                     || reader_wake(id),
+                                    true,
                                     || {
-                                        observer(RecoveryEvent::ReaderSending(id));
+                                        observer(RecoveryEvent::ReaderWaitingForSpace(id));
                                     },
                                 );
                                 observer(RecoveryEvent::ReaderFinished(id));
                                 return;
                             }
-                            read_session(receiver, tx, || reader_wake(id));
+                            read_session(receiver, tx, || reader_wake(id), true);
                         })
                         .context("spawn native session reader");
                     if reader.is_err() {

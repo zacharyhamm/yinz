@@ -52,6 +52,9 @@ use yinz_types::position::Position;
 mod blur;
 use blur::BlurState;
 
+mod reader_queue;
+use reader_queue::{reader_queue, ReaderMessages, ReaderSender};
+
 mod recovery;
 use recovery::{Attempt, Recovery};
 
@@ -132,7 +135,7 @@ struct App {
     retained: RetainedScene,
     state: TerminalState,
     sender: Option<AttachedSender>,
-    messages: Option<Receiver<ReaderResult>>,
+    messages: Option<ReaderMessages>,
     connection_id: u64,
     next_connection_id: u64,
     pending_switch: Option<PendingSwitch>,
@@ -246,7 +249,6 @@ const NO_DISPLAY: &str =
      desktop session or use --headless";
 /// A decoded server message or a local failure to read one.
 type ReaderResult = Result<ServerToClientMsg>;
-const READER_QUEUE_CAPACITY: usize = 2;
 type ReaderWake = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
 #[derive(Debug)]
@@ -282,29 +284,36 @@ impl Drop for AttachedSender {
 
 fn read_session(
     reader: yinz_ipc::ipc::IpcReceiverWithContext<ServerToClientMsg>,
-    tx: mpsc::SyncSender<ReaderResult>,
+    tx: ReaderSender,
     wake: impl Fn() -> bool,
+    recoverable: bool,
 ) {
-    read_session_observed(reader, tx, wake, || {});
+    read_session_observed(reader, tx, wake, recoverable, || {});
 }
 
 fn read_session_observed(
     mut reader: yinz_ipc::ipc::IpcReceiverWithContext<ServerToClientMsg>,
-    tx: mpsc::SyncSender<ReaderResult>,
+    tx: ReaderSender,
     wake: impl Fn() -> bool,
-    before_send: impl Fn(),
+    recoverable: bool,
+    waiting_for_space: impl Fn(),
 ) {
     use yinz_ipc::ipc::IpcRecv;
     loop {
-        let result = match reader.recv_native_server_msg(None) {
-            IpcRecv::Msg(message, _) => Ok(message),
-            IpcRecv::Idle => continue,
-            IpcRecv::Eof => break,
-            IpcRecv::Malformed => Err(MalformedAttachment.into()),
+        let received = if recoverable {
+            reader.recv_recoverable_native_server_msg()
+        } else {
+            Ok(reader.recv_native_server_msg(None))
+        };
+        let result = match received {
+            Ok(IpcRecv::Msg(message, _)) => Ok(message),
+            Ok(IpcRecv::Idle) => continue,
+            Ok(IpcRecv::Eof) => break,
+            Ok(IpcRecv::Malformed) => Err(MalformedAttachment.into()),
+            Err(error) => Err(anyhow::Error::new(error).context(MalformedAttachment)),
         };
         let terminal = result.is_err();
-        before_send();
-        if tx.send(result).is_err() {
+        if tx.send_observed(result, &waiting_for_space).is_err() {
             return;
         }
         if terminal {
@@ -319,12 +328,12 @@ fn read_session_observed(
 }
 
 /// Apply queued renames up to the first terminal result before retiring an attachment.
-/// Read at most one queueful so a busy reader cannot delay recovery.
+/// Close admission before examining the bounded batch.
 fn queued_attachment_end(
-    messages: &Receiver<ReaderResult>,
+    messages: &ReaderMessages,
     session_name: &mut Option<String>,
 ) -> Option<Result<ExitReason>> {
-    for message in messages.try_iter().take(READER_QUEUE_CAPACITY) {
+    for message in messages.retire() {
         match message {
             Ok(ServerToClientMsg::RenamedSession { name }) => {
                 *session_name = Some(name.as_str().to_owned());
@@ -344,7 +353,7 @@ struct PendingSwitch {
     destination: String,
     opening: Option<Receiver<Result<(String, AttachedSender)>>>,
     sender: Option<AttachedSender>,
-    messages: Receiver<ReaderResult>,
+    messages: ReaderMessages,
     mouse_mode: bool,
     reload: bool,
     /// The recovery attempt this stages; `None` for a local session switch. Declared last, so
@@ -369,7 +378,7 @@ impl PendingSwitch {
     fn stage(app: &App, id: u64, target: SessionConnection, destination: String) -> Result<Self> {
         let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
         let (opened_tx, opened_rx) = mpsc::sync_channel(1);
-        let (tx, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
+        let (tx, messages) = reader_queue();
         let paths = app.paths.clone();
         let args = app.args.clone();
         let opts = app.opts.clone();
@@ -384,7 +393,7 @@ impl PendingSwitch {
                     Ok(connection) => {
                         let opened = Ok((connection.name, AttachedSender(connection.sender)));
                         if opened_tx.send(opened).is_ok() && wake() {
-                            read_session(connection.receiver, tx, wake);
+                            read_session(connection.receiver, tx, wake, false);
                         }
                     },
                     Err(error) => {
@@ -1782,8 +1791,8 @@ impl std::error::Error for Lost {}
 
 // Consume one message per wake, keeping recoverable diagnostics out of the
 // window's fatal-error path while preserving connection and explicit exit errors.
-fn receive_message(messages: Option<&Receiver<ReaderResult>>) -> Result<Option<ServerToClientMsg>> {
-    let message = match messages.map(Receiver::try_recv) {
+fn receive_message(messages: Option<&ReaderMessages>) -> Result<Option<ServerToClientMsg>> {
+    let message = match messages.map(ReaderMessages::try_recv) {
         Some(Ok(result)) => result?,
         Some(Err(mpsc::TryRecvError::Disconnected)) => return Err(Lost.into()),
         _ => return Ok(None),
@@ -2157,14 +2166,15 @@ impl App {
         };
         self.endpoint = connection.endpoint;
         self.write_timeout = connection.write_timeout;
-        let (tx, rx) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
+        let (tx, rx) = reader_queue();
         let sender = AttachedSender(connection.sender);
         let wake_reader = self.wake_reader.clone();
         let id = self.connection_id;
+        let recoverable = self.recovery.is_some();
         std::thread::Builder::new()
             .name("native-session-reader".into())
             .spawn(move || {
-                read_session(connection.receiver, tx, || wake_reader(id));
+                read_session(connection.receiver, tx, || wake_reader(id), recoverable);
             })
             .context("spawn native session reader")
             .map_err(|error| {

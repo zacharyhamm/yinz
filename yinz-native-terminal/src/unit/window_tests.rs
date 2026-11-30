@@ -1,3 +1,4 @@
+use super::reader_queue::READER_QUEUE_CAPACITY;
 use super::*;
 use crate::emulation::selection::Selection;
 use yinz_ipc::ipc::ExitReason;
@@ -19,7 +20,7 @@ fn uniform(padding: u32) -> PaddingLayout {
 fn a_render_frame_is_applied_after_a_recoverable_error() {
     use yinz_types::structured_render::{FrameBuilder, WireCell};
 
-    let (sender, messages) = mpsc::sync_channel(2);
+    let (sender, messages) = reader_queue();
     sender
         .send(Ok(ServerToClientMsg::LogError {
             lines: vec!["recoverable server error".into()],
@@ -52,7 +53,7 @@ fn a_render_frame_is_applied_after_a_recoverable_error() {
 
 #[test]
 fn recoverable_errors_allow_subsequent_messages() {
-    let (sender, messages) = mpsc::channel();
+    let (sender, messages) = reader_queue();
     sender
         .send(Ok(ServerToClientMsg::LogError {
             lines: vec!["plugin failed to load".into(), "layout rejected".into()],
@@ -71,7 +72,7 @@ fn recoverable_errors_allow_subsequent_messages() {
 
 #[test]
 fn explicit_error_exit_remains_fatal() {
-    let (sender, messages) = mpsc::channel();
+    let (sender, messages) = reader_queue();
     sender
         .send(Ok(ServerToClientMsg::Exit {
             exit_reason: ExitReason::Error("connection failed".into()),
@@ -89,7 +90,7 @@ fn explicit_error_exit_remains_fatal() {
 
 #[test]
 fn disconnected_connection_remains_fatal() {
-    let (sender, messages) = mpsc::channel();
+    let (sender, messages) = reader_queue();
     drop(sender);
     let error = receive_message(Some(&messages)).unwrap_err();
     assert!(error.to_string().contains("closed unexpectedly"));
@@ -99,7 +100,7 @@ fn disconnected_connection_remains_fatal() {
 
 #[test]
 fn normal_exit_is_forwarded_to_the_window() {
-    let (sender, messages) = mpsc::channel();
+    let (sender, messages) = reader_queue();
     sender
         .send(Ok(ServerToClientMsg::Exit {
             exit_reason: ExitReason::Normal,
@@ -158,10 +159,10 @@ fn stage_test_switch(
     id: u64,
     now: Instant,
     opened: Result<(String, AttachedSender)>,
-) -> mpsc::Sender<ReaderResult> {
+) -> ReaderSender {
     let (opening_tx, opening) = mpsc::channel();
     opening_tx.send(opened).unwrap();
-    let (tx, messages) = mpsc::channel();
+    let (tx, messages) = reader_queue();
     app.pending_switch = Some(PendingSwitch {
         handshake: session::Handshake::Selected(Default::default(), None),
         id,
@@ -215,12 +216,9 @@ fn begin_test_switch(
     app: &mut App,
     name: Option<&str>,
     now: Instant,
-) -> (
-    mpsc::Sender<Result<(String, AttachedSender)>>,
-    mpsc::Sender<ReaderResult>,
-) {
+) -> (mpsc::Sender<Result<(String, AttachedSender)>>, ReaderSender) {
     let (opened, opening) = mpsc::channel();
-    let (events, messages) = mpsc::channel();
+    let (events, messages) = reader_queue();
     app.begin_switch(
         SessionConnection {
             name: name.map(Into::into),
@@ -3178,7 +3176,7 @@ fn native_startup_switch_uses_measured_geometry() {
 #[test]
 fn native_opening_layout_error_is_fatal() {
     use yinz_ipc::ipc::ExitReason;
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = reader_queue();
     tx.send(Ok(ServerToClientMsg::LogError {
         lines: vec!["recoverable layout failure".into()],
     }))
@@ -4563,13 +4561,13 @@ fn native_refusal_prefix_window() {
             caps::Decision::Selected(offer.select(None).unwrap()),
         )))
         .unwrap();
+    app.receive_switch(7, now).unwrap();
     messages.send(Ok(destination_frame())).unwrap();
     messages
         .send(Ok(ServerToClientMsg::Exit {
             exit_reason: ExitReason::Error(reason.into()),
         }))
         .unwrap();
-    app.receive_switch(7, now).unwrap();
     app.receive_switch(7, now).unwrap();
     assert_eq!(app.connection_id, 7);
     assert!(!app.mouse_mode);
@@ -5101,14 +5099,14 @@ fn attachment_generation_foreign_connected_before_staged_decision() {
     );
     let pending = app.pending_switch.as_mut().unwrap();
     pending.handshake = Default::default();
-    let (tx, messages) = mpsc::sync_channel(2);
+    let (tx, messages) = reader_queue();
     pending.messages = messages;
     let (wake, wakes) = mpsc::channel();
     let mut destination = std::thread::scope(|threads| {
         let mut destination = destination;
         let mut socket = socket;
         let mut server = server;
-        threads.spawn(move || read_session(reader, tx, || wake.send(()).is_ok()));
+        threads.spawn(move || read_session(reader, tx, || wake.send(()).is_ok(), false));
         let poll = |app: &mut App| {
             wakes.recv_timeout(Duration::from_secs(5)).unwrap();
             app.receive_switch(1, Instant::now()).unwrap();
@@ -7958,7 +7956,7 @@ fn connection_lost_app(
 ) -> (
     App,
     yinz_ipc::ipc::IpcReceiverWithContext<ClientToServerMsg>,
-    mpsc::SyncSender<ReaderResult>,
+    ReaderSender,
 ) {
     let mut app = switch_app(CliArgs::default());
     app.show_errors = show_errors;
@@ -7967,14 +7965,14 @@ fn connection_lost_app(
     app.attachment = Some(Arc::default());
     let (sender, peer) = switch_peer();
     app.sender = Some(sender);
-    let (tx, messages) = mpsc::sync_channel(2);
+    let (tx, messages) = reader_queue();
     app.messages = Some(messages);
     (app, peer, tx)
 }
 
 /// The reader's error once its queue closed.
 #[cfg(unix)]
-fn closed_reader(app: &App, tx: mpsc::SyncSender<ReaderResult>) -> anyhow::Error {
+fn closed_reader(app: &App, tx: ReaderSender) -> anyhow::Error {
     drop(tx);
     receive_message(app.messages.as_ref()).unwrap_err()
 }
@@ -9007,7 +9005,7 @@ fn lose_initial_frame_ack(app: &mut App) {
     app.handshake = session::Handshake::Selected(Default::default(), None);
     let (sender, peer) = switch_peer();
     app.sender = Some(sender);
-    let (queued, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
+    let (queued, messages) = reader_queue();
     app.messages = Some(messages);
     drop(peer);
     queued.send(Ok(destination_frame())).unwrap();
@@ -9047,7 +9045,7 @@ fn check_recovery_palette(reload_before_frame: bool) {
     let pending = app.pending_switch.as_mut().unwrap();
     assert_eq!(pending.destination, "source");
     let id = pending.id;
-    let (queued, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
+    let (queued, messages) = reader_queue();
     pending.messages = messages;
     pending.opening = None;
     pending.sender = Some(sender);
@@ -9316,6 +9314,137 @@ fn remote_recovery_keeps_an_active_malformed_result_across_suspend_or_write_loss
 
 #[cfg(unix)]
 #[test]
+fn remote_recovery_shows_an_oversized_length_in_an_active_or_staged_attachment() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    use std::io::Write;
+    const TEST: &str =
+        "window::tests::remote_recovery_shows_an_oversized_length_in_an_active_or_staged_attachment";
+    if stub_ssh() {
+        return;
+    }
+    let length = ((yinz_ipc::MAX_IPC_FRAME_LEN + 1) as u32).to_le_bytes();
+    for staged in [false, true] {
+        let replacements = Replacements::default();
+        let mut window = RemoteWindow::attach(TEST, true, &replacements);
+        let replacement = if staged {
+            window.lose();
+            let (fixture, prepared) = Fixture::start(TEST, Mode::Relay);
+            replacements.push(Ok(prepared));
+            window.tick(Instant::now());
+            let mut peer = RemotePeer::new(fixture.accept_peer());
+            peer.opened(&window.app.paints);
+            peer.raw.write_all(&length).unwrap();
+            Some((fixture, peer))
+        } else {
+            window
+                .peer
+                .as_mut()
+                .unwrap()
+                .raw
+                .write_all(&length)
+                .unwrap();
+            None
+        };
+        window.pump("the oversized length diagnostic", |app| {
+            app.startup_error.is_some()
+        });
+        let cause = format!("over the {} byte limit", yinz_ipc::MAX_IPC_FRAME_LEN);
+        assert_stopped(&window.app, true, &cause);
+        let error = window.app.error.as_ref().unwrap();
+        assert!(error.is::<MalformedAttachment>());
+        assert!(error.root_cause().is::<yinz_ipc::ipc::OversizedIpcFrame>());
+        let fixture = replacement
+            .as_ref()
+            .map_or(&window.fixture, |(fixture, _)| fixture);
+        assert!(fixture.reaped() && !fixture.socket().exists());
+        window.tick(Instant::now() + FIRST_FRAME_TIMEOUT);
+        assert_eq!(
+            replacements.names.lock().unwrap().len(),
+            usize::from(staged)
+        );
+        window.finish();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_recovery_retirement_excludes_a_reader_waiting_for_space() {
+    use super::recovery::RecoveryEvent;
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    use std::io::Write;
+    const TEST: &str =
+        "window::tests::remote_recovery_retirement_excludes_a_reader_waiting_for_space";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    window.lose();
+    let (observe, observations) = mpsc::channel();
+    window.app.recovery_observer = Some(Arc::new(move |event| {
+        observe.send(event).ok();
+    }));
+    let (forward, prepared) = Fixture::start(TEST, Mode::Relay);
+    replacements.push(Ok(prepared));
+    window.tick(Instant::now());
+    let mut peer = RemotePeer::new(forward.accept_peer());
+    peer.opened(&window.app.paints);
+    window.pump("the staged connection", |app| {
+        app.pending_switch.as_ref().unwrap().opening.is_none()
+    });
+    let pending = window.app.pending_switch.as_ref().unwrap();
+    let id = pending.id;
+    let deadline = pending.deadline;
+    peer.send(ServerToClientMsg::RenamedSession {
+        name: "renamed".into(),
+    });
+    peer.send(ServerToClientMsg::SetMouseMode { enabled: true });
+    peer.raw.write_all(&0u32.to_le_bytes()).unwrap();
+    // Leave the queued outcomes in place with the malformed frame waiting for a slot.
+    let timeout = yinz_test_support::default_timeout();
+    assert_eq!(
+        observations.recv_timeout(timeout),
+        Ok(RecoveryEvent::ReaderWaitingForSpace(id))
+    );
+    for _ in 0..READER_QUEUE_CAPACITY {
+        assert_eq!(window.wakes.recv_timeout(timeout), Ok(id));
+    }
+    window.tick(deadline);
+    assert!(window.app.pending_switch.is_none());
+    assert!(window.app.recovering() && window.app.error.is_none());
+    assert_eq!(window.app.session_label(), "renamed");
+    assert!(forward.reaped() && !forward.socket().exists());
+    let completed = [
+        observations.recv_timeout(timeout).unwrap(),
+        observations.recv_timeout(timeout).unwrap(),
+    ];
+    assert!(completed.contains(&RecoveryEvent::ReaderFinished(id)));
+    assert!(completed.contains(&RecoveryEvent::WorkerJoined(id)));
+    assert_eq!(window.wakes.try_recv(), Err(mpsc::TryRecvError::Empty));
+    deliver_wake(&mut window.app, id);
+    assert!(window.app.recovering() && window.app.error.is_none());
+    window.finish();
+}
+
+#[test]
+fn remote_recovery_retirement_closes_admission_even_with_a_free_slot() {
+    let (reader, messages) = reader_queue();
+    reader
+        .send(Ok(ServerToClientMsg::RenamedSession {
+            name: "already queued".into(),
+        }))
+        .unwrap();
+    let admitted = messages.retire();
+    assert!(reader.send(Err(MalformedAttachment.into())).is_err());
+    assert_eq!(admitted.len(), 1);
+    assert!(matches!(
+        &admitted[0],
+        Ok(ServerToClientMsg::RenamedSession { name }) if name.as_str() == "already queued"
+    ));
+}
+
+#[cfg(unix)]
+#[test]
 fn remote_recovery_keeps_a_published_opening_error_at_expiry() {
     use crate::prepared_tests::stub_ssh;
     use yinz_client::remote_failure::{BootstrapCategory, BootstrapError};
@@ -9418,11 +9547,14 @@ fn remote_recovery_honors_server_exit_on_either_side_of_adoption() {
                 ExitReason::Error(message) => {
                     assert_stopped(&window.app, show_errors, &message);
                 },
-                _ => assert!(window.app.error.is_none() && window.app.cancelled.is_none()),
+                _ => {
+                    assert!(window.app.exit_requested);
+                    assert!(window.app.error.is_none() && window.app.cancelled.is_none());
+                },
             }
+            assert!(replacement.reaped() && !replacement.socket().exists());
             assert_eq!(*replacements.names.lock().unwrap(), ["work"]);
             window.finish();
-            assert!(replacement.reaped());
         }
     }
 }
@@ -9492,7 +9624,7 @@ fn remote_recovery_honors_a_queued_exit_when_staged_confirmation_fails() {
         if matches!(&message, ServerToClientMsg::RenderFrame { .. }) {
             pending.handshake = session::Handshake::Selected(Default::default(), None);
         }
-        let (queued, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
+        let (queued, messages) = reader_queue();
         pending.messages = messages;
         queued.send(Ok(message)).unwrap();
         queued
@@ -9523,7 +9655,7 @@ fn remote_recovery_honors_queued_rename_and_exit_at_the_attempt_deadline() {
 
     let pending = app.pending_switch.as_mut().unwrap();
     let deadline = pending.deadline;
-    let (queued, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
+    let (queued, messages) = reader_queue();
     pending.messages = messages;
     queued
         .send(Ok(ServerToClientMsg::RenamedSession {
@@ -9666,7 +9798,7 @@ fn remote_recovery_ignores_stale_traffic_and_superseded_attempts() {
     let replacements = Replacements::default();
     let mut window = RemoteWindow::attach(TEST, true, &replacements);
     // Traffic still queued from the old connection when a write fails.
-    let (queued, messages) = mpsc::sync_channel(READER_QUEUE_CAPACITY);
+    let (queued, messages) = reader_queue();
     queued.send(Ok(destination_frame())).unwrap();
     let old = window.app.connection_id;
     window.app.messages = Some(messages);
@@ -10380,7 +10512,7 @@ fn remote_recovery_backoff_starts_after_a_staged_write_fails() {
         let (sender, _unread) = stalled_sender();
         pending.opening = None;
         pending.sender = Some(sender);
-        let (events, messages) = mpsc::channel();
+        let (events, messages) = reader_queue();
         pending.messages = messages;
         let message = if confirming_frame {
             pending.handshake = session::Handshake::Selected(Default::default(), None);
@@ -10608,17 +10740,17 @@ fn remote_recovery_close_retires_an_idle_or_queue_blocked_reader() {
         });
         assert!(forward.alive() && forward.socket().exists());
         if blocked {
-            // Hold both wakes. The third send has reached the full queue.
+            // Hold both wakes so the reader has to wait for space on the third send.
             for _ in 0..=READER_QUEUE_CAPACITY {
                 peer.send(ServerToClientMsg::SetMouseMode { enabled: true });
-                assert_eq!(
-                    observations
-                        .recv_timeout(yinz_test_support::default_timeout())
-                        .unwrap()
-                        .0,
-                    RecoveryEvent::ReaderSending(id)
-                );
             }
+            assert_eq!(
+                observations
+                    .recv_timeout(yinz_test_support::default_timeout())
+                    .unwrap()
+                    .0,
+                RecoveryEvent::ReaderWaitingForSpace(id)
+            );
             for _ in 0..READER_QUEUE_CAPACITY {
                 assert_eq!(
                     window

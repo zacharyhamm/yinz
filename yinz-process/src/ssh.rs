@@ -404,18 +404,16 @@ impl HostForward {
         };
         loop {
             check_cancelled(cancelled)?;
-            if Instant::now() >= deadline {
-                return Err(timeout());
-            }
-            let probe = yinz_ipc::consts::ipc_probe(&self.local_socket);
-            observe_probe(&probe);
-            if probe.is_ok() {
+            if Instant::now() < deadline {
+                let probe = yinz_ipc::consts::ipc_probe(&self.local_socket);
+                observe_probe(&probe);
                 check_cancelled(cancelled)?;
-                if Instant::now() >= deadline {
-                    return Err(timeout());
+                if probe.is_ok() && Instant::now() < deadline {
+                    return Ok(self);
                 }
-                return Ok(self);
             }
+            // Once expiry is observed, give a child that already exited one final status poll.
+            let expired = Instant::now() >= deadline;
             if let Ok(Some(status)) = self.ssh.try_wait() {
                 let stderr = self
                     .stderr
@@ -427,6 +425,9 @@ impl HostForward {
                 return Err(anyhow!("{}", stderr.trim())).with_context(|| {
                     format!("the ssh forward to {} exited ({status})", self.host)
                 });
+            }
+            if expired {
+                return Err(timeout());
             }
             std::thread::sleep(
                 FORWARD_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
