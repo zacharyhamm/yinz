@@ -170,9 +170,22 @@ pub fn connect_to(
 }
 
 pub(crate) fn indexed_attachment_error(name: &str, error: anyhow::Error) -> anyhow::Error {
-    error.context(format!(
-        "Indexed attachment to session {name:?} failed. Refresh the session order with `yinz list-sessions`"
-    ))
+    error.context(IndexedAttachmentContext { name: name.into() })
+}
+
+#[derive(Debug)]
+pub(crate) struct IndexedAttachmentContext {
+    name: String,
+}
+
+impl std::fmt::Display for IndexedAttachmentContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Indexed attachment to session {:?} failed. Refresh the session order with `yinz list-sessions`",
+            self.name
+        )
+    }
 }
 
 /// Why the client could not reach a session's socket, naming the session and what to retry.
@@ -542,7 +555,8 @@ pub(crate) fn prepare_connection(
         args.session_name.is_some() || opts.session.is_some(),
         |target| target.name.is_some(),
     );
-    let new = startup_index(args, target).is_none()
+    let indexed = startup_index(args, target).is_some();
+    let new = !indexed
         && !sessions.iter().any(|(session, _)| session.as_str() == name)
         && !(named && exists_without_answering(paths, &name)?);
     let resurrection = if new && named {
@@ -583,11 +597,14 @@ pub(crate) fn prepare_connection(
                 }
             })
             .context("load native client configuration")?;
-    let cwd = args
-        .working_directory
-        .as_ref()
-        .map(|path| std::fs::canonicalize(path).context("resolve native working directory"))
-        .transpose()?;
+    let cwd = if indexed {
+        None
+    } else {
+        args.working_directory
+            .as_ref()
+            .map(|path| std::fs::canonicalize(path).context("resolve native working directory"))
+            .transpose()?
+    };
     let mut opening = yinz_client::native_first_message(
         paths,
         opts,

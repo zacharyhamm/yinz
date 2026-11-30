@@ -7277,7 +7277,7 @@ fn startup_error_exit_before_first_frame_is_reported_only_with_the_window() {
 
 fn start_indexed_graphical_app(
     desktop: bool,
-    exit_reason: Option<ExitReason>,
+    response: Option<ServerToClientMsg>,
 ) -> (tempfile::TempDir, App, mpsc::Receiver<u64>) {
     use interprocess::os::unix::uds_local_socket::Stream;
     use std::os::unix::net::UnixListener;
@@ -7346,10 +7346,10 @@ fn start_indexed_graphical_app(
                 peer.recv_client_msg(),
                 IpcRecv::Msg(ClientToServerMsg::AttachClient { .. }, _)
             ));
-            if let Some(exit_reason) = exit_reason {
+            if let Some(response) = response {
                 peer.get_sender::<ServerToClientMsg>()
                     .unwrap()
-                    .send_server_msg(ServerToClientMsg::Exit { exit_reason })
+                    .send_server_msg(response)
                     .unwrap();
             }
         });
@@ -7361,8 +7361,12 @@ fn start_indexed_graphical_app(
 #[test]
 fn indexed_graphical_startup_installs_context_for_normal_exit() {
     for desktop in [false, true] {
-        let (_root, mut app, ready) =
-            start_indexed_graphical_app(desktop, Some(ExitReason::Normal));
+        let (_root, mut app, ready) = start_indexed_graphical_app(
+            desktop,
+            Some(ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Normal,
+            }),
+        );
         assert_eq!(
             ready.recv_timeout(Duration::from_secs(5)),
             Ok(app.connection_id)
@@ -7376,6 +7380,38 @@ fn indexed_graphical_startup_installs_context_for_normal_exit() {
             assert!(error.contains(expected), "{error}");
         }
     }
+}
+
+#[test]
+fn indexed_graphical_startup_shows_the_compatibility_remedy_in_a_compact_window() {
+    let (_root, mut app, ready) = start_indexed_graphical_app(true, Some(advertisement(None)));
+    assert_eq!(
+        ready.recv_timeout(Duration::from_secs(5)),
+        Ok(app.connection_id)
+    );
+    app.receive_active_message(Instant::now(), || panic!("desktop error closed the window"));
+    let text = app.startup_error.as_deref().unwrap();
+    assert!(text.contains("yinz list-sessions"), "{text}");
+
+    let metrics = app.cache.metrics();
+    let inset = 2 * metrics.stroke.max(2);
+    let margins = app.padding_layout().margins;
+    let target = (
+        40 * metrics.width + inset + margins.right,
+        6 * metrics.height + inset + margins.bottom,
+    );
+    let expected = notice_scene(
+        Notice::Startup(
+            "Yinz could not start. Press Esc or close this window to exit.\n\
+             session \"selected\" did not advertise native negotiation for safe image transport; \
+             update the server or use `yinz attach -- selected`",
+        ),
+        &mut app.cache,
+        target,
+        (0, 0),
+        margins,
+    );
+    assert_eq!(app.switch_overlay(target, (0, 0)), Some(expected));
 }
 
 #[test]

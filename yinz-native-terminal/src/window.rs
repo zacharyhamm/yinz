@@ -778,8 +778,21 @@ fn connection_lost(error: &anyhow::Error) -> bool {
 
 /// What the startup error window shows: the way out first, so it survives a small window.
 fn startup_error_text(error: &anyhow::Error, log_file: &std::path::Path) -> String {
+    let detail = if let Some(indexed) = error.downcast_ref::<session::IndexedAttachmentContext>() {
+        // The indexed context is outermost. Give the cause and its recovery action the
+        // first visible rows in a compact window, ahead of the generic index guidance.
+        let cause = error
+            .chain()
+            .skip(1)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ");
+        format!("{cause}\n{indexed}")
+    } else {
+        format!("{error:#}")
+    };
     format!(
-        "Yinz could not start. Press Esc or close this window to exit.\n{error:#}\nDetails: {}",
+        "Yinz could not start. Press Esc or close this window to exit.\n{detail}\nDetails: {}",
         log_file.display()
     )
 }

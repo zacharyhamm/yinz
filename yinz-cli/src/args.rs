@@ -452,6 +452,7 @@ const TERMINAL_REMOTE_HELP: &str = "Open the window on a session on this SSH hos
 pub enum Command {
     /// Open a native GPU terminal window.
     #[command(
+        override_usage = "yinz terminal [OPTIONS] [--] [SESSION_NAME]\n       yinz terminal --index <N> [OPTIONS]",
         after_help = "Examples:\n  yinz terminal --remote HOST NAME           Attach to session NAME on HOST over SSH\n  yinz terminal --remote HOST NAME --create  Create NAME on HOST if it does not exist\n  yinz terminal --remote HOST                Attach to HOST's only running session\n\nHOST is an ssh_config alias or user@host, reached with key or agent authentication.",
         // The global --remote help describes `yinz --remote`; describe this command's use.
         defer = |cmd| cmd.mut_args(|arg| if arg.get_id() == "remote" {
@@ -2740,8 +2741,8 @@ mod tests;
 /// Native terminal options. The default command continues to use the current terminal.
 #[derive(Debug, Parser, Clone, Default, Serialize, Deserialize)]
 pub struct TerminalArgs {
-    /// Session name, local or on the --remote host; without one, attach to the only running
-    /// session (locally, create one when none is running).
+    /// Session name, local or on the --remote host. With neither a name nor --index, attach to the
+    /// only running session (locally, create one when none is running).
     pub session_name: Option<String>,
     /// Zero-based index of a responding local session, oldest socket modification time first
     #[clap(long, value_name = "N", conflicts_with_all = ["session_name", "create"])]

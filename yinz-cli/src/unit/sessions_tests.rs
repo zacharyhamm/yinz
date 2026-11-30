@@ -111,3 +111,13 @@ fn ansi_index_diagnostic_distinguishes_literal_current_suffix() {
         r#"1: "dev (current)" (current)"#
     );
 }
+
+#[test]
+fn ansi_index_diagnostic_distinguishes_edge_whitespace() {
+    assert_eq!(indexed_session_line(0, "dev", false), "0: dev");
+    assert_eq!(indexed_session_line(1, "dev ", false), r#"1: "dev ""#);
+    assert_eq!(
+        indexed_session_line(2, " dev", true),
+        r#"2: " dev" (current)"#
+    );
+}

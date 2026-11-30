@@ -297,6 +297,7 @@ fn terminal_index_prepares_an_existing_attachment_in_both_modes() {
         let args = TerminalArgs {
             index: Some(1),
             headless,
+            working_directory: Some(root.path().join("removed-project")),
             ..Default::default()
         };
         let prepared = prepare_connection(
@@ -314,7 +315,34 @@ fn terminal_index_prepares_an_existing_attachment_in_both_modes() {
             panic!("expected an existing attachment");
         };
         assert_eq!(cli_assets.retains_source_on_switch, !headless);
+        assert!(cli_assets.cwd.is_none());
     }
+}
+
+#[test]
+fn terminal_index_preserves_the_working_directory_for_a_later_switch() {
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
+    let args = TerminalArgs {
+        index: Some(1),
+        working_directory: Some(root.path().to_owned()),
+        ..Default::default()
+    };
+    let prepared = prepare_connection(
+        &paths,
+        &args,
+        &CliArgs::default(),
+        SIZE,
+        Some(&SessionConnection::default()),
+        &sessions(&["source"]),
+    )
+    .unwrap();
+    let ClientToServerMsg::FirstClientConnected { cli_assets } = prepared.opening else {
+        panic!("expected a fresh session for the unnamed switch");
+    };
+    assert_eq!(cli_assets.cwd, Some(root.path().canonicalize().unwrap()));
 }
 
 #[test]

@@ -132,7 +132,9 @@ fn native_headless_index_uses_the_default_list_and_ansi_attachment_order() {
             "30",
             "--record",
         ])
-        .arg(&capture);
+        .arg(&capture)
+        .arg("--working-directory")
+        .arg(fixture.fixture.path().join("removed-project"));
     let recording = fixture.capture_until(
         "alpha",
         &mut command,

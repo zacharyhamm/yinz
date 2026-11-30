@@ -1,8 +1,8 @@
 # Native terminal windows
 
-`yinz terminal` opens a GPU-rendered window on Linux or macOS. With one local
-session it attaches to that session; with none it creates one. When several
-sessions exist, specify the session name:
+`yinz terminal` opens a GPU-rendered window on Linux or macOS. Without a name
+or an index, it attaches to the only running local session or creates one
+when none are running. When several sessions exist, specify a name or index.
 
 ```sh
 yinz terminal my-session
@@ -22,12 +22,14 @@ after the responding sessions, along with exited sessions if you pass
 the display without changing which session an index selects.
 
 Indices count sessions. Both the ordinary listing and `--short` print literal
-names, which can contain newlines. To see one escaped name per numbered entry,
-run `yinz attach --index N` with an out-of-range index and without a creation
-flag. The order can change between invocations as sessions change.
+names, which can contain newlines or surrounding whitespace. To see one
+unambiguous name per numbered entry, run `yinz attach --index N` with an
+out-of-range index and without a creation flag. The order can change between
+invocations as sessions change.
 
 The native flag works in graphical windows and with `--headless`. Use it
 without a positional session name, `--session`, `--create` or `--remote`.
+Indexed startup attaches to an existing session and ignores `--working-directory`.
 An invalid index reports how many sessions responded. If an attachment fails
 after selection, the error names the chosen session and suggests refreshing
 `yinz list-sessions`. The attempt ends without creating or resurrecting a

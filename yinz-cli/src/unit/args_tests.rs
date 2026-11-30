@@ -11,6 +11,8 @@ fn terminal_index_parses_and_conflicts_with_other_selectors() {
     for other in ["named", "--create"] {
         let error = try_parse_cli(["yinz", "terminal", "--index", "0", other]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        let error = error.to_string();
+        assert_terminal_index_usage(&error);
     }
     for invalid in ["-1", "1.0", "abc", "18446744073709551616"] {
         assert!(try_parse_cli(["yinz", "terminal", &format!("--index={invalid}")]).is_err());
@@ -22,8 +24,12 @@ fn terminal_index_help_describes_the_local_order() {
     let help = try_parse_cli(["yinz", "terminal", "--help"])
         .unwrap_err()
         .to_string();
+    assert_terminal_index_usage(&help);
     let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(help.contains("--index <N>"), "{help}");
+    assert!(
+        help.contains("With neither a name nor --index, attach to the only running session"),
+        "{help}"
+    );
     assert!(
         help.contains("Zero-based index of a responding local session"),
         "{help}"
@@ -31,6 +37,20 @@ fn terminal_index_help_describes_the_local_order() {
     assert!(
         help.contains("oldest socket modification time first"),
         "{help}"
+    );
+}
+
+fn assert_terminal_index_usage(text: &str) {
+    let mut lines = text.lines().skip_while(|line| !line.starts_with("Usage:"));
+    assert_eq!(
+        lines.next(),
+        Some("Usage: yinz terminal [OPTIONS] [--] [SESSION_NAME]"),
+        "{text}"
+    );
+    assert_eq!(
+        lines.next().map(str::trim),
+        Some("yinz terminal --index <N> [OPTIONS]"),
+        "{text}"
     );
 }
 

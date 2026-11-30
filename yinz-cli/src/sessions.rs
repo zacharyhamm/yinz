@@ -176,7 +176,8 @@ pub fn print_sessions_with_index(sessions: Vec<SessionName>, current: Option<&Se
 fn indexed_session_line(index: usize, name: &str, current: bool) -> String {
     const CURRENT_SUFFIX: &str = " (current)";
     let suffix = if current { CURRENT_SUFFIX } else { "" };
-    if name.ends_with(CURRENT_SUFFIX)
+    if name.trim() != name
+        || name.ends_with(CURRENT_SUFFIX)
         || name
             .chars()
             .any(|c| c.is_control() || matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}'))
