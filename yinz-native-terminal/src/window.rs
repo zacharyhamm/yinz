@@ -4058,7 +4058,7 @@ impl App {
             {
                 return;
             },
-            Ok(Some(message)) => self.handle_message(message, exit),
+            Ok(Some(message)) => self.handle_message(message, &mut exit),
             Err(error) => Err(error),
             Ok(None) => return,
         };

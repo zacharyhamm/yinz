@@ -7370,7 +7370,7 @@ fn indexed_graphical_startup_installs_context_for_normal_exit() {
             Ok(app.connection_id)
         );
         let exited = std::cell::Cell::new(false);
-        app.receive_active_message(Instant::now(), || exited.set(true));
+        app.dispatch_user_event(app.connection_id, || exited.set(true));
         assert_eq!(exited.get(), !desktop);
         assert_eq!(app.startup_error.is_some(), desktop);
         let error = format!("{:#}", app.error.as_ref().unwrap());
@@ -7387,7 +7387,9 @@ fn indexed_graphical_startup_shows_the_compatibility_remedy_in_a_compact_window(
         ready.recv_timeout(Duration::from_secs(5)),
         Ok(app.connection_id)
     );
-    app.receive_active_message(Instant::now(), || panic!("desktop error closed the window"));
+    app.dispatch_user_event(app.connection_id, || {
+        panic!("desktop error closed the window")
+    });
     let text = app.startup_error.as_deref().unwrap();
     assert!(text.contains("yinz list-sessions"), "{text}");
 
@@ -7459,7 +7461,7 @@ fn indexed_graphical_startup_reports_close_refusal_and_capture_expiry() {
         app.args.session_name = Some("selected".into());
         app.indexed_startup = app.args.session_name.clone();
         let exited = Cell::new(false);
-        let (send, messages) = mpsc::channel();
+        let (send, messages) = reader_queue();
         app.messages = Some(messages);
         if cause == "Capture duration elapsed" {
             app.args.duration_secs = Some(1);
@@ -7547,7 +7549,7 @@ fn indexed_graphical_startup_dispatches_first_frame_only_before_capture_deadline
         );
         let mut frame = yinz_types::structured_render::FrameBuilder::new(18, 2, 1);
         frame.set_full_repaint(true);
-        let (send, messages) = mpsc::channel();
+        let (send, messages) = reader_queue();
         app.messages = Some(messages);
         send.send(Ok(ServerToClientMsg::RenderFrame {
             frame: frame.finish(),
