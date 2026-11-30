@@ -2,7 +2,6 @@
 use crate::pty_host::protocol::check_socket_path_length;
 use std::io::Read;
 use std::os::fd::AsFd;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -322,8 +321,23 @@ impl HostForward {
         deadline: Instant,
         env: &yinz_types::envs::EnvironmentVariables,
     ) -> Result<Self> {
+        let deadline = deadline.min(Instant::now() + FORWARD_READY_TIMEOUT);
         check_cancelled(cancelled)?;
         anyhow::ensure!(Instant::now() < deadline, "SSH forwarding deadline expired");
+        Self::spawn(host, options, local_socket, remote_socket, env)?.wait_until(
+            deadline,
+            cancelled,
+            |_| {},
+        )
+    }
+
+    fn spawn(
+        host: &str,
+        options: &SshOptions,
+        local_socket: &Path,
+        remote_socket: &str,
+        env: &yinz_types::envs::EnvironmentVariables,
+    ) -> Result<Self> {
         validate_ssh_host(host)?;
         check_socket_path_length(local_socket, 0)?;
         match std::fs::symlink_metadata(local_socket) {
@@ -369,17 +383,41 @@ impl HostForward {
             .take()
             .context("SSH stderr was unavailable")?;
         forward.stderr = Some(SshOutputCapture::new(stderr)?);
+        Ok(forward)
+    }
 
+    fn wait_until(
+        mut self,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+        mut observe_probe: impl FnMut(&std::io::Result<()>),
+    ) -> Result<Self> {
         // Wait for the forward to actually carry a connection. `ssh` returning
         // immediately does not mean the socket is bound yet.
-        let deadline = deadline.min(Instant::now() + FORWARD_READY_TIMEOUT);
+        let timeout = || {
+            anyhow!(
+                "timed out waiting for the ssh forward to {} to come up. Does its sshd allow \
+                 unix-socket forwarding? (OpenSSH only; Dropbear and most embedded sshd's do \
+                 not implement it)",
+                self.host,
+            )
+        };
         loop {
             check_cancelled(cancelled)?;
-            if UnixStream::connect(&forward.local_socket).is_ok() {
-                return Ok(forward);
+            if Instant::now() >= deadline {
+                return Err(timeout());
             }
-            if let Ok(Some(status)) = forward.ssh.try_wait() {
-                let stderr = forward
+            let probe = yinz_ipc::consts::ipc_probe(&self.local_socket);
+            observe_probe(&probe);
+            if probe.is_ok() {
+                check_cancelled(cancelled)?;
+                if Instant::now() >= deadline {
+                    return Err(timeout());
+                }
+                return Ok(self);
+            }
+            if let Ok(Some(status)) = self.ssh.try_wait() {
+                let stderr = self
                     .stderr
                     .as_mut()
                     .map(SshOutputCapture::finish)
@@ -387,18 +425,12 @@ impl HostForward {
                     .unwrap_or_default();
                 let stderr = String::from_utf8_lossy(&stderr);
                 return Err(anyhow!("{}", stderr.trim())).with_context(|| {
-                    format!("the ssh forward to {} exited ({status})", forward.host)
+                    format!("the ssh forward to {} exited ({status})", self.host)
                 });
             }
-            if Instant::now() >= deadline {
-                return Err(anyhow!(
-                    "timed out waiting for the ssh forward to {} to come up. Does its sshd allow \
-                 unix-socket forwarding? (OpenSSH only; Dropbear and most embedded sshd's do \
-                 not implement it)",
-                    forward.host
-                ));
-            }
-            std::thread::sleep(FORWARD_POLL_INTERVAL);
+            std::thread::sleep(
+                FORWARD_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
     }
 }

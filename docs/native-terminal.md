@@ -70,8 +70,14 @@ The window covers configuration and recording-destination errors, session
 preparation and connection, handshake timeouts, and a session that exits or
 reports an error before its first repaint. After the first repaint, an unbounded
 `yinz terminal --remote` window that loses its SSH connection shows a reconnecting
-overlay and retries the same session. If a permanent error stops recovery, the
-cause goes to the client log and stderr, and an unbounded desktop launch keeps it
+overlay, marks the retained screen stale, and retries the same session. After the
+overlay has been visible for a second, Ctrl+Shift+R skips a pending retry delay
+and Ctrl+Shift+Q cancels recovery. Closing the window cancels immediately when
+the event is handled. Staged IPC writes can delay control handling until their
+write timeout. Pane input during recovery is discarded until the window displays
+a complete repaint from the replacement. Permanent SSH failures, server-reported
+attachment errors and definitive native protocol errors go to the client log and
+stderr. An unbounded desktop launch keeps the diagnostic and reattach command
 on screen until Esc or close. Captures with `--headless` or `--duration-secs` end
 on a lost connection.
 See [Remote sessions](REMOTE_SESSIONS.md#native-window).

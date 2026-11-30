@@ -193,6 +193,7 @@ pub(crate) struct RecoveryNotice {
     pub(crate) progress: String,
     pub(crate) compact_progress: String,
     pub(crate) cancel_armed: bool,
+    pub(crate) retry_available: bool,
 }
 
 impl RecoveryNotice {
@@ -212,8 +213,8 @@ impl RecoveryNotice {
             let armed_hints = [
                 "Ctrl+Shift+Q or close | Input discarded",
                 "Ctrl+Shift+Q / close\nInput discarded",
-                "Ctrl+Shift+Q\nInput discarded",
-                "Ctrl+Shift+Q\nKeys lost",
+                "Ctrl+Shift+Q\nClose to stop\nInput discarded",
+                "Ctrl+Shift+Q\nClose\nKeys lost",
             ];
             let mut hints = armed_hints
                 .into_iter()
@@ -233,11 +234,19 @@ impl RecoveryNotice {
                 .unwrap_or("×");
             (hint, hint.lines().count() as u32)
         };
-        let context_rows = rows - hint_rows;
-        let label = if columns >= 32 {
-            "Reconnecting to "
+        let retry = if columns >= 20 {
+            "Ctrl+Shift+R to retry"
         } else {
-            "Retry "
+            "Ctrl+Shift+R"
+        };
+        let retry = Some(retry).filter(|hint| {
+            self.retry_available && hint.len() <= columns as usize && rows >= hint_rows + 3
+        });
+        let context_rows = rows - hint_rows - u32::from(retry.is_some());
+        let label = if columns >= 32 {
+            "Stale · reconnecting to "
+        } else {
+            "Stale "
         };
         let mut destination = String::new();
         push_notice_lines(
@@ -267,6 +276,7 @@ impl RecoveryNotice {
             .lines()
             .take(context_rows - progress.len())
             .chain(progress.iter().map(String::as_str))
+            .chain(retry)
             .chain([hint])
             .collect::<Vec<_>>()
             .join("\n")

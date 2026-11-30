@@ -203,3 +203,161 @@ fn existing_forward_socket_is_never_claimed_or_removed() {
         assert!(validate_ssh_host(host).is_err());
     }
 }
+
+#[derive(Clone, Copy)]
+enum BacklogOutcome {
+    Cancel,
+    Deadline,
+    Relieve,
+}
+
+fn check_forward_readiness(outcome: BacklogOutcome) {
+    use nix::sys::socket::{self, AddressFamily, SockFlag, SockType, UnixAddr};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    let dir = tempfile::Builder::new()
+        .prefix("yssh-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket_path = dir.path().join("forward.sock");
+    yinz_test_support::write_warm_script(&dir.path().join("ssh"), "exec /bin/sleep 60");
+    let env = yinz_types::envs::EnvironmentVariables::from_data(
+        [("PATH".into(), dir.path().to_str().unwrap().into())].into(),
+    );
+    let forward = HostForward::spawn(
+        "example",
+        &SshOptions::default(),
+        &socket_path,
+        "/remote",
+        &env,
+    )
+    .unwrap();
+    let pid = nix::unistd::Pid::from_raw(forward.ssh.id() as i32);
+
+    // The fixture holds all accepts independently of the SSH child's lifetime.
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    // Safety: listen changes the backlog of the live Unix listener owned by this fixture.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+    let addr = UnixAddr::new(&socket_path).unwrap();
+    let full_errno = if cfg!(target_os = "linux") {
+        nix::errno::Errno::EAGAIN
+    } else {
+        nix::errno::Errno::ECONNREFUSED
+    };
+    let mut clients = Vec::new();
+    let mut saturated = false;
+    for _ in 0..64 {
+        let client = socket::socket(
+            AddressFamily::Unix,
+            SockType::Stream,
+            SockFlag::empty(),
+            None,
+        )
+        .unwrap();
+        let flags = nix::fcntl::OFlag::O_NONBLOCK;
+        nix::fcntl::fcntl(&client, nix::fcntl::FcntlArg::F_SETFL(flags)).unwrap();
+        match socket::connect(client.as_raw_fd(), &addr) {
+            Ok(()) => clients.push(client),
+            Err(error) if error == full_errno => {
+                saturated = true;
+                break;
+            },
+            Err(error) => panic!("fill forward backlog: {error}"),
+        }
+    }
+    assert!(saturated);
+
+    let cleanup_budget = Duration::from_secs(2);
+    let deadline = Instant::now()
+        + match outcome {
+            BacklogOutcome::Deadline => Duration::from_millis(750),
+            _ => yinz_test_support::default_timeout(),
+        };
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (observed, probe) = mpsc::sync_channel(1);
+    let (finished, result) = mpsc::channel();
+    let worker = std::thread::spawn({
+        let cancelled = cancelled.clone();
+        move || {
+            let mut first = true;
+            let result = forward.wait_until(deadline, Some(&cancelled), |probe| {
+                if std::mem::take(&mut first) {
+                    observed
+                        .send(probe.as_ref().err().and_then(std::io::Error::raw_os_error))
+                        .ok();
+                }
+            });
+            finished.send((Instant::now(), result)).ok();
+        }
+    });
+
+    let first_probe = probe.recv_timeout(cleanup_budget);
+    let cleanup_start = match outcome {
+        BacklogOutcome::Cancel => {
+            let started = Instant::now();
+            cancelled.store(true, Ordering::Release);
+            started
+        },
+        BacklogOutcome::Deadline => deadline,
+        BacklogOutcome::Relieve => {
+            if first_probe == Ok(Some(full_errno as i32)) {
+                drop(listener.accept().unwrap());
+            }
+            Instant::now()
+        },
+    };
+    let completed = result
+        .recv_timeout((cleanup_start + cleanup_budget).saturating_duration_since(Instant::now()));
+    // A watchdog releases the queue only after the observation or completion check fails,
+    // so the old blocking connect cannot hang this test or pass by accepting a connection.
+    drop(listener);
+    drop(clients);
+    worker.join().unwrap();
+    assert_eq!(
+        first_probe,
+        Ok(Some(full_errno as i32)),
+        "first readiness probe"
+    );
+    let (completed, result) = completed.expect("readiness worker did not finish within the budget");
+    assert!(completed <= cleanup_start + cleanup_budget);
+    match outcome {
+        BacklogOutcome::Cancel => {
+            assert!(result.err().unwrap().to_string().contains("Interrupted"))
+        },
+        BacklogOutcome::Deadline => {
+            assert!(completed >= deadline);
+            assert!(result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("timed out waiting"));
+        },
+        BacklogOutcome::Relieve => {
+            let forward = result.unwrap();
+            assert!(forward.socket().exists());
+            drop(forward);
+        },
+    }
+    assert!(!socket_path.exists());
+    assert_eq!(
+        nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG)),
+        Err(nix::errno::Errno::ECHILD)
+    );
+}
+
+#[test]
+fn forward_readiness_cancels_with_the_backlog_held_full() {
+    check_forward_readiness(BacklogOutcome::Cancel);
+}
+
+#[test]
+fn forward_readiness_times_out_with_the_backlog_held_full() {
+    check_forward_readiness(BacklogOutcome::Deadline);
+}
+
+#[test]
+fn forward_readiness_connects_when_a_backlog_slot_frees() {
+    check_forward_readiness(BacklogOutcome::Relieve);
+}

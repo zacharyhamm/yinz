@@ -68,6 +68,10 @@ pub struct ConnectionFailure {
 
 impl ConnectionFailure {
     pub fn classify(error: anyhow::Error, cancelled: &AtomicBool) -> Self {
+        Self::classify_ref(&error, cancelled)
+    }
+
+    pub fn classify_ref(error: &anyhow::Error, cancelled: &AtomicBool) -> Self {
         // Display the full chain, but match SSH diagnostics on the cause. Caller context
         // can legitimately name a session "host key verification failed".
         let diagnostic = format!("{error:#}");

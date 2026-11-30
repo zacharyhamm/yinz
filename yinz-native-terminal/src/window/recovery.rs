@@ -10,8 +10,22 @@ use super::*;
 use crate::remote::Reattach;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
-use yinz_client::remote_failure::{ConnectionFailure, FailureKind};
+use yinz_client::remote_failure::{
+    BootstrapCategory, BootstrapError, ConnectionFailure, FailureKind,
+};
 use yinz_client::remote_recovery::{Backoff, ATTEMPT_TIMEOUT, WRITE_TIMEOUT};
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryEvent {
+    ReaderSending(u64),
+    ReaderFinished(u64),
+    WorkerJoined(u64),
+    CancelClaimed,
+}
+
+#[cfg(test)]
+pub(super) type RecoveryObserver = Arc<dyn Fn(RecoveryEvent) + Send + Sync>;
 
 /// How long the reconnecting overlay is shown before its cancel chord counts, and how long a
 /// recovery's stop screen ignores Esc, so a key typed or held as the link drops ends nothing.
@@ -106,6 +120,8 @@ pub(super) struct Attempt {
     /// The grid the attachment opens at, kept current until the worker opens it.
     pub(super) grid: Arc<Mutex<Size>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    worker_joined: Option<Box<dyn FnOnce()>>,
 }
 
 impl Attempt {
@@ -129,6 +145,10 @@ impl Drop for Attempt {
             && worker.join().is_err()
         {
             log::error!("native reconnect worker panicked");
+        }
+        #[cfg(test)]
+        if let Some(joined) = self.worker_joined.take() {
+            joined();
         }
     }
 }
@@ -154,6 +174,12 @@ impl PendingSwitch {
         let seeds = crate::emulation::palette::seed_messages(&app.paints);
         let args = app.args.clone();
         let wake_reader = app.wake_reader.clone();
+        #[cfg(test)]
+        let observer = app.recovery_observer.clone();
+        #[cfg(test)]
+        let worker_joined = observer.clone().map(|observer| {
+            Box::new(move || observer(RecoveryEvent::WorkerJoined(id))) as Box<dyn FnOnce()>
+        });
         let worker = {
             let cancelled = cancelled.clone();
             let forward = forward.clone();
@@ -227,6 +253,19 @@ impl PendingSwitch {
                     let reader = std::thread::Builder::new()
                         .name("native-session-reader".into())
                         .spawn(move || {
+                            #[cfg(test)]
+                            if let Some(observer) = observer {
+                                read_session_observed(
+                                    receiver,
+                                    tx,
+                                    || reader_wake(id),
+                                    || {
+                                        observer(RecoveryEvent::ReaderSending(id));
+                                    },
+                                );
+                                observer(RecoveryEvent::ReaderFinished(id));
+                                return;
+                            }
                             read_session(receiver, tx, || reader_wake(id));
                         })
                         .context("spawn native session reader");
@@ -254,6 +293,8 @@ impl PendingSwitch {
                 forward,
                 grid,
                 worker: Some(worker),
+                #[cfg(test)]
+                worker_joined,
             }),
         })
     }
@@ -267,6 +308,7 @@ pub(super) fn recovery_notice(
     next_retry: Option<(usize, Instant)>,
     now: Instant,
     cancel_armed: bool,
+    retry_available: bool,
 ) -> RecoveryNotice {
     let seconds_left = |deadline: Instant| {
         let remaining = deadline.saturating_duration_since(now);
@@ -294,6 +336,7 @@ pub(super) fn recovery_notice(
         progress,
         compact_progress,
         cancel_armed,
+        retry_available,
     }
 }
 
@@ -315,10 +358,26 @@ pub(super) fn recovery_stopped_text(
 
 const RECOVERY_STOPPED_TITLE: &str = "Yinz: stopped reconnecting";
 
-/// Whether `press` is the recovery cancel chord, Ctrl+Shift+Q, with no other modifier.
-fn is_cancel_chord(press: &keyboard::Press) -> bool {
+/// Recovery chords require Ctrl and Shift with no other modifier.
+fn is_recovery_chord(press: &keyboard::Press, letter: &str) -> bool {
     press.modifiers == (ModifiersState::CONTROL | ModifiersState::SHIFT)
-        && matches!(&press.logical, Key::Character(key) if key.eq_ignore_ascii_case("q"))
+        && matches!(&press.logical, Key::Character(key) if key.eq_ignore_ascii_case(letter))
+}
+
+fn is_cancel_chord(press: &keyboard::Press) -> bool {
+    is_recovery_chord(press, "q")
+}
+
+pub(super) fn is_retry_chord(press: &keyboard::Press) -> bool {
+    is_recovery_chord(press, "r")
+}
+
+pub(super) fn definitive_native_fault(error: &anyhow::Error) -> bool {
+    error.is::<MalformedAttachment>()
+        || error.is::<FrameError>()
+        || error
+            .downcast_ref::<BootstrapError>()
+            .is_some_and(|error| error.category == BootstrapCategory::Compatibility)
 }
 
 impl App {
@@ -343,12 +402,7 @@ impl App {
             && matches!(self.endpoint, session::Endpoint::Forwarded(_))
             && self.connection_geometry.received_frame
             && self.startup_error.is_none()
-            && self.cancelled.is_none()
-            && self
-                .attachment
-                .as_ref()
-                .and_then(|attachment| attachment.cancelled_status())
-                .is_none()
+            && self.recovery_cancelled_status().is_none()
             && !self.exit_requested
             && !self.recovering()
     }
@@ -356,16 +410,17 @@ impl App {
     /// Drop the lost attachment, keeping the last frame on screen, and schedule the first
     /// attempt, or stop when the loss is permanent.
     pub(super) fn lose_connection(&mut self, mut diagnostic: String, now: Instant) {
-        if !self.recoverable() {
+        if self.stop_if_recovery_cancelled() || !self.recoverable() {
             return;
         }
         self.lost.borrow_mut().take();
         // Retire the reader before releasing the forward. A rename or detach may already
         // be queued when a write fails or the machine wakes from sleep.
         if let Some(messages) = self.messages.take()
-            && let Some(reason) = queued_attachment_exit(&messages, &mut self.args.session_name)
+            && let Some(outcome) = queued_attachment_end(&messages, &mut self.args.session_name)
         {
-            self.finish_recovery_exit(reason);
+            drop(messages);
+            self.finish_recovery_end(outcome);
             return;
         }
         // The replacement never saw presses on this attachment. Ignore their releases,
@@ -420,7 +475,7 @@ impl App {
         }
         self.pacer.schedule();
         if yinz_client::remote_failure::permanent_diagnostic(&diagnostic) {
-            self.stop_recovery(diagnostic);
+            self.stop_recovery(anyhow!("{diagnostic}"));
             return;
         }
         if let Some(recovery) = &mut self.recovery {
@@ -466,9 +521,15 @@ impl App {
     /// pending write losses and suspends, the staged attempt's grid and deadline, and the next
     /// attempt once its backoff delay has passed.
     pub(crate) fn recovery_tick(&mut self, now: Instant, wall: SystemTime) {
+        if self.stop_if_recovery_cancelled() {
+            return;
+        }
         self.take_write_loss(now);
         self.sample_suspend(now, wall);
         self.expire_pending(now);
+        if self.exit_requested || self.stop_if_recovery_cancelled() {
+            return;
+        }
         let Some(recovery) = &mut self.recovery else {
             return;
         };
@@ -516,8 +577,7 @@ impl App {
         self.pacer.schedule();
     }
 
-    /// Release an expired destination. A local recovery deadline always schedules a retry,
-    /// even when its session label happens to contain an SSH diagnostic.
+    /// Expiry can observe a published opening failure, but cannot adopt an opened connection.
     pub(super) fn expire_pending(&mut self, now: Instant) -> bool {
         if self
             .pending_switch
@@ -526,14 +586,26 @@ impl App {
         {
             return false;
         }
+        if self.stop_if_recovery_cancelled() {
+            return true;
+        }
         let Some(pending) = self.take_failed_switch() else {
             return true;
         };
         if let Some(attempt) = &pending.attempt {
             let number = attempt.number;
             let diagnostic = Self::attempt_timeout(&pending, attempt);
+            let opening_error = pending
+                .opening
+                .as_ref()
+                .and_then(|opening| opening.try_recv().ok())
+                .and_then(Result::err);
             drop(pending);
-            self.retry_attempt(number, &diagnostic, now);
+            if let Some(error) = opening_error {
+                self.attempt_failed(number, error, now);
+            } else {
+                self.retry_attempt(number, &diagnostic, now);
+            }
         } else {
             let error = anyhow!(
                 "timed out waiting for destination: {}",
@@ -547,14 +619,15 @@ impl App {
     }
 
     /// Retire a failed or expired switch. A recovery is still attached to the same session,
-    /// so its queued renames and exit take effect before deciding whether to retry.
+    /// so its queued renames and terminal results take effect before deciding whether to retry.
     fn take_failed_switch(&mut self) -> Option<PendingSwitch> {
         let pending = self.pending_switch.take()?;
         if pending.attempt.is_some()
-            && let Some(reason) =
-                queued_attachment_exit(&pending.messages, &mut self.args.session_name)
+            && let Some(outcome) =
+                queued_attachment_end(&pending.messages, &mut self.args.session_name)
         {
-            self.finish_recovery_exit(reason);
+            drop(pending);
+            self.finish_recovery_end(outcome);
             return None;
         }
         Some(pending)
@@ -562,6 +635,18 @@ impl App {
 
     /// Handle an error opening, negotiating or confirming the staged attachment.
     pub(super) fn pending_failed(&mut self, error: anyhow::Error, now: Instant) {
+        if self.stop_if_recovery_cancelled() {
+            return;
+        }
+        if self
+            .pending_switch
+            .as_ref()
+            .is_some_and(|p| p.attempt.is_some())
+            && definitive_native_fault(&error)
+        {
+            self.stop_recovery(error);
+            return;
+        }
         let Some(pending) = self.take_failed_switch() else {
             return;
         };
@@ -577,15 +662,21 @@ impl App {
     }
 
     fn attempt_failed(&mut self, number: usize, error: anyhow::Error, now: Instant) {
-        let failure = ConnectionFailure::classify(error, &AtomicBool::new(false));
+        if self.stop_if_recovery_cancelled() {
+            return;
+        }
+        let failure = ConnectionFailure::classify_ref(&error, &AtomicBool::new(false));
         if failure.kind == FailureKind::Permanent {
-            self.stop_recovery(failure.diagnostic);
+            self.stop_recovery(error);
             return;
         }
         self.retry_attempt(number, &failure.diagnostic, now);
     }
 
     fn retry_attempt(&mut self, number: usize, diagnostic: &str, now: Instant) {
+        if self.stop_if_recovery_cancelled() {
+            return;
+        }
         log::warn!("Remote attachment attempt {number} failed: {diagnostic}");
         if let Some(recovery) = &mut self.recovery {
             // A staged write or its forward's cleanup can block after the event-loop sample.
@@ -617,7 +708,11 @@ impl App {
 
     /// A permanent failure ends recovery: every forward is released, and the run ends with the
     /// diagnostic, shown in the window until it is closed when its stderr may go unread.
-    pub(super) fn stop_recovery(&mut self, diagnostic: String) {
+    pub(super) fn stop_recovery(&mut self, error: anyhow::Error) {
+        if self.stop_if_recovery_cancelled() {
+            return;
+        }
+        let diagnostic = format!("{error:#}");
         let host = self
             .recovery
             .as_ref()
@@ -626,7 +721,7 @@ impl App {
         log::error!("Yinz stopped reconnecting to {host} / {session}: {diagnostic}");
         self.release_error_window_state();
         self.recovery = None;
-        self.error = Some(anyhow!("{diagnostic}"));
+        self.error = Some(error);
         if self.show_errors {
             self.startup_error = Some(recovery_stopped_text(
                 &host,
@@ -656,8 +751,30 @@ impl App {
             },
             None => Some(status),
         };
-        self.pending_switch = None;
+        #[cfg(test)]
+        if let Some(observer) = &self.recovery_observer {
+            observer(RecoveryEvent::CancelClaimed);
+        }
+        self.release_error_window_state();
         self.exit_requested = true;
+    }
+
+    fn recovery_cancelled_status(&self) -> Option<i32> {
+        self.cancelled
+            .or_else(|| self.attachment.as_ref()?.cancelled_status())
+    }
+
+    pub(super) fn stop_if_recovery_cancelled(&mut self) -> bool {
+        let Some(status) = self
+            .recovery_cancelled_status()
+            .filter(|_| self.recovery.is_some())
+        else {
+            return false;
+        };
+        self.cancelled = Some(status);
+        self.release_error_window_state();
+        self.exit_requested = true;
+        true
     }
 
     pub(super) fn recovery_frame_presented(&mut self, now: Instant) {
@@ -677,10 +794,28 @@ impl App {
         }
     }
 
-    /// While recovering, only the cancel chord does anything: a fresh press once the overlay
-    /// has been up for [`RECOVERY_CANCEL_ARMING`].
+    fn retry_available(&self, now: Instant) -> bool {
+        self.sender.is_none()
+            && self.pending_switch.is_none()
+            && self.recovery_cancelled_status().is_none()
+            && self
+                .recovery
+                .as_ref()
+                .and_then(|r| r.reconnecting.as_ref())
+                .is_some_and(|r| r.cancel_armed(now) && r.next_retry.is_some_and(|at| now < at))
+    }
+
+    /// Recovery controls accept fresh presses after the overlay has been presented and armed.
     pub(super) fn recovery_key(&mut self, press: &keyboard::Press, repeat: bool, now: Instant) {
-        if !is_cancel_chord(press) {
+        if repeat || self.stop_if_recovery_cancelled() {
+            return;
+        }
+        if is_retry_chord(press)
+            && self.retry_available(now)
+            && let Some(reconnecting) = self.recovery.as_mut().and_then(|r| r.reconnecting.as_mut())
+        {
+            reconnecting.next_retry = Some(now);
+            self.pacer.schedule();
             return;
         }
         let armed = self
@@ -688,7 +823,7 @@ impl App {
             .as_ref()
             .and_then(|recovery| recovery.reconnecting.as_ref())
             .is_some_and(|reconnecting| reconnecting.cancel_armed(now));
-        if armed && !repeat {
+        if armed && is_cancel_chord(press) {
             self.cancel_recovery();
         }
     }
@@ -716,6 +851,7 @@ impl App {
             next_retry,
             now,
             reconnecting.cancel_armed(now),
+            self.retry_available(now),
         ))
     }
 

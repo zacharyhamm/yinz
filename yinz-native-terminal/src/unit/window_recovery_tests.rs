@@ -52,9 +52,10 @@ fn recovery_notice_names_the_host_session_attempt_and_countdown() {
             Some((2, now + Duration::from_millis(1500))),
             now,
             true,
+            false,
         )
         .text(100, 12),
-        format!("Reconnecting to box / work\nAttempt 2 \u{b7} next retry 2s\n{tail}")
+        format!("Stale · reconnecting to box / work\nAttempt 2 \u{b7} next retry 2s\n{tail}")
     );
     assert_eq!(
         recovery_notice(
@@ -64,33 +65,36 @@ fn recovery_notice_names_the_host_session_attempt_and_countdown() {
             None,
             now,
             true,
+            false,
         )
         .text(100, 12),
-        format!("Reconnecting to box / work\nAttempt 3 \u{b7} connecting (30s left)\n{tail}")
+        format!(
+            "Stale · reconnecting to box / work\nAttempt 3 \u{b7} connecting (30s left)\n{tail}"
+        )
     );
 }
 
 #[test]
 fn recovery_notice_reserves_visible_rows_for_actions_and_discarded_input() {
     let now = Instant::now();
-    let notice = |host, armed| recovery_notice(host, "work", None, None, now, armed);
+    let notice = |host, armed| recovery_notice(host, "work", None, None, now, armed, false);
     assert_eq!(
         notice("build", false).text(20, 3),
-        "Retry build / work\nClose to stop\nInput discarded"
+        "Stale build / work\nClose to stop\nInput discarded"
     );
     assert_eq!(
         notice("build", true).text(20, 3),
-        "Retry build / work\nCtrl+Shift+Q / close\nInput discarded"
+        "Stale build / work\nCtrl+Shift+Q / close\nInput discarded"
     );
     // Wide characters use two cells. Newlines in a label cannot displace a hint.
     assert_eq!(
         notice("長\nlong-hostname-longer-than-the-window", true).text(20, 3),
-        "Retry 長 long-hostna\nCtrl+Shift+Q / close\nInput discarded"
+        "Stale 長 long-hostna\nCtrl+Shift+Q / close\nInput discarded"
     );
     assert_eq!(notice("build", true).text(20, 1), "Close | input lost");
     assert_eq!(
         notice("build", true).text(16, 2),
-        "Ctrl+Shift+Q\nInput discarded"
+        "Close to stop\nInput discarded"
     );
 }
 
@@ -98,30 +102,38 @@ fn recovery_notice_reserves_visible_rows_for_actions_and_discarded_input() {
 fn recovery_notice_wraps_the_destination_and_keeps_countdown_digits_together() {
     let now = Instant::now();
     let retry = Some((6, now + Duration::from_secs(12)));
-    let notice = recovery_notice("build-east.example.com", "release", None, retry, now, true);
+    let notice = recovery_notice(
+        "build-east.example.com",
+        "release",
+        None,
+        retry,
+        now,
+        true,
+        false,
+    );
     let hints = "Ctrl+Shift+Q / close\nInput discarded";
     assert_eq!(
         notice.text(24, 12),
-        format!("Retry build-east.example\n.com / release\nAttempt 6 · next retry\n12s\n{hints}")
+        format!("Stale build-east.example\n.com / release\nAttempt 6 · next retry\n12s\n{hints}")
     );
     assert_eq!(
         notice.text(24, 5),
-        format!("Retry build-east.example\n.com / release\n#6 in 12s\n{hints}")
+        format!("Stale build-east.example\n.com / release\n#6 in 12s\n{hints}")
     );
     assert_eq!(
         notice.text(24, 4),
-        format!("Retry build-east.example\n#6 in 12s\n{hints}")
+        format!("Stale build-east.example\n#6 in 12s\n{hints}")
     );
     assert_eq!(
         notice.text(24, 3),
-        format!("Retry build-east.example\n{hints}")
+        format!("Stale build-east.example\n{hints}")
     );
     assert_eq!(notice.text(24, 2), hints);
 
-    let active = recovery_notice("build", "release", retry, None, now, true);
+    let active = recovery_notice("build", "release", retry, None, now, true, false);
     assert_eq!(
         active.text(24, 4),
-        format!("Retry build / release\n#6: 12s left\n{hints}")
+        format!("Stale build / release\n#6: 12s left\n{hints}")
     );
 }
 
@@ -135,11 +147,12 @@ fn recovery_notice_wraps_wide_characters_and_sanitizes_label_breaks() {
         Some((6, now + Duration::from_secs(12))),
         now,
         true,
+        false,
     );
     // Only one cell remains on the first row. The wide character starts on the next.
     assert_eq!(
         notice.text(12, 8),
-        "Retry abcde\n界 z / work\nAttempt 6 ·\nnext retry\n12s\nCtrl+Shift+Q\nKeys lost"
+        "Stale abcde\n界 z / work\nAttempt 6 ·\nnext retry\n12s\nCtrl+Shift+Q\nClose\nKeys lost"
     );
 }
 
@@ -153,4 +166,20 @@ fn only_a_bare_ctrl_shift_q_is_the_cancel_chord() {
     assert!(!is_cancel_chord(&press("Q", chord | ModifiersState::ALT)));
     assert!(!is_cancel_chord(&press("Q", chord | ModifiersState::SUPER)));
     assert!(!is_cancel_chord(&press("w", chord)));
+}
+
+#[test]
+fn recovery_notice_keeps_retry_distinct_from_progress() {
+    let now = Instant::now();
+    let next = (3, now + Duration::from_secs(2));
+    let host = "長-long-hostname-that-takes-many-columns";
+    let backoff = recovery_notice(host, "work", None, Some(next), now, true, true);
+    let text = backoff.text(22, 6);
+    assert!(text.starts_with("Stale 長"));
+    assert!(text.contains("#3 in 2s"));
+    assert!(text.contains("Ctrl+Shift+R to retry"));
+    assert!(text.contains("Ctrl+Shift+Q / close"));
+    let active = recovery_notice(host, "work", Some(next), None, now, true, false);
+    assert!(!active.text(22, 6).contains("Ctrl+Shift+R"));
+    assert!(backoff.text(10, 1).contains("Close"));
 }

@@ -233,6 +233,37 @@ pub(crate) fn nonblocking_unix_stream_socket() -> std::io::Result<std::os::fd::O
 }
 
 #[cfg(unix)]
+fn connect_unix_stream(
+    fd: &std::os::fd::OwnedFd,
+    addr: &libc::sockaddr_un,
+    addr_len: libc::socklen_t,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // Safety: the descriptor is live and addr_len is the initialized address length.
+    if unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (addr as *const libc::sockaddr_un).cast(),
+            addr_len,
+        )
+    } == 0
+    {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Try one Unix socket connect without waiting for backlog space or retaining the stream.
+#[cfg(unix)]
+pub fn ipc_probe(path: &std::path::Path) -> std::io::Result<()> {
+    let (addr, addr_len) = unix_socket_address(path)?;
+    let fd = nonblocking_unix_stream_socket()?;
+    connect_unix_stream(&fd, &addr, addr_len)
+}
+
+#[cfg(unix)]
 pub fn ipc_connect(path: &std::path::Path) -> std::io::Result<interprocess::local_socket::Stream> {
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
     use std::os::unix::net::UnixStream;
@@ -241,20 +272,7 @@ pub fn ipc_connect(path: &std::path::Path) -> std::io::Result<interprocess::loca
     let fd = nonblocking_unix_stream_socket()?;
 
     let deadline = std::time::Instant::now() + IPC_CONNECT_TIMEOUT;
-    loop {
-        // Safety: `fd` is a live unix stream socket and `addr` is a
-        // `sockaddr_un` of the length given alongside it.
-        let rc = unsafe {
-            libc::connect(
-                fd.as_raw_fd(),
-                &addr as *const _ as *const libc::sockaddr,
-                addr_len,
-            )
-        };
-        if rc == 0 {
-            break;
-        }
-        let err = std::io::Error::last_os_error();
+    while let Err(err) = connect_unix_stream(&fd, &addr, addr_len) {
         match err.kind() {
             std::io::ErrorKind::Interrupted => continue,
             // A full backlog, reported the way the BSDs report it. Indistinguishable

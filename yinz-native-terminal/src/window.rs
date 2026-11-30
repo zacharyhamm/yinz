@@ -1,7 +1,7 @@
 use crate::emulation::color::Paints;
 use crate::emulation::screen_buffer::CursorShape;
 use crate::emulation::selection::LocalSelection;
-use crate::emulation::terminal::{FrameApplied, TerminalState};
+use crate::emulation::terminal::{FrameApplied, FrameError, TerminalState};
 use crate::input::clipboard::{Clipboard, ClipboardHandle};
 use crate::input::composition::{Composition, Preedit, Reaction};
 use crate::input::{keyboard, links};
@@ -34,7 +34,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize, Size as WindowSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 use yinz_cli::args::{CliArgs, TerminalArgs};
@@ -138,6 +138,7 @@ struct App {
     pending_switch: Option<PendingSwitch>,
     switch_notice: Option<String>,
     canceled_switch_escape: bool,
+    consumed_retry_keys: HashSet<PhysicalKey>,
     recorder: Recorder,
     modifiers: ModifiersState,
     alt_keys: keyboard::AltKeys,
@@ -204,6 +205,8 @@ struct App {
     cancelled: Option<i32>,
     /// A remote window's recovery of a lost forward; `None` when a loss ends the window.
     recovery: Option<Recovery>,
+    #[cfg(test)]
+    recovery_observer: Option<recovery::RecoveryObserver>,
     /// The loss a failed write on a recoverable attachment recorded, acted on in the same loop
     /// turn. While set, nothing more is written.
     lost: RefCell<Option<String>>,
@@ -246,6 +249,17 @@ type ReaderResult = Result<ServerToClientMsg>;
 const READER_QUEUE_CAPACITY: usize = 2;
 type ReaderWake = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
+#[derive(Debug)]
+struct MalformedAttachment;
+
+impl std::fmt::Display for MalformedAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Malformed native attachment message")
+    }
+}
+
+impl std::error::Error for MalformedAttachment {}
+
 struct AttachedSender(Sender);
 
 impl Drop for AttachedSender {
@@ -267,22 +281,36 @@ impl Drop for AttachedSender {
 }
 
 fn read_session(
-    mut reader: yinz_ipc::ipc::IpcReceiverWithContext<ServerToClientMsg>,
+    reader: yinz_ipc::ipc::IpcReceiverWithContext<ServerToClientMsg>,
     tx: mpsc::SyncSender<ReaderResult>,
     wake: impl Fn() -> bool,
 ) {
+    read_session_observed(reader, tx, wake, || {});
+}
+
+fn read_session_observed(
+    mut reader: yinz_ipc::ipc::IpcReceiverWithContext<ServerToClientMsg>,
+    tx: mpsc::SyncSender<ReaderResult>,
+    wake: impl Fn() -> bool,
+    before_send: impl Fn(),
+) {
     use yinz_ipc::ipc::IpcRecv;
     loop {
-        let message = match reader.recv_native_server_msg(None) {
-            IpcRecv::Msg(message, _) => message,
+        let result = match reader.recv_native_server_msg(None) {
+            IpcRecv::Msg(message, _) => Ok(message),
             IpcRecv::Idle => continue,
             IpcRecv::Eof => break,
-            IpcRecv::Malformed => {
-                let _ = tx.send(Err(anyhow!("Malformed native attachment message")));
-                break;
-            },
+            IpcRecv::Malformed => Err(MalformedAttachment.into()),
         };
-        if tx.send(Ok(message)).is_err() || !wake() {
+        let terminal = result.is_err();
+        before_send();
+        if tx.send(result).is_err() {
+            return;
+        }
+        if terminal {
+            break;
+        }
+        if !wake() {
             return;
         }
     }
@@ -290,18 +318,19 @@ fn read_session(
     wake();
 }
 
-/// Apply queued renames up to the first exit before retiring an attachment.
+/// Apply queued renames up to the first terminal result before retiring an attachment.
 /// Read at most one queueful so a busy reader cannot delay recovery.
-fn queued_attachment_exit(
+fn queued_attachment_end(
     messages: &Receiver<ReaderResult>,
     session_name: &mut Option<String>,
-) -> Option<ExitReason> {
+) -> Option<Result<ExitReason>> {
     for message in messages.try_iter().take(READER_QUEUE_CAPACITY) {
         match message {
             Ok(ServerToClientMsg::RenamedSession { name }) => {
                 *session_name = Some(name.as_str().to_owned());
             },
-            Ok(ServerToClientMsg::Exit { exit_reason }) => return Some(exit_reason),
+            Ok(ServerToClientMsg::Exit { exit_reason }) => return Some(Ok(exit_reason)),
+            Err(error) if error.is::<MalformedAttachment>() => return Some(Err(error)),
             _ => {},
         }
     }
@@ -437,16 +466,19 @@ impl PendingSwitch {
         }
         match message {
             ServerToClientMsg::RenderFrame { frame } => {
-                let decoded = yinz_types::structured_render::decode(&frame)
-                    .map_err(|error| anyhow!("{error:?}"))
-                    .context("decode the destination's first frame")?;
-                anyhow::ensure!(
-                    decoded.header().full_repaint(),
-                    "the destination did not send a full first frame"
-                );
                 let mut state = TerminalState::new(size.rows, size.cols);
                 state.set_cell_size(cell.width, cell.height);
                 self.handshake.begin_frames(&mut state)?;
+                let decoded = yinz_types::structured_render::decode(&frame)
+                    .map_err(FrameError::Undecodable)
+                    .context("decode the destination's first frame")?;
+                if !decoded.header().full_repaint() {
+                    return Err(FrameError::Protocol(
+                        decoded.header().seq,
+                        "the destination did not send a full first frame".into(),
+                    )
+                    .into());
+                }
                 let applied = state
                     .apply_frame(&frame)
                     .context("apply the destination's first frame")?;
@@ -1808,6 +1840,7 @@ impl App {
             pending_switch: None,
             switch_notice: None,
             canceled_switch_escape: false,
+            consumed_retry_keys: HashSet::new(),
             recorder,
             clipboard: Arc::new(Mutex::new(clipboard())),
             modifiers: ModifiersState::empty(),
@@ -1850,6 +1883,8 @@ impl App {
             prepared: None,
             cancelled: None,
             recovery: None,
+            #[cfg(test)]
+            recovery_observer: None,
             lost: RefCell::new(None),
             write_timeout: None,
             exit_requested: false,
@@ -2865,6 +2900,10 @@ impl App {
                 self.indexed_startup = None;
             },
             ServerToClientMsg::Exit { exit_reason } => {
+                if self.recovery.is_some() && self.connection_geometry.received_frame {
+                    self.finish_recovery_end(Ok(exit_reason));
+                    return Ok(());
+                }
                 self.finish_attachment(exit_reason)?;
                 exit();
             },
@@ -3106,7 +3145,7 @@ impl App {
         if self.indexed_startup.is_some() {
             self.duration_elapsed(now)?;
         }
-        if self.expire_pending(now) {
+        if (recovering && self.stop_if_recovery_cancelled()) || self.expire_pending(now) {
             return Ok(());
         }
         let geometry = match self.live_geometry()? {
@@ -3132,7 +3171,7 @@ impl App {
             },
             Ok(StagedUpdate::Exit(reason)) => {
                 self.pending_switch = None;
-                self.finish_recovery_exit(reason);
+                self.finish_recovery_end(Ok(reason));
                 return Ok(());
             },
             Ok(StagedUpdate::Waiting) => {
@@ -3150,6 +3189,9 @@ impl App {
             self.pending_failed(error, now);
             return Ok(());
         }
+        if recovering && self.stop_if_recovery_cancelled() {
+            return Ok(());
+        }
         let pending = self
             .pending_switch
             .take()
@@ -3157,9 +3199,24 @@ impl App {
         self.adopt_pending(pending, first, geometry, size, now)
     }
 
-    fn finish_recovery_exit(&mut self, reason: ExitReason) {
+    fn finish_recovery_end(&mut self, outcome: Result<ExitReason>) {
+        if self.stop_if_recovery_cancelled() {
+            return;
+        }
+        let reason = match outcome {
+            Ok(ExitReason::Error(message)) => {
+                self.stop_recovery(session::exit_error(message));
+                return;
+            },
+            Err(error) => {
+                self.stop_recovery(error);
+                return;
+            },
+            Ok(reason) => reason,
+        };
         self.recovery = None;
         self.error = self.finish_attachment(reason).err();
+        self.release_error_window_state();
         self.exit_requested = true;
     }
 
@@ -3491,9 +3548,9 @@ impl App {
             },
             WindowEvent::KeyboardInput {
                 event,
-                is_synthetic: false,
+                is_synthetic,
                 ..
-            } if event.state == ElementState::Pressed => {
+            } => {
                 let press = keyboard::Press::of(
                     &event,
                     self.modifiers,
@@ -3503,7 +3560,14 @@ impl App {
                         self.alt_keys,
                     ),
                 );
-                self.key_pressed(&press, event.repeat)?;
+                self.dispatch_key(
+                    event.physical_key,
+                    event.state,
+                    is_synthetic,
+                    event.repeat,
+                    &press,
+                    Instant::now(),
+                )?;
             },
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = (position.x, position.y);
@@ -3651,8 +3715,38 @@ impl App {
         }
     }
 
+    #[cfg(any(test, feature = "attachment-test-support"))]
     fn key_pressed(&mut self, press: &keyboard::Press, repeat: bool) -> Result<()> {
         self.key_pressed_at(press, repeat, Instant::now())
+    }
+
+    fn dispatch_key(
+        &mut self,
+        physical: PhysicalKey,
+        state: ElementState,
+        synthetic: bool,
+        repeat: bool,
+        press: &keyboard::Press,
+        now: Instant,
+    ) -> Result<()> {
+        if synthetic {
+            return Ok(());
+        }
+        if state == ElementState::Released {
+            self.consumed_retry_keys.remove(&physical);
+            return Ok(());
+        }
+        if repeat {
+            if self.consumed_retry_keys.contains(&physical) {
+                return Ok(());
+            }
+        } else {
+            self.consumed_retry_keys.remove(&physical);
+            if self.recovery_blocks_input() && recovery::is_retry_chord(press) {
+                self.consumed_retry_keys.insert(physical);
+            }
+        }
+        self.key_pressed_at(press, repeat, now)
     }
 
     fn key_pressed_at(
@@ -3831,6 +3925,16 @@ impl App {
             log::error!("native window error after a startup failure: {error:#}");
             return;
         }
+        if self.recovery.is_some() && self.connection_geometry.received_frame {
+            if self.stop_if_recovery_cancelled() {
+                exit();
+                return;
+            }
+            if recovery::definitive_native_fault(&error) {
+                self.stop_recovery(error);
+                return;
+            }
+        }
         if connection_lost(&error) {
             if let Some(status) = self
                 .attachment
@@ -3938,11 +4042,11 @@ impl App {
         Ok(duration_elapsed)
     }
 
-    fn receive_active_message(&mut self, now: Instant, exit: impl Fn() + Copy) {
+    fn receive_active_message(&mut self, now: Instant, mut exit: impl FnMut()) {
         let result = match receive_message(self.messages.as_ref()) {
             // A queued frame can be dispatched before about_to_wait checks the deadline.
             Ok(Some(ServerToClientMsg::RenderFrame { .. }))
-                if self.indexed_startup.is_some() && self.finish_capture_if_due(now, exit) =>
+                if self.indexed_startup.is_some() && self.finish_capture_if_due(now, &mut exit) =>
             {
                 return;
             },
@@ -3968,6 +4072,56 @@ impl App {
             },
         }
     }
+
+    fn dispatch_window_event(&mut self, event: WindowEvent, mut exit: impl FnMut()) {
+        if self.stop_if_recovery_cancelled() {
+            exit();
+            return;
+        }
+        self.sample_suspend(Instant::now(), SystemTime::now());
+        if self.exit_requested {
+            exit();
+            return;
+        }
+        if let Err(error) = self.event(event, &mut exit) {
+            self.fail_with(error, &mut exit);
+        }
+        self.take_write_loss(Instant::now());
+        if self.exit_requested {
+            exit();
+        }
+    }
+    fn dispatch_user_event(&mut self, id: u64, mut exit: impl FnMut()) {
+        if self.stop_if_recovery_cancelled() {
+            exit();
+            return;
+        }
+        if id == REMOTE_WAKE {
+            self.remote_wake(exit);
+            return;
+        }
+        let now = Instant::now();
+        // A wake after a sleep must not apply anything from a forward the sleep made stale.
+        self.sample_suspend(now, SystemTime::now());
+        if self.exit_requested {
+            exit();
+            return;
+        }
+        if id != self.connection_id {
+            if let Err(error) = self.receive_switch(id, now) {
+                self.fail_with(error, &mut exit);
+            }
+        } else {
+            // The reader posts one wake for each bounded-queue message. Handle one
+            // per event so continuous output cannot grow a backlog of stale wakes
+            // while an unbounded drain loop keeps the window from drawing.
+            self.receive_active_message(Instant::now(), &mut exit);
+        }
+        self.take_write_loss(Instant::now());
+        if self.exit_requested {
+            exit();
+        }
+    }
 }
 impl ApplicationHandler<u64> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -3981,47 +4135,11 @@ impl ApplicationHandler<u64> for App {
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        self.sample_suspend(Instant::now(), SystemTime::now());
-        if self.exit_requested {
-            event_loop.exit();
-            return;
-        }
-        if let Err(error) = self.event(event, || event_loop.exit()) {
-            self.fail(error, event_loop);
-        }
-        self.take_write_loss(Instant::now());
-        if self.exit_requested {
-            event_loop.exit();
-        }
+        self.dispatch_window_event(event, || event_loop.exit());
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, id: u64) {
-        if event_loop.exiting() {
-            return;
-        }
-        if id == REMOTE_WAKE {
-            self.remote_wake(|| event_loop.exit());
-            return;
-        }
-        let now = Instant::now();
-        // A wake after a sleep must not apply anything from a forward the sleep made stale.
-        self.sample_suspend(now, SystemTime::now());
-        if self.exit_requested {
-            event_loop.exit();
-            return;
-        }
-        if id != self.connection_id {
-            if let Err(error) = self.receive_switch(id, now) {
-                self.fail(error, event_loop);
-            }
-        } else {
-            // The reader posts one wake for each bounded-queue message. Handle one
-            // per event so continuous output cannot grow a backlog of stale wakes
-            // while an unbounded drain loop keeps the window from drawing.
-            self.receive_active_message(Instant::now(), || event_loop.exit());
-        }
-        self.take_write_loss(Instant::now());
-        if self.exit_requested {
-            event_loop.exit();
+        if !event_loop.exiting() {
+            self.dispatch_user_event(id, || event_loop.exit());
         }
     }
 

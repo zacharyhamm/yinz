@@ -437,10 +437,9 @@ impl Handshake {
                 native_render_revision,
                 ..
             } => {
-                ensure!(
-                    matches!(self, Self::Opening),
-                    "duplicate Connected from {name:?}"
-                );
+                if !matches!(self, Self::Opening) {
+                    return Err(refused(anyhow!("duplicate Connected from {name:?}")));
+                }
                 let Some(revision) = native_render_revision else {
                     return Err(Self::incompatible(endpoint, name));
                 };
@@ -470,7 +469,7 @@ impl Handshake {
             },
             ServerToClientMsg::NativeRenderResult(decision) => {
                 let Self::Offered(offer, probe) = self else {
-                    bail!("unexpected native render result from {name:?}");
+                    return Err(refused(anyhow!("unexpected native render result from {name:?}")));
                 };
                 match decision {
                     caps::Decision::Selected(agreement) => {
@@ -502,7 +501,7 @@ impl Handshake {
 
     pub fn begin_frames(&self, state: &mut TerminalState) -> Result<()> {
         let Self::Selected(agreement, root) = self else {
-            bail!("native frame arrived before selection");
+            return Err(refused(anyhow!("native frame arrived before selection")));
         };
         state.negotiate(agreement.clone(), root.clone());
         Ok(())

@@ -43,16 +43,18 @@ reports the host's sessions and the command to run. `--create` requires a sessio
   closing the window, a startup failure or a signal also releases them. Closing the forward
   leaves the remote session running.
 - **Reconnecting.** After its first frame, a graphical window without a duration limit keeps the
-  last screen visible if the forward closes, a socket write fails or stalls for 3 seconds, or the machine wakes
-  from sleep. An overlay shows the host, session, attempt number and time until the next
-  retry or the current attempt's deadline. The first retry starts immediately. Further
-  retries wait 1, 2, 4, 8, 16, then 30 seconds, with ±20% jitter and a maximum wait of
-  30 seconds. Each attempt has 30 seconds to finish. After a minute of healthy attachment,
-  the next loss starts the sequence again. Retries attach to the same session by its latest
+  last screen visible and marks it stale if the forward closes, a socket write fails or stalls
+  for 3 seconds, or the machine wakes from sleep. The overlay shows the host, session,
+  attempt number and time until the next retry or the current attempt's deadline. The first
+  retry starts immediately. Further retries wait 1, 2, 4, 8, 16, then 30 seconds, with ±20% jitter and a maximum wait of
+  30 seconds. Once the overlay has been visible for a second, press Ctrl+Shift+R to skip
+  a pending retry delay. An attempt already in progress keeps running. Each attempt has
+  30 seconds to finish. After a minute of healthy attachment, the next loss starts the
+  sequence again. Retries attach to the same session by its latest
   known name, following renames. Even with `--create`, retries require a running session. Input
   while reconnecting, including Esc and Ctrl-C, is discarded and never resent. Input resumes
-  once the replacement has repainted the whole window and negotiated rendering again, so
-  images, size and colors match the window. Each replacement releases the forward it
+  after the replacement negotiates native rendering and the window displays its first
+  complete repaint, so images, size and colors match the window. Each replacement releases the forward it
   replaces. A sleeping laptop reconnects when it wakes. Hiding, minimizing or throttling a
   window is not mistaken for a loss, and a hidden window whose forward drops still
   reconnects. Retries reuse the original host argument and the environment settings read from
@@ -61,11 +63,13 @@ reports the host's sessions and the command to run. `--create` requires a sessio
 - **Stopping.** Ctrl+Shift+Q, once the overlay has been up for a second, or closing the
   window stops reconnecting and exits 130. A signal exits 128+N. Authentication, host-key,
   missing-Yinz, missing-session, compatibility and forwarding-permission failures stop
-  retries and exit 1. The diagnostic goes to the client log and stderr. An unbounded desktop
-  launch also shows the diagnostic, the log path and a command to reattach after correcting
+  retries and exit 1. A server-reported attachment error or a definitive native protocol
+  error also ends the attachment with status 1. The diagnostic goes to the client log and
+  stderr. An unbounded desktop launch shows the diagnostic, the log path and a command to reattach after correcting
   the problem. The command includes the launch’s `--config` and `--config-dir` selections.
   Use the Up and Down arrow keys to scroll, or End to jump to the command and log path.
-  Press Esc or close the window to exit.
+  Press Esc or close the window to exit. Staged IPC writes can delay control handling until
+  their write timeout. The replacement frame is prepared before the window presents it.
 - **Other exits.** Detaching or normal session exit closes the window with status 0.
   An explicit disconnect from the server ends the attachment. Failures before the first
   frame end startup. Captures with `--headless` or `--duration-secs` and library attachments through
