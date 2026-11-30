@@ -597,13 +597,15 @@ pub(crate) fn prepare_connection(
                 }
             })
             .context("load native client configuration")?;
-    let cwd = if indexed {
-        None
-    } else {
+    // A switch uses the launch directory only as a fallback when it creates the destination.
+    let cwd = target.and_then(|target| target.cwd.clone());
+    let cwd = if cwd.is_none() && !indexed && (target.is_none() || new) {
         args.working_directory
             .as_ref()
             .map(|path| std::fs::canonicalize(path).context("resolve native working directory"))
             .transpose()?
+    } else {
+        cwd
     };
     let mut opening = yinz_client::native_first_message(
         paths,
@@ -615,7 +617,7 @@ pub(crate) fn prepare_connection(
         size,
         new,
         !args.headless,
-        target.and_then(|target| target.cwd.clone()).or(cwd),
+        cwd,
     );
     if let (
         Some(target),

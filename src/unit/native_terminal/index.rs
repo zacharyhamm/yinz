@@ -234,6 +234,10 @@ fn native_headless_index_never_resurrects_a_disappearing_responder() {
     fs::create_dir_all(&sockets).unwrap();
     let path = sockets.join(name);
     let listener = UnixListener::bind(&path).unwrap();
+    let alternate_path = sockets.join("alternate");
+    let alternate = UnixListener::bind(&alternate_path).unwrap();
+    let alternate_mtime = fs::metadata(&alternate_path).unwrap().modified().unwrap();
+    set_socket_mtime(&path, alternate_mtime - Duration::from_secs(1));
     let capture = fixture.fixture.path().join("vanished.frames");
     let child = GuardedChild::spawn(
         fixture
@@ -249,6 +253,14 @@ fn native_headless_index_never_resurrects_a_disappearing_responder() {
             ])
             .arg(&capture),
     );
+    let mut alternate_probe = negotiation::accept_scripted(&alternate);
+    assert_eq!(
+        negotiation::client_message(&negotiation::read_packet(&mut alternate_probe)),
+        ClientToServerMsg::ConnStatus
+    );
+    negotiation::write_packet(&mut alternate_probe, &negotiation::advertisement(Some(1)));
+    drop(alternate_probe);
+
     let mut probe = negotiation::accept_scripted(&listener);
     assert_eq!(
         negotiation::client_message(&negotiation::read_packet(&mut probe)),
@@ -258,6 +270,13 @@ fn native_headless_index_never_resurrects_a_disappearing_responder() {
     negotiation::write_packet(&mut probe, &negotiation::advertisement(Some(1)));
     drop(probe);
     let output = child.wait_with_output().unwrap();
+    // The alternate answered discovery and would now rank first on a rescan.
+    // A retry or attachment by the exited client would already be queued here.
+    alternate.set_nonblocking(true).unwrap();
+    let error = alternate
+        .accept()
+        .expect_err("indexed client connected to the alternate after discovery");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8(output.stderr).unwrap();
     for expected in [name, "could not connect", "yinz list-sessions"] {
@@ -265,6 +284,8 @@ fn native_headless_index_never_resurrects_a_disappearing_responder() {
     }
     assert!(!capture.exists());
     assert!(!path.exists());
+    drop(alternate);
+    fs::remove_file(&alternate_path).unwrap();
     assert!(inventory(&fixture).is_empty());
     assert_eq!(checkpoint_bytes(&directory), saved);
 
