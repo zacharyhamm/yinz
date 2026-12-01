@@ -4,6 +4,21 @@ use yinz_types::structured_render::{
     decode, WireCell, WireColor, ATTR_BOLD, ATTR_THEME_BACKGROUND,
 };
 
+fn set_image_pane(output: &mut Output, client: ClientId, pane: PaneId, cols: u16, rows: u16) {
+    use yinz_types::structured_render::{GeometryRecord, PaneRect};
+    output.set_native_geometry(
+        client,
+        GeometryRecord {
+            panes: vec![PaneRect {
+                cols,
+                rows,
+                ..Default::default()
+            }],
+        },
+        vec![NativePaneScroll { pane, state: None }],
+    );
+}
+
 #[test]
 fn native_palette_overrides_apply_to_all_cell_colors() {
     use crate::panes::terminal_character::NamedColor;
@@ -264,9 +279,21 @@ fn native_graphics_transmit_pixels_and_remove_stale_placements() {
             Rc::new(RefCell::new(LinkHandler::new())),
             None,
         );
+        let pane = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1));
+        *output.character_cell_size.borrow_mut() = Some(SizeInPixels {
+            width: 10,
+            height: 20,
+        });
+        set_image_pane(
+            &mut output,
+            client,
+            pane,
+            presentation.content.cols as u16,
+            presentation.content.rows as u16,
+        );
         output.add_kitty_image_chunks_to_client(
             client,
-            PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1)),
+            pane,
             if present {
                 vec![kitty_chunk(image, 1, 2, 3)]
             } else {
@@ -419,8 +446,11 @@ fn native_sixel_origin_uses_presentation_offset() {
         Rc::new(RefCell::new(LinkHandler::new())),
         None,
     );
+    let pane = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1));
+    set_image_pane(&mut output, client, pane, 10, 4);
     output.add_sixel_image_chunks_to_client(
         client,
+        pane,
         vec![SixelImageChunk {
             cell_x: 1,
             cell_y: 2,
@@ -872,7 +902,7 @@ fn render_negotiation_simultaneous_shared_portable_text_and_ansi_output() {
     use yinz_runtime::native_media::{MediaBudget, MediaRoot};
     use yinz_types::{
         render_negotiation as caps,
-        structured_render::{GeometryRecord, GraphicsMedium, GraphicsRecord, PaneRect},
+        structured_render::{GraphicsMedium, GraphicsRecord},
     };
     let [shared, portable, text, ansi] = [1, 2, 3, 4].map(ClientId::new);
     let dir = tempfile::tempdir().unwrap();
@@ -907,6 +937,11 @@ fn render_negotiation_simultaneous_shared_portable_text_and_ansi_output() {
         ),
     ]);
     let mut output = Output::default();
+    *output.character_cell_size.borrow_mut() = Some(SizeInPixels {
+        width: 10,
+        height: 20,
+    });
+    let pane = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1));
     let image = store_test_kitty_image(&output.kitty_image_store, 256, 256);
     output.add_clients(
         &HashSet::from([shared, portable, text, ansi]),
@@ -922,23 +957,8 @@ fn render_negotiation_simultaneous_shared_portable_text_and_ansi_output() {
             .kitty_host_capabilities
             .borrow_mut()
             .insert(id, id != text);
-        output.set_native_geometry(
-            id,
-            GeometryRecord {
-                panes: vec![PaneRect {
-                    cols: 80,
-                    rows: 24,
-                    ..Default::default()
-                }],
-            },
-            Vec::new(),
-        );
-        output.add_kitty_image_chunks_to_client(
-            id,
-            PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1)),
-            vec![kitty_chunk(image, 1, 2, 3)],
-            None,
-        );
+        set_image_pane(&mut output, id, pane, 80, 24);
+        output.add_kitty_image_chunks_to_client(id, pane, vec![kitty_chunk(image, 1, 2, 3)], None);
     }
     let frames = output.serialize_native(&mut states, &HashMap::new(), &HashMap::new());
     assert!(!frames.contains_key(&ansi));

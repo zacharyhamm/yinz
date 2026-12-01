@@ -61,6 +61,8 @@ pub const PANE_PLUGIN_UI: u8 = 1 << 6;
 pub const PANE_UNDER_FLOATING: u8 = 1 << 7;
 
 pub const GRAPHICS_FORMAT_RGBA8: u32 = 0;
+pub const MAX_SIXEL_DIMENSION: usize = 10_000;
+pub const MAX_SIXEL_RGBA_BYTES: usize = 100 * 1024 * 1024;
 
 const FLAG_FULL_REPAINT: u8 = 1 << 0;
 const FLAG_CLEAR: u8 = 1 << 1;

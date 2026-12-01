@@ -208,7 +208,12 @@ fn test_is_dirty_with_sixel_chunks() {
         sixel_image_pixel_height: 100,
         sixel_image_id: 1,
     };
-    output.add_sixel_image_chunks_to_client(ClientId::new(1), vec![sixel_chunk], None);
+    output.add_sixel_image_chunks_to_client(
+        ClientId::new(1),
+        PaneId::Terminal(TerminalId::new(1)),
+        vec![sixel_chunk],
+        None,
+    );
 
     assert!(
         output.is_dirty(),
@@ -275,7 +280,12 @@ fn test_has_rendered_assets_with_sixel_chunks() {
         sixel_image_pixel_height: 100,
         sixel_image_id: 1,
     };
-    output.add_sixel_image_chunks_to_client(ClientId::new(1), vec![sixel_chunk], None);
+    output.add_sixel_image_chunks_to_client(
+        ClientId::new(1),
+        PaneId::Terminal(TerminalId::new(1)),
+        vec![sixel_chunk],
+        None,
+    );
 
     assert!(
         output.has_rendered_assets(),
@@ -711,6 +721,7 @@ fn test_add_sixel_image_chunks_to_multiple_clients() {
     };
 
     output.add_sixel_image_chunks_to_multiple_clients(
+        PaneId::Terminal(TerminalId::new(1)),
         vec![sixel_chunk],
         client_ids.iter().copied(),
         None,
@@ -2840,6 +2851,7 @@ fn translucency_preserves_rectangular_kitty_and_sixel_clipping() {
         );
         output.add_sixel_image_chunks_to_client(
             client,
+            PaneId::Terminal(TerminalId::new(1)),
             vec![SixelImageChunk {
                 cell_x: 0,
                 cell_y: 0,

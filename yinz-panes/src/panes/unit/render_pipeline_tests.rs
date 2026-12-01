@@ -102,7 +102,7 @@ impl Surface {
                 output
                     .add_character_chunks_to_client(CLIENT, text, None)
                     .unwrap();
-                output.add_sixel_image_chunks_to_client(CLIENT, sixel, None);
+                output.add_sixel_image_chunks_to_client(CLIENT, pane.pid(), sixel, None);
                 output.add_kitty_image_chunks_to_client(CLIENT, pane.pid(), kitty, None);
                 if let Some(raw) = raw.filter(|raw| !raw.is_empty()) {
                     output.add_post_vte_instruction_to_client(

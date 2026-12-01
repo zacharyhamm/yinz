@@ -52,6 +52,9 @@ pub struct NativeRenderState {
     presentation: Option<Presentation>,
     /// The geometry the last frame carried, after the presentation offset.
     last_geometry: Option<GeometryRecord>,
+    /// Visible pane content in tab coordinates and paint order. An incremental frame
+    /// without geometry uses the same bounds as the viewer's preceding frame.
+    pane_content: Vec<(PaneId, CellRect)>,
     /// Each pane's scrollback viewing offset as of the last frame with geometry.
     scroll_offsets: HashMap<PaneId, TrackedScroll>,
     /// Each visible pane's Kitty chunks from its last render, before the popup cut, so a
@@ -100,6 +103,156 @@ fn same_sixel_chunk(a: &SixelImageChunk, b: &SixelImageChunk) -> bool {
     )
 }
 
+struct ClippedAxis {
+    cell: usize,
+    offset: u32,
+    skip: usize,
+    len: usize,
+}
+
+/// Intersect one axis in destination pixels. Every pixel skipped at the left or top
+/// advances the source by one pixel, including for a slice of a scaled Kitty raster.
+fn clip_axis(
+    cell: usize,
+    offset: u32,
+    len: usize,
+    pixels_per_cell: usize,
+    first: usize,
+    cells: usize,
+) -> Option<ClippedAxis> {
+    let start = cell
+        .checked_mul(pixels_per_cell)?
+        .checked_add(offset as usize)?;
+    let visible = start.max(first.checked_mul(pixels_per_cell)?);
+    let end = start
+        .saturating_add(len)
+        .min((first + cells).checked_mul(pixels_per_cell)?);
+    if visible >= end {
+        return None;
+    }
+    Some(ClippedAxis {
+        cell: visible / pixels_per_cell,
+        offset: (visible % pixels_per_cell) as u32,
+        skip: visible - start,
+        len: end - visible,
+    })
+}
+
+fn clip_sixel(
+    chunk: SixelImageChunk,
+    bounds: CellRect,
+    cell: SizeInPixels,
+) -> Option<SixelImageChunk> {
+    let x = clip_axis(
+        chunk.cell_x,
+        0,
+        chunk.sixel_image_pixel_width,
+        cell.width,
+        bounds.x,
+        bounds.cols,
+    )?;
+    let y = clip_axis(
+        chunk.cell_y,
+        0,
+        chunk.sixel_image_pixel_height,
+        cell.height,
+        bounds.y,
+        bounds.rows,
+    )?;
+    Some(SixelImageChunk {
+        cell_x: x.cell,
+        cell_y: y.cell,
+        sixel_image_pixel_x: chunk.sixel_image_pixel_x + x.skip,
+        sixel_image_pixel_y: chunk.sixel_image_pixel_y + y.skip,
+        sixel_image_pixel_width: x.len,
+        sixel_image_pixel_height: y.len,
+        ..chunk
+    })
+}
+
+fn sixel_crop_size(chunk: &SixelImageChunk, image: SizeInPixels) -> Option<SizeInPixels> {
+    let width = chunk
+        .sixel_image_pixel_width
+        .min(image.width.saturating_sub(chunk.sixel_image_pixel_x))
+        .min(MAX_SIXEL_DIMENSION);
+    let height = chunk
+        .sixel_image_pixel_height
+        .min(image.height.saturating_sub(chunk.sixel_image_pixel_y))
+        .min(MAX_SIXEL_DIMENSION);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(SizeInPixels {
+        width,
+        height: height.min(MAX_SIXEL_RGBA_BYTES / (width * 4)),
+    })
+}
+
+fn sixel_record(
+    store: &mut SixelImageStore,
+    chunk: SixelImageChunk,
+    (dx, dy): (usize, usize),
+) -> Option<GraphicsRecord> {
+    let SizeInPixels { width, height } =
+        sixel_crop_size(&chunk, store.image_size(chunk.sixel_image_id)?)?;
+    let mut payload = store.serialize_image(
+        chunk.sixel_image_id,
+        chunk.sixel_image_pixel_x,
+        chunk.sixel_image_pixel_y,
+        width,
+        height,
+    )?;
+    // serialize_image preserves optional raster attributes. When the source omitted
+    // them, a transparent crop can have no painted pixels from which to infer its size.
+    let body = payload.find('q')? + 1;
+    if !payload[body..].starts_with('"') {
+        payload.insert_str(body, &format!("\"1;1;{width};{height}"));
+    }
+    Some(GraphicsRecord::SixelChunk {
+        cell_x: (chunk.cell_x + dx) as u32,
+        cell_y: (chunk.cell_y + dy) as u32,
+        pixel_x: 0,
+        pixel_y: 0,
+        pixel_width: width as u32,
+        pixel_height: height as u32,
+        payload: payload.into_bytes(),
+    })
+}
+
+fn clip_kitty(
+    chunk: KittyImageChunk,
+    bounds: CellRect,
+    cell: SizeInPixels,
+) -> Option<KittyImageChunk> {
+    let x = clip_axis(
+        chunk.cell_x,
+        chunk.cell_offset_x,
+        chunk.source_px_width,
+        cell.width,
+        bounds.x,
+        bounds.cols,
+    )?;
+    let y = clip_axis(
+        chunk.cell_y,
+        chunk.cell_offset_y,
+        chunk.source_px_height,
+        cell.height,
+        bounds.y,
+        bounds.rows,
+    )?;
+    Some(KittyImageChunk {
+        cell_x: x.cell,
+        cell_y: y.cell,
+        cell_offset_x: x.offset,
+        cell_offset_y: y.offset,
+        source_px_x: chunk.source_px_x + x.skip,
+        source_px_y: chunk.source_px_y + y.skip,
+        source_px_width: x.len,
+        source_px_height: y.len,
+        ..chunk
+    })
+}
+
 /// Cut image chunks under `rects`, painted above them in cells of `cell_size`. Without a
 /// cell size nothing is cut, as with the floating-pane cut.
 fn cut_kitty_under(
@@ -125,6 +278,7 @@ struct PopupCut<'a> {
     overlay_tags: &'a [OverlayKittyTag],
     cell_size: Option<SizeInPixels>,
     cleared: bool,
+    content_changed: bool,
 }
 
 impl NativeRenderState {
@@ -142,11 +296,25 @@ impl NativeRenderState {
             overlay_tags,
             cell_size,
             cleared,
+            content_changed,
         } = cut;
         let tag_of = |pane: PaneId, chunk: &KittyImageChunk| {
             overlay_tags
                 .iter()
                 .find(|tag| tag.pane == pane && tag.placement_uid == chunk.placement_uid)
+        };
+        let pane_chunks = |pane, chunks: Vec<KittyImageChunk>| {
+            if chunks.is_empty() {
+                return chunks;
+            }
+            let content = self.pane_content.iter().find(|(id, _)| *id == pane);
+            let (Some((_, bounds)), Some(cell)) = (content, cell_size) else {
+                return Vec::new();
+            };
+            cut_kitty_under(chunks, popups, cell_size)
+                .into_iter()
+                .filter_map(|chunk| clip_kitty(chunk, *bounds, cell))
+                .collect()
         };
         // A clear erases every placement, so only panes that render again keep chunks.
         self.retained_kitty.retain(|pane, _| {
@@ -170,18 +338,31 @@ impl NativeRenderState {
             let (tagged, untagged): (Vec<_>, Vec<_>) = std::mem::take(chunks)
                 .into_iter()
                 .partition(|chunk| tag_of(*pane, chunk).is_some());
-            *chunks = cut_kitty_under(untagged, popups, cell_size);
+            *chunks = pane_chunks(*pane, untagged);
             for chunk in tagged {
                 let Some(tag) = tag_of(*pane, &chunk) else {
                     continue;
                 };
+                // The palette is keyed by its launching pane, but draws over the pane
+                // beneath its image at the palette's own cell size.
+                let Some((_, bounds)) = self
+                    .pane_content
+                    .iter()
+                    .rfind(|(_, rect)| rect.contains(chunk.cell_x, chunk.cell_y))
+                else {
+                    continue;
+                };
                 let above = &popups[tag.popups_before.min(popups.len())..];
-                chunks.extend(cut_kitty_under(vec![chunk], above, Some(tag.cell_size)));
+                chunks.extend(
+                    cut_kitty_under(vec![chunk], above, Some(tag.cell_size))
+                        .into_iter()
+                        .filter_map(|chunk| clip_kitty(chunk, *bounds, tag.cell_size)),
+                );
             }
         }
-        let changed = self.last_popups.as_slice() != popups;
+        let changed = content_changed || self.last_popups.as_slice() != popups;
         self.last_popups = popups.to_vec();
-        if !changed || cell_size.is_none() {
+        if !changed {
             return;
         }
         let mut clean: Vec<PaneId> = self
@@ -210,7 +391,7 @@ impl NativeRenderState {
             chunks_by_pane
                 .entry(pane)
                 .or_default()
-                .extend(cut_kitty_under(live, popups, cell_size));
+                .extend(pane_chunks(pane, live));
             rendered_panes.insert(pane);
         }
     }
@@ -842,8 +1023,8 @@ impl NativeRenderState {
 }
 
 impl Output {
-    /// The geometry a native client's next frame carries, with each pane's scrollback viewing
-    /// state in the same order (empty when not tracked).
+    /// Set the next frame's geometry. Each entry in `scroll` identifies the corresponding
+    /// pane for image clipping, even when its scrollback state is `None`.
     pub fn set_native_geometry(
         &mut self,
         client: ClientId,
@@ -1160,6 +1341,7 @@ impl Output {
             let cell_size = *self.character_cell_size.borrow();
             // A client without tab geometry this frame keeps the absent-geometry meaning, so
             // popups alone never stand in for the scene.
+            let mut content_changed = false;
             if let Some(mut geometry) = self
                 .native_geometry
                 .remove(client)
@@ -1167,13 +1349,36 @@ impl Output {
             {
                 // Scroll hints index the panes, which come before the popups.
                 let pane_count = geometry.panes.len();
+                let scroll = self.native_scroll.remove(client).unwrap_or_default();
+                // Chunks and popup cuts are still in tab coordinates. Remove the presentation
+                // margins from the recipient's grid before intersecting the pane rectangles.
+                let cols = usize::from(builder.cols()).saturating_sub(dx) as u16;
+                let rows = usize::from(builder.rows()).saturating_sub(dy) as u16;
+                let content: Vec<_> = geometry
+                    .panes
+                    .iter()
+                    .zip(&scroll)
+                    .filter_map(|(rect, pane)| {
+                        let rect = rect.clip_to(cols, rows)?;
+                        Some((
+                            pane.pane,
+                            CellRect {
+                                x: rect.content_x().into(),
+                                y: rect.content_y().into(),
+                                cols: rect.content_cols().into(),
+                                rows: rect.content_rows().into(),
+                            },
+                        ))
+                    })
+                    .collect();
+                content_changed = content != state.pane_content;
+                state.pane_content = content;
                 geometry.panes.extend(popups);
                 for pane in &mut geometry.panes {
                     pane.x = pane.x.saturating_add(dx.min(u16::MAX as usize) as u16);
                     pane.y = pane.y.saturating_add(dy.min(u16::MAX as usize) as u16);
                 }
                 builder.push_geometry(&geometry);
-                let scroll = self.native_scroll.remove(client).unwrap_or_default();
                 if scroll.len() == pane_count {
                     // Hints index the geometry, so they mean nothing to a client whose geometry
                     // (popups included, as the reader compares it) just changed or whose cells
@@ -1192,6 +1397,10 @@ impl Output {
                     }
                 }
                 state.last_geometry = Some(geometry);
+            } else if cleared {
+                state.last_geometry = None;
+                content_changed = !state.pane_content.is_empty();
+                state.pane_content.clear();
             }
             let mut cursor = state.cursor;
             cursor.x = cursor.x.saturating_add(dx.min(u16::MAX as usize) as u16);
@@ -1207,40 +1416,28 @@ impl Output {
             // Sixel already has cropped slices, occluded by floating panes, at this stage. The
             // popups cut them here; a Sixel the frame does not re-send is cut by the client
             // under the popup's written cells.
-            if let Some(chunks) = self
-                .sixel_chunks
-                .remove(client)
-                .filter(|_| state.agreement.features & caps::SIXEL != 0)
+            if let Some(groups) = self.sixel_chunks.remove(client)
+                && state.agreement.features & caps::SIXEL != 0
+                && let Some(cell) = cell_size
             {
-                let chunks = without_repeats(chunks, same_sixel_chunk);
-                let chunks = match cell_size {
-                    Some(cell_size) if !popup_rects.is_empty() => {
-                        FloatingPanesStack::occluding(popup_rects.iter().copied())
-                            .visible_sixel_image_chunks(chunks, None, &cell_size)
-                    },
-                    _ => chunks,
-                };
-                // An occlusion cut can leave an empty slice, as when a popup covers an image's
-                // last row: it has no raster, and a reader rejects an empty one.
-                for chunk in chunks.into_iter().filter(|chunk| {
-                    chunk.sixel_image_pixel_width > 0 && chunk.sixel_image_pixel_height > 0
-                }) {
-                    if let Some(payload) = self.sixel_image_store.borrow_mut().serialize_image(
-                        chunk.sixel_image_id,
-                        chunk.sixel_image_pixel_x,
-                        chunk.sixel_image_pixel_y,
-                        chunk.sixel_image_pixel_width,
-                        chunk.sixel_image_pixel_height,
-                    ) {
-                        builder.extend_graphics(&[GraphicsRecord::SixelChunk {
-                            cell_x: (chunk.cell_x + dx) as u32,
-                            cell_y: (chunk.cell_y + dy) as u32,
-                            pixel_x: 0,
-                            pixel_y: 0,
-                            pixel_width: chunk.sixel_image_pixel_width as u32,
-                            pixel_height: chunk.sixel_image_pixel_height as u32,
-                            payload: payload.into_bytes(),
-                        }]);
+                let popups = FloatingPanesStack::occluding(popup_rects.iter().copied());
+                let mut visible = Vec::new();
+                for PaneSixels { pane, chunks } in groups {
+                    let Some((_, bounds)) = state.pane_content.iter().find(|(id, _)| *id == pane)
+                    else {
+                        continue;
+                    };
+                    let chunks = popups.visible_sixel_image_chunks(chunks, None, &cell);
+                    visible.extend(
+                        chunks
+                            .into_iter()
+                            .filter_map(|chunk| clip_sixel(chunk, *bounds, cell)),
+                    );
+                }
+                let mut store = self.sixel_image_store.borrow_mut();
+                for chunk in without_repeats(visible, same_sixel_chunk) {
+                    if let Some(record) = sixel_record(&mut store, chunk, (dx, dy)) {
+                        builder.extend_graphics(&[record]);
                     }
                 }
             }
@@ -1275,6 +1472,7 @@ impl Output {
                         overlay_tags: &overlay_tags,
                         cell_size,
                         cleared,
+                        content_changed,
                     },
                     &self.kitty_image_store.borrow(),
                 );

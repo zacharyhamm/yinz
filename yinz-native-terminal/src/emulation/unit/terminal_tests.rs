@@ -687,6 +687,7 @@ fn render_negotiation_commits_only_consumed_media_with_full_width_ids() {
         residency(8, GraphicsMedium::SharedFile, b"/tmp/unproven".to_vec()),
     ] {
         let mut frame = FrameBuilder::new(12, 6, 7);
+        frame.push_geometry(&GeometryRecord::default());
         frame.push_row(0, 0, &run("bad"));
         frame.sideband_mut().push(7);
         frame.extend_graphics(&[GraphicsRecord::DeleteImage { id: 7 }, broken]);
@@ -1078,9 +1079,49 @@ mod transfers {
 }
 
 #[test]
+fn replacement_geometry_prunes_orphaned_sixels_before_budget_eviction() {
+    let pane = structured_render::PaneRect {
+        cols: 256,
+        rows: 2,
+        ..Default::default()
+    };
+    let mut state = TerminalState::new(2, 256);
+    state.negotiate(caps::Agreement::default(), None);
+    let mut first = FrameBuilder::new(256, 2, 1);
+    first.set_full_repaint(true);
+    first.push_geometry(&GeometryRecord { panes: vec![pane] });
+    let residents: Vec<_> = (0..256).map(|x| sixel_at(0, x, 1, 1)).collect();
+    first.extend_graphics(&residents);
+    state.apply_frame(&first.finish()).unwrap();
+    assert_eq!(state.sixels().chunks().count(), 256);
+
+    // Narrow the pane by one column and add a chunk on the otherwise empty second row.
+    let mut next = FrameBuilder::new(256, 2, 2);
+    next.push_geometry(&GeometryRecord {
+        panes: vec![structured_render::PaneRect { cols: 255, ..pane }],
+    });
+    next.extend_graphics(&[sixel_at(1, 0, 1, 1)]);
+    state.apply_frame(&next.finish()).unwrap();
+
+    let anchors: Vec<_> = state
+        .sixels()
+        .chunks()
+        .map(|c| (c.cell_x, c.cell_y))
+        .collect();
+    assert!(
+        anchors.contains(&(0, 0)),
+        "the oldest visible chunk was evicted"
+    );
+    assert!(anchors.contains(&(0, 1)), "the incoming chunk is missing");
+    assert!(!anchors.contains(&(255, 0)), "the orphan is still resident");
+    assert_eq!(anchors.len(), 256);
+}
+
+#[test]
 fn live_images_beneath_a_popup_stay_owned_by_their_pane() {
     use structured_render::{PaneRect, PANE_FOCUSED, PANE_POPUP};
     let pane = PaneRect {
+        left: 1,
         cols: 12,
         rows: 6,
         ..Default::default()
@@ -1121,23 +1162,47 @@ fn live_images_beneath_a_popup_stay_owned_by_their_pane() {
     assert_eq!(state.graphics().placements().count(), 1);
     assert_eq!(state.sixels().chunks().count(), 1);
 
-    // A popup is never an owner, so it cannot stand in for a pane that went away.
-    let mut orphaned = FrameBuilder::new(12, 6, 3);
+    // Moving one of two placements of the same raster onto a frame removes just that
+    // placement. An ownerless Sixel overlapping an owned one must not erase its pixels.
+    let mut moved = FrameBuilder::new(12, 6, 3);
+    let mut outside = placement(7, 1);
+    if let GraphicsRecord::Placement { cell_x, .. } = &mut outside {
+        *cell_x = 0;
+    }
+    moved.extend_graphics(&[placement(7, 2), outside, sixel_at(2, 0, 40, 1)]);
+    moved.push_row(0, 0, &run("still here"));
+    assert_eq!(state.apply_frame(&moved.finish()).unwrap().seq, 3);
+    assert!(row_text(&state, 0).starts_with("still here"));
+    let placements: Vec<_> = state
+        .graphics()
+        .placements()
+        .map(|p| p.placement_id)
+        .collect();
+    assert_eq!(placements, vec![2]);
+    let chunks: Vec<_> = state.sixels().chunks().collect();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].cell_x, 3);
+    assert!(chunks[0]
+        .image
+        .pixels
+        .chunks_exact(4)
+        .all(|pixel| pixel[3] == 255));
+
+    // The pane goes away without any graphics or text records to retire its images.
+    let mut orphaned = FrameBuilder::new(12, 6, 4);
     orphaned.push_geometry(&GeometryRecord {
         panes: vec![palette],
     });
-    assert!(matches!(
-        state.apply_frame(&orphaned.finish()),
-        Err(FrameError::Protocol(3, reason)) if reason.contains("without an owning pane")
-    ));
-    let mut placed = FrameBuilder::new(12, 6, 3);
-    placed.push_geometry(&GeometryRecord {
-        panes: vec![palette],
-    });
-    placed.extend_graphics(&[placement(7, 2)]);
-    assert!(matches!(
-        state.apply_frame(&placed.finish()),
-        Err(FrameError::Protocol(3, reason)) if reason.contains("no owning pane")
-    ));
-    assert_eq!(state.applied_seq, Some(2));
+    assert_eq!(state.apply_frame(&orphaned.finish()).unwrap().seq, 4);
+    assert_eq!(state.graphics().placements().count(), 0);
+    assert_eq!(state.sixels().chunks().count(), 0);
+    assert!(row_text(&state, 0).starts_with("still here"));
+
+    let mut restored = FrameBuilder::new(12, 6, 5);
+    restored.push_geometry(&GeometryRecord { panes: vec![pane] });
+    restored.extend_graphics(&[placement(7, 1), sixel_at(2, 3, 16, 1)]);
+    assert_eq!(state.apply_frame(&restored.finish()).unwrap().seq, 5);
+    assert_eq!(state.applied_seq, Some(5));
+    assert_eq!(state.graphics().placements().count(), 1);
+    assert_eq!(state.sixels().chunks().count(), 1);
 }

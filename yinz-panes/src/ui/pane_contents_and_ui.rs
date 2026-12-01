@@ -180,6 +180,7 @@ impl<'a> PaneContentsAndUi<'a> {
                 )
                 .context(err_context)?;
             self.output.add_sixel_image_chunks_to_multiple_clients(
+                self.pane.pid(),
                 sixel_image_chunks,
                 clients.iter().copied(),
                 self.z_index,
@@ -259,6 +260,7 @@ impl<'a> PaneContentsAndUi<'a> {
                 .with_context(err_context)?;
             self.output.add_sixel_image_chunks_to_client(
                 client_id,
+                self.pane.pid(),
                 sixel_image_chunks,
                 self.z_index,
             );

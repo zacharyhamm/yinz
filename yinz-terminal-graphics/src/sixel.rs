@@ -680,6 +680,10 @@ impl SixelImageStore {
         stored.cache.shrink_to_fit();
         true
     }
+    pub fn image_size(&self, image_id: usize) -> Option<SizeInPixels> {
+        let (height, width) = self.sixel_images.get(&image_id)?.image.pixel_size();
+        Some(SizeInPixels { width, height })
+    }
     pub fn serialize_image(
         &mut self,
         image_id: usize,

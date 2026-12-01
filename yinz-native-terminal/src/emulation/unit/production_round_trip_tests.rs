@@ -548,7 +548,12 @@ mod scene {
                 GeometryRecord {
                     panes: vec![pane(0), pane(1)],
                 },
-                Vec::new(),
+                (0..2)
+                    .map(|index| yinz_terminal::output::NativePaneScroll {
+                        pane: PaneId::Terminal(TerminalId::new(index)),
+                        state: None,
+                    })
+                    .collect(),
             );
             for (rect, focused) in popups {
                 output.add_native_popup(CLIENT, *rect, *focused);

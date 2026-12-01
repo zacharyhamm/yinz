@@ -380,7 +380,7 @@ fn serialize_chunks_with_newlines(
 fn serialize_chunks(
     vte_output: &mut String,
     character_chunks: Vec<CharacterChunk>,
-    sixel_chunks: Option<&Vec<SixelImageChunk>>,
+    sixel_chunks: Option<&[PaneSixels]>,
     link_handler: Option<&Rc<RefCell<LinkHandler>>>,
     sixel_image_store: Option<&mut SixelImageStore>,
     styled_underlines: bool,
@@ -592,7 +592,7 @@ fn serialize_chunks(
     if let Some(sixel_image_store) = sixel_image_store
         && let Some(sixel_chunks) = sixel_chunks
     {
-        for sixel_chunk in sixel_chunks {
+        for sixel_chunk in sixel_chunks.iter().flat_map(|group| &group.chunks) {
             // Skip sixel chunks that are completely outside the size bounds
             if let Some(size) = max_size {
                 if sixel_chunk.cell_y >= size.rows {
@@ -1012,6 +1012,13 @@ fn cursor_is_cropped(cursor_coordinates: Option<(usize, usize)>, max_size: Size)
         .is_some_and(|(cursor_x, cursor_y)| cursor_y >= max_size.rows || cursor_x >= max_size.cols)
 }
 
+/// Sixel slices from one pane render, kept in paint order across panes.
+#[derive(Clone, Debug)]
+struct PaneSixels {
+    pane: PaneId,
+    chunks: Vec<SixelImageChunk>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Output {
     pre_vte_instructions: HashMap<ClientId, Vec<String>>,
@@ -1027,7 +1034,7 @@ pub struct Output {
     /// these: the images themselves stay in `client_kitty_chunks`.
     overlay_kitty_tags: HashMap<ClientId, Vec<OverlayKittyTag>>,
     native_scroll: HashMap<ClientId, Vec<NativePaneScroll>>,
-    sixel_chunks: HashMap<ClientId, Vec<SixelImageChunk>>,
+    sixel_chunks: HashMap<ClientId, Vec<PaneSixels>>,
     client_kitty_chunks: HashMap<ClientId, HashMap<PaneId, Vec<KittyImageChunk>>>,
     client_rendered_kitty_panes: HashMap<ClientId, HashSet<PaneId>>,
     client_updated_kitty_placements: HashMap<ClientId, HashSet<(PaneId, u64)>>,
@@ -1283,8 +1290,15 @@ impl Output {
 
         let clip = FloatingPanesStack::occluding([rect]);
         if let Some(cell_size) = *self.character_cell_size.borrow() {
-            if let Some(chunks) = self.sixel_chunks.get_mut(&client_id) {
-                *chunks = clip.visible_sixel_image_chunks(std::mem::take(chunks), None, &cell_size);
+            if let Some(groups) = self.sixel_chunks.get_mut(&client_id) {
+                groups.retain_mut(|group| {
+                    group.chunks = clip.visible_sixel_image_chunks(
+                        std::mem::take(&mut group.chunks),
+                        None,
+                        &cell_size,
+                    );
+                    !group.chunks.is_empty()
+                });
             }
             if let Some(panes) = self.client_kitty_chunks.get_mut(&client_id) {
                 for chunks in panes.values_mut() {
@@ -1402,50 +1416,49 @@ impl Output {
     pub fn add_sixel_image_chunks_to_client(
         &mut self,
         client_id: ClientId,
+        pane: PaneId,
         sixel_image_chunks: Vec<SixelImageChunk>,
         z_index: Option<usize>,
     ) {
-        if let Some(character_cell_size) = *self.character_cell_size.borrow() {
-            let mut sixel_chunks = if let Some(floating_panes_stack) = &self.floating_panes_stack {
-                floating_panes_stack.visible_sixel_image_chunks(
-                    sixel_image_chunks,
-                    z_index,
-                    &character_cell_size,
-                )
-            } else {
-                sixel_image_chunks
-            };
-            let entry = self.sixel_chunks.entry(client_id).or_default();
-            entry.append(&mut sixel_chunks);
-        }
+        self.add_sixel_image_chunks_to_multiple_clients(
+            pane,
+            sixel_image_chunks,
+            std::iter::once(client_id),
+            z_index,
+        );
     }
     pub fn add_sixel_image_chunks_to_multiple_clients(
         &mut self,
+        pane: PaneId,
         sixel_image_chunks: Vec<SixelImageChunk>,
         client_ids: impl Iterator<Item = ClientId>,
         z_index: Option<usize>,
     ) {
-        if let Some(character_cell_size) = *self.character_cell_size.borrow() {
-            let sixel_chunks = if let Some(floating_panes_stack) = &self.floating_panes_stack {
-                floating_panes_stack.visible_sixel_image_chunks(
-                    sixel_image_chunks,
-                    z_index,
-                    &character_cell_size,
-                )
+        let Some(cell_size) = *self.character_cell_size.borrow() else {
+            return;
+        };
+        let mut chunks = if let Some(stack) = &self.floating_panes_stack {
+            stack.visible_sixel_image_chunks(sixel_image_chunks, z_index, &cell_size)
+        } else {
+            sixel_image_chunks
+        };
+        if chunks.is_empty() {
+            return;
+        }
+        let mut clients = client_ids.peekable();
+        while let Some(client) = clients.next() {
+            let group = if clients.peek().is_some() {
+                chunks.clone()
             } else {
-                sixel_image_chunks
+                std::mem::take(&mut chunks)
             };
-            let mut sixel_chunks = sixel_chunks;
-            let mut client_ids = client_ids.peekable();
-            while let Some(client_id) = client_ids.next() {
-                let mut chunks = if client_ids.peek().is_some() {
-                    sixel_chunks.clone()
-                } else {
-                    std::mem::take(&mut sixel_chunks)
-                };
-                let entry = self.sixel_chunks.entry(client_id).or_default();
-                entry.append(&mut chunks);
-            }
+            self.sixel_chunks
+                .entry(client)
+                .or_default()
+                .push(PaneSixels {
+                    pane,
+                    chunks: group,
+                });
         }
     }
     /// Append an overlay image beneath this client's notifications. Reconcile all fragments of
@@ -1605,7 +1618,7 @@ impl Output {
 
             // append the actual vte
             let sixel_chunks_for_client = if client_host_is_sixel_capable {
-                self.sixel_chunks.get(&client_id)
+                self.sixel_chunks.get(&client_id).map(Vec::as_slice)
             } else {
                 None
             };
@@ -1675,7 +1688,7 @@ impl Output {
                 .copied()
                 .unwrap_or(false);
             let sixel_chunks_for_client = if client_host_is_sixel_capable {
-                self.sixel_chunks.get(&client_id)
+                self.sixel_chunks.get(&client_id).map(Vec::as_slice)
             } else {
                 None
             };

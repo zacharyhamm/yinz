@@ -1147,10 +1147,9 @@ fit the frame's media allowance; the rest become transfers. Viewers with
 neither shared nor chunked media receive inline bytes. The reader requires a generated image basename directly
 beneath its pinned directory. It opens without following symlinks and verifies
 ownership, private mode, regular-file type and exact RGBA length before copying.
-A failing live read fails the frame. A placement needs an owned image and a
-resolvable pane anchor. A palette image crossing pane boundaries uses a text
-meter. Image and placement identifiers are unsigned 64-bit values throughout the live
-scene. Row shifts apply to fully contained rectangles on incremental frames of
+A failing live read or a Kitty placement that references a missing image fails
+the frame. A palette image crossing pane boundaries uses a text meter. Image
+and placement identifiers are unsigned 64-bit values throughout the live scene. Row shifts apply to fully contained rectangles on incremental frames of
 the same grid size. A clear, full repaint or resize starts a new baseline.
 Media failure requires a new attachment and full repaint.
 
@@ -1189,12 +1188,15 @@ hidden.
 | `PANE_SELECTABLE`, `PANE_WANTS_MOUSE`, `PANE_PLUGIN_UI` | The pane accepts focus, its program has requested mouse reporting, or it is plugin chrome without text selection. |
 
 Popups never own images. A Kitty placement or Sixel anchor beneath a toast or
-the palette belongs to the pane under it. It is clipped to that pane and
-validated against it. Hiding images beneath overlays is the writer's job, not
-an ownership one; see [Graphics composition](#graphics-composition). Popups
-coming and going elsewhere leave a local
-selection mapped. A toast or menu painted over the selected text hides the
-highlight but keeps the copy. A sliding toast changes its rect every frame, so
+the palette belongs to the pane under it. If no pane's content contains the
+anchor, the viewer discards the Sixel chunk or removes the Kitty placement with
+that image and placement ID. Replacement geometry also discards existing
+placements and chunks whose anchors have lost their owner. The viewer applies
+and acknowledges the rest of an otherwise valid frame. The server handles
+occlusion beneath overlays. See [Graphics composition](#graphics-composition).
+
+Popups coming and going elsewhere leave a local selection mapped. A toast or
+menu painted over the selected text hides the highlight but keeps the copy. A sliding toast changes its rect every frame, so
 the viewer rebuilds its scene for the length of the animation.
 
 The frame header carries the cursor that client would see on an ANSI host. It
@@ -1213,8 +1215,8 @@ one offset.
 The tab follows the smallest attached client. A recipient is smaller than its
 tab only while a reflow is pending or refused, for example for a stack that
 cannot fit. Cells are then cropped to the recipient's grid and the cursor is
-hidden until it is back inside. Rects keep their tab extent, because image
-anchors are validated against them.
+hidden until it is back inside. Pane rectangles keep their tab extent and
+identify which pane owns each image anchor.
 
 A full repaint carries the complete cells, geometry and cursor. Full repaints
 follow a new attachment, a resize, a presentation change or a display clear.
@@ -1225,9 +1227,10 @@ Reattaching starts a fresh sequence.
 Kitty placements and Sixel slices follow the scene the client sees. When a pane
 moves or resizes, its images arrive at the new anchors and the old ones are
 taken down. A hidden pane's placements are retired and come back when it shows
-again. Its Sixel cells are painted over by whatever covers them. Anchors share
-the client's presentation offset. A recipient cropped during a reflow keeps
-its frames valid, and anchors past its grid are clipped or dropped.
+again. Its Sixel cells are painted over by whatever covers them. Before sending
+an image, the server crops it to the visible content of its source pane and
+omits fully clipped images. Anchors share the client's presentation offset.
+During reflow, the server clips images to the recipient's visible grid.
 
 Floating panes, overlay panes and translucent layers cut the images beneath
 them, as they do for ANSI hosts. Native frames also cut images under every

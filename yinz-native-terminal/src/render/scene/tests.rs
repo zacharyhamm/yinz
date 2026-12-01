@@ -1952,10 +1952,12 @@ fn render_negotiation_clips_live_kitty_and_sixel_on_layout_change() {
             assert_eq!(quad.image.width, 64);
         }
     }
-    let mut invalid = FrameBuilder::new(8, 4, 3);
-    invalid.push_geometry(&GeometryRecord::default());
-    assert!(state.apply_frame(&invalid.finish()).is_err());
-    assert_eq!(images_of(&state, metrics_of(8, 20)).len(), 2);
+    let mut closed = FrameBuilder::new(8, 4, 3);
+    closed.push_geometry(&GeometryRecord::default());
+    state.apply_frame(&closed.finish()).unwrap();
+    assert!(images_of(&state, metrics_of(8, 20)).is_empty());
+    assert_eq!(state.sixels().chunks().count(), 0);
+    assert_eq!(state.graphics().placements().count(), 0);
 }
 
 #[test]
@@ -1994,7 +1996,7 @@ fn render_negotiation_repeated_geometry_erases_sixel_pixels_in_place() {
 }
 
 #[test]
-fn render_negotiation_layout_delta_validates_surviving_sixels() {
+fn render_negotiation_layout_delta_prunes_sixels_only_after_the_frame_applies() {
     use yinz_types::{
         render_negotiation as caps,
         structured_render::{FrameBuilder, WireCell},
@@ -2011,21 +2013,28 @@ fn render_negotiation_layout_delta_validates_surviving_sixels() {
     let geometry = GeometryRecord {
         panes: vec![PaneRect { left: 1, ..pane }],
     };
-    for erased_cells in [1, 2] {
-        let mut delta = FrameBuilder::new(4, 2, 2);
+    let replacement = |cols| {
+        let mut delta = FrameBuilder::new(cols, 2, 2);
         delta.push_geometry(&geometry);
-        delta.push_row(0, 0, &vec![WireCell::BLANK; erased_cells]);
-        let result = state.apply_frame(&delta.finish());
-        if erased_cells == 1 {
-            assert!(result.is_err());
-            assert_eq!(state.geometry().panes[0].left, 0);
-            assert_eq!(state.sixels().chunks().next().unwrap().image.pixels[3], 255);
-        } else {
-            assert_eq!(result.unwrap().seq, 2);
-            assert_eq!(state.geometry(), &geometry);
-            assert!(state.sixels().chunks().next().is_none());
-        }
-    }
+        delta.push_row(0, 0, &[WireCell::BLANK]);
+        delta.extend_graphics(&[painter::sixel_chunk(1, 1, 8, 6, &sixel(8, 6))]);
+        delta.finish()
+    };
+    // A delta cannot resize the screen. Keep the previous layout and painted pixels.
+    let stamp = state.graphics_stamp();
+    assert!(state.apply_frame(&replacement(5)).is_err());
+    assert_eq!(state.graphics_stamp(), stamp);
+    assert_eq!(state.geometry().panes, [pane]);
+    assert_eq!(state.sixels().chunks().next().unwrap().image.pixels[3], 255);
+
+    assert_eq!(state.apply_frame(&replacement(4)).unwrap().seq, 2);
+    assert_eq!(state.geometry(), &geometry);
+    let chunks: Vec<_> = state
+        .sixels()
+        .chunks()
+        .map(|c| (c.cell_x, c.cell_y))
+        .collect();
+    assert_eq!(chunks, [(1, 1)]);
 }
 
 #[test]

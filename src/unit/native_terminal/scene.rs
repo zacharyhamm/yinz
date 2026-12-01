@@ -14,8 +14,7 @@ const FLOAT: &str = "scene-float";
 const TOAST: &str = "scene-toast";
 
 /// Every frame the capture wrote, applied to a viewer in live mode: frames must arrive in
-/// sequence, start with a full repaint, and carry only negotiated sections, and replacement
-/// geometry must leave every image an owning pane.
+/// sequence, start with a full repaint, and carry only negotiated sections.
 struct LiveRecording {
     state: Option<TerminalState>,
     frames: usize,

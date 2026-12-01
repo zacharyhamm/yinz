@@ -140,24 +140,28 @@ fn an_oversized_raster_attribute_is_refused() {
 #[test]
 fn a_repeat_past_the_dimension_limit_is_clamped_rather_than_allocated() {
     let image = decode(&sixel("#0;2;100;0;0!99999~")).unwrap();
-    assert_eq!(image.width as usize, MAX_DIMENSION);
+    assert_eq!(image.width as usize, MAX_SIXEL_DIMENSION);
     assert_eq!(image.height, 6);
 }
 
 #[test]
 fn bands_past_the_dimension_limit_paint_nothing() {
     let mut body = String::from("#0;2;100;0;0@");
-    body.push_str(&"-".repeat(MAX_DIMENSION / BAND + 4));
+    body.push_str(&"-".repeat(MAX_SIXEL_DIMENSION / BAND + 4));
     body.push_str("#0;2;100;0;0@");
     let image = decode(&sixel(&body)).unwrap();
-    assert!(image.height as usize <= MAX_DIMENSION, "{}", image.height);
+    assert!(
+        image.height as usize <= MAX_SIXEL_DIMENSION,
+        "{}",
+        image.height
+    );
 }
 
 #[test]
 fn an_undeclared_image_over_the_byte_budget_is_refused() {
-    let mut body = format!("#0;2;100;0;0!{}~", MAX_DIMENSION);
-    for _ in 0..MAX_IMAGE_BYTES / (MAX_DIMENSION * 4 * BAND) + 1 {
-        body.push_str(&format!("-!{}~", MAX_DIMENSION));
+    let mut body = format!("#0;2;100;0;0!{}~", MAX_SIXEL_DIMENSION);
+    for _ in 0..MAX_SIXEL_RGBA_BYTES / (MAX_SIXEL_DIMENSION * 4 * BAND) + 1 {
+        body.push_str(&format!("-!{}~", MAX_SIXEL_DIMENSION));
     }
     assert!(decode(&sixel(&body)).is_none());
 }

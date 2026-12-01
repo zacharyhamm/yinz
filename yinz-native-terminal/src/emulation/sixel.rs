@@ -2,15 +2,14 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use sixel_tokenizer::{ColorCoordinateSystem, Parser, SixelEvent};
+use yinz_types::structured_render::{MAX_SIXEL_DIMENSION, MAX_SIXEL_RGBA_BYTES};
 
 use crate::emulation::color;
 use crate::emulation::damage::Span;
 use crate::emulation::kitty::Image;
 
-const MAX_DIMENSION: usize = 10_000;
-const MAX_IMAGE_BYTES: usize = 104_857_600;
 const MAX_CHUNKS: usize = 256;
-const MAX_REPEAT: usize = MAX_DIMENSION;
+const MAX_REPEAT: usize = MAX_SIXEL_DIMENSION;
 const BAND: usize = 6;
 
 const DEFAULT_REGISTERS: [[usize; 3]; 16] = [
@@ -192,11 +191,26 @@ impl Sixels {
     }
 
     pub fn execute(&mut self, payload: &[u8], cursor: (usize, usize)) -> bool {
+        self.decode_chunk(payload, Some((cursor.1, cursor.0)))
+    }
+
+    /// Validate every raster, staging it for painting only when its anchor has an owner.
+    pub(super) fn decode_chunk(&mut self, payload: &[u8], anchor: Option<(usize, usize)>) -> bool {
         let Some(image) = decode(payload) else {
             return false;
         };
-        self.pending.push((cursor.1, cursor.0, image));
+        if let Some((x, y)) = anchor {
+            self.pending.push((x, y, image));
+        }
         true
+    }
+
+    pub(super) fn retain_chunks(&mut self, owned: impl Fn(usize, usize) -> bool) {
+        let before = self.chunks.len();
+        self.chunks.retain(|_, c| owned(c.cell_x, c.cell_y));
+        if self.chunks.len() != before {
+            self.stamp += 1;
+        }
     }
 
     pub fn cut_spans(&mut self, spans: &[Span]) {
@@ -343,11 +357,12 @@ impl Raster {
     }
 
     fn declare(&mut self, width: usize, height: usize) {
-        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        if width == 0 || height == 0 || width > MAX_SIXEL_DIMENSION || height > MAX_SIXEL_DIMENSION
+        {
             self.refuse(format!("a sixel image of {}x{} px", width, height));
             return;
         }
-        if width * height * 4 > MAX_IMAGE_BYTES {
+        if width * height * 4 > MAX_SIXEL_RGBA_BYTES {
             self.refuse(format!("a sixel image of {} bytes", width * height * 4));
             return;
         }
@@ -367,7 +382,7 @@ impl Raster {
         let bits = byte - 0x3f;
         let color = self.color();
         for _ in 0..count {
-            if self.x >= MAX_DIMENSION {
+            if self.x >= MAX_SIXEL_DIMENSION {
                 return;
             }
             for bit in 0..BAND {
@@ -389,7 +404,7 @@ impl Raster {
     }
 
     fn paint(&mut self, x: usize, y: usize, color: [u8; 4]) {
-        if x >= MAX_DIMENSION || y >= MAX_DIMENSION {
+        if x >= MAX_SIXEL_DIMENSION || y >= MAX_SIXEL_DIMENSION {
             return;
         }
         if let Some((width, height)) = self.declared
@@ -422,7 +437,7 @@ impl Raster {
         if width == 0 || height == 0 {
             return None;
         }
-        if width * height * 4 > MAX_IMAGE_BYTES {
+        if width * height * 4 > MAX_SIXEL_RGBA_BYTES {
             report!("refusing a sixel image of {} bytes", width * height * 4);
             return None;
         }

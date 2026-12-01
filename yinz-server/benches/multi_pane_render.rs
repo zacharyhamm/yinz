@@ -474,7 +474,12 @@ impl PaneFleet {
                 output
                     .add_character_chunks_to_client(CLIENT_ID, character_chunks, None)
                     .unwrap();
-                output.add_sixel_image_chunks_to_client(CLIENT_ID, sixel_image_chunks, None);
+                output.add_sixel_image_chunks_to_client(
+                    CLIENT_ID,
+                    pane.pid(),
+                    sixel_image_chunks,
+                    None,
+                );
                 output.add_kitty_image_chunks_to_client(
                     CLIENT_ID,
                     pane.pid(),

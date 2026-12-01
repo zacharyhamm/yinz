@@ -261,6 +261,13 @@ pub struct GraphicsStamp {
     kitty: u64,
 }
 
+fn has_image_owner(geometry: &GeometryRecord, x: usize, y: usize) -> bool {
+    u16::try_from(x)
+        .ok()
+        .zip(u16::try_from(y).ok())
+        .is_some_and(|(x, y)| geometry.image_owner_at(x, y).is_some())
+}
+
 impl TerminalState {
     pub fn new(rows: usize, cols: usize) -> Self {
         Self {
@@ -331,6 +338,7 @@ impl TerminalState {
         let view = structured_render::decode(frame).map_err(FrameError::Undecodable)?;
         let h = view.header();
         let records = view.graphics();
+        let geometry = view.geometry();
         let mut staged = None;
         if let Some((agreement, root)) = &self.live {
             let invalid = |reason: &str| FrameError::Protocol(h.seq, reason.to_owned());
@@ -366,7 +374,6 @@ impl TerminalState {
             {
                 return Err(invalid("invalid or unnegotiated row shift"));
             }
-            let geometry = view.geometry();
             // Scroll records carry no cells; the window's animation consumer reads them.
             if view.has_scroll_record() && features & caps::SCROLL == 0
                 || geometry.is_some() && features & caps::GEOMETRY == 0
@@ -378,16 +385,11 @@ impl TerminalState {
             {
                 return Err(invalid("unnegotiated structured section"));
             }
-            let replacement = geometry
-                .as_ref()
-                .filter(|g| !h.full_repaint() && !h.clear() && **g != self.geometry);
-            let validate_retained_sixels =
-                replacement.is_some() && self.sixels.chunks().next().is_some();
             // The server abandons every pending transfer on the frames that clear.
             if h.full_repaint() || h.clear() {
                 self.transfers.discard();
             }
-            if !records.is_empty() || validate_retained_sixels {
+            if !records.is_empty() {
                 let mut graphics = self.graphics.clone();
                 let mut sixels = self.sixels.clone();
                 if h.full_repaint() || h.clear() {
@@ -400,6 +402,7 @@ impl TerminalState {
                 } else {
                     &self.geometry
                 };
+                let geometry = geometry.as_ref().unwrap_or(previous_geometry);
                 // Assemblies stay out of the cloned staging. A failed live frame ends the
                 // stream, so a partial change to them is never observed.
                 let mut transfers = std::mem::take(&mut self.transfers);
@@ -409,41 +412,11 @@ impl TerminalState {
                     &mut sixels,
                     &mut transfers,
                     false,
-                    Some((
-                        agreement,
-                        root.as_deref(),
-                        geometry.as_ref().unwrap_or(previous_geometry),
-                    )),
+                    Some((agreement, root.as_deref(), geometry)),
                 );
                 self.transfers = transfers;
                 consumed.map_err(|reason| FrameError::Protocol(h.seq, reason))?;
-                // New Sixels paint over row damage. Validate the chunks left by both operations.
-                if sixels.chunks().next().is_some() {
-                    sixels.cut_spans(&ScreenBuffer::written_spans(&view, &shifts.entries));
-                }
-                sixels.commit();
                 staged = Some((graphics, sixels));
-            }
-            if let Some(geometry) = replacement {
-                let (graphics, sixels) = staged
-                    .as_ref()
-                    .map(|(g, s)| (g, s))
-                    .unwrap_or((&self.graphics, &self.sixels));
-                let mut anchors = graphics
-                    .placements()
-                    .map(|p| (p.cell_x, p.cell_y))
-                    .chain(sixels.chunks().map(|c| (c.cell_x, c.cell_y)));
-                if anchors.any(|(x, y)| {
-                    u16::try_from(x)
-                        .ok()
-                        .zip(u16::try_from(y).ok())
-                        .and_then(|(x, y)| geometry.image_owner_at(x, y))
-                        .is_none()
-                }) {
-                    return Err(invalid(
-                        "replacement geometry leaves an image without an owning pane",
-                    ));
-                }
             }
         }
         before(self, &view);
@@ -458,38 +431,41 @@ impl TerminalState {
             self.graphics.clear();
             self.sixels.clear();
         }
+        self.consume_sideband(view.sideband());
+        if let Some((graphics, sixels)) = staged {
+            self.graphics = graphics;
+            self.sixels = sixels;
+        } else if self.live.is_none() {
+            if view.header().full_repaint() || view.header().clear() {
+                self.transfers.discard();
+            }
+            let _ = Self::consume_graphics(
+                &records,
+                &mut self.graphics,
+                &mut self.sixels,
+                &mut self.transfers,
+                self.shared_media,
+                None,
+            );
+        }
         let mut everything = applied.cleared || applied.reshaped;
-        if let Some(geometry) = view
-            .geometry()
+        if let Some(geometry) = geometry
             .or_else(|| (self.live.is_some() && applied.cleared).then(GeometryRecord::default))
         {
             if geometry != self.geometry {
+                if self.live.is_some() && !applied.cleared {
+                    let owned = |x, y| has_image_owner(&geometry, x, y);
+                    self.graphics.retain_placements(owned);
+                    self.sixels.retain_chunks(owned);
+                }
                 everything = true;
                 self.geometry_stamp += 1;
             }
             self.geometry = geometry;
         }
-        self.consume_sideband(view.sideband());
-        if let Some((graphics, sixels)) = staged {
-            self.graphics = graphics;
-            self.sixels = sixels;
-        } else {
-            if self.live.is_none() {
-                if view.header().full_repaint() || view.header().clear() {
-                    self.transfers.discard();
-                }
-                let _ = Self::consume_graphics(
-                    &records,
-                    &mut self.graphics,
-                    &mut self.sixels,
-                    &mut self.transfers,
-                    self.shared_media,
-                    None,
-                );
-            }
-            self.sixels.cut_spans(&applied.written);
-            self.sixels.commit();
-        }
+        // Only surviving residents compete with incoming chunks for the chunk budget.
+        self.sixels.cut_spans(&applied.written);
+        self.sixels.commit();
         if self.live.is_some() {
             self.applied_seq = Some(applied.seq);
         }
@@ -541,8 +517,11 @@ impl TerminalState {
         shared_media: bool,
         live: Option<(&caps::Agreement, Option<&MediaRoot>, &GeometryRecord)>,
     ) -> Result<(), String> {
+        let owned = |x: u32, y: u32| {
+            live.is_none_or(|(_, _, geometry)| has_image_owner(geometry, x as usize, y as usize))
+        };
         for record in records {
-            if let Some((agreement, _, geometry)) = live {
+            if let Some((agreement, _, _)) = live {
                 let feature = match record {
                     GraphicsRecord::SixelChunk { .. } => caps::SIXEL,
                     GraphicsRecord::Clear => caps::KITTY | caps::SIXEL,
@@ -562,16 +541,6 @@ impl TerminalState {
                 );
                 if chunked && agreement.media & caps::CHUNKED == 0 {
                     return Err("chunked media was not agreed".into());
-                }
-                if let GraphicsRecord::Placement { cell_x, cell_y, .. }
-                | GraphicsRecord::SixelChunk { cell_x, cell_y, .. } = record
-                    && u16::try_from(*cell_x)
-                        .ok()
-                        .zip(u16::try_from(*cell_y).ok())
-                        .and_then(|(x, y)| geometry.image_owner_at(x, y))
-                        .is_none()
-                {
-                    return Err("image anchor has no owning pane".into());
                 }
             }
             match record {
@@ -682,6 +651,10 @@ impl TerminalState {
                             "missing image {image_id} for placement {placement_id}"
                         ));
                     }
+                    if !owned(*cell_x, *cell_y) {
+                        graphics.remove_placement(*image_id, *placement_id);
+                        continue;
+                    }
                     graphics.insert_placement(Placement {
                         image_id: *image_id,
                         placement_id: *placement_id,
@@ -707,9 +680,9 @@ impl TerminalState {
                     payload,
                     ..
                 } => {
-                    if !sixels.execute(payload, (*cell_y as usize, *cell_x as usize))
-                        && live.is_some()
-                    {
+                    let anchor =
+                        owned(*cell_x, *cell_y).then_some((*cell_x as usize, *cell_y as usize));
+                    if !sixels.decode_chunk(payload, anchor) && live.is_some() {
                         return Err("invalid Sixel raster".into());
                     }
                 },

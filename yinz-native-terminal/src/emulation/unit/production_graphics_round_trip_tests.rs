@@ -13,7 +13,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use yinz_runtime::native_media::{self, MediaBudget, MediaRoot, Probe};
 use yinz_terminal::output::{
-    CharacterChunk, FloatingPanesStack, HostKittyState, NativeRenderState, Output, Presentation,
+    CharacterChunk, FloatingPanesStack, HostKittyState, NativePaneScroll, NativeRenderState,
+    Output, Presentation,
 };
 use yinz_terminal::panes::kitty_graphics::{InterceptorResult, KittyApcInterceptor};
 use yinz_terminal::panes::sixel::SixelImageStore;
@@ -26,7 +27,8 @@ use yinz_types::internal_ids::TerminalId;
 use yinz_types::pane_size::{Dimension, PaneGeom, Size, SizeInPixels};
 use yinz_types::render_negotiation::{self as caps, Agreement, Offer};
 use yinz_types::structured_render::{
-    GeometryRecord, GraphicsMedium, GraphicsRecord, PaneRect, PANE_FLOATING, PANE_SELECTABLE,
+    GeometryRecord, GraphicsMedium, GraphicsRecord, PaneRect, PANE_FLOATING, PANE_FRAMED,
+    PANE_SELECTABLE,
 };
 use yinz_types::style::{Palette, Style};
 
@@ -147,6 +149,8 @@ type Placement = ((usize, usize), (u32, u32, u32, u32));
 struct Pane {
     id: PaneId,
     grid: Grid,
+    /// A layout can expose a smaller content area than the grid that produced the chunks.
+    geometry: Option<PaneRect>,
     rect: CellRect,
     shown: bool,
 }
@@ -356,6 +360,7 @@ impl Scene {
             scene.panes.push(Pane {
                 id: PaneId::Terminal(TerminalId::new(index as u32)),
                 grid,
+                geometry: None,
                 rect: rect(x, 0, half, TAB.rows),
                 shown: true,
             });
@@ -495,6 +500,7 @@ impl Scene {
                 .add_character_chunks_to_multiple_clients(chunks, clients.iter().copied(), None)
                 .unwrap();
             output.add_sixel_image_chunks_to_multiple_clients(
+                pane.id,
                 sixels,
                 clients.iter().copied(),
                 None,
@@ -533,17 +539,23 @@ impl Scene {
             .filter(|pane| pane.shown)
             .map(|pane| pane.id)
             .collect();
-        let mut geometry: Vec<PaneRect> = self
-            .panes
-            .iter()
-            .filter(|pane| pane.shown)
-            .map(|pane| pane_rect(pane.rect, PANE_SELECTABLE))
-            .collect();
-        geometry.extend(
-            self.floats
-                .iter()
-                .map(|float| pane_rect(float.rect, PANE_FLOATING | PANE_SELECTABLE)),
-        );
+        let tiled = self.panes.iter().filter(|pane| pane.shown).map(|pane| {
+            (
+                pane.id,
+                pane.geometry
+                    .unwrap_or_else(|| pane_rect(pane.rect, PANE_SELECTABLE)),
+            )
+        });
+        let floats = self.floats.iter().enumerate().map(|(index, float)| {
+            (
+                PaneId::Terminal(TerminalId::new((self.panes.len() + index) as u32)),
+                pane_rect(float.rect, PANE_FLOATING | PANE_SELECTABLE),
+            )
+        });
+        let (panes, scroll): (Vec<_>, Vec<_>) = tiled
+            .chain(floats)
+            .map(|(pane, rect)| (rect, NativePaneScroll { pane, state: None }))
+            .unzip();
         let mut sizes = HashMap::new();
         let mut presentations = HashMap::new();
         for viewer in &self.viewers {
@@ -553,9 +565,9 @@ impl Scene {
             output.set_native_geometry(
                 viewer.client,
                 GeometryRecord {
-                    panes: geometry.clone(),
+                    panes: panes.clone(),
                 },
-                Vec::new(),
+                scroll.clone(),
             );
             sizes.insert(
                 viewer.client,
@@ -570,12 +582,26 @@ impl Scene {
             let frame = frames
                 .remove(&viewer.client)
                 .expect("every viewer gets a frame");
-            self.records.insert(
-                viewer.client,
-                yinz_types::structured_render::decode(&frame)
-                    .expect("a decodable frame")
-                    .graphics(),
-            );
+            let view = yinz_types::structured_render::decode(&frame).unwrap();
+            let records = view.graphics();
+            let geometry = view.geometry().unwrap();
+            for record in &records {
+                if let GraphicsRecord::Placement { cell_x, cell_y, .. }
+                | GraphicsRecord::SixelChunk { cell_x, cell_y, .. } = record
+                {
+                    assert!(
+                        geometry
+                            .image_owner_at(
+                                (*cell_x).try_into().unwrap(),
+                                (*cell_y).try_into().unwrap()
+                            )
+                            .is_some(),
+                        "ownerless record at ({cell_x}, {cell_y}) in frame {}: {geometry:?}",
+                        view.header().seq
+                    );
+                }
+            }
+            self.records.insert(viewer.client, records);
             let applied = viewer.state.apply_frame(&frame).unwrap_or_else(|error| {
                 panic!("viewer {} rejected a frame: {error:?}", viewer.client)
             });
@@ -676,6 +702,165 @@ fn a_kitty_placement_and_a_sixel_follow_their_pane_when_it_moves_and_resizes() {
         quad.0 >= pane.0 && quad.2 <= pane.2,
         "{quad:?} within {pane:?}"
     );
+}
+
+#[test]
+fn framed_pane_clips_graphics_before_sending_placement_deltas() {
+    let mut scene = Scene::new();
+    scene.viewers[0].presentation = Some(Presentation {
+        terminal: Size { cols: 50, rows: 14 },
+        content: TAB,
+        background: PaletteColor::EightBit(0),
+    });
+    // The grid still produces chunks across the frame and into the neighboring pane.
+    scene.panes[0].geometry = Some(PaneRect {
+        cols: 16,
+        rows: 10,
+        left: 1,
+        top: 1,
+        right: 1,
+        bottom: 1,
+        flags: PANE_FRAMED | PANE_SELECTABLE,
+        ..Default::default()
+    });
+    scene.place(1, rect(16, 0, 24, 10));
+    scene.feed(
+        0,
+        &kitty_apc(
+            "a=T,f=24,s=60,v=40,i=1,p=1,C=1,X=3,Y=4,q=2",
+            &rgb(60, 40, 90),
+        ),
+    );
+    // Only the bottom-right green pixels fall inside the pane.
+    let bands = "#1!40~-".repeat(3) + &"#1!10~#2!30~-".repeat(3);
+    scene.feed(
+        0,
+        format!("\x1bP0;1q#1;2;100;0;0#2;2;0;100;0{bands}\x1b\\").as_bytes(),
+    );
+    scene.frame();
+    let viewer = scene.viewer();
+    let client = viewer.client;
+    assert_eq!(viewer.offset(), (5, 2));
+    assert_eq!(viewer.placements(), vec![((1, 1), (7, 16, 53, 24))]);
+    assert!(scene.records[&client].iter().any(|r| matches!(
+        r,
+        GraphicsRecord::SixelChunk {
+            cell_x: 6,
+            cell_y: 3,
+            pixel_width: 30,
+            pixel_height: 16,
+            ..
+        }
+    )));
+    let visible = viewer.sixel_canvas();
+    assert_eq!(visible.len(), 30 * 16);
+    assert!(visible.values().all(|pixel| *pixel == [0, 255, 0, 255]));
+    let first = *viewer.state.graphics().placements().next().unwrap();
+
+    scene.feed(0, &cup(2, 17));
+    scene.feed(0, &kitty_apc("a=p,i=1,p=1,C=1,q=2", &[]));
+    scene.feed(0, &sixel(20, 3, (0, 100, 0)));
+    scene.frame();
+    assert!(scene.viewer().placements().is_empty());
+    assert!(scene.records[&client].iter().any(|r| matches!(r,
+        GraphicsRecord::DeletePlacement { image_id, placement_id }
+        if (*image_id, *placement_id) == (first.image_id, first.placement_id)
+    )));
+    assert!(!scene.records[&client].iter().any(|r| matches!(
+        r,
+        GraphicsRecord::Placement { .. } | GraphicsRecord::SixelChunk { cell_x: 22, .. }
+    )));
+
+    scene.feed(0, &cup(8, 12));
+    scene.feed(0, &kitty_apc("a=p,i=1,p=1,C=1,q=2", &[]));
+    scene.frame();
+    assert_eq!(scene.viewer().placements(), vec![((12, 8), (0, 0, 30, 20))]);
+    assert!(!scene.records[&client]
+        .iter()
+        .any(|r| matches!(r, GraphicsRecord::Residency { .. })));
+    // Geometry changes again while the grid is clean. Re-cut the retained raster so the
+    // wire placement disappears and returns at its previous source crop.
+    let framed = scene.panes[0].geometry.unwrap();
+    scene.panes[0].geometry = Some(PaneRect { rows: 8, ..framed });
+    scene.frame();
+    assert!(scene.viewer().placements().is_empty());
+    assert!(scene.records[&client]
+        .iter()
+        .any(|r| matches!(r, GraphicsRecord::DeletePlacement { .. })));
+    scene.panes[0].geometry = Some(framed);
+    scene.frame();
+    assert_eq!(scene.viewer().placements(), vec![((12, 8), (0, 0, 30, 20))]);
+}
+
+#[test]
+fn a_wide_sixel_is_cropped_to_the_readers_dimension_limit() {
+    let mut scene = Scene::new();
+    scene.viewers[0].size.cols = 1001;
+    scene.panes[1].shown = false;
+    scene.place(0, rect(0, 0, 1001, TAB.rows));
+    scene.feed(0, &sixel(10_001, 1, (100, 0, 0)));
+    scene.frame();
+
+    let viewer = scene.viewer();
+    let chunks: Vec<_> = viewer.state.sixels().chunks().collect();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!((chunks[0].width, chunks[0].height), (10_000, 6));
+    assert!(scene.records[&viewer.client].iter().any(|record| matches!(
+        record,
+        GraphicsRecord::SixelChunk {
+            pixel_width: 10_000,
+            pixel_height: 6,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_partially_covered_opaque_sixel_paints_only_its_source_pixels() {
+    let mut scene = Scene::new();
+    scene.feed(0, b"\x1bP0;0q#1;2;100;0;0#1!13~\x1b\\");
+    // Cover the second 10x20 cell. The first cell contains only six rows of pixels.
+    scene.floats.push(Float {
+        rect: rect(1, 0, 1, 1),
+        opacity: 100,
+    });
+    scene.frame();
+
+    let viewer = scene.viewer();
+    assert!(scene.records[&viewer.client].iter().any(|record| matches!(
+        record,
+        GraphicsRecord::SixelChunk {
+            cell_x: 0,
+            cell_y: 0,
+            pixel_width: 10,
+            pixel_height: 6,
+            payload,
+            ..
+        } if std::str::from_utf8(payload).unwrap().contains("q\"1;1;10;6#")
+    )));
+    let quads = viewer.sixel_quads();
+    assert_eq!(quads.len(), 1);
+    assert_eq!((quads[0].image.width, quads[0].image.height), (10, 6));
+    assert_eq!(quad_pixels(&quads[0]), (0, 0, 10, 6));
+    let canvas = viewer.sixel_canvas();
+    assert_eq!(canvas.len(), 10 * 6);
+    assert!(canvas.values().all(|pixel| *pixel == [255, 0, 0, 255]));
+}
+
+#[test]
+fn a_sixel_with_only_transparent_pixels_inside_the_pane_remains_decodable() {
+    let mut scene = Scene::new();
+    scene.panes[0].geometry = Some(PaneRect {
+        left: 1,
+        flags: PANE_FRAMED,
+        ..pane_rect(scene.panes[0].rect, PANE_SELECTABLE)
+    });
+    // No raster attributes. The opaque first ten pixels lie under the frame.
+    scene.feed(0, b"\x1bP0;1q#1;2;100;0;0#1!10~!10?\x1b\\");
+    scene.frame();
+    let chunk = scene.viewer().state.sixels().chunks().next().unwrap();
+    assert_eq!((chunk.width, chunk.height), (10, 6));
+    assert!(scene.viewer().sixel_canvas().is_empty());
 }
 
 #[test]

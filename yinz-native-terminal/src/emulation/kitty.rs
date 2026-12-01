@@ -422,6 +422,14 @@ impl Graphics {
             .insert((placement.image_id, placement.placement_id), placement);
     }
 
+    pub(super) fn retain_placements(&mut self, owned: impl Fn(usize, usize) -> bool) {
+        let before = self.placements.len();
+        self.placements.retain(|_, p| owned(p.cell_x, p.cell_y));
+        if self.placements.len() != before {
+            self.stamp += 1;
+        }
+    }
+
     pub fn remove_image(&mut self, id: u64) {
         self.stamp += 1;
         self.images.remove(&id);

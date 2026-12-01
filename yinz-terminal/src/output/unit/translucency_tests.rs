@@ -524,8 +524,10 @@ fn screen_overlay_clips_both_graphics_protocols_and_composes_over_a_translucent_
         .add_character_chunks_to_client(client, vec![chunk("     ", 0)], Some(1))
         .unwrap();
     output.finish_translucent_composition();
+    let pane = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1));
     output.add_sixel_image_chunks_to_client(
         client,
+        pane,
         vec![SixelImageChunk {
             cell_x: 0,
             cell_y: 0,
@@ -537,7 +539,6 @@ fn screen_overlay_clips_both_graphics_protocols_and_composes_over_a_translucent_
         }],
         None,
     );
-    let pane = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(1));
     output.add_kitty_image_chunks_to_client(
         client,
         pane,
@@ -591,6 +592,7 @@ fn screen_overlay_clips_both_graphics_protocols_and_composes_over_a_translucent_
     // The Sixel clipper also retains empty top/bottom crops; they paint no pixels.
     let visible_sixel: Vec<_> = output.sixel_chunks[&client]
         .iter()
+        .flat_map(|group| &group.chunks)
         .filter(|chunk| chunk.sixel_image_pixel_width > 0 && chunk.sixel_image_pixel_height > 0)
         .collect();
     for chunk in &visible_sixel {

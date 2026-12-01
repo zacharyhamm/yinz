@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn native_sixel_crop_trims_height_to_fit_the_rgba_budget() {
+    let image = SizeInPixels {
+        width: 9_000,
+        height: 4_000,
+    };
+    let chunk = SixelImageChunk {
+        sixel_image_pixel_x: 808,
+        sixel_image_pixel_width: 9_000,
+        sixel_image_pixel_height: 4_000,
+        ..Default::default()
+    };
+    // 8192 pixels per row leaves exactly 3200 rows in 100 MiB.
+    assert_eq!(
+        sixel_crop_size(&chunk, image),
+        Some(SizeInPixels {
+            width: 8192,
+            height: 3200
+        })
+    );
+}
+
+#[test]
 fn native_disabled_styled_underlines_keep_default_color() {
     let mut palette = [None; 256];
     palette[1] = Some(AnsiCode::RgbCode((10, 20, 30)));
@@ -262,8 +284,13 @@ mod budget {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = MediaRoot::open(dir.path()).unwrap();
+            let output = Output::default();
+            *output.character_cell_size.borrow_mut() = Some(SizeInPixels {
+                width: 10,
+                height: 20,
+            });
             Self {
-                output: Output::default(),
+                output,
                 states: HashMap::new(),
                 _dir: dir,
                 root,
@@ -345,13 +372,21 @@ mod budget {
                 self.output.set_native_geometry(
                     id,
                     GeometryRecord {
-                        panes: vec![PaneRect {
-                            cols: 80,
-                            rows: 24,
-                            ..Default::default()
-                        }],
+                        panes: (0..3)
+                            .map(|index| PaneRect {
+                                y: index * 8,
+                                cols: 120,
+                                rows: 8,
+                                ..Default::default()
+                            })
+                            .collect(),
                     },
-                    Vec::new(),
+                    (1..=3)
+                        .map(|id| NativePaneScroll {
+                            pane: pane(id),
+                            state: None,
+                        })
+                        .collect(),
                 );
                 for &(pane_id, placements) in panes {
                     self.output.add_kitty_image_chunks_to_client(
@@ -359,7 +394,10 @@ mod budget {
                         pane_id,
                         placements
                             .iter()
-                            .map(|&(image, uid, side)| chunk(image, uid, side))
+                            .map(|&(image, uid, side)| KittyImageChunk {
+                                cell_y: 1 + (pane_id.legacy_parts().0 as usize - 1) * 8,
+                                ..chunk(image, uid, side)
+                            })
                             .collect(),
                         None,
                     );

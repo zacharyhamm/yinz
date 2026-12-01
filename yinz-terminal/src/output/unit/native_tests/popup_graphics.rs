@@ -235,6 +235,9 @@ impl Scene {
             Rc::new(RefCell::new(LinkHandler::new())),
             None,
         );
+        for client in [A, B] {
+            set_image_pane(&mut output, client, pane(), 40, 12);
+        }
         output
     }
 
@@ -280,6 +283,7 @@ impl Scene {
             .unwrap();
         if pass.render {
             output.add_sixel_image_chunks_to_multiple_clients(
+                pane(),
                 vec![self.sixel_chunk()],
                 [A, B].into_iter(),
                 None,
@@ -646,6 +650,7 @@ fn native_graphics_popup_ansi_output_is_byte_identical() {
             )
             .unwrap();
         output.add_sixel_image_chunks_to_multiple_clients(
+            pane(),
             vec![scene.sixel_chunk()],
             clients.iter().copied(),
             None,
@@ -657,6 +662,7 @@ fn native_graphics_popup_ansi_output_is_byte_identical() {
             None,
         );
         for client in &clients {
+            set_image_pane(&mut output, *client, pane(), 40, 12);
             output.add_native_popup(*client, rect(0, 0, 20, 8), true);
             output.add_overlay_kitty_image(*client, pane(), quota_chunk(quota), SMALL_CELL);
             output.add_native_popup(*client, rect(3, 1, 6, 2), false);
@@ -793,7 +799,7 @@ fn native_graphics_a_repainted_attachment_gets_each_image_once() {
         )
         .unwrap();
     for _ in 0..2 {
-        output.add_sixel_image_chunks_to_client(A, vec![scene.sixel_chunk()], None);
+        output.add_sixel_image_chunks_to_client(A, pane(), vec![scene.sixel_chunk()], None);
         output.add_kitty_image_chunks_to_client(A, pane(), vec![scene.kitty_chunk()], None);
     }
     output.mark_host_display_cleared_for_client(A);
