@@ -1,6 +1,6 @@
 // Agents pages: one session-scoped tab group at a time.
 import { describeError, freshnessText } from '../api.js';
-import { html, useState, useEffect, useLayoutEffect, useRef, usePoller, useNow, ServerHtml, RowBadges, stateLabel, QuickKeys, Banner, responseText, cx } from './ui.js';
+import { html, useState, useEffect, useLayoutEffect, useRef, useNow, ServerHtml, RowBadges, stateLabel, QuickKeys, Banner, responseText, cx } from './ui.js';
 import { Sheet, ConfirmSheet } from './sheets.js';
 import { cardDetail, controlTarget, detailHash, groupHash, isScopedPeer, validGroupId } from '../app-route.js';
 import { StartSheet, LaunchWait } from './manage.js';
@@ -15,7 +15,7 @@ function normalizeLabel(name) {
   return name.trim().replace(/\s+/g, ' ');
 }
 
-function groupAgents(agents) {
+export function groupAgents(agents) {
   const groups = new Map();
   for (const row of agents) {
     const session = nonblank(row.tab_group_session) ? row.tab_group_session
@@ -102,10 +102,19 @@ function revealOffset(control, header) {
   return rect.bottom > bottom + 1 ? rect.bottom - bottom : 0;
 }
 
+// The desktop list owns its scrollport. On phones the document scrolls.
+export function listScrollPort() {
+  return document.querySelector('.split-view > .list-page') ?? document.scrollingElement;
+}
+
+function revealControl(control, header) {
+  const offset = revealOffset(control, header);
+  if (offset) listScrollPort().scrollBy({ top: offset, behavior: 'instant' });
+}
+
 function focusAndReveal(control, header) {
   control.focus({ preventScroll: true });
-  const offset = revealOffset(control, header);
-  if (offset) window.scrollBy({ top: offset, behavior: 'instant' });
+  revealControl(control, header);
 }
 
 function captureCardFocus(main, header) {
@@ -142,8 +151,7 @@ function restoreCardFocus(main, header, focus) {
   }
   if (document.activeElement !== control) control.focus({ preventScroll: true });
   if (focus.wasVisible && document.activeElement === control) {
-    const offset = revealOffset(control, header);
-    if (offset) window.scrollBy({ top: offset, behavior: 'instant' });
+    revealControl(control, header);
   }
 }
 
@@ -158,26 +166,31 @@ function hiddenGroupLinkOffset(link, body) {
   return 0;
 }
 
-function AgentCard({ row, session, href, identity, env, onKeys, onNext, busy }) {
+function AgentCard({ row, session, href, identity, current, env, onKeys, onNext, busy, reopenRejected }) {
   const waiting = row.state === 'waiting';
+  const onOpen = reopenRejected && ((event) => {
+    if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) reopenRejected();
+  });
   const content = html`<${ServerHtml} html=${row.html} class="card-html" />
     <${RowBadges} row=${row} peerSession=${session ?? 'unavailable'} />
     ${!href ? html`<span class="hint">${nonblank(row.prompt_unavailable) ? row.prompt_unavailable
       : 'Live controls are unavailable. Refresh Agents to try again.'}</span>` : null}`;
   return html`<li class=${cx('agent-card', `card-${row.state || 'unknown'}`, row.wait_needs_a_person && 'card-needs-person')} data-agent-id=${row.id} data-agent-ref=${identity}>
-    ${href ? html`<a class="card-main agent-open-area" href=${href} aria-label=${`Open ${row.title || row.id}, ${stateLabel(row.state)}`}>${content}</a>`
+    ${href ? html`<a class="card-main agent-open-area" href=${href} onClick=${onOpen} aria-current=${current ? 'page' : null} aria-label=${`Open ${row.title || row.id}, ${stateLabel(row.state)}`}>${content}</a>`
       : html`<div class="card-main">${content}</div>`}
     ${onNext ? html`<button type="button" class="link-button card-waiting-next"
       onClick=${onNext}>Next waiting agent</button>` : null}
     ${waiting ? html`<div class="card-actions">
       <${QuickKeys} keys=${cardKeys(env.config)} disabled=${busy || !identity} label=${`Quick keys for ${row.title || 'agent'}`}
         onKey=${(k) => onKeys(row, k)} />
-      ${href ? html`<a class="button agent-open" href=${href}>Open</a>` : null}
+      ${href ? html`<a class="button agent-open" href=${href} onClick=${onOpen}>Open</a>` : null}
     </div>` : null}
   </li>`;
 }
 
-export function ListView({ env, groupKey, navigation, entry }) {
+export function ListView({ env, state, refresh, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, reopenRejected }) {
+  const { groupKey, navigation } = route;
+  const detail = route.view === 'detail' ? route : null;
   const now = useNow(1000);
   const [siri, setSiri] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -187,25 +200,10 @@ export function ListView({ env, groupKey, navigation, entry }) {
   const [launcher, setLauncher] = useState(null);
   const launch = launcher?.entry === entry ? launcher?.launch : null;
   useLayoutEffect(() => setLauncher(null), [entry]);
-  const [waitingForLaunch, setWaitingForLaunch] = useState(false);
-  const [state, refresh] = usePoller({
-    key: 'agents',
-    intervalMs: waitingForLaunch ? Math.min(1000, env.config.poll.list_ms) : env.config.poll.list_ms,
-    env,
-    run: async ({ signal }) => {
-      const r = await env.api.get('/api/agents', { signal });
-      return r.ok && (!r.data || !Array.isArray(r.data.agents)) ? { ok: false, kind: 'malformed' } : r;
-    },
-  });
-  const data = state && state.data;
+  const data = state?.data;
   const hasData = !!data;
-  const agents = data ? data.agents.filter((a) => a && typeof a.id === 'string') : [];
   const waiting = data && data.counts && Number.isInteger(data.counts.waiting) ? data.counts.waiting : agents.filter((a) => a.state === 'waiting').length;
-  const groups = groupAgents(agents);
   const markers = sessionMarkers(groups);
-  const selected = groupKey === undefined
-    ? groups.find((group) => group.session === data?.session && group.id === 0) ?? groups[0]
-    : groups.find((group) => group.key === groupKey);
   const pageKey = groupKey ?? selected?.key;
   const cards = new Map();
   const bindings = new Map();
@@ -270,8 +268,8 @@ export function ListView({ env, groupKey, navigation, entry }) {
   const pickerLinkWasVisible = focusedGroup && hiddenGroupLinkOffset(focusedGroup, pickerBody) === 0;
 
   useLayoutEffect(() => {
-    if (groupKey === undefined && pageKey !== undefined) env.replaceHash(groupHash(pageKey));
-  }, [groupKey, pageKey]);
+    if (!detail && groupKey === undefined && pageKey !== undefined) env.replaceHash(groupHash(pageKey));
+  }, [detail, groupKey, pageKey]);
 
   useLayoutEffect(() => {
     previousData.current = data;
@@ -301,7 +299,7 @@ export function ListView({ env, groupKey, navigation, entry }) {
     handledNavigation.current = navigation;
     const jump = pendingJump.current;
     pendingJump.current = null;
-    if (pushed || scrollTop !== undefined) window.scrollTo({ top: pushed ? 0 : scrollTop, behavior: 'instant' });
+    if (pushed || scrollTop !== undefined) listScrollPort().scrollTo({ top: pushed ? 0 : scrollTop, behavior: 'instant' });
     if (pageKey === previous || picker || menu || confirmAll) return;
     if (pushed && jump?.key === pageKey) {
       const matching = pageWaiting.filter((agent) => agent.identity === jump.identity);
@@ -312,9 +310,16 @@ export function ListView({ env, groupKey, navigation, entry }) {
     main.current.focus({ preventScroll: true });
   }, [pageKey, groupKey, navigation, hasData]);
 
+  // Direct links can open a card farther down the list. Changing tabs or polling
+  // the same selection leaves the reader's list position alone.
+  useLayoutEffect(() => {
+    const link = detail && main.current.querySelector('.agent-open-area[aria-current="page"]');
+    if (link) revealControl(link, header.current);
+  }, [detail?.id, detail?.bind, !!currentRow, pageKey]);
+
   useEffect(() => {
-    document.title = waiting > 0 ? `(${waiting}) ${env.config.title}` : env.config.title;
-  }, [waiting]);
+    if (!detail) document.title = waiting > 0 ? `(${waiting}) ${env.config.title}` : env.config.title;
+  }, [waiting, !!detail]);
 
   async function sendKey(row, key) {
     const { target, binding: identity } = cards.get(row);
@@ -374,7 +379,8 @@ export function ListView({ env, groupKey, navigation, entry }) {
           const occurrence = occurrences.get(cardKey) || 0;
           occurrences.set(cardKey, occurrence + 1);
           return html`<${AgentCard} key=${JSON.stringify([cardKey, occurrence])} row=${row} session=${session} href=${href}
-            identity=${identity} env=${env} onKeys=${sendKey} busy=${!!busyKeys[identity]}
+            identity=${identity} current=${row === currentRow} env=${env} onKeys=${sendKey} busy=${!!busyKeys[identity]}
+            reopenRejected=${row === currentRow ? reopenRejected : null}
             onNext=${href && row.state === 'waiting' && waitingAgents.length > 1 ? () => nextWaiting(row) : null} />`;
         })}
       </ul>
@@ -405,8 +411,8 @@ export function ListView({ env, groupKey, navigation, entry }) {
       </div>
     </header>
     ${env.notice ? html`<${Banner} id="banner-notice" tone="info" actions=${html`<button type="button" class="link-button" onClick=${env.clearNotice}>Dismiss</button>`}>${env.notice}<//>` : null}
-    <main class=${cx('list-main', state && ['offline', 'retrying', 'error'].includes(state.status) && 'is-stale')} id="main" tabindex="-1" ref=${main}>
-      ${state && state.error && ['offline', 'retrying', 'error'].includes(state.status) ? html`<${Banner} id="banner-offline" tone="warn">${freshnessText(state, now)}<//>` : null}
+    <main class=${cx('list-main', state && ['offline', 'retrying', 'error'].includes(state.status) && 'is-stale')} id="main" aria-label="Agent list" tabindex="-1" ref=${main}>
+      ${state && state.error && ['offline', 'retrying', 'error'].includes(state.status) ? html`<${Banner} id="list-offline" tone="warn">${freshnessText(state, now)}<//>` : null}
       ${!data && (!state || state.loading) ? html`<p class="empty">Loading agents…</p>` : null}
       ${data && !selected ? html`<p class="empty" id="list-empty">${groupKey === undefined ? 'No agents are running.' : 'No agents in this group.'}</p>` : null}
       ${launch ? html`<${LaunchWait} env=${env} launched=${launch} data=${data} bannerRef=${launchBanner}

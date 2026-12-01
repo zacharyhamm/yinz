@@ -525,7 +525,23 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 #login-status.status-error { color: var(--danger); }
 #login-status.status-ok { color: var(--ok); }
 
+.split-view {
+  display: grid; grid-template-columns: clamp(300px, 33.333%, 420px) minmax(0, 1fr);
+  height: 100vh; height: 100dvh;
+}
+.split-view > .list-page {
+  min-height: 0; overflow: auto; overscroll-behavior: contain; border-right: 1px solid var(--border);
+}
+.split-view > .detail-page { min-width: 0; overflow-y: auto; }
+
 @media (min-width: 720px) {
+  .split-view #list-header { padding-right: 8px; }
+  .split-view #list-header .header-row { flex-wrap: wrap; gap: 1px; }
+  .split-view #list-next-waiting { min-width: var(--tap); }
+  .split-view #list-header .header-title { min-width: max-content; }
+  .agent-card:has(.agent-open-area[aria-current="page"]) {
+    outline: 2px solid var(--accent); outline-offset: -2px; background: var(--surface-2);
+  }
   .sheet { margin-bottom: 5vh; }
   .sheet-layer { align-items: center; }
   .event { max-width: 80%; }

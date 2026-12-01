@@ -228,7 +228,7 @@ export function agentLocation(live) {
   return [live.session, live.location?.group && named(live.location.group), live.location?.tab && named(live.location.tab), live.pane_id].filter(Boolean).join(' · ');
 }
 
-export function MoveSheet({ env, agent, live, onClose, onMoved }) {
+export function MoveSheet({ env, agent, live, onClose, onMove }) {
   const [inventory, retry] = useChoices(agent.id, (signal) =>
     env.api.post('/api/agent/destinations', { agent }, { signal }), validDestinations);
   const [groupId, setGroup] = useState('');
@@ -245,6 +245,7 @@ export function MoveSheet({ env, agent, live, onClose, onMoved }) {
     const destination = newGroup ? { type: 'new_group', name: groupName.trim(), tab_name: tabName.trim() }
       : newTab ? { type: 'new_tab', group: group.id, name: tabName.trim() }
       : { type: 'tab', group: group.id, tab: tab.id, incarnation: tab.incarnation };
+    const onMoved = onMove();
     const r = await env.api.post('/api/agent/move', { agent, destination });
     if (r.ok && r.data?.ok !== true) return { kind: 'malformed' };
     if (r.ok) onMoved();

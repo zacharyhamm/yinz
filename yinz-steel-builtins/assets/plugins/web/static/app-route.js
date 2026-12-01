@@ -55,6 +55,17 @@ export function detailListRow(rows, id, servingSession) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+// Stored links can come from an unbound peer card or from live run lineage.
+// The run disambiguates cards whose public agent IDs collide across sessions.
+export function detailCardRow(rows, route, servingSession) {
+  if (route.bind) return detailListRow(rows, route.id, servingSession);
+  if (!route.run) return null;
+  const candidates = rows.filter((row) => cardDetail(row, servingSession)?.id === route.id);
+  if (candidates.length === 1 && cardDetail(candidates[0], servingSession).bind) return candidates[0];
+  const matches = candidates.filter((row) => row.run === route.run);
+  return matches.length === 1 ? matches[0] : null;
+}
+
 export function validGroupId(id) {
   return Number.isInteger(id) && id >= 0 && id <= 0xffffffff;
 }

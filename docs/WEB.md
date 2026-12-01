@@ -324,6 +324,11 @@ plugin configuration or secrets.
   desktop-focused agent and remote hosts. Waiting cards have quick keys and an
   **Open** button. The header has icons for **Switch group** and **Refresh**. The menu has **Log out** and **Log out everywhere**, which
   asks for confirmation.
+- At 720 CSS pixels and wider, the current group stays on the left while
+  **Timeline**, **Term**, and **Details** open on the right. A group initially
+  shows the first card with an Open link. The panes scroll independently.
+  Opening a card or choosing a tab gives that detail its own URL. On a narrower
+  screen, a group URL shows the list and a detail URL shows the selected tab.
 - The **+** button in the Agents header opens **Start agent**, even when the list is empty. Choose a provider,
   a registered project, and a checkout by branch and path. A detached checkout
   appears as **Detached HEAD**. **Create new worktree** asks for a branch and

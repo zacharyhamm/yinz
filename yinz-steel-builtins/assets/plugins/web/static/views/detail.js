@@ -233,7 +233,11 @@ function chooseTab(route, live) {
   return live && live.state === 'waiting' ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route }) {
+export function DetailView({ env, route, implicit, peerRejected, rejectPeer, list, refreshAgents, agentsRequestId }) {
+  const pane = useRef(null);
+  useLayoutEffect(() => {
+    if (!implicit && document.activeElement?.closest('.agent-card')) pane.current.focus({ preventScroll: true });
+  }, [implicit]);
   const scoped = isPeerDetail(route.id);
   const recoverScoped = route.bind && isScopedPeer(route.id);
   const identity = route.bind ? `a:${route.id}:${route.run ? 'run' : 'none'}` : `r:${route.run}`;
@@ -246,9 +250,12 @@ export function DetailView({ env, route }) {
   const visit = useMemo(() => new AbortController(), [store]);
   const [version, setVersion] = useState(0);
   const bump = () => setVersion((v) => v + 1);
-  const [tab, setTabState] = useState(route.tab);
+  const [defaultTab, setDefaultTab] = useState(null);
+  const tab = route.tab || defaultTab;
+  // A tail request can finish after the user has chosen another tab.
+  const currentPage = useRef(null);
+  currentPage.current = { tab, implicit };
   const [sheet, setSheet] = useState(null);
-  const [peerRejected, setPeerRejected] = useState(false);
   const [informationOpen, setInformationOpen] = useState(false);
   const beforeResize = useRef(null);
   const [retargetNotice, setRetargetNotice] = useState(false);
@@ -324,25 +331,20 @@ export function DetailView({ env, route }) {
     },
   });
 
-  // Agent without a recorded run yet: find its live row in the list.
-  const [list, refreshList] = usePoller({
-    key: `list-for:${route.id}`,
-    enabled: !route.run && route.bind,
-    intervalMs: env.config.poll.list_ms,
-    env,
-    run: async ({ signal }) => {
-      const r = await env.api.get('/api/agents', { signal });
-      const row = r.ok && !env.api.stale(r) && Array.isArray(r.data?.agents)
-        ? detailListRow(r.data.agents, route.id, r.data.session) : null;
-      finishStatusPoll(signal, r, row);
-      return r;
-    },
-  });
-  const listRows = !route.run && list?.data?.agents;
+  const usesList = !route.run && route.bind;
+  // A scoped peer visit must verify its identity with a read started on this visit.
+  const verifyAfter = useMemo(() => Math.max(agentsRequestId(), list?.dataRequestId ?? 0), [visit]);
+  useEffect(() => {
+    if (usesList && recoverScoped && !peerRejected && agentsRequestId() <= verifyAfter) {
+      refreshAgents({ afterInflight: true });
+    }
+  }, [usesList, recoverScoped, visit]);
+  const listVerified = usesList && (!recoverScoped || list?.dataRequestId > verifyAfter);
+  const listRows = listVerified ? list?.data?.agents : null;
   const listRow = Array.isArray(listRows) ? detailListRow(listRows, route.id, list.data.session) : null;
   useEffect(() => {
-    if (listRow && listRow.run) env.replaceHash(detailHash({ id: route.id, run: listRow.run, tab: tab || undefined }));
-  }, [listRow && listRow.run]);
+    if (!implicit && listRow?.run) env.replaceHash(detailHash({ id: route.id, run: listRow.run, tab: tab || undefined }));
+  }, [implicit, listRow?.run]);
 
   const meta = store ? store.meta : { live: listRow, agent_gone: Array.isArray(listRows) && !listRow };
   const live = route.bind ? meta.live : null;
@@ -351,14 +353,14 @@ export function DetailView({ env, route }) {
   const currentRef = candidate?.id === route.id ? candidate : null;
   const actions = route.bind && !!currentRef && !meta.agent_gone && !peerRejected;
   const manage = actions && !scoped && live.current_session === true;
-  const unavailable = meta.agent_gone || peerRejected || ((store?.confirmed || list?.data) && !currentRef);
-  const lookup = store ? tail : list;
+  const unavailable = meta.agent_gone || peerRejected || ((store?.confirmed || listRows) && !currentRef);
+  const lookup = store ? tail : usesList ? list : null;
   const stale = lookup && ['offline', 'retrying', 'error'].includes(lookup.status);
   const scopedRecovery = recoverScoped && (unavailable || (!currentRef && stale));
-  const refreshTarget = store ? refreshTail : refreshList;
+  const refreshTarget = store ? refreshTail : refreshAgents;
 
   function onTargetGone() {
-    if (scoped) setPeerRejected(true);
+    if (scoped) rejectPeer();
     refreshTarget();
   }
 
@@ -385,7 +387,7 @@ export function DetailView({ env, route }) {
           lastHookAtMs: row.last_hook_at_ms,
           expiresAt: Date.now() + PEER_HANDOFF_MS,
         } : null;
-        setAwaitingStatus({ scope, peerActivity });
+        setAwaitingStatus({ scope, peerActivity, afterAgentsRequest: agentsRequestId() });
       }
     });
   }, [env.submissions, scope]);
@@ -400,6 +402,13 @@ export function DetailView({ env, route }) {
     if (awaitingStatus && awaitingStatus.scope === scope && !env.visibility.isHidden()) refreshTarget();
   }, [awaitingStatus, scope, refreshTarget, env.visibility]);
 
+  useLayoutEffect(() => {
+    if (usesList && awaitingStatus && awaitingStatus.scope === scope
+        && list?.settledRequestId > awaitingStatus.afterAgentsRequest) {
+      finishStatusPoll(visit.signal, { ok: list.status === 'ok' }, listRow);
+    }
+  }, [usesList, list?.settledRequestId, awaitingStatus, scope]);
+
   useEffect(() => {
     if (recoverScoped && actions) env.submissions.restoreVerifiedRetry(currentRef);
   }, [recoverScoped, actions, currentRef?.id, currentRef?.kind, currentRef?.session_id]);
@@ -412,7 +421,9 @@ export function DetailView({ env, route }) {
       env.submissions.markIncompatible(targetOf(previousRef), { reason: 'The agent moved to a new run. This prompt was not sent to it.' });
     }
     if (earlierController.current) earlierController.current.abort();
-    env.replaceHash(detailHash({ id: route.id, run: store.run, tab: tab || undefined, bind: route.bind }));
+    if (!currentPage.current.implicit) {
+      env.replaceHash(detailHash({ id: route.id, run: store.run, tab: currentPage.current.tab, bind: route.bind }));
+    }
   }
 
   // Same-pane replacement (different kind or conversation): disable old records.
@@ -433,12 +444,31 @@ export function DetailView({ env, route }) {
   // Default tab once, when the agent state is first known (waiting -> Screen).
   const known = store ? store.confirmed : !!listRow;
   useEffect(() => {
-    if (!tab && known) setTabState(chooseTab(route, live));
-  }, [known]);
+    if (!tab && known) setDefaultTab(chooseTab(route, live));
+  }, [known, tab]);
   const activeTab = tab || 'timeline';
   function setTab(next) {
-    setTabState(next);
-    env.replaceHash(detailHash({ id: route.id, run: store ? store.run : route.run, tab: next, bind: route.bind }));
+    const navigate = implicit ? env.pushHash : env.replaceHash;
+    navigate(detailHash({ id: route.id, run: store ? store.run : route.run, tab: next, bind: route.bind }));
+  }
+
+  function onMove() {
+    const entry = window.history.state?.yinzIndex;
+    const hash = window.location.hash;
+    const navigation = env.navigationVersion();
+    return () => {
+      const stillHere = !visit.signal.aborted && env.navigationVersion() === navigation
+        && window.history.state?.yinzIndex === entry && window.location.hash === hash;
+      if (!visit.signal.aborted) {
+        setSheet((current) => current === sheet ? null : current);
+        if (store) refreshTail();
+      }
+      if (stillHere && implicit) {
+        env.pushHash(detailHash({ id: route.id, run: store?.run || route.run, tab: activeTab, bind: route.bind }));
+      }
+      refreshAgents({ afterInflight: true });
+      env.toast('Agent moved.');
+    };
   }
 
   const [usage] = usePoller({
@@ -468,9 +498,12 @@ export function DetailView({ env, route }) {
 
   async function followLatest() {
     if (!store) return;
+    const entry = window.history.state?.yinzIndex;
+    const hash = window.location.hash;
     const ticket = store.ticket('latest');
     const r = await env.api.read(store.latestRequest(), tz, { signal: visit.signal });
     if (visit.signal.aborted || env.api.stale(r)) return;
+    if (window.history.state?.yinzIndex !== entry || window.location.hash !== hash) return;
     if (r.ok) {
       const previous = store.meta.live && store.meta.live.ref;
       const applied = applyHistory(ticket, r.data);
@@ -478,7 +511,7 @@ export function DetailView({ env, route }) {
       observePeerActivity(store.meta.live);
       if (applied.retargeted) onRetarget(previous);
       memory.atBottom = true;
-      setTabState('timeline');
+      setTab('timeline');
       bump();
     } else if (!r.ok && r.status !== 401) env.toast(describeError(r));
   }
@@ -507,8 +540,8 @@ export function DetailView({ env, route }) {
   const title = live && live.title ? String(live.title) : store && store.meta.header && store.meta.header.name ? String(store.meta.header.name)
     : scoped ? 'Peer agent' : route.id;
   useEffect(() => {
-    document.title = `${title} · ${env.config.title}`;
-  }, [title]);
+    if (!implicit) document.title = `${title} · ${env.config.title}`;
+  }, [title, implicit]);
 
   // Return through history when the entry behind this one is the app's; otherwise
   // replace this entry with the list rather than adding one.
@@ -517,10 +550,11 @@ export function DetailView({ env, route }) {
     else env.replaceHash('#/');
   };
 
-  return html`<div class=${cx('page', 'detail-page', activeTab === 'term' && 'detail-term')}>
+  return html`<main class=${cx('page', 'detail-page', activeTab === 'term' && 'detail-term')}
+    aria-label="Agent detail" tabindex="-1" ref=${pane}>
     <header class="app-header detail-header" id="detail-header">
       <div class="header-row detail-summary">
-        <button type="button" class="icon-button" id="detail-back" aria-label="Back" onClick=${back}>‹</button>
+        ${!implicit && html`<button type="button" class="icon-button" id="detail-back" aria-label="Back" onClick=${back}>‹</button>`}
         <div class="header-main">
           <h1 class="header-title" title=${title}>${title}</h1>
           ${live ? html`<${StateBadge} row=${live} />` : null}
@@ -560,9 +594,9 @@ export function DetailView({ env, route }) {
         The agent moved to a new run; the timeline was reset.<//>` : null}
       ${stale ? html`<${Banner} id="banner-offline" tone="warn"
         actions=${html`<button type="button" class="link-button" onClick=${refreshTarget}>Retry</button>`}>${freshnessText(lookup, now)}<//>` : null}
-      ${!route.run && route.bind && !listRow ? html`<${Banner} id="banner-no-run" tone="info">${list && list.data ? 'This agent is not running.' : 'Looking for this agent…'}<//>` : null}
+      ${usesList && !listRow ? html`<${Banner} id="banner-no-run" tone="info">${listRows ? 'This agent is not running.' : 'Looking for this agent…'}<//>` : null}
     </div>
-    <main class=${cx('detail-body', stale && 'is-stale')} id="main">
+    <div class=${cx('detail-body', stale && 'is-stale')}>
       <div id=${`panel-${activeTab}`} role="tabpanel" aria-labelledby=${`tab-${activeTab}`} class="panel">
         ${activeTab === 'timeline' ? html`<${Timeline} items=${items} memory=${memory} loaded=${!store || store.loaded || store.confirmed} waitingForAgent=${waitingForAgent} layoutKey=${informationOpen} beforeResize=${beforeResize}
           earlier=${store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
@@ -578,7 +612,7 @@ export function DetailView({ env, route }) {
           </div>
         </div>` : null}
       </div>
-    </main>
+    </div>
     ${route.bind && live && !(scoped && unavailable) ? html`<footer class="composer-dock">
       ${!scoped ? html`<${StaleSubmissions} env=${env} agentId=${route.id} current=${currentRef} canPrompt=${actions && !!live.can_prompt} />` : null}
       <${Composer} env=${env} live=${live} target=${currentRef} enabled=${actions}
@@ -590,14 +624,19 @@ export function DetailView({ env, route }) {
       onManage=${manage ? (type) => setSheet({ type, agent: currentRef }) : null}
       onInterrupt=${() => setSheet({ type: 'interrupt' })} onKeys=${() => setSheet({ type: 'keys' })} onTargetGone=${onTargetGone} />` : null}
     ${manage && sheet?.type === 'move' && sameTarget(sheet.agent, currentRef) ? html`<${MoveSheet} env=${env} live=${live} agent=${sheet.agent}
-      onClose=${() => setSheet(null)} onMoved=${() => { setSheet(null); refreshTarget(); env.toast('Agent moved.'); }} />` : null}
+      onClose=${() => setSheet(null)} onMove=${onMove} />` : null}
     ${manage && sheet?.type === 'close' && sameTarget(sheet.agent, currentRef) ? html`<${CloseSheet} env=${env} live=${live} agent=${sheet.agent}
-      onClose=${() => setSheet(null)} onClosed=${() => { if (!visit.signal.aborted) env.replaceHash('#/'); }} />` : null}
+      onClose=${() => setSheet(null)} onClosed=${() => {
+        if (visit.signal.aborted) return;
+        setSheet(null);
+        env.replaceHash('#/');
+        refreshAgents({ afterInflight: true });
+      }} />` : null}
     ${actions && sheet?.type === 'interrupt' ? html`<${ConfirmSheet} id="sheet-interrupt-confirm" title="Interrupt the agent?" danger=${true}
       message="This sends a single Esc key to the agent's terminal. It is not retried automatically."
       confirmLabel="Send Esc" confirmId="action-interrupt-confirm" onClose=${() => setSheet(null)} onConfirm=${interrupt} />` : null}
     ${actions && sheet?.type === 'keys' ? html`<${KeysSheet} env=${env} target=${currentRef} onClose=${() => setSheet(null)} onTargetGone=${onTargetGone} />` : null}
     ${sheet && sheet.type === 'tools' ? html`<${ToolsReaderSheet} env=${env} item=${sheet.item} tz=${tz} onClose=${() => setSheet(null)} />` : null}
     ${sheet && sheet.type === 'event' ? html`<${EventReaderSheet} env=${env} item=${sheet.item} tz=${tz} onClose=${() => setSheet(null)} />` : null}
-  </div>`;
+  </main>`;
 }

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { FakeClock, FakeFetch, LogStorage, STATIC_DIR, flush, response, staticUrl } from './fakes.mjs';
 
 const api = await import(staticUrl('api.js'));
-const { cardDetail, controlTarget, detailHash, detailListRow, groupHash, parseHash } = await import(staticUrl('app-route.js'));
+const { cardDetail, controlTarget, detailCardRow, detailHash, detailListRow, groupHash, parseHash } = await import(staticUrl('app-route.js'));
 const {
   KEYS, createApi, createPoller, createTokenStore, safeStorage, requestUrl, parseRetryAfter,
   describeError, normalizeConfig, saveReturn, takeReturn, logoutNotice, freshnessText,
@@ -69,6 +69,28 @@ test('peer cards use a scoped selection and a stripped selector allows only stor
     tab_group_session: 'peer' }, 'local'), null);
   assert.deepEqual(parseHash(detailHash(cardDetail({ ...other, detail_id: null }, 'local'))),
     { view: 'detail', id: other.id, run: 'other-run', tab: 'timeline', bind: false });
+});
+
+test('stored peer routes select exactly one card with the requested public ID and run', () => {
+  const original = { id: 'peer:7', run: 'original', current_session: false };
+  const replacement = { ...original, run: 'replacement' };
+  const route = parseHash(detailHash(cardDetail(original, 'local')));
+  assert.equal(detailCardRow([replacement], route, 'local'), null);
+  assert.equal(detailCardRow([replacement, original], route, 'local'), original);
+  assert.equal(detailCardRow([replacement, original, { ...original }], route, 'local'), null);
+  assert.equal(detailCardRow([original], { ...route, run: '' }, 'local'), null);
+});
+
+test('stored lineage routes keep selecting the bound agent across runs', () => {
+  const local = { id: 'local:7', run: 'current', current_session: true };
+  const peer = { id: 'peer:7', run: 'current', current_session: false, detail_id: `peer-detail:v1:${'a'.repeat(64)}` };
+  for (const row of [local, peer]) {
+    const card = cardDetail(row, 'local');
+    for (const run of ['previous', 'origin']) {
+      const route = parseHash(detailHash({ ...card, run, bind: false }));
+      assert.equal(detailCardRow([local, peer], route, 'local'), row);
+    }
+  }
 });
 
 function setup({ token = 'yzw1_token', remember = false, fail = null } = {}) {
@@ -271,6 +293,50 @@ test('polling is single-flight: manual refresh joins the active request', async 
   assert.deepEqual(p.state.data, { agents: [1] });
   p.stop();
   assert.deepEqual(clock.pending(), []);
+});
+
+test('a post-mutation refresh waits for an older read and then reads the new list once', async () => {
+  const { fetch, client, clock } = setup();
+  const held = fetch.hold();
+  const { p } = poller(client, clock, fetch);
+  const first = p.start();
+  await flush();
+  const refreshed = p.refresh({ afterInflight: true });
+  const another = p.refresh({ afterInflight: true });
+  fetch.push(response(200, { agents: [] }));
+  assert.equal(fetch.calls.length, 1);
+  held.resolve(response(200, { agents: [1] }));
+  await Promise.all([first, refreshed, another]);
+  assert.equal(fetch.calls.length, 2);
+  assert.deepEqual(p.state.data, { agents: [] });
+  p.stop();
+});
+
+test('changing polling cadence preserves in-flight reads and Retry-After', async () => {
+  const { fetch, client, clock } = setup();
+  const held = fetch.hold();
+  const { p } = poller(client, clock, fetch);
+  const first = p.start();
+  await flush();
+  p.setIntervalMs(1000);
+  assert.equal(fetch.calls.length, 1);
+  held.resolve(response(200, { agents: [] }));
+  await first;
+  assert.deepEqual(clock.pending(), [1000]);
+
+  fetch.push(response(503, { error: { code: 'busy' } }, { 'retry-after': '7' }));
+  await clock.advance(1000);
+  assert.equal(p.state.retryAfterAt, clock.now() + 7000);
+  p.setIntervalMs(3000);
+  await p.refresh();
+  assert.equal(fetch.calls.length, 2);
+  assert.deepEqual(clock.pending(), [7000]);
+
+  fetch.push(response(200, { agents: [] }));
+  await clock.advance(7000);
+  assert.equal(fetch.calls.length, 3);
+  assert.deepEqual(clock.pending(), [3000]);
+  p.stop();
 });
 
 test('hidden documents pause polling; foreground refreshes immediately', async () => {

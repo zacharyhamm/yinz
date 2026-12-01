@@ -521,6 +521,8 @@ export function takeNotice(session) {
   return r.ok && typeof r.value === 'string' ? r.value.slice(0, 300) : '';
 }
 
+let pollRequestId = 0;
+
 /**
  * One poller per resource identity with at most one active request. A manual
  * refresh joins the in-flight request instead of starting another. Completions
@@ -541,7 +543,7 @@ export function createPoller({
 }) {
   let timer = null;
   let inflight = null;
-  let seq = 0;
+  let requestId = 0;
   let stopped = false;
   let started = false;
   const state = {
@@ -554,6 +556,9 @@ export function createPoller({
     nextAt: null,
     retryAfterAt: null,
     paused: false,
+    // Consumers can fence a visit or mutation against reads already in flight.
+    settledRequestId: 0,
+    dataRequestId: 0,
   };
   const emit = () => onUpdate({ ...state });
 
@@ -579,12 +584,14 @@ export function createPoller({
   }
 
   function finish(id, result) {
-    if (id !== seq || stopped) return state;
+    if (id !== requestId || stopped) return state;
     inflight = null;
+    state.settledRequestId = id;
     state.loading = false;
     if (result && result.ok) {
       state.failures = 0;
       state.data = result.data;
+      state.dataRequestId = id;
       state.updatedAt = now();
       state.error = null;
       state.status = 'ok';
@@ -620,8 +627,8 @@ export function createPoller({
     if (inflight) return inflight.promise;
     clear();
     started = true;
-    seq += 1;
-    const id = seq;
+    const id = ++pollRequestId;
+    requestId = id;
     const controller = new Controller();
     state.loading = true;
     state.nextAt = null;
@@ -640,12 +647,26 @@ export function createPoller({
     get state() {
       return { ...state };
     },
+    get requestId() {
+      return requestId;
+    },
+    setIntervalMs(next) {
+      if (intervalMs === next) return;
+      intervalMs = next;
+      if (timer !== null && state.status === 'ok') {
+        schedule(Math.max(0, state.updatedAt + intervalMs - now()));
+        emit();
+      }
+    },
     start() {
       return start();
     },
     /** Manual refresh: shares the in-flight request, waits out Retry-After. */
-    refresh() {
+    refresh: function refresh({ afterInflight = false } = {}) {
       if (stopped) return Promise.resolve(state);
+      // A read started before a mutation may still return the old list.
+      if (afterInflight && inflight) return inflight.promise.then(() =>
+        state.status === 'unauthenticated' ? state : refresh());
       if (inflight) return inflight.promise;
       if (state.retryAfterAt !== null && now() < state.retryAfterAt) return Promise.resolve(state);
       return start();
@@ -666,7 +687,6 @@ export function createPoller({
     },
     stop() {
       stopped = true;
-      seq += 1;
       clear();
       if (inflight) inflight.controller.abort();
       inflight = null;

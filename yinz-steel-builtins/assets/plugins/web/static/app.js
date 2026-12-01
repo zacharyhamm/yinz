@@ -4,9 +4,9 @@ import {
   saveReturn, setNotice, takeNotice, logoutNotice, createPoller,
 } from './api.js';
 import { createSubmissions } from './submission.js';
-import { parseHash, entryState } from './app-route.js';
-import { html, render, useState, useEffect, useLayoutEffect, cx } from './views/ui.js';
-import { ListView } from './views/list.js';
+import { cardDetail, detailCardRow, parseHash, entryState } from './app-route.js';
+import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, usePoller, cx } from './views/ui.js';
+import { groupAgents, listScrollPort, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
 import { createPush, registerWorker } from './push.js';
 import { TimelineCache } from './timeline.js';
@@ -81,11 +81,120 @@ function markEntry() {
 }
 markEntry();
 
+const wideLayout = window.matchMedia('(min-width: 720px)');
+
+// Promoting a preview to its detail URL keeps the mounted controls. A change
+// of run within a live history entry is a server retarget. Following a URL
+// for a different run starts a fresh visit, even for the same agent.
+function useDetailVisit(detail, entry, implicit) {
+  const last = useRef(null);
+  const sequence = useRef(0);
+  const [rejectedKey, setRejectedKey] = useState(null);
+  if (!detail) {
+    last.current = null;
+    return null;
+  }
+  const previous = last.current;
+  const sameAgent = previous && detail.id === previous.detail.id && detail.bind === previous.detail.bind;
+  const retarget = sameAgent && detail.bind && detail.run && previous.detail.run && entry === previous.entry;
+  // A list update can add or remove a preview's run while the peer is rejected.
+  const keepRejection = sameAgent && previous.key === rejectedKey && (implicit || entry === previous.entry);
+  const keep = sameAgent && (keepRejection || retarget || (detail.run || '') === (previous.detail.run || ''));
+  const key = keep ? previous.key : ++sequence.current;
+  last.current = { key, detail, entry };
+  return {
+    key,
+    rejected: key === rejectedKey,
+    reject: () => { if (last.current?.key === key) setRejectedKey(key); },
+    reopen: () => {
+      last.current = null;
+      setRejectedKey(null);
+    },
+  };
+}
+
+function AgentPages({ route, env, entry }) {
+  const [wide, setWide] = useState(wideLayout.matches);
+  const pendingScroll = useRef(null);
+  useLayoutEffect(() => {
+    const position = pendingScroll.current;
+    pendingScroll.current = null;
+    if (position && position.route === route && position.entry === entry) {
+      listScrollPort().scrollTo({ top: position.top, behavior: 'instant' });
+    }
+    const resize = () => {
+      if (wideLayout.matches === wide) return;
+      // The rendered split-view class still owns the outgoing scrollport.
+      if (route.view === 'list') pendingScroll.current = { route, entry, top: listScrollPort().scrollTop };
+      setWide(wideLayout.matches);
+    };
+    wideLayout.addEventListener('change', resize);
+    resize();
+    return () => wideLayout.removeEventListener('change', resize);
+  }, [wide, route, entry]);
+
+  const explicit = route.view === 'detail';
+  const showList = wide || !explicit;
+  const [waitingForLaunch, setWaitingForLaunch] = useState(false);
+  const [state, refresh, agentsRequestId] = usePoller({
+    key: 'agents', enabled: showList || (route.bind && !route.run),
+    intervalMs: waitingForLaunch ? Math.min(1000, env.config.poll.list_ms) : env.config.poll.list_ms,
+    env,
+    run: async ({ signal }) => {
+      const r = await env.api.get('/api/agents', { signal });
+      return r.ok && !Array.isArray(r.data?.agents) ? { ok: false, kind: 'malformed' } : r;
+    },
+  });
+  const data = state?.data;
+  const agents = useMemo(() => data ? data.agents.filter((a) => a && typeof a.id === 'string') : [], [data]);
+  const groups = useMemo(() => groupAgents(agents), [agents]);
+  const session = data?.session;
+  const previousGroup = useRef(null);
+  const preview = useRef(null);
+  let currentRow;
+  let groupKey = route.groupKey;
+  let detail = explicit ? route : null;
+  if (wide && explicit) {
+    currentRow = detailCardRow(agents, route, session);
+    groupKey = groups.find((group) => group.rows.includes(currentRow))?.key
+      ?? groups.find((group) => group.key === previousGroup.current)?.key;
+  }
+  const selected = groupKey == null
+    ? groups.find((group) => group.session === session && group.id === 0) ?? groups[0]
+    : groups.find((group) => group.key === groupKey);
+  if (selected) previousGroup.current = selected.key;
+
+  if (wide && !explicit && selected) {
+    const previous = preview.current?.group === selected.key ? preview.current.route : null;
+    const candidates = selected.rows.map((row) => ({ row, route: cardDetail(row, session) })).filter((item) => item.route);
+    const kept = previous && candidates.find(({ route }) => route.id === previous.id && route.bind === previous.bind
+      && (route.bind || route.run === previous.run));
+    const card = kept ?? candidates[0];
+    if (card) {
+      currentRow = card.row;
+      detail = kept ? { ...card.route, tab: previous.tab } : card.route;
+    }
+  }
+  preview.current = !explicit && detail ? { group: selected.key, route: detail } : null;
+
+  const visit = useDetailVisit(detail, entry, !explicit);
+  return html`<div class=${wide ? 'split-view' : null}>
+    ${showList && html`<${ListView} env=${env} state=${state} refresh=${refresh} setWaitingForLaunch=${setWaitingForLaunch}
+      agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
+      reopenRejected=${visit?.rejected ? visit.reopen : null} />`}
+    ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit}
+      peerRejected=${visit.rejected} rejectPeer=${visit.reject} list=${state}
+      refreshAgents=${refresh} agentsRequestId=${agentsRequestId} />`}
+  </div>`;
+}
+
 function App({ initialNotice }) {
   useEffect(() => { push.sync().catch(() => {}); }, []);
   const [route, setRoute] = useState(parseHash(window.location.hash));
   const [toast, setToast] = useState(null);
   const [notice, setNoticeText] = useState(initialNotice);
+  const handleHash = useRef(null);
+  const navigationVersion = useRef(0);
   useLayoutEffect(() => {
     let outgoingScroll;
     let sameHashFrame = 0;
@@ -96,21 +205,23 @@ function App({ initialNotice }) {
       outgoingScroll = undefined;
       const hash = window.location.hash;
       if (hash === lastHash && window.history.state?.yinzIndex === lastEntry) return;
+      navigationVersion.current += 1;
       const previousEntry = lastEntry;
       const pushed = markEntry();
-      const top = capturedScroll ?? (pushed ? window.scrollY : undefined);
+      const top = capturedScroll ?? (pushed ? listScrollPort().scrollTop : undefined);
       if (top !== undefined && parseHash(lastHash).view === 'list') listScroll.set(previousEntry, top);
       lastHash = hash;
       setRoute({ ...parseHash(hash), navigation: { pushed, scrollTop: listScroll.get(lastEntry) } });
     }
     function onPop() {
       // Native restoration runs after popstate, while the outgoing group is still rendered.
-      outgoingScroll = window.scrollY;
+      outgoingScroll = listScrollPort().scrollTop;
       // Traversing multiple entries can land on the same URL without a hashchange.
       if (window.location.hash === lastHash) sameHashFrame = window.requestAnimationFrame(onHash);
     }
     window.addEventListener('popstate', onPop);
     window.addEventListener('hashchange', onHash);
+    handleHash.current = onHash;
     onHash();
     return () => {
       window.cancelAnimationFrame(sameHashFrame);
@@ -137,6 +248,7 @@ function App({ initialNotice }) {
     toast: (text) => setToast({ text: String(text), at: Date.now() }),
     pushHash: (hash) => {
       window.location.hash = hash;
+      handleHash.current?.();
     },
     replaceHash: (hash) => {
       if (window.location.hash === hash) return;
@@ -145,14 +257,14 @@ function App({ initialNotice }) {
       setRoute(parseHash(hash));
     },
     canGoBack: () => !!window.history.state && window.history.state.yinzBack === true,
+    navigationVersion: () => navigationVersion.current,
     async logout(all) {
       const r = await api.logout({ all });
       toLogin(logoutNotice({ ...r, all }));
     },
   };
-  const key = route.view === 'detail' ? `${route.bind ? 'a' : 'r'}:${route.id}:${route.bind ? (route.run ? 'run' : 'none') : route.run}` : 'list';
   return html`<div class="app">
-    ${route.view === 'detail' ? html`<${DetailView} key=${key} env=${env} route=${route} />` : html`<${ListView} env=${env} entry=${lastEntry} groupKey=${route.groupKey} navigation=${route.navigation} />`}
+    <${AgentPages} route=${route} env=${env} entry=${lastEntry} />
     <div class=${cx('toast', toast && 'toast-visible')} id="toast" role="status" aria-live="polite">${toast ? toast.text : ''}</div>
   </div>`;
 }

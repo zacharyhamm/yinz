@@ -359,6 +359,8 @@ function agentRoute(fx, entry) {
     const dest = body?.destination;
     if (body.agent?.session_id !== REF7.session_id || dest?.group !== 4 || dest.tab !== 5 || dest.incarnation !== 'other') return invalid('destination');
     fx.live.location = { group: { id: 4, name: 'Review' }, tab: { id: 5, name: 'Shell' } };
+    fx.rows = agents(fx).agents.map((row) => row.ref?.id === body.agent.id
+      ? { ...row, tab_group: fx.live.location.group } : row);
     return [200, { ok: true }];
   }
   if (p === '/api/agent/close') {
@@ -1773,7 +1775,7 @@ async function cachedAgentList(open) {
   const message = FILLER.repeat(3).slice(0, 300);
   fx.fail.set('/api/agents', { mode: 'reply', times: Infinity, status: 503,
     body: { error: { code: 'busy', message } } });
-  await textUntil(page, '#banner-offline', message, 'long retry message after list poll');
+  await textUntil(page, '#list-offline', message, 'long retry message after list poll');
   const href = await link.getAttribute('href');
   await link.click();
   await until('cached card opens', () => hashOf(page) === href);
@@ -1901,10 +1903,453 @@ async function compactAgentList(open, width, scheme) {
   await domClick(page, '#list-refresh');
   await until('successful empty list', () => exists(page, '#list-empty'));
   check(await textOf(page, '#list-empty') === 'No agents in this group.', 'empty group explanation missing');
-  check(!(await exists(page, '.agent-section')) && !(await exists(page, '#banner-offline')), 'empty list retained cards or an error');
+  check(!(await exists(page, '.agent-section')) && !(await exists(page, '#list-offline')), 'empty list retained cards or an error');
   fx.rows = null;
   await domClick(page, '#list-refresh');
   await until('populated list recovers', () => exists(page, cardSelector(AGENT_ID)));
+}
+
+const selectedCard = '.agent-card:has(.agent-open-area[aria-current="page"])';
+
+async function expectSelection(page, row, tab) {
+  await until(`selected card ${row.id} and ${tab} panel`, async () =>
+    await page.locator(selectedCard).count() === 1 &&
+    await page.locator(selectedCard).getAttribute('data-agent-id') === row.id &&
+    await page.locator(`#tab-${tab}[aria-selected="true"]`).count() === 1);
+}
+
+async function desktopSplitListPosition(open) {
+  const { page, fx } = await open({ viewport: { width: 719, height: 720 } });
+  fx.rows = Array.from({ length: 30 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'idle'));
+  await openList(page);
+  const group = groupRoute('browser-check', 0);
+  await page.evaluate(() => window.scrollTo(0, 1250));
+  check(await page.evaluate(() => window.scrollY) === 1250, 'phone list did not reach the starting offset');
+
+  await page.setViewportSize({ width: 720, height: 720 });
+  const pane = page.locator('.split-view > .list-page');
+  await until('split list inherits document scroll', () => pane.evaluate((el) => Math.abs(el.scrollTop - 1250) <= 1));
+  check(hashOf(page) === group, 'widening changed the group URL');
+
+  await pane.evaluate((el) => { el.scrollTop = 800; });
+  await page.setViewportSize({ width: 719, height: 720 });
+  await until('phone list inherits pane scroll', () => page.evaluate(() =>
+    !document.querySelector('.split-view') && Math.abs(window.scrollY - 800) <= 1));
+  check(hashOf(page) === group, 'narrowing changed the group URL');
+}
+
+async function desktopSplitNavigation(open) {
+  const { page, fx } = await open({ viewport: { width: 719, height: 720 } });
+  const local = row(fx, AGENT_ID, 'waiting');
+  const other = row(fx, 'live:dev:8', 'busy');
+  const peerGroup = { session: 'peer', current_session: false, tab_group: { id: 3, name: 'Reviews' } };
+  const unavailable = row(fx, 'live:peer:1', 'idle', { ...peerGroup, ref: null, run: null });
+  const peer = row(fx, 'live:peer:2', 'busy', { ...peerGroup, detail_id: peerSelector('a') });
+  fx.rows = [local, other, unavailable, peer];
+  await openList(page);
+  const group = groupRoute('browser-check', 0);
+  const peerHash = groupRoute('peer', 3);
+  const length = await page.evaluate(() => history.length);
+  check(!await exists(page, '.detail-page'), '719px home showed a detail');
+  await page.setViewportSize({ width: 720, height: 720 });
+  await expectSelection(page, local, 'term');
+  await terminalFits(page);
+  check(hashOf(page) === group && await page.evaluate(() => history.length) === length, 'implicit selection changed history');
+  check(await page.getByRole('main', { name: 'Agent list' }).isVisible() &&
+    await page.getByRole('main', { name: 'Agent detail' }).isVisible(), 'pane landmarks missing');
+  const left = await page.locator('.list-page').boundingBox();
+  const right = await page.locator('.detail-page').boundingBox();
+  check(left.x === 0 && left.width === 300 && right.x === left.width && right.width === 420, '720px pane geometry');
+  await noClippedControls(page, '720px split');
+  await disclosure(page, true);
+  await page.click('#tab-details');
+  await textUntil(page, '#details', 'run-7', 'tab selection opens an explicit detail URL');
+  check(hashOf(page) === detailHash('run-7', 'details') &&
+    await page.getAttribute('#detail-information-toggle', 'aria-expanded') === 'true', 'promoting the preview reset its controls');
+  await page.goBack();
+  await expectSelection(page, local, 'term');
+  fx.rows = [other, local, unavailable, peer];
+  await fixturePoll(page, fx, '/api/agents');
+  await expectSelection(page, local, 'term');
+  await page.setViewportSize({ width: 719, height: 720 });
+  await until('group URL returns to mobile list', async () => !await exists(page, '.detail-page'));
+  const link = page.locator(`${cardSelector(other.id)} .agent-open-area`);
+  const href = await link.getAttribute('href');
+  await link.click();
+  await textUntil(page, '#timeline', 'Stored run-8 message', 'mobile card opens its timeline');
+  check(hashOf(page) === href && !await exists(page, '.list-page'), '719px explicit detail retained the list');
+  await page.setViewportSize({ width: 1440, height: 780 });
+  await expectSelection(page, other, 'timeline');
+  check((await page.locator('.list-page').boundingBox()).width === 420, 'wide list exceeded its upper bound');
+  await page.click('#tab-details');
+  await textUntil(page, '#details', 'run-8', 'selected agent details');
+  const details = hashOf(page);
+  await page.setViewportSize({ width: 719, height: 720 });
+  await until('explicit Details survives narrowing', async () => !await exists(page, '.list-page') && await exists(page, '#details'));
+  await page.setViewportSize({ width: 720, height: 720 });
+  await expectSelection(page, other, 'details');
+  await page.reload();
+  await expectSelection(page, other, 'details');
+  await switchGroup(page, 'peer', 3);
+  await expectSelection(page, peer, 'timeline');
+  check(!await exists(page, `${cardSelector(unavailable.id)} a`), 'unavailable card unexpectedly linked');
+  await page.goBack();
+  await expectSelection(page, other, 'details');
+  check(hashOf(page) === details, 'Back lost the explicit tab');
+  await page.goForward();
+  await expectSelection(page, peer, 'timeline');
+  check(hashOf(page) === peerHash, 'Forward lost the peer group');
+  const direct = detailHash(peer.run, 'details', peer.detail_id);
+  await page.goto(`${ORIGIN}/${direct}`);
+  await page.reload();
+  await expectSelection(page, peer, 'details');
+  await textUntil(page, '#agent-group-title', 'Reviews', 'direct link opened the peer group');
+  await page.evaluate((hash) => { location.hash = hash; }, details);
+  await expectSelection(page, other, 'details');
+  const anotherRun = detailHash('another-run', 'timeline', other.id);
+  await page.evaluate((hash) => { location.hash = hash; }, anotherRun);
+  await textUntil(page, '#timeline', 'Stored another-run message', 'same agent opens the run in the URL');
+  await page.goBack();
+  await textUntil(page, '#details', 'run-8', 'Back restores the earlier run and tab for the same agent');
+  await page.goForward();
+  await textUntil(page, '#timeline', 'Stored another-run message', 'Forward restores the later run and tab');
+  const stored = detailHash('archived-run', 'timeline', peer.id) + '&bind=0';
+  const replacement = { ...peer, detail_id: null, run: 'replacement-run' };
+  fx.rows = [other, local, replacement];
+  await page.goto(`${ORIGIN}/${stored}`);
+  await textUntil(page, '#timeline', 'Stored archived-run message', 'departed peer stored history');
+  await fixturePoll(page, fx, '/api/agents');
+  check(hashOf(page) === stored && await exists(page, '#banner-stored') && !await exists(page, selectedCard), 'stored run selected another agent');
+  await textUntil(page, '#agent-group-title', 'Default', 'stored detail keeps the default group');
+  fx.rows = [other, local];
+  await page.evaluate((hash) => { location.hash = hash; }, peerHash);
+  await fixturePoll(page, fx, '/api/agents');
+  await textUntil(page, '#list-empty', 'No agents in this group.', 'empty group retains its explanation');
+  check(!await exists(page, '.detail-page'), 'empty group retained detail controls');
+}
+
+async function desktopSplitPeerReopen(open) {
+  const { page, fx } = await open({ viewport: { width: 1024, height: 720 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  const { published } = peerDetailRows(fx);
+  const peer = { ...published, state: 'busy', run: 'peer-retained' };
+  fx.rows = [peer];
+  await openList(page);
+  await expectSelection(page, peer, 'timeline');
+  const group = hashOf(page);
+  const card = page.locator(cardSelector(peer.id) + ' .agent-open-area');
+  const href = await card.getAttribute('href');
+  await card.click();
+  await saveUnknownPeerPrompt(page, fx);
+
+  for (const back of [true, false]) {
+    fx.fail.set('/api/agent/prompt', { mode: 'reply', times: 1, status: 409,
+      body: { error: { code: 'target_changed', message: 'Agent disappeared or changed identity' } } });
+    await page.click('#submission-retry');
+    const saved = ['Original attempted prompt', 'Independent edited draft'];
+    await assertPeerRecovery(page, saved);
+    const posts = fx.count('/api/agent/prompt', 'POST');
+    await fixturePoll(page, fx, '/api/agents');
+    if (back) {
+      await page.goBack();
+      await until('Back shows peer group', () => hashOf(page) === group);
+      fx.rows = [{ ...peer, run: '' }];
+      await fixturePoll(page, fx, '/api/agents');
+      await assertPeerRecovery(page, saved);
+      fx.rows = [peer];
+      await fixturePoll(page, fx, '/api/agents');
+    }
+    await assertPeerRecovery(page, saved);
+    await holdResponse(page, '/api/history');
+    await card.press('Enter');
+    await waitForHeldResponse(page);
+    check(hashOf(page) === href && await page.locator('#tab-term').isDisabled() &&
+      !await exists(page, '#composer-input, #submission-retry'), 'peer controls enabled before verification');
+    await releaseResponse(page);
+    await until('verified peer offers the saved retry', () => exists(page, '#submission-retry'));
+    check(await valueOf(page, '#composer-input') === saved[1] && fx.count('/api/agent/prompt', 'POST') === posts,
+      'reopening changed the draft or replayed the pending prompt');
+  }
+}
+
+async function desktopSplitRunlessPeerReopen(open) {
+  const { page, fx } = await open({ viewport: { width: 1024, height: 720 } });
+  await useSlowPolling(page);
+  const peer = { ...peerDetailRows(fx).published, run: '' };
+  fx.rows = [peer];
+  await openList(page);
+  const card = page.locator(cardSelector(peer.id) + ' .agent-open-area');
+  await card.click();
+  await until('runless peer verified', () => page.locator('#composer-input').isEnabled());
+  await page.locator('#composer-input').fill('Verify this peer');
+  fx.fail.set('/api/agent/prompt', { mode: 'reply', times: 1, status: 409,
+    body: { error: { code: 'target_changed', message: 'Agent disappeared or changed identity' } } });
+  await page.click('#composer-send');
+  await textUntil(page, '.detail-page .banners', 'The peer could not be verified', 'runless peer rejected');
+  await idle(page);
+
+  fx.fail.set('/api/agents', { mode: 'hold', times: 2 });
+  await domClick(page, '#list-refresh');
+  await until('older Agents read held', () => fx.held.length === 1);
+  await card.press('Enter');
+  await nextFrame(page);
+  check(await page.locator('#tab-term').isDisabled(), 'cached row enabled a rejected peer on reopen');
+  await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
+  await until('Agents verification read held', () => fx.held.length === 1);
+  check(await page.locator('#tab-term').isDisabled() && !await exists(page, '#composer-input'),
+    'a read started before reopening verified the peer');
+  await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
+  await until('fresh matching response verifies the peer', () => page.locator('#composer-input').isEnabled());
+}
+
+async function desktopSplitSharedAgents(open) {
+  const { context, page, fx } = await open({ viewport: { width: 390, height: 640 }, clock: true });
+  await useSlowPolling(page);
+  const agent = row(fx, AGENT_ID, 'idle', { run: '' });
+  fx.rows = [agent];
+  await openApp(page, detailHash('', 'timeline'));
+  await textUntil(page, '#detail-header .header-title', agent.title, 'direct narrow runless detail');
+  await idle(page);
+  check(!await exists(page, '.list-page') && await fetchCount(page, '/api/agents') === 1, 'direct entry did not use one Agents read');
+  await page.setViewportSize({ width: 1024, height: 720 });
+  await expectSelection(page, agent, 'timeline');
+
+  const spinner = '#timeline .timeline-spinner';
+  await holdResponse(page, '/api/agents');
+  await domClick(page, '#list-refresh');
+  await waitForHeldResponse(page);
+  const beforePrompt = await fetchCount(page, '/api/agents');
+  await page.locator('#composer-input').fill('Run the focused tests');
+  await page.click('#composer-send');
+  await until('prompt confirmed', async () => await valueOf(page, '#composer-input') === '');
+  await nextFrame(page);
+  check(await fetchCount(page, '/api/agents') === beforePrompt, 'prompt confirmation started a duplicate Agents read');
+  await releaseResponse(page);
+  await idle(page);
+  check(await exists(page, spinner), 'read started before confirmation acknowledged the prompt');
+  await fixturePoll(page, fx, '/api/agents');
+  check(!await exists(page, spinner), 'post-confirmation read did not acknowledge the prompt');
+
+  await pauseClock(context, page);
+  fx.fail.set('/api/agents', { mode: 'reply', times: 1, status: 503, headers: { 'retry-after': '7' },
+    body: { error: { code: 'busy', message: 'Host busy' } } });
+  await domClick(page, '#list-refresh');
+  const retry = '#banner-offline button';
+  await textUntil(page, '#banner-offline', 'Retrying in 7s', 'detail shares Retry-After');
+  await textUntil(page, '#list-offline', 'Retrying in 7s', 'list shares Retry-After');
+  const beforeRetry = await fetchCount(page, '/api/agents');
+  await page.setViewportSize({ width: 390, height: 640 });
+  await until('list hidden while runless detail remains', async () => !await exists(page, '.list-page'));
+  await domClick(page, retry);
+  await context.clock.runFor(6500);
+  await page.setViewportSize({ width: 1024, height: 720 });
+  await textUntil(page, '#list-offline', 'Retrying in 1s', 'deadline survives resizing');
+  await domClick(page, '#list-refresh');
+  await domClick(page, retry);
+  check(await fetchCount(page, '/api/agents') === beforeRetry, 'refresh or resizing bypassed Retry-After');
+
+  fx.fail.set('/api/agents', { mode: 'hold', times: 1 });
+  await context.clock.runFor(600);
+  await until('retry starts at the shared deadline', () => fx.held.length === 1);
+  await domClick(page, '#list-refresh');
+  await domClick(page, retry);
+  check(await fetchCount(page, '/api/agents') === beforeRetry + 1, 'both panes started duplicate Agents reads');
+  fx.rows = [{ ...agent, run: 'run-7' }];
+  await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
+  await context.clock.resume();
+  await textUntil(page, '#timeline', 'Message 45', 'promoted runless detail loads its recorded timeline');
+  check(hashOf(page) === detailHash() && !await exists(page, '#list-offline, #banner-offline'),
+    'promotion lost the tab or retained stale feedback');
+}
+
+async function desktopSplitMove(open) {
+  for (const leave of [false, true]) {
+    const { page, fx } = await open({ viewport: { width: 1024, height: 720 } });
+    await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+    const agent = row(fx, AGENT_ID, 'busy');
+    const neighbor = row(fx, 'live:dev:8', 'busy');
+    const destination = row(fx, 'live:dev:9', 'busy', { tab_group: { id: 4, name: 'Review' } });
+    fx.rows = [agent, neighbor, destination];
+    await openList(page);
+    await expectSelection(page, agent, 'timeline');
+    const source = groupRoute('browser-check', 0);
+    await page.click('#overflow-button');
+    await page.click('#action-move');
+    const move = page.locator('#sheet-move');
+    const submit = move.getByRole('button', { name: 'Move agent', exact: true });
+    await move.getByLabel('Group', { exact: true }).selectOption('4');
+    await move.getByLabel('Tab', { exact: true }).selectOption('other');
+    if (!leave) {
+      fx.fail.set('/api/agent/move', { mode: 'reply', times: 1, status: 409,
+        body: { error: { code: 'unavailable', message: 'Destination unavailable' } } });
+      await submit.click();
+      await textUntil(page, '#sheet-move [role="alert"]', 'Destination unavailable', 'move failed');
+      check(hashOf(page) === source, 'failed Move changed the group URL');
+      await expectSelection(page, agent, 'timeline');
+      await holdResponse(page, '/api/agents');
+      await submit.click();
+      await waitForHeldResponse(page);
+      await until('Move promotes the preview while Agents is held', () => hashOf(page) === detailHash());
+      await expectSelection(page, agent, 'timeline');
+      await textUntil(page, '#agent-group-title', 'Default', 'source group before response delivery');
+      await releaseResponse(page);
+      await textUntil(page, '#agent-group-title', 'Review', 'moved agent follows into the destination group');
+      await expectSelection(page, agent, 'timeline');
+      await page.goBack();
+      await until('Back returns to the source group', () => hashOf(page) === source);
+      await expectSelection(page, neighbor, 'timeline');
+    } else {
+      await holdResponse(page, '/api/agent/move');
+      await submit.click();
+      await waitForHeldResponse(page);
+      const laterEntry = detailHash(agent.run, 'details', agent.id);
+      await page.evaluate((hash) => { location.hash = hash; }, laterEntry);
+      await expectSelection(page, agent, 'details');
+      await releaseResponse(page);
+      await textUntil(page, '#toast', 'Agent moved.', 'late Move completed');
+      check(hashOf(page) === laterEntry, 'late Move changed the active history entry for the same agent');
+      await expectSelection(page, agent, 'details');
+    }
+  }
+}
+
+async function desktopSplitLandscapeHeader(open) {
+  const { page, fx } = await open({ viewport: { width: 844, height: 390 } });
+  await useSlowPolling(page);
+  await page.addInitScript(() => {
+    document.addEventListener('DOMContentLoaded', () => {
+      document.documentElement.style.setProperty('--safe-left', '47px');
+      document.documentElement.style.setProperty('--safe-right', '47px');
+    });
+  });
+  fx.rows = [
+    row(fx, AGENT_ID, 'waiting'),
+    ...Array.from({ length: 8 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'idle')),
+    row(fx, 'live:dev:9', 'idle', { tab_group: { id: 4, name: 'Review' } }),
+  ];
+  await openList(page);
+  const controls = ['#list-next-waiting', '#start-agent', '#switch-group', '#list-refresh', '#menu-button'];
+  await page.locator('.list-page').evaluate((el) => { el.scrollTop = 320; });
+  await until('wrapped header clears the sticky heading', () => page.evaluate((selectors) => {
+    const header = document.querySelector('#list-header').getBoundingClientRect();
+    const list = document.querySelector('.list-page');
+    const heading = document.querySelector('#agent-group-title').getBoundingClientRect();
+    const rects = selectors.map((selector) => document.querySelector(selector).getBoundingClientRect());
+    return list.scrollTop > 0 && header.height >= 88 && Math.abs(heading.top - header.bottom) < 2
+      && rects.every((r) => r.left >= 47 && r.right <= list.clientWidth && r.bottom <= heading.top + 1
+        && r.width >= 44 && r.height >= 44);
+  }, controls));
+  for (const [button, sheet] of [['#start-agent', '#sheet-start'], ['#switch-group', '#sheet-groups'], ['#menu-button', '#sheet-menu']]) {
+    await page.click(button);
+    await page.locator(sheet).locator('.sheet-close').click();
+  }
+  await idle(page);
+  const reads = fx.count('/api/agents');
+  await page.click('#list-refresh');
+  await until('landscape Refresh starts a read', () => fx.count('/api/agents') > reads);
+  await page.click('#list-next-waiting');
+  check(await page.locator(cardSelector(AGENT_ID) + ' .agent-open-area').evaluate((el) => el === document.activeElement),
+    'landscape waiting shortcut did not focus the card');
+}
+
+async function desktopSplitClose(open) {
+  const { page, fx } = await open({ viewport: { width: 1024, height: 720 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  const agent = row(fx, AGENT_ID, 'busy');
+  fx.rows = [agent];
+  await openList(page);
+  const card = page.locator(cardSelector(agent.id) + ' .agent-open-area');
+  await card.click();
+  await page.click('#overflow-button');
+  await page.click('#action-close');
+  await idle(page);
+  await holdResponse(page, '/api/agents');
+  await page.locator('#sheet-close-agent').getByRole('button', { name: 'Close agent', exact: true }).click();
+  await waitForHeldResponse(page);
+  check(await card.isVisible() && !await exists(page, '#sheet-close-agent') && !hashOf(page).startsWith('#/a/'),
+    'close confirmation or detail URL survived a successful close');
+  await releaseResponse(page);
+  await textUntil(page, '#list-empty', 'No agents', 'closed preview removed by the immediate refresh');
+  check(!await exists(page, '.detail-page') && fx.count('/api/agent/close') === 1, 'closed agent remained or close was resent');
+}
+
+async function desktopSplitLatest(open) {
+  const { page, fx } = await open({ viewport: { width: 1024, height: 720 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  const agent = row(fx, AGENT_ID, 'busy');
+  fx.rows = [agent];
+  await openList(page);
+  await expectSelection(page, agent, 'timeline');
+  const group = hashOf(page);
+  const entry = await page.evaluate(() => history.state.yinzIndex);
+  await page.click('#tab-details');
+  await textUntil(page, '#details', 'run-7', 'preview promoted to Details');
+  await idle(page);
+  await holdResponse(page, '/api/history');
+  await page.click('#details-latest');
+  await waitForHeldResponse(page);
+  await page.goBack();
+  await expectSelection(page, agent, 'timeline');
+  await releaseResponse(page);
+  check(hashOf(page) === group && await page.evaluate(() => history.state.yinzIndex) === entry,
+    'late Latest response replaced the group entry');
+  await page.goForward();
+  await expectSelection(page, agent, 'details');
+  await page.click('#details-latest');
+  await expectSelection(page, agent, 'timeline');
+  check(hashOf(page) === detailHash(), 'Latest did not open the explicit Timeline');
+}
+
+async function desktopSplitControls(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 720 } });
+  const first = row(fx, 'live:dev:8', 'idle');
+  const filler = Array.from({ length: 14 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'idle'));
+  const waiting = row(fx, AGENT_ID, 'waiting');
+  fx.rows = [first, ...filler, waiting];
+  await openList(page);
+  await expectSelection(page, first, 'timeline');
+  await page.click('#list-next-waiting');
+  const card = page.locator(`${cardSelector(waiting.id)} .agent-open-area`);
+  check(await card.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    return document.activeElement === el && rect.top >= document.querySelector('.section-title').getBoundingClientRect().bottom - 1
+      && rect.bottom <= document.querySelector('.list-page').clientHeight + 1;
+  }), 'Next waiting agent did not reveal and focus the card in the list');
+  const offset = await page.locator('.list-page').evaluate((el) => { window.testListNode = el; return el.scrollTop; });
+  check(offset > 0, 'waiting card did not require a list scroll');
+  async function listStayed() {
+    check(await page.evaluate((offset) => {
+      const list = document.querySelector('.list-page');
+      return list === window.testListNode && Math.abs(list.scrollTop - offset) <= 1 && window.scrollY === 0;
+    }, offset), 'detail navigation or interaction moved or remounted the list');
+  }
+  await page.keyboard.press('Enter');
+  await expectSelection(page, waiting, 'term');
+  await terminalFits(page);
+  await listStayed();
+  await page.locator('.xterm-screen').click();
+  await page.keyboard.type('hi');
+  await until('input delivered to the displayed terminal', () => {
+    const writes = fx.bodies('/api/agent/term/input');
+    return writes.every((body) => body.agent.id === waiting.id) &&
+      Buffer.concat(writes.map((body) => Buffer.from(body.data, 'base64'))).toString() === 'hi';
+  });
+  await page.click('#tab-timeline');
+  await textUntil(page, '#timeline', 'Message 45', 'live timeline in split');
+  const timeline = page.locator('#timeline');
+  const bottom = await timeline.evaluate((el) => el.scrollTop);
+  await timeline.evaluate((el) => { el.scrollTop = 0; });
+  check(bottom > 0 && await timeline.evaluate((el) => el.scrollTop) === 0, 'timeline did not scroll separately');
+  await listStayed();
+  await page.click('#tab-details');
+  await textUntil(page, '#details', 'run-7', 'details remain usable beside the list');
+  await listStayed();
+  await page.click('#tab-term');
+  const before = await page.locator('.term-stage').boundingBox();
+  await page.setViewportSize({ width: 980, height: 700 });
+  await terminalFits(page);
+  check((await page.locator('.term-stage').boundingBox()).width < before.width, 'terminal did not resize with the pane');
+  await noHorizontalOverflow(page, 'resized split terminal');
 }
 
 async function groupedAgentList(open) {
@@ -2427,16 +2872,16 @@ async function assertPeerRecovery(page, texts) {
   check(await page.locator('#tab-term').isDisabled(), 'an unverified peer allowed Screen');
 }
 
-async function useSlowListPolling(page) {
-  await page.addInitScript(() => {
+async function useSlowPolling(page, poll = { list_ms: 600000 }) {
+  await page.addInitScript((poll) => {
     document.addEventListener('readystatechange', () => {
       const node = document.getElementById('yinz-config');
       if (document.readyState === 'interactive' && node) {
         const config = JSON.parse(node.textContent);
-        node.textContent = JSON.stringify({ ...config, poll: { ...config.poll, list_ms: 600000 } });
+        node.textContent = JSON.stringify({ ...config, poll: { ...config.poll, ...poll } });
       }
     });
-  });
+  }, poll);
 }
 
 async function manageAgent(open) {
@@ -2448,7 +2893,7 @@ async function manageAgent(open) {
     check(await submit.isDisabled(), 'malformed inventory enabled submission');
     await sheet.getByRole('button', { name: 'Retry', exact: true }).click();
   };
-  await useSlowListPolling(page);
+  await useSlowPolling(page);
   fx.rows = [];
   await openApp(page, '#/');
   await textUntil(page, '#list-empty', 'No agents', 'empty list');
@@ -2596,7 +3041,7 @@ async function releaseResponse(page) {
 
 async function manageLateLaunch(open, returnToOrigin) {
   const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
-  await useSlowListPolling(page);
+  await useSlowPolling(page);
   const first = row(fx, 'live:dev:8', 'idle');
   const second = row(fx, 'live:dev:9', 'idle', { tab_group: { id: 1, name: 'Review' } });
   fx.rows = [first, second];
@@ -2634,7 +3079,7 @@ async function manageLateLaunch(open, returnToOrigin) {
 
 async function manageLaunchWait(open, mode) {
   const { page, fx, context } = await open({ viewport: { width: 320, height: 640 }, clock: mode === 'expiry' });
-  if (mode === 'expiry') await useSlowListPolling(page);
+  if (mode === 'expiry') await useSlowPolling(page);
   fx.rows = [];
   await openApp(page, '#/');
   await page.click('#start-agent');
@@ -3185,7 +3630,7 @@ async function swampAppearance(open) {
     await signIn(page);
     await until('agent cards', () => exists(page, 'li.agent-card'));
     await emulate(page, scheme);
-    const card = await page.evaluate(() => getComputedStyle(document.querySelector('li.agent-card')).backgroundColor);
+    const card = await page.evaluate(() => getComputedStyle(document.querySelector('li.agent-card:not(:has([aria-current="page"]))')).backgroundColor);
     check(card === 'rgb(26, 26, 26)', `card surface under ${scheme} preference`);
     await page.evaluate((hash) => { location.hash = hash; }, detailHash('run-7', 'term'));
     await terminalFits(page);
@@ -3750,7 +4195,7 @@ async function offlineRetryAfter(open) {
   let c = await n();
   fx.fail.set('/api/agents', { mode: 'abort', times: Infinity });
   await step(3100, c + 1, 'poll after 3 s');
-  await textUntil(page, '#banner-offline', 'Offline', 'offline banner');
+  await textUntil(page, '#list-offline', 'Offline', 'offline banner');
   check(await page.evaluate(() => document.querySelector('#main').classList.contains('is-stale')), 'stale list not marked');
   c = await n();
   await step(2100, c + 1, 'first 2 s backoff retry');
@@ -3761,8 +4206,8 @@ async function offlineRetryAfter(open) {
   fx.fail.set('/api/agents', { mode: 'reply', times: Infinity, status: 503, headers: { 'retry-after': '7' }, body: { error: { code: 'busy', message: `Host busy ${XSS(6)}` } } });
   c = await n();
   await step(8100, c + 1, 'retry after 8 s backoff');
-  await textUntil(page, '#banner-offline', /Retrying in 7s/, 'Retry-After countdown');
-  check(((await textOf(page, '#banner-offline')) || '').includes('Host busy <img'), 'server error message not shown as text');
+  await textUntil(page, '#list-offline', /Retrying in 7s/, 'Retry-After countdown');
+  check(((await textOf(page, '#list-offline')) || '').includes('Host busy <img'), 'server error message not shown as text');
   await noInjection(page);
   c = await n();
   await domClick(page, '#list-refresh');
@@ -3770,11 +4215,11 @@ async function offlineRetryAfter(open) {
   check((await n()) === c, 'manual refresh ignored Retry-After');
   // The countdown re-renders on a one-second interval whose phase is arbitrary.
   await context.clock.runFor(2000);
-  await textUntil(page, '#banner-offline', /Retrying in [56]s/, 'countdown ticks');
+  await textUntil(page, '#list-offline', /Retrying in [56]s/, 'countdown ticks');
   await step(4800, c, 'no request before Retry-After');
   fx.fail.delete('/api/agents');
   await step(300, c + 1, 'request once Retry-After passed');
-  await until('banner cleared after recovery', async () => !(await exists(page, '#banner-offline')));
+  await until('banner cleared after recovery', async () => !(await exists(page, '#list-offline')));
   // Detail tail read rate limited with Retry-After.
   await context.clock.resume();
   await page.evaluate((h) => { location.hash = h; }, detailHash());
@@ -3910,7 +4355,7 @@ async function goneRetargetStored(open) {
   await textUntil(page, '#timeline', 'Retargeted run message', 'new run content');
   check(!((await textOf(page, '#timeline')) || '').includes('Message 45'), 'old run events survived the retarget');
   fx.retarget = false;
-  // Same-agent hash edits keep the mounted view (by design, for retargets); go via the list.
+  // Reopen the original run from Agents to browse its recorded lineage.
   await page.evaluate(() => { location.hash = '#/'; });
   await until('agent cards', () => exists(page, 'li.agent-card'));
   await page.evaluate((h) => { location.hash = h; }, detailHash('run-7', 'details'));
@@ -4002,6 +4447,16 @@ async function main() {
   for (const width of [320, 390]) {
     for (const scheme of ['light', 'dark']) await scenario(`compact agent list ${width}px ${scheme}`, (open) => compactAgentList(open, width, scheme));
   }
+  await scenario('desktop split navigation across 719px, 720px and 1440px', desktopSplitNavigation);
+  await scenario('list scroll survives both split breakpoint transitions', desktopSplitListPosition);
+  await scenario('desktop split rejected peer card reopens', desktopSplitPeerReopen);
+  await scenario('desktop split rejected runless peer waits for fresh verification', desktopSplitRunlessPeerReopen);
+  await scenario('desktop split shares a runless Agents lookup across resizing', desktopSplitSharedAgents);
+  await scenario('desktop split Move promotes the preview and preserves Back', desktopSplitMove);
+  await scenario('desktop split landscape inset header actions fit and work', desktopSplitLandscapeHeader);
+  await scenario('desktop split close dismisses the preview confirmation', desktopSplitClose);
+  await scenario('desktop split Latest preserves Back', desktopSplitLatest);
+  await scenario('desktop split scrolling and live controls', desktopSplitControls);
   await scenario('compact agent list 1024px desktop', (open) => compactAgentList(open, 1024, 'light'));
   await scenario('short phone viewport with a long retry and sparse cached card', cachedAgentList);
   await scenario('Agents group membership, fallback and poll updates', groupedAgentList);

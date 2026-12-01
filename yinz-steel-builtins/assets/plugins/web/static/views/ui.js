@@ -56,9 +56,11 @@ export function usePoller({ key, run, intervalMs, enabled = true, env }) {
       poller.stop();
       if (pollerRef.current === poller) pollerRef.current = null;
     };
-  }, [key, enabled, intervalMs]);
-  const refresh = useCallback(() => (pollerRef.current ? pollerRef.current.refresh() : Promise.resolve(null)), []);
-  return [state, refresh];
+  }, [key, enabled]);
+  useEffect(() => { pollerRef.current?.setIntervalMs(intervalMs); }, [intervalMs]);
+  const refresh = useCallback((options) => (pollerRef.current ? pollerRef.current.refresh(options) : Promise.resolve(null)), []);
+  const requestId = useCallback(() => pollerRef.current?.requestId ?? 0, []);
+  return [enabled ? state : null, refresh, requestId];
 }
 
 export function Banner({ id, tone = 'info', children, actions, focusRef }) {
