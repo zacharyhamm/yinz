@@ -579,6 +579,13 @@ fn native_session_inventory_shutdown_drains_the_child_with_local_scan_still_held
 #[test]
 fn native_session_inventory_dispatch_uses_the_last_successful_environment_reload() {
     let mut peer = Peer::open(Some("mixed"));
+    let sockets = peer.window.app.paths.socket_dir();
+    std::fs::create_dir_all(sockets.parent().unwrap()).unwrap();
+    std::fs::write(sockets, b"not a directory").unwrap();
+    let local_error = format!(
+        "could not scan local session sockets: {}",
+        std::io::Error::from(std::io::ErrorKind::NotADirectory)
+    );
     let cache = peer.window.app.paths.cache_dir();
     for alias in ["unavailable", "empty", "failed"] {
         yinz_runtime::remote_hosts::remember(cache, alias).unwrap();
@@ -630,18 +637,26 @@ exec /bin/cat "$INPUT/$host"
                     && e.name.as_deref() == Some(name)
             }) && inv.entries.iter().all(|e| e.status != "loading…")
             {
-                for host in ["empty", "unavailable"] {
-                    assert!(inv
-                        .entries
-                        .iter()
-                        .any(|e| e.destination == Destination::Remote(host.into())
-                            && e.status == "no live sessions"));
+                for (machine, status) in [
+                    (Destination::Remote("empty".into()), "no live sessions"),
+                    (
+                        Destination::Remote("unavailable".into()),
+                        "sessions are unresponsive or inaccessible",
+                    ),
+                    (Destination::Local, local_error.as_str()),
+                ] {
+                    assert!(
+                        inv.entries.iter().any(|e| e.destination == machine
+                            && e.name.is_none()
+                            && e.status == status),
+                        "{machine:?}: {inv:?}"
+                    );
                 }
                 assert!(inv
                     .entries
                     .iter()
                     .any(|e| e.destination == Destination::Remote("failed".into())
-                        && e.status.contains("failed")));
+                        && e.status.contains("check SSH")));
                 assert_eq!(inv.entries.len(), 5);
                 break;
             }

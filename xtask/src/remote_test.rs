@@ -61,6 +61,19 @@ pub fn main(sh: &Shell, flags: flags::RemoteTest) -> anyhow::Result<()> {
         }
     }
 
+    if flags.test
+        && let Some(name) = flags
+            .args
+            .iter()
+            .filter_map(|arg| arg.to_str())
+            .find(|name| name.starts_with("tests::native_terminal_remote_ssh::inventory_ssh::"))
+    {
+        anyhow::bail!(
+            "Inventory SSH tests acquire their own fixture lease. After 'cargo x remote-test --build', run:\n\
+             cargo x test -- -p yinz --bin yinz --run-ignored only -j 1 -E 'test(={name})' --no-tests fail"
+        );
+    }
+
     use yinz_test_support::remote_fixture::{clean_head, Identity, Lease};
     let lease = Lease::acquire()?;
     match (flags.build, flags.test, flags.clean) {

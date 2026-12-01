@@ -2098,6 +2098,9 @@ exec /bin/cat "$FIXTURE/$host.json"
 #[test]
 fn ansi_session_inventory_polls_replaces_and_retires_scoped_ids() {
     let (dir, paths, mut config) = inventory_fixture();
+    std::fs::create_dir_all(paths.socket_dir()).unwrap();
+    let _unresponsive =
+        std::os::unix::net::UnixListener::bind(paths.socket_dir().join("wedged")).unwrap();
     let args = Default::default();
     let os = FakeClientOsApi::new();
     let mut sessions = Sessions::new(
@@ -2153,9 +2156,20 @@ fn ansi_session_inventory_polls_replaces_and_retires_scoped_ids() {
                     assert_eq!(row.name.as_deref(), Some("same"))
                 },
                 Destination::Remote(host) if host == "failure" => {
-                    assert!(row.status.contains("failed"))
+                    assert!(row.status.contains("check SSH"))
                 },
-                _ => assert_eq!(row.status, "no live sessions"),
+                Destination::Remote(host) if host == "empty" => {
+                    assert_eq!(row.name, None);
+                    assert_eq!(row.status, "no live sessions");
+                },
+                destination => {
+                    assert!(
+                        destination == Destination::Local
+                            || destination == Destination::Remote("unavailable".into())
+                    );
+                    assert_eq!(row.name, None);
+                    assert_eq!(row.status, "sessions are unresponsive or inaccessible");
+                },
             }
         }
         assert_eq!(

@@ -269,6 +269,9 @@ exclusive use of the fixture across local accounts. Setup records the checkout, 
 nonce. Each case verifies that identity through the fixture alias before and
 after its run. The signal case opens the graphical CLI and needs a working
 Linux display or macOS desktop. The polling case uses a display-free window.
+Run these two cases with the exact nextest selections below. Each case takes
+the fixture lease itself. Passing its name to `remote-test --test` prints the
+corresponding command and exits with an error.
 
 ```sh
 cargo x remote-test --build

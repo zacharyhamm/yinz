@@ -70,3 +70,31 @@ fn other_commands_and_their_positionals_are_untouched() {
     );
     assert_eq!(split(&["xtask", "ci", "check"]), ["xtask", "ci", "check"]);
 }
+
+#[test]
+fn remote_test_redirects_exact_inventory_ssh_cases() {
+    let shell = xshell::Shell::new().unwrap();
+    for case in [
+        "window_polls_inventory_over_ssh",
+        "graphical_cli_reaps_inventory_ssh_on_signal",
+    ] {
+        let name = format!("tests::native_terminal_remote_ssh::inventory_ssh::{case}");
+        let args = ["remote-test", "--test", "--", "--exact", &name]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let super::flags::XtaskCmd::RemoteTest(flags) =
+            super::flags::Xtask::from_vec(args).unwrap().subcommand
+        else {
+            panic!("expected remote-test");
+        };
+        let message = super::remote_test::main(&shell, flags)
+            .unwrap_err()
+            .to_string();
+        let command = format!(
+            "cargo x test -- -p yinz --bin yinz --run-ignored only -j 1 \
+             -E 'test(={name})' --no-tests fail"
+        );
+        assert!(message.lines().any(|line| line == command), "{message}");
+    }
+}

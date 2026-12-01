@@ -32,7 +32,6 @@ pub fn local_rows(paths: &RuntimePaths) -> Result<Vec<PickerRow>> {
         .map_err(std::io::Error::from)
         .context("scan client-local sessions")?
         .into_iter()
-        .filter(|(_, _, listing)| *listing == SessionListing::Running)
         .map(|(name, age, listing)| PickerRow {
             label: format!("Local / {name}"),
             destination: Some(yinz_cli::session_picker::Destination::Local(name)),
@@ -136,8 +135,21 @@ impl Discovery {
             hosts,
             move |host, stop| {
                 let mut rows = query(host, stop)?;
+                let unavailable = rows.iter().any(|row| {
+                    matches!(
+                        row.listing,
+                        SessionListing::Unresponsive | SessionListing::Denied
+                    )
+                });
                 rows.retain(|row| row.listing == SessionListing::Running);
-                Ok(rows)
+                if rows.is_empty() && unavailable {
+                    Ok(host_status(
+                        host,
+                        "sessions are unresponsive or inaccessible",
+                    ))
+                } else {
+                    Ok(rows)
+                }
             },
             before_spawn,
         )?;
@@ -181,6 +193,16 @@ impl Discovery {
                     let rows = match result {
                         Ok(rows) if rows.is_empty() => host_status(&host, "no live sessions"),
                         Ok(rows) => rows,
+                        Err(error) if host.is_empty() => {
+                            log::warn!("local session discovery: {error:#}");
+                            host_status(
+                                &host,
+                                &format!(
+                                    "could not scan local session sockets: {}",
+                                    error.root_cause()
+                                ),
+                            )
+                        },
                         Err(error) => {
                             log::warn!("remote session discovery on {host}: {error:#}");
                             if let Some(limit) =
