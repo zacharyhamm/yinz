@@ -2914,6 +2914,10 @@ impl App {
                     &self.wake_reader,
                 );
                 if !request.token.is_empty() && self.lost.borrow().is_none() {
+                    #[cfg(test)]
+                    if let Some(observe) = &self.requests.hooks.encoder {
+                        observe(&outcome);
+                    }
                     let sender = &self
                         .sender
                         .as_ref()

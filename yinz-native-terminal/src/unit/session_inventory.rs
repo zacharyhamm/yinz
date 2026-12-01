@@ -374,6 +374,18 @@ fn native_session_inventory_partial_start_keeps_capacity_until_host_and_socket_w
 fn native_session_inventory_reply_policy_refuses_large_snapshots_and_restores_normal_writes() {
     for timeout in [None, Some(yinz_client::remote_recovery::WRITE_TIMEOUT)] {
         let mut peer = Peer::open(None);
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let observed = refusals.clone();
+        peer.window.app.requests.hooks.encoder = Some(Arc::new(move |outcome| match outcome {
+            Ok(ClientReply::Inventory(inv)) => {
+                assert!(serde_json::to_vec(inv).unwrap().len() <= 256 * 1024)
+            },
+            Err(message) => {
+                assert!(message.len() < 128);
+                observed.fetch_add(1, Ordering::SeqCst);
+            },
+            _ => {},
+        }));
         peer.window.app.write_timeout = timeout;
         peer.socket.set_write_timeout(timeout).unwrap();
         let host = "a".repeat(256 * 1024);
@@ -411,6 +423,7 @@ fn native_session_inventory_reply_policy_refuses_large_snapshots_and_restores_no
         assert_eq!(peer.socket.write_timeout().unwrap(), timeout);
         peer.request(ClientRequest::CancelAll).unwrap();
         assert_eq!(peer.socket.write_timeout().unwrap(), timeout);
+        assert!(refusals.load(Ordering::SeqCst) >= 4);
         peer.responsive();
     }
 }
@@ -822,4 +835,79 @@ fn native_session_inventory_partial_start_reports_a_live_failure_after_join() {
             assert!(Instant::now() < end);
         }
     }
+}
+
+#[test]
+fn native_session_inventory_replacement_recovery_retires_queued_work_before_it_can_start() {
+    let mut peer = Peer::open(Some("fixture"));
+    let (entered, release, scans) = held_scan(&mut peer, true);
+    peer.poll("reused");
+    entered
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap();
+    peer.poll("queued");
+    peer.window.app.recovery = Some(Recovery::new(
+        "fixture".into(),
+        Replacements::default().reattach(),
+    ));
+    peer.window
+        .app
+        .lose_connection("lost test forward".into(), Instant::now());
+    assert!(peer.window.app.recovering());
+    // A staged recovery and the original reader can both have pending wakes
+    // while the old query retires. Neither is an active session request.
+    peer.window
+        .app
+        .dispatch_user_event(0, || panic!("retired source wake requested exit"));
+    let (sender, mut destination) = switch_peer();
+    let now = Instant::now();
+    let events = stage_test_switch(
+        &mut peer.window.app,
+        7,
+        now,
+        Ok(("replacement".into(), sender)),
+    );
+    peer.window.app.receive_switch(7, now).unwrap();
+    events.send(Ok(destination_frame())).unwrap();
+    peer.window.app.receive_switch(7, now).unwrap();
+    let send = |request, token: &str| {
+        events
+            .send(Ok(ServerToClientMsg::SessionRequest(Request {
+                token: token.into(),
+                request,
+            })))
+            .unwrap()
+    };
+    send(ClientRequest::Inventory("reused".into()), "new");
+    peer.window
+        .app
+        .dispatch_user_event(7, || panic!("replacement exited"));
+    send(
+        ClientRequest::Switch(SwitchRequest::Cancel("reused".into())),
+        "cancel",
+    );
+    peer.window
+        .app
+        .dispatch_user_event(7, || panic!("cancel exited"));
+    for token in ["new", "cancel"] {
+        loop {
+            if let ClientToServerMsg::SessionReply(reply) =
+                destination.recv_client_msg().msg().unwrap().0
+            {
+                assert_eq!(reply.token, token);
+                break;
+            }
+        }
+    }
+    release.send(()).unwrap();
+    loop {
+        let id = peer.window.next_inventory_test_wake();
+        peer.window
+            .app
+            .dispatch_user_event(id, || panic!("retirement exited"));
+        if id == INVENTORY_WAKE {
+            break;
+        }
+    }
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
 }

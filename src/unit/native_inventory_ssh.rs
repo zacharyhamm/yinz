@@ -7,6 +7,7 @@ use nix::{
     sys::signal::{kill, killpg, Signal},
     unistd::Pid,
 };
+use std::io::{Read, Write};
 use std::{
     fs,
     os::unix::{
@@ -278,7 +279,7 @@ fn signal_cli(dir: &Path, name: &str) -> Result<()> {
 for arg do
     shift
     case "$arg" in *remote-sessions*)
-        arg="echo arrived > {guest}/arrived; timeout 90 sh -c 'while [ ! -f {guest}/release ]; do sleep .1; done'; $arg";;
+        arg="set -e; exec 9>{guest}/arrived; flock -x 9; echo arrived >&9; timeout 90 sh -c 'while [ ! -f {guest}/release ]; do sleep .1; done'; $arg";;
     esac
     set -- "$@" "$arg"
 done
@@ -310,16 +311,26 @@ exec "$INVENTORY_SSH" "$@"
     peer.ack(1)?;
     yinz_runtime::remote_hosts::remember(paths.cache_dir(), ALIAS)?;
     peer.request("signal", "held")?;
-    let mut held = Peer::new(accept(&source)?)?;
+    let mut response = accept(&source)?;
+    let mut held = Peer::new(response.try_clone()?)?;
     ensure!(
         matches!(held.next()?, Client::ConnStatus),
         "expected client-local scan"
     );
+    // Deliver the start of one ordinary response at two phase boundaries. A
+    // broken connection at either boundary fails the test. The remaining
+    // payload stays with the peer until the CLI and its SSH child have exited.
+    let (encoded, mut bytes) = UnixStream::pair()?;
+    Peer::new(encoded)?.advertise()?;
+    let mut header = [0; 4];
+    bytes.read_exact(&mut header)?;
+    response.write_all(&header[..2])?;
     until("guest discovery arrival", || {
         fs::read_to_string(&barrier)
             .ok()
             .filter(|s| s.trim() == "arrived")
     })?;
+    response.write_all(&header[2..])?;
     let child: i32 = fs::read_to_string(&pidfile)?.trim().parse()?;
     kill(Pid::from_raw(cli.id() as i32), Signal::SIGTERM)?;
     let status = until("graphical CLI shutdown", || cli.try_wait().transpose())??;
@@ -336,7 +347,7 @@ exec "$INVENTORY_SSH" "$@"
         .context("missing local probe")?
         .1;
     ensure!(
-        !scan.contains(" reply Unresponsive "),
+        !scan.contains(" reply Unresponsive ") && !scan.contains(" reply Alive "),
         "local probe expired before the signal fence"
     );
     ensure!(
@@ -447,7 +458,9 @@ fn case(signal: bool) -> Result<()> {
     })();
     fs::write(shared.join("release"), "")?;
     let cleanup = if signal {
-        Ok(String::new())
+        // Descendants of the gated command inherit fd 9. Wait for the guest
+        // command too before removing its release marker and temporary files.
+        ssh(&format!("f=/usr/src/yinz/remote-test/{name}/arrived; if test -e \"$f\"; then flock -w 8 \"$f\" true; fi"), OP)
     } else {
         ssh(&format!("yinz kill-session {name}"), OP)
     };

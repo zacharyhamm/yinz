@@ -152,8 +152,11 @@ impl Drop for Query<'_> {
 type LocalQuery =
     Arc<dyn Fn(&RuntimePaths) -> Result<Vec<yinz_cli::session_picker::PickerRow>> + Send + Sync>;
 #[cfg(test)]
+type EncoderObserver = Arc<dyn Fn(&Outcome) + Send + Sync>;
+#[cfg(test)]
 #[derive(Clone, Default)]
 pub(in crate::window) struct Hooks {
+    pub(in crate::window) encoder: Option<EncoderObserver>,
     pub(in crate::window) local: Option<LocalQuery>,
     pub(in crate::window) before_host: Option<Arc<dyn Fn(usize) -> io::Result<()> + Send + Sync>>,
 }

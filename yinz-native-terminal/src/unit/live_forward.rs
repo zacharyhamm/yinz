@@ -33,6 +33,13 @@ impl Drop for ForwardedWindow {
 }
 
 impl ForwardedWindow {
+    #[cfg(test)]
+    pub(super) fn next_inventory_test_wake(&self) -> u64 {
+        self.wakes
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap()
+    }
+
     /// Load config as the window does, then open the forwarded attachment.
     pub fn start(
         opts: CliArgs,
