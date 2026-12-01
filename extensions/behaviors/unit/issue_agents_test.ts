@@ -8090,7 +8090,10 @@ Deno.test("assignment files are published before any prompt and failures send no
 });
 
 /** Rebuilds a never-delivered contract-3 task as a saved contract-2 task. */
-async function savedContractTwo(h: ReturnType<typeof harness>) {
+async function savedContractTwo(
+  h: ReturnType<typeof harness>,
+  stackWorkers = true,
+) {
   h.controls.failPublish = "Stop before delivery";
   await rejects(
     () =>
@@ -8107,7 +8110,11 @@ async function savedContractTwo(h: ReturnType<typeof harness>) {
     beforeDigest: _digest,
     ...rest
   } = current;
-  const base = { ...rest, contractVersion: 2 as const };
+  const base = {
+    ...rest,
+    config: { ...rest.config, stackWorkers },
+    contractVersion: 2 as const,
+  };
   const submission = {
     ...current.submission!,
     assignmentDigest: evidenceDigest(
@@ -8136,6 +8143,16 @@ async function savedContractTwo(h: ReturnType<typeof harness>) {
   h.resources.set("agent-task", legacy);
   return legacy;
 }
+
+Deno.test("resuming a legacy task preserves its original cleanup eligibility", async () => {
+  for (const stacked of [true, false]) {
+    const h = harness();
+    await savedContractTwo(h, stacked);
+    await h.methods.resume_agent.execute({}, h.context);
+    equal(h.controls.cleanupCalls, stacked ? 1 : 0);
+    equal(h.calls.length, 1);
+  }
+});
 
 Deno.test("saved contract-2 tasks replay their original prompt byte-for-byte without assignment files", async () => {
   const h = harness();

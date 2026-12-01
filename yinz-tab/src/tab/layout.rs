@@ -1,50 +1,70 @@
 //! Applying, validating, and cycling pane layouts.
 
-use super::{StackList, Tab};
+use super::swap_layouts::SwapLayouts;
+use super::{StackList, StackListId, Tab};
 use crate::panes::PaneId;
 use crate::plugins::PluginId;
 use crate::pty_writer::PtyWriteInstruction;
 use crate::route::NotificationEnd;
 use crate::ClientId;
-use std::collections::HashMap;
-use yinz_panes::layout_applier::LayoutApplier;
+use std::collections::{HashMap, HashSet};
+use yinz_panes::layout_applier::{
+    LayoutApplier, LayoutPane, PreparedTiledLayout, WorkerLayoutSlot,
+};
 use yinz_panes::pane::HoldForCommand;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::input::layout::FloatingPaneLayout;
+use yinz_types::input::layout::Run;
 use yinz_types::input::layout::RunPluginOrAlias;
 use yinz_types::input::layout::SwapFloatingLayout;
 use yinz_types::input::layout::SwapTiledLayout;
 use yinz_types::input::layout::TiledPaneLayout;
 use yinz_types::internal_ids::TerminalId;
 
+pub(super) struct PreparedTiledSwap {
+    position: usize,
+    layout: PreparedTiledLayout,
+    ordinary_lists: Vec<StackListId>,
+}
+
 impl Tab {
     pub(super) fn layout_applier(
         &mut self,
         blocking_terminal: Option<(TerminalId, NotificationEnd)>,
     ) -> LayoutApplier<'_> {
-        LayoutApplier::new(
-            &self.viewport,
-            &self.senders,
-            &self.sixel_image_store,
-            &self.kitty_image_store,
-            &self.link_handler,
-            &self.terminal_emulator_colors,
-            &self.terminal_emulator_color_codes,
-            &self.character_cell_size,
-            &self.connected_clients_in_app,
-            &self.style,
-            &self.display_area,
-            &mut self.tiled_panes,
-            &mut self.floating_panes,
-            self.pane_frame_style,
-            &mut self.focus_pane_id,
-            self.os_api.as_ref(),
-            self.debug,
-            self.arrow_fonts,
-            self.styled_underlines,
-            self.osc8_hyperlinks,
-            self.explicitly_disable_kitty_keyboard_protocol,
-            blocking_terminal,
+        self.layout_parts(blocking_terminal).0
+    }
+
+    fn layout_parts(
+        &mut self,
+        blocking_terminal: Option<(TerminalId, NotificationEnd)>,
+    ) -> (LayoutApplier<'_>, &SwapLayouts) {
+        (
+            LayoutApplier::new(
+                &self.viewport,
+                &self.senders,
+                &self.sixel_image_store,
+                &self.kitty_image_store,
+                &self.link_handler,
+                &self.terminal_emulator_colors,
+                &self.terminal_emulator_color_codes,
+                &self.character_cell_size,
+                &self.connected_clients_in_app,
+                &self.style,
+                &self.display_area,
+                &mut self.tiled_panes,
+                &mut self.floating_panes,
+                self.pane_frame_style,
+                &mut self.focus_pane_id,
+                self.os_api.as_ref(),
+                self.debug,
+                self.arrow_fonts,
+                self.styled_underlines,
+                self.osc8_hyperlinks,
+                self.explicitly_disable_kitty_keyboard_protocol,
+                blocking_terminal,
+            ),
+            &self.swap_layouts,
         )
     }
 
@@ -332,29 +352,152 @@ impl Tab {
         Ok(())
     }
 
+    pub(super) fn prepare_tiled_swap(
+        &mut self,
+        incoming: Option<(PaneId, &Option<Run>)>,
+        new_worker_slot: bool,
+        search_backwards: bool,
+    ) -> Option<PreparedTiledSwap> {
+        self.revalidate_worker_stacks();
+        let mut slots = Vec::new();
+        let mut owned_lists = HashSet::new();
+        for stack in self.worker_stacks.values() {
+            let (&root, followers) = stack.members.split_first()?;
+            let (representative, followers) = match self.stack_list_id_of_member(&root) {
+                Some(id) => {
+                    owned_lists.insert(id);
+                    (self.stack_lists[&id].visible, vec![])
+                },
+                None => (root, followers.to_vec()),
+            };
+            slots.push(WorkerLayoutSlot {
+                representative,
+                followers,
+                member_count: stack.members.len(),
+            });
+        }
+        // Ordinary lists participate pane by pane. Match their hidden members without
+        // moving them or changing which member the client sees during a rejected probe.
+        let mut ordinary_lists = Vec::new();
+        let mut hidden_members = Vec::new();
+        for (id, list) in &self.stack_lists {
+            if !owned_lists.contains(id) && self.tiled_panes.panes_contain(&list.visible) {
+                ordinary_lists.push(*id);
+                for member in list
+                    .members
+                    .iter()
+                    .filter(|member| **member != list.visible)
+                {
+                    hidden_members.push(LayoutPane::existing(
+                        self.suppressed_panes.get(member)?.pane.as_ref(),
+                    ));
+                }
+            }
+        }
+        let followers: usize = slots.iter().map(|s| s.followers.len()).sum();
+        let count = self
+            .tiled_panes
+            .get_panes()
+            .count()
+            .checked_sub(followers)?
+            + hidden_members.len()
+            + usize::from(incoming.is_some());
+        if new_worker_slot && let Some((id, _)) = incoming {
+            slots.push(WorkerLayoutSlot {
+                representative: id,
+                followers: vec![],
+                member_count: 1,
+            });
+        }
+        let current_first = incoming.is_some() || self.swap_layouts.is_tiled_damaged();
+        let (applier, swaps) = self.layout_parts(None);
+        let (position, layout) =
+            swaps.find_tiled_layout(count, search_backwards, current_first, |layout| {
+                applier
+                    .prepare_tiled_relayout(layout, count, &slots, &hidden_members, incoming)
+                    .ok()
+            })?;
+        Some(PreparedTiledSwap {
+            position,
+            layout,
+            ordinary_lists,
+        })
+    }
+
+    fn apply_prepared_swap(&mut self, prepared: PreparedTiledSwap, preserve_focus: bool) {
+        for id in prepared.ordinary_lists {
+            let members = self.stack_lists[&id].members.clone();
+            self.drop_stack_list_ledger(id, &members);
+            for member in members {
+                if let Some(hidden) = self.suppressed_panes.remove(&member) {
+                    self.tiled_panes
+                        .add_pane_with_existing_geom(member, hidden.pane);
+                }
+            }
+        }
+        self.layout_applier(None)
+            .apply_prepared_tiled_layout(prepared.layout, preserve_focus);
+        self.swap_layouts.select_tiled_layout(prepared.position);
+    }
+
+    pub(super) fn place_in_prepared_layout(
+        &mut self,
+        mut pane: Box<dyn yinz_panes::pane::Pane>,
+        prepared: PreparedTiledSwap,
+        focus_client: Option<ClientId>,
+    ) -> Result<()> {
+        self.agent_tab_cleanup_allowed = false;
+        self.reserved_layout_slot = false;
+        let id = pane.pid();
+        pane.set_active_at(std::time::Instant::now());
+        self.tiled_panes.add_pane_with_existing_geom(id, pane);
+        if let Some(client) = focus_client {
+            self.tiled_panes.focus_pane(id, client);
+        }
+        self.apply_prepared_swap(prepared, focus_client.is_none());
+        self.finish_tiled_relayout()
+    }
+
     pub(super) fn relayout_tiled_panes(&mut self, search_backwards: bool) -> Result<()> {
+        let prepared = self.prepare_tiled_swap(None, false, search_backwards);
+        if let Some(candidate) = &prepared
+            && self
+                .swap_layouts
+                .is_current_clean_tiled_layout(candidate.position)
+        {
+            // Cycling found no alternative. Keep the user's current focus and expansion.
+            return Ok(());
+        }
         if self.tiled_panes.fullscreen_is_active() {
             self.tiled_panes.unset_fullscreen();
         }
-        self.dissolve_stack_lists_for_classic_mutation();
-        if let Some(layout_candidate) = self
-            .swap_layouts
-            .swap_tiled_panes(&self.tiled_panes, search_backwards)
-        {
-            let application_res = self
-                .layout_applier(None)
-                .apply_tiled_panes_layout_to_existing_panes(&layout_candidate);
-            if application_res.is_err() {
-                self.swap_layouts.set_is_tiled_damaged();
-                application_res.non_fatal();
-            }
+        if let Some(prepared) = prepared {
+            self.apply_prepared_swap(prepared, false);
         } else {
             self.swap_layouts.set_is_tiled_damaged();
         }
+        self.finish_tiled_relayout()
+    }
+
+    fn finish_tiled_relayout(&mut self) -> Result<()> {
         self.tiled_panes.reapply_pane_frames();
         let display_area = *self.display_area.borrow();
         // we do this so that the new swap layout has a chance to pass through the constraint system
         self.tiled_panes.resize(display_area).non_fatal();
+        // The layout may have restored the tab bar's configured height. Settle its
+        // geometry now so the first render doesn't reapply the layout's focus hint.
+        let group_count = self.visible_tab_group_count();
+        if self.tiled_panes.tab_bar_needs_resize(group_count) {
+            self.tiled_panes.resize_tab_bar(group_count).non_fatal();
+            LayoutApplier::offset_viewport(
+                self.viewport.clone(),
+                self.display_area.clone(),
+                &mut self.tiled_panes,
+                self.pane_frame_style,
+            );
+        }
+        self.sync_stacked_pane_list_mode();
+        self.resize_all_stack_list_hidden_members();
         self.refresh_overlay_expansion();
         self.set_should_clear_display_before_rendering();
         self.set_force_render();

@@ -20,7 +20,7 @@ use crate::{
     ClientId, NotificationEnd,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use yinz_types::pane_size::{PaneGeom, Size, SizeInPixels, Viewport};
 use yinz_types::style::{Palette, Style};
@@ -55,6 +55,112 @@ pub struct LayoutApplier<'a> {
     blocking_terminal: Option<(TerminalId, NotificationEnd)>,
 }
 
+/// The panes representing a controller's slot in the tiled grid. In list mode only the
+/// visible member is in the grid, but all members must fit in the proposed rectangle.
+pub struct WorkerLayoutSlot {
+    pub representative: PaneId,
+    pub followers: Vec<PaneId>,
+    pub member_count: usize,
+}
+
+impl WorkerLayoutSlot {
+    fn fits(&self, geom: PaneGeom, layout_stacks: &HashMap<usize, usize>) -> bool {
+        geom.stacked.is_none_or(|id| layout_stacks[&id] == 1)
+            && geom.rows.as_usize()
+                >= crate::pane::MIN_TERMINAL_HEIGHT + self.member_count.saturating_sub(1)
+            && geom.cols.as_usize() >= crate::pane::MIN_TERMINAL_WIDTH
+    }
+}
+
+pub struct PreparedTiledLayout {
+    placements: Vec<(PaneId, PaneGeom, TiledPaneLayout)>,
+    remaining: Vec<PaneId>,
+}
+
+impl PreparedTiledLayout {
+    fn place_worker_stacks(
+        &mut self,
+        workers: &[WorkerLayoutSlot],
+        panes: &TiledPanes,
+    ) -> Result<()> {
+        if workers.is_empty() {
+            return Ok(());
+        }
+        let mut placements = std::mem::take(&mut self.placements);
+        let mut layout_stacks = HashMap::<usize, usize>::new();
+        for (_, geom, _) in &placements {
+            if let Some(stack_id) = geom.stacked {
+                *layout_stacks.entry(stack_id).or_default() += 1;
+            }
+        }
+        // A mixed layout can offer both independent panes and a shared stack. If the
+        // ordinary run/position match would merge workers into that stack, exchange
+        // equivalent layout leaves. Reserve the regions with the most title rows first.
+        let mut by_size: Vec<_> = workers.iter().collect();
+        by_size.sort_by_key(|slot| (std::cmp::Reverse(slot.member_count), slot.representative));
+        let mut assigned = HashSet::new();
+        for slot in by_size {
+            let root = slot.representative;
+            let index = placements
+                .iter()
+                .position(|(p, _, _)| *p == root)
+                .context("missing worker representative in layout")?;
+            let (_, geom, layout) = &placements[index];
+            if !slot.fits(*geom, &layout_stacks) {
+                let other = placements
+                    .iter()
+                    .position(|(p, g, l)| {
+                        !assigned.contains(p)
+                            && l.run == layout.run
+                            && slot.fits(*g, &layout_stacks)
+                    })
+                    .with_context(|| format!("no separate layout region fits worker {root:?}"))?;
+                let [a, b] = placements
+                    .get_disjoint_mut([index, other])
+                    .context("exchange worker layout slots")?;
+                std::mem::swap(&mut a.0, &mut b.0);
+            }
+            assigned.insert(root);
+        }
+        let mut next_stack = layout_stacks.keys().max().map_or(0, |id| id + 1);
+        for (id, mut geom, layout) in placements {
+            if let Some(slot) = workers.iter().find(|s| s.representative == id) {
+                geom.stacked = None;
+                if !slot.followers.is_empty() {
+                    // The representative matches the layout leaf, but a pane move can
+                    // place it anywhere in the displayed stack.
+                    let mut members = Vec::with_capacity(slot.member_count);
+                    for &member in std::iter::once(&id).chain(&slot.followers) {
+                        let pane = panes
+                            .get_pane(member)
+                            .context("missing worker stack member")?;
+                        members.push((member, pane.position_and_size()));
+                    }
+                    members.sort_unstable_by_key(|(_, geom)| geom.y);
+                    let expanded = members
+                        .iter()
+                        .position(|(_, geom)| geom.is_expanded_in_stack())
+                        .context("worker stack has no expanded member")?;
+                    let geoms =
+                        crate::panes::stack_member_geoms(geom, next_stack, members.len(), expanded);
+                    for ((id, _), member_geom) in members.into_iter().zip(geoms) {
+                        let mut member_layout = layout.clone();
+                        if member_geom.is_collapsed_in_stack() {
+                            member_layout.focus = None;
+                            member_layout.is_expanded_in_stack = false;
+                        }
+                        self.placements.push((id, member_geom, member_layout));
+                    }
+                    next_stack += 1;
+                    continue;
+                }
+            }
+            self.placements.push((id, geom, layout));
+        }
+        Ok(())
+    }
+}
+
 struct PreparedLayout {
     tiled: Vec<(TiledPaneLayout, PaneGeom)>,
     floating: Vec<PaneGeom>,
@@ -62,7 +168,7 @@ struct PreparedLayout {
 }
 
 #[derive(Clone)]
-struct LayoutPane {
+pub struct LayoutPane {
     id: PaneId,
     geom: PaneGeom,
     run: Option<Run>,
@@ -71,7 +177,7 @@ struct LayoutPane {
 }
 
 impl LayoutPane {
-    fn existing(pane: &dyn Pane) -> Self {
+    pub fn existing(pane: &dyn Pane) -> Self {
         Self {
             id: pane.pid(),
             geom: pane.position_and_size(),
@@ -223,7 +329,7 @@ impl<'a> LayoutApplier<'a> {
         let mut positions = vec![];
         let mut viewport = *self.viewport.borrow();
         if let Some(layout) = layout {
-            positions = self.flatten_layout(layout, false)?;
+            positions = self.flatten_layout(layout, None)?;
             let mut remaining_positions = positions.clone();
             let mut terminals = terminals.iter();
             let mut retained = vec![];
@@ -531,10 +637,36 @@ impl<'a> LayoutApplier<'a> {
         &mut self,
         layout: &TiledPaneLayout,
     ) -> Result<()> {
-        let positions_in_layout = self.flatten_layout(layout, true)?;
-        let panes = self
+        let prepared = self.prepare_tiled_relayout(
+            layout,
+            self.tiled_panes.visible_panes_count(),
+            &[],
+            &[],
+            None,
+        )?;
+        self.apply_prepared_tiled_layout(prepared, false);
+        Ok(())
+    }
+
+    /// Match logical layout slots before changing any real pane. Only the representative of
+    /// each worker stack participates in run/position matching.
+    pub fn prepare_tiled_relayout(
+        &self,
+        layout: &TiledPaneLayout,
+        slot_count: usize,
+        workers: &[WorkerLayoutSlot],
+        hidden_members: &[LayoutPane],
+        incoming: Option<(PaneId, &Option<Run>)>,
+    ) -> Result<PreparedTiledLayout> {
+        let positions_in_layout = self.flatten_layout(layout, Some(slot_count))?;
+        let followers: HashSet<_> = workers
+            .iter()
+            .flat_map(|slot| slot.followers.iter().copied())
+            .collect();
+        let mut panes: BTreeMap<_, _> = self
             .tiled_panes
             .get_panes()
+            .filter(|(id, _)| !followers.contains(id))
             .map(|(id, pane)| {
                 (
                     *id,
@@ -542,6 +674,23 @@ impl<'a> LayoutApplier<'a> {
                 )
             })
             .collect();
+        panes.extend(
+            hidden_members
+                .iter()
+                .map(|pane| (pane.id, self.geometry_pane(pane))),
+        );
+        if let Some((id, run)) = incoming {
+            panes.insert(
+                id,
+                self.geometry_pane(&LayoutPane {
+                    id,
+                    geom: PaneGeom::default(),
+                    run: run.clone(),
+                    selectable: true,
+                    borderless: false,
+                }),
+            );
+        }
         let mut existing_tab_state = ExistingTabState::new(panes);
         let mut placements = vec![];
         let mut positions_left_without_exact_matches = vec![];
@@ -586,28 +735,80 @@ impl<'a> LayoutApplier<'a> {
         }
 
         let remaining_pane_ids = existing_tab_state.pane_ids();
-        let mut prepared = vec![];
+        // Inserting leftovers into arbitrary grid regions could split or join an owned stack.
+        if !workers.is_empty() && !remaining_pane_ids.is_empty() {
+            return Err(anyhow!("layout has too few slots for the worker regions"));
+        }
+        let mut prepared = PreparedTiledLayout {
+            placements: vec![],
+            remaining: remaining_pane_ids,
+        };
         let mut positioned = BTreeMap::new();
         for (mut pane, geom, layout) in placements {
-            pane.set_configured_rows(geom.rows);
-            pane.set_geom(geom);
-            if let Some(borderless) = layout.borderless {
-                pane.set_borderless(borderless);
+            let id = pane.pid();
+            if !prepared.remaining.is_empty() {
+                pane.set_configured_rows(geom.rows);
+                pane.set_geom(geom);
+                if let Some(borderless) = layout.borderless {
+                    pane.set_borderless(borderless);
+                }
+                positioned.insert(id, pane);
             }
-            prepared.push((pane.pid(), geom, layout));
-            positioned.insert(pane.pid(), pane);
+            prepared.placements.push((id, geom, layout));
         }
-        let remaining = remaining_pane_ids
-            .iter()
-            .filter_map(|id| existing_tab_state.remove_pane(id))
-            .collect();
-        self.tiled_panes.prepare_insertions(
-            positioned,
-            remaining,
-            None,
-            self.os_api.box_clone(),
-        )?;
+        if !prepared.remaining.is_empty() {
+            let remaining = prepared
+                .remaining
+                .iter()
+                .filter_map(|id| existing_tab_state.remove_pane(id))
+                .collect();
+            self.tiled_panes.prepare_insertions(
+                positioned,
+                remaining,
+                None,
+                self.os_api.box_clone(),
+            )?;
+        }
+        prepared.place_worker_stacks(workers, self.tiled_panes)?;
+        if incoming.is_some_and(|(id, _)| workers.iter().any(|s| s.representative == id)) {
+            // Reapplying focus expands one pane per classic stack for all its viewers.
+            // A background launch must not merge two clients' separately focused panes.
+            let mut focused_stacks = HashSet::new();
+            for (id, geom, _) in &prepared.placements {
+                if let Some(stack) = geom.stacked
+                    && self.tiled_panes.pane_id_is_focused(id)
+                    && !focused_stacks.insert(stack)
+                {
+                    return Err(anyhow!("layout would move a client's keyboard focus"));
+                }
+            }
+        }
+        Ok(prepared)
+    }
 
+    pub fn apply_prepared_tiled_layout(
+        &mut self,
+        mut prepared: PreparedTiledLayout,
+        preserve_focus: bool,
+    ) {
+        if preserve_focus {
+            // Expanding a member moves every client focused in that stack to it.
+            // Use destination stacks, since this layout can regroup the existing panes.
+            let mut focused_members = HashMap::new();
+            for (id, geom, _) in &prepared.placements {
+                if let Some(stack) = geom.stacked
+                    && self.tiled_panes.pane_id_is_focused(id)
+                {
+                    focused_members.insert(stack, *id);
+                }
+            }
+            for (id, geom, layout) in &mut prepared.placements {
+                layout.focus = None;
+                if let Some(focused) = geom.stacked.and_then(|s| focused_members.get(&s)) {
+                    layout.is_expanded_in_stack = *id == *focused;
+                }
+            }
+        }
         let mut existing_tab_state = ExistingTabState::new(self.tiled_panes.drain());
 
         let mut pane_applier = PaneApplier::new(
@@ -616,13 +817,13 @@ impl<'a> LayoutApplier<'a> {
             &self.senders,
             &self.character_cell_size,
         );
-        for (id, geom, layout) in prepared {
+        for (id, geom, layout) in prepared.placements {
             if let Some(pane) = existing_tab_state.remove_pane(&id) {
                 pane_applier.apply_position_and_size_to_tiled_pane(pane, geom, layout);
             }
         }
         pane_applier.handle_remaining_tiled_pane_ids(
-            remaining_pane_ids,
+            prepared.remaining,
             existing_tab_state,
             None,
             None,
@@ -635,7 +836,6 @@ impl<'a> LayoutApplier<'a> {
             self.tiled_panes,
             self.pane_frame_style,
         );
-        Ok(())
     }
     pub fn override_tiled_panes_layout_for_existing_panes(
         &mut self,
@@ -787,15 +987,10 @@ impl<'a> LayoutApplier<'a> {
     fn flatten_layout(
         &self,
         layout: &TiledPaneLayout,
-        has_existing_panes: bool,
+        tiled_panes_count: Option<usize>,
     ) -> Result<Vec<(TiledPaneLayout, PaneGeom)>> {
         let free_space = self.total_space_for_tiled_panes();
-        let tiled_panes_count = if has_existing_panes {
-            Some(self.tiled_panes.visible_panes_count())
-        } else {
-            None
-        };
-        let focus_layout_if_not_focused = !has_existing_panes;
+        let focus_layout_if_not_focused = tiled_panes_count.is_none();
         let mut positions_in_layout = layout
             .position_panes_in_space(
                 &free_space,

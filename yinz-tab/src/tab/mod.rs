@@ -307,7 +307,13 @@ struct DepartedFocus {
     tiled: Option<PaneId>,
 }
 
+struct WorkerStack {
+    incarnation: String,
+    members: Vec<PaneId>,
+}
+
 pub struct Tab {
+    worker_stacks: HashMap<PaneId, WorkerStack>,
     /// Only this tab owns the strong reference; delayed launches hold weak references.
     pub agent_tab_incarnation: String,
     pub agent_tab_lifetime: std::sync::Arc<()>,
@@ -683,6 +689,7 @@ impl Tab {
             pending_command_respawns: HashMap::new(),
             host_cursor_state: HashMap::new(),
             agent_tab_incarnation: yinz_bus::agent_launch::new_incarnation(),
+            worker_stacks: HashMap::new(),
             agent_tab_lifetime: std::sync::Arc::new(()),
             agent_tab_cleanup_allowed: false,
             background_layout: false,

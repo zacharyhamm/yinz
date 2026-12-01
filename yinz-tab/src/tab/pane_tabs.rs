@@ -483,7 +483,10 @@ impl Tab {
         if let Some(plugin) = slot.plugin_id.take() {
             // Keep the displayed pane as a blank slot until retry replaces it. It owns no guest.
             if PaneId::Plugin(plugin) != tabs.info.pane_id {
-                self.suppressed_panes.remove(&PaneId::Plugin(plugin));
+                let pane = PaneId::Plugin(plugin);
+                if self.suppressed_panes.remove(&pane).is_some() {
+                    self.worker_stacks.remove(&pane);
+                }
             } else {
                 tabs.blank_slot = Some(index);
             }

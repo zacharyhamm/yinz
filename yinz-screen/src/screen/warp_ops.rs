@@ -736,13 +736,6 @@ impl Screen {
             let Some(target) = target.filter(|id| self.core.tabs.contains_key(id)) else {
                 return Ok(());
             };
-            let source = self
-                .core
-                .tabs
-                .get_mut(&tab_id)
-                .context("missing adopted group tab")?;
-            let mut panes = source.extract_warp_panes(slots).into_iter();
-            let root = panes.next().context("missing adopted group root")?;
             let placement = if placement == WarpPlacement::Floating {
                 let min_height = relationships
                     .stacks
@@ -754,6 +747,26 @@ impl Screen {
             } else {
                 ExtractedPanePlacement::Tiled
             };
+            let root_id = *slots.first().context("missing adopted group root")?;
+            if !self
+                .core
+                .tabs
+                .get(&tab_id)
+                .is_some_and(|tab| tab.has_pane_with_pid(&root_id))
+            {
+                return Err(anyhow!("missing adopted group root"));
+            }
+            if !self.destination_has_room_for_pane(tab_id, root_id, target, &placement) {
+                // Its layout and relationships are already installed in the adopted tab.
+                return Ok(());
+            }
+            let source = self
+                .core
+                .tabs
+                .get_mut(&tab_id)
+                .context("missing adopted group tab")?;
+            let mut panes = source.extract_warp_panes(slots).into_iter();
+            let root = panes.next().context("missing adopted group root")?;
             let destination = self
                 .core
                 .tabs

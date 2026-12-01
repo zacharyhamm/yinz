@@ -846,7 +846,7 @@ pub enum Agent {
         /// Caller-chosen identity, qualified as SERVER_INSTANCE.ID. Save before sending.
         #[clap(long, value_parser = parse_submission_id)]
         launch_id: Option<String>,
-        /// Share a separate worker stack owned by this controller pane.
+        /// Join this controller’s worker stack. Its tab’s active tiled layout places the stack in one slot.
         #[clap(long, value_parser = parse_agent_target, conflicts_with_all = ["tab", "new_tab", "suppressed"])]
         stack_for: Option<yinz_types::pane_id::PaneId>,
         /// Initial destination: stable numeric tab ID, including zero, not tab-bar position.

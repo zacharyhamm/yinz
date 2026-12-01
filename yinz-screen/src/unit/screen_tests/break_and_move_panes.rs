@@ -1670,7 +1670,12 @@ pub(super) fn fill_tab(screen: &mut Screen, tab_id: TabId, placement: ExtractedP
             .tabs
             .get_mut(&tab_id)
             .expect("TEST")
-            .has_room_for_extracted_pane(&placement)
+            .has_room_for_extracted_pane(
+                &placement,
+                PaneId::Terminal(TerminalId::new(next)),
+                &None,
+                false,
+            )
         {
             return;
         }
@@ -1866,5 +1871,112 @@ fn moving_a_plugin_into_a_full_tab_focuses_it_in_its_own_tab() {
             instruction,
             PtyInstruction::ClosePane(id, _) if id == plugin_id
         )));
+    }
+}
+
+#[test]
+fn moving_a_pane_checks_for_an_independent_slot_beside_owned_workers() {
+    let client = ClientId::new(1);
+    let (source, destination) = (TabId::new(0), TabId::new(1));
+    let terminal = |id| PaneId::Terminal(TerminalId::new(id));
+    for independent_slot in [false, true] {
+        let (mut screen, jobs) = screen_with_background_jobs(Size { cols: 15, rows: 8 });
+        let (plugin_tx, _plugin_rx) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
+        new_tab(&mut screen, 1, source);
+        add_pane_to_tab(&mut screen, source, terminal(5), false);
+        let layout = yinz_config::kdl::layout::from_kdl(
+            r#"
+            layout {
+                pane
+                swap_tiled_layout name="pair" {
+                    tab exact_panes=2 split_direction="vertical" { pane; pane; }
+                }
+                swap_tiled_layout name="three" {
+                    tab exact_panes=3 split_direction="vertical" { pane; pane; pane; }
+                }
+            }
+        "#,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut swaps = layout.swap_tiled_layouts;
+        if !independent_slot {
+            swaps.pop();
+        }
+        screen
+            .new_tab(destination, (swaps, vec![]), None, Some(client))
+            .unwrap();
+        screen
+            .apply_layout(
+                TiledPaneLayout::default(),
+                vec![],
+                vec![(TerminalId::new(2), None)],
+                vec![],
+                HashMap::new(),
+                destination,
+                true,
+                client,
+                None,
+            )
+            .unwrap();
+        let dest = screen.core.tabs.get_mut(&destination).unwrap();
+        dest.update_auto_layout(true);
+        for worker in [terminal(3), terminal(4)] {
+            dest.admit_controller_worker(terminal(2), worker, None, None)
+                .unwrap();
+        }
+        assert_eq!(dest.swap_layout_info(), (Some("pair".into()), false));
+        screen
+            .switch_active_tab(TabPosition::new(0), None, true, client)
+            .unwrap();
+        let moved = terminal(1);
+        screen
+            .get_active_tab_mut(client)
+            .unwrap()
+            .focus_pane_with_id(moved, false, false, client)
+            .unwrap();
+        let geom = screen.core.tabs[&source]
+            .get_pane_with_id(moved)
+            .unwrap()
+            .current_geom();
+        screen
+            .break_pane_to_new_tab(Direction::Right, client)
+            .unwrap();
+
+        if independent_slot {
+            assert_eq!(screen.core.active_tab_ids[&client], destination);
+            assert!(screen.core.tabs[&destination].has_non_suppressed_pane_with_pid(&moved));
+            assert_eq!(
+                screen.core.tabs[&destination].swap_layout_info(),
+                (Some("three".into()), false)
+            );
+        } else {
+            assert!(drain_background_jobs(&jobs).iter().any(|job| matches!(job, BackgroundJob::DisplayPaneError(None, ids, message) if ids == &[moved] && message.contains("No room"))));
+            let outcome = screen
+                .break_multiple_panes_to_tab_with_id(vec![moved], destination, true, client)
+                .unwrap();
+            assert_eq!(outcome.returned_to_source, vec![moved]);
+            assert_eq!(screen.core.active_tab_ids[&client], source);
+            assert_eq!(
+                screen.core.tabs[&source]
+                    .get_pane_with_id(moved)
+                    .unwrap()
+                    .current_geom(),
+                geom
+            );
+            assert!(!screen.core.tabs[&destination].has_pane_with_pid(&moved));
+            assert_eq!(
+                screen.core.tabs[&destination].swap_layout_info(),
+                (Some("pair".into()), false)
+            );
+        }
+        assert_eq!(screen.active_pane_id(client), Some(moved));
+        assert_eq!(
+            screen.core.tabs[&destination].owned_workers(terminal(2)),
+            &[terminal(3), terminal(4)]
+        );
     }
 }

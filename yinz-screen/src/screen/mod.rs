@@ -520,7 +520,7 @@ pub(crate) struct BreakPanesToTabOutcome {
     pub already_in_destination: Vec<PaneId>,
     /// Requested panes that are in no tab in this session.
     pub not_found: Vec<PaneId>,
-    /// Panes the destination had no room for; each was put back in its source tab.
+    /// Panes the destination refused and their source tabs retained.
     pub returned_to_source: Vec<PaneId>,
     /// Panes that could be re-homed nowhere and were torn down properly rather than
     /// dropped. Should always be empty; non-empty means a bug, but not a leaked process.
@@ -759,8 +759,6 @@ struct ScreenCore {
     restored_observer: Option<crate::RestoredAgentObserver>,
     instance_id: uuid::Uuid,
     managed_reservations: HashMap<TerminalId, yinz_bus::route::AgentTabPlacement>,
-    agent_worker_regions: HashMap<(PaneId, TabId), (std::sync::Weak<()>, String)>,
-    agent_worker_stacks: HashMap<(PaneId, TabId), Vec<PaneId>>,
     overlay_tab_plugins: Vec<yinz_types::pane_tabs::PaneTabDescriptor>,
     plugin_aliases: yinz_types::input::plugins::PluginAliases,
     pending_overlay_tabs: Option<plugins::PendingOverlayTabs>,
@@ -1582,8 +1580,6 @@ impl Screen {
                 restored_observer: None,
                 instance_id: uuid::Uuid::new_v4(),
                 managed_reservations: HashMap::new(),
-                agent_worker_regions: HashMap::new(),
-                agent_worker_stacks: HashMap::new(),
                 overlay_tab_plugins,
                 plugin_aliases,
                 pending_overlay_tabs: None,
@@ -2939,10 +2935,8 @@ impl Screen {
             });
             // Asked before extracting, so a refusal leaves the pane exactly where it was. The
             // plugin is then focused in its own tab below rather than moved.
-            let destination_has_room = self.core.tabs.get_mut(&destination).is_some_and(|tab| {
-                placement
-                    .as_ref()
-                    .is_none_or(|placement| tab.has_room_for_extracted_pane(placement))
+            let destination_has_room = placement.as_ref().is_none_or(|placement| {
+                self.destination_has_room_for_pane(source, plugin_pane_id, destination, placement)
             });
             if !destination_has_room {
                 log::warn!(
@@ -3238,10 +3232,6 @@ impl Screen {
         self.agents.clear_hook_flash(id);
         self.invalidate_agent_lifecycle(id, "pane_closed");
         self.agents.forget_launch(id);
-        self.core.agent_worker_stacks.retain(|_, members| {
-            members.retain(|pane| *pane != id);
-            !members.is_empty()
-        });
         self.close_context_menus_for_pane(id);
         if let PaneId::Plugin(plugin_id) = id {
             self.drop_quit_notice(plugin_id);

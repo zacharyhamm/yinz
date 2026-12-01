@@ -12750,16 +12750,13 @@ fn controller_worker_stack_shares_region_and_survives_root_close() {
     }
     screen.close_pane_explicitly(workers[0], None);
     assert_eq!(
-        screen.core.agent_worker_stacks[&(owner, tab_id)],
-        workers[1..]
+        screen.core.tabs[&tab_id].owned_workers(owner),
+        &workers[1..]
     );
     for worker in &workers[1..] {
         screen.close_pane_explicitly(*worker, None);
     }
-    assert!(!screen
-        .core
-        .agent_worker_stacks
-        .contains_key(&(owner, tab_id)));
+    assert!(screen.core.tabs[&tab_id].owned_workers(owner).is_empty());
     assert!(screen.tab_containing_pane(owner).is_some());
 }
 
@@ -13012,16 +13009,13 @@ fn controller_worker_stack_avoids_unrelated_stack() {
     }
     screen.close_pane_explicitly(workers[0], None);
     assert_eq!(
-        screen.core.agent_worker_stacks[&(owner, tab_id)],
-        workers[1..]
+        screen.core.tabs[&tab_id].owned_workers(owner),
+        &workers[1..]
     );
     for worker in &workers[1..] {
         screen.close_pane_explicitly(*worker, None);
     }
-    assert!(!screen
-        .core
-        .agent_worker_stacks
-        .contains_key(&(owner, tab_id)));
+    assert!(screen.core.tabs[&tab_id].owned_workers(owner).is_empty());
     assert!(screen.tab_containing_pane(owner).is_some());
 }
 
@@ -13072,11 +13066,9 @@ fn controller_worker_stack_rejects_only_stack_space() {
         )
         .unwrap_err();
     assert!(rx.try_recv().unwrap().error_message.is_some());
-    assert!(!screen
-        .core
-        .agent_worker_stacks
-        .get(&(owner, tab_id))
-        .is_some_and(|members| members.contains(&pane)));
+    assert!(!screen.core.tabs[&tab_id]
+        .owned_workers(owner)
+        .contains(&pane));
     assert!(screen.get_pane_info(pane).is_none());
 }
 
@@ -13364,11 +13356,9 @@ fn controller_worker_stack_respects_first_worker_pane_limit() {
         assert!(screen.get_pane_info(PANE).is_some());
         assert_eq!(screen.get_pane_info(worker).is_some(), limit == 2);
         assert_eq!(
-            screen
-                .core
-                .agent_worker_stacks
-                .get(&(PANE, tab_id))
-                .is_some_and(|members| members.contains(&worker)),
+            screen.core.tabs[&tab_id]
+                .owned_workers(PANE)
+                .contains(&worker),
             limit == 2
         );
     }
@@ -13422,7 +13412,7 @@ fn controller_worker_stack_respects_subsequent_worker_pane_limit() {
                 assert!(completion.error_message.is_none());
                 workers.push(worker);
             }
-            assert_eq!(screen.core.agent_worker_stacks[&(PANE, tab_id)], workers);
+            assert_eq!(screen.core.tabs[&tab_id].owned_workers(PANE), workers);
             assert_eq!(
                 screen.core.tabs[&tab_id].get_active_pane_id(CLIENT),
                 Some(PANE)
@@ -13793,11 +13783,12 @@ fn launch_transaction_worker(
     std::sync::Arc<yinz_bus::agent_launch::LaunchGate>,
     crate::route::ActionCompletionResult,
 ) {
-    launch_transaction_worker_after_resolve(screen, id, |_| {})
+    launch_transaction_worker_after_resolve(screen, PANE, id, |_| {})
 }
 
 fn launch_transaction_worker_after_resolve(
     screen: &mut Screen,
+    controller: PaneId,
     id: u32,
     before_admission: impl FnOnce(&mut Screen),
 ) -> (
@@ -13821,7 +13812,7 @@ fn launch_transaction_worker_after_resolve(
         .insert(terminal, gate.clone());
     let destination = screen
         .resolve_agent_tab(
-            yinz_types::agent::control::AgentPlacement::ControllerStack(PANE),
+            yinz_types::agent::control::AgentPlacement::ControllerStack(controller),
             None,
             CLIENT,
         )
@@ -13885,11 +13876,12 @@ fn launch_transaction_controller_move_follows_before_admission_and_revokes_after
                 .unwrap();
             assert!(moved.succeeded(), "{moved:?}");
         };
-        let (gate, result) = launch_transaction_worker_after_resolve(&mut screen, 88, |screen| {
-            if move_before_admission {
-                move_controller(screen);
-            }
-        });
+        let (gate, result) =
+            launch_transaction_worker_after_resolve(&mut screen, PANE, 88, |screen| {
+                if move_before_admission {
+                    move_controller(screen);
+                }
+            });
         assert!(result.error_message.is_none(), "{result:?}");
         let slot = gate.snapshot().slot.unwrap();
         assert_eq!(slot.tab_id, TabId::new(usize::from(move_before_admission)));
@@ -13950,7 +13942,7 @@ fn launch_transaction_floating_controller_admits_first_worker_in_empty_tiled_lay
             );
         }
         let workers = [88, 89].map(|id| PaneId::Terminal(TerminalId::new(id)));
-        assert_eq!(screen.core.agent_worker_stacks[&(PANE, tab_id)], workers);
+        assert_eq!(screen.core.tabs[&tab_id].owned_workers(PANE), workers);
         let mut members = screen
             .core
             .tabs
@@ -14253,7 +14245,7 @@ fn launch_transaction_dissolved_group_cannot_revive_completed_region_ownership()
         pane.set_geom(standalone);
     }
     screen.revalidate_launches();
-    assert!(!screen.core.agent_worker_regions.contains_key(&key));
+    assert!(screen.core.tabs[&key.1].worker_region_id(key.0).is_none());
     // Even identical panes and recycled classic stack IDs cannot resurrect retired ownership.
     for (id, original) in original_geoms {
         screen
@@ -14399,6 +14391,59 @@ fn launch_transaction_pending_placeholders_serialize_capacity_and_first_region_c
 }
 
 #[test]
+fn launch_transaction_sweep_refreshes_one_tab_once_for_two_controllers() {
+    use crate::screen::launch_transaction::OWNERSHIP_REFRESHES;
+    use yinz_types::agent::launch::LaunchReason;
+
+    let (mut screen, _, _) = setup("bash");
+    let (first, result) = launch_transaction_worker(&mut screen, 88);
+    assert!(result.error_message.is_none(), "{result:?}");
+    let other_controller = PaneId::Terminal(TerminalId::new(1));
+    let (second, result) =
+        launch_transaction_worker_after_resolve(&mut screen, other_controller, 89, |_| {});
+    assert!(result.error_message.is_none(), "{result:?}");
+    let slot = first.snapshot().slot.unwrap();
+    let other_slot = second.snapshot().slot.unwrap();
+    assert_eq!(slot.tab_id, other_slot.tab_id);
+    assert_ne!(slot.worker_region, other_slot.worker_region);
+
+    let tab = screen.core.tabs.get_mut(&slot.tab_id).unwrap();
+    tab.new_stacked_pane(
+        PaneId::Terminal(TerminalId::new(99)),
+        None,
+        None,
+        false,
+        false,
+        Some(slot.pane_id),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(tab.worker_region_id(PANE), slot.worker_region.as_deref());
+    OWNERSHIP_REFRESHES.set(0);
+    screen.revalidate_launches();
+    assert_eq!(OWNERSHIP_REFRESHES.get(), 1);
+    assert_eq!(
+        first.snapshot().revoked,
+        Some(LaunchReason::PlacementRevoked)
+    );
+    assert_eq!(second.snapshot().revoked, None);
+    assert!(!screen
+        .core
+        .managed_reservations
+        .contains_key(&TerminalId::new(88)));
+    assert!(screen
+        .core
+        .managed_reservations
+        .contains_key(&TerminalId::new(89)));
+    assert_eq!(
+        screen.core.tabs[&slot.tab_id].worker_region_id(other_controller),
+        other_slot.worker_region.as_deref()
+    );
+}
+
+#[test]
 fn launch_transaction_changed_group_or_tab_incarnation_cannot_authorize_start() {
     for reused_tab in [false, true] {
         let (mut screen, _, _) = setup("bash");
@@ -14432,6 +14477,10 @@ fn launch_transaction_changed_group_or_tab_incarnation_cannot_authorize_start() 
                     None,
                 )
                 .unwrap();
+            assert_eq!(
+                screen.validate_launch_slot(TerminalId::new(88)),
+                Err(yinz_types::agent::launch::LaunchReason::PlacementRevoked)
+            );
         }
         screen.revalidate_launches();
         assert!(gate.snapshot().revoked.is_some());

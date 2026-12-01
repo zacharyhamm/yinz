@@ -1,4 +1,4 @@
-use crate::panes::{FloatingPanes, TiledPanes};
+use crate::panes::FloatingPanes;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -113,7 +113,7 @@ impl SwapLayouts {
             .and_then(|(layouts, _)| layouts.values().next().cloned())
     }
     /// Makes the base layout current and clean, after it was applied outside of
-    /// [`Self::swap_tiled_panes`].
+    /// the swap-layout search.
     pub fn select_base_tiled_layout(&mut self) {
         self.current_tiled_layout_position = 0;
         self.is_tiled_damaged = false;
@@ -263,47 +263,39 @@ impl SwapLayouts {
             LayoutConstraint::NoConstraint => true,
         }
     }
-    fn next_tiled_layout_position(&self, position: usize, search_backwards: bool) -> usize {
-        if !search_backwards {
-            position + 1
-        } else if position == 0 {
-            self.swap_tiled_layouts.len().saturating_sub(1)
-        } else {
-            position - 1
-        }
-    }
-    /// Searches the tiled swap layouts from `position` for the first one with a variant that
-    /// holds `pane_count` panes in the display area, wrapping around and giving up on reaching
-    /// `initial_position` again. Returns the position the search ended at, which is the found
-    /// layout's position when there is one.
-    fn search_tiled_layouts(
+    /// Search without changing the selection. An addition or close tries the current layout
+    /// first, while explicit cycling checks it last.
+    pub(super) fn find_tiled_layout<T>(
         &self,
-        mut position: usize,
-        initial_position: usize,
-        search_backwards: bool,
         pane_count: usize,
-    ) -> (usize, Option<TiledPaneLayout>) {
-        // Each layout is visited at most once per direction, plus the wrap through the
-        // out-of-range position; the bound only guards against a position that never recurs.
-        for _ in 0..=2 * (self.swap_tiled_layouts.len() + 1) {
-            match self.swap_tiled_layouts.get(position) {
-                Some(swap_layout) => {
-                    for (constraint, layout) in swap_layout.0.iter() {
-                        if Self::tiled_pane_count_fits_constraint(constraint, pane_count)
-                            && self.tiled_layout_fits_display(layout, pane_count)
-                        {
-                            return (position, Some(layout.clone()));
-                        }
-                    }
-                    position = self.next_tiled_layout_position(position, search_backwards);
-                },
-                None => position = 0,
-            }
-            if position == initial_position {
-                break;
+        search_backwards: bool,
+        current_first: bool,
+        mut prepare: impl FnMut(&TiledPaneLayout) -> Option<T>,
+    ) -> Option<(usize, T)> {
+        let count = self.swap_tiled_layouts.len();
+        let first_step = usize::from(!current_first);
+        for step in first_step..count + first_step {
+            let offset = if search_backwards { count - step } else { step };
+            let position = (self.current_tiled_layout_position + offset) % count;
+            for (constraint, layout) in &self.swap_tiled_layouts[position].0 {
+                if Self::tiled_pane_count_fits_constraint(constraint, pane_count)
+                    && self.tiled_layout_fits_display(layout, pane_count)
+                    && let Some(prepared) = prepare(layout)
+                {
+                    return Some((position, prepared));
+                }
             }
         }
-        (position, None)
+        None
+    }
+
+    pub(super) fn is_current_clean_tiled_layout(&self, position: usize) -> bool {
+        position == self.current_tiled_layout_position && !self.is_tiled_damaged
+    }
+
+    pub(super) fn select_tiled_layout(&mut self, position: usize) {
+        self.current_tiled_layout_position = position;
+        self.is_tiled_damaged = false;
     }
     fn tiled_layout_fits_display(&self, layout: &TiledPaneLayout, pane_count: usize) -> bool {
         let focus_layout_if_not_focused = true;
@@ -316,40 +308,5 @@ impl SwapLayouts {
                 focus_layout_if_not_focused,
             )
             .is_ok()
-    }
-    /// Whether relaying out `pane_count` tiled panes would find a layout, searching from the
-    /// current one without stepping past it first, as a relayout after adding or closing a pane
-    /// does. Nothing changes: this only probes.
-    pub fn tiled_layout_fits(&self, pane_count: usize) -> bool {
-        if self.swap_tiled_layouts.is_empty() {
-            return false;
-        }
-        let position = self.current_tiled_layout_position;
-        self.search_tiled_layouts(position, position, false, pane_count)
-            .1
-            .is_some()
-    }
-    pub fn swap_tiled_panes(
-        &mut self,
-        tiled_panes: &TiledPanes,
-        search_backwards: bool,
-    ) -> Option<TiledPaneLayout> {
-        if self.swap_tiled_layouts.is_empty() {
-            return None;
-        }
-        let initial_position = self.current_tiled_layout_position;
-        let mut position = initial_position;
-        if !self.is_tiled_damaged && self.swap_tiled_layouts.get(position).is_some() {
-            position = self.next_tiled_layout_position(position, search_backwards);
-        }
-        self.is_tiled_damaged = false;
-        let (position, layout) = self.search_tiled_layouts(
-            position,
-            initial_position,
-            search_backwards,
-            tiled_panes.visible_panes_count(),
-        );
-        self.current_tiled_layout_position = position;
-        layout
     }
 }

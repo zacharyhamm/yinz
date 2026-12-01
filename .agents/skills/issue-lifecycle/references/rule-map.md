@@ -42,8 +42,8 @@ The skill frontmatter and its activation scope are unchanged.
 | S020 | SKILL.md:56–57 | Title/note requirements; refresh and review changed requirements | [Skill: identity/setup](../SKILL.md#identity-and-setup) |
 | S021 | SKILL.md:61–64 | Drive agent input shape, intended running session/provider, omitted defaults | [Skill: drive/resume](../SKILL.md#drive-and-resume) |
 | S022 | SKILL.md:64 | Saved settings; no-input ordinary resume | [Skill: drive/resume](../SKILL.md#drive-and-resume) |
-| S023 | SKILL.md:65–67 | Control session/pane capture and current-tab separate worker stack | [Design: pane protocol](../../../../docs/ISSUE_LIFECYCLE.md#pane-tasks) |
-| S024 | SKILL.md:66–67 | Revisions, repairs and restarts use controller stack | [Design: pane protocol](../../../../docs/ISSUE_LIFECYCLE.md#pane-tasks) |
+| S023 | SKILL.md:65–67 | Control session/pane capture and current-tab layout placement of the controller stack | [Design: pane protocol](../../../../docs/ISSUE_LIFECYCLE.md#pane-tasks) |
+| S024 | SKILL.md:66–67 | Revisions, repairs and restarts join the current tab’s controller stack | [Design: pane protocol](../../../../docs/ISSUE_LIFECYCLE.md#pane-tasks) |
 | S025 | SKILL.md:67–69 | Existing workers keep original tab/submission; session must match | [Skill: drive/resume](../SKILL.md#drive-and-resume) |
 | S026 | SKILL.md:69 | Missing panes/lookup failures block launch | [Recovery: dialogs/hooks/sessions](recovery.md#dialogs-hooks-and-sessions) |
 | S027 | SKILL.md:70–72 | Explicit control outside pane environment, or saved identity | [Skill: drive/resume](../SKILL.md#drive-and-resume) |
@@ -169,7 +169,7 @@ contracts, not preserved as additional required steps.
 | D023 | ISSUE_LIFECYCLE.md:310–313 | Shared coordinator calls integrate; coordinator and OS Git lock have distinct purposes | [Design: integration boundary](../../../../docs/ISSUE_LIFECYCLE.md#parallel-development-and-serialized-integration) |
 | D024 | ISSUE_LIFECYCLE.md:315–318 | Changed descriptions refresh; changed approach revises; new plan/repaired code needs current real evidence | [Design: evidence/input contracts](../../../../docs/ISSUE_LIFECYCLE.md#structured-evidence-and-operator-inputs) |
 | D025 | ISSUE_LIFECYCLE.md:320–323 | Existing scope-bound approval; present work when absent; implementation does not authorize merge | [Design: ownership](../../../../docs/ISSUE_LIFECYCLE.md#ownership), [Skill: drive/resume](../SKILL.md#drive-and-resume) |
-| D026 | ISSUE_LIFECYCLE.md:327–333 | Captured control identity; current-tab stack-for, shared controller stack, focus preservation | [Design: pane protocol](../../../../docs/ISSUE_LIFECYCLE.md#pane-tasks) |
+| D026 | ISSUE_LIFECYCLE.md:327–333 | Captured control identity; current-tab stack-for, one layout slot per controller stack, focus preservation | [Design: pane protocol](../../../../docs/ISSUE_LIFECYCLE.md#pane-tasks) |
 | D027 | ISSUE_LIFECYCLE.md:335–343 | Direct control requirement; older-driver identity without provider replacement; saved identity/legacy restart | [Design: pane protocol](../../../../docs/ISSUE_LIFECYCLE.md#pane-tasks) |
 | D028 | ISSUE_LIFECYCLE.md:345–350 | Provider kinds, input fields, 120-second startup/600-second observation defaults; no automatic bypass | [Design: pane protocol](../../../../docs/ISSUE_LIFECYCLE.md#pane-tasks) |
 | D029 | ISSUE_LIFECYCLE.md:352–363 | Saved role cwd, preparation prerequisites, path rejection, branch ownership and clean full committed HEAD | [Design: worker identity/claims](../../../../docs/ISSUE_LIFECYCLE.md#worker-identity-and-claims), [Design: stages/evidence](../../../../docs/ISSUE_LIFECYCLE.md#stages-and-evidence) |

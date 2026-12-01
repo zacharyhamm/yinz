@@ -31,6 +31,7 @@ use crate::{
     ui::pane_contents_and_ui::PaneContentsAndUi,
     ClientId,
 };
+pub(crate) use stacked_panes::stack_member_geoms;
 use stacked_panes::StackedPanes;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::style::{Style, Styling};
@@ -956,7 +957,7 @@ impl TiledPanes {
     pub fn worker_region_geometry(&mut self, pane_id: PaneId) -> Option<PaneGeom> {
         let geom = self.panes.get(&pane_id)?.position_and_size();
         if geom.is_stacked() {
-            StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide)
+            StackedPanes::new_from_btreemap(&mut self.panes, &HashSet::new())
                 .position_and_size_of_stack(&pane_id)
         } else {
             Some(geom)
@@ -987,7 +988,23 @@ impl TiledPanes {
         anchor: PaneId,
         direction: SplitDirection,
         mut pane: Box<dyn Pane>,
-    ) -> Result<()> {
+    ) -> Result<(), (anyError, Box<dyn Pane>)> {
+        let new = match self.split_worker_region(anchor, direction) {
+            Ok(geom) => geom,
+            Err(error) => return Err((error, pane)),
+        };
+        pane.set_geom(new);
+        self.panes.insert(pane.pid(), pane);
+        self.relayout(!direction);
+        self.reapply_pane_frames();
+        Ok(())
+    }
+
+    fn split_worker_region(
+        &mut self,
+        anchor: PaneId,
+        direction: SplitDirection,
+    ) -> Result<PaneGeom> {
         let geom = self
             .worker_region_geometry(anchor)
             .context("worker split anchor disappeared")?;
@@ -1008,11 +1025,7 @@ impl TiledPanes {
                 .context("missing worker split anchor")?
                 .set_geom(old);
         }
-        pane.set_geom(new);
-        self.panes.insert(pane.pid(), pane);
-        self.relayout(!direction);
-        self.reapply_pane_frames();
-        Ok(())
+        Ok(new)
     }
 
     /// Strict managed insertion never parks a pane when its admitted stack cannot accept it.

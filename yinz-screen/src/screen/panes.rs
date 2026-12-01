@@ -434,13 +434,13 @@ impl Screen {
             target: mut client_or_tab_index,
             focus_after_placing,
             created_tab_id,
-        } = if completion_tx
+        } = if let Some(target) = completion_tx
             .as_ref()
             .and_then(|c| c.agent_tab.as_ref())
-            .is_some_and(|t| t.stack_controller.is_some())
+            .filter(|t| t.stack_controller.is_some())
         {
             AgentPlacement {
-                target: client_or_tab_index,
+                target: ClientTabIndexOrPaneId::TabIndexNoFocus(target.tab_id),
                 focus_after_placing: None,
                 created_tab_id: None,
             }
@@ -507,10 +507,10 @@ impl Screen {
         {
             gate.destination(destination.clone());
         }
-        let worker_stack = completion_tx
+        let stack_controller = completion_tx
             .as_ref()
             .and_then(|c| c.agent_tab.as_ref())
-            .and_then(|target| target.stack_controller.map(|owner| (owner, target.tab_id)));
+            .and_then(|target| target.stack_controller);
         let managed_gate = completion_tx.as_ref().and_then(|c| c.launch.clone());
         let empty_launch_tab = completion_tx
             .as_ref()
@@ -519,62 +519,6 @@ impl Screen {
             .and_then(|target| self.core.tabs.get(&target.tab_id))
             .filter(|tab| tab.agent_tab_cleanup_allowed && tab.get_all_pane_ids().is_empty())
             .map(|tab| tab.id);
-        let mut separate_worker = false;
-        if let Some(key) = worker_stack {
-            let mut live: Vec<_> = self
-                .core
-                .agent_worker_stacks
-                .get(&key)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|pane| {
-                    self.core
-                        .tabs
-                        .get(&key.1)
-                        .is_some_and(|tab| tab.can_anchor_tiled_stack(*pane))
-                })
-                .collect();
-            let lifetime_matches =
-                self.core
-                    .agent_worker_regions
-                    .get(&key)
-                    .is_some_and(|(lifetime, _)| {
-                        self.core.tabs.get(&key.1).is_some_and(|tab| {
-                            lifetime.ptr_eq(&std::sync::Arc::downgrade(&tab.agent_tab_lifetime))
-                        })
-                    });
-            if !lifetime_matches
-                || live.first().is_some_and(|root| {
-                    let group = self
-                        .core
-                        .tabs
-                        .get_mut(&key.1)
-                        .map(|tab| tab.worker_region_members(*root))
-                        .unwrap_or_default();
-                    group.len() != live.len() || group.iter().any(|id| !live.contains(id))
-                })
-            {
-                live.clear();
-                self.core.agent_worker_regions.remove(&key);
-            }
-            if live.is_empty() {
-                self.core.agent_worker_regions.remove(&key);
-            }
-            if let Some(root) = live.first() {
-                new_pane_placement = NewPanePlacement::Stacked {
-                    pane_id_to_stack_under: Some(*root),
-                    borderless: None,
-                };
-            } else {
-                separate_worker = true;
-                new_pane_placement = NewPanePlacement::Tiled {
-                    direction: None,
-                    borderless: None,
-                };
-            }
-            self.core.agent_worker_stacks.insert(key, live);
-        }
         let mut placed_in: Option<TabId> = None;
         let insertion = (|| -> Result<()> {
             match client_or_tab_index {
@@ -638,37 +582,12 @@ impl Screen {
                         None
                     };
                     if let Some(active_tab) = self.core.tabs.get_mut(&tab_index) {
-                        if let Some((controller, _)) = worker_stack {
-                            let anchor = if separate_worker {
-                                if active_tab.can_anchor_tiled_stack(controller)
-                                    || active_tab.get_tiled_pane_ids().is_empty()
-                                {
-                                    controller
-                                } else {
-                                    // Floating/overlay controllers still own workers in this
-                                    // tab's tiled layer. Split a logical tiled region; never
-                                    // join the controller's floating group or another stack.
-                                    active_tab.worker_split_anchor().ok_or_else(|| {
-                                        if let Some(gate) = &managed_gate {
-                                            gate.revoke(yinz_types::agent::launch::LaunchReason::InsufficientRoom);
-                                        }
-                                        anyhow!("no tiled region for controller workers")
-                                    })?
-                                }
-                            } else {
-                                self.core
-                                    .agent_worker_stacks
-                                    .get(&(controller, tab_index))
-                                    .and_then(|v| v.first())
-                                    .copied()
-                                    .unwrap_or(controller)
-                            };
-                            if let Err(reason) = active_tab.admit_worker_pane(
+                        if let Some(controller) = stack_controller {
+                            if let Err(reason) = active_tab.admit_controller_worker(
+                                controller,
                                 pid,
                                 initial_pane_title,
                                 invoked_with,
-                                anchor,
-                                !separate_worker,
                             ) {
                                 if let Some(gate) = &managed_gate {
                                     gate.revoke(reason);
@@ -821,7 +740,7 @@ impl Screen {
             // Screen turn. Any later user/other-launch activity permanently retires cleanup.
             tab.agent_tab_cleanup_allowed = true;
         }
-        if worker_stack.is_some()
+        if stack_controller.is_some()
             && !self
                 .core
                 .tabs
@@ -832,33 +751,6 @@ impl Screen {
             completion
                 .set_error_message("worker stack has no room; pane retained for inspection".into());
         }
-        if let Some(key) = worker_stack
-            && self
-                .core
-                .tabs
-                .values()
-                .any(|tab| tab.can_anchor_tiled_stack(pid))
-            && self.tab_id_containing_pane(pid) == Some(key.1)
-        {
-            self.core
-                .agent_worker_stacks
-                .entry(key)
-                .or_default()
-                .push(pid);
-        }
-        if let Some(key) = worker_stack
-            && let Some(tab) = self.core.tabs.get(&key.1)
-        {
-            self.core
-                .agent_worker_regions
-                .entry(key)
-                .or_insert_with(|| {
-                    (
-                        std::sync::Arc::downgrade(&tab.agent_tab_lifetime),
-                        yinz_bus::agent_launch::new_incarnation(),
-                    )
-                });
-        }
         if let (Some(gate), Some(tab_id), PaneId::Terminal(terminal)) =
             (&managed_gate, placed_in, pid)
             && let Some(tab) = self.core.tabs.get(&tab_id)
@@ -868,13 +760,9 @@ impl Screen {
                 process_generation: terminal.get() as u64,
                 tab_id,
                 tab_incarnation: tab.agent_tab_incarnation.clone(),
-                controller: worker_stack.map(|key| key.0),
-                worker_region: worker_stack.and_then(|key| {
-                    self.core
-                        .agent_worker_regions
-                        .get(&key)
-                        .map(|(_, id)| id.clone())
-                }),
+                controller: stack_controller,
+                worker_region: stack_controller
+                    .and_then(|controller| tab.worker_region_id(controller).map(str::to_owned)),
                 placement_generation: terminal.get() as u64,
             });
             if let Some(target) = completion_tx.as_ref().and_then(|c| c.agent_tab.clone()) {

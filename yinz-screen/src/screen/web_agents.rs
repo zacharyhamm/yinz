@@ -359,11 +359,7 @@ impl Screen {
                 tab
             },
         };
-        let has_room = self
-            .core
-            .tabs
-            .get_mut(&target)
-            .is_some_and(|dest| dest.has_room_for_extracted_pane(&placement));
+        let has_room = self.destination_has_room_for_pane(source, owner, target, &placement);
         let moved = if !has_room {
             Err(WebFocusError::Unavailable(
                 "The destination tab has no room for this pane.".into(),

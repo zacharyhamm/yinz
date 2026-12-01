@@ -67,7 +67,8 @@ Explicit `drive.agent.kind` replaces provider settings: supply model/effort or
 omit them for provider defaults. Settings persist; ordinary resume is `drive`
 with no input. Pending workers and saved revision assignments keep their original
 configuration. New workers resolve the control pane's current tab and join its
-separate worker stack; existing workers keep tabs/submissions. Sessions must
+controller-owned stack. The active layout places the stack in one slot.
+Existing workers keep their tabs and submissions. Sessions must
 match. Outside the pane environment use saved identity or
 `control: {session, paneId}` alongside `agent` (role options for
 `agent`/`restart-agent`); no automatic-tab fallback is allowed.

@@ -32,6 +32,34 @@ pub(super) type ExtractedPaneWithSource = (
 );
 
 impl Screen {
+    /// Probe with the pane that extraction will carry, including when the request names
+    /// a hidden pane-tab child. A refused transfer can then keep its exact source slot.
+    pub(super) fn destination_has_room_for_pane(
+        &mut self,
+        source: TabId,
+        requested: PaneId,
+        destination: TabId,
+        placement: &ExtractedPanePlacement,
+    ) -> bool {
+        let Some(pane) = self
+            .core
+            .tabs
+            .get(&source)
+            .and_then(|tab| tab.get_pane_with_id(tab.pane_owner_for_extraction(requested)))
+        else {
+            return false;
+        };
+        let (id, run, is_ui) = (
+            pane.pid(),
+            pane.invoked_with().clone(),
+            crate::panes::is_ui_pane(pane),
+        );
+        self.core
+            .tabs
+            .get_mut(&destination)
+            .is_some_and(|tab| tab.has_room_for_extracted_pane(placement, id, &run, is_ui))
+    }
+
     /// Take `pane_id` out of `source` on its way to another tab, with what it needs to be put
     /// back if the destination refuses it. `dont_swap_if_suppressed` is passed to
     /// [`crate::tab::Tab::extract_pane_leaving_tab`].
@@ -433,12 +461,12 @@ impl Screen {
             // Asked before extracting, so a refusal leaves the pane exactly where it was.
             // The put-back in `accept_transferred_panes` remains as the safety net, but it
             // cannot restore the pane's old slot in the source's tiled layout.
-            let destination_has_room = self
-                .core
-                .tabs
-                .get_mut(&destination_tab_id)
-                .is_some_and(|tab| tab.has_room_for_extracted_pane(&destination_placement));
-            if !destination_has_room {
+            if !self.destination_has_room_for_pane(
+                source_tab_id,
+                active,
+                destination_tab_id,
+                &destination_placement,
+            ) {
                 log::warn!(
                     "Tab {destination_tab_id} has no room for pane {active:?}; leaving it in tab {source_tab_id}"
                 );
@@ -618,9 +646,7 @@ impl Screen {
         outcome.moved.extend(moved_members.iter().copied());
         to_extract.retain(|id| !moved_members.contains(id));
 
-        // remember where each pane came from, so that a destination that refuses it can
-        // be recovered from rather than losing the pane
-        let mut extracted = Vec::with_capacity(to_extract.len());
+        // Finish each move before probing the next pane against the remaining capacity.
         for pane_id in to_extract {
             let source = self
                 .core
@@ -633,23 +659,27 @@ impl Screen {
             };
             let destination_placement = source.placement_for_extraction(pane_id);
             let source = source.id;
-            match self.extract_pane_for_transfer(source, pane_id, true) {
-                Some(pane) => {
-                    extracted.push((pane, destination_placement));
-                },
-                _ => {
-                    outcome.not_found.push(pane_id);
-                },
+            if !self.destination_has_room_for_pane(source, pane_id, tab_id, &destination_placement)
+            {
+                outcome.returned_to_source.push(pane_id);
+                continue;
+            }
+            if let Some(pane) = self.extract_pane_for_transfer(source, pane_id, true) {
+                let transferred =
+                    self.accept_transferred_panes(vec![(pane, destination_placement)], tab_id);
+                outcome.moved.extend(transferred.moved);
+                outcome
+                    .returned_to_source
+                    .extend(transferred.returned_to_source);
+                outcome.closed.extend(transferred.closed);
+            } else {
+                outcome.not_found.push(pane_id);
             }
         }
 
-        let transferred = self.accept_transferred_panes(extracted, tab_id);
-        outcome.moved.extend(transferred.moved);
-        outcome.returned_to_source = transferred.returned_to_source;
-        outcome.closed = transferred.closed;
-
         // focus last, so the destination renders with the panes already in it
         if should_change_focus_to_target_tab
+            && (!outcome.moved.is_empty() || outcome.returned_to_source.is_empty())
             && let Some(position) = self.get_tab_position_by_id(tab_id)
         {
             self.switch_active_tab(position, None, true, client_id)

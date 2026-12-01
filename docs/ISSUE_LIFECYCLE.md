@@ -419,9 +419,9 @@ The launcher captures control `YINZ_SESSION_NAME` and `YINZ_PANE_ID` for `drive`
 `agent` and `restart-agent`. Stored identity is `control: {session, paneId}`.
 Each new worker queries that pane's current tab immediately before spawning with
 `--stack-for <control-pane>`. Across issues, workers join a separate tiled stack
-owned by that controller; revisions, repairs and restarts follow the control
-pane's current tab. Existing workers stay in their tabs. Stack spawning preserves
-keyboard focus.
+owned by that controller. The active layout places the stack in one slot.
+Revisions, repairs and restarts follow the control pane's current tab. Existing
+workers stay in their tabs. Stack spawning preserves keyboard focus.
 
 Direct lifecycle callers must supply control identity. `drive` accepts it
 alongside `agent`. Outside a pane environment, saved or explicit identity is

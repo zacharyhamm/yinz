@@ -12,7 +12,6 @@ use crate::plugins::PluginInstruction;
 use crate::pty::PtyInstruction;
 use crate::pty::ReplacedPane;
 use crate::route::NotificationEnd;
-use crate::screen::ScreenInstruction;
 use crate::ClientId;
 use std::str;
 use std::time::Instant;
@@ -21,7 +20,6 @@ use yinz_panes::pane::Pane;
 use yinz_panes::pane::TerminalPaneOps;
 use yinz_panes::resize_pty;
 use yinz_runtime::errors::prelude::*;
-use yinz_types::data::Event;
 use yinz_types::data::NewPanePlacement;
 use yinz_types::data::OverlayPlacement;
 use yinz_types::geometry::Direction;
@@ -37,9 +35,7 @@ use yinz_types::pane_size::PaneGeom;
 /// What [`Tab::admit_agent_pane_into_layout`] did with an agent pane.
 #[derive(Debug)]
 pub enum LayoutAdmission {
-    /// The pane is in the tab, placed by the selected swap layout. Should applying the layout
-    /// still fail after insertion, the pane stays where the grid split put it and the layout is
-    /// left dirty.
+    /// The selected swap layout placed the pane in the tab.
     Placed,
     /// The layout does not apply. Nothing changed, and the pane is yet to be built from these.
     Declined {
@@ -317,20 +313,93 @@ impl Tab {
         }
     }
     pub fn worker_split_anchor(&mut self) -> Option<PaneId> {
-        let ids = self.get_tiled_pane_ids();
-        ids.into_iter()
-            // UI panes (eg. the tab and status bars) are never split, even before their plugin
-            // has loaded and marked itself unselectable.
-            .filter(|id| {
-                self.get_pane_with_id(*id)
-                    .is_some_and(|p| !crate::panes::is_ui_pane(p))
+        self.worker_split().map(|(anchor, _)| anchor)
+    }
+
+    pub(super) fn worker_split(&mut self) -> Option<(PaneId, SplitDirection)> {
+        self.get_tiled_pane_ids().into_iter().find_map(|id| {
+            // The tab and status bars can still be selectable while their plugins load.
+            if crate::panes::is_ui_pane(self.get_pane_with_id(id)?) {
+                return None;
+            }
+            let members = self.worker_region_members(id).len();
+            self.tiled_panes
+                .plan_worker_split(id, members)
+                .map(|direction| (id, direction))
+        })
+    }
+
+    pub(super) fn worker_slot_survives_removal(&self, id: PaneId) -> bool {
+        self.worker_stacks
+            .values()
+            .any(|stack| stack.members.len() > 1 && stack.members.contains(&id))
+    }
+
+    pub fn owned_workers(&self, controller: PaneId) -> &[PaneId] {
+        self.worker_stacks
+            .get(&controller)
+            .map_or(&[], |s| &s.members)
+    }
+
+    pub fn worker_region_id(&self, controller: PaneId) -> Option<&str> {
+        self.worker_stacks
+            .get(&controller)
+            .map(|s| s.incarnation.as_str())
+    }
+
+    /// A hidden or moved worker leaves the region. A user-created stack with different
+    /// members retires its incarnation even if the same panes are later stacked again.
+    pub fn revalidate_worker_stacks(&mut self) {
+        if self.worker_stacks.is_empty() {
+            return;
+        }
+        let mut stacks = std::mem::take(&mut self.worker_stacks);
+        stacks.retain(|_, stack| {
+            stack.members.retain(|id| self.can_anchor_tiled_stack(*id));
+            stack.members.first().is_some_and(|root| {
+                let group = self.worker_region_members(*root);
+                group.len() == stack.members.len()
+                    && group.iter().all(|id| stack.members.contains(id))
             })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .find(|id| {
-                let members = self.worker_region_members(*id).len();
-                self.tiled_panes.plan_worker_split(*id, members).is_some()
+        });
+        self.worker_stacks = stacks;
+    }
+
+    pub fn admit_controller_worker(
+        &mut self,
+        controller: PaneId,
+        pid: PaneId,
+        title: Option<String>,
+        run: Option<Run>,
+    ) -> Result<(), yinz_types::agent::launch::LaunchReason> {
+        use yinz_types::agent::launch::LaunchReason;
+        self.ensure_worker_pane_capacity()
+            .map_err(|_| LaunchReason::PaneLimit)?;
+        self.revalidate_worker_stacks();
+        if let Some(&anchor) = self.owned_workers(controller).first() {
+            self.admit_worker_pane(pid, title, run, anchor, true)?;
+        } else if let LayoutAdmission::Declined { title, run } =
+            self.admit_pane_into_layout(pid, title, run, true)?
+        {
+            let anchor = if self.can_anchor_tiled_stack(controller)
+                || self.get_tiled_pane_ids().is_empty()
+            {
+                controller
+            } else {
+                self.worker_split_anchor()
+                    .ok_or(LaunchReason::InsufficientRoom)?
+            };
+            self.admit_worker_pane(pid, title, run, anchor, false)?;
+        }
+        self.worker_stacks
+            .entry(controller)
+            .or_insert_with(|| super::WorkerStack {
+                incarnation: yinz_bus::agent_launch::new_incarnation(),
+                members: vec![],
             })
+            .members
+            .push(pid);
+        Ok(())
     }
 
     /// Admission is side-effect free. In particular no list dissolution, fullscreen or focus
@@ -403,7 +472,7 @@ impl Tab {
             self.tiled_panes
                 .insert_worker_split(anchor, direction, pane)
                 .map_err(|_| LaunchReason::PlacementRevoked)?;
-            self.sync_stacked_pane_list_mode();
+            self.swap_layouts.set_is_tiled_damaged();
         } else {
             let focused = members
                 .iter()
@@ -415,10 +484,9 @@ impl Tab {
             if let Some(focused) = focused {
                 self.tiled_panes.expand_pane_in_stack(focused);
             }
-            self.sync_stacked_pane_list_mode();
         }
+        self.sync_stacked_pane_list_mode();
         self.set_should_clear_display_before_rendering();
-        self.swap_layouts.set_is_tiled_damaged();
         Ok(())
     }
 
@@ -427,7 +495,7 @@ impl Tab {
     ///
     /// Declines, handing the pane's title and command back with nothing changed, when the
     /// layout does not apply: automatic layout is off, the layout is dirty (eg. the user resized
-    /// a pane), the tab is pending, fullscreen or holds stack lists, or no swap layout holds one
+    /// a pane), the tab is pending or fullscreen, or no swap layout holds one
     /// more pane. The caller then places the pane by splitting a region instead.
     pub fn admit_agent_pane_into_layout(
         &mut self,
@@ -435,69 +503,62 @@ impl Tab {
         title: Option<String>,
         run: Option<Run>,
     ) -> Result<LayoutAdmission, yinz_types::agent::launch::LaunchReason> {
+        self.admit_pane_into_layout(pid, title, run, false)
+    }
+
+    fn admit_pane_into_layout(
+        &mut self,
+        pid: PaneId,
+        title: Option<String>,
+        run: Option<Run>,
+        new_worker_slot: bool,
+    ) -> Result<LayoutAdmission, yinz_types::agent::launch::LaunchReason> {
         use yinz_types::agent::launch::LaunchReason;
-        // Fullscreen and stack lists hide tiled panes that placement would bring back, so the
-        // visible count below would not be the count the relayout sees.
         if !self.auto_layout
             || self.is_pending
             || self.swap_layouts.is_tiled_damaged()
             || self.tiled_panes.fullscreen_is_active()
-            || self.has_stack_lists()
         {
             return Ok(LayoutAdmission::Declined { title, run });
         }
         self.ensure_worker_pane_capacity()
             .map_err(|_| LaunchReason::PaneLimit)?;
-        let pane_count = self.tiled_panes.visible_panes_count() + 1;
-        if !self.tiled_panes.has_room_for_new_pane()
-            || !self.swap_layouts.tiled_layout_fits(pane_count)
-        {
+        if !new_worker_slot && !self.tiled_panes.has_room_for_new_pane() {
             return Ok(LayoutAdmission::Declined { title, run });
         }
-        let pane = match self
-            .build_pane(pid, title, run, None)
-            .context("build agent pane for swap layout admission")
-        {
-            Ok(pane) => pane,
-            Err(error) => {
-                Err::<(), _>(error).non_fatal();
-                return Err(LaunchReason::InvalidRequest);
-            },
+        let Some(prepared) = self.prepare_tiled_swap(Some((pid, &run)), new_worker_slot, false)
+        else {
+            return Ok(LayoutAdmission::Declined { title, run });
         };
-        let added = self
-            .add_tiled_pane_with_policy(pane, pid, false, None, false)
-            .context("add agent pane through swap layout");
-        if !self.tiled_panes.panes_contain(&pid) {
-            // The grid handed the pane back and it was parked: an admitted agent must not be
-            // reported placed while nothing renders it. Drop it so the caller forgets it, as a
-            // rejected worker split does.
-            self.suppressed_panes.remove(&pid);
-            let reason = if added.is_err() {
-                LaunchReason::PlacementRevoked
-            } else {
-                LaunchReason::InsufficientRoom
-            };
-            added.non_fatal();
-            return Err(reason);
-        }
-        // The pane is in the layout by now; a failure after insertion (the relayout's resize
-        // batching) must not revoke a launch whose pane stays in the tab.
-        added.non_fatal();
+        let pane = self
+            .build_pane(pid, title, run, None)
+            .map_err(|_| LaunchReason::InvalidRequest)?;
+        self.place_in_prepared_layout(pane, prepared, None)
+            .context("finish resizing admitted agent pane")
+            .non_fatal();
         Ok(LayoutAdmission::Placed)
     }
 
-    pub fn worker_region_members(&mut self, pane: PaneId) -> Vec<PaneId> {
+    pub fn worker_region_members(&self, pane: PaneId) -> Vec<PaneId> {
         if let Some(list) = self
             .stack_list_id_of_member(&pane)
             .and_then(|id| self.stack_lists.get(&id))
         {
             return list.members.clone();
         }
-        let members = self.tiled_panes.pane_ids_in_stack_of_pane_id(&pane);
-        if members.is_empty() && self.tiled_panes.panes_contain(&pane) {
-            vec![pane]
-        } else {
-            members
+        let Some(root) = self.tiled_panes.get_pane(pane) else {
+            return vec![];
+        };
+        // Fullscreen only hides the other members from rendering. Ownership follows
+        // the underlying stack, even when a transfer probes the fullscreen tab.
+        match root.position_and_size().stacked {
+            Some(stack) => self
+                .tiled_panes
+                .get_panes()
+                .filter(|(_, pane)| pane.position_and_size().stacked == Some(stack))
+                .map(|(id, _)| *id)
+                .collect(),
+            None => vec![pane],
         }
     }
 
@@ -1309,14 +1370,7 @@ impl Tab {
             let _ = self
                 .senders
                 .send_to_pty(PtyInstruction::ClosePane(pane_id, completion_tx));
-            let _ = self.senders.send_to_plugin(PluginInstruction::Update(vec![(
-                None,
-                None,
-                Event::PaneClosed(pane_id),
-            )]));
-            let _ = self
-                .senders
-                .send_to_screen(ScreenInstruction::NotifyPaneClosedToSubscribers { pane_id });
+            self.announce_pane_closed(pane_id);
             drop(replaced_pane);
             self.forget_departed_pane(pane_id);
         }

@@ -1,5 +1,6 @@
 //! Closing, extracting, suppressing, and restoring owned panes.
 
+use super::layout::PreparedTiledSwap;
 use super::overlay_placement_for;
 use super::run_awaits_placement;
 use super::run_requests_overlay;
@@ -25,11 +26,20 @@ use yinz_types::data::Event;
 use yinz_types::data::OverlayPlacement;
 use yinz_types::geometry::FloatingPaneCoordinates;
 use yinz_types::geometry::PercentOrFixed;
+use yinz_types::geometry::SplitDirection;
 use yinz_types::input::command::RunCommand;
+use yinz_types::input::layout::Run;
 use yinz_types::internal_ids::TerminalId;
 use yinz_types::pane_size::Offset;
 use yinz_types::pane_size::PaneGeom;
 use yinz_types::pane_tabs::PaneTabInfo;
+
+enum TiledPlacement {
+    Reserved,
+    Swap(PreparedTiledSwap),
+    Split(PaneId, SplitDirection),
+    Grid { auto_layout: bool },
+}
 
 impl Tab {
     pub fn close_pane(
@@ -39,6 +49,7 @@ impl Tab {
         exit_status: Option<i32>,
     ) {
         self.close_pane_inner(id, ignore_suppressed_panes, exit_status);
+        self.revalidate_worker_stacks();
         // `ignore_suppressed_panes` marks a same-tab move: the pane comes back and keeps its
         // queued output. Otherwise a closed pane's leftovers would block migration.
         if !ignore_suppressed_panes {
@@ -118,6 +129,8 @@ impl Tab {
             self.announce_pane_closed(id);
             return;
         }
+        let was_tiled = self.tiled_panes.panes_contain(&id);
+        let keeps_worker_slot = was_tiled && self.worker_slot_survives_removal(id);
         let closed_pane = if self.overlay_panes.panes_contain(&id) {
             // nothing to unset, hide or relayout: an overlay is not on a layer and does not tile
             self.overlay_panes.move_clients_out_of_pane(id);
@@ -157,13 +170,6 @@ impl Tab {
             }
             self.set_force_render();
             self.tiled_panes.set_force_render();
-            if self.auto_layout && !self.swap_layouts.is_tiled_damaged() {
-                self.swap_layouts.set_is_tiled_damaged();
-                // only relayout if the user is already "in" a layout, otherwise this might be
-                // confusing
-                let _ = self.relayout_tiled_panes(false);
-            }
-            self.resize_all_stack_list_hidden_members();
             closed_pane
         };
         if let Some(mut closed_pane) = closed_pane {
@@ -175,6 +181,13 @@ impl Tab {
             }
             if !ignore_suppressed_panes {
                 self.announce_pane_closed(id);
+            }
+            if was_tiled {
+                if !keeps_worker_slot && self.auto_layout && !self.swap_layouts.is_tiled_damaged() {
+                    self.swap_layouts.set_is_tiled_damaged();
+                    self.relayout_tiled_panes(false).non_fatal();
+                }
+                self.resize_all_stack_list_hidden_members();
             }
             self.repair_focus_after_pane_removal();
         }
@@ -324,10 +337,11 @@ impl Tab {
             if self.tiled_panes.fullscreen_is_active() {
                 self.tiled_panes.unset_fullscreen();
             }
+            let keeps_worker_slot = self.worker_slot_survives_removal(id);
             let mut closed_pane = self.tiled_panes.remove_pane(id);
             self.set_force_render();
             self.tiled_panes.set_force_render();
-            if self.auto_layout && !self.swap_layouts.is_tiled_damaged() {
+            if !keeps_worker_slot && self.auto_layout && !self.swap_layouts.is_tiled_damaged() {
                 self.swap_layouts.set_is_tiled_damaged();
                 // only relayout if the user is already "in" a layout, otherwise this might be
                 // confusing
@@ -484,7 +498,8 @@ impl Tab {
     ///
     /// Every path that takes a pane out of the tab owes them this; the ones that swap a pane out
     /// rather than shrinking the layout are the ones that used to forget.
-    pub(super) fn announce_pane_closed(&self, id: PaneId) {
+    pub(super) fn announce_pane_closed(&mut self, id: PaneId) {
+        self.worker_stacks.remove(&id);
         let _ = self.senders.send_to_plugin(PluginInstruction::Update(vec![(
             None,
             None,
@@ -689,16 +704,8 @@ impl Tab {
     }
     /// Put a suppressed pane back in the layout, or leave it suppressed.
     ///
-    /// The room check comes *before* the entry is taken out, for the reason
-    /// `accept_extracted_pane` spells out: `add_tiled_pane` and
-    /// `add_floating_pane` take the box by value and drop it when the tab has no
-    /// room, reporting success. For a pane being created that is a failed
-    /// insert; for a pane already in this tab it is destruction — the entry is
-    /// gone, so nothing can ever close the pane or reap its process, and the
-    /// only trace is a log line nobody reads.
-    ///
-    /// Staying suppressed is a state the pane is already in and can be asked out
-    /// of again, so failing that way costs nothing.
+    /// Check capacity before taking the entry so an unsuccessful reveal keeps the
+    /// pane and its restoration link available for a later attempt.
     fn restore_suppressed_pane(&mut self, pane_id: PaneId, should_float_if_hidden: bool) -> bool {
         if !self.suppressed_panes.contains_key(&pane_id) {
             return false;
@@ -966,75 +973,144 @@ impl Tab {
     }
     pub(super) fn add_tiled_pane_with_policy(
         &mut self,
-        mut pane: Box<dyn Pane>,
+        pane: Box<dyn Pane>,
         pane_id: PaneId,
         without_relayout: bool,
         client_id: Option<ClientId>,
         separate: bool,
     ) -> Result<()> {
-        self.agent_tab_cleanup_allowed = false;
-        self.retain_pane_tabs_transfer(&mut pane);
-        if self.tiled_panes.fullscreen_is_active() {
-            self.tiled_panes.unset_fullscreen();
-        }
-        self.dissolve_stack_lists_for_classic_mutation();
-        if self.reserved_layout_slot
-            && !self.is_pending
-            && !separate
-            && !crate::panes::is_ui_pane(pane.as_ref())
+        if let Some(pane) =
+            self.try_add_tiled_pane(pane, pane_id, without_relayout, client_id, separate)?
         {
-            return self.fill_reserved_layout_slot(pane, pane_id, client_id);
-        }
-        let should_auto_layout = self.auto_layout
-            && !self.swap_layouts.is_tiled_damaged()
-            && !without_relayout
-            && !separate;
-        if self.is_pending && self.tiled_panes.get_panes().next().is_none() {
-            // Later arrivals need usable geometry to split before the initial layout lands.
-            pane.set_geom(PaneGeom::from(&*self.display_area.borrow()));
-        }
-        if self.tiled_panes.has_room_for_new_pane() {
-            pane.set_active_at(Instant::now());
-            let not_placed = if separate {
-                self.tiled_panes.insert_pane_separate(pane_id, pane)
-            } else if should_auto_layout {
-                // no need to relayout here, we'll do it when reapplying the swap layout
-                // below
-                self.tiled_panes
-                    .insert_pane_without_relayout(pane_id, pane, client_id)
-            } else {
-                self.tiled_panes.insert_pane(pane_id, pane, client_id)
-            };
-            // `has_room_for_new_pane` and the placement itself do not ask quite
-            // the same question — the check counts room in a stack that the
-            // placement may then fail to make — so the grid can still hand the
-            // pane back. Parked rather than dropped: a pane nothing renders is
-            // recoverable, a pane nothing *holds* is a process with no owner.
-            if let Some(pane) = not_placed {
-                log::error!("No room for pane {pane_id:?} in the tiled layout, hiding it instead");
-                self.park_pane(pane);
-                return Ok(());
-            }
-            if !self.is_pending {
-                // if this tab is pending, the geometry of the panes inside it (including the one we
-                // just added) is provisional - the real one will be assigned when the layout is
-                // applied to this tab, and so we do not want to reapply the frames here because
-                // doing so would send this transient size to the pane's pty, causing it to receive
-                // two resizes in quick succession (this one and the real one) - which some
-                // terminal applications (eg. vim) coalesce and thus miss the real one
-                self.tiled_panes.reapply_pane_frames();
-            }
-            self.set_should_clear_display_before_rendering();
-            if let Some(client_id) = client_id {
-                self.tiled_panes.focus_pane(pane_id, client_id);
-            }
-        } else {
-            // Parked rather than dropped, as above: a pane nothing holds is a process with no
-            // owner.
             if !self.is_pending && !separate {
                 log::error!("No room for pane {pane_id:?} in the tiled layout, hiding it instead");
             }
             self.park_pane(pane);
+        }
+        Ok(())
+    }
+
+    fn tiled_placement(
+        &mut self,
+        pane_id: PaneId,
+        run: &Option<Run>,
+        is_ui: bool,
+        without_relayout: bool,
+        separate: bool,
+    ) -> Option<TiledPlacement> {
+        if self.reserved_layout_slot && !self.is_pending && !separate && !is_ui {
+            return Some(TiledPlacement::Reserved);
+        }
+        let auto_layout = self.auto_layout
+            && !self.swap_layouts.is_tiled_damaged()
+            && !without_relayout
+            && !separate;
+        if auto_layout && !self.is_pending && !self.worker_stacks.is_empty() {
+            if let Some(prepared) = self.prepare_tiled_swap(Some((pane_id, run)), false, false) {
+                return Some(TiledPlacement::Swap(prepared));
+            }
+            return self
+                .worker_split()
+                .map(|(anchor, direction)| TiledPlacement::Split(anchor, direction));
+        }
+        Some(TiledPlacement::Grid { auto_layout })
+    }
+
+    /// Return the live pane, including any pane tabs it carries, if placement fails.
+    fn try_add_tiled_pane(
+        &mut self,
+        mut pane: Box<dyn Pane>,
+        pane_id: PaneId,
+        without_relayout: bool,
+        client_id: Option<ClientId>,
+        separate: bool,
+    ) -> Result<Option<Box<dyn Pane>>> {
+        let Some(placement) = self.tiled_placement(
+            pane_id,
+            pane.invoked_with(),
+            crate::panes::is_ui_pane(pane.as_ref()),
+            without_relayout,
+            separate,
+        ) else {
+            return Ok(Some(pane));
+        };
+        self.agent_tab_cleanup_allowed = false;
+        if self.tiled_panes.fullscreen_is_active() {
+            self.tiled_panes.unset_fullscreen();
+        }
+        if !matches!(placement, TiledPlacement::Swap(_)) {
+            self.dissolve_stack_lists_for_classic_mutation();
+        }
+        if matches!(placement, TiledPlacement::Grid { .. })
+            && !self.tiled_panes.has_room_for_new_pane()
+        {
+            self.sync_stacked_pane_list_mode();
+            return Ok(Some(pane));
+        }
+        self.retain_pane_tabs_transfer(&mut pane);
+        let should_auto_layout = match placement {
+            TiledPlacement::Swap(prepared) => {
+                self.place_in_prepared_layout(pane, prepared, client_id)?;
+                return Ok(None);
+            },
+            TiledPlacement::Reserved => {
+                self.fill_reserved_layout_slot(pane, pane_id, client_id)?;
+                return Ok(None);
+            },
+            TiledPlacement::Split(anchor, direction) => {
+                if let Err((error, mut pane)) = self
+                    .tiled_panes
+                    .insert_worker_split(anchor, direction, pane)
+                {
+                    Err::<(), _>(error)
+                        .context("split tiled region for incoming pane")
+                        .non_fatal();
+                    self.attach_pane_tabs_transfer(&mut pane);
+                    self.sync_stacked_pane_list_mode();
+                    return Ok(Some(pane));
+                }
+                self.swap_layouts.set_is_tiled_damaged();
+                self.sync_stacked_pane_list_mode();
+                if let Some(client) = client_id {
+                    self.tiled_panes.focus_pane(pane_id, client);
+                }
+                self.set_should_clear_display_before_rendering();
+                return Ok(None);
+            },
+            TiledPlacement::Grid { auto_layout } => auto_layout,
+        };
+        if self.is_pending && self.tiled_panes.get_panes().next().is_none() {
+            // Later arrivals need usable geometry to split before the initial layout lands.
+            pane.set_geom(PaneGeom::from(&*self.display_area.borrow()));
+        }
+        pane.set_active_at(Instant::now());
+        let not_placed = if separate {
+            self.tiled_panes.insert_pane_separate(pane_id, pane)
+        } else if should_auto_layout {
+            // no need to relayout here, we'll do it when reapplying the swap layout
+            // below
+            self.tiled_panes
+                .insert_pane_without_relayout(pane_id, pane, client_id)
+        } else {
+            self.tiled_panes.insert_pane(pane_id, pane, client_id)
+        };
+        if let Some(mut pane) = not_placed {
+            self.sync_stacked_pane_list_mode();
+            self.attach_pane_tabs_transfer(&mut pane);
+            return Ok(Some(pane));
+        }
+        if !self.is_pending {
+            // if this tab is pending, the geometry of the panes inside it (including the one we
+            // just added) is provisional - the real one will be assigned when the layout is
+            // applied to this tab, and so we do not want to reapply the frames here because
+            // doing so would send this transient size to the pane's pty, causing it to receive
+            // two resizes in quick succession (this one and the real one) - which some
+            // terminal applications (eg. vim) coalesce and thus miss the real one
+            self.tiled_panes.reapply_pane_frames();
+        }
+        self.set_should_clear_display_before_rendering();
+        if let Some(client_id) = client_id {
+            self.tiled_panes.focus_pane(pane_id, client_id);
         }
         // Wait for the initial layout before applying swap layouts.
         if should_auto_layout && !self.is_pending {
@@ -1044,7 +1120,7 @@ impl Tab {
                                                       // next layout
             self.relayout_tiled_panes(false)?;
         }
-        Ok(())
+        Ok(None)
     }
     /// Whether [`Self::accept_extracted_pane`] would take a pane arriving with `placement`.
     ///
@@ -1052,7 +1128,13 @@ impl Tab {
     /// exactly where it was rather than relying on a put-back that cannot restore its old slot in
     /// the source's tiled layout. An overlay is not on a layer and does not tile, so it never runs
     /// out of room.
-    pub fn has_room_for_extracted_pane(&mut self, placement: &ExtractedPanePlacement) -> bool {
+    pub fn has_room_for_extracted_pane(
+        &mut self,
+        placement: &ExtractedPanePlacement,
+        pane_id: PaneId,
+        run: &Option<Run>,
+        is_ui: bool,
+    ) -> bool {
         match placement {
             ExtractedPanePlacement::Overlay(..) => true,
             ExtractedPanePlacement::Floating => {
@@ -1062,32 +1144,26 @@ impl Tab {
                 .floating_panes
                 .find_room_for_new_pane()
                 .is_some_and(|geometry| geometry.rows.as_usize() >= *min_height),
-            ExtractedPanePlacement::Tiled => self.tiled_panes.has_room_for_new_pane(),
+            ExtractedPanePlacement::Tiled => {
+                match self.tiled_placement(pane_id, run, is_ui, false, false) {
+                    Some(TiledPlacement::Grid { .. }) => self.tiled_panes.has_room_for_new_pane(),
+                    Some(_) => true,
+                    None => false,
+                }
+            },
         }
     }
 
     /// Take a pane extracted from another tab, or hand it back if there is no room.
     ///
-    /// `add_tiled_pane`/`add_floating_pane` take the box by value and return `Ok(())`
-    /// having *dropped* it when the tab has no room. For a pane being created that is
-    /// merely a failed insert; for a pane being **moved** it is destruction - the pane
-    /// has already left its old tab, and dropping the box emits no `PaneClosed`, sends
-    /// no `PtyInstruction::ClosePane` and registers no orphan. The pane simply ceases
-    /// to exist while its child process leaks.
-    ///
-    /// So check for room *before* giving up ownership, and hand the pane back if there
-    /// is none, letting the caller put it where it came from.
-    /// The pane is deliberately not focused, in either arm: moving a pane into a tab
-    /// should not steal focus from whatever the tab was already showing.
+    /// Keep focus on the destination's current pane. A tiled transfer can be placed as
+    /// a hidden member of a stack list, but cannot be parked simply for lack of room.
     pub fn accept_extracted_pane(
         &mut self,
-        mut pane: Box<dyn Pane>,
+        pane: Box<dyn Pane>,
         placement: ExtractedPanePlacement,
     ) -> AcceptedPane {
         let pane_id = pane.pid();
-        if !self.has_room_for_extracted_pane(&placement) {
-            return AcceptedPane::NoRoom(pane);
-        }
         match placement {
             ExtractedPanePlacement::Overlay(overlay_placement, carry) => {
                 // no room check: an overlay is not on a layer and does not tile, so there is nothing
@@ -1101,6 +1177,14 @@ impl Tab {
                     .non_fatal();
             },
             ExtractedPanePlacement::Floating | ExtractedPanePlacement::FloatingDefault { .. } => {
+                if !self.has_room_for_extracted_pane(
+                    &placement,
+                    pane_id,
+                    pane.invoked_with(),
+                    crate::panes::is_ui_pane(pane.as_ref()),
+                ) {
+                    return AcceptedPane::NoRoom(pane);
+                }
                 let keep_geometry = matches!(placement, ExtractedPanePlacement::Floating);
                 let floating_pane_coordinates = FloatingPaneCoordinates {
                     x: keep_geometry.then(|| PercentOrFixed::Fixed(pane.x())),
@@ -1117,9 +1201,11 @@ impl Tab {
                     .non_fatal();
             },
             ExtractedPanePlacement::Tiled => {
-                let new_geom = PaneGeom::from(&self.size);
-                pane.set_geom(new_geom);
-                self.add_tiled_pane(pane, pane_id, false, None).non_fatal();
+                match self.try_add_tiled_pane(pane, pane_id, false, None, false) {
+                    Ok(Some(pane)) => return AcceptedPane::NoRoom(pane),
+                    Ok(None) => {},
+                    Err(error) => Err::<(), _>(error).non_fatal(),
+                }
             },
         }
         if self.has_pane_with_pid(&pane_id) {

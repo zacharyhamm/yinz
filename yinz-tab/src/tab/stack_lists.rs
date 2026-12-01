@@ -262,6 +262,21 @@ impl Tab {
             self.resize_stack_list_hidden_members(stack_list_id);
         }
     }
+    fn replace_visible_tiled_list_member(
+        &mut self,
+        visible: PaneId,
+        target: Box<dyn Pane>,
+    ) -> Option<Box<dyn Pane>> {
+        let id = target.pid();
+        let position = target.position_and_size().logical_position;
+        let removed = self.tiled_panes.replace_pane(visible, target)?;
+        if let Some(position) = position {
+            self.tiled_panes.set_pane_logical_position(id, position);
+        } else if let Some(pane) = self.tiled_panes.get_pane_mut(id) {
+            pane.reset_logical_position();
+        }
+        Some(removed)
+    }
     pub(super) fn select_stack_list_member(
         &mut self,
         stack_list_id: StackListId,
@@ -297,7 +312,7 @@ impl Tab {
                 },
             }
         } else {
-            self.tiled_panes.replace_pane(current_visible, target_box)
+            self.replace_visible_tiled_list_member(current_visible, target_box)
         };
         if let Some(removed_visible) = removed_visible {
             // Whatever either of these two was standing in for stays suppressed
@@ -420,7 +435,7 @@ impl Tab {
                     },
                 }
             } else {
-                self.tiled_panes.replace_pane(id, target_box)
+                self.replace_visible_tiled_list_member(id, target_box)
             };
             self.stack_list_of_member.remove(&id);
             self.reserved_top_rows.borrow_mut().remove(&id);
@@ -730,7 +745,10 @@ impl Tab {
                     || pane.position_and_size() != visible_geom
                     || pane.get_content_offset() != visible_offset
                 {
-                    pane.set_geom(visible_geom);
+                    pane.set_geom(PaneGeom {
+                        logical_position: pane.position_and_size().logical_position,
+                        ..visible_geom
+                    });
                     pane.set_content_offset(visible_offset);
                     // Visit every member before reporting, so one failed send does not
                     // leave later members unsized.

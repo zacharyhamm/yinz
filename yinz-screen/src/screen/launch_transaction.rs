@@ -1,5 +1,7 @@
 use super::Screen;
+use yinz_bus::agent_launch::GateState;
 use yinz_bus::screen::ScreenInstruction;
+use yinz_tab::tab::Tab;
 use yinz_types::{
     agent::{launch::*, SpawnedAgent},
     input::command::RunCommand,
@@ -7,6 +9,17 @@ use yinz_types::{
     pane_id::PaneId,
     pane_size::TerminalSize,
 };
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static OWNERSHIP_REFRESHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn refresh_worker_ownership(tab: &mut Tab) {
+    #[cfg(test)]
+    OWNERSHIP_REFRESHES.set(OWNERSHIP_REFRESHES.get() + 1);
+    tab.revalidate_worker_stacks();
+}
 
 impl Screen {
     pub(super) fn claim_agent_launch(
@@ -40,6 +53,21 @@ impl Screen {
             .gate(terminal)
             .ok_or(LaunchReason::HistoryUnavailable)?;
         let state = gate.snapshot();
+        if let Some(slot) = &state.slot
+            && slot.worker_region.is_some()
+            && let Some(tab) = self.core.tabs.get_mut(&slot.tab_id)
+        {
+            refresh_worker_ownership(tab);
+        }
+        self.check_launch_slot(terminal, state, gate.suppressed)
+    }
+
+    fn check_launch_slot(
+        &mut self,
+        terminal: TerminalId,
+        state: GateState,
+        suppressed: bool,
+    ) -> Result<TerminalSize, LaunchReason> {
         if let Some(reason) = state.revoked {
             return Err(reason);
         }
@@ -60,31 +88,13 @@ impl Screen {
         if tab.agent_tab_incarnation != slot.tab_incarnation {
             return Err(LaunchReason::DestinationClosed);
         }
-        if let (Some(controller), Some(region)) = (slot.controller, &slot.worker_region) {
-            let key = (controller, slot.tab_id);
-            if self
-                .core
-                .agent_worker_regions
-                .get(&key)
-                .is_none_or(|(_, current)| current != region)
-            {
-                return Err(LaunchReason::PlacementRevoked);
-            }
-            let members = tab.worker_region_members(slot.pane_id);
-            let owned: Vec<_> = self
-                .core
-                .agent_worker_stacks
-                .get(&key)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|id| tab.can_anchor_tiled_stack(*id))
-                .collect();
-            if members.len() != owned.len() || members.iter().any(|id| !owned.contains(id)) {
-                return Err(LaunchReason::PlacementRevoked);
-            }
+        if let (Some(controller), Some(region)) = (slot.controller, &slot.worker_region)
+            && (tab.worker_region_id(controller) != Some(region.as_str())
+                || !tab.owned_workers(controller).contains(&slot.pane_id))
+        {
+            return Err(LaunchReason::PlacementRevoked);
         }
-        let (cols, rows) = if gate.suppressed {
+        let (cols, rows) = if suppressed {
             // Intentional --suppressed is recorded by admission, never inferred from existence.
             let p = tab
                 .get_pane_with_id(PaneId::Terminal(terminal))
@@ -110,54 +120,20 @@ impl Screen {
     pub(super) fn revalidate_launches(&mut self) {
         // Retire ownership as soon as a live group dissolves, including after its launches
         // have finished. A later user-created group must not revive that old region UUID.
-        let keys: Vec<_> = self.core.agent_worker_regions.keys().copied().collect();
-        for key in keys {
-            let live: Vec<_> = self
-                .core
-                .agent_worker_stacks
-                .get(&key)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|pane| {
-                    self.core
-                        .tabs
-                        .get(&key.1)
-                        .is_some_and(|tab| tab.can_anchor_tiled_stack(*pane))
-                })
-                .collect();
-            let valid = self.core.tabs.get_mut(&key.1).is_some_and(|tab| {
-                let lifetime_matches =
-                    self.core
-                        .agent_worker_regions
-                        .get(&key)
-                        .is_some_and(|(old, _)| {
-                            old.ptr_eq(&std::sync::Arc::downgrade(&tab.agent_tab_lifetime))
-                        });
-                live.first().is_some_and(|root| {
-                    let members = tab.worker_region_members(*root);
-                    lifetime_matches
-                        && members.len() == live.len()
-                        && members.iter().all(|pane| live.contains(pane))
-                })
-            });
-            if valid {
-                self.core.agent_worker_stacks.insert(key, live);
-            } else {
-                self.core.agent_worker_regions.remove(&key);
-                self.core.agent_worker_stacks.remove(&key);
-            }
+        for tab in self.core.tabs.values_mut() {
+            refresh_worker_ownership(tab);
         }
         let terminals: Vec<_> = self.core.managed_reservations.keys().copied().collect();
         for terminal in terminals {
             let Some(gate) = self.core.bus.senders.launches.gate(terminal) else {
                 continue;
             };
-            if gate.snapshot().finished {
+            let state = gate.snapshot();
+            if state.finished {
                 self.core.managed_reservations.remove(&terminal);
                 continue;
             }
-            if let Err(reason) = self.validate_launch_slot(terminal) {
+            if let Err(reason) = self.check_launch_slot(terminal, state, gate.suppressed) {
                 gate.revoke(reason);
                 self.core.managed_reservations.remove(&terminal);
                 // Queued teardown uses the original, non-reusable terminal allocation.

@@ -8,6 +8,31 @@ use std::rc::Rc;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::pane_size::{Dimension, PaneGeom};
 
+/// Divide a stack's rectangle into title rows and one expanded member. Its row
+/// constraint continues to size the entire region in the tiled resizer.
+pub(crate) fn stack_member_geoms(
+    mut region: PaneGeom,
+    stack_id: usize,
+    members: usize,
+    expanded: usize,
+) -> impl Iterator<Item = PaneGeom> {
+    region.stacked = Some(stack_id);
+    let expanded_rows = region
+        .rows
+        .as_usize()
+        .saturating_sub(members.saturating_sub(1));
+    (0..members).map(move |index| {
+        let mut geom = region;
+        if index == expanded {
+            geom.rows.set_inner(expanded_rows);
+        } else {
+            geom.rows = Dimension::fixed(1);
+        }
+        region.y += geom.rows.as_usize();
+        geom
+    })
+}
+
 pub struct StackedPanes<'a, G: PaneGeometry + ?Sized> {
     panes: Rc<RefCell<HashMap<PaneId, &'a mut G>>>,
 }
@@ -500,34 +525,18 @@ impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
         })
     }
     pub fn new_stack(&self, root_pane_id: PaneId, pane_count_in_stack: usize) -> Vec<PaneGeom> {
-        let mut stacked_geoms = vec![];
         let panes = self.panes.borrow();
-        let running_stack_geom = panes.get(&root_pane_id).map(|p| p.position_and_size());
-        let Some(mut running_stack_geom) = running_stack_geom else {
+        let Some(root) = panes.get(&root_pane_id) else {
             log::error!("Cannot create a stack of {pane_count_in_stack} panes: root pane {root_pane_id:?} not found");
-            return stacked_geoms;
+            return vec![];
         };
-        let stack_id = self.next_stack_id();
-        running_stack_geom.stacked = Some(stack_id);
-        let mut pane_index_in_stack = 0;
-        loop {
-            if pane_index_in_stack == pane_count_in_stack {
-                break;
-            }
-            let is_last_pane_in_stack =
-                pane_index_in_stack == pane_count_in_stack.saturating_sub(1);
-            let mut geom_for_pane = running_stack_geom;
-            if !is_last_pane_in_stack {
-                geom_for_pane.rows = Dimension::fixed(1);
-                running_stack_geom.y += 1;
-                running_stack_geom
-                    .rows
-                    .set_inner(running_stack_geom.rows.as_usize().saturating_sub(1));
-            }
-            stacked_geoms.push(geom_for_pane);
-            pane_index_in_stack += 1;
-        }
-        stacked_geoms
+        stack_member_geoms(
+            root.position_and_size(),
+            self.next_stack_id(),
+            pane_count_in_stack,
+            pane_count_in_stack.saturating_sub(1),
+        )
+        .collect()
     }
     fn extract_geoms_from_stack(
         &self,

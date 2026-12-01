@@ -186,11 +186,13 @@ through its launch receipt; the replacement does not inherit that launch identit
 Held reservations cannot be rerun before the transaction hands them off.
 
 Screen admits an actual placeholder before checkout materialization. Strict
-`--stack-for` splits a complete logical tiled stack/list into a separate owned
-worker region, using the controller's tiled region when it has one. Floating and
-overlay controllers keep their layer and focus while workers occupy the same
-tab's tiled layer. Subsequent workers share only the owned region. Pending
-placeholders consume pane and geometric capacity. Rejection preserves existing
+`--stack-for` assigns the controller's workers one slot in the active tiled layout.
+Layout changes move the stack as a unit. Closing its last worker frees the slot.
+If automatic layout is off, the tab was manually resized, or no layout fits,
+the first worker splits the controller's tiled region. For floating and overlay
+controllers, the split uses an available tiled region in the same tab. The
+controller keeps its layer and keyboard focus. Subsequent workers join the same
+region. Pending placeholders consume pane and geometric capacity. Rejection preserves existing
 panes, groups, fullscreen, and keyboard focus, with no Git preparation or provider
 execution. It never falls back to another tab; `--new-tab` is the explicit
 alternative. Automatic placement retains its separate size/overflow heuristic.

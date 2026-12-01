@@ -250,3 +250,628 @@ fn an_agent_past_the_pane_limit_is_rejected() {
     ));
     assert!(tab.get_pane_with_id(agent(2)).is_none());
 }
+
+fn worker(tab: &mut Tab, controller: PaneId, id: PaneId) {
+    tab.admit_controller_worker(controller, id, None, agent_run())
+        .unwrap();
+}
+
+fn ordinary_pane(tab: &mut Tab, id: PaneId) {
+    tab.new_tiled_pane(id, None, None, false, false, None, None, None)
+        .unwrap();
+}
+
+fn region(tab: &mut Tab, member: PaneId) -> (usize, usize, usize, usize) {
+    let visible = tab
+        .stack_list_id_of_member(&member)
+        .and_then(|id| tab.stack_lists.get(&id))
+        .map_or(member, |list| list.visible);
+    let g = tab.tiled_panes.worker_region_geometry(visible).unwrap();
+    (g.x, g.y, g.cols.as_usize(), g.rows.as_usize())
+}
+
+#[test]
+fn controller_worker_stack_occupies_one_slot_through_layout_changes_and_closure() {
+    let client = ClientId::new(1);
+    for list_mode in [false, true] {
+        // Compare every rectangle with the same layout holding one ordinary pane in the
+        // worker slot. In particular the third column cannot come from splitting the controller.
+        let mut tab = default_tab();
+        let mut reference = default_tab();
+        *tab.stacked_pane_list.borrow_mut() = list_mode;
+        for t in [&mut tab, &mut reference] {
+            select_swap_layout(t, "three-columns");
+            ordinary_pane(t, agent(2));
+        }
+        let focus = tab.get_active_pane_id(client);
+        ordinary_pane(&mut reference, agent(3));
+        worker(&mut tab, SHELL, agent(3));
+        let first_region = region(&mut reference, agent(3));
+        assert_eq!(content_columns(&tab).len(), 3);
+        assert_eq!(region(&mut tab, agent(3)), first_region);
+        assert_eq!(tab.get_active_pane_id(client), focus);
+        assert_active_layout(&tab, "three-columns");
+        worker(&mut tab, SHELL, agent(4));
+        assert_eq!(region(&mut tab, agent(4)), first_region);
+        assert_eq!(tab.get_active_pane_id(client), focus);
+        assert_active_layout(&tab, "three-columns");
+
+        ordinary_pane(&mut tab, agent(5));
+        ordinary_pane(&mut reference, agent(5));
+        for layout in ["three-columns", "quad"] {
+            for t in [&mut tab, &mut reference] {
+                select_swap_layout(t, layout);
+            }
+            for id in [SHELL, agent(2), agent(3), agent(5)] {
+                assert_eq!(
+                    region(&mut tab, id),
+                    region(&mut reference, id),
+                    "{layout}: {id:?}"
+                );
+            }
+            assert_eq!(region(&mut tab, agent(4)), region(&mut reference, agent(3)));
+            assert_eq!(tab.get_active_pane_id(client), focus);
+            assert_eq!(tab.worker_region_members(agent(4)).len(), 2);
+        }
+        let incarnation = tab.worker_region_id(SHELL).unwrap().to_owned();
+        tab.close_pane(agent(3), false, None);
+        assert_eq!(tab.owned_workers(SHELL), &[agent(4)]);
+        assert_eq!(tab.worker_region_id(SHELL), Some(incarnation.as_str()));
+        assert_eq!(region(&mut tab, agent(4)), region(&mut reference, agent(3)));
+        assert_active_layout(&tab, "quad");
+        worker(&mut tab, SHELL, agent(6));
+        for t in [&mut tab, &mut reference] {
+            t.previous_swap_layout().unwrap();
+            assert_active_layout(t, "three-columns");
+        }
+        assert_eq!(region(&mut tab, agent(6)), region(&mut reference, agent(3)));
+        tab.close_pane(agent(4), false, None);
+        tab.close_pane(agent(6), false, None);
+        reference.close_pane(agent(3), false, None);
+        assert!(tab.worker_region_id(SHELL).is_none());
+        assert_active_layout(&tab, "three-columns");
+        for id in [SHELL, agent(2), agent(5)] {
+            assert_eq!(region(&mut tab, id), region(&mut reference, id));
+        }
+        assert_eq!(tab.get_active_pane_id(client), focus);
+    }
+}
+
+#[test]
+fn separate_controller_worker_stacks_follow_the_layout_independently() {
+    let mut tab = default_tab();
+    select_swap_layout(&mut tab, "three-columns");
+    ordinary_pane(&mut tab, agent(2));
+    worker(&mut tab, SHELL, agent(3));
+    worker(&mut tab, SHELL, agent(4));
+    worker(&mut tab, agent(2), agent(5));
+    worker(&mut tab, agent(2), agent(6));
+    select_swap_layout(&mut tab, "quad");
+    tab.revalidate_worker_stacks();
+    assert_eq!(tab.owned_workers(SHELL), &[agent(3), agent(4)]);
+    assert_eq!(tab.owned_workers(agent(2)), &[agent(5), agent(6)]);
+    assert_eq!(region(&mut tab, agent(3)), region(&mut tab, agent(4)));
+    assert_eq!(region(&mut tab, agent(5)), region(&mut tab, agent(6)));
+    assert_ne!(region(&mut tab, agent(3)), region(&mut tab, agent(5)));
+    tab.close_pane(agent(3), false, None);
+    tab.close_pane(agent(4), false, None);
+    assert_active_layout(&tab, "quad");
+    assert_eq!(region(&mut tab, agent(5)), region(&mut tab, agent(6)));
+}
+
+#[test]
+fn controller_worker_stack_preserves_a_manually_resized_layout() {
+    let mut tab = default_tab();
+    select_swap_layout(&mut tab, "three-columns");
+    ordinary_pane(&mut tab, agent(2));
+    tab.resize_pane_with_id(
+        ResizeStrategy::new(Resize::Increase, Some(Direction::Right)),
+        SHELL,
+    )
+    .unwrap();
+    let unrelated = region(&mut tab, agent(2));
+    assert!(tab.swap_layouts.is_tiled_damaged());
+    worker(&mut tab, SHELL, agent(3));
+    let split_region = region(&mut tab, agent(3));
+    worker(&mut tab, SHELL, agent(4));
+    assert_eq!(region(&mut tab, agent(4)), split_region);
+    tab.close_pane(agent(3), false, None);
+    assert_eq!(region(&mut tab, agent(4)), split_region);
+    assert!(tab.swap_layouts.is_tiled_damaged());
+    tab.close_pane(agent(4), false, None);
+    assert!(tab.swap_layouts.is_tiled_damaged());
+    assert_eq!(region(&mut tab, agent(2)), unrelated);
+}
+
+#[test]
+fn a_floating_controller_keeps_focus_while_its_workers_use_the_active_tiled_layout() {
+    let mut tab = default_tab();
+    select_swap_layout(&mut tab, "three-columns");
+    ordinary_pane(&mut tab, agent(2));
+    let floating = agent(3);
+    tab.new_floating_pane(floating, None, None, false, true, None, None)
+        .unwrap();
+    let client = ClientId::new(1);
+    assert_eq!(tab.get_active_pane_id(client), Some(floating));
+    let floating_geom = tab.get_pane_with_id(floating).unwrap().position_and_size();
+    for id in [agent(4), agent(5)] {
+        worker(&mut tab, floating, id);
+        assert_eq!(tab.get_active_pane_id(client), Some(floating));
+        assert_eq!(
+            tab.get_pane_with_id(floating).unwrap().position_and_size(),
+            floating_geom
+        );
+        assert_eq!(
+            tab.swap_layouts.tiled_layout_info(),
+            (Some("three-columns".into()), false)
+        );
+        assert_eq!(content_columns(&tab).len(), 3);
+    }
+    assert_eq!(region(&mut tab, agent(4)), region(&mut tab, agent(5)));
+}
+
+#[test]
+fn worker_stack_uses_the_independent_column_of_a_mixed_stacked_layout() {
+    let mut tab = default_tab();
+    select_swap_layout(&mut tab, "three-columns");
+    ordinary_pane(&mut tab, agent(2));
+    worker(&mut tab, SHELL, agent(3));
+    worker(&mut tab, SHELL, agent(4));
+    select_swap_layout(&mut tab, "half-stacked");
+    tab.revalidate_worker_stacks();
+    assert_eq!(tab.owned_workers(SHELL), &[agent(3), agent(4)]);
+    assert_eq!(region(&mut tab, agent(3)).0, 0);
+    assert_eq!(region(&mut tab, agent(3)), region(&mut tab, agent(4)));
+    assert_eq!(region(&mut tab, SHELL), region(&mut tab, agent(2)));
+    assert_ne!(region(&mut tab, SHELL), region(&mut tab, agent(3)));
+}
+
+#[test]
+fn worker_stack_skips_shared_and_undersized_layout_regions() {
+    let layout = yinz_config::kdl::layout::from_kdl(
+        r#"
+        layout {
+            pane
+            swap_tiled_layout name="columns" { tab { pane split_direction="vertical" { children; }; }; }
+            swap_tiled_layout name="shared" { tab { pane stacked=true { children; }; }; }
+            swap_tiled_layout name="short" { tab { pane; pane size=5 command="claude"; }; }
+            swap_tiled_layout name="rows" { tab { pane { children; }; }; }
+        }
+    "#,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut tab = create_new_tab_with_swap_layouts(
+        Size {
+            cols: 100,
+            rows: 30,
+        },
+        ModeInfo::default(),
+        (layout.swap_tiled_layouts, vec![]),
+        None,
+        true,
+        true,
+    );
+    worker(&mut tab, SHELL, agent(2));
+    worker(&mut tab, SHELL, agent(3));
+    assert_active_layout(&tab, "columns");
+    // A shared stack would mix the controller with its workers. The next layout's command
+    // slot is tall enough for one worker, but its title row leaves four rows for the second.
+    tab.next_swap_layout().unwrap();
+    assert_active_layout(&tab, "rows");
+    assert_eq!(region(&mut tab, agent(2)), region(&mut tab, agent(3)));
+    assert_ne!(region(&mut tab, SHELL), region(&mut tab, agent(2)));
+    tab.close_pane(agent(2), false, None);
+    tab.previous_swap_layout().unwrap();
+    assert_active_layout(&tab, "short");
+    assert_eq!(region(&mut tab, agent(3)).3, 5);
+    assert_eq!(
+        tab.admit_controller_worker(SHELL, agent(4), None, agent_run()),
+        Err(LaunchReason::InsufficientRoom)
+    );
+    assert_eq!(tab.owned_workers(SHELL), &[agent(3)]);
+    assert_active_layout(&tab, "short");
+}
+
+fn tab_from_worker_layout(kdl: &str, terminals: u32) -> Tab {
+    let layout = yinz_config::kdl::layout::from_kdl(kdl, None, None, None).unwrap();
+    let (base, floating) = layout.template.unwrap();
+    let ids = (1..=terminals)
+        .map(|id| (TerminalId::new(id), None))
+        .collect();
+    create_new_tab_with_swap_layouts(
+        Size {
+            cols: 100,
+            rows: 30,
+        },
+        ModeInfo::default(),
+        (layout.swap_tiled_layouts, vec![]),
+        Some((base, floating, ids, vec![], plugin_ids())),
+        true,
+        true,
+    )
+}
+
+#[test]
+fn reordered_classic_worker_stack_survives_cycling_and_automatic_relayout() {
+    let mut tab = tab_from_worker_layout(
+        r#"
+        layout {
+            pane
+            swap_tiled_layout name="columns" { tab { pane split_direction="vertical" { children; }; }; }
+            swap_tiled_layout name="rows" { tab { pane { children; }; }; }
+        }
+        "#,
+        1,
+    );
+    let workers = [agent(2), agent(3), agent(4)];
+    for id in workers {
+        worker(&mut tab, SHELL, id);
+    }
+    assert_active_layout(&tab, "columns");
+    let incarnation = tab.worker_region_id(SHELL).unwrap().to_owned();
+    let client = ClientId::new(1);
+    tab.focus_pane_with_id(workers[1], false, false, client)
+        .unwrap();
+    tab.move_pane_by_pane_id(workers[1], Some(Direction::Up));
+    tab.focus_pane_with_id(SHELL, false, false, client).unwrap();
+
+    let assert_stack = |tab: &Tab| {
+        let mut displayed =
+            workers.map(|id| (id, tab.get_pane_with_id(id).unwrap().position_and_size()));
+        displayed.sort_by_key(|(_, geom)| geom.y);
+        let stack = displayed[0].1.stacked.unwrap();
+        assert!(displayed
+            .iter()
+            .all(|(_, geom)| geom.stacked == Some(stack)));
+        assert_eq!(
+            displayed.map(|(id, geom)| (id, geom.is_expanded_in_stack())),
+            [(agent(3), true), (agent(2), false), (agent(4), false)]
+        );
+        assert_eq!(tab.owned_workers(SHELL), workers);
+        assert_eq!(tab.worker_region_id(SHELL), Some(incarnation.as_str()));
+    };
+    assert_stack(&tab);
+    let column = region(&mut tab, workers[0]);
+    tab.next_swap_layout().unwrap();
+    assert_active_layout(&tab, "rows");
+    assert_stack(&tab);
+    let row = region(&mut tab, workers[0]);
+    assert_ne!(row, column);
+    ordinary_pane(&mut tab, agent(5));
+    assert_active_layout(&tab, "rows");
+    assert_stack(&tab);
+    assert_ne!(region(&mut tab, workers[0]), row);
+}
+
+#[test]
+fn cycling_without_a_fitting_alternative_preserves_focus_and_expansion() {
+    let client = ClientId::new(1);
+    for alternatives in [
+        "",
+        r#"swap_tiled_layout name="three" { tab exact_panes=3 { pane { children; }; }; }
+           swap_tiled_layout name="four" { tab exact_panes=4 { pane { children; }; }; }"#,
+    ] {
+        let mut tab = tab_from_worker_layout(
+            &format!(
+                r#"layout {{
+                pane stacked=true {{ pane expanded=true focus=true; pane; }}
+                {alternatives}
+            }}"#
+            ),
+            2,
+        );
+        let panes = [SHELL, agent(2)];
+        let geoms =
+            |tab: &Tab| panes.map(|id| tab.get_pane_with_id(id).unwrap().position_and_size());
+        assert_eq!(tab.get_active_pane_id(client), Some(SHELL));
+        tab.focus_pane_with_id(agent(2), false, false, client)
+            .unwrap();
+        let before = geoms(&tab);
+        assert!(before[1].is_expanded_in_stack());
+        for cycle in [Tab::next_swap_layout, Tab::previous_swap_layout] {
+            cycle(&mut tab).unwrap();
+            assert_active_layout(&tab, "BASE");
+            assert_eq!(tab.get_active_pane_id(client), Some(agent(2)));
+            assert_eq!(geoms(&tab), before);
+        }
+        tab.toggle_active_pane_fullscreen(client);
+        tab.previous_swap_layout().unwrap();
+        assert_eq!(tab.tiled_panes.fullscreen_pane_id(), Some(agent(2)));
+        assert_active_layout(&tab, "BASE");
+        tab.toggle_active_pane_fullscreen(client);
+
+        // Repairing the same layout still applies its declared focus and expansion.
+        tab.swap_layouts.set_is_tiled_damaged();
+        tab.next_swap_layout().unwrap();
+        assert_active_layout(&tab, "BASE");
+        assert_eq!(tab.get_active_pane_id(client), Some(SHELL));
+        assert!(geoms(&tab)[0].is_expanded_in_stack());
+    }
+}
+
+#[test]
+fn cycling_marks_the_current_layout_damaged_when_it_no_longer_fits() {
+    for cycle in [Tab::next_swap_layout, Tab::previous_swap_layout] {
+        let mut tab = tab_from_worker_layout("layout { pane; }", 1);
+        tab.update_auto_layout(false);
+        ordinary_pane(&mut tab, agent(2));
+        assert_active_layout(&tab, "BASE");
+        cycle(&mut tab).unwrap();
+        assert_eq!(tab.swap_layout_info(), (Some("BASE".into()), true));
+    }
+}
+
+#[test]
+fn background_worker_keeps_focused_stack_member_expanded() {
+    let mut tab = tab_from_worker_layout(
+        r#"
+        layout {
+            pane focus=true
+            pane command="sibling"
+            swap_tiled_layout name="workers" {
+                tab exact_panes=3 split_direction="vertical" {
+                    pane stacked=true {
+                        pane
+                        pane command="sibling" expanded=true
+                    }
+                    pane command="claude"
+                }
+            }
+        }
+    "#,
+        2,
+    );
+    let client = ClientId::new(1);
+    assert_eq!(tab.get_active_pane_id(client), Some(SHELL));
+    worker(&mut tab, SHELL, agent(3));
+    assert_active_layout(&tab, "workers");
+    assert_eq!(tab.get_active_pane_id(client), Some(SHELL));
+    let shell = tab.get_pane_with_id(SHELL).unwrap().position_and_size();
+    let sibling = tab.get_pane_with_id(agent(2)).unwrap().position_and_size();
+    assert!(shell.stacked.is_some());
+    assert_eq!(shell.stacked, sibling.stacked);
+    assert!(shell.rows.as_usize() > 1);
+    assert_eq!(sibling.rows.as_usize(), 1);
+    tab.render_panes(&mut Output::default(), Some(client))
+        .unwrap();
+    assert_eq!(tab.get_active_pane_id(client), Some(SHELL));
+}
+
+#[test]
+fn background_worker_keeps_focus_through_tab_bar_render() {
+    let mut tab = tab_from_worker_layout(
+        r#"
+        layout {
+            pane size=2 borderless=true { plugin location="yinz:tab-bar"; }
+            pane focus=true
+            swap_tiled_layout name="workers" {
+                tab exact_panes=3 {
+                    pane size=2 borderless=true { plugin location="yinz:tab-bar"; }
+                    pane
+                    pane command="claude" focus=true
+                }
+            }
+        }
+    "#,
+        1,
+    );
+    let client = ClientId::new(1);
+    tab.set_pane_selectable(TAB_BAR, false);
+    tab.set_tab_group_count(1).unwrap();
+    assert_eq!(tab.get_active_pane_id(client), Some(SHELL));
+    worker(&mut tab, SHELL, agent(2));
+    assert_active_layout(&tab, "workers");
+    assert_eq!(tab.get_active_pane_id(client), Some(SHELL));
+    let rows_before_render = tab.get_pane_with_id(TAB_BAR).unwrap().rows();
+    tab.render_panes(&mut Output::default(), Some(client))
+        .unwrap();
+    assert_eq!(tab.get_active_pane_id(client), Some(SHELL));
+    assert_eq!(rows_before_render, 1);
+    assert_eq!(tab.get_pane_with_id(TAB_BAR).unwrap().rows(), 1);
+    assert_eq!(tab.get_viewport().y, 1);
+}
+
+#[test]
+fn ordinary_stack_members_match_individually_when_admitting_a_worker() {
+    for list_mode in [false, true] {
+        let mut tab = tab_from_worker_layout(
+            r#"
+            layout {
+                pane stacked=true {
+                    pane
+                    pane expanded=true
+                }
+                swap_tiled_layout name="workers" {
+                    tab exact_panes=3 split_direction="vertical" {
+                        pane stacked=true { pane; pane; }
+                        pane command="claude" close_on_exit=true
+                    }
+                }
+            }
+            "#,
+            2,
+        );
+        *tab.stacked_pane_list.borrow_mut() = list_mode;
+        tab.sync_stacked_pane_list_mode();
+        let client = ClientId::new(1);
+        let controller = tab.get_active_pane_id(client).unwrap();
+        let members = tab.worker_region_members(controller);
+        assert_eq!(
+            members.iter().copied().collect::<HashSet<_>>(),
+            HashSet::from([SHELL, agent(2)])
+        );
+        let list_id = tab.stack_list_id_of_member(&controller);
+        assert_eq!(list_id.is_some(), list_mode);
+        // A worker with a different command matches an ordinary stack leaf by position.
+        // That leaf cannot be exchanged with the independent command leaf.
+        assert!(tab
+            .prepare_tiled_swap(Some((agent(3), &None)), true, false)
+            .is_none());
+        assert_eq!(tab.worker_region_members(controller), members);
+        assert_eq!(tab.stack_list_id_of_member(&controller), list_id);
+        if let Some(id) = list_id {
+            assert_eq!(tab.stack_lists[&id].visible, controller);
+        }
+        assert_eq!(tab.get_active_pane_id(client), Some(controller));
+        assert_active_layout(&tab, "BASE");
+
+        worker(&mut tab, controller, agent(3));
+        assert_active_layout(&tab, "workers");
+        assert_eq!(tab.worker_region_members(controller), members);
+        assert_eq!(tab.worker_region_members(agent(3)), vec![agent(3)]);
+        assert_ne!(region(&mut tab, controller), region(&mut tab, agent(3)));
+        assert_eq!(tab.get_active_pane_id(client), Some(controller));
+    }
+}
+
+#[test]
+fn a_controller_close_releases_its_workers_before_the_close_relayout() {
+    for list_mode in [false, true] {
+        let mut tab = tab_from_worker_layout(
+            r#"
+            layout {
+                pane stacked=true { pane; pane; }
+                swap_tiled_layout name="columns" {
+                    tab exact_panes=3 split_direction="vertical" { pane; pane; pane; }
+                }
+            }
+            "#,
+            2,
+        );
+        *tab.stacked_pane_list.borrow_mut() = list_mode;
+        tab.sync_stacked_pane_list_mode();
+        worker(&mut tab, SHELL, agent(3));
+        assert_active_layout(&tab, "columns");
+        assert_eq!(tab.owned_workers(SHELL), &[agent(3)]);
+        tab.close_pane(SHELL, false, None);
+        assert!(tab.worker_region_id(SHELL).is_none());
+        assert_active_layout(&tab, "BASE");
+        assert_eq!(
+            tab.worker_region_members(agent(2))
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            HashSet::from([agent(2), agent(3)])
+        );
+    }
+}
+
+#[test]
+fn an_extracted_pane_is_returned_when_only_a_worker_title_row_would_fit() {
+    use crate::tab::{AcceptedPane, ExtractedPanePlacement};
+    let mut tab = tab_from_worker_layout(
+        r#"
+        layout {
+            pane
+            swap_tiled_layout name="pair" {
+                tab exact_panes=2 split_direction="vertical" { pane; pane; }
+            }
+        }
+        "#,
+        1,
+    );
+    tab.resize_whole_tab(Size { cols: 15, rows: 8 }).unwrap();
+    worker(&mut tab, SHELL, agent(2));
+    worker(&mut tab, SHELL, agent(3));
+    assert_active_layout(&tab, "pair");
+    assert!(tab.tiled_panes.has_room_for_new_pane());
+    assert!(tab.worker_split().is_none());
+
+    let mut source = default_tab();
+    ordinary_pane(&mut source, agent(4));
+    let pane = source.extract_pane_leaving_tab(agent(4), true).unwrap();
+    let geometry = pane.position_and_size();
+    let AcceptedPane::NoRoom(pane) = tab.accept_extracted_pane(pane, ExtractedPanePlacement::Tiled)
+    else {
+        panic!("the transfer must return the unplaced pane");
+    };
+    assert_eq!(pane.pid(), agent(4));
+    assert_eq!(pane.position_and_size(), geometry);
+    assert!(!tab.has_pane_with_pid(&agent(4)));
+    assert_active_layout(&tab, "pair");
+    ordinary_pane(&mut tab, agent(5));
+    assert!(tab.suppressed_panes.contains_key(&agent(5)));
+}
+
+#[test]
+fn a_transfer_can_be_placed_as_a_hidden_ordinary_list_member() {
+    use crate::tab::{AcceptedPane, ExtractedPanePlacement};
+    let mut tab = tab_from_worker_layout(
+        r#"
+        layout {
+            pane
+            swap_tiled_layout name="pair" {
+                tab exact_panes=2 split_direction="vertical" { pane; pane command="claude" close_on_exit=true; }
+            }
+            swap_tiled_layout name="mixed" {
+                tab exact_panes=3 split_direction="vertical" {
+                    pane stacked=true { pane expanded=true; pane; }
+                    pane command="claude" close_on_exit=true
+                }
+            }
+        }
+        "#,
+        1,
+    );
+    *tab.stacked_pane_list.borrow_mut() = true;
+    worker(&mut tab, SHELL, agent(2));
+    tab.resize_whole_tab(Size { cols: 15, rows: 8 }).unwrap();
+    assert!(!tab.tiled_panes.has_room_for_new_pane());
+    assert!(tab.has_room_for_extracted_pane(
+        &ExtractedPanePlacement::Tiled,
+        agent(3),
+        &None,
+        false
+    ));
+    let mut source = default_tab();
+    ordinary_pane(&mut source, agent(3));
+    let pane = source.extract_pane_leaving_tab(agent(3), true).unwrap();
+    assert!(matches!(
+        tab.accept_extracted_pane(pane, ExtractedPanePlacement::Tiled),
+        AcceptedPane::Accepted
+    ));
+    assert_active_layout(&tab, "mixed");
+    assert!(tab.pane_is_hidden_stack_list_member(&agent(3)));
+    assert_eq!(tab.worker_region_members(SHELL), vec![SHELL, agent(3)]);
+    assert_eq!(tab.owned_workers(SHELL), &[agent(2)]);
+}
+
+#[test]
+fn moving_a_controller_within_its_tab_and_holding_its_exit_preserve_ownership() {
+    use yinz_types::pane_tabs::{PaneTabDescriptor, PaneTabsLayout};
+    let mut tab = tab_from_worker_layout(
+        r#"
+        layout {
+            pane command="controller"
+            swap_tiled_layout name="pair" {
+                tab exact_panes=2 split_direction="vertical" { pane; pane; }
+            }
+        }
+        "#,
+        1,
+    );
+    worker(&mut tab, SHELL, agent(2));
+    let incarnation = tab.worker_region_id(SHELL).unwrap().to_owned();
+    let pane = tab.extract_pane(SHELL, true).unwrap();
+    tab.add_floating_pane(pane, SHELL, None, true, None)
+        .unwrap();
+    assert_eq!(tab.worker_region_id(SHELL), Some(incarnation.as_str()));
+
+    let layout = PaneTabsLayout {
+        tabs: vec![PaneTabDescriptor {
+            label: "Controller".into(),
+            location: "yinz:fixture-plugin-for-tests".into(),
+            initial_cwd: None,
+            configuration: Default::default(),
+        }],
+        active: 0,
+    };
+    tab.mount_pane_tabs(SHELL, layout, 0, ClientId::new(1))
+        .unwrap();
+    tab.close_pane(SHELL, false, Some(0));
+    assert!(tab.get_terminal(SHELL).unwrap().exited());
+    assert_eq!(tab.worker_region_id(SHELL), Some(incarnation.as_str()));
+    assert_eq!(tab.owned_workers(SHELL), &[agent(2)]);
+}
