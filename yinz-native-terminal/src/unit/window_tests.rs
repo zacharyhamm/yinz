@@ -3932,13 +3932,147 @@ fn cursor_trail_follows_ime_preedit_and_hides_without_a_cursor_range() {
     app.composition
         .ime(Ime::Preedit("abc".into(), Some((2, 2))));
     let preedit = app.composition.shown();
-    assert!(app.sample_cursor_trail(start + Duration::from_millis(1), preedit.as_ref()));
+    assert!(app.sample_cursor_trail(start + Duration::from_millis(40), preedit.as_ref()));
     assert_eq!(right_edge(&app), 10.0 * width);
 
     app.composition.ime(Ime::Preedit("abc".into(), None));
     let preedit = app.composition.shown();
-    assert!(!app.sample_cursor_trail(start + Duration::from_millis(2), preedit.as_ref()));
+    assert!(!app.sample_cursor_trail(start + Duration::from_millis(41), preedit.as_ref()));
     assert!(app.trail_mesh.is_empty());
+}
+
+#[cfg(unix)]
+fn present_beam(app: &mut App, col: usize, at: Instant) {
+    let frame = crate::testing::painter::Painter::applied(&mut app.state, |p| {
+        p.cursor(1, col, CursorShape::Beam)
+    });
+    assert!(!frame.cleared);
+    app.present_frame(frame, at);
+}
+
+#[cfg(unix)]
+fn assert_beam_draw(app: &mut App, at: Instant, col: usize, animating: bool) {
+    refresh_cursor_scene(app);
+    let metrics = app.cache.metrics();
+    let beams: Vec<_> = app
+        .retained
+        .flatten()
+        .rects
+        .into_iter()
+        .filter(|r| {
+            r.y == metrics.height as i32 && r.height == metrics.height && r.width == metrics.stroke
+        })
+        .map(|r| r.x)
+        .collect();
+    assert_eq!(beams, [(col as u32 * metrics.width) as i32]);
+    let preedit = app.composition.shown();
+    assert_eq!(app.sample_cursor_trail(at, preedit.as_ref()), animating);
+    assert_eq!(!app.trail_mesh.is_empty(), animating);
+}
+
+#[cfg(unix)]
+fn beam_app(at: Instant) -> App {
+    let mut app = switch_app(CliArgs::default());
+    app.focused = true;
+    present_beam(&mut app, 1, at);
+    assert_beam_draw(&mut app, at, 1, false);
+    app
+}
+
+#[cfg(unix)]
+fn preedit_at(app: &mut App, offset: usize, now: Instant) {
+    let preedit = winit::event::Ime::Preedit("abcdef".into(), Some((offset, offset)));
+    app.event_at(WindowEvent::Ime(preedit), now, || panic!())
+        .unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn cursor_trail_observes_partial_frames_before_a_coalesced_draw() {
+    let t = Instant::now();
+    let mut app = beam_app(t);
+    present_beam(&mut app, 3, t);
+    present_beam(&mut app, 7, t + Duration::from_millis(8));
+    assert_beam_draw(&mut app, t + Duration::from_millis(40), 7, false);
+
+    let recovered = t + Duration::from_millis(50);
+    present_beam(&mut app, 12, recovered);
+    assert_beam_draw(&mut app, recovered, 12, true);
+    let metrics = app.cache.metrics();
+    let tail_cell = app
+        .trail_mesh
+        .vertices
+        .iter()
+        .map(|v| v.x)
+        .reduce(f32::min)
+        .unwrap()
+        / metrics.width as f32;
+    assert_eq!(tail_cell.floor(), 7.0);
+}
+
+#[test]
+#[cfg(unix)]
+fn cursor_trail_observes_preedit_replacements_before_a_coalesced_draw() {
+    let t = Instant::now();
+    let mut app = beam_app(t);
+    preedit_at(&mut app, 2, t);
+    preedit_at(&mut app, 6, t + Duration::from_millis(8));
+    assert_beam_draw(&mut app, t + Duration::from_millis(40), 7, false);
+}
+
+#[test]
+#[cfg(unix)]
+fn cursor_trail_observes_the_return_to_the_raw_cell_on_commit() {
+    let t = Instant::now();
+    let mut app = beam_app(t);
+    let (sender, mut peer) = switch_peer();
+    app.sender = Some(sender);
+    preedit_at(&mut app, 6, t);
+    assert_beam_draw(&mut app, t, 7, true);
+    app.event_at(
+        WindowEvent::Ime(winit::event::Ime::Commit("abcdef".into())),
+        t + Duration::from_millis(8),
+        || panic!(),
+    )
+    .unwrap();
+    assert_beam_draw(&mut app, t + Duration::from_millis(40), 1, false);
+    assert!(
+        matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Text(s), _)) if s == "abcdef")
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn cursor_trail_observes_dead_key_accent_and_ordinary_resolution() {
+    let t = Instant::now();
+    let dead = keyboard::Press::new(Key::Dead(Some('^')), ModifiersState::empty());
+    let mut app = beam_app(t);
+    app.key_pressed_at(&dead, false, t).unwrap();
+    preedit_at(&mut app, 6, t + Duration::from_millis(8));
+    assert_beam_draw(&mut app, t + Duration::from_millis(40), 7, false);
+
+    let mut app = beam_app(t);
+    app.key_pressed_at(&dead, false, t).unwrap();
+    let resolve = keyboard::Press::new(Key::Character("a".into()), ModifiersState::empty());
+    app.key_pressed_at(&resolve, false, t + Duration::from_millis(40))
+        .unwrap();
+    preedit_at(&mut app, 6, t + Duration::from_millis(48));
+    assert_beam_draw(&mut app, t + Duration::from_millis(80), 7, false);
+}
+
+#[test]
+#[cfg(unix)]
+fn cursor_trail_suppressed_move_still_schedules_an_ordinary_repaint() {
+    let t = Instant::now();
+    let mut app = beam_app(t);
+    preedit_at(&mut app, 1, t);
+    assert_beam_draw(&mut app, t, 2, false);
+    app.pacer.drawn(t);
+    let draw = t + Duration::from_millis(60);
+    assert_eq!(app.pacer.decide(draw), Decision::Idle);
+    preedit_at(&mut app, 6, t + Duration::from_millis(8));
+    assert_eq!(app.pacer.decide(draw), Decision::Now);
+    assert_beam_draw(&mut app, draw, 7, false);
 }
 
 #[test]
@@ -6101,7 +6235,7 @@ fn x11_without_a_compositing_manager_draws_opaque_and_warns_until_one_runs() {
 /// Rebuilds `app.retained` from the App's own state and cursor options, as
 /// draw() does, since draw() returns early without surfaces.
 #[cfg(unix)]
-fn refresh_unfocused_hollow_scene(app: &mut App) {
+fn refresh_cursor_scene(app: &mut App) {
     let cursor = app.cursor_options();
     let preedit = app.composition.shown();
     app.retained.set_selection(app.selection.range());
@@ -6328,8 +6462,8 @@ fn focus_change_with_unfocused_hollow_marks_only_the_cursor_row() {
             let selection = app.selection.range();
             let copied = app.selection.text(app.state.screen());
             assert!(selection.is_some() && copied.is_some());
-            refresh_unfocused_hollow_scene(&mut app);
-            refresh_unfocused_hollow_scene(&mut app);
+            refresh_cursor_scene(&mut app);
+            refresh_cursor_scene(&mut app);
             assert!(app.retained.rebuilt_rows().is_empty(), "{context}: clean");
             let focused_scene = app.retained.flatten();
             let generation = app.cache.generation();
@@ -6348,7 +6482,7 @@ fn focus_change_with_unfocused_hollow_marks_only_the_cursor_row() {
                 ),
                 "{context}"
             );
-            refresh_unfocused_hollow_scene(&mut app);
+            refresh_cursor_scene(&mut app);
             assert!(!app.retained.rebuilt_everything(), "{context}");
             let expected_rows: &[usize] = if hollow { &[1] } else { &[] };
             assert_eq!(app.retained.rebuilt_rows(), expected_rows, "{context}");
@@ -6374,7 +6508,7 @@ fn focus_change_with_unfocused_hollow_marks_only_the_cursor_row() {
             // A repeated focus value does no work and sends nothing: the next
             // message is the following real focus change.
             app.event(WindowEvent::Focused(false), || panic!()).unwrap();
-            refresh_unfocused_hollow_scene(&mut app);
+            refresh_cursor_scene(&mut app);
             assert!(app.retained.rebuilt_rows().is_empty(), "{context}");
             assert!(!app.retained.rebuilt_everything(), "{context}");
 
@@ -6389,7 +6523,7 @@ fn focus_change_with_unfocused_hollow_marks_only_the_cursor_row() {
                 ),
                 "{context}"
             );
-            refresh_unfocused_hollow_scene(&mut app);
+            refresh_cursor_scene(&mut app);
             assert!(!app.retained.rebuilt_everything(), "{context}");
             assert_eq!(app.retained.rebuilt_rows(), expected_rows, "{context}");
             assert_eq!(
@@ -6437,8 +6571,8 @@ fn unfocused_hollow_reload_marks_only_the_cursor_row() {
     app.selection.extend(1, 6);
     let selection = app.selection.range();
     let copied = app.selection.text(app.state.screen());
-    refresh_unfocused_hollow_scene(&mut app);
-    refresh_unfocused_hollow_scene(&mut app);
+    refresh_cursor_scene(&mut app);
+    refresh_cursor_scene(&mut app);
     let generation = app.cache.generation();
     let metrics = app.cache.metrics();
     let cells = |app: &App| {
@@ -6451,14 +6585,14 @@ fn unfocused_hollow_reload_marks_only_the_cursor_row() {
 
     for focused in [false, true] {
         app.set_focused(focused).unwrap();
-        refresh_unfocused_hollow_scene(&mut app);
+        refresh_cursor_scene(&mut app);
         for setting in [Some(false), Some(true), None, Some(false), None] {
             let previous = app.settings.cursor_unfocused_hollow_enabled();
             write(setting);
             app.reload().unwrap();
             let context = format!("focused={focused} {setting:?}");
             assert_eq!(app.settings.cursor_unfocused_hollow, setting, "{context}");
-            refresh_unfocused_hollow_scene(&mut app);
+            refresh_cursor_scene(&mut app);
             assert!(!app.retained.rebuilt_everything(), "{context}");
             let toggled = previous != setting.unwrap_or(true);
             let expected_rows: &[usize] = if !focused && toggled { &[1] } else { &[] };

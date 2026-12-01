@@ -9,6 +9,9 @@ use crate::text::font::CellMetrics;
 /// Minimum Chebyshev cell distance required to trigger a cursor trail.
 pub const MIN_JUMP_CELLS: usize = 2;
 
+/// Distinct moves closer together than this suppress the sweep.
+const RAPID_MOVE_INTERVAL: Duration = Duration::from_millis(25);
+
 /// Duration of one cursor trail sweep from old position to new position.
 pub const TRAIL_DURATION: Duration = Duration::from_millis(160);
 
@@ -186,15 +189,14 @@ impl ActiveTrail {
 #[derive(Debug, Default)]
 pub struct CursorTrail {
     anchor: Option<Anchor>,
+    last_move: Option<Instant>,
     hidden_since: Option<Instant>,
     active: Option<ActiveTrail>,
 }
 
 impl CursorTrail {
     pub fn reset(&mut self) {
-        self.anchor = None;
-        self.hidden_since = None;
-        self.active = None;
+        *self = Self::default();
     }
 
     pub fn is_active(&self) -> bool {
@@ -231,8 +233,7 @@ impl CursorTrail {
         if let Some(since) = self.hidden_since.take()
             && now.saturating_duration_since(since) >= HIDE_GRACE
         {
-            self.anchor = None;
-            self.active = None;
+            self.reset();
         }
 
         let rect = PixelBox::from_cursor(snapshot.row, snapshot.col, snapshot.shape, metrics);
@@ -241,7 +242,14 @@ impl CursorTrail {
                 .row
                 .abs_diff(snapshot.row)
                 .max(prev.col.abs_diff(snapshot.col));
-            if jump >= MIN_JUMP_CELLS {
+            // A draw can reobserve the cell already recorded by a frame or input event.
+            let rapid_repeat = jump != 0
+                && self.last_move.replace(now).is_some_and(|previous| {
+                    now.saturating_duration_since(previous) < RAPID_MOVE_INTERVAL
+                });
+            if rapid_repeat {
+                self.active = None;
+            } else if jump >= MIN_JUMP_CELLS {
                 let from = self
                     .active
                     .filter(|trail| !trail.is_settled(now))

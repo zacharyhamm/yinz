@@ -909,8 +909,15 @@ The windowed reload moved the origin without changing the grid. The desktop did
 not apply maximized mode. Mixed-DPI moves, the manual pointer checks above, X11
 and macOS were not exercised.
 
-`cursor_style` accepts `block`, `bar`, and `underline`. `cursor_trail` enables (`true`, the default) or disables (`false`) the swept comet trail drawn behind the cursor when it jumps at least two cells in the native terminal window. `macos_option_as_alt` accepts `none`, `left`, `right`,
-and `both`.
+`cursor_style` accepts `block`, `bar`, and `underline`.
+
+`cursor_trail` is enabled by default. A jump of at least two cells can show a
+comet immediately. If the cursor moves again less than 25 ms later, the window
+drops the trail and shows the cursor at its latest position. After a burst, a
+jump of at least two cells with a gap of 25 ms or more draws a trail from the
+most recent position. Set `cursor_trail false` to disable the effect.
+
+`macos_option_as_alt` accepts `none`, `left`, `right`, and `both`.
 
 `cursor_unfocused_hollow` takes a plain boolean, `true` by default (the pinned
 source's default and the earlier always-hollow behaviour). While the window is

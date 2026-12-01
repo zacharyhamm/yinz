@@ -199,6 +199,54 @@ fn beam_and_underline_cursors_morph_cleanly_without_zero_width_collapse() {
 }
 
 #[test]
+fn rapid_distinct_moves_cancel_the_sweep_until_the_next_spaced_jump() {
+    let start = Instant::now();
+    let mut trail = CursorTrail::default();
+    let mut mesh = TrailMesh::default();
+    let block = |col| snapshot(2, col, CursorShape::Block);
+    trail.observe(block(1), GRID, metrics(), true, start);
+    trail.observe(block(21), GRID, metrics(), true, start);
+    assert!(trail.sample(start, &mut mesh));
+
+    // Even a one-cell follow-up cancels the sweep. Equal-time and large moves sustain the burst.
+    for (micros, col) in [(24_999, 22), (24_999, 42), (33_000, 62)] {
+        let at = start + Duration::from_micros(micros);
+        trail.observe(block(col), GRID, metrics(), true, at);
+        assert!(!trail.is_active());
+        assert!(!trail.sample(at, &mut mesh));
+        assert!(mesh.is_empty());
+    }
+
+    // A style change and redraw at the same position leave the recovery deadline alone.
+    let redraw = start + Duration::from_millis(57);
+    let restyled = CursorSnapshot {
+        shape: CursorShape::Underline,
+        color: [0, 255, 0],
+        ..block(62)
+    };
+    trail.observe(restyled, GRID, metrics(), true, redraw);
+    assert!(!trail.sample(redraw, &mut mesh));
+    let recovered = start + Duration::from_millis(58);
+    assert!(!trail.sample(recovered, &mut mesh));
+    assert!(mesh.is_empty());
+    trail.observe(block(82), GRID, metrics(), true, recovered);
+    assert!(trail.sample(recovered, &mut mesh));
+    let (left, _, right, _) = bounds(&mesh);
+    assert_eq!((left, right), (622.5, 830.0));
+
+    trail.observe(
+        block(10),
+        GRID,
+        metrics(),
+        true,
+        recovered + Duration::from_millis(8),
+    );
+    assert!(!trail.is_active());
+    assert!(!trail.sample(recovered + Duration::from_millis(8), &mut mesh));
+    assert!(mesh.is_empty());
+}
+
+#[test]
 fn mid_flight_redirect_and_single_cell_tracking_update_smoothly() {
     let start = Instant::now();
     let mut trail = CursorTrail::default();
@@ -221,16 +269,16 @@ fn mid_flight_redirect_and_single_cell_tracking_update_smoothly() {
     let (_, _, max_x, _) = bounds(&mesh);
     assert!((max_x - 420.0).abs() < 1e-3);
 
-    // Rapid second jump redirects from current in-flight tail rather than snapping back to (0, 0).
-    let at_60ms = start + Duration::from_millis(60);
+    // A normally paced jump can still redirect from the in-flight tail.
+    let at_80ms = start + Duration::from_millis(80);
     trail.observe(
         snapshot(20, 41, CursorShape::Block),
         GRID,
         cell,
         true,
-        at_60ms,
+        at_80ms,
     );
-    assert!(trail.sample(at_60ms, &mut mesh));
+    assert!(trail.sample(at_80ms, &mut mesh));
     let (min_x, _, _, max_y) = bounds(&mesh);
     assert!(
         min_x > 100.0,
@@ -266,18 +314,24 @@ fn brief_hide_bridges_redraw_but_long_hide_resize_metrics_and_disable_reset() {
     );
     assert!(trail.is_active());
 
-    // Long hide (>= HIDE_GRACE) clears anchor so returning later does not draw a stale trail.
-    let after_settle = start + Duration::from_millis(300);
+    // Briefly hiding between two fast moves preserves their cadence as well as the anchor.
+    let hidden = CursorSnapshot {
+        visible: false,
+        ..snapshot(1, 30, CursorShape::Block)
+    };
+    trail.observe(hidden, GRID, cell, true, start + Duration::from_millis(52));
     trail.observe(
-        CursorSnapshot {
-            visible: false,
-            ..snapshot(1, 30, CursorShape::Block)
-        },
+        snapshot(1, 50, CursorShape::Block),
         GRID,
         cell,
         true,
-        after_settle,
+        start + Duration::from_millis(58),
     );
+    assert!(!trail.is_active());
+
+    // Long hide (>= HIDE_GRACE) clears anchor so returning later does not draw a stale trail.
+    let after_settle = start + Duration::from_millis(300);
+    trail.observe(hidden, GRID, cell, true, after_settle);
     trail.observe(
         snapshot(20, 5, CursorShape::Block),
         GRID,
@@ -287,48 +341,29 @@ fn brief_hide_bridges_redraw_but_long_hide_resize_metrics_and_disable_reset() {
     );
     assert!(!trail.is_active());
 
-    // Grid resize resets without triggering a trail.
+    // Keep every next move at the same instant: a discarded anchor must also discard cadence.
+    let now = after_settle + HIDE_GRACE + Duration::from_millis(10);
+    let block = |col| snapshot(1, col, CursorShape::Block);
+    trail.observe(block(30), GRID, cell, true, now);
+    assert!(trail.is_active());
     let resized = TermSize {
         rows: 50,
         cols: 140,
     };
-    trail.observe(
-        snapshot(1, 1, CursorShape::Block),
-        resized,
-        cell,
-        true,
-        after_settle + Duration::from_millis(400),
-    );
-    assert!(!trail.is_active());
-
-    // Metrics change (e.g. font zoom) resets without triggering a trail.
     let zoomed = CellMetrics { width: 12, ..cell };
-    trail.observe(
-        snapshot(30, 80, CursorShape::Block),
-        resized,
-        zoomed,
-        true,
-        after_settle + Duration::from_millis(420),
-    );
-    assert!(!trail.is_active());
+    for (grid, metrics) in [(resized, cell), (resized, zoomed)] {
+        trail.observe(block(1), grid, metrics, true, now);
+        assert!(!trail.is_active());
+        trail.observe(block(30), grid, metrics, true, now);
+        assert!(trail.is_active());
+    }
 
-    // Trigger a trail, then disable it -> cancels immediately.
-    trail.observe(
-        snapshot(2, 2, CursorShape::Block),
-        resized,
-        zoomed,
-        true,
-        after_settle + Duration::from_millis(440),
-    );
-    assert!(trail.is_active());
-    trail.observe(
-        snapshot(2, 2, CursorShape::Block),
-        resized,
-        zoomed,
-        false,
-        after_settle + Duration::from_millis(450),
-    );
+    trail.observe(block(30), resized, zoomed, false, now);
     assert!(!trail.is_active());
+    trail.observe(block(1), resized, zoomed, true, now);
+    assert!(!trail.is_active());
+    trail.observe(block(30), resized, zoomed, true, now);
+    assert!(trail.is_active());
 }
 
 #[test]

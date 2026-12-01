@@ -2906,7 +2906,7 @@ impl App {
                     self.cursor_trail.reset();
                     self.refresh_geometry()?;
                 }
-                self.present_frame(applied);
+                self.present_frame(applied, now);
                 self.indexed_startup = None;
             },
             ServerToClientMsg::Exit { exit_reason } => {
@@ -3060,12 +3060,12 @@ impl App {
         }
     }
 
-    fn present_frame(&mut self, applied: FrameApplied) {
+    fn present_frame(&mut self, applied: FrameApplied, now: Instant) {
         self.retained.mark(&applied.damage);
         if applied.cleared {
             self.cursor_trail.reset();
         }
-        self.observe_cursor_trail(Instant::now(), self.composition.shown().as_ref());
+        self.observe_cursor_trail(now, self.composition.shown().as_ref());
         if let Some(title) = self.state.take_title()
             && let Some(surfaces) = &self.surfaces
         {
@@ -3273,7 +3273,7 @@ impl App {
             surfaces.renderer.clear_images();
             surfaces.window.set_title("Yinz");
         }
-        self.present_frame(first.applied);
+        self.present_frame(first.applied, now);
         if pending.reload {
             self.reload()?;
         }
@@ -3457,6 +3457,10 @@ impl App {
     }
 
     fn event(&mut self, event: WindowEvent, exit: impl FnOnce()) -> Result<()> {
+        self.event_at(event, Instant::now(), exit)
+    }
+
+    fn event_at(&mut self, event: WindowEvent, now: Instant, exit: impl FnOnce()) -> Result<()> {
         if self.startup_error.is_some() {
             return self.startup_error_event(event, exit);
         }
@@ -3547,13 +3551,9 @@ impl App {
             WindowEvent::Ime(event) if pane_ready => match self.composition.ime(event) {
                 Reaction::Commit(chars) => {
                     self.type_text(chars)?;
-                    self.retained.mark_everything();
-                    self.pacer.schedule();
+                    self.composition_changed(now);
                 },
-                Reaction::Redraw => {
-                    self.retained.mark_everything();
-                    self.pacer.schedule();
-                },
+                Reaction::Redraw => self.composition_changed(now),
                 Reaction::Nothing => {},
             },
             WindowEvent::KeyboardInput {
@@ -3576,7 +3576,7 @@ impl App {
                     is_synthetic,
                     event.repeat,
                     &press,
-                    Instant::now(),
+                    now,
                 )?;
             },
             WindowEvent::CursorMoved { position, .. } => {
@@ -3789,7 +3789,7 @@ impl App {
         if press.logical == Key::Named(NamedKey::Insert) && press.modifiers.shift_key() {
             return self.paste();
         }
-        if pane_ready && self.compose_key(press)? {
+        if pane_ready && self.compose_key(press, now)? {
             return Ok(());
         }
         let shortcut = (press.modifiers.control_key() && press.modifiers.shift_key())
@@ -3839,7 +3839,13 @@ impl App {
         }
         Ok(())
     }
-    fn compose_key(&mut self, press: &keyboard::Press) -> Result<bool> {
+    fn composition_changed(&mut self, now: Instant) {
+        self.observe_cursor_trail(now, self.composition.shown().as_ref());
+        self.retained.mark_everything();
+        self.pacer.schedule();
+    }
+
+    fn compose_key(&mut self, press: &keyboard::Press, now: Instant) -> Result<bool> {
         use crate::input::composition::Gate;
         let gate = self.composition.gate();
         if gate == Gate::Composing {
@@ -3855,8 +3861,7 @@ impl App {
                     self.type_text(text)?;
                 },
             }
-            self.retained.mark_everything();
-            self.pacer.schedule();
+            self.composition_changed(now);
             return Ok(true);
         }
         if gate == Gate::Resolving {
@@ -3864,8 +3869,7 @@ impl App {
                 return Ok(true);
             }
             self.composition.resolve();
-            self.retained.mark_everything();
-            self.pacer.schedule();
+            self.composition_changed(now);
             match keyboard::resolve_pending_accent(press) {
                 keyboard::Resolution::Key => {
                     if let Some(message) = keyboard::key_message(press) {
