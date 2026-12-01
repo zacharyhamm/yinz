@@ -492,7 +492,7 @@ pub(crate) fn participate(
                 prepare_unconfirmed,
                 |mut transaction| {
                     if let Some(transaction) = &mut transaction {
-                        transaction.rollback()?;
+                        transaction.rollback_participant(prepare_unconfirmed)?;
                     }
                     receipt.record_rollback()
                 },

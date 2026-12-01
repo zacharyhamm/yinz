@@ -291,6 +291,41 @@ fn participant_recovery_order_missing_pin_resumes_cleanup_before_acknowledging()
 }
 
 #[test]
+fn participant_recovery_order_strict_retry_checks_shared_builtin_claim() {
+    let fixture = Fixture::new();
+    let first = operation();
+    fixture.prepare(&first);
+    let retry = |unconfirmed| invoke(&fixture, &fixture.binary, rollback(&first, unconfirmed));
+    assert_eq!(retry(false).unwrap(), "rolled_back");
+
+    let second = operation();
+    let other_binary = fixture.root.path().join("other-yinz");
+    fs::write(&other_binary, b"other executable").unwrap();
+    let release = fixture.root.path().join("release");
+    fs::write(release.join("plugins/builtins/second.scm"), b"second").unwrap();
+    Transaction::prepare(&release, &other_binary, &fixture.data, &second)
+        .unwrap()
+        .publish()
+        .unwrap();
+
+    let plugins = fixture.data.join("plugins");
+    let claim = plugins.join(".yinz-update-active.json");
+    let owner = fs::read(&claim).unwrap();
+    let plugin = plugins.join("builtins/second.scm");
+    refused(retry(false), &format!("unfinished update {second}"));
+    assert_eq!(retry(true).unwrap(), "rolled_back");
+    assert_eq!(fs::read(claim).unwrap(), owner);
+    assert_eq!(fs::read(&plugin).unwrap(), b"second");
+
+    assert_eq!(
+        invoke(&fixture, &other_binary, rollback(&second, false)).unwrap(),
+        "rolled_back"
+    );
+    assert!(!plugin.exists());
+    assert_eq!(retry(false).unwrap(), "rolled_back");
+}
+
+#[test]
 fn participant_recovery_order_cancelled_prepare_preserves_foreign_installation() {
     let fixture = Fixture::new();
     let foreign = "standalone-foreign";

@@ -497,6 +497,15 @@ impl Transaction {
         )
     }
 
+    pub(crate) fn rollback_participant(&mut self, prepare_unconfirmed: bool) -> Result<()> {
+        // This executable keeps its terminal journal even after another executable
+        // claims the shared builtins. A confirmed retry must check the current owner.
+        if self.journal.status == Status::RolledBack && !prepare_unconfirmed {
+            self.location.check_claim(&self.journal.operation)?;
+        }
+        self.rollback()
+    }
+
     pub(crate) fn rollback(&mut self) -> Result<()> {
         anyhow::ensure!(
             self.journal.status != Status::Committed,
