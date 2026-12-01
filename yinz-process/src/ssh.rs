@@ -14,6 +14,25 @@ const FORWARD_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const SSH_OUTPUT_CAPACITY: usize = 64 * 1024;
 
+// Inventory is one JSON document, including saved and unavailable sessions that
+// callers may later filter. Bound its wire representation per SSH process.
+const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct ResponseTooLarge;
+
+impl std::fmt::Display for ResponseTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SSH response exceeds the {} MiB limit",
+            RESPONSE_LIMIT / (1024 * 1024)
+        )
+    }
+}
+
+impl std::error::Error for ResponseTooLarge {}
+
 /// A live ssh forward to one host. Dropping it tears the forward down.
 pub struct HostForward {
     pub(crate) host: String,
@@ -22,16 +41,17 @@ pub struct HostForward {
     pub(crate) stderr: Option<SshOutputCapture>,
 }
 
-/// Drain SSH output throughout its lifetime, retaining only the final 64 KiB.
+/// Capture a bounded structured response or the final 64 KiB of diagnostic output.
 // shortcut: one polling thread per capture; share readiness polling if host counts grow large.
 pub struct SshOutputCapture {
     stop: Arc<AtomicBool>,
+    overflow: Arc<AtomicBool>,
     reader: Option<std::thread::JoinHandle<Vec<u8>>>,
 }
 
 enum CapturePolicy {
     Tail,
-    Complete,
+    Response,
 }
 
 impl SshOutputCapture {
@@ -53,6 +73,8 @@ impl SshOutputCapture {
         .context("failed to make SSH output nonblocking")?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
+        let overflow = Arc::new(AtomicBool::new(false));
+        let exceeded = overflow.clone();
         let reader = std::thread::Builder::new()
             .name("ssh-output".into())
             .spawn(move || {
@@ -64,6 +86,12 @@ impl SshOutputCapture {
                     match pipe.read(&mut chunk) {
                         Ok(0) => break,
                         Ok(read) => {
+                            if matches!(policy, CapturePolicy::Response)
+                                && read > RESPONSE_LIMIT - output.len()
+                            {
+                                exceeded.store(true, Ordering::Release);
+                                break;
+                            }
                             output.extend(&chunk[..read]);
                             if matches!(policy, CapturePolicy::Tail) {
                                 output.drain(..output.len().saturating_sub(SSH_OUTPUT_CAPACITY));
@@ -110,6 +138,7 @@ impl SshOutputCapture {
         Ok(Self {
             stop,
             reader: Some(reader),
+            overflow,
         })
     }
 
@@ -118,9 +147,18 @@ impl SshOutputCapture {
         let Some(reader) = self.reader.take() else {
             return Ok(Vec::new());
         };
-        reader
+        let bytes = reader
             .join()
-            .map_err(|_| anyhow!("the SSH output reader panicked"))
+            .map_err(|_| anyhow!("the SSH output reader panicked"))?;
+        self.check_size()?;
+        Ok(bytes)
+    }
+
+    fn check_size(&self) -> Result<()> {
+        if self.overflow.load(Ordering::Acquire) {
+            return Err(ResponseTooLarge.into());
+        }
+        Ok(())
     }
 }
 
@@ -182,13 +220,13 @@ pub fn bootstrap_output(
     command_output(command, timeout, cancelled, CapturePolicy::Tail)
 }
 
-/// Read a structured response in full, retaining only the final 64 KiB of stderr.
+/// Read a structured response up to 4 MiB, retaining only the final 64 KiB of stderr.
 pub fn response_output(
     command: &mut Command,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Output> {
-    command_output(command, timeout, cancelled, CapturePolicy::Complete)
+    command_output(command, timeout, cancelled, CapturePolicy::Response)
 }
 
 fn command_output(
@@ -225,6 +263,7 @@ fn command_output(
                 cause = "cancellation";
                 return Err(error);
             }
+            stdout.check_size()?;
             match child.try_wait() {
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error).context("failed waiting for the bootstrap ssh"),

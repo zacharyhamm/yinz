@@ -249,6 +249,90 @@ fn held_scan(peer: &mut Peer, fail: bool) -> (Receiver<()>, mpsc::Sender<()>, Ar
     (starts, release, count)
 }
 
+fn finish_scan(peer: &mut Peer) {
+    loop {
+        let id = peer.window.next_inventory_test_wake();
+        peer.window
+            .app
+            .dispatch_user_event(id, || panic!("retirement exited"));
+        if id == INVENTORY_WAKE {
+            return;
+        }
+    }
+}
+
+#[test]
+fn native_session_inventory_dispatch_reports_oversized_ssh_on_its_host() {
+    let mut peer = Peer::open(Some("large"));
+    let response = peer.root.path().join("response");
+    std::fs::File::create(&response)
+        .unwrap()
+        .set_len(4 * 1024 * 1024 + 1)
+        .unwrap();
+    yinz_test_support::write_warm_script(
+        &peer.root.path().join("ssh"),
+        &format!("exec /bin/cat '{}'", response.display()),
+    );
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    let rows = loop {
+        let rows = peer.poll("size").entries;
+        if rows.iter().all(|row| row.status != "loading…") {
+            break rows;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "SSH size error was not published"
+        );
+    };
+    assert!(rows
+        .iter()
+        .any(|row| row.destination == Destination::Remote("large".into())
+            && row.status.contains("4 MiB")));
+    assert!(rows
+        .iter()
+        .any(|row| row.destination == Destination::Local && row.status == "no live sessions"));
+}
+
+#[test]
+fn native_session_inventory_replacement_stale_cancel_preserves_the_original_result() {
+    let mut peer = Peer::open(None);
+    let (started, release, scans) = held_scan(&mut peer, false);
+    peer.poll("live");
+    started
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap();
+    assert_eq!(
+        peer.request(ClientRequest::Switch(SwitchRequest::Cancel("stale".into())))
+            .unwrap(),
+        ClientReply::Complete
+    );
+    release.send(()).unwrap();
+    finish_scan(&mut peer);
+    assert_eq!(peer.poll("live").entries[0].status, "no live sessions");
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn native_session_inventory_replacement_one_way_cancel_retires_live_and_queued_work() {
+    for queued in [false, true] {
+        let mut peer = Peer::open(None);
+        let (started, release, scans) = held_scan(&mut peer, false);
+        peer.poll("held");
+        started
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        if queued {
+            peer.poll("queued");
+        }
+        peer.send("", ClientRequest::CancelAll);
+        release.send(()).unwrap();
+        finish_scan(&mut peer);
+        assert!(peer.window.app.requests.is_idle());
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+        peer.responsive(); // An unsolicited reply here precedes the key.
+    }
+}
+
 #[test]
 fn native_session_inventory_replacement_coalesces_until_the_held_worker_retires() {
     for fail in [false, true] {
@@ -727,6 +811,8 @@ fn native_session_inventory_shutdown_signal_grace_observes_reap_before_process_e
     };
     use std::sync::OnceLock;
     static CHILD: OnceLock<(Pid, std::path::PathBuf)> = OnceLock::new();
+    static WRITE_INTERRUPTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     fn terminate(status: i32) -> ! {
         let (pid, path) = CHILD.get().unwrap();
         let log = std::fs::read_to_string(path).unwrap();
@@ -736,6 +822,7 @@ fn native_session_inventory_shutdown_signal_grace_observes_reap_before_process_e
         // Use an unsuccessful process exit for a failed observer. The parent
         // requires successful exit from this exact callback.
         let ok = status == 143
+            && WRITE_INTERRUPTED.load(Ordering::Acquire)
             && waitpid(pid, Some(WaitPidFlag::WNOHANG)) == Err(nix::errno::Errno::ECHILD)
             && log
                 .split_once(&cancelled)
@@ -746,9 +833,10 @@ fn native_session_inventory_shutdown_signal_grace_observes_reap_before_process_e
         return;
     }
     let mut peer = Peer::open(Some("fixture"));
-    let attachment = Arc::new(crate::remote::Attachment::default());
+    let mut attachment = crate::remote::Attachment::default();
+    attachment.shutdown = peer.window.app.requests.shutdown.clone();
+    let attachment = Arc::new(attachment);
     assert!(attachment.attach());
-    peer.window.app.requests.shutdown = attachment.shutdown.clone();
     let _signals = crate::remote::graphical_signals(
         attachment,
         crate::remote::RemoteExit {
@@ -783,7 +871,24 @@ fn native_session_inventory_shutdown_signal_grace_observes_reap_before_process_e
     CHILD
         .set((pid, peer.window.app.paths.log_file().to_path_buf()))
         .unwrap();
-    kill(Pid::this(), Signal::SIGTERM).unwrap();
+    assert_eq!(peer.socket.write_timeout().unwrap(), None);
+    fill_send_buffer(&peer.socket);
+    let sender = peer.window.app.sender.as_ref().unwrap().0.clone();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // The key writer holds the sender lock while the peer has no room
+            // for even one byte. Only the registered socket interrupt releases it.
+            let deadline = Instant::now() + yinz_test_support::default_timeout();
+            while sender.try_lock().is_ok() {
+                assert!(Instant::now() < deadline, "key did not reach its sender");
+                std::thread::yield_now();
+            }
+            kill(Pid::this(), Signal::SIGTERM).unwrap();
+        });
+        let error = peer.window.key("k").unwrap_err();
+        assert!(connection_lost(&error), "{error:#}");
+        WRITE_INTERRUPTED.store(true, Ordering::Release);
+    });
     let (_hold, never) = mpsc::channel::<()>();
     let _ = never.recv_timeout(Duration::from_secs(12));
     panic!("the signal watcher failed to terminate independently of the graphical loop");

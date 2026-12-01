@@ -4,7 +4,7 @@ use super::*;
 fn response_stdout_is_complete_while_stderr_keeps_only_its_tail() {
     let dir = tempfile::tempdir().unwrap();
     let response = dir.path().join("response");
-    let stdout: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let stdout: Vec<u8> = (0..RESPONSE_LIMIT).map(|i| (i % 251) as u8).collect();
     std::fs::write(&response, &stdout).unwrap();
     let mut command = Command::new("/bin/sh");
     command
@@ -22,6 +22,19 @@ fn response_stdout_is_complete_while_stderr_keeps_only_its_tail() {
     let mut stderr = vec![0; SSH_OUTPUT_CAPACITY - b"diagnostic\n".len()];
     stderr.extend_from_slice(b"diagnostic\n");
     assert_eq!(output.stderr, stderr);
+}
+
+#[test]
+fn response_stdout_rejects_the_first_excess_byte_before_process_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let response = dir.path().join("response");
+    std::fs::write(&response, vec![0; RESPONSE_LIMIT + 1]).unwrap();
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "cat \"$1\" && exec /bin/sleep 60", "response-output"])
+        .arg(response);
+    let error = response_output(&mut command, Duration::from_secs(15), None).unwrap_err();
+    assert!(error.is::<ResponseTooLarge>(), "{error:#}");
 }
 
 #[test]

@@ -474,3 +474,49 @@ fn probe_sweep_partial_start_joins_the_first_probe_on_failure_and_unwind() {
         }
     }
 }
+
+thread_local! {
+    // The spawning loop runs on the caller's thread. Each injection is consumed once.
+    static FAIL_SECOND_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn before_probe_spawn(index: usize) -> io::Result<()> {
+    if index == 1 && FAIL_SECOND_PROBE.replace(false) {
+        return Err(io::ErrorKind::ResourceBusy.into());
+    }
+    Ok(())
+}
+
+#[test]
+fn probe_sweep_partial_start_propagates_through_list_index_and_recovery() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(dir.path())).unwrap();
+    fs::create_dir_all(paths.socket_dir()).unwrap();
+    for name in ["one", "two"] {
+        drop(UnixListener::bind(paths.socket_dir().join(name)).unwrap());
+        let saved = paths.session_info_folder(&SessionName::new(name));
+        fs::create_dir_all(&saved).unwrap();
+        fs::write(
+            saved.join(yinz_runtime::session_checkpoint::LAYOUT),
+            "layout {}",
+        )
+        .unwrap();
+    }
+    FAIL_SECOND_PROBE.set(true);
+    assert_eq!(
+        get_sessions_with_status_in_index_order(&paths).unwrap_err(),
+        io::ErrorKind::ResourceBusy
+    );
+    FAIL_SECOND_PROBE.set(true);
+    let index = get_sessions_sorted_by_mtime(&paths).unwrap_err();
+    assert_eq!(
+        index.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::ResourceBusy
+    );
+    FAIL_SECOND_PROBE.set(true);
+    let recovery = recovery_candidates(&paths).unwrap_err();
+    assert_eq!(
+        recovery.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::ResourceBusy
+    );
+}

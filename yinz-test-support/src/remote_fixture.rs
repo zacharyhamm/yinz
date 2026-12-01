@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, Read},
+    net::{Ipv4Addr, SocketAddrV4, UdpSocket},
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -14,30 +15,23 @@ pub const ALIAS: &str = "yinz-remote-pane";
 const NONCE_FILE: &str = "/tmp/yinz-reviewed-fixture";
 const GUEST_BINARY: &str = "/usr/src/yinz/remote-test/yinz";
 
+/// SSH uses TCP on this port. Its loopback UDP counterpart is reserved for
+/// the lease. The kernel releases the binding on exit regardless of the UID.
+pub const SSH_PORT: u16 = 2223;
+
 pub struct Lease {
-    _file: File,
+    _socket: UdpSocket,
 }
 
 impl Lease {
     pub fn acquire() -> Result<Self> {
-        // TMPDIR can differ between nextest, the CLI and another worktree.
-        Self::at(Path::new("/tmp/yinz-remote-pane-fixture.lock"))
+        Self::at(SocketAddrV4::new(Ipv4Addr::LOCALHOST, SSH_PORT))
     }
 
-    fn at(path: &Path) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(path)
-            .context("open remote fixture lease")?;
-        file.try_lock()
-            .context("another operation owns the remote fixture")?;
-        Ok(Self { _file: file })
+    fn at(address: SocketAddrV4) -> Result<Self> {
+        let socket = UdpSocket::bind(address)
+            .with_context(|| format!("acquire host remote fixture lease on UDP {address}"))?;
+        Ok(Self { _socket: socket })
     }
 }
 

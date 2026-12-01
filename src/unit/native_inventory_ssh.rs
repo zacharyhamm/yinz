@@ -16,7 +16,7 @@ use std::{
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
@@ -100,7 +100,12 @@ impl Peer {
     }
 
     fn advertise(&mut self) -> Result<()> {
-        self.send.send_server_msg(Server::Connected {
+        self.send
+            .send_server_msg(Self::advertisement(String::new()))
+    }
+
+    fn advertisement(server_host: String) -> Server {
+        Server::Connected {
             native_render_revision: Some(caps::REVISION),
             warp_companions: false,
             warp_held_terminals: false,
@@ -109,8 +114,8 @@ impl Peer {
             signal_quit: true,
             update_protocol: 0,
             server_version: String::new(),
-            server_host: String::new(),
-        })
+            server_host,
+        }
     }
 
     fn select(&mut self) -> Result<()> {
@@ -317,23 +322,56 @@ exec "$INVENTORY_SSH" "$@"
         matches!(held.next()?, Client::ConnStatus),
         "expected client-local scan"
     );
-    // Deliver the start of one ordinary response at two phase boundaries. A
-    // broken connection at either boundary fails the test. The remaining
-    // payload stays with the peer until the CLI and its SSH child have exited.
+    // One byte per poll keeps the production 500 ms read timeout refreshed.
+    // Encode enough of a real Connected message for both 15 s waits, even at
+    // the 5 ms polling interval. Always withhold its final byte.
     let (encoded, mut bytes) = UnixStream::pair()?;
-    Peer::new(encoded)?.advertise()?;
-    let mut header = [0; 4];
-    bytes.read_exact(&mut header)?;
-    response.write_all(&header[..2])?;
+    Peer::new(encoded)?
+        .send
+        .send_server_msg(Peer::advertisement("x".repeat(8192)))?;
+    let mut frame = Vec::new();
+    bytes.read_to_end(&mut frame)?;
+    frame.pop();
+    let mut remaining = frame.as_slice();
+    let mut progress = || -> std::io::Result<()> {
+        let mut byte = [0];
+        remaining.read_exact(&mut byte)?;
+        response.write_all(&byte)
+    };
     until("guest discovery arrival", || {
+        if let Err(error) = progress() {
+            return Some(Err(error));
+        }
         fs::read_to_string(&barrier)
             .ok()
             .filter(|s| s.trim() == "arrived")
-    })?;
-    response.write_all(&header[2..])?;
+            .map(Ok)
+    })??;
     let child: i32 = fs::read_to_string(&pidfile)?.trim().parse()?;
+    progress().context("local probe closed before CLI signal")?;
     kill(Pid::from_raw(cli.id() as i32), Signal::SIGTERM)?;
-    let status = until("graphical CLI shutdown", || cli.try_wait().transpose())??;
+    let mut probe_closed = false;
+    let status = until("graphical CLI shutdown", || {
+        if let Some(status) = cli.try_wait().transpose() {
+            return Some(status);
+        }
+        if !probe_closed && let Err(error) = progress() {
+            match error.kind() {
+                // Descriptor teardown may precede the waitable exit. The
+                // trace below distinguishes that from a completed probe.
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset => {
+                    if kill(Pid::from_raw(child), None) != Err(nix::errno::Errno::ESRCH) {
+                        return Some(Err(std::io::Error::other(
+                            "local probe closed before SSH reap",
+                        )));
+                    }
+                    probe_closed = true
+                },
+                _ => return Some(Err(error)),
+            }
+        }
+        None
+    })??;
     ensure!(status.code() == Some(143), "graphical CLI exit: {status}");
     let log = fs::read_to_string(paths.log_file())?;
     let cancel = format!("bootstrap ssh pid={child} cleanup cause=cancellation");
@@ -347,7 +385,7 @@ exec "$INVENTORY_SSH" "$@"
         .context("missing local probe")?
         .1;
     ensure!(
-        !scan.contains(" reply Unresponsive ") && !scan.contains(" reply Alive "),
+        !scan.contains(" reply "),
         "local probe expired before the signal fence"
     );
     ensure!(
@@ -368,7 +406,7 @@ fn worker(phase: &str, dir: &Path, name: &str) -> Result<()> {
 
 fn supervise(phase: &str, dir: &Path, name: &str, deadline: Instant) -> Result<()> {
     let test = std::thread::current();
-    let mut child = Command::new(std::env::current_exe()?)
+    let child = Command::new(std::env::current_exe()?)
         .args([
             "--exact",
             test.name().context("missing test name")?,
@@ -385,15 +423,28 @@ fn supervise(phase: &str, dir: &Path, name: &str, deadline: Instant) -> Result<(
         .env_remove("YINZ_SESSION_NAME")
         .env_remove("YINZ_PANE_REF")
         .spawn()?;
+    supervise_worker(child, phase, dir, deadline)
+}
+
+fn supervise_worker(mut child: Child, phase: &str, dir: &Path, deadline: Instant) -> Result<()> {
+    use nix::errno::Errno;
     let pgid = Pid::from_raw(child.id() as i32);
     let mut stalled = None;
     let result = loop {
-        if let Some(status) = child.try_wait()? {
-            break if status.success() && phase != "stall" {
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!("{phase} worker exited {status}"))
-            };
+        let status = match child.try_wait() {
+            Ok(status) => status,
+            Err(error) => break Err(error).context("poll supervised worker"),
+        };
+        if let Some(status) = status {
+            if !status.success() || phase == "stall" {
+                break Err(anyhow::anyhow!("{phase} worker exited {status}"));
+            }
+            if killpg(pgid, None) == Err(Errno::ESRCH) {
+                return Ok(());
+            }
+            break Err(anyhow::anyhow!(
+                "{phase} left a process in the fixture group"
+            ));
         }
         if phase == "stall"
             && stalled.is_none()
@@ -410,15 +461,48 @@ fn supervise(phase: &str, dir: &Path, name: &str, deadline: Instant) -> Result<(
         }
         std::thread::park_timeout(Duration::from_millis(10));
     };
-    if result.is_err() || phase == "stall" {
-        let _ = killpg(pgid, Signal::SIGKILL);
-        child.wait().context("reap supervised worker")?;
+    // Every path here either failed or deliberately stalled. Even a successful
+    // leader exit can leave another member of its isolated group behind.
+    match killpg(pgid, Signal::SIGKILL) {
+        Ok(()) | Err(Errno::ESRCH) => {},
+        Err(error) => return Err(error).context("kill supervised fixture group"),
     }
-    ensure!(
-        killpg(pgid, None) == Err(nix::errno::Errno::ESRCH),
-        "{phase} left a process in the fixture group"
-    );
+    until(
+        "reap supervised worker and release its group",
+        || match child.try_wait() {
+            Ok(Some(_)) if killpg(pgid, None) == Err(Errno::ESRCH) => Some(Ok(())),
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        },
+    )??;
     result
+}
+
+#[test]
+fn successful_worker_with_surviving_group_is_cleaned_up_and_fails() -> Result<()> {
+    use std::{os::unix::process::ExitStatusExt, process::Stdio};
+    let dir = tempfile::tempdir()?;
+    let mut leader = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let pgid = leader.id() as i32;
+    // Parent both members here so we can observe the cleanup signal and reap
+    // the survivor independently of the host's orphan-reaping policy.
+    let mut survivor = Command::new("/bin/sleep")
+        .arg("20")
+        .process_group(pgid)
+        .spawn()?;
+    drop(leader.stdin.take());
+    std::thread::scope(|scope| -> Result<()> {
+        let reaped = scope.spawn(move || survivor.wait());
+        let error =
+            supervise_worker(leader, "window", dir.path(), Instant::now() + OP).unwrap_err();
+        ensure!(error.to_string().contains("left a process"), "{error:#}");
+        ensure!(reaped.join().unwrap()?.signal() == Some(Signal::SIGKILL as i32));
+        ensure!(killpg(Pid::from_raw(pgid), None) == Err(nix::errno::Errno::ESRCH));
+        Ok(())
+    })
 }
 
 fn case(signal: bool) -> Result<()> {

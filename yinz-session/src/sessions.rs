@@ -58,7 +58,11 @@ fn probe_sockets_with<T: Send>(
     candidates: Vec<(SessionName, T)>,
     probe: impl Fn(&SessionName) -> Result<SessionProbe, io::ErrorKind> + Sync,
 ) -> Result<Vec<(SessionName, T, SessionProbe)>, io::ErrorKind> {
-    sweep_with(candidates, probe, |_| Ok(()))
+    #[cfg(all(test, unix))]
+    let before_spawn = tests::before_probe_spawn;
+    #[cfg(not(all(test, unix)))]
+    let before_spawn = |_| Ok(());
+    sweep_with(candidates, probe, before_spawn)
 }
 
 /// Exercise partial startup of the real scoped socket sweep with controlled I/O.

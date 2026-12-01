@@ -183,7 +183,13 @@ impl Discovery {
                         Ok(rows) => rows,
                         Err(error) => {
                             log::warn!("remote session discovery on {host}: {error:#}");
-                            host_status(&host, "discovery failed; check SSH and Yinz versions")
+                            if let Some(limit) =
+                                error.downcast_ref::<yinz_process::ssh::ResponseTooLarge>()
+                            {
+                                host_status(&host, &limit.to_string())
+                            } else {
+                                host_status(&host, "discovery failed; check SSH and Yinz versions")
+                            }
                         },
                     };
                     if send.send((index, rows)).is_err() {

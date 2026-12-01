@@ -254,6 +254,11 @@ pub(super) struct Requests {
 }
 
 impl Requests {
+    #[cfg(test)]
+    pub(super) fn is_idle(&self) -> bool {
+        self.current.is_none() && self.pending.is_none() && self.retired.is_none()
+    }
+
     pub(super) fn detach(&mut self) {
         self.cancel();
         lock(&self.shutdown.state).interrupt.take();

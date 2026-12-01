@@ -22,6 +22,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use xshell::{cmd, Shell};
+use yinz_test_support::remote_fixture::SSH_PORT;
 
 /// Kept in step with `remote_pane_ssh.rs`, which reads the same paths. The test
 /// binary cannot be handed arguments, so the two sides agree on a location
@@ -36,9 +37,6 @@ const COMPOSE_FILE: &str = "docker-compose.remote-panes.yml";
 /// take the e2e suite's sshd down with ours. The header of the compose file
 /// promises the opposite; this is what makes that true.
 const COMPOSE_PROJECT: &str = "yinz-remote-panes";
-/// Where sshd is published, through the proxy. Matches
-/// `docker/remote-pane-toxiproxy.json` and the compose port mapping.
-const SSH_PORT: u16 = 2223;
 /// How long to wait for sshd to start accepting connections.
 const SSHD_READY_TIMEOUT: Duration = Duration::from_secs(60);
 

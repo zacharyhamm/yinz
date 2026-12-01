@@ -1106,7 +1106,8 @@ reports progress for client-local sessions and remembered SSH aliases. A
 labeled forward identifies its source by alias, and an unlabeled forward
 identifies it as the current server. The server supplies its own running and
 saved rows. Replacing or cancelling a search retires its results. A snapshot
-larger than 256 KiB returns an explicit inventory error for that poll. The
+larger than 256 KiB returns an explicit inventory error for that poll. An SSH
+host whose raw inventory response exceeds 4 MiB shows a size error in its row. The
 native palette uses the current-server fallback until graphical clients also
 support preparing and committing a destination.
 

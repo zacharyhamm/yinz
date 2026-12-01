@@ -264,7 +264,8 @@ builtins, readiness, commit, and installation claim cleanup are exercised.
 For sleep/wake verification on both Linux and macOS, attach to a session that prints a recognizable marker, sleep the client machine, and wake it after the SSH connection has expired. Verify the local status, a full replacement repaint, and continued input in the same remote process. Also change networks while attached and cancel an outage with Ctrl-C. These manual checks complement the SSH proxy tests.
 
 The native inventory checks use the SSH fixture built from the current clean
-commit. Setup records the checkout, commit, executable SHA-256 and a guest
+commit. Setup, test and cleanup reserve UDP port 2223 on IPv4 loopback for
+exclusive use of the fixture across local accounts. Setup records the checkout, commit, executable SHA-256 and a guest
 nonce. Each case verifies that identity through the fixture alias before and
 after its run. The signal case opens the graphical CLI and needs a working
 Linux display or macOS desktop. The polling case uses a display-free window.

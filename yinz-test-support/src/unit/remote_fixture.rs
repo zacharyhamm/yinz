@@ -2,12 +2,17 @@ use super::*;
 
 #[test]
 fn remote_fixture_guard_requires_exclusive_lease_and_exact_identity() {
-    let path = std::env::temp_dir().join(format!("lease-{}", uuid::Uuid::new_v4()));
-    let lease = Lease::at(&path).unwrap();
-    assert!(Lease::at(&path).is_err());
+    let lease = Lease::at(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let std::net::SocketAddr::V4(address) = lease._socket.local_addr().unwrap() else {
+        panic!("expected loopback IPv4 binding")
+    };
+    let busy = Lease::at(address).err().unwrap();
+    assert_eq!(
+        busy.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::AddrInUse
+    );
     drop(lease);
-    drop(Lease::at(&path).unwrap());
-    fs::remove_file(path).unwrap();
+    drop(Lease::at(address).unwrap());
     let identity = Identity {
         worktree: "/checkout".into(),
         commit: "head".into(),

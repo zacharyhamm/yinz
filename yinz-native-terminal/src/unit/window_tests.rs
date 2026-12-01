@@ -10653,23 +10653,27 @@ fn remote_recovery_bounds_a_partially_written_paste_by_one_deadline() {
 #[cfg(unix)]
 fn stalled_sender() -> (AttachedSender, std::os::unix::net::UnixStream) {
     use interprocess::os::unix::uds_local_socket::Stream;
-    use std::io::Write;
     use std::os::unix::net::UnixStream;
-    let (mut socket, unread) = UnixStream::pair().unwrap();
-    socket.set_nonblocking(true).unwrap();
-    // Fill even the space for a one-byte write, so the next message has to wait.
+    let (socket, unread) = UnixStream::pair().unwrap();
+    fill_send_buffer(&socket);
+    let sender = yinz_ipc::ipc::IpcSenderWithContext::new(Stream::from(socket).into());
+    (AttachedSender(Arc::new(Mutex::new(sender))), unread)
+}
+
+#[cfg(unix)]
+fn fill_send_buffer(socket: &std::os::unix::net::UnixStream) {
+    use nix::sys::socket::{send, MsgFlags};
+    use std::os::fd::AsRawFd;
+    // Per-write nonblocking I/O keeps the active reader and normal writer blocking.
     for chunk in [&[0u8; 8192][..], &[0][..]] {
         loop {
-            match socket.write(chunk) {
+            match send(socket.as_raw_fd(), chunk, MsgFlags::MSG_DONTWAIT) {
                 Ok(count) => assert!(count > 0),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(nix::errno::Errno::EAGAIN) => break,
                 Err(error) => panic!("fill the socket: {error}"),
             }
         }
     }
-    socket.set_nonblocking(false).unwrap();
-    let sender = yinz_ipc::ipc::IpcSenderWithContext::new(Stream::from(socket).into());
-    (AttachedSender(Arc::new(Mutex::new(sender))), unread)
 }
 
 #[cfg(unix)]
