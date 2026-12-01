@@ -937,14 +937,10 @@ impl Tab {
                     }),
             )
             .map(move |(id, pane, extra)| {
-                let x = pane.x();
-                let y = pane.y();
-                let cols = pane.cols();
-                let rows = pane.rows();
-                let left = pane.get_content_x().saturating_sub(x);
-                let top = pane.get_content_y().saturating_sub(y);
+                let geom = pane.render_geom();
+                let inset = pane.get_content_offset();
                 let mut flags = extra;
-                if left > 0 || top > 0 {
+                if inset.left > 0 || inset.top > 0 {
                     flags |= PANE_FRAMED;
                 }
                 if focused == Some(id) {
@@ -963,18 +959,14 @@ impl Tab {
                     flags |= PANE_PLUGIN_UI;
                 }
                 let rect = PaneRect {
-                    x: x.min(u16::MAX as usize) as u16,
-                    y: y.min(u16::MAX as usize) as u16,
-                    cols: cols.min(u16::MAX as usize) as u16,
-                    rows: rows.min(u16::MAX as usize) as u16,
-                    left: left.min(u8::MAX as usize) as u8,
-                    top: top.min(u8::MAX as usize) as u8,
-                    right: cols
-                        .saturating_sub(left + pane.get_content_columns())
-                        .min(u8::MAX as usize) as u8,
-                    bottom: rows
-                        .saturating_sub(top + pane.get_content_rows())
-                        .min(u8::MAX as usize) as u8,
+                    x: geom.x.min(u16::MAX as usize) as u16,
+                    y: geom.y.min(u16::MAX as usize) as u16,
+                    cols: geom.cols.as_usize().min(u16::MAX as usize) as u16,
+                    rows: geom.rows.as_usize().min(u16::MAX as usize) as u16,
+                    left: inset.left.min(u8::MAX as usize) as u8,
+                    top: inset.top.min(u8::MAX as usize) as u8,
+                    right: inset.right.min(u8::MAX as usize) as u8,
+                    bottom: inset.bottom.min(u8::MAX as usize) as u8,
                     flags,
                 };
                 let scroll = yinz_terminal::output::NativePaneScroll {

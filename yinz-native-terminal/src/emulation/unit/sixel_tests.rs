@@ -275,6 +275,34 @@ fn a_chunk_that_covers_an_older_one_replaces_it() {
 }
 
 #[test]
+fn repeated_oversize_repaints_retire_hidden_pixels_and_preserve_the_neighbor() {
+    let mut store = Sixels::new(CellSize::new(5, 20));
+    let left = PaneRect {
+        cols: 20,
+        rows: 1,
+        ..Default::default()
+    };
+    let right = PaneRect { x: 20, ..left };
+    let geometry = yinz_types::structured_render::GeometryRecord {
+        panes: vec![left, right],
+    };
+    let owner = |x, y| geometry.image_owner_at(x as u16, y as u16);
+
+    assert!(store.execute(&sixel(&band(10, 1)), (0, 20)));
+    store.commit(owner);
+    let neighbor = store.chunks().next().unwrap().id;
+    let repaint = sixel(&band(200, 1));
+    for _ in 0..=MAX_CHUNKS {
+        assert!(store.execute(&repaint, (0, 0)));
+        store.commit(owner);
+        assert_eq!(store.chunks().count(), 2);
+    }
+    let first = store.chunks().next().unwrap();
+    assert_eq!(first.id, neighbor);
+    assert_eq!(pixel(&first.image, 0, 0), [255, 0, 0, 255]);
+}
+
+#[test]
 fn a_chunk_that_covers_part_of_an_older_one_erases_only_that_part() {
     let mut store = store();
     place(&mut store, 0, 0, &band(16, 7));

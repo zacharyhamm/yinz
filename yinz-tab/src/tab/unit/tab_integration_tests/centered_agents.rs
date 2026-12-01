@@ -1655,6 +1655,101 @@ fn centered_agent_margin_damage_respects_client_override_and_is_consumed() {
 }
 
 #[test]
+fn centered_agent_native_graphics_follow_the_shifted_neighbors_text() {
+    use yinz_terminal::output::NativeRenderState;
+    use yinz_types::structured_render::{decode, GraphicsRecord, WireCell};
+
+    let size = Size {
+        cols: 240,
+        rows: 12,
+    };
+    let mut tab = create_new_tab_with_layout(
+        size,
+        ModeInfo::default(),
+        r#"layout { pane split_direction="vertical" { pane; pane; }; }"#,
+    );
+    let client = ClientId::new(1);
+    let neighbor = TerminalId::new(1);
+    *tab.character_cell_size.borrow_mut() = Some(SizeInPixels {
+        width: 8,
+        height: 16,
+    });
+    tab.max_agent_width = 80;
+    mark_agent(&mut tab, PaneId::Terminal(TerminalId::new(0)));
+    draw(&mut tab);
+    let pane = tab.get_pane_with_id(PaneId::Terminal(neighbor)).unwrap();
+    let geom = pane.render_geom();
+    let (x, y) = (pane.get_content_x(), pane.get_content_y());
+    assert!(x < pane.x());
+    let content = concat!(
+        "X",
+        "\x1b[2;1H\x1b_Ga=T,f=24,s=1,v=1,i=1,C=1;////\x1b\\",
+        "\x1b[3;1H\x1bP0;1q#1;2;100;0;0#1~\x1b\\",
+    );
+    tab.handle_pty_bytes(neighbor, content.as_bytes().to_vec())
+        .unwrap();
+    let mut output = Output::new(
+        tab.sixel_image_store.clone(),
+        tab.character_cell_size.clone(),
+        true,
+        true,
+        tab.kitty_image_store.clone(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    );
+    tab.render(&mut output, None).unwrap();
+    let (geometry, scroll) = tab.native_geometry_with_scroll(client);
+    output.set_native_geometry(client, geometry, scroll);
+    output.set_kitty_visible_panes(client, tab.kitty_visible_pane_ids());
+    let frames = output.serialize_native(
+        &mut HashMap::from([(client, NativeRenderState::default())]),
+        &HashMap::from([(client, size)]),
+        &HashMap::new(),
+    );
+    let frame = decode(&frames[&client]).unwrap();
+    let mut cells = vec![WireCell::BLANK; size.cols * size.rows];
+    frame.apply(&mut cells, size.cols, size.rows);
+    assert_eq!(cells[y * size.cols + x].character(), 'X');
+    let geometry = frame.geometry().unwrap();
+    let owner = geometry.image_owner_at(x as u16, y as u16).unwrap();
+    assert_eq!(
+        (usize::from(owner.x), usize::from(owner.cols)),
+        (geom.x, geom.cols.as_usize())
+    );
+    assert_eq!(
+        (
+            usize::from(owner.content_x()),
+            usize::from(owner.content_y())
+        ),
+        (x, y)
+    );
+    let graphics = frame.graphics();
+    let kitty = graphics.iter().find_map(|record| match record {
+        GraphicsRecord::Placement {
+            cell_x,
+            cell_y,
+            source_x,
+            source_width,
+            ..
+        } => Some((*cell_x, *cell_y, *source_x, *source_width)),
+        _ => None,
+    });
+    assert_eq!(kitty, Some((x as u32, y as u32 + 1, 0, 1)));
+    let sixel = graphics.iter().find_map(|record| match record {
+        GraphicsRecord::SixelChunk {
+            cell_x,
+            cell_y,
+            pixel_width,
+            ..
+        } => Some((*cell_x, *cell_y, *pixel_width)),
+        _ => None,
+    });
+    assert_eq!(sixel, Some((x as u32, y as u32 + 2, 1)));
+}
+
+#[test]
 fn centered_agent_packing_keeps_flexible_shell_content_visible() {
     let size = Size {
         cols: 400,

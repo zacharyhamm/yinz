@@ -228,7 +228,8 @@ impl Sixels {
             return;
         }
         for span in spans {
-            self.cut(span.rect(self.cell));
+            let rect = span.rect(self.cell);
+            self.cut(|_| Some(rect));
         }
     }
 
@@ -256,12 +257,20 @@ impl Sixels {
                 painted,
             };
             let rect = chunk.rect(self.cell);
-            let damage = match owner_at(cell_x, cell_y) {
-                Some(pane) => rect.intersection(&PixelRect::pane_content(pane, self.cell)),
-                None => Some(rect),
-            };
-            if let Some(damage) = damage {
-                self.cut(damage);
+            if let Some(owner) = owner_at(cell_x, cell_y) {
+                let visible = rect.intersection(&PixelRect::pane_content(owner, self.cell));
+                self.cut(|old| {
+                    // The same pane replaces hidden pixels too, even at a smaller viewer cell size.
+                    if owner_at(old.cell_x, old.cell_y)
+                        .is_some_and(|pane| std::ptr::eq(pane, owner))
+                    {
+                        Some(rect)
+                    } else {
+                        visible
+                    }
+                });
+            } else {
+                self.cut(|_| Some(rect));
             }
             self.chunks.insert(chunk.id, chunk);
             while self.chunks.len() > MAX_CHUNKS {
@@ -271,12 +280,12 @@ impl Sixels {
         }
     }
 
-    fn cut(&mut self, rect: PixelRect) {
+    fn cut(&mut self, damage: impl Fn(&Chunk) -> Option<PixelRect>) {
         let cell = self.cell;
         let mut revisions = self.revisions;
         self.chunks.retain(|_, chunk| {
             let origin = chunk.rect(cell);
-            let Some(overlap) = origin.intersection(&rect) else {
+            let Some(overlap) = damage(chunk).and_then(|rect| origin.intersection(&rect)) else {
                 return true;
             };
             revisions += 1;
