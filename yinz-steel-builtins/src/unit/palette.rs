@@ -884,3 +884,26 @@ fn session_palette_source_update_visibility_and_invocation_revalidate_registry()
         assert!(roots.iter().any(|action| action["id"] == "update-yinz"));
     }
 }
+
+#[test]
+fn session_palette_current_server_only_uses_legacy_switch() {
+    let mut h = Palette::new(state());
+    h.stub("GetSessionInventory", json!({
+        "current_machine":"CurrentServer", "current_server_only":true,
+        "entries":[{"destination":"CurrentServer","name":"other","status":"Running","current":false,"saved":false}]
+    }));
+    let view = h.open("switch-session");
+    let actions = h.discover(view["source"].clone(), "other");
+    assert_eq!(actions.len(), 1);
+    h.execute(actions[0]["handle"].clone(), Value::Null)
+        .unwrap();
+    let host = h.host.lock().unwrap();
+    assert!(host
+        .commands
+        .iter()
+        .any(|c| c.pointer("/SwitchSession/name") == Some(&json!("other"))));
+    assert!(host
+        .commands
+        .iter()
+        .all(|c| c.pointer("/SwitchSessionDestination/Prepare").is_none()));
+}

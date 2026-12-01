@@ -360,3 +360,27 @@ exec /bin/cat "$STUB/endpoint"
         );
     }
 }
+
+#[test]
+fn native_inventory_cli_signal_route_uses_the_graphical_launcher_only_for_windows() {
+    use crate::native_remote::{route, Launch};
+    for headless in [true, false] {
+        let args = TerminalArgs {
+            headless,
+            ..Default::default()
+        };
+        assert_eq!(
+            route(&args, &Default::default()),
+            if headless {
+                Launch::LocalHeadless
+            } else {
+                Launch::LocalWindow
+            }
+        );
+        let opts = CliArgs {
+            remote: Some("managed".into()),
+            ..Default::default()
+        };
+        assert_eq!(route(&args, &opts), Launch::Managed("managed"));
+    }
+}

@@ -262,3 +262,15 @@ running/installed version decisions, client reexec, SSH reconnection, retained
 builtins, readiness, commit, and installation claim cleanup are exercised.
 
 For sleep/wake verification on both Linux and macOS, attach to a session that prints a recognizable marker, sleep the client machine, and wake it after the SSH connection has expired. Verify the local status, a full replacement repaint, and continued input in the same remote process. Also change networks while attached and cancel an outage with Ctrl-C. These manual checks complement the SSH proxy tests.
+
+The native inventory checks use the SSH fixture built from the current clean
+commit. Setup records the checkout, commit, executable SHA-256 and a guest
+nonce. Each case verifies that identity through the fixture alias before and
+after its run. The signal case opens the graphical CLI and needs a working
+Linux display or macOS desktop. The polling case uses a display-free window.
+
+```sh
+cargo x remote-test --build
+cargo x test -- -p yinz --bin yinz --run-ignored only -j 1 -E 'test(=tests::native_terminal_remote_ssh::inventory_ssh::window_polls_inventory_over_ssh)' --no-tests fail
+cargo x test -- -p yinz --bin yinz --run-ignored only -j 1 -E 'test(=tests::native_terminal_remote_ssh::inventory_ssh::graphical_cli_reaps_inventory_ssh_on_signal)' --no-tests fail
+```

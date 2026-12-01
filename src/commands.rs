@@ -897,17 +897,10 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, opts: CliArgs) {
         }))
     ) && can_pick_a_session()
     {
-        let hosts: Vec<_> = yinz_runtime::remote_hosts::load(paths.cache_dir())
-            .map(|hosts| {
-                hosts
-                    .into_iter()
-                    .filter(|host| yinz_process::ssh::validate_ssh_host(host).is_ok())
-                    .collect()
-            })
-            .unwrap_or_else(|error| {
-                log::warn!("load remembered SSH hosts: {error:#}");
-                Vec::new()
-            });
+        let hosts = yinz_client::session_discovery::remembered_hosts(
+            paths,
+            &yinz_types::session_destination::Destination::Local,
+        );
         (!hosts.is_empty()).then(|| pick_session_to_attach(paths, Some((&opts, hosts))))
     } else {
         None

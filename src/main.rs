@@ -389,17 +389,8 @@ fn main() {
     let logger_started = std::time::Instant::now();
     configure_logger(paths);
     if let Some(Command::Terminal(args)) = &opts.command {
-        // A remote window prepares its own forward and handles signals for its whole run.
         #[cfg(feature = "native-terminal")]
-        if let Some(host) = opts.remote.clone() {
-            native_remote::finish(native_remote::run(paths, args.clone(), opts.clone(), host));
-        }
-        #[cfg(feature = "native-terminal")]
-        let result = yinz_native_terminal::run(
-            std::sync::Arc::new(paths.clone()),
-            args.clone(),
-            opts.clone(),
-        );
+        let result = native_remote::run_cli(paths, args, &opts);
         #[cfg(not(feature = "native-terminal"))]
         let result: anyhow::Result<()> = {
             let _ = args;

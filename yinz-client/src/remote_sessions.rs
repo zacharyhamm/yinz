@@ -408,7 +408,14 @@ fn compatible_bootstrap_with_version(
         .get(index)
         .context("bootstrap has no version value")?
         .clone();
-    let output = ssh::bootstrap_output(
+    // A discovery reply is one JSON document. Keeping its tail can discard
+    // the only running session along with the beginning of the document.
+    let capture = if args.get(1).is_some_and(|arg| arg == "remote-sessions") {
+        ssh::response_output
+    } else {
+        ssh::bootstrap_output
+    };
+    let output = capture(
         &mut ssh_command(host, &args, env)?,
         remaining(deadline)?,
         Some(cancelled),
@@ -441,7 +448,7 @@ fn compatible_bootstrap_with_version(
         return Ok((output, original));
     }
     *advertised = peer_version.to_owned();
-    let output = ssh::bootstrap_output(
+    let output = capture(
         &mut ssh_command(host, &args, env)?,
         remaining(deadline)?,
         Some(cancelled),

@@ -396,6 +396,7 @@ impl App {
         if self.stop_if_recovery_cancelled() || !self.recoverable() {
             return;
         }
+        self.requests.detach();
         self.lost.borrow_mut().take();
         // Retire the reader before releasing the forward. A rename or detach may already
         // be queued when a write fails or the machine wakes from sleep.

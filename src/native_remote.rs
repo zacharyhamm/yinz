@@ -197,6 +197,46 @@ pub(crate) fn reattach(
     )
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum Launch<'a> {
+    Managed(&'a str),
+    LocalWindow,
+    LocalHeadless,
+}
+
+pub(crate) fn route<'a>(args: &TerminalArgs, opts: &'a CliArgs) -> Launch<'a> {
+    match opts.remote.as_deref() {
+        Some(host) => Launch::Managed(host),
+        None if args.headless => Launch::LocalHeadless,
+        None => Launch::LocalWindow,
+    }
+}
+
+pub(crate) fn run_cli(
+    paths: &yinz_runtime::RuntimePaths,
+    args: &TerminalArgs,
+    opts: &CliArgs,
+) -> Result<()> {
+    match route(args, opts) {
+        Launch::Managed(host) => finish(run(paths, args.clone(), opts.clone(), host.into())),
+        Launch::LocalWindow => finish(
+            yinz_native_terminal::run_graphical_cli(
+                Arc::new(paths.clone()),
+                args.clone(),
+                opts.clone(),
+                RemoteExit {
+                    publish: crate::remote_commands::publish_exit_signal,
+                    terminate: crate::remote_commands::exit,
+                },
+            )
+            .map(|()| Ended::Normally),
+        ),
+        Launch::LocalHeadless => {
+            yinz_native_terminal::run(Arc::new(paths.clone()), args.clone(), opts.clone())
+        },
+    }
+}
+
 /// Run the remote window or capture. Command-line mistakes are returned before any window.
 pub(crate) fn run(
     paths: &yinz_runtime::RuntimePaths,

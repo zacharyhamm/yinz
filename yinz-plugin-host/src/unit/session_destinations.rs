@@ -3,7 +3,11 @@ use yinz_types::data::{SessionInfo, SessionListSnapshot};
 
 #[test]
 fn inventory_deduplicates_only_the_current_machine_and_keeps_saved_sessions_on_it() {
-    for current_machine in [Destination::Local, Destination::Remote("host-a".into())] {
+    for current_machine in [
+        Destination::Local,
+        Destination::Remote("host-a".into()),
+        Destination::CurrentServer,
+    ] {
         let entry = |destination| Entry {
             destination,
             name: Some("same".into()),
@@ -34,7 +38,14 @@ fn inventory_deduplicates_only_the_current_machine_and_keeps_saved_sessions_on_i
                 current_server_only: false,
             },
         );
-        assert_eq!(inventory.entries.len(), 4);
+        assert_eq!(
+            inventory.entries.len(),
+            if current_machine == Destination::CurrentServer {
+                5
+            } else {
+                4
+            }
+        );
         assert_eq!(
             inventory
                 .entries
@@ -46,6 +57,7 @@ fn inventory_deduplicates_only_the_current_machine_and_keeps_saved_sessions_on_i
         assert!(inventory
             .entries
             .iter()
+            .filter(|entry| entry.destination != Destination::CurrentServer)
             .all(|entry| entry.destination != current_machine));
         let saved = inventory
             .entries

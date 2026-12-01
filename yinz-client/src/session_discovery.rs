@@ -1,4 +1,49 @@
-use yinz_cli::session_picker::PickerRow;
+use anyhow::{Context, Result};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex,
+};
+use yinz_cli::{session_picker::PickerRow, sessions::SessionListing};
+use yinz_runtime::RuntimePaths;
+use yinz_types::session_destination::{Destination, Entry, Inventory};
+
+pub fn source_alias(host: &str) -> Option<Destination> {
+    yinz_process::ssh::validate_ssh_host(host)
+        .ok()
+        .map(|()| Destination::Remote(host.to_owned()))
+}
+
+pub fn remembered_hosts(paths: &RuntimePaths, machine: &Destination) -> Vec<String> {
+    let mut hosts = yinz_runtime::remote_hosts::load(paths.cache_dir()).unwrap_or_else(|error| {
+        log::warn!("read remembered SSH hosts: {error:#}");
+        Vec::new()
+    });
+    if let Destination::Remote(host) = machine {
+        hosts.push(host.clone());
+    }
+    hosts.retain(|host| yinz_process::ssh::validate_ssh_host(host).is_ok());
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+pub fn local_rows(paths: &RuntimePaths) -> Result<Vec<PickerRow>> {
+    Ok(yinz_cli::sessions::collect_sessions(paths, false)
+        .map_err(std::io::Error::from)
+        .context("scan client-local sessions")?
+        .into_iter()
+        .filter(|(_, _, listing)| *listing == SessionListing::Running)
+        .map(|(name, age, listing)| PickerRow {
+            label: format!("Local / {name}"),
+            destination: Some(yinz_cli::session_picker::Destination::Local(name)),
+            age,
+            listing,
+            current: false,
+            status: None,
+        })
+        .collect())
+}
+
 pub struct Discovery {
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     workers: Vec<std::thread::JoinHandle<()>>,
@@ -32,26 +77,93 @@ impl Discovery {
             + Sync
             + 'static,
     ) -> Self {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc, Mutex,
-        };
+        let mut discovery = Self::empty(&hosts, Default::default());
+        if let Err(error) = discovery.spawn(hosts, query, |_| Ok(())) {
+            log::error!("start session discovery: {error:#}");
+            discovery.stop();
+            discovery.replies = mpsc::channel().1;
+            for rows in &mut discovery.hosts {
+                rows[0].status = Some("discovery failed to start".into());
+            }
+        }
+        discovery
+    }
+
+    fn empty(hosts: &[String], cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            cancelled,
+            workers: Vec::with_capacity(hosts.len().min(4)),
+            replies: mpsc::channel().1,
+            hosts: hosts
+                .iter()
+                .map(|host| host_status(host, "loading…"))
+                .collect(),
+        }
+    }
+
+    /// Inventory uses the same bounded fan-out as the picker, but only offers running sessions.
+    pub fn inventory_with(
+        paths: &RuntimePaths,
+        machine: &Destination,
+        cancelled: Arc<AtomicBool>,
+        query: impl Fn(&str, &AtomicBool) -> Result<Vec<PickerRow>> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::inventory_start(paths, machine, cancelled, query, |_| Ok(()))
+    }
+
+    #[cfg(feature = "attachment-test-support")]
+    pub fn inventory_with_start_hook(
+        paths: &RuntimePaths,
+        machine: &Destination,
+        cancelled: Arc<AtomicBool>,
+        query: impl Fn(&str, &AtomicBool) -> Result<Vec<PickerRow>> + Send + Sync + 'static,
+        before_spawn: impl Fn(usize) -> std::io::Result<()>,
+    ) -> Result<Self> {
+        Self::inventory_start(paths, machine, cancelled, query, before_spawn)
+    }
+
+    fn inventory_start(
+        paths: &RuntimePaths,
+        machine: &Destination,
+        cancelled: Arc<AtomicBool>,
+        query: impl Fn(&str, &AtomicBool) -> Result<Vec<PickerRow>> + Send + Sync + 'static,
+        before_spawn: impl Fn(usize) -> std::io::Result<()>,
+    ) -> Result<Self> {
+        let mut hosts = remembered_hosts(paths, machine);
+        hosts.insert(0, String::new());
+        let mut discovery = Self::empty(&hosts, cancelled);
+        discovery.spawn(
+            hosts,
+            move |host, stop| {
+                let mut rows = query(host, stop)?;
+                rows.retain(|row| row.listing == SessionListing::Running);
+                Ok(rows)
+            },
+            before_spawn,
+        )?;
+        Ok(discovery)
+    }
+
+    fn spawn(
+        &mut self,
+        hosts: Vec<String>,
+        query: impl Fn(&str, &AtomicBool) -> Result<Vec<PickerRow>> + Send + Sync + 'static,
+        before_spawn: impl Fn(usize) -> std::io::Result<()>,
+    ) -> Result<()> {
         let query = Arc::new(query);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let (send, replies) = std::sync::mpsc::channel();
-        let rows = hosts
-            .iter()
-            .map(|host| host_status(host, "loading…"))
-            .collect();
+        let (send, replies) = mpsc::channel();
+        self.replies = replies;
         let count = hosts.len().min(4);
         let pending = Arc::new(Mutex::new(hosts.into_iter().enumerate()));
-        let workers = (0..count)
-            .map(|_| {
-                let query = query.clone();
-                let pending = pending.clone();
-                let cancelled = cancelled.clone();
-                let send = send.clone();
-                std::thread::spawn(move || loop {
+        for index in 0..count {
+            before_spawn(index).context("start discovery worker")?;
+            let query = query.clone();
+            let pending = pending.clone();
+            let cancelled = self.cancelled.clone();
+            let send = send.clone();
+            let worker = std::thread::Builder::new()
+                .name("session-discovery".into())
+                .spawn(move || loop {
                     if cancelled.load(Ordering::Acquire) {
                         break;
                     }
@@ -59,7 +171,14 @@ impl Discovery {
                     let Some((index, host)) = next else {
                         break;
                     };
-                    let rows = match query(&host, &cancelled) {
+                    if cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        query(&host, &cancelled)
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("discovery query panicked")));
+                    let rows = match result {
                         Ok(rows) if rows.is_empty() => host_status(&host, "no live sessions"),
                         Ok(rows) => rows,
                         Err(error) => {
@@ -71,13 +190,51 @@ impl Discovery {
                         break;
                     }
                 })
+                .context("spawn session discovery worker")?;
+            self.workers.push(worker);
+        }
+        Ok(())
+    }
+
+    /// Wait on a coordinator thread until more rows arrive or all workers finish.
+    pub fn wait_update(&mut self) -> bool {
+        let Ok((index, rows)) = self.replies.recv() else {
+            return false;
+        };
+        self.hosts[index] = rows;
+        self.update();
+        true
+    }
+
+    pub fn inventory(&self, current_machine: Destination) -> Inventory {
+        use yinz_cli::session_picker::Destination as Pick;
+        let entries = self
+            .hosts
+            .iter()
+            .flatten()
+            .filter_map(|row| {
+                let (destination, name) = match &row.destination {
+                    Some(Pick::StartFresh) => return None,
+                    Some(Pick::Local(name)) => (Destination::Local, Some(name.to_string())),
+                    Some(Pick::Remote { host, name }) => {
+                        (Destination::Remote(host.clone()), Some(name.to_string()))
+                    },
+                    None if row.label.is_empty() => (Destination::Local, None),
+                    None => (Destination::Remote(row.label.clone()), None),
+                };
+                Some(Entry {
+                    destination,
+                    name,
+                    current: false,
+                    saved: false,
+                    status: row.status.clone().unwrap_or_else(|| "Running".into()),
+                })
             })
             .collect();
-        Self {
-            cancelled,
-            workers,
-            replies,
-            hosts: rows,
+        Inventory {
+            current_machine,
+            current_server_only: false,
+            entries,
         }
     }
 
@@ -99,8 +256,8 @@ impl Discovery {
     }
 }
 
-impl Drop for Discovery {
-    fn drop(&mut self) {
+impl Discovery {
+    fn stop(&mut self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::Release);
         for worker in self.workers.drain(..) {
@@ -108,5 +265,11 @@ impl Drop for Discovery {
                 log::error!("remote discovery worker panicked");
             }
         }
+    }
+}
+
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

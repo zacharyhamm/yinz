@@ -61,8 +61,22 @@ pub fn run(
         let connection = session::connect(&paths, &args, &opts, args.opening_size())?;
         session::headless(connection, &args)
     } else {
-        window::run(paths, args, opts, None)
+        window::run(paths, args, opts, None, None)
     }
+}
+
+/// The local graphical CLI owns process signals through its exit handler.
+pub fn run_graphical_cli(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
+    args: yinz_cli::args::TerminalArgs,
+    opts: yinz_cli::args::CliArgs,
+    exit: RemoteExit,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !args.headless && opts.remote.is_none(),
+        "expected a local graphical window"
+    );
+    window::run(paths, args, opts, None, Some(exit))
 }
 
 pub mod host_reply;
@@ -92,7 +106,7 @@ pub fn run_forwarded(
         session::headless(connection?, &args)
     } else {
         // A failed open reaches the same startup error surface as a local connection.
-        window::run(paths, args, opts, Some(connection))
+        window::run(paths, args, opts, Some(connection), None)
     }
 }
 

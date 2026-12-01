@@ -118,7 +118,13 @@ enum ErrorScreen {
     },
 }
 
+pub(crate) mod session_requests;
+const INVENTORY_WAKE: u64 = u64::MAX - 1;
+
 struct App {
+    requests: session_requests::Requests,
+    inventory_machine: Arc<yinz_types::session_destination::Destination>,
+    inventory_env: Arc<yinz_types::envs::EnvironmentVariables>,
     endpoint: session::Endpoint,
     handshake: session::Handshake,
     surfaces: Option<Surfaces>,
@@ -672,6 +678,7 @@ pub fn run(
     args: TerminalArgs,
     opts: CliArgs,
     forwarded: Option<Result<session::Connection>>,
+    cli_exit: Option<crate::remote::RemoteExit>,
 ) -> Result<()> {
     use std::io::IsTerminal;
     let show_errors = shows_startup_errors(&args, std::io::stderr().is_terminal());
@@ -690,6 +697,7 @@ pub fn run(
         },
     };
     let proxy = event_loop.create_proxy();
+    let signal_proxy = proxy.clone();
     let mut app = match App::new(
         paths,
         args,
@@ -700,6 +708,21 @@ pub fn run(
     ) {
         Ok(app) => app,
         Err(error) => return Err(root_cause(startup_error, error)),
+    };
+    let _signals = if let Some(exit) = cli_exit {
+        let attachment = Arc::new(crate::remote::Attachment::default());
+        attachment.attach();
+        app.requests.shutdown = attachment.shutdown.clone();
+        app.attachment = Some(attachment.clone());
+        Some(crate::remote::graphical_signals(
+            attachment,
+            exit,
+            Box::new(move || {
+                let _ = signal_proxy.send_event(REMOTE_WAKE);
+            }),
+        )?)
+    } else {
+        None
     };
     app.show_errors = show_errors;
     if let Some(error) = startup_error {
@@ -753,7 +776,7 @@ pub(crate) fn run_remote(
     };
     let proxy = event_loop.create_proxy();
     let signal_proxy = proxy.clone();
-    start_signals(Box::new(move || {
+    let _signals = start_signals(Box::new(move || {
         let _ = signal_proxy.send_event(REMOTE_WAKE);
     }))?;
     let mut app = match App::new(
@@ -767,6 +790,7 @@ pub(crate) fn run_remote(
         Ok(app) => app,
         Err(error) => return Err(root_cause(startup_error, error)),
     };
+    app.requests.shutdown = attachment.shutdown.clone();
     app.show_errors = show_errors;
     let worker = match startup_error {
         Some(error) => {
@@ -1112,6 +1136,7 @@ pub(crate) fn apply_settings(
 }
 
 pub(crate) struct PreparedReload {
+    env: yinz_types::envs::EnvironmentVariables,
     settings: TerminalConfig,
     paints: Paints,
     requested: FontOptions,
@@ -1132,6 +1157,7 @@ impl PreparedReload {
         let update = prepare_fonts(active, &requested)?;
         Ok(Self {
             paints: paints_for(&config, &options),
+            env: config.env,
             settings: config.terminal,
             requested,
             update,
@@ -1827,6 +1853,9 @@ impl App {
         let mut retained = RetainedScene::new();
         retained.set_contrast(config.terminal.minimum_contrast_ratio());
         Ok(Self {
+            requests: Default::default(),
+            inventory_machine: Arc::new(yinz_types::session_destination::Destination::Local),
+            inventory_env: Arc::new(config.env),
             surfaces: None,
             wake_reader,
             state: TerminalState::new(opening_size.rows, opening_size.cols),
@@ -2086,6 +2115,7 @@ impl App {
 
     /// Detach, then release the forward: the session hears the detach before it goes away.
     fn release_attachment(&mut self) {
+        self.requests.detach();
         self.pending_switch.take();
         self.messages.take();
         self.sender.take();
@@ -2136,6 +2166,7 @@ impl App {
 
     /// Drop what an error window no longer uses: the connection, its forward and its notices.
     fn release_error_window_state(&mut self) {
+        self.requests.detach();
         self.pending_switch = None;
         self.messages = None;
         self.sender = None;
@@ -2184,6 +2215,8 @@ impl App {
                     error
                 }
             })?;
+        self.requests.shutdown.install(&sender.0)?;
+        self.inventory_machine = Arc::new(self.endpoint.machine());
         self.sender = Some(sender);
         self.indexed_startup = connection.indexed.then(|| connection.name.clone());
         self.args.session_name = Some(connection.name);
@@ -2800,6 +2833,7 @@ impl App {
         let had_trail = self.cursor_trail.is_active();
         let previous_cursor = self.cursor_options();
         let previous_scroll = self.scroll_settings();
+        self.inventory_env = Arc::new(reload.env.clone());
         reload.apply(
             &mut self.active_fonts,
             &mut self.cache,
@@ -2871,6 +2905,30 @@ impl App {
             return Ok(());
         }
         match message {
+            ServerToClientMsg::SessionRequest(request) => {
+                let outcome = self.requests.dispatch(
+                    request.request,
+                    &self.inventory_machine,
+                    &self.paths,
+                    &self.inventory_env,
+                    &self.wake_reader,
+                );
+                if !request.token.is_empty() && self.lost.borrow().is_none() {
+                    let sender = &self
+                        .sender
+                        .as_ref()
+                        .context("missing session reply sender")?
+                        .0;
+                    let message =
+                        ClientToServerMsg::SessionReply(yinz_types::session_destination::Reply {
+                            token: request.token,
+                            result: outcome,
+                        });
+                    if let Err(error) = session::send_reply(sender, message, self.write_timeout) {
+                        self.write_failed(error)?;
+                    }
+                }
+            },
             ServerToClientMsg::RenderFrame { frame } => self.handle_frame(&frame, Instant::now)?,
             ServerToClientMsg::Exit { exit_reason } => {
                 if self.recovery.is_some() && self.connection_geometry.received_frame {
@@ -3243,8 +3301,13 @@ impl App {
         now: Instant,
     ) -> Result<()> {
         self.recorder.frame(&first.frame)?;
+        self.requests.detach();
+        if let Some(sender) = &pending.sender {
+            self.requests.shutdown.install(&sender.0)?;
+        }
         self.connection_id = pending.id;
         self.endpoint = pending.endpoint();
+        self.inventory_machine = Arc::new(self.endpoint.machine());
         self.write_timeout = pending.write_timeout();
         self.messages = Some(pending.messages);
         self.sender = pending.sender;
@@ -4108,6 +4171,10 @@ impl App {
     fn dispatch_user_event(&mut self, id: u64, mut exit: impl FnMut()) {
         if self.stop_if_recovery_cancelled() {
             exit();
+            return;
+        }
+        if id == INVENTORY_WAKE {
+            self.requests.advance(&self.wake_reader);
             return;
         }
         if id == REMOTE_WAKE {

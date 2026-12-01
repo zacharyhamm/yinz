@@ -420,7 +420,7 @@ fn recovery_probe_sweep_starts_every_probe_before_waiting() {
     for release in releases {
         release.send(()).unwrap();
     }
-    let results = sweep.join().unwrap();
+    let results = sweep.join().unwrap().unwrap();
     assert_eq!(
         results
             .iter()
@@ -433,4 +433,44 @@ fn recovery_probe_sweep_starts_every_probe_before_waiting() {
             SessionProbe::Unresponsive
         ]
     );
+}
+
+#[test]
+fn probe_sweep_partial_start_joins_the_first_probe_on_failure_and_unwind() {
+    use std::sync::{mpsc, Mutex};
+    for unwind in [false, true] {
+        let (entered, started) = mpsc::channel();
+        let (failed, failing) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let sweep = std::thread::spawn(move || {
+            sweep_with(
+                vec![(SessionName::new("one"), ()), (SessionName::new("two"), ())],
+                |_| {
+                    entered.send(()).unwrap();
+                    gate.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(15))
+                        .unwrap();
+                    Ok(SessionProbe::Alive)
+                },
+                |index| {
+                    if index == 0 {
+                        return Ok(());
+                    }
+                    started.recv_timeout(Duration::from_secs(10)).unwrap();
+                    failed.send(()).unwrap();
+                    assert!(!unwind, "injected socket startup panic");
+                    Err(io::ErrorKind::ResourceBusy.into())
+                },
+            )
+        });
+        failing.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!sweep.is_finished());
+        release.send(()).unwrap();
+        match sweep.join() {
+            Ok(result) => assert_eq!(result.unwrap_err(), io::ErrorKind::ResourceBusy),
+            Err(_) => assert!(unwind),
+        }
+    }
 }

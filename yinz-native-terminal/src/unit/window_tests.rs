@@ -11485,3 +11485,7 @@ fn remote_recovery_retries_when_the_opener_has_yet_to_publish_at_expiry() {
         .next_retry
         .is_some());
 }
+
+#[cfg(all(unix, feature = "attachment-test-support"))]
+#[path = "session_inventory.rs"]
+mod session_inventory;

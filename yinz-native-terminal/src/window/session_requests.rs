@@ -1,0 +1,345 @@
+//! Inventory belongs to one reader incarnation. The only value shared with
+//! the UI is the bounded reply for that request. A retired coordinator never
+//! owns the IPC sender and its completion only releases scan capacity.
+use super::{ReaderWake, INVENTORY_WAKE};
+use anyhow::{Context, Result};
+use std::{
+    io::{self, Write},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, MutexGuard,
+    },
+};
+use yinz_client::session_discovery::{self, Discovery};
+use yinz_runtime::RuntimePaths;
+use yinz_types::{envs::EnvironmentVariables, session_destination::*};
+
+const LIMIT: usize = 256 * 1024;
+const TOO_LARGE: &str = "Session inventory exceeds the 256 KiB native reply limit";
+type Outcome = Result<ClientReply, String>;
+type Slot = Arc<Mutex<Arc<Outcome>>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+struct Budget(usize);
+impl Write for Budget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| io::Error::other(TOO_LARGE))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn bounded(inventory: Inventory) -> Outcome {
+    serde_json::to_writer(Budget(LIMIT), &inventory).map_err(|_| TOO_LARGE.to_owned())?;
+    Ok(ClientReply::Inventory(inventory))
+}
+
+fn loading(machine: &Destination) -> Outcome {
+    let mut entries = vec![Entry {
+        destination: Destination::Local,
+        name: None,
+        status: "loading…".into(),
+        current: false,
+        saved: false,
+    }];
+    if let Destination::Remote(alias) = machine {
+        // The alias occurs twice even before JSON escaping.
+        if alias.len() > LIMIT / 2 {
+            return Err(TOO_LARGE.into());
+        }
+        entries.push(Entry {
+            destination: machine.clone(),
+            ..entries[0].clone()
+        });
+    }
+    bounded(Inventory {
+        current_machine: machine.clone(),
+        current_server_only: false,
+        entries,
+    })
+}
+
+#[derive(Default)]
+struct Admissions {
+    sealed: bool,
+    current: Option<Arc<AtomicBool>>,
+    queries: usize,
+    interrupt: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Shutdown {
+    state: Mutex<Admissions>,
+    drained: Condvar,
+}
+
+impl Shutdown {
+    pub(super) fn install(&self, sender: &super::Sender) -> Result<()> {
+        let interrupt = lock(sender)
+            .shutdown_handle()
+            .context("clone active socket for shutdown")?;
+        let mut state = lock(&self.state);
+        anyhow::ensure!(!state.sealed, "Window is shutting down");
+        state.interrupt = Some(Box::new(interrupt));
+        Ok(())
+    }
+
+    fn generation(&self) -> Result<Arc<AtomicBool>> {
+        let mut state = lock(&self.state);
+        anyhow::ensure!(!state.sealed, "Window is shutting down");
+        let flag = Arc::new(AtomicBool::new(false));
+        state.current = Some(flag.clone());
+        Ok(flag)
+    }
+
+    fn cancel(&self) {
+        if let Some(flag) = lock(&self.state).current.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn admit(&self, cancelled: &AtomicBool) -> Result<Query<'_>> {
+        let mut state = lock(&self.state);
+        anyhow::ensure!(
+            !state.sealed && !cancelled.load(Ordering::Acquire),
+            "Inventory cancelled"
+        );
+        state.queries += 1;
+        Ok(Query(self))
+    }
+
+    pub(crate) fn drain(&self, interrupt_source: bool) {
+        let mut state = lock(&self.state);
+        state.sealed = true;
+        if let Some(flag) = state.current.take() {
+            flag.store(true, Ordering::Release);
+        }
+        if interrupt_source && let Some(interrupt) = state.interrupt.take() {
+            drop(state);
+            if let Err(error) = interrupt() {
+                log::debug!("interrupting closing native socket: {error}");
+            }
+            state = lock(&self.state);
+        }
+        drop(
+            self.drained
+                .wait_while(state, |state| state.queries != 0)
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+    }
+}
+
+struct Query<'a>(&'a Shutdown);
+impl Drop for Query<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        state.queries -= 1;
+        if state.queries == 0 {
+            self.0.drained.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+type LocalQuery =
+    Arc<dyn Fn(&RuntimePaths) -> Result<Vec<yinz_cli::session_picker::PickerRow>> + Send + Sync>;
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(in crate::window) struct Hooks {
+    pub(in crate::window) local: Option<LocalQuery>,
+    pub(in crate::window) before_host: Option<Arc<dyn Fn(usize) -> io::Result<()> + Send + Sync>>,
+}
+
+struct Scan {
+    #[cfg(test)]
+    hooks: Hooks,
+    paths: Arc<RuntimePaths>,
+    machine: Arc<Destination>,
+    env: Arc<EnvironmentVariables>,
+    cancelled: Arc<AtomicBool>,
+    snapshot: Slot,
+}
+
+impl Scan {
+    fn run(&self, shutdown: Arc<Shutdown>) -> Result<()> {
+        let paths = self.paths.clone();
+        let env = self.env.clone();
+        #[cfg(test)]
+        let local = self.hooks.local.clone();
+        let query = move |host: &str, cancelled: &AtomicBool| {
+            if host.is_empty() {
+                #[cfg(test)]
+                if let Some(local) = &local {
+                    return local(&paths);
+                }
+                return session_discovery::local_rows(&paths);
+            }
+            let _query = shutdown.admit(cancelled)?;
+            yinz_client::remote_sessions::discover(host, cancelled, &env)
+        };
+        #[cfg(test)]
+        let discovery = Discovery::inventory_with_start_hook(
+            &self.paths,
+            &self.machine,
+            self.cancelled.clone(),
+            query,
+            |index| {
+                self.hooks
+                    .before_host
+                    .as_ref()
+                    .map_or(Ok(()), |hook| hook(index))
+            },
+        );
+        #[cfg(not(test))]
+        let discovery =
+            Discovery::inventory_with(&self.paths, &self.machine, self.cancelled.clone(), query);
+        let mut discovery = discovery?;
+        loop {
+            if self.cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            let outcome = bounded(discovery.inventory((*self.machine).clone()));
+            *lock(&self.snapshot) = Arc::new(outcome);
+            if !discovery.wait_update() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Requests {
+    #[cfg(test)]
+    pub(super) hooks: Hooks,
+    pub(super) shutdown: Arc<Shutdown>,
+    current: Option<(String, Slot)>,
+    pending: Option<Scan>,
+    // Set only after the coordinator has dropped Discovery and joined its workers.
+    retired: Option<Arc<AtomicBool>>,
+}
+
+impl Requests {
+    pub(super) fn detach(&mut self) {
+        self.cancel();
+        lock(&self.shutdown.state).interrupt.take();
+    }
+
+    fn cancel(&mut self) {
+        self.shutdown.cancel();
+        self.pending = None;
+        self.current = None;
+    }
+
+    pub(super) fn advance(&mut self, wake: &ReaderWake) {
+        if self
+            .retired
+            .as_ref()
+            .is_some_and(|done| !done.load(Ordering::Acquire))
+        {
+            return;
+        }
+        self.retired = None;
+        let Some(scan) = self.pending.take() else {
+            return;
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        let shutdown = self.shutdown.clone();
+        let wake = wake.clone();
+        let snapshot = scan.snapshot.clone();
+        let started = std::thread::Builder::new()
+            .name("native-session-inventory".into())
+            .spawn(move || {
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan.run(shutdown)));
+                let error = match result {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(format!("Session discovery failed: {error:#}")),
+                    Err(_) => Some("Session discovery worker panicked".into()),
+                };
+                if let Some(error) = error {
+                    *lock(&scan.snapshot) = Arc::new(Err(error));
+                }
+                drop(scan);
+                finished.store(true, Ordering::Release);
+                wake(INVENTORY_WAKE);
+            });
+        match started {
+            Ok(_) => self.retired = Some(done),
+            Err(error) => {
+                *lock(&snapshot) = Arc::new(Err(format!("Start session discovery: {error}")))
+            },
+        }
+    }
+
+    pub(super) fn dispatch(
+        &mut self,
+        request: ClientRequest,
+        machine: &Arc<Destination>,
+        paths: &Arc<RuntimePaths>,
+        env: &Arc<EnvironmentVariables>,
+        wake: &ReaderWake,
+    ) -> Outcome {
+        match request {
+            ClientRequest::Inventory(id) => {
+                if let Some((current, slot)) = &self.current
+                    && *current == id
+                {
+                    let snapshot = lock(slot).clone();
+                    return snapshot.as_ref().clone();
+                }
+                self.cancel();
+                let cancelled = self
+                    .shutdown
+                    .generation()
+                    .map_err(|error| error.to_string())?;
+                let initial = Arc::new(loading(machine));
+                let snapshot = Arc::new(Mutex::new(initial.clone()));
+                self.current = Some((id, snapshot.clone()));
+                self.pending = Some(Scan {
+                    #[cfg(test)]
+                    hooks: self.hooks.clone(),
+                    paths: paths.clone(),
+                    machine: machine.clone(),
+                    env: env.clone(),
+                    cancelled,
+                    snapshot: snapshot.clone(),
+                });
+                self.advance(wake);
+                initial.as_ref().clone()
+            },
+            ClientRequest::CancelAll => {
+                self.cancel();
+                Ok(ClientReply::Complete)
+            },
+            ClientRequest::Switch(SwitchRequest::Cancel(id)) => {
+                if self
+                    .current
+                    .as_ref()
+                    .is_some_and(|(current, _)| *current == id)
+                {
+                    self.cancel();
+                }
+                Ok(ClientReply::Complete)
+            },
+            ClientRequest::Switch(_) => {
+                Err("Native session switch preparation is unavailable".into())
+            },
+        }
+    }
+}
+
+impl Drop for Requests {
+    fn drop(&mut self) {
+        self.shutdown.drain(false);
+    }
+}

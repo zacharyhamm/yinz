@@ -2067,3 +2067,183 @@ fn exercise_switched_clipboard(ambiguous_key: bool, blocked_output: bool) {
     assert!(child.wait().unwrap().success());
     capture.join().unwrap();
 }
+
+fn inventory_fixture() -> (tempfile::TempDir, Arc<RuntimePaths>, LocalConfig) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths =
+        Arc::new(RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(dir.path())).unwrap());
+    let mut config = LocalConfig::default();
+    config.config.env = EnvironmentVariables::from_data(
+        [
+            ("PATH".to_owned(), dir.path().display().to_string()),
+            ("FIXTURE".to_owned(), dir.path().display().to_string()),
+        ]
+        .into(),
+    );
+    yinz_test_support::write_warm_script(
+        &dir.path().join("ssh"),
+        r#"
+[ -n "$FIXTURE" ] || exit 0
+for arg do
+    if [ "$host_next" = yes ]; then host=$arg; break; fi
+    if [ "$arg" = -- ]; then host_next=yes; fi
+done
+echo "$host" >> "$FIXTURE/launched"
+exec /bin/cat "$FIXTURE/$host.json"
+"#,
+    );
+    (dir, paths, config)
+}
+
+#[test]
+fn ansi_session_inventory_polls_replaces_and_retires_scoped_ids() {
+    let (dir, paths, mut config) = inventory_fixture();
+    let args = Default::default();
+    let os = FakeClientOsApi::new();
+    let mut sessions = Sessions::new(
+        paths.clone(),
+        Some("mixed".into()),
+        "source".into(),
+        &args,
+        &mut config,
+    );
+    for host in ["empty", "unavailable", "failure"] {
+        yinz_runtime::remote_hosts::remember(paths.cache_dir(), host).unwrap();
+    }
+    for (host, statuses) in [
+        ("mixed", vec!["Denied"; 2100]),
+        ("unavailable", vec!["Unresponsive"]),
+        ("empty", vec![]),
+    ] {
+        let mut rows: Vec<_> = statuses
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| serde_json::json!([format!("unavailable-{i}"), Duration::ZERO, s]))
+            .collect();
+        if host == "mixed" {
+            rows.push(serde_json::json!(["same", Duration::ZERO, "Running"]));
+        }
+        let body = serde_json::json!({"yinz_version":"test", "contract_version":yinz_runtime::consts::CLIENT_SERVER_CONTRACT_VERSION, "bootstrap_version":yinz_runtime::consts::REMOTE_BOOTSTRAP_VERSION, "sessions":rows});
+        std::fs::write(dir.path().join(format!("{host}.json")), body.to_string()).unwrap();
+    }
+    for id in ["first", "second"] {
+        let request = ClientRequest::Inventory(id.into());
+        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        let rows = loop {
+            let ClientReply::Inventory(inventory) =
+                sessions.dispatch(request.clone(), &os).0.unwrap()
+            else {
+                panic!("expected inventory")
+            };
+            assert_eq!(
+                inventory.current_machine,
+                Destination::Remote("mixed".into())
+            );
+            if inventory.entries.iter().all(|e| e.status != "loading…") {
+                break inventory.entries;
+            }
+            assert!(Instant::now() < deadline, "{inventory:?}");
+            std::thread::yield_now();
+        };
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            assert!(!row.current && !row.saved);
+            match row.destination {
+                Destination::Remote(host) if host == "mixed" => {
+                    assert_eq!(row.name.as_deref(), Some("same"))
+                },
+                Destination::Remote(host) if host == "failure" => {
+                    assert!(row.status.contains("failed"))
+                },
+                _ => assert_eq!(row.status, "no live sessions"),
+            }
+        }
+        assert_eq!(
+            sessions
+                .dispatch(
+                    ClientRequest::Switch(SwitchRequest::Cancel("stale".into())),
+                    &os
+                )
+                .0
+                .unwrap(),
+            ClientReply::Complete
+        );
+        assert_eq!(sessions.inventory.as_ref().unwrap().0, id);
+    }
+    sessions
+        .dispatch(
+            ClientRequest::Switch(SwitchRequest::Cancel("second".into())),
+            &os,
+        )
+        .0
+        .unwrap();
+    assert!(sessions.inventory.is_none());
+    sessions
+        .dispatch(ClientRequest::Inventory("again".into()), &os)
+        .0
+        .unwrap();
+    sessions.dispatch(ClientRequest::CancelAll, &os).0.unwrap();
+    assert!(sessions.inventory.is_none());
+}
+
+#[test]
+fn ansi_prepare_rechecks_remembered_alias_at_action_time() {
+    let (dir, paths, mut config) = inventory_fixture();
+    let args = Default::default();
+    let os = FakeClientOsApi::new();
+    yinz_runtime::remote_hosts::remember(paths.cache_dir(), "removed").unwrap();
+    let mut sessions = Sessions::new(
+        paths.clone(),
+        Some("current-host".into()),
+        "source".into(),
+        &args,
+        &mut config,
+    );
+    let ClientReply::Inventory(inv) = sessions
+        .dispatch(ClientRequest::Inventory("shown".into()), &os)
+        .0
+        .unwrap()
+    else {
+        panic!("inventory")
+    };
+    assert!(inv
+        .entries
+        .iter()
+        .any(|entry| entry.destination == Destination::Remote("removed".into())));
+    sessions.cancel();
+    std::fs::write(paths.cache_dir().join("remote-hosts.json"), "[]").unwrap();
+    std::fs::write(dir.path().join("launched"), "").unwrap();
+    for host in ["removed", "never-remembered"] {
+        let err = sessions
+            .dispatch(
+                prepare_request(Destination::Remote(host.into()), "other"),
+                &os,
+            )
+            .0
+            .unwrap_err();
+        assert!(err.to_string().contains("not remembered"));
+        assert!(sessions.preparation.is_none());
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("launched")).unwrap(),
+        ""
+    );
+    assert_eq!(
+        sessions
+            .dispatch(
+                prepare_request(Destination::Remote("current-host".into()), "other"),
+                &os
+            )
+            .0
+            .unwrap(),
+        ClientReply::Pending
+    );
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    while !std::fs::read_to_string(dir.path().join("launched"))
+        .unwrap()
+        .contains("current-host")
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}

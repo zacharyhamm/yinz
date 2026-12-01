@@ -23,3 +23,6 @@ expect-test = "1.4.1"
 tempfile = { workspace = true }
 insta = "1.48"
 hegeltest = "0.29.3"
+
+[features]
+attachment-test-support = []

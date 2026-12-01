@@ -666,6 +666,11 @@ such as `./layouts/default` to select an extensionless file directly. For a
 new native session, the server checks the same selected file, swap and pane
 contents as it opens them, and reports any unusable input.
 
+In the command palette, **Switch session** lists the current server’s running
+and saved sessions. To reach a session on a different machine, open a new
+window with `yinz terminal --remote HOST -- NAME`. To open a client-local
+session from a forwarded window, run `yinz terminal -- NAME` on the client.
+
 A `SwitchSession` keybinding gets tab metadata from the primary layout when
 available. Its swap is read only when that layout
 is selected. If a selected input is reported as unusable, restore a readable
@@ -1094,6 +1099,16 @@ if it loses the connection after its first frame. A request to switch to a diffe
 session leaves the active attachment in place, even if a local session has the requested
 name. Open a new forward to reach the other session. See
 [Remote sessions](REMOTE_SESSIONS.md#native-window).
+
+On Linux and macOS a graphical window can answer internal inventory requests
+while it continues to accept input and render the active session. Discovery
+reports progress for client-local sessions and remembered SSH aliases. A
+labeled forward identifies its source by alias, and an unlabeled forward
+identifies it as the current server. The server supplies its own running and
+saved rows. Replacing or cancelling a search retires its results. A snapshot
+larger than 256 KiB returns an explicit inventory error for that poll. The
+native palette uses the current-server fallback until graphical clients also
+support preparing and committing a destination.
 
 | Forwarded AttachClient fields | Values |
 |---|---|

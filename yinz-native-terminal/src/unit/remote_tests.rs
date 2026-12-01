@@ -33,6 +33,7 @@ fn coordinated(attachment: &Attachment, signals: &[i32], grace: Option<Duration>
                 .push(Event::Wake(attachment.cancelled.load(Ordering::Acquire)))
         },
         grace,
+        std::thread::sleep,
     );
     events.into_inner().unwrap()
 }

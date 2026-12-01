@@ -525,6 +525,14 @@ pub struct IpcSenderWithContext<T: Serialize> {
 }
 
 impl<T: Serialize> IpcSenderWithContext<T> {
+    /// Interrupt active I/O without acquiring the lock held by the writer.
+    pub fn shutdown_handle(
+        &self,
+    ) -> io::Result<impl FnOnce() -> io::Result<()> + Send + 'static + use<T>> {
+        let stream = self.sender.try_clone_stream()?;
+        Ok(move || stream.shutdown())
+    }
+
     pub fn shutdown(&self) -> io::Result<()> {
         self.sender.shutdown()
     }

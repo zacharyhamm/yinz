@@ -37,7 +37,7 @@ pub type Reattach =
     Arc<dyn Fn(&str, &AtomicBool, Instant) -> anyhow::Result<PreparedRemote> + Send + Sync>;
 
 /// Starts the signal handler once the window can be woken, with the hook that wakes it.
-pub(crate) type StartSignals = Box<dyn FnOnce(Box<dyn Fn() + Send>) -> Result<()>>;
+pub(crate) type StartSignals = Box<dyn FnOnce(Box<dyn Fn() + Send>) -> Result<Subscription>>;
 
 const PREPARING: u8 = 0;
 const ATTACHED: u8 = 1;
@@ -49,6 +49,7 @@ pub(crate) const SIGNAL_GRACE: Duration = Duration::from_secs(2);
 /// The run's shared state between the main thread, the preparation worker and the signals.
 #[derive(Default)]
 pub(crate) struct Attachment {
+    pub(crate) shutdown: Arc<crate::window::session_requests::Shutdown>,
     state: AtomicU8,
     status: AtomicI32,
     /// Set on cancellation, and passed to `prepare_remote`, which stops on it.
@@ -103,6 +104,7 @@ pub(crate) fn coordinate(
     terminate: &dyn Fn(i32),
     wake: &dyn Fn(),
     grace: Option<Duration>,
+    wait: impl Fn(Duration),
 ) {
     let mut handled = false;
     for signal in signals {
@@ -122,34 +124,91 @@ pub(crate) fn coordinate(
             None => terminate(status),
             Some(grace) => {
                 wake();
-                std::thread::sleep(grace);
+                wait(grace);
                 terminate(status);
             },
         }
     }
 }
 
+pub(crate) struct Subscription {
+    shutdown: Arc<crate::window::session_requests::Shutdown>,
+    handle: signal_hook::iterator::Handle,
+    worker: Option<std::thread::JoinHandle<()>>,
+    finished: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        // Keep the signal route installed until normal return has fenced child cleanup too.
+        self.shutdown.drain(false);
+        *self.finished.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.finished.1.notify_all();
+        self.handle.close();
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            log::error!("native signal watcher panicked");
+        }
+    }
+}
+
+pub(crate) fn graphical_signals(
+    attachment: Arc<Attachment>,
+    exit: RemoteExit,
+    wake: Box<dyn Fn() + Send>,
+) -> Result<Subscription> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+    let signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT])
+        .context("subscribe to graphical terminal signals")?;
+    watch_signals(attachment, exit, wake, signals)
+}
+
 fn watch_signals(
     attachment: Arc<Attachment>,
     exit: RemoteExit,
     wake: Box<dyn Fn() + Send>,
-    grace: Option<Duration>,
     mut signals: signal_hook::iterator::Signals,
-) -> Result<()> {
-    std::thread::Builder::new()
+) -> Result<Subscription> {
+    let shutdown = attachment.shutdown.clone();
+    let handle = signals.handle();
+    let finished = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let released = finished.clone();
+    let worker = std::thread::Builder::new()
         .name("native-remote-signals".into())
         .spawn(move || {
             coordinate(
                 signals.forever(),
                 &attachment,
                 &exit.publish,
-                &|status| (exit.terminate)(status),
-                &*wake,
-                grace,
+                &|status| {
+                    if !*released.0.lock().unwrap_or_else(|e| e.into_inner()) {
+                        (exit.terminate)(status);
+                    }
+                },
+                &|| {
+                    attachment.shutdown.drain(true);
+                    wake();
+                },
+                Some(SIGNAL_GRACE),
+                |duration| {
+                    let done = released.0.lock().unwrap_or_else(|e| e.into_inner());
+                    drop(
+                        released
+                            .1
+                            .wait_timeout_while(done, duration, |done| !*done)
+                            .unwrap_or_else(|e| e.into_inner()),
+                    );
+                },
             );
         })
         .context("start native remote signal handler")?;
-    Ok(())
+    Ok(Subscription {
+        shutdown,
+        handle,
+        worker: Some(worker),
+        finished,
+    })
 }
 
 /// Attach a native window, or a headless capture, to the session `prepare` reaches on `host`.
@@ -175,7 +234,23 @@ pub fn run_remote(
         .duration_secs
         .map(|seconds| started + Duration::from_secs(seconds));
     if args.headless {
-        watch_signals(attachment.clone(), exit, Box::new(|| {}), None, signals)?;
+        // Headless runs keep the existing process-lifetime exit subscription.
+        let watched = attachment.clone();
+        let mut signals = signals;
+        std::thread::Builder::new()
+            .name("native-remote-signals".into())
+            .spawn(move || {
+                coordinate(
+                    signals.forever(),
+                    &watched,
+                    &exit.publish,
+                    &|status| (exit.terminate)(status),
+                    &|| {},
+                    None,
+                    std::thread::sleep,
+                );
+            })
+            .context("start headless remote signal handler")?;
         return headless(&args, &host, prepare, &attachment, started, limit);
     }
     crate::window::run_remote(
@@ -187,7 +262,7 @@ pub fn run_remote(
         reattach,
         attachment.clone(),
         limit,
-        Box::new(move |wake| watch_signals(attachment, exit, wake, Some(SIGNAL_GRACE), signals)),
+        Box::new(move |wake| watch_signals(attachment, exit, wake, signals)),
     )
 }
 

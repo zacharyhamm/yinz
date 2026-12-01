@@ -63,6 +63,8 @@ pub fn main(sh: &Shell, flags: flags::RemoteTest) -> anyhow::Result<()> {
         }
     }
 
+    use yinz_test_support::remote_fixture::{clean_head, Identity, Lease};
+    let lease = Lease::acquire()?;
     match (flags.build, flags.test, flags.clean) {
         (false, false, false) => Err(anyhow::anyhow!(
             "one of '--build', '--test' or '--clean' must be provided!"
@@ -75,11 +77,14 @@ pub fn main(sh: &Shell, flags: flags::RemoteTest) -> anyhow::Result<()> {
         )),
         (_, _, true) => clean(sh),
         (true, _, _) => {
+            let root = crate::project_root();
+            Identity::invalidate(&root, &lease)?;
+            let head = clean_head(&root)?;
             build(sh, flags.native)?;
             if flags.update_fixtures {
                 build_update_fixture(sh, flags.native)?;
             }
-            Ok(())
+            Identity::publish(&root, head, &lease)
         },
         (_, true, _) => test(sh, flags.args),
     }

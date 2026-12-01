@@ -204,6 +204,7 @@ fn command_output(
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to spawn the bootstrap ssh")?;
+    let mut cause = "bootstrap failure";
     let result = (|| {
         let mut stdout = SshOutputCapture::with_policy(
             child
@@ -220,17 +221,20 @@ fn command_output(
         )?;
         let deadline = Instant::now() + timeout;
         let status = loop {
-            check_cancelled(cancelled)?;
-            match child
-                .try_wait()
-                .context("failed waiting for the bootstrap ssh")?
-            {
-                Some(status) => break status,
-                None if Instant::now() < deadline => std::thread::sleep(FORWARD_POLL_INTERVAL),
-                None => {
+            if let Err(error) = check_cancelled(cancelled) {
+                cause = "cancellation";
+                return Err(error);
+            }
+            match child.try_wait() {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error).context("failed waiting for the bootstrap ssh"),
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(FORWARD_POLL_INTERVAL),
+                Ok(None) => {
+                    cause = "deadline";
                     return Err(anyhow!(
                         "timed out waiting for the bootstrap ssh after {timeout:?}"
-                    ))
+                    ));
                 },
             }
         };
@@ -246,8 +250,30 @@ fn command_output(
     })();
     if result.is_err() {
         // Includes capture setup failures: no spawned child can escape an error path.
-        let _ = child.kill();
-        let _ = child.wait();
+        let pid = child.id();
+        log::info!("bootstrap ssh pid={pid} cleanup cause={cause}");
+        child
+            .kill()
+            .context("terminate failed bootstrap ssh")
+            .non_fatal();
+        loop {
+            match child.wait() {
+                Ok(status) => {
+                    log::info!("bootstrap ssh pid={pid} reaped cause={cause} status={status}");
+                    break;
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                    return result.context(format!(
+                        "bootstrap ssh pid={pid} unexpectedly has no waitable child: {error}"
+                    ));
+                },
+                Err(error) => {
+                    log::error!("waiting for bootstrap ssh pid={pid}: {error}");
+                    std::thread::sleep(FORWARD_POLL_INTERVAL);
+                },
+            }
+        }
     }
     result
 }

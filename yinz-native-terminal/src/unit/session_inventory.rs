@@ -1,0 +1,825 @@
+//! Wire requests on an active, portable graphical attachment. A rename behind
+//! each request is an in-order receive barrier, including for one-way cancel.
+use super::super::live_forward::ForwardedWindow;
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use yinz_types::session_destination::*;
+
+struct Peer {
+    window: ForwardedWindow,
+    peer: RemotePeer,
+    socket: std::os::unix::net::UnixStream,
+    sequence: usize,
+    root: tempfile::TempDir,
+}
+
+impl Peer {
+    fn open(host: Option<&str>) -> Self {
+        use interprocess::os::unix::uds_local_socket::Stream;
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.kdl");
+        std::fs::write(&config, "terminal { system_fonts false; }\n").unwrap();
+        let (stream, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = stream.try_clone().unwrap();
+        let mut window = ForwardedWindow::start(
+            CliArgs {
+                config: Some(config),
+                ..Default::default()
+            },
+            TerminalArgs {
+                rows: Some(2),
+                cols: Some(18),
+                ..Default::default()
+            },
+            Stream::from(stream).into(),
+            host.map(str::to_owned),
+            "source".into(),
+            &Default::default(),
+        )
+        .unwrap();
+        window.app.paths = Arc::new(
+            yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+                .unwrap(),
+        );
+        // No SSH in this fixture can leave the test directory.
+        window.app.inventory_env = Arc::new(yinz_types::envs::EnvironmentVariables::from_data(
+            [("PATH".into(), root.path().display().to_string())].into(),
+        ));
+        let mut peer = RemotePeer::new(server);
+        let ClientToServerMsg::AttachClient { cli_assets, .. } = peer.recv() else {
+            panic!("missing opening")
+        };
+        assert!(!cli_assets.supports_session_requests);
+        peer.send(advertisement(Some(
+            yinz_types::render_negotiation::REVISION,
+        )));
+        window
+            .pump_until("native offer", yinz_test_support::default_timeout(), |w| {
+                matches!(w.app.handshake, session::Handshake::Offered(..))
+            })
+            .unwrap();
+        peer.select();
+        let mut fixture = Self {
+            window,
+            peer,
+            root,
+            socket,
+            sequence: 0,
+        };
+        fixture.frame(1, 'A');
+        fixture
+    }
+
+    fn frame(&mut self, seq: u64, ch: char) {
+        use yinz_types::structured_render::{FrameBuilder, WireCell};
+        let mut frame = FrameBuilder::new(18, 2, seq);
+        frame.set_full_repaint(true);
+        frame.push_row(
+            0,
+            0,
+            &[WireCell {
+                ch: ch as u32,
+                ..WireCell::BLANK
+            }],
+        );
+        self.peer.send(ServerToClientMsg::RenderFrame {
+            frame: frame.finish(),
+        });
+        self.window
+            .pump_until(
+                "new frame content",
+                yinz_test_support::default_timeout(),
+                |w| w.shows(&ch.to_string()),
+            )
+            .unwrap();
+        loop {
+            match self.peer.recv() {
+                ClientToServerMsg::RenderFrameAck { seq: ack } => {
+                    assert_eq!(ack, seq);
+                    break;
+                },
+                ClientToServerMsg::SessionReply(reply) => panic!("unsolicited reply {reply:?}"),
+                _ => {},
+            }
+        }
+    }
+
+    fn responsive(&mut self) {
+        self.window.key("k").unwrap();
+        loop {
+            match self.peer.recv() {
+                ClientToServerMsg::Key { .. } => break,
+                ClientToServerMsg::SessionReply(reply) => panic!("unsolicited reply {reply:?}"),
+                _ => {},
+            }
+        }
+        self.frame(2, 'B');
+    }
+
+    fn send(&mut self, token: &str, request: ClientRequest) {
+        self.peer.send(ServerToClientMsg::SessionRequest(Request {
+            token: token.into(),
+            request,
+        }));
+        self.sequence += 1;
+        let barrier = format!("barrier-{}", self.sequence);
+        self.peer.send(ServerToClientMsg::RenamedSession {
+            name: barrier.as_str().into(),
+        });
+        self.window
+            .pump_until(
+                "request processed",
+                yinz_test_support::default_timeout(),
+                |w| w.session_name() == Some(&barrier),
+            )
+            .unwrap();
+    }
+
+    fn request(&mut self, request: ClientRequest) -> Result<ClientReply, String> {
+        let token = format!("token-{}", self.sequence);
+        self.send(&token, request);
+        loop {
+            match self.peer.recv() {
+                ClientToServerMsg::SessionReply(reply) => {
+                    assert_eq!(reply.token, token);
+                    return reply.result;
+                },
+                ClientToServerMsg::TerminalPixelDimensions { .. }
+                | ClientToServerMsg::TerminalResize { .. } => {},
+                message => panic!("unexpected request reply {message:?}"),
+            }
+        }
+    }
+
+    fn poll(&mut self, id: &str) -> Inventory {
+        let ClientReply::Inventory(inv) =
+            self.request(ClientRequest::Inventory(id.into())).unwrap()
+        else {
+            panic!("inventory")
+        };
+        inv
+    }
+}
+
+#[test]
+fn native_session_inventory_dispatch_correlates_polls_and_controls() {
+    for (label, machine) in [
+        (None, Destination::CurrentServer),
+        (Some("-invalid"), Destination::CurrentServer),
+        (
+            Some("source-alias"),
+            Destination::Remote("source-alias".into()),
+        ),
+    ] {
+        let mut peer = Peer::open(label);
+        assert_eq!(peer.poll("id").current_machine, machine);
+        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        loop {
+            let inventory = peer.poll("id");
+            if inventory
+                .entries
+                .iter()
+                .all(|entry| entry.status != "loading…")
+            {
+                assert!(inventory
+                    .entries
+                    .iter()
+                    .any(|entry| entry.destination == Destination::Local
+                        && entry.status == "no live sessions"));
+                if matches!(machine, Destination::Remote(_)) {
+                    assert!(inventory.entries.iter().any(
+                        |entry| entry.destination == machine && entry.status.contains("failed")
+                    ));
+                }
+                break;
+            }
+            assert!(Instant::now() < deadline);
+        }
+        for operation in [
+            SwitchRequest::Status("id".into()),
+            SwitchRequest::Commit("id".into()),
+            SwitchRequest::Prepare {
+                id: "id".into(),
+                target: SwitchTarget {
+                    destination: Destination::Local,
+                    name: "other".into(),
+                    saved: false,
+                },
+            },
+        ] {
+            assert!(peer
+                .request(ClientRequest::Switch(operation))
+                .unwrap_err()
+                .contains("unavailable"));
+        }
+        for id in ["stale", "id"] {
+            assert_eq!(
+                peer.request(ClientRequest::Switch(SwitchRequest::Cancel(id.into())))
+                    .unwrap(),
+                ClientReply::Complete
+            );
+        }
+        peer.poll("id");
+        peer.send("", ClientRequest::CancelAll);
+        assert_eq!(
+            peer.request(ClientRequest::CancelAll).unwrap(),
+            ClientReply::Complete
+        );
+        peer.responsive();
+    }
+}
+
+fn held_scan(peer: &mut Peer, fail: bool) -> (Receiver<()>, mpsc::Sender<()>, Arc<AtomicUsize>) {
+    let (entered, starts) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let count = Arc::new(AtomicUsize::new(0));
+    let scans = count.clone();
+    peer.window.app.requests.hooks.local = Some(Arc::new(move |_| {
+        if scans.fetch_add(1, Ordering::SeqCst) == 0 {
+            entered.send(()).unwrap();
+            gate.lock()
+                .unwrap()
+                .recv_timeout(yinz_test_support::default_timeout())
+                .unwrap();
+            anyhow::ensure!(!fail, "retired query failed");
+        }
+        Ok(vec![])
+    }));
+    (starts, release, count)
+}
+
+#[test]
+fn native_session_inventory_replacement_coalesces_until_the_held_worker_retires() {
+    for fail in [false, true] {
+        let mut peer = Peer::open(None);
+        let (starts, release, scans) = held_scan(&mut peer, fail);
+        peer.poll("reused");
+        starts
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        for id in 0..20 {
+            peer.poll(&id.to_string());
+        }
+        peer.request(ClientRequest::Switch(SwitchRequest::Cancel("19".into())))
+            .unwrap();
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+        peer.poll("reused");
+        peer.responsive();
+        release.send(()).unwrap();
+        peer.window
+            .pump_until(
+                "retirement wake starts newest scan",
+                yinz_test_support::default_timeout(),
+                |_| scans.load(Ordering::SeqCst) == 2,
+            )
+            .unwrap();
+        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        while peer.poll("reused").entries[0].status != "no live sessions" {
+            assert!(Instant::now() < deadline);
+        }
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
+fn native_session_inventory_partial_start_keeps_capacity_until_host_and_socket_workers_join() {
+    for socket in [false, true] {
+        let mut peer = Peer::open(Some("fixture"));
+        let (release, gate) = mpsc::channel();
+        let gate = Arc::new(Mutex::new(gate));
+        let (failing, failure) = mpsc::channel();
+        let starts = Arc::new(AtomicUsize::new(0));
+        let scans = starts.clone();
+        let (entered, first) = mpsc::channel();
+        let first = Mutex::new(first);
+        let host_failure = failing.clone();
+        if !socket {
+            peer.window.app.requests.hooks.before_host = Some(Arc::new(move |index| {
+                if index == 1 {
+                    first
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(yinz_test_support::default_timeout())
+                        .unwrap();
+                    host_failure.send(()).unwrap();
+                    return Err(std::io::Error::other("injected host startup failure"));
+                }
+                Ok(())
+            }));
+        }
+        peer.window.app.requests.hooks.local = Some(Arc::new(move |_| {
+            scans.fetch_add(1, Ordering::SeqCst);
+            if socket {
+                let (arrived, ready) = mpsc::channel();
+                yinz_session::sessions::probe_sweep_for_test(
+                    |_| {
+                        arrived.send(()).unwrap();
+                        gate.lock()
+                            .unwrap()
+                            .recv_timeout(yinz_test_support::default_timeout())
+                            .unwrap();
+                        Ok(yinz_ipc::probe::SessionProbe::Absent)
+                    },
+                    |index| {
+                        if index == 1 {
+                            ready
+                                .recv_timeout(yinz_test_support::default_timeout())
+                                .unwrap();
+                            failing.send(()).unwrap();
+                            return Err(std::io::Error::other("injected socket startup failure"));
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(std::io::Error::from)?;
+            } else {
+                entered.send(()).unwrap();
+                gate.lock()
+                    .unwrap()
+                    .recv_timeout(yinz_test_support::default_timeout())
+                    .unwrap();
+            }
+            Ok(vec![])
+        }));
+        peer.poll("same");
+        failure
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        for id in 0..12 {
+            peer.poll(&id.to_string());
+        }
+        peer.request(ClientRequest::CancelAll).unwrap();
+        peer.window.app.requests.hooks = Default::default();
+        let new = starts.clone();
+        peer.window.app.requests.hooks.local = Some(Arc::new(move |_| {
+            new.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![])
+        }));
+        peer.poll("same");
+        peer.responsive();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        release.send(()).unwrap();
+        peer.window
+            .pump_until(
+                "next coordinator starts",
+                yinz_test_support::default_timeout(),
+                |_| starts.load(Ordering::SeqCst) == 2,
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn native_session_inventory_reply_policy_refuses_large_snapshots_and_restores_normal_writes() {
+    for timeout in [None, Some(yinz_client::remote_recovery::WRITE_TIMEOUT)] {
+        let mut peer = Peer::open(None);
+        peer.window.app.write_timeout = timeout;
+        peer.socket.set_write_timeout(timeout).unwrap();
+        let host = "a".repeat(256 * 1024);
+        peer.window.app.inventory_machine = Arc::new(Destination::Remote(host));
+        for _ in 0..2 {
+            let error = peer
+                .request(ClientRequest::Inventory("loading".into()))
+                .unwrap_err();
+            assert!(error.contains("256 KiB"), "{error}");
+            assert_eq!(peer.socket.write_timeout().unwrap(), timeout);
+        }
+        peer.window.app.inventory_machine = Arc::new(Destination::Local);
+        peer.window.app.requests.hooks.local = Some(Arc::new(|_| {
+            use yinz_cli::session_picker::{Destination as Pick, PickerRow};
+            Ok(vec![PickerRow {
+                label: "long".into(),
+                destination: Some(Pick::Local("\\".repeat(160 * 1024).into())),
+                status: None,
+                current: false,
+                age: Duration::ZERO,
+                listing: yinz_cli::sessions::SessionListing::Running,
+            }])
+        }));
+        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        while peer
+            .request(ClientRequest::Inventory("result".into()))
+            .is_ok()
+        {
+            assert!(Instant::now() < deadline);
+        }
+        assert!(peer
+            .request(ClientRequest::Inventory("result".into()))
+            .unwrap_err()
+            .contains("256 KiB"));
+        assert_eq!(peer.socket.write_timeout().unwrap(), timeout);
+        peer.request(ClientRequest::CancelAll).unwrap();
+        assert_eq!(peer.socket.write_timeout().unwrap(), timeout);
+        peer.responsive();
+    }
+}
+
+#[test]
+fn native_session_inventory_reply_policy_stalled_source_expires() {
+    let mut app = switch_app(Default::default());
+    let (sender, _unread) = stalled_sender();
+    app.sender = Some(sender);
+    app.write_timeout = Some(Duration::from_millis(100));
+    let start = Instant::now();
+    let error = app
+        .handle_message(
+            ServerToClientMsg::SessionRequest(Request {
+                token: "stalled".into(),
+                request: ClientRequest::CancelAll,
+            }),
+            || {},
+        )
+        .unwrap_err();
+    assert!(connection_lost(&error), "{error:#}");
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn native_session_inventory_shutdown_drains_the_child_with_local_scan_still_held() {
+    use nix::{
+        errno::Errno,
+        sys::wait::{waitpid, WaitPidFlag},
+        unistd::Pid,
+    };
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    for signal in [true, false] {
+        let mut peer = Peer::open(Some("fixture"));
+        let (started, release, _) = held_scan(&mut peer, false);
+        let pidfile = peer.root.path().join("pid");
+        yinz_test_support::write_warm_script(
+            &peer.root.path().join("ssh"),
+            &format!("echo $$ > '{}'\nexec /bin/sleep 120", pidfile.display()),
+        );
+        peer.poll("held");
+        started
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                break Pid::from_raw(pid);
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        let shutdown = peer.window.app.requests.shutdown.clone();
+        if signal {
+            shutdown.drain(true);
+        } else {
+            drop(peer);
+        }
+        assert_eq!(waitpid(pid, Some(WaitPidFlag::WNOHANG)), Err(Errno::ECHILD));
+        release.send(()).unwrap();
+    }
+}
+
+#[test]
+fn native_session_inventory_dispatch_uses_the_last_successful_environment_reload() {
+    let mut peer = Peer::open(Some("mixed"));
+    let cache = peer.window.app.paths.cache_dir();
+    for alias in ["unavailable", "empty", "failed"] {
+        yinz_runtime::remote_hosts::remember(cache, alias).unwrap();
+    }
+    let directory = peer.root.path().to_owned();
+    let root = directory.as_path();
+    yinz_test_support::write_warm_script(
+        &root.join("ssh"),
+        r#"
+for arg do
+    if [ "$next" = host ]; then host=$arg; break; fi
+    if [ "$arg" = -- ]; then next=host; fi
+done
+exec /bin/cat "$INPUT/$host"
+"#,
+    );
+    let config = root.join("config.kdl");
+    let write_response = |directory: &std::path::Path, host, sessions| {
+        let body = serde_json::json!({ "yinz_version":"test", "contract_version":yinz_runtime::consts::CLIENT_SERVER_CONTRACT_VERSION,
+            "bootstrap_version":yinz_runtime::consts::REMOTE_BOOTSTRAP_VERSION,"sessions":sessions });
+        std::fs::write(directory.join(host), body.to_string()).unwrap();
+    };
+    for (step, name) in [("first", "one"), ("broken", "one"), ("second", "two")] {
+        if step == "broken" {
+            std::fs::write(&config, "env { broken").unwrap();
+        } else {
+            let input = root.join(step);
+            std::fs::create_dir(&input).unwrap();
+            write_response(&input, "empty", vec![]);
+            let mut denied = vec![serde_json::json!(["hidden", Duration::ZERO, "Denied"]); 2100];
+            write_response(&input, "unavailable", denied.clone());
+            denied.push(serde_json::json!([name, Duration::ZERO, "Running"]));
+            write_response(&input, "mixed", denied);
+            std::fs::write(
+                &config,
+                format!(
+                    "terminal {{ system_fonts false; }}\nenv {{\n PATH {:?}\n INPUT {:?}\n}}\n",
+                    root, input
+                ),
+            )
+            .unwrap();
+        }
+        peer.peer.send(ServerToClientMsg::ConfigFileUpdated);
+        let end = Instant::now() + yinz_test_support::default_timeout();
+        loop {
+            let inv = peer.poll(step);
+            if inv.entries.iter().any(|e| {
+                e.destination == Destination::Remote("mixed".into())
+                    && e.name.as_deref() == Some(name)
+            }) && inv.entries.iter().all(|e| e.status != "loading…")
+            {
+                for host in ["empty", "unavailable"] {
+                    assert!(inv
+                        .entries
+                        .iter()
+                        .any(|e| e.destination == Destination::Remote(host.into())
+                            && e.status == "no live sessions"));
+                }
+                assert!(inv
+                    .entries
+                    .iter()
+                    .any(|e| e.destination == Destination::Remote("failed".into())
+                        && e.status.contains("failed")));
+                assert_eq!(inv.entries.len(), 5);
+                break;
+            }
+            assert!(Instant::now() < end, "{inv:?}");
+        }
+    }
+}
+
+#[test]
+fn native_session_inventory_replacement_survives_promotion_with_the_same_discovery_id() {
+    for fail in [false, true] {
+        let mut peer = Peer::open(None);
+        let (entered, release, starts) = held_scan(&mut peer, fail);
+        peer.poll("same-id");
+        entered
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        let now = Instant::now();
+        let (sender, mut destination) = switch_peer();
+        let events = stage_test_switch(
+            &mut peer.window.app,
+            7,
+            now,
+            Ok(("destination".into(), sender)),
+        );
+        peer.window.app.receive_switch(7, now).unwrap();
+        events.send(Ok(destination_frame())).unwrap();
+        peer.window.app.receive_switch(7, now).unwrap();
+        assert_eq!(peer.window.app.connection_id, 7);
+        let request = |token: &str| {
+            ServerToClientMsg::SessionRequest(Request {
+                token: token.into(),
+                request: ClientRequest::Inventory("same-id".into()),
+            })
+        };
+        events.send(Ok(request("new"))).unwrap();
+        peer.window
+            .app
+            .dispatch_user_event(7, || panic!("unexpected exit"));
+        loop {
+            if let ClientToServerMsg::SessionReply(reply) =
+                destination.recv_client_msg().msg().unwrap().0
+            {
+                assert_eq!(reply.token, "new");
+                let ClientReply::Inventory(inv) = reply.result.unwrap() else {
+                    panic!("inventory")
+                };
+                assert_eq!(inv.current_machine, Destination::Local);
+                assert!(inv.entries.iter().all(|e| e.status == "loading…"));
+                break;
+            }
+        }
+        loop {
+            match peer.peer.recv() {
+                ClientToServerMsg::ClientExited => break,
+                ClientToServerMsg::SessionReply(reply) => panic!("reply on old sender: {reply:?}"),
+                _ => {},
+            }
+        }
+        release.send(()).unwrap();
+        peer.window
+            .pump_until(
+                "promoted inventory starts",
+                yinz_test_support::default_timeout(),
+                |_| starts.load(Ordering::SeqCst) == 2,
+            )
+            .unwrap();
+        peer.window
+            .app
+            .dispatch_user_event(0, || panic!("stale reader ended new session"));
+    }
+}
+
+#[test]
+fn native_session_inventory_reply_policy_exact_payload_boundary() {
+    use yinz_cli::session_picker::{Destination as Pick, PickerRow};
+    let mut peer = Peer::open(None);
+    // Measure the real wire shape with an empty name. ASCII adds one byte per
+    // character, including at the exact final byte of the native budget.
+    let template = Inventory {
+        current_machine: Destination::CurrentServer,
+        current_server_only: false,
+        entries: vec![Entry {
+            destination: Destination::Local,
+            name: Some(String::new()),
+            status: "Running".into(),
+            current: false,
+            saved: false,
+        }],
+    };
+    let base = serde_json::to_vec(&template).unwrap().len();
+    for size in [256 * 1024, 256 * 1024 + 1] {
+        let name = "x".repeat(size - base);
+        peer.window.app.requests.hooks.local = Some(Arc::new(move |_| {
+            Ok(vec![PickerRow {
+                label: "boundary".into(),
+                destination: Some(Pick::Local(name.clone().into())),
+                status: None,
+                current: false,
+                age: Duration::ZERO,
+                listing: yinz_cli::sessions::SessionListing::Running,
+            }])
+        }));
+        // Read the reply concurrently. A boundary-sized valid frame can exceed
+        // a socketpair's send buffer, just as it can on a live attachment.
+        let token = size.to_string();
+        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        loop {
+            peer.peer.send(ServerToClientMsg::SessionRequest(Request {
+                token: token.clone(),
+                request: ClientRequest::Inventory(token.clone()),
+            }));
+            let seq = peer.sequence;
+            peer.sequence += 1;
+            let barrier = format!("barrier-{seq}");
+            peer.peer.send(ServerToClientMsg::RenamedSession {
+                name: barrier.as_str().into(),
+            });
+            let reply = std::thread::scope(|scope| {
+                let remote = &mut peer.peer;
+                let receive = scope.spawn(|| loop {
+                    if let ClientToServerMsg::SessionReply(reply) = remote.recv() {
+                        break reply;
+                    }
+                });
+                peer.window
+                    .pump_until(
+                        "boundary reply",
+                        yinz_test_support::default_timeout(),
+                        |w| w.session_name() == Some(&barrier),
+                    )
+                    .unwrap();
+                receive.join().unwrap()
+            });
+            assert_eq!(reply.token, token);
+            match reply.result {
+                Ok(ClientReply::Inventory(inv)) if inv.entries[0].status == "loading…" => {
+                    assert!(Instant::now() < deadline)
+                },
+                Ok(ClientReply::Inventory(inv)) => {
+                    assert_eq!(size, 256 * 1024);
+                    assert_eq!(serde_json::to_vec(&inv).unwrap().len(), size);
+                    break;
+                },
+                Err(error) => {
+                    assert_eq!(size, 256 * 1024 + 1);
+                    assert!(error.contains("256 KiB"));
+                    break;
+                },
+                other => panic!("unexpected reply: {other:?}"),
+            }
+        }
+    }
+    peer.responsive();
+}
+
+/// Exercise the signal grace fallback in an isolated process. The App never
+/// pumps the posted wake. Only the termination callback can pass this test.
+#[test]
+fn native_session_inventory_shutdown_signal_grace_observes_reap_before_process_exit() {
+    use nix::{
+        sys::{
+            signal::{kill, Signal},
+            wait::{waitpid, WaitPidFlag},
+        },
+        unistd::Pid,
+    };
+    use std::sync::OnceLock;
+    static CHILD: OnceLock<(Pid, std::path::PathBuf)> = OnceLock::new();
+    fn terminate(status: i32) -> ! {
+        let (pid, path) = CHILD.get().unwrap();
+        let log = std::fs::read_to_string(path).unwrap();
+        let pid = *pid;
+        let cancelled = format!("bootstrap ssh pid={pid} cleanup cause=cancellation");
+        let waited = format!("bootstrap ssh pid={pid} reaped cause=cancellation");
+        // Use an unsuccessful process exit for a failed observer. The parent
+        // requires successful exit from this exact callback.
+        let ok = status == 143
+            && waitpid(pid, Some(WaitPidFlag::WNOHANG)) == Err(nix::errno::Errno::ECHILD)
+            && log
+                .split_once(&cancelled)
+                .is_some_and(|(_, after)| after.contains(&waited));
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    let mut peer = Peer::open(Some("fixture"));
+    let attachment = Arc::new(crate::remote::Attachment::default());
+    assert!(attachment.attach());
+    peer.window.app.requests.shutdown = attachment.shutdown.clone();
+    let _signals = crate::remote::graphical_signals(
+        attachment,
+        crate::remote::RemoteExit {
+            publish: |_| {},
+            terminate,
+        },
+        Box::new(|| {}),
+    )
+    .unwrap();
+    yinz_runtime::logging::configure_logger(&peer.window.app.paths);
+    let (started, _release, _) = held_scan(&mut peer, false);
+    let pidfile = peer.root.path().join("pid");
+    yinz_test_support::write_warm_script(
+        &peer.root.path().join("ssh"),
+        &format!("echo $$ > '{}'\nexec /bin/sleep 120", pidfile.display()),
+    );
+    peer.poll("held");
+    started
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap();
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    let pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&pidfile)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            break Pid::from_raw(pid);
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    };
+    CHILD
+        .set((pid, peer.window.app.paths.log_file().to_path_buf()))
+        .unwrap();
+    kill(Pid::this(), Signal::SIGTERM).unwrap();
+    let (_hold, never) = mpsc::channel::<()>();
+    let _ = never.recv_timeout(Duration::from_secs(12));
+    panic!("the signal watcher failed to terminate independently of the graphical loop");
+}
+
+#[test]
+fn native_session_inventory_partial_start_reports_a_live_failure_after_join() {
+    for unwind in [false, true] {
+        let mut peer = Peer::open(Some("fixture"));
+        let (started, release, _) = held_scan(&mut peer, false);
+        let started = Mutex::new(started);
+        let (failed, at_failure) = mpsc::channel();
+        peer.window.app.requests.hooks.before_host = Some(Arc::new(move |index| {
+            if index == 1 {
+                started
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(yinz_test_support::default_timeout())
+                    .unwrap();
+                failed.send(()).unwrap();
+                assert!(!unwind, "injected partial startup unwind");
+                return Err(std::io::Error::other("injected host startup error"));
+            }
+            Ok(())
+        }));
+        peer.poll("failed");
+        at_failure
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        assert!(peer
+            .poll("failed")
+            .entries
+            .iter()
+            .all(|entry| entry.status == "loading…"));
+        release.send(()).unwrap();
+        let end = Instant::now() + yinz_test_support::default_timeout();
+        loop {
+            if let Err(message) = peer.request(ClientRequest::Inventory("failed".into())) {
+                assert!(
+                    message.contains(if unwind {
+                        "panicked"
+                    } else {
+                        "injected host startup error"
+                    }),
+                    "{message}"
+                );
+                break;
+            }
+            assert!(Instant::now() < end);
+        }
+    }
+}

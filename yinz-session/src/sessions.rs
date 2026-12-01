@@ -25,20 +25,20 @@ use {yinz_runtime::errors::prelude::Context, yinz_runtime::errors::prelude::Logg
 /// costs one timeout instead of N.
 ///
 /// Order is not preserved; both callers below impose their own.
-fn probe_sockets<T: Send + 'static>(
+fn probe_sockets<T: Send>(
     paths: &RuntimePaths,
     candidates: Vec<(SessionName, T)>,
-) -> Vec<(SessionName, T)> {
+) -> Result<Vec<(SessionName, T)>, io::ErrorKind> {
     // Only a server that answers is listed. An unresponsive one is not offered
     // for attaching — attaching to it would hang — but it is not forgotten
     // either: `session_status` still reports it, so nothing creates a new
     // session over its socket, and `probe_sockets_with_status` below still
     // shows it to a person running `yinz ls`.
-    probe_sockets_with_status(paths, candidates)
+    Ok(probe_sockets_with_status(paths, candidates)?
         .into_iter()
         .filter(|(_, _, status)| matches!(status, SessionProbe::Alive))
         .map(|(name, extra, _)| (name, extra))
-        .collect()
+        .collect())
 }
 
 /// The same sweep, keeping what each probe found instead of discarding it.
@@ -47,35 +47,69 @@ fn probe_sockets<T: Send + 'static>(
 /// wedged session, and killing must still attempt it. Other callers are choosing
 /// a session to attach to or a name to create, where "answered" is the only
 /// useful answer.
-fn probe_sockets_with_status<T: Send + 'static>(
+fn probe_sockets_with_status<T: Send>(
     paths: &RuntimePaths,
     candidates: Vec<(SessionName, T)>,
-) -> Vec<(SessionName, T, SessionProbe)> {
-    let paths = paths.clone();
-    probe_sockets_with(candidates, move |name| session_status(&paths, name))
+) -> Result<Vec<(SessionName, T, SessionProbe)>, io::ErrorKind> {
+    probe_sockets_with(candidates, |name| session_status(paths, name))
 }
 
-fn probe_sockets_with<T: Send + 'static>(
+fn probe_sockets_with<T: Send>(
     candidates: Vec<(SessionName, T)>,
-    probe: impl Fn(&SessionName) -> Result<SessionProbe, io::ErrorKind> + Send + Sync + 'static,
-) -> Vec<(SessionName, T, SessionProbe)> {
-    let probe = std::sync::Arc::new(probe);
-    let probes: Vec<_> = candidates
-        .into_iter()
-        .map(|(name, extra)| {
-            let probe = probe.clone();
-            std::thread::spawn(move || {
-                let status = probe(&name).unwrap_or(SessionProbe::Unresponsive);
-                (name, extra, status)
-            })
-        })
-        .collect();
-    probes
-        .into_iter()
-        // A panicking probe is treated as a session that did not answer, which
-        // is the same conclusion by a worse route: never let it poison the rest.
-        .filter_map(|probe| probe.join().ok())
-        .collect()
+    probe: impl Fn(&SessionName) -> Result<SessionProbe, io::ErrorKind> + Sync,
+) -> Result<Vec<(SessionName, T, SessionProbe)>, io::ErrorKind> {
+    sweep_with(candidates, probe, |_| Ok(()))
+}
+
+/// Exercise partial startup of the real scoped socket sweep with controlled I/O.
+#[cfg(feature = "attachment-test-support")]
+pub fn probe_sweep_for_test(
+    probe: impl Fn(&SessionName) -> Result<SessionProbe, io::ErrorKind> + Sync,
+    before_spawn: impl Fn(usize) -> io::Result<()>,
+) -> Result<(), io::ErrorKind> {
+    sweep_with(
+        vec![
+            (SessionName::new("first"), ()),
+            (SessionName::new("second"), ()),
+        ],
+        probe,
+        before_spawn,
+    )
+    .map(|_| ())
+}
+
+fn sweep_with<T: Send>(
+    candidates: Vec<(SessionName, T)>,
+    probe: impl Fn(&SessionName) -> Result<SessionProbe, io::ErrorKind> + Sync,
+    before_spawn: impl Fn(usize) -> io::Result<()>,
+) -> Result<Vec<(SessionName, T, SessionProbe)>, io::ErrorKind> {
+    std::thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(candidates.len());
+        let mut started = Ok(());
+        let probe = &probe;
+        for (name, extra) in candidates {
+            let worker = before_spawn(workers.len()).and_then(|()| {
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let status = probe(&name).unwrap_or(SessionProbe::Unresponsive);
+                    (name, extra, status)
+                })
+            });
+            match worker {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    started = Err(error.kind());
+                    break;
+                },
+            }
+        }
+        // Preserve caller order and omit panicked probes. A partial sweep cannot
+        // establish absence, even when every worker that did start succeeded.
+        let rows = workers
+            .into_iter()
+            .filter_map(|worker| worker.join().ok())
+            .collect();
+        started.map(|()| rows)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -130,7 +164,7 @@ fn session_socket_candidates_in(
 }
 
 pub fn get_sessions(paths: &RuntimePaths) -> Result<Vec<(SessionName, Duration)>, io::ErrorKind> {
-    Ok(probe_sockets(paths, session_socket_candidates(paths)?)
+    Ok(probe_sockets(paths, session_socket_candidates(paths)?)?
         .into_iter()
         .map(|(name, times)| (name, times.age))
         .collect())
@@ -147,7 +181,7 @@ pub fn get_sessions_with_status(
     paths: &RuntimePaths,
 ) -> Result<Vec<(SessionName, Duration, SessionProbe)>, io::ErrorKind> {
     Ok(
-        probe_sockets_with_status(paths, session_socket_candidates(paths)?)
+        probe_sockets_with_status(paths, session_socket_candidates(paths)?)?
             .into_iter()
             .map(|(name, times, status)| (name, times.age, status))
             .collect(),
@@ -252,7 +286,7 @@ pub fn get_sessions_with_status_in_index_order(
     Ok(session_index_order(probe_sockets_with_status(
         paths,
         session_socket_candidates(paths)?,
-    )))
+    )?))
 }
 
 fn session_index_order(
@@ -858,7 +892,10 @@ pub fn recovery_candidates(
     paths: &RuntimePaths,
 ) -> anyhow::Result<Vec<yinz_runtime::session_recovery::Candidate>> {
     let mut candidates = Vec::new();
-    for (name, age, status) in probe_sockets_with_status(paths, get_resurrectable_sessions(paths)) {
+    for (name, age, status) in probe_sockets_with_status(paths, get_resurrectable_sessions(paths))
+        .map_err(io::Error::from)
+        .context("probe recovery candidates")?
+    {
         if status != SessionProbe::Absent {
             continue;
         }

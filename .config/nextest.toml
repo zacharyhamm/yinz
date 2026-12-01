@@ -85,3 +85,9 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 [[profile.default.overrides]]
 filter = 'test(web_startup_unpublished_deadline_recovers)'
 slow-timeout = { period = "60s", terminate-after = 3 }
+
+# Inventory SSH cases supervise their graphical process group and reserve the
+# final 45 seconds of a five-minute deadline for cleanup and fixture identity.
+[[profile.unit.overrides]]
+filter = 'binary(yinz) & test(/^tests::native_terminal_remote_ssh::inventory_ssh::/)'
+slow-timeout = { period = "60s", terminate-after = 6 }

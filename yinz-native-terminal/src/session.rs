@@ -60,6 +60,24 @@ pub fn send(sender: &Sender, message: ClientToServerMsg, deadline: Option<Instan
     .map_err(mark_send_failure)
 }
 
+/// Restore the attachment's ordinary write policy before releasing the lock.
+pub(super) fn send_reply(
+    sender: &Sender,
+    message: ClientToServerMsg,
+    timeout: Option<Duration>,
+) -> Result<()> {
+    let mut sender = sender
+        .lock()
+        .map_err(|_| anyhow!("native IPC sender lock poisoned"))?;
+    let deadline = write_deadline(Instant::now() + Duration::from_secs(1), timeout);
+    let result = sender.send_client_msg_until(message, deadline);
+    sender
+        .set_send_timeout(timeout)
+        .context("restore attachment write policy")
+        .map_err(mark_send_failure)?;
+    result.map_err(mark_send_failure)
+}
+
 /// A send that failed because the connection is gone; displays as the unmarked send context.
 #[derive(Debug)]
 pub struct SendFailed;
@@ -237,6 +255,17 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
+    pub(crate) fn machine(&self) -> yinz_types::session_destination::Destination {
+        use yinz_types::session_destination::Destination;
+        match self {
+            Self::Local => Destination::Local,
+            Self::Forwarded(host) => host
+                .as_deref()
+                .and_then(yinz_client::session_discovery::source_alias)
+                .unwrap_or(Destination::CurrentServer),
+        }
+    }
+
     pub fn attachment_end(&self, name: &str, reason: &ExitReason) -> String {
         match reason {
             ExitReason::Normal => "Attachment ended".into(),

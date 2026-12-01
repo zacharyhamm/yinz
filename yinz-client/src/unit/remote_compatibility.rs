@@ -52,6 +52,7 @@ fn legacy_peer(mode: &str) -> (tempfile::TempDir, EnvironmentVariables) {
 [ -n "$YINZ_COMPAT_LOG" ] || exit 0
 printf '%s\n' "$*" >> "$YINZ_COMPAT_LOG"
 if [ "$1" = '--version' ]; then
+    if [ "$YINZ_COMPAT_MODE" = "held-version" ]; then exec /bin/sleep 120; fi
     echo 'yinz legacy-fixture'
     exit 0
 fi
@@ -142,4 +143,24 @@ fn cancelled_negotiation_does_not_start_ssh() {
     let (directory, env) = legacy_peer("legacy");
     assert!(negotiate_legacy_version("fixture-host", &env, &AtomicBool::new(true)).is_err());
     assert!(!directory.path().join("calls").exists());
+}
+
+#[test]
+fn cancelled_negotiation_does_not_start_ssh_retry_after_mismatch() {
+    let (directory, env) = legacy_peer("held-version");
+    let flag = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let result = scope.spawn(|| negotiate_legacy_version("fixture-host", &env, &flag));
+        let calls = directory.path().join("calls");
+        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        while !std::fs::read_to_string(&calls)
+            .is_ok_and(|log| log.lines().any(|line| line == "--version"))
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        assert!(format!("{:#}", result.join().unwrap().unwrap_err()).contains("Interrupted"));
+        assert_eq!(std::fs::read_to_string(calls).unwrap().lines().count(), 2);
+    });
 }

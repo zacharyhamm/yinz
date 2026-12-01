@@ -310,3 +310,6 @@ mod tests;
 #[cfg(test)]
 #[path = "unit/default_timeout.rs"]
 mod default_timeout_tests;
+
+#[cfg(any(feature = "remote-fixture", test))]
+pub mod remote_fixture;

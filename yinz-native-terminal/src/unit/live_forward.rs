@@ -12,7 +12,7 @@ use winit::event::DeviceId;
 
 /// A window App attached through a forwarded stream, pumped on the caller's thread.
 pub struct ForwardedWindow {
-    app: App,
+    pub(super) app: App,
     wakes: Receiver<u64>,
     /// The inner surface size, in physical pixels, that measurement reports.
     surface: PhysicalSize<u32>,
@@ -167,6 +167,9 @@ impl ForwardedWindow {
                     self.app.remote_wake(|| exited = true);
                     self.exited |= exited;
                 },
+                Ok(INVENTORY_WAKE) => self
+                    .app
+                    .dispatch_user_event(INVENTORY_WAKE, || self.exited = true),
                 Ok(id) if id == self.app.connection_id => self.receive()?,
                 // A staged recovery attempt; wakes with retired ids change nothing.
                 Ok(id) => self.app.receive_switch(id, Instant::now())?,

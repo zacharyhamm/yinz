@@ -398,3 +398,50 @@ fn forward_readiness_preserves_an_exited_childs_diagnostic_at_the_deadline() {
         assert!(!path.exists());
     }
 }
+
+#[test]
+fn inventory_bootstrap_cancellation_reaps_child_and_distinguishes_expiry() {
+    for cancel in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let executable = dir.path().join("pending-ssh");
+        yinz_test_support::write_warm_script(&executable, "echo $$ > \"$1\"\nexec /bin/sleep 120");
+        let flag = AtomicBool::new(false);
+        let budget = if cancel {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(2)
+        };
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                bootstrap_output(Command::new(executable).arg(&pidfile), budget, Some(&flag))
+            });
+            let deadline = Instant::now() + yinz_test_support::default_timeout();
+            let pid = loop {
+                if let Some(pid) = std::fs::read_to_string(&pidfile)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                {
+                    break pid;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            };
+            if cancel {
+                flag.store(true, Ordering::Release);
+            }
+            let error = worker.join().unwrap().unwrap_err().to_string();
+            assert!(
+                error.contains(if cancel { "Interrupted" } else { "timed out" }),
+                "{error}"
+            );
+            assert_eq!(
+                nix::sys::wait::waitpid(
+                    nix::unistd::Pid::from_raw(pid),
+                    Some(nix::sys::wait::WaitPidFlag::WNOHANG)
+                ),
+                Err(nix::errno::Errno::ECHILD)
+            );
+        });
+    }
+}

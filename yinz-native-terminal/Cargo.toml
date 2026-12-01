@@ -58,4 +58,4 @@ yinz-client = { path = "../yinz-client", features = ["attachment-test-support"] 
 yinz-test-support = { path = "../yinz-test-support" }
 
 [features]
-attachment-test-support = []
+attachment-test-support = ["yinz-session/attachment-test-support"]

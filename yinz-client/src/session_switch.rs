@@ -279,18 +279,7 @@ impl<'a> Sessions<'a> {
     }
 
     fn hosts(&self) -> Vec<String> {
-        let mut hosts =
-            yinz_runtime::remote_hosts::load(self.paths.cache_dir()).unwrap_or_else(|error| {
-                log::warn!("read remembered SSH hosts: {error:#}");
-                Vec::new()
-            });
-        if let Destination::Remote(host) = &self.machine {
-            hosts.push(host.clone());
-        }
-        hosts.retain(|host| yinz_process::ssh::validate_ssh_host(host).is_ok());
-        hosts.sort();
-        hosts.dedup();
-        hosts
+        crate::session_discovery::remembered_hosts(&self.paths, &self.machine)
     }
 
     fn inventory(&mut self, id: String) -> Result<ClientReply> {
@@ -300,78 +289,30 @@ impl<'a> Sessions<'a> {
             .is_none_or(|(current, _)| *current != id)
         {
             self.inventory = None;
-            let mut hosts = self.hosts();
-            hosts.insert(0, String::new());
             let env = self.local_config.config.env.clone();
             let paths = self.paths.clone();
-            self.inventory = Some((
-                id,
-                Discovery::start_with(hosts, move |host, cancelled| {
-                    if !host.is_empty() {
-                        return remote_sessions::discover(host, cancelled, &env);
+            let discovery = Discovery::inventory_with(
+                &self.paths,
+                &self.machine,
+                Default::default(),
+                move |host, cancelled| {
+                    if host.is_empty() {
+                        crate::session_discovery::local_rows(&paths)
+                    } else {
+                        remote_sessions::discover(host, cancelled, &env)
                     }
-                    yinz_cli::sessions::collect_sessions(&paths, false)
-                        .map_err(std::io::Error::from)
-                        .context("scan client-local sessions")
-                        .map(|rows| {
-                            rows.into_iter()
-                                .filter(|(_, _, status)| {
-                                    *status == yinz_cli::sessions::SessionListing::Running
-                                })
-                                .map(|(name, age, listing)| yinz_cli::session_picker::PickerRow {
-                                    label: format!("Local / {name}"),
-                                    destination: Some(
-                                        yinz_cli::session_picker::Destination::Local(name),
-                                    ),
-                                    age,
-                                    listing,
-                                    current: false,
-                                    status: None,
-                                })
-                                .collect()
-                        })
-                }),
-            ));
+                },
+            )?;
+            self.inventory = Some((id, discovery));
         }
-        let (_, discovery) = self.inventory.as_mut().expect("inventory initialized");
+        let (_, discovery) = self
+            .inventory
+            .as_mut()
+            .context("inventory was not initialized")?;
         discovery.update();
-        let entries = discovery
-            .rows(&[])
-            .into_iter()
-            .filter_map(|row| {
-                use yinz_cli::session_picker::Destination as Pick;
-                let (destination, name) = match row.destination {
-                    Some(Pick::StartFresh) => return None,
-                    Some(Pick::Local(name)) => (Destination::Local, Some(name.into_string())),
-                    Some(Pick::Remote { host, name }) => {
-                        (Destination::Remote(host), Some(name.into_string()))
-                    },
-                    None => (
-                        if row.label.is_empty() {
-                            Destination::Local
-                        } else {
-                            Destination::Remote(row.label)
-                        },
-                        None,
-                    ),
-                };
-                if name.is_some() && row.listing != yinz_cli::sessions::SessionListing::Running {
-                    return None;
-                }
-                Some(Entry {
-                    destination,
-                    name,
-                    status: row.status.unwrap_or_else(|| "Running".into()),
-                    current: false,
-                    saved: false,
-                })
-            })
-            .collect();
-        Ok(ClientReply::Inventory(Inventory {
-            current_machine: self.machine.clone(),
-            entries,
-            current_server_only: false,
-        }))
+        Ok(ClientReply::Inventory(
+            discovery.inventory(self.machine.clone()),
+        ))
     }
 
     pub fn dispatch(
