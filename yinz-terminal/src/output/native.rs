@@ -134,9 +134,19 @@ fn clip_axis(
     if visible >= end {
         return None;
     }
+    // Cell anchors and pixel offsets scale independently on a viewer with different
+    // metrics. Only re-anchor if the anchor cell or the leading pixels were clipped.
+    let (cell, offset) = if cell >= first && visible == start {
+        (cell, offset)
+    } else {
+        (
+            visible / pixels_per_cell,
+            (visible % pixels_per_cell) as u32,
+        )
+    };
     Some(ClippedAxis {
-        cell: visible / pixels_per_cell,
-        offset: (visible % pixels_per_cell) as u32,
+        cell,
+        offset,
         skip: visible - start,
         len: end - visible,
     })

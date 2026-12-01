@@ -1177,6 +1177,44 @@ fn centered_and_cropped_recipients_offset_or_crop_anchors_without_rejecting_fram
 }
 
 #[test]
+fn sixel_replacement_with_smaller_viewer_cells_preserves_the_neighbor() {
+    let mut scene = Scene::new();
+    scene.viewers[0].metrics = metrics(5, 20);
+    scene.viewers[0].state.set_cell_size(5, 20);
+    scene.feed(0, &sixel(100, 1, (100, 0, 0)));
+    scene.feed(1, &sixel(10, 1, (0, 100, 0)));
+    scene.frame();
+    let canvas = scene.viewer().sixel_canvas();
+    assert_eq!(canvas[&(99, 0)], [255, 0, 0, 255]);
+    assert_eq!(canvas[&(100, 0)], [0, 255, 0, 255]);
+
+    scene.feed(0, &cup(0, 0));
+    scene.feed(0, b"\x1bP0;1q#1;2;0;0;100#1~!199?\x1b\\");
+    scene.frame();
+    let canvas = scene.viewer().sixel_canvas();
+    assert_eq!(canvas[&(0, 0)], [0, 0, 255, 255]);
+    assert!(!canvas.contains_key(&(99, 0)));
+    assert_eq!(canvas.get(&(100, 0)), Some(&[0, 255, 0, 255]));
+}
+
+#[test]
+fn kitty_anchor_survives_a_smaller_session_cell() {
+    let mut scene = Scene::new();
+    scene.feed(0, &cup(0, 2));
+    scene.feed(
+        0,
+        &kitty_apc("a=T,f=24,s=10,v=6,i=1,p=1,C=1,X=8,q=2", &rgb(10, 6, 90)),
+    );
+    scene.frame();
+    assert_eq!(scene.viewer().kitty_quads()[0].x, 28);
+
+    *scene.cell.borrow_mut() = Some(SizeInPixels { width: 5, ..CELL });
+    scene.repaint(0);
+    scene.frame();
+    assert_eq!(scene.viewer().kitty_quads()[0].x, 28);
+}
+
+#[test]
 fn pending_reflow_clips_kitty_and_sixel_at_the_viewers_pixel_edge() {
     for (cell_width, pane_cols, source_width, visible_width) in
         [(20, 20, 60, 40), (5, 20, 60, 10), (20, 9, 10, 10)]

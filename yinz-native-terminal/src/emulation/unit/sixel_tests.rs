@@ -199,7 +199,7 @@ fn discarded_and_painted_sixels_use_the_same_raster_bounds() {
             owned.decode_chunk(&payload, Some((0, 0))),
             dimensions.is_some()
         );
-        owned.commit();
+        owned.commit(|_, _| None);
         assert_eq!(
             owned.chunks().next().map(|c| (c.width, c.height)),
             dimensions
@@ -233,7 +233,7 @@ fn store() -> Sixels {
 
 fn place(store: &mut Sixels, cell_x: usize, cell_y: usize, body: &str) {
     store.execute(&sixel(body), (cell_y, cell_x));
-    store.commit();
+    store.commit(|_, _| None);
 }
 
 fn opaque(width: usize, height: usize) -> String {
@@ -367,7 +367,7 @@ fn a_clear_drops_committed_and_pending_chunks_alike() {
     place(&mut store, 0, 0, &band(16, 1));
     store.execute(&sixel(&band(16, 1)), (2, 0));
     store.clear();
-    store.commit();
+    store.commit(|_, _| None);
     assert!(store.is_empty());
 }
 
@@ -375,7 +375,7 @@ fn a_clear_drops_committed_and_pending_chunks_alike() {
 fn an_undecodable_payload_commits_nothing() {
     let mut store = store();
     store.execute(b"\x1bP0;1;0q\x1b\\", (0, 0));
-    store.commit();
+    store.commit(|_, _| None);
     assert!(store.is_empty());
 }
 

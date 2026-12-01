@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use sixel_tokenizer::{ColorCoordinateSystem, Parser, SixelEvent};
-use yinz_types::structured_render::{MAX_SIXEL_DIMENSION, MAX_SIXEL_RGBA_BYTES};
+use yinz_types::structured_render::{PaneRect, MAX_SIXEL_DIMENSION, MAX_SIXEL_RGBA_BYTES};
 
 use crate::emulation::color;
 use crate::emulation::damage::Span;
@@ -55,6 +55,15 @@ pub struct PixelRect {
 }
 
 impl PixelRect {
+    fn pane_content(pane: &PaneRect, cell: CellSize) -> Self {
+        Self {
+            x: u32::from(pane.content_x()).saturating_mul(cell.width),
+            y: u32::from(pane.content_y()).saturating_mul(cell.height),
+            width: u32::from(pane.content_cols()).saturating_mul(cell.width),
+            height: u32::from(pane.content_rows()).saturating_mul(cell.height),
+        }
+    }
+
     fn right(&self) -> u32 {
         self.x.saturating_add(self.width)
     }
@@ -223,7 +232,7 @@ impl Sixels {
         }
     }
 
-    pub fn commit(&mut self) {
+    pub fn commit<'a>(&mut self, owner_at: impl Fn(usize, usize) -> Option<&'a PaneRect>) {
         let pending = std::mem::take(&mut self.pending);
         for (cell_x, cell_y, image) in pending {
             let painted = image
@@ -246,7 +255,14 @@ impl Sixels {
                 image: Rc::new(image),
                 painted,
             };
-            self.cut(chunk.rect(self.cell));
+            let rect = chunk.rect(self.cell);
+            let damage = match owner_at(cell_x, cell_y) {
+                Some(pane) => rect.intersection(&PixelRect::pane_content(pane, self.cell)),
+                None => Some(rect),
+            };
+            if let Some(damage) = damage {
+                self.cut(damage);
+            }
             self.chunks.insert(chunk.id, chunk);
             while self.chunks.len() > MAX_CHUNKS {
                 let oldest = *self.chunks.keys().next().unwrap_or(&0);

@@ -4,7 +4,8 @@ use yinz_runtime::native_media::{
 };
 use yinz_types::render_negotiation as caps;
 use yinz_types::structured_render::{
-    self, DecodeError, GeometryRecord, GraphicsMedium, GraphicsRecord, GRAPHICS_FORMAT_RGBA8,
+    self, DecodeError, GeometryRecord, GraphicsMedium, GraphicsRecord, PaneRect,
+    GRAPHICS_FORMAT_RGBA8,
 };
 
 use std::collections::{BTreeMap, HashMap};
@@ -261,11 +262,8 @@ pub struct GraphicsStamp {
     kitty: u64,
 }
 
-fn has_image_owner(geometry: &GeometryRecord, x: usize, y: usize) -> bool {
-    u16::try_from(x)
-        .ok()
-        .zip(u16::try_from(y).ok())
-        .is_some_and(|(x, y)| geometry.image_owner_at(x, y).is_some())
+fn image_owner(geometry: &GeometryRecord, x: usize, y: usize) -> Option<&PaneRect> {
+    geometry.image_owner_at(u16::try_from(x).ok()?, u16::try_from(y).ok()?)
 }
 
 impl TerminalState {
@@ -454,7 +452,7 @@ impl TerminalState {
         {
             if geometry != self.geometry {
                 if self.live.is_some() && !applied.cleared {
-                    let owned = |x, y| has_image_owner(&geometry, x, y);
+                    let owned = |x, y| image_owner(&geometry, x, y).is_some();
                     self.graphics.retain_placements(owned);
                     self.sixels.retain_chunks(owned);
                 }
@@ -465,7 +463,7 @@ impl TerminalState {
         }
         // Only surviving residents compete with incoming chunks for the chunk budget.
         self.sixels.cut_spans(&applied.written);
-        self.sixels.commit();
+        self.sixels.commit(|x, y| image_owner(&self.geometry, x, y));
         if self.live.is_some() {
             self.applied_seq = Some(applied.seq);
         }
@@ -518,7 +516,9 @@ impl TerminalState {
         live: Option<(&caps::Agreement, Option<&MediaRoot>, &GeometryRecord)>,
     ) -> Result<(), String> {
         let owned = |x: u32, y: u32| {
-            live.is_none_or(|(_, _, geometry)| has_image_owner(geometry, x as usize, y as usize))
+            live.is_none_or(|(_, _, geometry)| {
+                image_owner(geometry, x as usize, y as usize).is_some()
+            })
         };
         for record in records {
             if let Some((agreement, _, _)) = live {
