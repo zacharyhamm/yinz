@@ -188,7 +188,7 @@ function AgentCard({ row, session, href, identity, current, env, onKeys, onNext,
   </li>`;
 }
 
-export function ListView({ env, state, refresh, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, reopenRejected }) {
+export function ListView({ env, state, refresh, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, peerStatus, rejectPeer, reopenPeer }) {
   const { groupKey, navigation } = route;
   const detail = route.view === 'detail' ? route : null;
   const now = useNow(1000);
@@ -323,7 +323,7 @@ export function ListView({ env, state, refresh, setWaitingForLaunch, agents, gro
 
   async function sendKey(row, key) {
     const { target, binding: identity } = cards.get(row);
-    if (!identity || bindings.get(identity) !== 1) return;
+    if (!identity || bindings.get(identity) !== 1 || peerStatus.has(target.id)) return;
     setBusyKeys((b) => ({ ...b, [identity]: true }));
     const r = await env.api.post('/api/agent/keys', { agent: target, keys: [key] });
     setBusyKeys((b) => {
@@ -333,6 +333,7 @@ export function ListView({ env, state, refresh, setWaitingForLaunch, agents, gro
     });
     const response = r.data?.response;
     if (r.status === 409 || response?.outcome === 'target_changed') {
+      if (isScopedPeer(target.id)) rejectPeer(target.id);
       env.toast('The agent changed or disappeared. The key was not sent. Refresh Agents and reopen the card before trying again.');
     } else if (r.ok) env.toast(`${row.title || 'Agent'}: ${responseText(response)}`);
     else if (r.status !== 401) env.toast(`Key not confirmed: ${describeError(r)} Check the screen before trying again.`);
@@ -379,8 +380,8 @@ export function ListView({ env, state, refresh, setWaitingForLaunch, agents, gro
           const occurrence = occurrences.get(cardKey) || 0;
           occurrences.set(cardKey, occurrence + 1);
           return html`<${AgentCard} key=${JSON.stringify([cardKey, occurrence])} row=${row} session=${session} href=${href}
-            identity=${identity} current=${row === currentRow} env=${env} onKeys=${sendKey} busy=${!!busyKeys[identity]}
-            reopenRejected=${row === currentRow ? reopenRejected : null}
+            identity=${identity} current=${row === currentRow} env=${env} onKeys=${sendKey} busy=${!!busyKeys[identity] || peerStatus.has(scoped)}
+            reopenRejected=${peerStatus.has(scoped) ? () => reopenPeer(scoped) : null}
             onNext=${href && row.state === 'waiting' && waitingAgents.length > 1 ? () => nextWaiting(row) : null} />`;
         })}
       </ul>

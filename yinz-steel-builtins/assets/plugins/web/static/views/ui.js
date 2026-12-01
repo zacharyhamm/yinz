@@ -32,8 +32,10 @@ export function useNow(intervalMs = 1000) {
  * One poller per resource identity (`key`). Changing the key or unmounting stops
  * the old poller (aborting its request and fencing late completions).
  */
-export function usePoller({ key, run, intervalMs, enabled = true, env }) {
+export function usePoller({ key, run, intervalMs, enabled = true, paused = false, env }) {
   const [state, setState] = useState(null);
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
   const runRef = useRef(run);
   runRef.current = run;
   const pollerRef = useRef(null);
@@ -45,20 +47,25 @@ export function usePoller({ key, run, intervalMs, enabled = true, env }) {
     const poller = createPoller({
       run: (ctx) => runRef.current(ctx),
       intervalMs,
-      isHidden: env.visibility.isHidden,
+      isHidden: () => pausedRef.current || env.visibility.isHidden(),
       onUpdate: setState,
     });
     pollerRef.current = poller;
     const unsubscribe = env.visibility.subscribe(() => poller.visibilityChanged());
-    poller.start();
     return () => {
       unsubscribe();
       poller.stop();
       if (pollerRef.current === poller) pollerRef.current = null;
     };
   }, [key, enabled]);
+  useEffect(() => {
+    const poller = pollerRef.current;
+    if (!poller) return;
+    if (poller.requestId) poller.visibilityChanged();
+    else if (!paused) poller.start();
+  }, [key, enabled, paused]);
   useEffect(() => { pollerRef.current?.setIntervalMs(intervalMs); }, [intervalMs]);
-  const refresh = useCallback((options) => (pollerRef.current ? pollerRef.current.refresh(options) : Promise.resolve(null)), []);
+  const refresh = useCallback((options) => (!pausedRef.current && pollerRef.current ? pollerRef.current.refresh(options) : Promise.resolve(null)), []);
   const requestId = useCallback(() => pollerRef.current?.requestId ?? 0, []);
   return [enabled ? state : null, refresh, requestId];
 }

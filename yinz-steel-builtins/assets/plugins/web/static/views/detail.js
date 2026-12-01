@@ -233,7 +233,8 @@ function chooseTab(route, live) {
   return live && live.state === 'waiting' ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route, implicit, peerRejected, rejectPeer, list, refreshAgents, agentsRequestId }) {
+export function DetailView({ env, route, implicit, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId }) {
+  const peerRejected = peerStatus === 'rejected';
   const pane = useRef(null);
   useLayoutEffect(() => {
     if (!implicit && document.activeElement?.closest('.agent-card')) pane.current.focus({ preventScroll: true });
@@ -352,6 +353,9 @@ export function DetailView({ env, route, implicit, peerRejected, rejectPeer, lis
   const candidate = controlTarget(live);
   const currentRef = candidate?.id === route.id ? candidate : null;
   const actions = route.bind && !!currentRef && !meta.agent_gone && !peerRejected;
+  useLayoutEffect(() => {
+    if (peerStatus === 'verifying' && actions) verifiedPeer(route.id);
+  }, [peerStatus, actions, route.id]);
   const manage = actions && !scoped && live.current_session === true;
   const unavailable = meta.agent_gone || peerRejected || ((store?.confirmed || listRows) && !currentRef);
   const lookup = store ? tail : usesList ? list : null;
@@ -360,7 +364,7 @@ export function DetailView({ env, route, implicit, peerRejected, rejectPeer, lis
   const refreshTarget = store ? refreshTail : refreshAgents;
 
   function onTargetGone() {
-    if (scoped) rejectPeer();
+    if (scoped) rejectPeer(route.id);
     refreshTarget();
   }
 
@@ -502,12 +506,11 @@ export function DetailView({ env, route, implicit, peerRejected, rejectPeer, lis
 
   async function followLatest() {
     if (!store) return;
-    const entry = window.history.state?.yinzIndex;
-    const hash = window.location.hash;
+    const stillHere = captureNavigation();
     const ticket = store.ticket('latest');
     const r = await env.api.read(store.latestRequest(), tz, { signal: visit.signal });
     if (visit.signal.aborted || env.api.stale(r)) return;
-    if (window.history.state?.yinzIndex !== entry || window.location.hash !== hash) return;
+    if (!stillHere()) return;
     if (r.ok) {
       const previous = store.meta.live && store.meta.live.ref;
       const applied = applyHistory(ticket, r.data);
@@ -523,9 +526,11 @@ export function DetailView({ env, route, implicit, peerRejected, rejectPeer, lis
   function openLineage(which) {
     const req = store && store.lineageRequest(which);
     if (!req) return;
-    const sourceRun = actions ? store.run
-      : route.lineage?.id === route.id && route.lineage.archive === route.run ? route.lineage.run : null;
-    const lineage = sourceRun ? { id: route.id, run: sourceRun, archive: req.run } : null;
+    const prior = route.lineage;
+    let source = storedSource;
+    if (actions) source = { id: route.id, run: store.run };
+    else if (prior?.id === route.id && prior.archive === route.run) source = prior;
+    const lineage = source && { ...source, archive: req.run };
     env.pushHash(detailHash({ id: route.id, run: req.run, tab: 'timeline', bind: false }), lineage);
   }
 

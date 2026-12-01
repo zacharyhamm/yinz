@@ -271,6 +271,7 @@ function history(fx, q) {
     received: bound({ op: 'history', run, worker: null, before: null, after_revision: latest + 1 }),
   };
   if (run === 'run-7') navigation.previous = { op: 'history', run: 'run-6', from: null, query: '' };
+  if (fx.originRun && run === 'run-6') navigation.origin = { op: 'history', run: fx.originRun };
   // Native delivery replies repeat the newest page's earlier row (conversation_refresh).
   if (earlier || (run === 'run-7' && after !== null)) navigation.earlier = bound({ op: 'history', run, worker: null, before: { created_at_ms: 20 * 60000, revision: 20 }, after_revision: null });
   for (const e of events) {
@@ -2026,6 +2027,22 @@ async function desktopSplitNavigation(open) {
   await fixturePoll(page, fx, '/api/agents');
   await textUntil(page, '#list-empty', 'No agents in this group.', 'empty group retains its explanation');
   check(!await exists(page, '.detail-page'), 'empty group retained detail controls');
+
+  const legacy = { ...peer, detail_id: null, run: 'run-7' };
+  fx.originRun = 'run-5';
+  fx.rows = [local, legacy];
+  await page.goto(`${ORIGIN}/${detailHash(legacy.run, 'details', legacy.id)}&bind=0`);
+  await expectSelection(page, legacy, 'details');
+  await page.click('#details-previous');
+  await expectSelection(page, legacy, 'timeline');
+  await page.reload();
+  await expectSelection(page, legacy, 'timeline');
+  await page.click('#tab-details');
+  await page.click('#details-origin');
+  await expectSelection(page, legacy, 'timeline');
+  fx.rows.push({ ...legacy });
+  await fixturePoll(page, fx, '/api/agents');
+  check(!await exists(page, selectedCard), 'ambiguous source pair retained a selection');
 }
 
 async function desktopSplitPeerReopen(open) {
@@ -2076,24 +2093,38 @@ async function desktopSplitRunlessPeerReopen(open) {
   const { page, fx } = await open({ viewport: { width: 1024, height: 720 } });
   await useSlowPolling(page);
   const peer = { ...peerDetailRows(fx).published, run: '' };
-  fx.rows = [peer];
+  const neighbor = row(fx, 'live:new-peer:8', 'waiting', {
+    session: peer.session, current_session: false, tab_group: peer.tab_group, detail_id: peerSelector('b'),
+  });
+  fx.rows = [peer, neighbor];
   await openList(page);
   const card = page.locator(cardSelector(peer.id) + ' .agent-open-area');
   await card.click();
   await until('runless peer verified', () => page.locator('#composer-input').isEnabled());
+  const quickKey = page.locator(cardSelector(peer.id) + ' .quick-key').first();
+  fx.fail.set('/api/agent/keys', { mode: 'reply', times: 1, status: 409,
+    body: { error: { code: 'target_changed' } } });
+  await quickKey.click();
+  await textUntil(page, '.detail-page .banners', 'The peer could not be verified', 'list rejection disables Detail');
+  check(await quickKey.isDisabled(), 'list allowed a second key after rejection');
+  check(await page.locator(cardSelector(neighbor.id) + ' .quick-key').first().isEnabled(),
+    'rejecting one peer disabled another card');
+  await card.click();
+  await until('peer verified after key rejection', () => page.locator('#composer-input').isEnabled());
   await page.locator('#composer-input').fill('Verify this peer');
   fx.fail.set('/api/agent/prompt', { mode: 'reply', times: 1, status: 409,
     body: { error: { code: 'target_changed', message: 'Agent disappeared or changed identity' } } });
   await page.click('#composer-send');
   await textUntil(page, '.detail-page .banners', 'The peer could not be verified', 'runless peer rejected');
   await idle(page);
+  check(await quickKey.isDisabled(), 'Detail rejection left card keys enabled');
 
   fx.fail.set('/api/agents', { mode: 'hold', times: 2 });
   await domClick(page, '#list-refresh');
   await until('older Agents read held', () => fx.held.length === 1);
   await card.press('Enter');
   await nextFrame(page);
-  check(await page.locator('#tab-term').isDisabled(), 'cached row enabled a rejected peer on reopen');
+  check(await quickKey.isDisabled() && await page.locator('#tab-term').isDisabled(), 'cached row enabled a rejected peer on reopen');
   await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
   await until('Agents verification read held', () => fx.held.length === 1);
   check(await page.locator('#tab-term').isDisabled() && !await exists(page, '#composer-input'),
@@ -2160,6 +2191,23 @@ async function desktopSplitSharedAgents(open) {
   await textUntil(page, '#timeline', 'Message 45', 'promoted runless detail loads its recorded timeline');
   check(hashOf(page) === detailHash() && !await exists(page, '#list-offline, #banner-offline'),
     'promotion lost the tab or retained stale feedback');
+
+  await pauseClock(context, page);
+  fx.fail.set('/api/agents', { mode: 'reply', times: 1, status: 429, headers: { 'retry-after': '7' },
+    body: { error: { code: 'busy' } } });
+  await domClick(page, '#list-refresh');
+  await textUntil(page, '#list-offline', 'Retrying in 7s', 'recorded run list retry');
+  const beforeResize = await fetchCount(page, '/api/agents');
+  await page.setViewportSize({ width: 390, height: 640 });
+  await until('recorded run hides list', async () => !await exists(page, '.list-page'));
+  await context.clock.runFor(6500);
+  await page.setViewportSize({ width: 1024, height: 720 });
+  await textUntil(page, '#list-offline', 'Retrying in 1s', 'paused Agents retained deadline');
+  check(await exists(page, selectedCard) && await fetchCount(page, '/api/agents') === beforeResize,
+    'recorded run resize discarded the list or restarted the request');
+  await context.clock.runFor(600);
+  await until('recorded run retries at deadline', async () => await fetchCount(page, '/api/agents') === beforeResize + 1);
+
 }
 
 async function desktopSplitMove(open) {
@@ -2356,6 +2404,13 @@ async function desktopSplitLatest(open) {
   check(hashOf(page) === group && await page.evaluate(() => history.state.yinzIndex) === entry,
     'late Latest response replaced the group entry');
   await page.goForward();
+  await expectSelection(page, agent, 'details');
+  await holdResponse(page, '/api/history');
+  await page.click('#details-latest');
+  await waitForHeldResponse(page);
+  await page.click('#tab-term');
+  await page.click('#tab-details');
+  await releaseResponse(page);
   await expectSelection(page, agent, 'details');
   await page.click('#details-latest');
   await expectSelection(page, agent, 'timeline');
@@ -2753,7 +2808,6 @@ async function peerGroupOwnership(open) {
   const currentKey = sourceRegion.getByRole('button', { name: 'Key 1', exact: true });
   await currentKey.focus();
 
-  const sourceSection = await sourceRegion.elementHandle();
   // Enter posts the old guarded identity even though the visible owner is the new name.
   await page.keyboard.press('Enter');
   await until('renamed peer quick key posts', () => fx.count('/api/agent/keys', 'POST') === 1);
@@ -2766,13 +2820,18 @@ async function peerGroupOwnership(open) {
       body: status === 200 ? { response: changed } : { error: { ...changed, code: 'target_changed' } } });
     await currentKey.click();
     await textUntil(page, '#toast', 'Refresh Agents and reopen the card', `HTTP ${status} retry guidance`);
-    await until('key is re-enabled', () => currentKey.isEnabled());
+    await until('rejected key is disabled', () => currentKey.isDisabled());
+    await sourceRegion.getByRole('link', { name: 'Open', exact: true }).click();
+    await until('reopened peer is verified', () => page.locator('#composer-input').isEnabled());
+    await page.goBack();
+    await until('verified peer key is re-enabled', () => currentKey.isEnabled());
   }
   fx.fail.set('/api/agent/keys', { mode: 'reply', times: 1, status: 200,
     body: { response: { outcome: 'failed', message: 'Agent request outcome unknown; inspect agent before retrying' } } });
   await currentKey.click();
   await textUntil(page, '#toast', 'inspect agent before retrying', 'uncertain key outcome');
 
+  const sourceSection = await sourceRegion.elementHandle();
   const publishedId = 'live:new-name:7';
   const published = { ...renamed, id: publishedId, session: 'new-name' };
   const publishedMissingId = 'live:new-name:8';

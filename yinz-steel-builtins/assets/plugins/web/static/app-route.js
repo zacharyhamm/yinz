@@ -60,10 +60,14 @@ export function detailListRow(rows, id, servingSession) {
 export function detailCardRow(rows, route, servingSession) {
   if (route.bind) return detailListRow(rows, route.id, servingSession);
   if (!route.run) return null;
+  const source = route.lineage;
+  if (source?.storedPeer && source.id === route.id && source.archive === route.run && source.run) {
+    const origins = rows.filter((row) => row.id === source.id && row.run === source.run);
+    return origins.length === 1 && peerRow(origins[0], servingSession) ? origins[0] : null;
+  }
   const candidates = rows.filter((row) => cardDetail(row, servingSession)?.id === route.id);
   const matches = candidates.filter((row) => row.run === route.run);
   if (matches.length) return matches.length === 1 ? matches[0] : null;
-  const source = route.lineage;
   if (source?.id !== route.id || source.archive !== route.run || !source.run) return null;
   const bound = detailListRow(rows, route.id, servingSession);
   return bound?.run === source.run ? bound : null;

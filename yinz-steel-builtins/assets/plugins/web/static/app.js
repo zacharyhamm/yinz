@@ -86,10 +86,9 @@ const wideLayout = window.matchMedia('(min-width: 720px)');
 // Promoting a preview to its detail URL keeps the mounted controls. A change
 // of run within a live history entry is a server retarget. Following a URL
 // for a different run starts a fresh visit, even for the same agent.
-function useDetailVisit(detail, entry, implicit) {
+function useDetailVisit(detail, entry, implicit, rejected) {
   const last = useRef(null);
   const sequence = useRef(0);
-  const [rejectedKey, setRejectedKey] = useState(null);
   if (!detail) {
     last.current = null;
     return null;
@@ -98,18 +97,13 @@ function useDetailVisit(detail, entry, implicit) {
   const sameAgent = previous && detail.id === previous.detail.id && detail.bind === previous.detail.bind;
   const retarget = sameAgent && detail.bind && detail.run && previous.detail.run && entry === previous.entry;
   // A list update can add or remove a preview's run while the peer is rejected.
-  const keepRejection = sameAgent && previous.key === rejectedKey && (implicit || entry === previous.entry);
+  const keepRejection = sameAgent && rejected && (implicit || entry === previous.entry);
   const keep = sameAgent && (keepRejection || retarget || (detail.run || '') === (previous.detail.run || ''));
   const key = keep ? previous.key : ++sequence.current;
   last.current = { key, detail, entry };
   return {
     key,
-    rejected: key === rejectedKey,
-    reject: () => { if (last.current?.key === key) setRejectedKey(key); },
-    reopen: () => {
-      last.current = null;
-      setRejectedKey(null);
-    },
+    reopen: () => { last.current = null; },
   };
 }
 
@@ -137,7 +131,7 @@ function AgentPages({ route, env, entry }) {
   const showList = wide || !explicit;
   const [waitingForLaunch, setWaitingForLaunch] = useState(false);
   const [state, refresh, agentsRequestId] = usePoller({
-    key: 'agents', enabled: showList || (route.bind && !route.run),
+    key: 'agents', paused: !showList && !(route.bind && !route.run),
     intervalMs: waitingForLaunch ? Math.min(1000, env.config.poll.list_ms) : env.config.poll.list_ms,
     env,
     run: async ({ signal }) => {
@@ -154,11 +148,10 @@ function AgentPages({ route, env, entry }) {
   const session = data?.session;
   const previousGroup = useRef(null);
   const preview = useRef(null);
-  let currentRow;
+  let currentRow = explicit ? detailCardRow(agents, route, session) : null;
   let groupKey = route.groupKey;
   let detail = explicit ? route : null;
   if (wide && explicit) {
-    currentRow = detailCardRow(agents, route, session);
     groupKey = groups.find((group) => group.rows.includes(currentRow))?.key
       ?? groups.find((group) => group.key === previousGroup.current)?.key;
   }
@@ -180,13 +173,35 @@ function AgentPages({ route, env, entry }) {
   }
   preview.current = !explicit && detail ? { group: selected.key, route: detail } : null;
 
-  const visit = useDetailVisit(detail, entry, !explicit);
+  // A scoped selector identifies the same peer in list and history responses.
+  const [peerStatus, setPeerStatus] = useState(() => new Map());
+  function rejectPeer(id) {
+    setPeerStatus((previous) => new Map(previous).set(id, 'rejected'));
+  }
+  const status = detail?.bind && peerStatus.get(detail.id);
+  const visit = useDetailVisit(detail, entry, !explicit, status === 'rejected');
+  function reopenPeer(id) {
+    if (detail?.id === id) visit.reopen();
+    setPeerStatus((previous) => new Map(previous).set(id, 'verifying'));
+  }
+  function verifiedPeer(id) {
+    setPeerStatus((previous) => {
+      if (previous.get(id) !== 'verifying') return previous;
+      const next = new Map(previous);
+      next.delete(id);
+      return next;
+    });
+  }
+  // An implicit preview picks the first openable card, even for duplicate public IDs.
+  const storedRow = detail && !detail.bind && (explicit ? currentRow : detailCardRow(agents, detail, session));
+  const storedSource = storedRow && !cardDetail(storedRow, session).bind
+    ? { id: storedRow.id, run: storedRow.run, storedPeer: true } : null;
   return html`<div class=${wide ? 'split-view' : null}>
     ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} setWaitingForLaunch=${setWaitingForLaunch}
       agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
-      reopenRejected=${visit?.rejected ? visit.reopen : null} />`}
+      peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer} />`}
     ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit}
-      peerRejected=${visit.rejected} rejectPeer=${visit.reject} list=${state}
+      storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}
       refreshAgents=${refresh} agentsRequestId=${agentsRequestId} />`}
   </div>`;
 }

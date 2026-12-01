@@ -79,6 +79,13 @@ test('stored peer routes select exactly one card with the requested public ID an
   assert.equal(detailCardRow([replacement, original], route, 'local'), original);
   assert.equal(detailCardRow([replacement, original, { ...original }], route, 'local'), null);
   assert.equal(detailCardRow([original], { ...route, run: '' }, 'local'), null);
+  const archive = { ...route, run: 'older', lineage: { id: original.id, run: original.run, archive: 'older', storedPeer: true } };
+  assert.equal(detailCardRow([replacement, original], archive, 'local'), original);
+  const published = { ...original, detail_id: `peer-detail:v1:${'a'.repeat(64)}` };
+  assert.equal(detailCardRow([published], archive, 'local'), published);
+  assert.equal(detailCardRow([published, original], archive, 'local'), null);
+  assert.equal(detailCardRow([replacement], archive, 'local'), null);
+  assert.equal(detailCardRow([original, { ...original }], archive, 'local'), null);
 });
 
 test('stored lineage routes keep selecting the bound agent across runs', () => {
