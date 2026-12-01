@@ -145,7 +145,10 @@ function AgentPages({ route, env, entry }) {
       return r.ok && !Array.isArray(r.data?.agents) ? { ok: false, kind: 'malformed' } : r;
     },
   });
-  const data = state?.data;
+  // A Close redirect may arrive before an older list request or while reads back off.
+  const waitingForCloseRead = route.homeAfter !== undefined && !(state?.dataRequestId > route.homeAfter);
+  const listState = waitingForCloseRead && state ? { ...state, data: undefined } : state;
+  const data = listState?.data;
   const agents = useMemo(() => data ? data.agents.filter((a) => a && typeof a.id === 'string') : [], [data]);
   const groups = useMemo(() => groupAgents(agents), [agents]);
   const session = data?.session;
@@ -179,7 +182,7 @@ function AgentPages({ route, env, entry }) {
 
   const visit = useDetailVisit(detail, entry, !explicit);
   return html`<div class=${wide ? 'split-view' : null}>
-    ${showList && html`<${ListView} env=${env} state=${state} refresh=${refresh} setWaitingForLaunch=${setWaitingForLaunch}
+    ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} setWaitingForLaunch=${setWaitingForLaunch}
       agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
       reopenRejected=${visit?.rejected ? visit.reopen : null} />`}
     ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit}
@@ -188,9 +191,13 @@ function AgentPages({ route, env, entry }) {
   </div>`;
 }
 
+function currentRoute() {
+  return { ...parseHash(window.location.hash), lineage: window.history.state?.yinzLineage };
+}
+
 function App({ initialNotice }) {
   useEffect(() => { push.sync().catch(() => {}); }, []);
-  const [route, setRoute] = useState(parseHash(window.location.hash));
+  const [route, setRoute] = useState(currentRoute);
   const [toast, setToast] = useState(null);
   const [notice, setNoticeText] = useState(initialNotice);
   const handleHash = useRef(null);
@@ -211,7 +218,7 @@ function App({ initialNotice }) {
       const top = capturedScroll ?? (pushed ? listScrollPort().scrollTop : undefined);
       if (top !== undefined && parseHash(lastHash).view === 'list') listScroll.set(previousEntry, top);
       lastHash = hash;
-      setRoute({ ...parseHash(hash), navigation: { pushed, scrollTop: listScroll.get(lastEntry) } });
+      setRoute({ ...currentRoute(), navigation: { pushed, scrollTop: listScroll.get(lastEntry) } });
     }
     function onPop() {
       // Native restoration runs after popstate, while the outgoing group is still rendered.
@@ -246,15 +253,17 @@ function App({ initialNotice }) {
     notice,
     clearNotice: () => setNoticeText(''),
     toast: (text) => setToast({ text: String(text), at: Date.now() }),
-    pushHash: (hash) => {
+    pushHash: (hash, lineage) => {
       window.location.hash = hash;
+      if (lineage) window.history.replaceState({ ...window.history.state, yinzLineage: lineage }, '', hash);
       handleHash.current?.();
     },
-    replaceHash: (hash) => {
+    replaceHash: (hash, homeAfter) => {
       if (window.location.hash === hash) return;
       window.history.replaceState(window.history.state, '', hash);
       lastHash = window.location.hash;
-      setRoute(parseHash(hash));
+      navigationVersion.current += 1;
+      setRoute({ ...currentRoute(), homeAfter });
     },
     canGoBack: () => !!window.history.state && window.history.state.yinzBack === true,
     navigationVersion: () => navigationVersion.current,

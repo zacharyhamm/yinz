@@ -61,9 +61,12 @@ export function detailCardRow(rows, route, servingSession) {
   if (route.bind) return detailListRow(rows, route.id, servingSession);
   if (!route.run) return null;
   const candidates = rows.filter((row) => cardDetail(row, servingSession)?.id === route.id);
-  if (candidates.length === 1 && cardDetail(candidates[0], servingSession).bind) return candidates[0];
   const matches = candidates.filter((row) => row.run === route.run);
-  return matches.length === 1 ? matches[0] : null;
+  if (matches.length) return matches.length === 1 ? matches[0] : null;
+  const source = route.lineage;
+  if (source?.id !== route.id || source.archive !== route.run || !source.run) return null;
+  const bound = detailListRow(rows, route.id, servingSession);
+  return bound?.run === source.run ? bound : null;
 }
 
 export function validGroupId(id) {

@@ -268,8 +268,9 @@ export function MoveSheet({ env, agent, live, onClose, onMove }) {
   <//>`;
 }
 
-export function CloseSheet({ env, agent, live, onClose, onClosed }) {
+export function CloseSheet({ env, agent, live, onClose, onCloseSubmit }) {
   async function close() {
+    const onClosed = onCloseSubmit();
     const r = await env.api.post('/api/agent/close', { agent });
     if (r.ok && r.data?.ok !== true) return { kind: 'malformed' };
     if (r.ok) onClosed();

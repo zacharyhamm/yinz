@@ -88,7 +88,11 @@ test('stored lineage routes keep selecting the bound agent across runs', () => {
     const card = cardDetail(row, 'local');
     for (const run of ['previous', 'origin']) {
       const route = parseHash(detailHash({ ...card, run, bind: false }));
+      assert.equal(detailCardRow([local, peer], route, 'local'), null);
+      route.lineage = { id: card.id, run: row.run, archive: run };
       assert.equal(detailCardRow([local, peer], route, 'local'), row);
+      assert.equal(detailCardRow([{ ...row, run: 'replacement' }], route, 'local'), null);
+      assert.equal(detailCardRow([row, { ...row }], route, 'local'), null);
     }
   }
 });

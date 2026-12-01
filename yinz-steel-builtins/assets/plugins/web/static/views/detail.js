@@ -452,18 +452,22 @@ export function DetailView({ env, route, implicit, peerRejected, rejectPeer, lis
     navigate(detailHash({ id: route.id, run: store ? store.run : route.run, tab: next, bind: route.bind }));
   }
 
-  function onMove() {
+  function captureNavigation() {
     const entry = window.history.state?.yinzIndex;
     const hash = window.location.hash;
     const navigation = env.navigationVersion();
+    return () => env.navigationVersion() === navigation
+      && window.history.state?.yinzIndex === entry && window.location.hash === hash;
+  }
+
+  function onMove() {
+    const stillHere = captureNavigation();
     return () => {
-      const stillHere = !visit.signal.aborted && env.navigationVersion() === navigation
-        && window.history.state?.yinzIndex === entry && window.location.hash === hash;
       if (!visit.signal.aborted) {
         setSheet((current) => current === sheet ? null : current);
         if (store) refreshTail();
       }
-      if (stillHere && implicit) {
+      if (stillHere() && implicit) {
         env.pushHash(detailHash({ id: route.id, run: store?.run || route.run, tab: activeTab, bind: route.bind }));
       }
       refreshAgents({ afterInflight: true });
@@ -519,7 +523,20 @@ export function DetailView({ env, route, implicit, peerRejected, rejectPeer, lis
   function openLineage(which) {
     const req = store && store.lineageRequest(which);
     if (!req) return;
-    env.pushHash(detailHash({ id: route.id, run: req.run, tab: 'timeline', bind: false }));
+    const sourceRun = actions ? store.run
+      : route.lineage?.id === route.id && route.lineage.archive === route.run ? route.lineage.run : null;
+    const lineage = sourceRun ? { id: route.id, run: sourceRun, archive: req.run } : null;
+    env.pushHash(detailHash({ id: route.id, run: req.run, tab: 'timeline', bind: false }), lineage);
+  }
+
+  function onCloseSubmit() {
+    const stillHere = captureNavigation();
+    return () => {
+      if (!visit.signal.aborted) setSheet((current) => current === sheet ? null : current);
+      const beforeRefresh = agentsRequestId();
+      refreshAgents({ afterInflight: true });
+      if (stillHere()) env.replaceHash('#/', beforeRefresh);
+    };
   }
 
   async function interrupt() {
@@ -626,12 +643,7 @@ export function DetailView({ env, route, implicit, peerRejected, rejectPeer, lis
     ${manage && sheet?.type === 'move' && sameTarget(sheet.agent, currentRef) ? html`<${MoveSheet} env=${env} live=${live} agent=${sheet.agent}
       onClose=${() => setSheet(null)} onMove=${onMove} />` : null}
     ${manage && sheet?.type === 'close' && sameTarget(sheet.agent, currentRef) ? html`<${CloseSheet} env=${env} live=${live} agent=${sheet.agent}
-      onClose=${() => setSheet(null)} onClosed=${() => {
-        if (visit.signal.aborted) return;
-        setSheet(null);
-        env.replaceHash('#/');
-        refreshAgents({ afterInflight: true });
-      }} />` : null}
+      onClose=${() => setSheet(null)} onCloseSubmit=${onCloseSubmit} />` : null}
     ${actions && sheet?.type === 'interrupt' ? html`<${ConfirmSheet} id="sheet-interrupt-confirm" title="Interrupt the agent?" danger=${true}
       message="This sends a single Esc key to the agent's terminal. It is not retried automatically."
       confirmLabel="Send Esc" confirmId="action-interrupt-confirm" onClose=${() => setSheet(null)} onConfirm=${interrupt} />` : null}

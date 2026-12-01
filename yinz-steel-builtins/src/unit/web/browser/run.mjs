@@ -2163,7 +2163,7 @@ async function desktopSplitSharedAgents(open) {
 }
 
 async function desktopSplitMove(open) {
-  for (const leave of [false, true]) {
+  for (const order of ['move-first', 'list-first', 'navigate']) {
     const { page, fx } = await open({ viewport: { width: 1024, height: 720 } });
     await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
     const agent = row(fx, AGENT_ID, 'busy');
@@ -2179,7 +2179,7 @@ async function desktopSplitMove(open) {
     const submit = move.getByRole('button', { name: 'Move agent', exact: true });
     await move.getByLabel('Group', { exact: true }).selectOption('4');
     await move.getByLabel('Tab', { exact: true }).selectOption('other');
-    if (!leave) {
+    if (order === 'move-first') {
       fx.fail.set('/api/agent/move', { mode: 'reply', times: 1, status: 409,
         body: { error: { code: 'unavailable', message: 'Destination unavailable' } } });
       await submit.click();
@@ -2202,6 +2202,14 @@ async function desktopSplitMove(open) {
       await holdResponse(page, '/api/agent/move');
       await submit.click();
       await waitForHeldResponse(page);
+      if (order === 'list-first') {
+        await domClick(page, '#list-refresh');
+        await expectSelection(page, neighbor, 'timeline');
+        await releaseResponse(page);
+        await until('Move follows its unmounted preview', () => hashOf(page) === detailHash());
+        await expectSelection(page, agent, 'timeline');
+        continue;
+      }
       const laterEntry = detailHash(agent.run, 'details', agent.id);
       await page.evaluate((hash) => { location.hash = hash; }, laterEntry);
       await expectSelection(page, agent, 'details');
@@ -2266,11 +2274,57 @@ async function desktopSplitClose(open) {
   await holdResponse(page, '/api/agents');
   await page.locator('#sheet-close-agent').getByRole('button', { name: 'Close agent', exact: true }).click();
   await waitForHeldResponse(page);
-  check(await card.isVisible() && !await exists(page, '#sheet-close-agent') && !hashOf(page).startsWith('#/a/'),
+  check(!await exists(page, '#sheet-close-agent') && hashOf(page) === '#/',
     'close confirmation or detail URL survived a successful close');
   await releaseResponse(page);
   await textUntil(page, '#list-empty', 'No agents', 'closed preview removed by the immediate refresh');
   check(!await exists(page, '.detail-page') && fx.count('/api/agent/close') === 1, 'closed agent remained or close was resent');
+}
+
+async function desktopSplitCloseGroup(open) {
+  for (const back of [false, true]) {
+    const { page, fx } = await open({ viewport: { width: 1024, height: 720 } });
+    await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+    const review = { tab_group: { id: 4, name: 'Review' } };
+    const agent = row(fx, AGENT_ID, 'busy', back ? review : {});
+    const neighbor = row(fx, 'live:dev:8', 'busy', review);
+    fx.rows = [agent, neighbor];
+    if (back) fx.rows.push(row(fx, 'live:dev:9', 'busy'));
+    await openList(page);
+    if (back) await switchGroup(page, 'browser-check', 4);
+    await page.locator(cardSelector(agent.id) + ' .agent-open-area').click();
+    await page.click('#overflow-button');
+    await page.click('#action-close');
+    if (back) {
+      await holdResponse(page, '/api/agent/close');
+    } else {
+      // Deliver a pre-close snapshot after Close, then fail the first fresh read.
+      await holdResponse(page, '/api/agents');
+      await domClick(page, '#list-refresh');
+      await waitForHeldResponse(page);
+      fx.fail.set('/api/agents', { mode: 'reply', times: 1, status: 503, body: {} });
+    }
+    await page.locator('#sheet-close-agent').getByRole('button', { name: 'Close agent', exact: true }).click();
+    if (back) {
+      await waitForHeldResponse(page);
+      await page.goBack();
+      await until('Back to Review', () => hashOf(page) === groupRoute('browser-check', 4));
+    } else {
+      await until('Close returns home', () => hashOf(page) === '#/');
+    }
+    await releaseResponse(page);
+    if (!back) {
+      await page.locator('#list-offline').waitFor();
+      check(hashOf(page) === '#/', 'failed refresh chose a stale group');
+      await page.click('#list-refresh');
+    }
+    await expectSelection(page, neighbor, 'timeline');
+    check(hashOf(page) === groupRoute('browser-check', 4), 'Close selected the wrong group');
+    if (back) {
+      await page.goForward();
+      await until('closed detail still in forward history', () => hashOf(page) === detailHash());
+    }
+  }
 }
 
 async function desktopSplitLatest(open) {
@@ -2284,6 +2338,14 @@ async function desktopSplitLatest(open) {
   const entry = await page.evaluate(() => history.state.yinzIndex);
   await page.click('#tab-details');
   await textUntil(page, '#details', 'run-7', 'preview promoted to Details');
+  await page.click('#details-previous');
+  await expectSelection(page, agent, 'timeline');
+  await page.goBack();
+  await expectSelection(page, agent, 'details');
+  await page.goForward();
+  await expectSelection(page, agent, 'timeline');
+  await page.goBack();
+  await expectSelection(page, agent, 'details');
   await idle(page);
   await holdResponse(page, '/api/history');
   await page.click('#details-latest');
@@ -4455,6 +4517,7 @@ async function main() {
   await scenario('desktop split Move promotes the preview and preserves Back', desktopSplitMove);
   await scenario('desktop split landscape inset header actions fit and work', desktopSplitLandscapeHeader);
   await scenario('desktop split close dismisses the preview confirmation', desktopSplitClose);
+  await scenario('desktop split close preserves navigation and waits for fresh groups', desktopSplitCloseGroup);
   await scenario('desktop split Latest preserves Back', desktopSplitLatest);
   await scenario('desktop split scrolling and live controls', desktopSplitControls);
   await scenario('compact agent list 1024px desktop', (open) => compactAgentList(open, 1024, 'light'));
