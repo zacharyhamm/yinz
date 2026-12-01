@@ -3988,6 +3988,34 @@ fn preedit_at(app: &mut App, offset: usize, now: Instant) {
 
 #[test]
 #[cfg(unix)]
+fn cursor_trail_starts_at_presentation_after_slow_frame_recording() {
+    let entered = Instant::now();
+    let presented = entered + Duration::from_millis(180);
+    let mut app = beam_app(entered);
+    let (sender, _peer) = switch_peer();
+    app.sender = Some(sender);
+    let dir = tempfile::tempdir().unwrap();
+    let recording = dir.path().join("capture.frames");
+    app.recorder = Recorder::new(Some(&recording));
+    let size = app.state.size();
+    let frame = crate::testing::painter::Painter::frame(size.rows, size.cols, |p| {
+        p.cursor(1, 12, CursorShape::Beam)
+    });
+
+    // Advance the clock across the recording write by more than a full sweep.
+    app.handle_frame(&frame, || {
+        if recording.try_exists().unwrap() {
+            presented
+        } else {
+            entered
+        }
+    })
+    .unwrap();
+    assert_beam_draw(&mut app, presented, 12, true);
+}
+
+#[test]
+#[cfg(unix)]
 fn cursor_trail_observes_partial_frames_before_a_coalesced_draw() {
     let t = Instant::now();
     let mut app = beam_app(t);

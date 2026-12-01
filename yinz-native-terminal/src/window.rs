@@ -2871,44 +2871,7 @@ impl App {
             return Ok(());
         }
         match message {
-            ServerToClientMsg::RenderFrame { frame } => {
-                if !self.connection_geometry.received_frame {
-                    self.handshake.begin_frames(&mut self.state)?;
-                    self.cancel_scroll_animations();
-                }
-                let settings = self.scroll_settings();
-                let cell_height = self.cache.metrics().height;
-                let now = Instant::now();
-                let animations = &mut self.scroll_animations;
-                let applied = match self.selection.apply_frame_observed(
-                    &mut self.state,
-                    &frame,
-                    |before, view| animations.note_frame(before, view, settings, cell_height, now),
-                ) {
-                    Ok(applied) => applied,
-                    Err(error) => {
-                        self.cancel_scroll_animations();
-                        return Err(error).context("apply native render frame");
-                    },
-                };
-                self.recorder.frame(&frame)?;
-                let had_frame =
-                    std::mem::replace(&mut self.connection_geometry.received_frame, true);
-                // A failed first ACK can now trigger recovery with the applied frame visible.
-                // Keep the existing startup-error path when the ACK failure is fatal.
-                if let Err(error) =
-                    self.send(ClientToServerMsg::RenderFrameAck { seq: applied.seq })
-                {
-                    self.connection_geometry.received_frame = had_frame;
-                    return Err(error);
-                }
-                if !had_frame {
-                    self.cursor_trail.reset();
-                    self.refresh_geometry()?;
-                }
-                self.present_frame(applied, now);
-                self.indexed_startup = None;
-            },
+            ServerToClientMsg::RenderFrame { frame } => self.handle_frame(&frame, Instant::now)?,
             ServerToClientMsg::Exit { exit_reason } => {
                 if self.recovery.is_some() && self.connection_geometry.received_frame {
                     self.finish_recovery_end(Ok(exit_reason));
@@ -2958,6 +2921,45 @@ impl App {
             ServerToClientMsg::Render { .. } => {},
             _ => {},
         }
+        Ok(())
+    }
+
+    fn handle_frame(&mut self, frame: &[u8], now: impl Fn() -> Instant) -> Result<()> {
+        if !self.connection_geometry.received_frame {
+            self.handshake.begin_frames(&mut self.state)?;
+            self.cancel_scroll_animations();
+        }
+        let settings = self.scroll_settings();
+        let cell_height = self.cache.metrics().height;
+        let received_at = now();
+        let animations = &mut self.scroll_animations;
+        let applied =
+            match self
+                .selection
+                .apply_frame_observed(&mut self.state, frame, |before, view| {
+                    animations.note_frame(before, view, settings, cell_height, received_at)
+                }) {
+                Ok(applied) => applied,
+                Err(error) => {
+                    self.cancel_scroll_animations();
+                    return Err(error).context("apply native render frame");
+                },
+            };
+        self.recorder.frame(frame)?;
+        let had_frame = std::mem::replace(&mut self.connection_geometry.received_frame, true);
+        // A failed first ACK can now trigger recovery with the applied frame visible.
+        // Keep the existing startup-error path when the ACK failure is fatal.
+        if let Err(error) = self.send(ClientToServerMsg::RenderFrameAck { seq: applied.seq }) {
+            self.connection_geometry.received_frame = had_frame;
+            return Err(error);
+        }
+        if !had_frame {
+            self.cursor_trail.reset();
+            self.refresh_geometry()?;
+        }
+        // Recording and the ACK can block. Start the sweep when the frame is ready.
+        self.present_frame(applied, now());
+        self.indexed_startup = None;
         Ok(())
     }
 
@@ -3273,7 +3275,7 @@ impl App {
             surfaces.renderer.clear_images();
             surfaces.window.set_title("Yinz");
         }
-        self.present_frame(first.applied, now);
+        self.present_frame(first.applied, Instant::now());
         if pending.reload {
             self.reload()?;
         }

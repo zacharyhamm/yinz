@@ -280,8 +280,11 @@ fn mid_flight_redirect_and_single_cell_tracking_update_smoothly() {
     );
     assert!(trail.sample(at_80ms, &mut mesh));
     let (min_x, _, _, max_y) = bounds(&mesh);
+    // Halfway through the sweep, cubic easing covers 7/8 of the 410 px move.
+    // The new sweep tapers its 10 px block to 5 px, insetting the left edge by 2.5 px.
+    let expected_left = 410.0 * 7.0 / 8.0 + 2.5;
     assert!(
-        min_x > 100.0,
+        (min_x - expected_left).abs() < 1e-3,
         "redirect should start from in-flight tail, got {min_x}"
     );
     assert!((max_y - 420.0).abs() < 1e-3);
