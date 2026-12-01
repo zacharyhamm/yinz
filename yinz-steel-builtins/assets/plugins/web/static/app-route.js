@@ -55,24 +55,25 @@ export function detailListRow(rows, id, servingSession) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-// Stored links can come from an unbound peer card or from live run lineage.
-// The run disambiguates cards whose public agent IDs collide across sessions.
+// Lineage records the card that opened an archive. Direct links carry only the ID and run.
 export function detailCardRow(rows, route, servingSession) {
   if (route.bind) return detailListRow(rows, route.id, servingSession);
   if (!route.run) return null;
   const source = route.lineage;
-  if (source?.storedPeer && source.id === route.id && source.archive === route.run && source.run) {
-    const origins = rows.filter((row) => row.id === source.id && row.run === source.run);
-    return origins.length === 1 && peerRow(origins[0], servingSession) ? origins[0] : null;
+  if (source != null) {
+    if (source.id !== route.id || source.archive !== route.run || !source.run) return null;
+    if (source.storedPeer) {
+      const origins = rows.filter((row) => row.id === source.id && row.run === source.run);
+      return origins.length === 1 && peerRow(origins[0], servingSession) ? origins[0] : null;
+    }
+    const bound = detailListRow(rows, source.id, servingSession);
+    return bound?.run === source.run ? bound : null;
   }
   // Publishing a scoped selector doesn't change the identity of a stored public-ID link.
   const scoped = isPeerDetail(route.id);
   const matches = rows.filter((row) => row.run === route.run &&
     (scoped ? cardDetail(row, servingSession)?.id === route.id : row.id === route.id));
-  if (matches.length) return matches.length === 1 ? matches[0] : null;
-  if (source?.id !== route.id || source.archive !== route.run || !source.run) return null;
-  const bound = detailListRow(rows, route.id, servingSession);
-  return bound?.run === source.run ? bound : null;
+  return matches.length === 1 ? matches[0] : null;
 }
 
 export function validGroupId(id) {

@@ -666,7 +666,7 @@ export function createPoller({
       if (stopped) return Promise.resolve(state);
       // A read started before a mutation may still return the old list.
       if (afterInflight && inflight) return inflight.promise.then(() =>
-        state.status === 'unauthenticated' ? state : refresh());
+        state.status === 'unauthenticated' || isHidden() ? state : refresh());
       if (inflight) return inflight.promise;
       if (state.retryAfterAt !== null && now() < state.retryAfterAt) return Promise.resolve(state);
       return start();

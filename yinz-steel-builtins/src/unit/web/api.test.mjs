@@ -108,6 +108,20 @@ test('stored lineage routes keep selecting the bound agent across runs', () => {
   }
 });
 
+test('a previous run opened from a bound local card keeps its selection when a peer shares the archive', () => {
+  const local = { id: 'agent:7', run: 'current', current_session: true };
+  const peer = { ...local, run: 'previous', current_session: false };
+  const card = cardDetail(local, 'local');
+  const direct = parseHash(detailHash({ ...card, run: peer.run, bind: false }));
+  const route = { ...direct, lineage: { id: card.id, run: card.run, archive: direct.run } };
+
+  assert.equal(detailCardRow([local, peer], route, 'local'), local);
+  assert.equal(detailCardRow([peer], route, 'local'), null);
+  assert.equal(detailCardRow([{ ...local, run: 'newer' }, peer], route, 'local'), null);
+  assert.equal(detailCardRow([local, { ...local }, peer], route, 'local'), null);
+  assert.equal(detailCardRow([local, peer], direct, 'local'), peer);
+});
+
 function setup({ token = 'yzw1_token', remember = false, fail = null } = {}) {
   const log = [];
   const clock = new FakeClock();
@@ -324,6 +338,34 @@ test('a post-mutation refresh waits for an older read and then reads the new lis
   await Promise.all([first, refreshed, another]);
   assert.equal(fetch.calls.length, 2);
   assert.deepEqual(p.state.data, { agents: [] });
+  p.stop();
+});
+
+test('queued refreshes settle while hidden and the list reads once on resume', async () => {
+  const { fetch, client, clock } = setup();
+  const held = fetch.hold();
+  const { p, setHidden } = poller(client, clock, fetch);
+  const first = p.start();
+  await flush();
+  const refreshed = p.refresh({ afterInflight: true });
+  const another = p.refresh({ afterInflight: true });
+  setHidden(true);
+  p.visibilityChanged();
+  held.resolve(response(200, { agents: [1] }));
+  const states = await Promise.all([first, refreshed, another]);
+  assert.equal(fetch.calls.length, 1);
+  for (const state of states) {
+    assert.deepEqual(state.data, { agents: [1] });
+    assert.equal(state.paused, true);
+  }
+  assert.deepEqual(clock.pending(), []);
+
+  fetch.push(response(200, { agents: [2] }));
+  setHidden(false);
+  p.visibilityChanged();
+  await flush();
+  assert.equal(fetch.calls.length, 2);
+  assert.deepEqual(p.state.data, { agents: [2] });
   p.stop();
 });
 
