@@ -1,6 +1,6 @@
 //! Applying, validating, and cycling pane layouts.
 
-use super::swap_layouts::SwapLayouts;
+use super::swap_layouts::{SwapLayouts, TiledLayoutSelection};
 use super::{StackList, StackListId, Tab};
 use crate::panes::PaneId;
 use crate::plugins::PluginId;
@@ -22,7 +22,7 @@ use yinz_types::input::layout::TiledPaneLayout;
 use yinz_types::internal_ids::TerminalId;
 
 pub(super) struct PreparedTiledSwap {
-    position: usize,
+    selection: TiledLayoutSelection,
     layout: PreparedTiledLayout,
     ordinary_lists: Vec<StackListId>,
 }
@@ -328,7 +328,9 @@ impl Tab {
             })
             .with_context(|| format!("failed to place pane {pane_id:?} in its layout slot"));
         match applied {
-            Ok(()) => self.swap_layouts.select_base_tiled_layout(),
+            Ok(()) => self
+                .swap_layouts
+                .select_base_tiled_layout(self.tiled_panes.visible_panes_count()),
             Err(error) => {
                 self.swap_layouts.set_is_tiled_damaged();
                 Err::<(), _>(error).non_fatal();
@@ -355,7 +357,8 @@ impl Tab {
     pub(super) fn prepare_tiled_swap(
         &mut self,
         incoming: Option<(PaneId, &Option<Run>)>,
-        new_worker_slot: bool,
+        independent_members: Option<usize>,
+        preserve_focus: bool,
         search_backwards: bool,
     ) -> Option<PreparedTiledSwap> {
         self.revalidate_worker_stacks();
@@ -402,29 +405,36 @@ impl Tab {
             .checked_sub(followers)?
             + hidden_members.len()
             + usize::from(incoming.is_some());
-        if new_worker_slot && let Some((id, _)) = incoming {
+        if let (Some(member_count), Some((id, _))) = (independent_members, incoming) {
             slots.push(WorkerLayoutSlot {
                 representative: id,
                 followers: vec![],
-                member_count: 1,
+                member_count,
             });
         }
         let current_first = incoming.is_some() || self.swap_layouts.is_tiled_damaged();
         let (applier, swaps) = self.layout_parts(None);
-        let (position, layout) =
+        let (selection, layout) =
             swaps.find_tiled_layout(count, search_backwards, current_first, |layout| {
                 applier
-                    .prepare_tiled_relayout(layout, count, &slots, &hidden_members, incoming)
+                    .prepare_tiled_relayout(
+                        layout,
+                        count,
+                        &slots,
+                        &hidden_members,
+                        incoming,
+                        preserve_focus,
+                    )
                     .ok()
             })?;
         Some(PreparedTiledSwap {
-            position,
+            selection,
             layout,
             ordinary_lists,
         })
     }
 
-    fn apply_prepared_swap(&mut self, prepared: PreparedTiledSwap, preserve_focus: bool) {
+    fn apply_prepared_swap(&mut self, prepared: PreparedTiledSwap) {
         for id in prepared.ordinary_lists {
             let members = self.stack_lists[&id].members.clone();
             self.drop_stack_list_ledger(id, &members);
@@ -436,8 +446,8 @@ impl Tab {
             }
         }
         self.layout_applier(None)
-            .apply_prepared_tiled_layout(prepared.layout, preserve_focus);
-        self.swap_layouts.select_tiled_layout(prepared.position);
+            .apply_prepared_tiled_layout(prepared.layout);
+        self.swap_layouts.select_tiled_layout(prepared.selection);
     }
 
     pub(super) fn place_in_prepared_layout(
@@ -454,16 +464,16 @@ impl Tab {
         if let Some(client) = focus_client {
             self.tiled_panes.focus_pane(id, client);
         }
-        self.apply_prepared_swap(prepared, focus_client.is_none());
+        self.apply_prepared_swap(prepared);
         self.finish_tiled_relayout()
     }
 
     pub(super) fn relayout_tiled_panes(&mut self, search_backwards: bool) -> Result<()> {
-        let prepared = self.prepare_tiled_swap(None, false, search_backwards);
+        let prepared = self.prepare_tiled_swap(None, None, false, search_backwards);
         if let Some(candidate) = &prepared
             && self
                 .swap_layouts
-                .is_current_clean_tiled_layout(candidate.position)
+                .is_current_clean_tiled_layout(candidate.selection)
         {
             // Cycling found no alternative. Keep the user's current focus and expansion.
             return Ok(());
@@ -472,7 +482,7 @@ impl Tab {
             self.tiled_panes.unset_fullscreen();
         }
         if let Some(prepared) = prepared {
-            self.apply_prepared_swap(prepared, false);
+            self.apply_prepared_swap(prepared);
         } else {
             self.swap_layouts.set_is_tiled_damaged();
         }

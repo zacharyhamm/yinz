@@ -411,7 +411,7 @@ impl TiledPanes {
     /// Only UI panes that do not touch the viewport remain, such as the UI panes a warp leaves
     /// behind when it takes a tab's last content pane, or the tab and status bars of a new tab
     /// before their plugins have loaded and marked themselves unselectable.
-    fn has_no_content_in_viewport(&self) -> bool {
+    pub fn has_no_content_in_viewport(&self) -> bool {
         let viewport = *self.viewport.borrow();
         self.panes.values().all(|pane| {
             let geom = pane.current_geom();
@@ -965,7 +965,12 @@ impl TiledPanes {
     }
 
     /// Pure admission: splitting a stack must leave its expanded member usable as well.
-    pub fn plan_worker_split(&mut self, anchor: PaneId, members: usize) -> Option<SplitDirection> {
+    pub fn plan_worker_split(
+        &mut self,
+        anchor: PaneId,
+        members: usize,
+        incoming_members: usize,
+    ) -> Option<SplitDirection> {
         let geom = self.worker_region_geometry(anchor)?;
         if geom.rows.is_fixed() || geom.cols.is_fixed() {
             return None;
@@ -977,7 +982,8 @@ impl TiledPanes {
                     old.cols.as_usize() >= MIN_TERMINAL_WIDTH
                         && new.cols.as_usize() >= MIN_TERMINAL_WIDTH
                         && old.rows.as_usize() >= MIN_TERMINAL_HEIGHT + members.saturating_sub(1)
-                        && new.rows.as_usize() >= MIN_TERMINAL_HEIGHT
+                        && new.rows.as_usize()
+                            >= MIN_TERMINAL_HEIGHT + incoming_members.saturating_sub(1)
                 })
             })
     }
@@ -3349,6 +3355,13 @@ impl TiledPanes {
             pane_infos.push(pane_info_for_pane);
         }
         pane_infos
+    }
+
+    pub fn has_separately_focused_panes(&self) -> bool {
+        let mut focused = self.active_panes.iter().map(|(_, id)| id);
+        focused
+            .next()
+            .is_some_and(|first| focused.any(|id| id != first))
     }
 
     pub fn pane_id_is_focused(&self, pane_id: &PaneId) -> bool {

@@ -73,6 +73,7 @@ impl WorkerLayoutSlot {
 }
 
 pub struct PreparedTiledLayout {
+    preserve_focus: bool,
     placements: Vec<(PaneId, PaneGeom, TiledPaneLayout)>,
     remaining: Vec<PaneId>,
 }
@@ -643,8 +644,9 @@ impl<'a> LayoutApplier<'a> {
             &[],
             &[],
             None,
+            false,
         )?;
-        self.apply_prepared_tiled_layout(prepared, false);
+        self.apply_prepared_tiled_layout(prepared);
         Ok(())
     }
 
@@ -657,6 +659,7 @@ impl<'a> LayoutApplier<'a> {
         workers: &[WorkerLayoutSlot],
         hidden_members: &[LayoutPane],
         incoming: Option<(PaneId, &Option<Run>)>,
+        preserve_focus: bool,
     ) -> Result<PreparedTiledLayout> {
         let positions_in_layout = self.flatten_layout(layout, Some(slot_count))?;
         let followers: HashSet<_> = workers
@@ -740,6 +743,7 @@ impl<'a> LayoutApplier<'a> {
             return Err(anyhow!("layout has too few slots for the worker regions"));
         }
         let mut prepared = PreparedTiledLayout {
+            preserve_focus,
             placements: vec![],
             remaining: remaining_pane_ids,
         };
@@ -756,42 +760,48 @@ impl<'a> LayoutApplier<'a> {
             }
             prepared.placements.push((id, geom, layout));
         }
-        if !prepared.remaining.is_empty() {
+        let simulated = if prepared.remaining.is_empty() {
+            None
+        } else {
             let remaining = prepared
                 .remaining
                 .iter()
                 .filter_map(|id| existing_tab_state.remove_pane(id))
                 .collect();
-            self.tiled_panes.prepare_insertions(
+            Some(self.tiled_panes.prepare_insertions(
                 positioned,
                 remaining,
                 None,
                 self.os_api.box_clone(),
-            )?;
-        }
+            )?)
+        };
         prepared.place_worker_stacks(workers, self.tiled_panes)?;
-        if incoming.is_some_and(|(id, _)| workers.iter().any(|s| s.representative == id)) {
+        if preserve_focus {
             // Reapplying focus expands one pane per classic stack for all its viewers.
             // A background launch must not merge two clients' separately focused panes.
             let mut focused_stacks = HashSet::new();
-            for (id, geom, _) in &prepared.placements {
-                if let Some(stack) = geom.stacked
-                    && self.tiled_panes.pane_id_is_focused(id)
-                    && !focused_stacks.insert(stack)
-                {
-                    return Err(anyhow!("layout would move a client's keyboard focus"));
-                }
+            let mut conflicts = |(id, geom): (&PaneId, &PaneGeom)| {
+                geom.stacked.is_some_and(|stack| {
+                    self.tiled_panes.pane_id_is_focused(id) && !focused_stacks.insert(stack)
+                })
+            };
+            let conflict = match simulated {
+                Some(geoms) => geoms.iter().any(&mut conflicts),
+                None => prepared
+                    .placements
+                    .iter()
+                    .map(|(id, geom, _)| (id, geom))
+                    .any(conflicts),
+            };
+            if conflict {
+                return Err(anyhow!("layout would move a client's keyboard focus"));
             }
         }
         Ok(prepared)
     }
 
-    pub fn apply_prepared_tiled_layout(
-        &mut self,
-        mut prepared: PreparedTiledLayout,
-        preserve_focus: bool,
-    ) {
-        if preserve_focus {
+    pub fn apply_prepared_tiled_layout(&mut self, mut prepared: PreparedTiledLayout) {
+        if prepared.preserve_focus {
             // Expanding a member moves every client focused in that stack to it.
             // Use destination stacks, since this layout can regroup the existing panes.
             let mut focused_members = HashMap::new();

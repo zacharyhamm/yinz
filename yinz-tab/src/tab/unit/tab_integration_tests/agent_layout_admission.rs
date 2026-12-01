@@ -708,7 +708,7 @@ fn ordinary_stack_members_match_individually_when_admitting_a_worker() {
         // A worker with a different command matches an ordinary stack leaf by position.
         // That leaf cannot be exchanged with the independent command leaf.
         assert!(tab
-            .prepare_tiled_swap(Some((agent(3), &None)), true, false)
+            .prepare_tiled_swap(Some((agent(3), &None)), Some(1), true, false)
             .is_none());
         assert_eq!(tab.worker_region_members(controller), members);
         assert_eq!(tab.stack_list_id_of_member(&controller), list_id);
@@ -777,7 +777,7 @@ fn an_extracted_pane_is_returned_when_only_a_worker_title_row_would_fit() {
     worker(&mut tab, SHELL, agent(3));
     assert_active_layout(&tab, "pair");
     assert!(tab.tiled_panes.has_room_for_new_pane());
-    assert!(tab.worker_split().is_none());
+    assert!(tab.worker_split(1).is_none());
 
     let mut source = default_tab();
     ordinary_pane(&mut source, agent(4));
@@ -791,15 +791,45 @@ fn an_extracted_pane_is_returned_when_only_a_worker_title_row_would_fit() {
     assert_eq!(pane.position_and_size(), geometry);
     assert!(!tab.has_pane_with_pid(&agent(4)));
     assert_active_layout(&tab, "pair");
+    let client = ClientId::new(1);
+    // Create the floating pane while its default geometry fits, then shrink the tab.
+    tab.resize_whole_tab(Size {
+        cols: 100,
+        rows: 30,
+    })
+    .unwrap();
+    tab.show_floating_panes();
+    tab.add_floating_pane(pane, agent(4), None, true, Some(client))
+        .unwrap();
+    tab.resize_whole_tab(Size { cols: 15, rows: 8 }).unwrap();
+    assert!(tab.pane_id_is_floating(&agent(4)));
+    assert_eq!(tab.get_active_pane_id(client), Some(agent(4)));
+    tab.toggle_pane_embed_or_floating(client).unwrap();
+    assert!(tab
+        .toggle_pane_embed_or_floating_for_pane_id(agent(4), Some(client))
+        .is_err());
+    assert!(tab.pane_id_is_floating(&agent(4)));
+    assert_eq!(tab.get_active_pane_id(client), Some(agent(4)));
     ordinary_pane(&mut tab, agent(5));
     assert!(tab.suppressed_panes.contains_key(&agent(5)));
+    let stand_in = crate::tab::StandIn {
+        pane_id: agent(4),
+        is_scrollback_editor: false,
+        lent: true,
+    };
+    tab.suppressed_panes.get_mut(&agent(5)).unwrap().restored_by = Some(stand_in);
+    tab.unsuppress_pane(agent(5), false);
+    assert_eq!(tab.suppressed_panes[&agent(5)].restored_by, Some(stand_in));
+    tab.close_pane(agent(4), false, None);
+    assert!(tab.pane_id_is_floating(&agent(5)));
 }
 
 #[test]
 fn a_transfer_can_be_placed_as_a_hidden_ordinary_list_member() {
     use crate::tab::{AcceptedPane, ExtractedPanePlacement};
-    let mut tab = tab_from_worker_layout(
-        r#"
+    for close_visible in [false, true] {
+        let mut tab = tab_from_worker_layout(
+            r#"
         layout {
             pane
             swap_tiled_layout name="pair" {
@@ -813,29 +843,38 @@ fn a_transfer_can_be_placed_as_a_hidden_ordinary_list_member() {
             }
         }
         "#,
-        1,
-    );
-    *tab.stacked_pane_list.borrow_mut() = true;
-    worker(&mut tab, SHELL, agent(2));
-    tab.resize_whole_tab(Size { cols: 15, rows: 8 }).unwrap();
-    assert!(!tab.tiled_panes.has_room_for_new_pane());
-    assert!(tab.has_room_for_extracted_pane(
-        &ExtractedPanePlacement::Tiled,
-        agent(3),
-        &None,
-        false
-    ));
-    let mut source = default_tab();
-    ordinary_pane(&mut source, agent(3));
-    let pane = source.extract_pane_leaving_tab(agent(3), true).unwrap();
-    assert!(matches!(
-        tab.accept_extracted_pane(pane, ExtractedPanePlacement::Tiled),
-        AcceptedPane::Accepted
-    ));
-    assert_active_layout(&tab, "mixed");
-    assert!(tab.pane_is_hidden_stack_list_member(&agent(3)));
-    assert_eq!(tab.worker_region_members(SHELL), vec![SHELL, agent(3)]);
-    assert_eq!(tab.owned_workers(SHELL), &[agent(2)]);
+            1,
+        );
+        *tab.stacked_pane_list.borrow_mut() = true;
+        worker(&mut tab, SHELL, agent(2));
+        tab.resize_whole_tab(Size { cols: 15, rows: 8 }).unwrap();
+        assert!(!tab.tiled_panes.has_room_for_new_pane());
+        assert!(tab.has_room_for_extracted_pane(
+            &ExtractedPanePlacement::Tiled,
+            agent(3),
+            &None,
+            false
+        ));
+        assert!(!tab.has_room_for_extracted_pane(
+            &ExtractedPanePlacement::TiledStack { members: 2 },
+            agent(3),
+            &None,
+            false
+        ));
+        let mut source = default_tab();
+        ordinary_pane(&mut source, agent(3));
+        let pane = source.extract_pane_leaving_tab(agent(3), true).unwrap();
+        assert!(matches!(
+            tab.accept_extracted_pane(pane, ExtractedPanePlacement::Tiled),
+            AcceptedPane::Accepted
+        ));
+        assert_active_layout(&tab, "mixed");
+        assert!(tab.pane_is_hidden_stack_list_member(&agent(3)));
+        assert_eq!(tab.worker_region_members(SHELL), vec![SHELL, agent(3)]);
+        assert_eq!(tab.owned_workers(SHELL), &[agent(2)]);
+        tab.close_pane(if close_visible { SHELL } else { agent(3) }, false, None);
+        assert_active_layout(&tab, "pair");
+    }
 }
 
 #[test]
@@ -874,4 +913,67 @@ fn moving_a_controller_within_its_tab_and_holding_its_exit_preserve_ownership() 
     assert!(tab.get_terminal(SHELL).unwrap().exited());
     assert_eq!(tab.worker_region_id(SHELL), Some(incarnation.as_str()));
     assert_eq!(tab.owned_workers(SHELL), &[agent(2)]);
+}
+
+#[test]
+fn cycling_applies_the_new_pane_count_variant_of_the_same_layout() {
+    for cycle in [Tab::next_swap_layout, Tab::previous_swap_layout] {
+        let mut tab = tab_from_worker_layout(
+            r#"layout {
+            pane
+            swap_tiled_layout name="columns" {
+                tab exact_panes=2 { pane; pane; }
+                tab exact_panes=3 split_direction="vertical" { pane; pane; pane; }
+            }
+        }"#,
+            1,
+        );
+        ordinary_pane(&mut tab, agent(2));
+        assert_active_layout(&tab, "columns");
+        tab.auto_layout = false;
+        ordinary_pane(&mut tab, agent(3));
+        assert!(content_columns(&tab).len() < 3);
+        cycle(&mut tab).unwrap();
+        assert_eq!(content_columns(&tab).len(), 3);
+    }
+}
+
+#[test]
+fn background_placement_preserves_two_clients_focus() {
+    let mut tab = tab_from_worker_layout(
+        r#"layout {
+        pane focus=true
+        pane
+        swap_tiled_layout name="merged" {
+            tab exact_panes=3 split_direction="vertical" {
+                pane stacked=true { pane; pane; }
+                pane command="claude" close_on_exit=true
+            }
+        }
+    }"#,
+        2,
+    );
+    let first = ClientId::new(1);
+    let second = ClientId::new(2);
+    tab.tiled_panes.set_session_is_mirrored(false);
+    tab.add_client(second, None).unwrap();
+    tab.tiled_panes.focus_pane(SHELL, first);
+    tab.tiled_panes.focus_pane(agent(2), second);
+    assert!(matches!(
+        admit(&mut tab, agent(3)).unwrap(),
+        LayoutAdmission::Declined { .. }
+    ));
+    let pane = tab.build_pane(agent(3), None, agent_run(), None).unwrap();
+    assert!(matches!(
+        tab.accept_extracted_pane(pane, crate::tab::ExtractedPanePlacement::Tiled),
+        crate::tab::AcceptedPane::Accepted
+    ));
+    for (client, id) in [(first, SHELL), (second, agent(2))] {
+        assert_eq!(tab.get_active_pane_id(client), Some(id));
+        assert!(!tab
+            .get_pane_with_id(id)
+            .unwrap()
+            .position_and_size()
+            .is_collapsed_in_stack());
+    }
 }

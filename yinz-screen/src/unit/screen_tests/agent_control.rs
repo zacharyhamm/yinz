@@ -14327,6 +14327,23 @@ fn launch_transaction_only_confirmed_warp_departure_retires_worker_ownership() {
 }
 
 #[test]
+fn controller_close_releases_workers_in_the_previous_tab() {
+    let (mut screen, _, _) = setup("bash");
+    let source = TabId::new(0);
+    let destination = TabId::new(1);
+    let (_, result) = launch_transaction_worker(&mut screen, 88);
+    assert!(result.error_message.is_none());
+    new_tab(&mut screen, 2, destination);
+    assert!(screen
+        .break_multiple_panes_to_tab_with_id(vec![PANE], destination, false, CLIENT)
+        .unwrap()
+        .succeeded());
+    assert_eq!(screen.core.tabs[&source].owned_workers(PANE).len(), 1);
+    screen.close_pane_explicitly(PANE, None);
+    assert!(screen.core.tabs[&source].owned_workers(PANE).is_empty());
+}
+
+#[test]
 fn launch_transaction_controller_close_revokes_pending_but_preserves_committed_workers() {
     for committed in [false, true] {
         let (mut screen, _, _) = setup("bash");

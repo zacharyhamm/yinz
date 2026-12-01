@@ -3220,6 +3220,9 @@ impl Screen {
     }
 
     fn cleanup_closed_pane_state(&mut self, id: PaneId) {
+        for tab in self.core.tabs.values_mut() {
+            tab.release_worker_ownership(id);
+        }
         if let PaneId::Terminal(terminal) = id
             && let Some(gate) = self.core.bus.senders.launches.gate(terminal)
         {

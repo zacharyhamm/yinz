@@ -237,6 +237,9 @@ pub enum AcceptedPane {
 #[derive(Debug, Clone)]
 pub enum ExtractedPanePlacement {
     Tiled,
+    TiledStack {
+        members: usize,
+    },
     Floating,
     /// Use destination geometry for a group extracted from a temporary tiled tab.
     FloatingDefault {
@@ -1379,30 +1382,16 @@ impl Tab {
         {
             return Err(anyhow!("cannot embed a multipane child"));
         }
-        let err_context =
-            || format!("failed to toggle embedded/floating pane for client {client_id}");
-        if self.tiled_panes.fullscreen_is_active() {
-            self.tiled_panes.unset_fullscreen();
-        }
         if self.floating_panes.panes_are_visible() {
-            if let Some(focused_floating_pane_id) = self.floating_panes.active_pane_id(client_id)
-                && self.tiled_panes.has_room_for_new_pane()
+            if let Some(id) = self.floating_panes.active_pane_id(client_id)
+                && self.embed_floating_pane(id, Some(client_id))?
             {
-                let floating_pane_to_embed = self
-                        .extract_pane(focused_floating_pane_id, true)
-                        .with_context(|| format!(
-                        "failed to find floating pane (ID: {focused_floating_pane_id:?}) to embed for client {client_id}",
-                    ))
-                        .with_context(err_context)?;
                 self.hide_floating_panes();
-                self.add_tiled_pane(
-                    floating_pane_to_embed,
-                    focused_floating_pane_id,
-                    false,
-                    Some(client_id),
-                )?;
             }
         } else if let Some(focused_pane_id) = self.tiled_panes.focused_pane_id(client_id) {
+            if self.tiled_panes.fullscreen_is_active() {
+                self.tiled_panes.unset_fullscreen();
+            }
             if self.get_selectable_tiled_panes().count() <= 1
                 && !self.pane_is_stack_list_member(&focused_pane_id)
             {
@@ -1430,15 +1419,16 @@ impl Tab {
         if self.multipane_info(pane_id).is_some() {
             return Err(anyhow!("cannot embed a multipane child"));
         }
+        if self.floating_panes.panes_contain(&pane_id) {
+            if self.embed_floating_pane(pane_id, client_id)? {
+                return Ok(());
+            }
+            return Err(anyhow!("not enough room to embed pane {pane_id:?}"));
+        }
         if self.tiled_panes.fullscreen_is_active() {
             self.tiled_panes.unset_fullscreen();
         }
-        let is_floating = self.floating_panes.panes_contain(&pane_id);
-        if is_floating {
-            if !self.tiled_panes.has_room_for_new_pane() {
-                return Err(anyhow!("not enough room to embed pane {pane_id:?}"));
-            }
-        } else if self.tiled_panes.panes_contain(&pane_id) {
+        if self.tiled_panes.panes_contain(&pane_id) {
             if self.get_selectable_tiled_panes().count() <= 1
                 && !self.pane_is_stack_list_member(&pane_id)
             {
@@ -1450,11 +1440,7 @@ impl Tab {
         let pane = self.extract_pane(pane_id, true).with_context(|| {
             format!("failed to find pane {pane_id:?} to toggle embedded/floating")
         })?;
-        if is_floating {
-            self.add_tiled_pane(pane, pane_id, false, client_id)?;
-        } else {
-            self.add_floating_pane(pane, pane_id, None, true, client_id)?;
-        }
+        self.add_floating_pane(pane, pane_id, None, true, client_id)?;
         Ok(())
     }
     pub fn toggle_floating_panes(

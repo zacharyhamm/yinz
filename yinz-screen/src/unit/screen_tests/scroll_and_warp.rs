@@ -3202,6 +3202,52 @@ fn warp_group_acknowledges_new_tab_and_missing_destination() {
 }
 
 #[test]
+fn warp_tiled_stack_requires_an_independent_region_for_all_members() {
+    use yinz_types::data::WarpPlacement;
+    let source = TabId::new(0);
+    let destination = TabId::new(1);
+    for (rows, fits) in [(6, false), (16, true)] {
+        let mut screen = screen_with_an_editor_on_a_hidden_stack_list_member();
+        let selected = PaneId::Terminal(TerminalId::new(1));
+        let (_, _, prepared) = screen
+            .prepare_pane_group(Some(selected), ClientId::new(1))
+            .unwrap()
+            .unwrap();
+        let slots = prepared.slots;
+        let relationships = prepared.relationships.unwrap();
+        screen
+            .core
+            .tabs
+            .get_mut(&destination)
+            .unwrap()
+            .resize_whole_tab(Size { cols: 80, rows })
+            .unwrap();
+        let (tx, rx) = crossbeam::channel::bounded(1);
+        screen.warp.queue_group_placement(
+            source,
+            WarpPlacement::FocusedTab,
+            Some(destination),
+            ClientId::new(1),
+            Some(tx),
+            None,
+        );
+        screen
+            .finish_warp_group(source, &slots, &relationships)
+            .unwrap();
+        rx.try_recv().unwrap().unwrap();
+        assert_eq!(screen.core.tabs.contains_key(&source), !fits);
+        let tab = screen
+            .core
+            .tabs
+            .get_mut(&if fits { destination } else { source })
+            .unwrap();
+        assert!(tab.has_non_suppressed_pane_with_pid(&selected));
+        assert_eq!(tab.warp_relationships(&slots), relationships);
+        assert_eq!(tab.worker_region_members(selected).len(), 3);
+    }
+}
+
+#[test]
 fn warp_floating_stack_requires_room_for_headers_and_content() {
     for floating_rows in [6, 5] {
         let mut screen = screen_with_an_editor_on_a_hidden_stack_list_member();

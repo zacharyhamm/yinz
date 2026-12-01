@@ -313,10 +313,13 @@ impl Tab {
         }
     }
     pub fn worker_split_anchor(&mut self) -> Option<PaneId> {
-        self.worker_split().map(|(anchor, _)| anchor)
+        self.worker_split(1).map(|(anchor, _)| anchor)
     }
 
-    pub(super) fn worker_split(&mut self) -> Option<(PaneId, SplitDirection)> {
+    pub(super) fn worker_split(
+        &mut self,
+        incoming_members: usize,
+    ) -> Option<(PaneId, SplitDirection)> {
         self.get_tiled_pane_ids().into_iter().find_map(|id| {
             // The tab and status bars can still be selectable while their plugins load.
             if crate::panes::is_ui_pane(self.get_pane_with_id(id)?) {
@@ -324,7 +327,7 @@ impl Tab {
             }
             let members = self.worker_region_members(id).len();
             self.tiled_panes
-                .plan_worker_split(id, members)
+                .plan_worker_split(id, members, incoming_members)
                 .map(|direction| (id, direction))
         })
     }
@@ -333,6 +336,10 @@ impl Tab {
         self.worker_stacks
             .values()
             .any(|stack| stack.members.len() > 1 && stack.members.contains(&id))
+    }
+
+    pub fn release_worker_ownership(&mut self, controller: PaneId) {
+        self.worker_stacks.remove(&controller);
     }
 
     pub fn owned_workers(&self, controller: PaneId) -> &[PaneId] {
@@ -456,7 +463,7 @@ impl Tab {
         } else {
             Some(
                 self.tiled_panes
-                    .plan_worker_split(visible, members.len())
+                    .plan_worker_split(visible, members.len(), 1)
                     .ok_or(LaunchReason::InsufficientRoom)?,
             )
         };
@@ -526,7 +533,8 @@ impl Tab {
         if !new_worker_slot && !self.tiled_panes.has_room_for_new_pane() {
             return Ok(LayoutAdmission::Declined { title, run });
         }
-        let Some(prepared) = self.prepare_tiled_swap(Some((pid, &run)), new_worker_slot, false)
+        let Some(prepared) =
+            self.prepare_tiled_swap(Some((pid, &run)), new_worker_slot.then_some(1), true, false)
         else {
             return Ok(LayoutAdmission::Declined { title, run });
         };

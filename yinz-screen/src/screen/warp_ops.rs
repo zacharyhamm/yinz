@@ -736,14 +736,18 @@ impl Screen {
             let Some(target) = target.filter(|id| self.core.tabs.contains_key(id)) else {
                 return Ok(());
             };
+            let root_stack = relationships
+                .stacks
+                .iter()
+                .find(|stack| stack.selected == 0);
             let placement = if placement == WarpPlacement::Floating {
-                let min_height = relationships
-                    .stacks
-                    .iter()
-                    .find(|stack| stack.selected == 0)
-                    // Headers, padding, bottom frame, and at least one content row.
-                    .map_or(0, |stack| stack.members.len() + 3);
+                // Headers, padding, bottom frame, and at least one content row.
+                let min_height = root_stack.map_or(0, |stack| stack.members.len() + 3);
                 ExtractedPanePlacement::FloatingDefault { min_height }
+            } else if let Some(stack) = root_stack {
+                ExtractedPanePlacement::TiledStack {
+                    members: stack.members.len(),
+                }
             } else {
                 ExtractedPanePlacement::Tiled
             };

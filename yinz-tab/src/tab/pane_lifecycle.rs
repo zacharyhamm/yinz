@@ -89,12 +89,18 @@ impl Tab {
         self.pending_command_respawns.remove(&id);
         if !ignore_suppressed_panes
             && !id_stands_in_for_a_pane
-            && self.pane_is_stack_list_member(&id)
-            && self.close_stack_list_member(id, exit_status)
+            && let Some(list) = self.stack_list_id_of_member(&id)
         {
-            self.announce_pane_closed(id);
-            self.repair_focus_after_pane_removal();
-            return;
+            let removes_slot = self
+                .tiled_panes
+                .panes_contain(&self.stack_lists[&list].visible)
+                && !self.worker_slot_survives_removal(id);
+            if self.close_stack_list_member(id, exit_status) {
+                self.announce_pane_closed(id);
+                self.relayout_after_slot_removal(removes_slot);
+                self.repair_focus_after_pane_removal();
+                return;
+            }
         }
         // we need to ignore suppressed panes when we toggle a pane to be floating/embedded(tiled)
         // this is because in that case, while we do use this logic, we're not actually closing the
@@ -183,15 +189,19 @@ impl Tab {
                 self.announce_pane_closed(id);
             }
             if was_tiled {
-                if !keeps_worker_slot && self.auto_layout && !self.swap_layouts.is_tiled_damaged() {
-                    self.swap_layouts.set_is_tiled_damaged();
-                    self.relayout_tiled_panes(false).non_fatal();
-                }
+                self.relayout_after_slot_removal(!keeps_worker_slot);
                 self.resize_all_stack_list_hidden_members();
             }
             self.repair_focus_after_pane_removal();
         }
     }
+    fn relayout_after_slot_removal(&mut self, removes_slot: bool) {
+        if removes_slot && self.auto_layout && !self.swap_layouts.is_tiled_damaged() {
+            self.swap_layouts.set_is_tiled_damaged();
+            self.relayout_tiled_panes(false).non_fatal();
+        }
+    }
+
     fn reconnect_restoration_chain(&mut self, id: PaneId, successor: Option<super::StandIn>) {
         let successor = successor.filter(|stand_in| self.has_pane_with_pid(&stand_in.pane_id));
         for predecessor in self.suppressed_panes.values_mut() {
@@ -499,7 +509,7 @@ impl Tab {
     /// Every path that takes a pane out of the tab owes them this; the ones that swap a pane out
     /// rather than shrinking the layout are the ones that used to forget.
     pub(super) fn announce_pane_closed(&mut self, id: PaneId) {
-        self.worker_stacks.remove(&id);
+        self.release_worker_ownership(id);
         let _ = self.senders.send_to_plugin(PluginInstruction::Update(vec![(
             None,
             None,
@@ -710,30 +720,24 @@ impl Tab {
         if !self.suppressed_panes.contains_key(&pane_id) {
             return false;
         }
-        let has_room = if should_float_if_hidden {
-            self.floating_panes.find_room_for_new_pane().is_some()
-        } else {
-            self.tiled_panes.has_room_for_new_pane()
-        };
-        if !has_room {
-            log::error!(
-                "No room to show pane {:?}, leaving it hidden rather than dropping it",
-                pane_id
-            );
-            return true;
-        }
-        let Some(pane) = self
-            .suppressed_panes
-            .remove(&pane_id)
-            .map(|suppressed| suppressed.pane)
-        else {
-            return false;
-        };
         if should_float_if_hidden {
-            self.add_floating_pane(pane, pane_id, None, true, None)
-                .non_fatal();
-        } else {
-            self.add_tiled_pane(pane, pane_id, false, None).non_fatal();
+            if self.floating_panes.find_room_for_new_pane().is_some()
+                && let Some(entry) = self.suppressed_panes.remove(&pane_id)
+            {
+                self.add_floating_pane(entry.pane, pane_id, None, true, None)
+                    .non_fatal();
+            }
+        } else if let Some(placement) = self.placement_to_embed(pane_id, true)
+            && let Some(mut entry) = self.suppressed_panes.remove(&pane_id)
+        {
+            match self.apply_tiled_placement(entry.pane, pane_id, placement, None, false) {
+                Ok(Some(pane)) => {
+                    entry.pane = pane;
+                    self.suppressed_panes.insert(pane_id, entry);
+                },
+                Ok(None) => {},
+                Err(error) => Err::<(), _>(error).non_fatal(),
+            }
         }
         true
     }
@@ -997,6 +1001,7 @@ impl Tab {
         is_ui: bool,
         without_relayout: bool,
         separate: bool,
+        preserve_focus: bool,
     ) -> Option<TiledPlacement> {
         if self.reserved_layout_slot && !self.is_pending && !separate && !is_ui {
             return Some(TiledPlacement::Reserved);
@@ -1005,12 +1010,18 @@ impl Tab {
             && !self.swap_layouts.is_tiled_damaged()
             && !without_relayout
             && !separate;
-        if auto_layout && !self.is_pending && !self.worker_stacks.is_empty() {
-            if let Some(prepared) = self.prepare_tiled_swap(Some((pane_id, run)), false, false) {
+        if auto_layout
+            && !self.is_pending
+            && (!self.worker_stacks.is_empty()
+                || (preserve_focus && self.tiled_panes.has_separately_focused_panes()))
+        {
+            if let Some(prepared) =
+                self.prepare_tiled_swap(Some((pane_id, run)), None, preserve_focus, false)
+            {
                 return Some(TiledPlacement::Swap(prepared));
             }
             return self
-                .worker_split()
+                .worker_split(1)
                 .map(|(anchor, direction)| TiledPlacement::Split(anchor, direction));
         }
         Some(TiledPlacement::Grid { auto_layout })
@@ -1019,7 +1030,7 @@ impl Tab {
     /// Return the live pane, including any pane tabs it carries, if placement fails.
     fn try_add_tiled_pane(
         &mut self,
-        mut pane: Box<dyn Pane>,
+        pane: Box<dyn Pane>,
         pane_id: PaneId,
         without_relayout: bool,
         client_id: Option<ClientId>,
@@ -1031,9 +1042,21 @@ impl Tab {
             crate::panes::is_ui_pane(pane.as_ref()),
             without_relayout,
             separate,
+            client_id.is_none(),
         ) else {
             return Ok(Some(pane));
         };
+        self.apply_tiled_placement(pane, pane_id, placement, client_id, separate)
+    }
+
+    fn apply_tiled_placement(
+        &mut self,
+        mut pane: Box<dyn Pane>,
+        pane_id: PaneId,
+        placement: TiledPlacement,
+        client_id: Option<ClientId>,
+        separate: bool,
+    ) -> Result<Option<Box<dyn Pane>>> {
         self.agent_tab_cleanup_allowed = false;
         if self.tiled_panes.fullscreen_is_active() {
             self.tiled_panes.unset_fullscreen();
@@ -1122,6 +1145,80 @@ impl Tab {
         }
         Ok(None)
     }
+    pub(super) fn embed_floating_pane(
+        &mut self,
+        id: PaneId,
+        client: Option<ClientId>,
+    ) -> Result<bool> {
+        let Some(placement) = self.placement_to_embed(id, client.is_none()) else {
+            return Ok(false);
+        };
+        let visible = self.floating_panes.panes_are_visible();
+        let focused = self.floating_panes.clients_focused_on(&id);
+        let pane = self
+            .extract_pane(id, true)
+            .context("extract floating pane for embedding")?;
+        if let Some(mut pane) = self.apply_tiled_placement(pane, id, placement, client, false)? {
+            self.retain_pane_tabs_transfer(&mut pane);
+            self.floating_panes.add_pane(id, pane);
+            if visible {
+                self.show_floating_panes();
+            }
+            for client in focused {
+                self.floating_panes.focus_pane(id, client);
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn placement_to_embed(&mut self, id: PaneId, preserve_focus: bool) -> Option<TiledPlacement> {
+        let pane = self.get_pane_with_id(id)?;
+        let run = pane.invoked_with().clone();
+        let is_ui = crate::panes::is_ui_pane(pane);
+        self.available_tiled_placement(id, &run, is_ui, preserve_focus)
+    }
+
+    fn available_tiled_placement(
+        &mut self,
+        id: PaneId,
+        run: &Option<Run>,
+        is_ui: bool,
+        preserve_focus: bool,
+    ) -> Option<TiledPlacement> {
+        let placement = self.tiled_placement(id, run, is_ui, false, false, preserve_focus)?;
+        if matches!(placement, TiledPlacement::Grid { .. })
+            && !self.tiled_panes.has_room_for_new_pane()
+        {
+            return None;
+        }
+        Some(placement)
+    }
+
+    fn tiled_stack_placement(
+        &mut self,
+        id: PaneId,
+        run: &Option<Run>,
+        members: usize,
+    ) -> Option<TiledPlacement> {
+        if self.auto_layout
+            && !self.is_pending
+            && !self.swap_layouts.is_tiled_damaged()
+            && let Some(swap) = self.prepare_tiled_swap(Some((id, run)), Some(members), true, false)
+        {
+            return Some(TiledPlacement::Swap(swap));
+        }
+        if self.tiled_panes.has_no_content_in_viewport() {
+            let viewport = self.get_viewport();
+            return (viewport.rows
+                >= yinz_panes::pane::MIN_TERMINAL_HEIGHT + members.saturating_sub(1)
+                && viewport.cols >= yinz_panes::pane::MIN_TERMINAL_WIDTH)
+                .then_some(TiledPlacement::Grid { auto_layout: false });
+        }
+        self.worker_split(members)
+            .map(|(anchor, direction)| TiledPlacement::Split(anchor, direction))
+    }
+
     /// Whether [`Self::accept_extracted_pane`] would take a pane arriving with `placement`.
     ///
     /// Asked by callers *before* they take a pane out of its tab, so a refusal leaves the pane
@@ -1144,12 +1241,11 @@ impl Tab {
                 .floating_panes
                 .find_room_for_new_pane()
                 .is_some_and(|geometry| geometry.rows.as_usize() >= *min_height),
-            ExtractedPanePlacement::Tiled => {
-                match self.tiled_placement(pane_id, run, is_ui, false, false) {
-                    Some(TiledPlacement::Grid { .. }) => self.tiled_panes.has_room_for_new_pane(),
-                    Some(_) => true,
-                    None => false,
-                }
+            ExtractedPanePlacement::Tiled => self
+                .available_tiled_placement(pane_id, run, is_ui, true)
+                .is_some(),
+            ExtractedPanePlacement::TiledStack { members } => {
+                self.tiled_stack_placement(pane_id, run, *members).is_some()
             },
         }
     }
@@ -1200,10 +1296,27 @@ impl Tab {
                 self.add_floating_pane(pane, pane_id, Some(floating_pane_coordinates), false, None)
                     .non_fatal();
             },
-            ExtractedPanePlacement::Tiled => {
-                match self.try_add_tiled_pane(pane, pane_id, false, None, false) {
+            ExtractedPanePlacement::TiledStack { .. } | ExtractedPanePlacement::Tiled => {
+                let prepared = if let ExtractedPanePlacement::TiledStack { members } = placement {
+                    self.tiled_stack_placement(pane_id, pane.invoked_with(), members)
+                } else {
+                    self.available_tiled_placement(
+                        pane_id,
+                        pane.invoked_with(),
+                        crate::panes::is_ui_pane(pane.as_ref()),
+                        true,
+                    )
+                };
+                let Some(prepared) = prepared else {
+                    return AcceptedPane::NoRoom(pane);
+                };
+                match self.apply_tiled_placement(pane, pane_id, prepared, None, false) {
                     Ok(Some(pane)) => return AcceptedPane::NoRoom(pane),
-                    Ok(None) => {},
+                    Ok(None) => {
+                        if matches!(placement, ExtractedPanePlacement::TiledStack { .. }) {
+                            self.reserved_layout_slot = false;
+                        }
+                    },
                     Err(error) => Err::<(), _>(error).non_fatal(),
                 }
             },
