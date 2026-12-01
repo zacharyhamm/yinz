@@ -196,12 +196,13 @@ impl Sixels {
 
     /// Validate every raster, staging it for painting only when its anchor has an owner.
     pub(super) fn decode_chunk(&mut self, payload: &[u8], anchor: Option<(usize, usize)>) -> bool {
+        let Some((x, y)) = anchor else {
+            return Raster::parse(payload, None).is_some();
+        };
         let Some(image) = decode(payload) else {
             return false;
         };
-        if let Some((x, y)) = anchor {
-            self.pending.push((x, y, image));
-        }
+        self.pending.push((x, y, image));
         true
     }
 
@@ -274,73 +275,77 @@ impl Sixels {
 }
 
 pub fn decode(payload: &[u8]) -> Option<Image> {
-    let mut raster = Raster::new();
-    let mut parser = Parser::new();
-    for byte in payload {
-        parser.advance(byte, |event| raster.event(event));
-    }
-    for byte in b"\x1b\\" {
-        parser.advance(byte, |event| raster.event(event));
-    }
-    raster.finish()
+    let mut pixels = RasterPixels::new();
+    let (width, height) = Raster::parse(payload, Some(&mut pixels))?;
+    Some(pixels.into_image(width, height))
 }
 
-struct Raster {
-    registers: BTreeMap<u16, [u8; 3]>,
-    current: u16,
+#[derive(Default)]
+struct Raster<'a> {
     x: usize,
     band_y: usize,
-    rows: Vec<Vec<[u8; 4]>>,
-    background: [u8; 4],
+    painted_width: usize,
+    painted_height: usize,
     declared: Option<(usize, usize)>,
     refused: bool,
+    pixels: Option<&'a mut RasterPixels>,
 }
 
-impl Raster {
-    fn new() -> Self {
-        let background = {
-            let [red, green, blue] = color::DEFAULT_BACKGROUND;
-            [red, green, blue, 255]
+impl<'a> Raster<'a> {
+    fn parse(payload: &[u8], pixels: Option<&'a mut RasterPixels>) -> Option<(usize, usize)> {
+        let mut raster = Self {
+            pixels,
+            ..Default::default()
         };
-        Self {
-            registers: default_registers(),
-            current: 0,
-            x: 0,
-            band_y: 0,
-            rows: Vec::new(),
-            background,
-            declared: None,
-            refused: false,
+        let mut parser = Parser::new();
+        for byte in payload.iter().chain(b"\x1b\\") {
+            parser.advance(byte, |event| raster.event(event));
+            if raster.refused {
+                return None;
+            }
         }
+        let (width, height) = raster
+            .declared
+            .unwrap_or((raster.painted_width, raster.painted_height));
+        (width > 0 && height > 0 && Self::valid_size(width, height)).then_some((width, height))
     }
 
     fn event(&mut self, event: SixelEvent) {
-        if self.refused {
-            return;
-        }
         match event {
             SixelEvent::Dcs {
                 transparent_background,
                 ..
             } => {
-                if transparent_background == Some(1) {
-                    self.background = [0, 0, 0, 0];
+                if transparent_background == Some(1)
+                    && let Some(pixels) = &mut self.pixels
+                {
+                    pixels.background = [0, 0, 0, 0];
                 }
             },
             SixelEvent::RasterAttribute {
                 ph: Some(width),
                 pv: Some(height),
                 ..
-            } => self.declare(width, height),
+            } => {
+                self.refused |= !Self::valid_size(width, height);
+                self.declared = Some((width, height));
+            },
             SixelEvent::RasterAttribute { .. } => {},
             SixelEvent::ColorIntroducer {
                 color_number,
                 color_coordinate_system,
             } => {
-                if let Some(system) = color_coordinate_system {
-                    self.registers.insert(color_number, resolve(system));
+                if let Some(pixels) = &mut self.pixels {
+                    if let Some(system) = color_coordinate_system {
+                        pixels.registers.insert(color_number, resolve(system));
+                    }
+                    let [r, g, b] = pixels
+                        .registers
+                        .get(&color_number)
+                        .copied()
+                        .unwrap_or([0; 3]);
+                    pixels.color = [r, g, b, 255];
                 }
-                self.current = color_number;
             },
             SixelEvent::Data { byte } => self.data(byte, 1),
             SixelEvent::Repeat {
@@ -350,98 +355,84 @@ impl Raster {
             SixelEvent::GotoBeginningOfLine => self.x = 0,
             SixelEvent::GotoNextLine => {
                 self.x = 0;
-                self.band_y += BAND;
+                self.band_y = (self.band_y + BAND).min(MAX_SIXEL_DIMENSION);
             },
             SixelEvent::End | SixelEvent::UnknownSequence(_) => {},
         }
     }
 
-    fn declare(&mut self, width: usize, height: usize) {
+    fn valid_size(width: usize, height: usize) -> bool {
         if width == 0 || height == 0 || width > MAX_SIXEL_DIMENSION || height > MAX_SIXEL_DIMENSION
         {
-            self.refuse(format!("a sixel image of {}x{} px", width, height));
-            return;
+            report!("refusing a sixel image of {}x{} px", width, height);
+            return false;
         }
         if width * height * 4 > MAX_SIXEL_RGBA_BYTES {
-            self.refuse(format!("a sixel image of {} bytes", width * height * 4));
-            return;
+            report!("refusing a sixel image of {} bytes", width * height * 4);
+            return false;
         }
-        self.declared = Some((width, height));
-    }
-
-    fn refuse(&mut self, what: String) {
-        report!("refusing {}", what);
-        self.refused = true;
-        self.rows.clear();
+        true
     }
 
     fn data(&mut self, byte: u8, count: usize) {
         if !(0x3f..=0x7e).contains(&byte) {
             return;
         }
+        let start = self.x;
+        self.x = (start + count).min(MAX_SIXEL_DIMENSION);
+        let (width, height) = self
+            .declared
+            .unwrap_or((MAX_SIXEL_DIMENSION, MAX_SIXEL_DIMENSION));
+        // Blank columns advance the cursor. Only set bits inside the raster
+        // contribute to the inferred dimensions, even when discarding pixels.
+        let end = self.x.min(width);
         let bits = byte - 0x3f;
-        let color = self.color();
-        for _ in 0..count {
-            if self.x >= MAX_SIXEL_DIMENSION {
-                return;
-            }
-            for bit in 0..BAND {
-                if bits & (1 << bit) != 0 {
-                    self.paint(self.x, self.band_y + bit, color);
+        if bits == 0 || start >= end {
+            return;
+        }
+        for bit in 0..BAND.min(height.saturating_sub(self.band_y)) {
+            if bits & (1 << bit) != 0 {
+                let y = self.band_y + bit;
+                self.painted_width = self.painted_width.max(end);
+                self.painted_height = self.painted_height.max(y + 1);
+                if let Some(pixels) = &mut self.pixels {
+                    pixels.paint_run(y, start, end);
                 }
             }
-            self.x += 1;
+        }
+    }
+}
+
+struct RasterPixels {
+    registers: BTreeMap<u16, [u8; 3]>,
+    color: [u8; 4],
+    rows: Vec<Vec<[u8; 4]>>,
+    background: [u8; 4],
+}
+
+impl RasterPixels {
+    fn new() -> Self {
+        let [red, green, blue] = color::DEFAULT_BACKGROUND;
+        Self {
+            registers: default_registers(),
+            color: [0, 0, 0, 255],
+            rows: Vec::new(),
+            background: [red, green, blue, 255],
         }
     }
 
-    fn color(&self) -> [u8; 4] {
-        let [red, green, blue] = self
-            .registers
-            .get(&self.current)
-            .copied()
-            .unwrap_or([0, 0, 0]);
-        [red, green, blue, 255]
-    }
-
-    fn paint(&mut self, x: usize, y: usize, color: [u8; 4]) {
-        if x >= MAX_SIXEL_DIMENSION || y >= MAX_SIXEL_DIMENSION {
-            return;
-        }
-        if let Some((width, height)) = self.declared
-            && (x >= width || y >= height)
-        {
-            return;
-        }
+    fn paint_run(&mut self, y: usize, start: usize, end: usize) {
         while self.rows.len() <= y {
             self.rows.push(Vec::new());
         }
         let row = &mut self.rows[y];
-        if row.len() <= x {
-            row.resize(x + 1, self.background);
+        if row.len() < end {
+            row.resize(end, self.background);
         }
-        row[x] = color;
+        row[start..end].fill(self.color);
     }
 
-    fn finish(self) -> Option<Image> {
-        if self.refused {
-            return None;
-        }
-        let width = match self.declared {
-            Some((width, _)) => width,
-            None => self.rows.iter().map(|row| row.len()).max().unwrap_or(0),
-        };
-        let height = match self.declared {
-            Some((_, height)) => height,
-            None => self.rows.len(),
-        };
-        if width == 0 || height == 0 {
-            return None;
-        }
-        if width * height * 4 > MAX_SIXEL_RGBA_BYTES {
-            report!("refusing a sixel image of {} bytes", width * height * 4);
-            return None;
-        }
-
+    fn into_image(self, width: usize, height: usize) -> Image {
         let mut pixels = Vec::with_capacity(width * height * 4);
         for row in 0..height {
             let painted = self.rows.get(row);
@@ -454,11 +445,11 @@ impl Raster {
             }
         }
 
-        Some(Image {
+        Image {
             width: width as u32,
             height: height as u32,
             pixels,
-        })
+        }
     }
 }
 

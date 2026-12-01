@@ -386,11 +386,15 @@ fn native_graphics_popup_recuts_clean_panes_and_restores_them_when_it_leaves() {
     });
     assert_eq!(scene.viewers[&A].of_width(60), vec![whole_image()]);
 
-    // A menu opens over the image while its pane does not render.
-    let records = scene.pass(Pass {
-        popups: vec![(A, menu)],
-        ..Default::default()
-    });
+    // A menu opens after the session cell size changes. The clean pane's retained
+    // chunks still use the cell size of the original render.
+    let records = scene.pass_at(
+        Pass {
+            popups: vec![(A, menu)],
+            ..Default::default()
+        },
+        SMALL_CELL,
+    );
     assert!(
         records[&A]
             .iter()
@@ -406,7 +410,8 @@ fn native_graphics_popup_recuts_clean_panes_and_restores_them_when_it_leaves() {
     );
     assert!(sixel_footprints(&records[&A]).is_empty());
     let a = &scene.viewers[&A];
-    assert!(!a.placements.is_empty());
+    // The strip above the menu is one original 20-pixel row tall.
+    assert!(a.placements.values().any(|p| p.source == (0, 0, 60, 20)));
     for cells in a.footprints(CELL) {
         assert!(!intersects(cells, menu), "{cells:?} shows through the menu");
     }

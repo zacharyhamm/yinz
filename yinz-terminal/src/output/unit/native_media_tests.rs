@@ -1,25 +1,37 @@
 use super::*;
 
 #[test]
-fn native_sixel_crop_trims_height_to_fit_the_rgba_budget() {
-    let image = SizeInPixels {
-        width: 9_000,
-        height: 4_000,
+fn native_sixel_damage_intersects_the_same_source_crop_as_a_full_repaint() {
+    let crop = |(image_width, image_height), x, y, width, height| {
+        sixel_crop_size(
+            &SixelImageChunk {
+                sixel_image_pixel_x: x,
+                sixel_image_pixel_y: y,
+                sixel_image_pixel_width: width,
+                sixel_image_pixel_height: height,
+                ..Default::default()
+            },
+            SizeInPixels {
+                width: image_width,
+                height: image_height,
+            },
+        )
+        .map(|size| (size.width, size.height))
     };
-    let chunk = SixelImageChunk {
-        sixel_image_pixel_x: 808,
-        sixel_image_pixel_width: 9_000,
-        sixel_image_pixel_height: 4_000,
-        ..Default::default()
-    };
-    // 8192 pixels per row leaves exactly 3200 rows in 100 MiB.
-    assert_eq!(
-        sixel_crop_size(&chunk, image),
-        Some(SizeInPixels {
-            width: 8192,
-            height: 3200
-        })
-    );
+    let square = (6000, 6000);
+    let (width, height) = crop(square, 0, 0, 6000, 6000).unwrap();
+    assert_eq!((width, height), (6000, 4369));
+    assert_eq!(crop(square, 0, height - 9, width, 20), Some((width, 9)));
+    assert_eq!(crop(square, 0, height, width, 20), None);
+    assert_eq!(crop(square, 250, height + 1, 10, 20), None);
+
+    let wide = (12_000, 4000);
+    let (width, height) = crop(wide, 0, 0, 12_000, 4000).unwrap();
+    assert_eq!((width, height), (10_000, 2621));
+    assert_eq!(crop(wide, width - 8, height - 5, 40, 12), Some((8, 5)));
+    assert_eq!(crop(wide, width, 0, 40, 12), None);
+
+    assert_eq!(crop((10, 12_000), 0, 9999, 10, 20), Some((10, 1)));
 }
 
 #[test]

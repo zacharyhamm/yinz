@@ -1214,9 +1214,9 @@ one offset.
 
 The tab follows the smallest attached client. A recipient is smaller than its
 tab only while a reflow is pending or refused, for example for a stack that
-cannot fit. Cells are then cropped to the recipient's grid and the cursor is
-hidden until it is back inside. Pane rectangles keep their tab extent and
-identify which pane owns each image anchor.
+cannot fit. The frame clips cells and pane rectangles to the recipient's grid
+and hides the cursor until it is back inside. The pane rectangles identify
+which pane owns each image anchor.
 
 A full repaint carries the complete cells, geometry and cursor. Full repaints
 follow a new attachment, a resize, a presentation change or a display clear.
@@ -1227,10 +1227,11 @@ Reattaching starts a fresh sequence.
 Kitty placements and Sixel slices follow the scene the client sees. When a pane
 moves or resizes, its images arrive at the new anchors and the old ones are
 taken down. A hidden pane's placements are retired and come back when it shows
-again. Its Sixel cells are painted over by whatever covers them. Before sending
-an image, the server crops it to the visible content of its source pane and
-omits fully clipped images. Anchors share the client's presentation offset.
-During reflow, the server clips images to the recipient's visible grid.
+again. Its Sixel cells are painted over by whatever covers them. The server
+crops each chunk to its source pane's full content rectangle using the cell
+size that produced the chunk. It omits empty crops and anchors outside the
+recipient's grid. Anchors share the client's presentation offset. The viewer
+uses its own cell size for the final crop to the visible pane rectangle.
 
 Floating panes, overlay panes and translucent layers cut the images beneath
 them, as they do for ANSI hosts. Native frames also cut images under every
@@ -1278,7 +1279,10 @@ Sixel stays inline, with no residency or acknowledgement. Every render of a
 pane's rows re-sends the visible Sixel slices for those rows. Text written over
 a Sixel erases the covered pixels on the server. A re-sent slice shows those
 pixels as the image's background: transparent when the image asked for one
-(`P2=1`), otherwise the background colour.
+(`P2=1`), otherwise the background colour. For an oversized Sixel, every
+slice uses the same top-left crop of the source image. The crop is at most
+10,000 pixels on either axis, with height further limited to fit 100 MiB of
+RGBA pixels at the cropped width.
 
 Images at z-index 0 and above draw above text, as in Kitty. They cover the
 frame cursor in the cells they occupy. The cursor itself is still hidden under

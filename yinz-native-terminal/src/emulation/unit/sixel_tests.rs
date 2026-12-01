@@ -179,6 +179,39 @@ fn an_empty_image_decodes_to_nothing() {
 }
 
 #[test]
+fn discarded_and_painted_sixels_use_the_same_raster_bounds() {
+    // Two small painted runs far apart imply a 6000 x 6000 canvas.
+    let over_budget = format!("!5999?@{}~", "-".repeat(999));
+    for (body, dimensions) in [
+        ("\"1;1;17;9!50?", Some((17, 9))),
+        ("\"1;1;3;2!50~--~", Some((3, 2))),
+        ("!8?@-!3C!80?", Some((9, 9))),
+        ("!99999@-~", Some((10_000, 12))),
+        ("!25?-!9?", None),
+        ("", None),
+        ("\"1;1;10001;1@", None),
+        ("\"1;1;6000;6000@", None),
+        (&over_budget, None),
+    ] {
+        let payload = sixel(body);
+        let mut owned = store();
+        assert_eq!(
+            owned.decode_chunk(&payload, Some((0, 0))),
+            dimensions.is_some()
+        );
+        owned.commit();
+        assert_eq!(
+            owned.chunks().next().map(|c| (c.width, c.height)),
+            dimensions
+        );
+
+        let mut discarded = store();
+        assert_eq!(discarded.decode_chunk(&payload, None), dimensions.is_some());
+        assert!(discarded.is_empty(), "discarded raster was staged");
+    }
+}
+
+#[test]
 fn a_malformed_payload_is_refused_rather_than_panicking() {
     for payload in [
         &b"\x1bP0;1;0q#not a register@\x1b\\"[..],

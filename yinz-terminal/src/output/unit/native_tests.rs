@@ -2134,6 +2134,20 @@ mod scroll_hints {
     }
 
     #[test]
+    fn native_scroll_hint_indexes_only_panes_inside_the_recipient_grid() {
+        let client = ClientId::new(1);
+        let mut states = HashMap::from([(client, agreed(caps::GEOMETRY | caps::SCROLL))]);
+        let mut output = Output::default();
+        let mut panes = geometry(10);
+        panes.panes[0].x = SIZE.cols as u16;
+        frame(&mut output, &mut states, client, panes.clone(), (0, 7));
+        assert_eq!(
+            frame(&mut output, &mut states, client, panes, (3, 7)),
+            vec![ScrollEntry { pane: 0, lines: 3 }]
+        );
+    }
+
+    #[test]
     fn native_scroll_hint_is_omitted_without_the_agreement() {
         let client = ClientId::new(1);
         let mut states = HashMap::from([(client, agreed(caps::GEOMETRY))]);

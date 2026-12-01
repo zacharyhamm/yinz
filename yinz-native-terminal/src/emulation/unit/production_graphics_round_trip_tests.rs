@@ -1170,16 +1170,63 @@ fn centered_and_cropped_recipients_offset_or_crop_anchors_without_rejecting_fram
             "offset by the presentation: {quad:?}"
         );
     }
-    // Geometry keeps the tab's extent; the image inside the grid shows, the one past its
-    // right edge is clipped or dropped, and every frame was accepted.
+    // The right pane ends at the recipient's edge. Only the left placement is visible.
     assert_eq!(cropped.state.geometry().panes[1].x, 20);
-    assert!(cropped.placements().iter().any(|(cell, _)| *cell == (1, 1)));
-    let grid = pixels_of(rect(0, 0, 30, 6), cropped.metrics);
-    for quad in cropped.kitty_quads() {
-        assert!(
-            overlaps(quad_pixels(&quad), grid) || quad.x >= grid.2 as i32,
-            "{quad:?}"
+    assert_eq!(cropped.state.geometry().panes[1].cols, 10);
+    assert_eq!(cropped.placements(), vec![((1, 1), (0, 0, 60, 40))]);
+}
+
+#[test]
+fn pending_reflow_clips_kitty_and_sixel_at_the_viewers_pixel_edge() {
+    for (cell_width, pane_cols, source_width, visible_width) in
+        [(20, 20, 60, 40), (5, 20, 60, 10), (20, 9, 10, 10)]
+    {
+        let mut scene = Scene::new();
+        scene.panes[0].geometry = Some(pane_rect(rect(0, 0, pane_cols, TAB.rows), PANE_SELECTABLE));
+        scene.feed(0, &kitty_image(1, 1, 8, 90));
+        scene.feed(0, &cup(4, 8));
+        scene.feed(0, &sixel(60, 1, (100, 0, 0)));
+        scene.frame();
+
+        // The tab still has 40 columns. The recipient has two columns starting
+        // at the anchor, and a vertical presentation margin of two rows.
+        let viewer = &mut scene.viewers[0];
+        viewer.size = Size { cols: 10, rows: 14 };
+        viewer.presentation = Some(Presentation {
+            terminal: viewer.size,
+            content: TAB,
+            background: PaletteColor::EightBit(0),
+        });
+        viewer.metrics = metrics(cell_width, 20);
+        viewer.state.set_cell_size(cell_width, 20);
+        scene.repaint_all();
+        scene.frame();
+
+        let viewer = scene.viewer();
+        let geometry = &viewer.state.geometry().panes;
+        assert_eq!(geometry.len(), 1);
+        assert_eq!(
+            (geometry[0].cols, geometry[0].y),
+            (pane_cols.min(10) as u16, 2)
         );
+        assert_eq!(
+            viewer.placements(),
+            vec![((8, 1), (0, 0, source_width, 40))]
+        );
+        assert_eq!(
+            viewer.state.sixels().chunks().next().unwrap().width,
+            source_width
+        );
+        let kitty = viewer.kitty_quads();
+        let sixel = viewer.sixel_quads();
+        assert_eq!((kitty.len(), sixel.len()), (1, 1));
+        for (quad, row) in [(&kitty[0], 1), (&sixel[0], 4)] {
+            assert_eq!((quad.x, quad.y), ((8 * cell_width) as i32, (row + 2) * 20));
+            assert_eq!(
+                quad.width, visible_width,
+                "cell width {cell_width}, pane columns {pane_cols}"
+            );
+        }
     }
 }
 

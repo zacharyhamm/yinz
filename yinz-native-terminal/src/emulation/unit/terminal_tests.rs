@@ -1079,6 +1079,35 @@ mod transfers {
 }
 
 #[test]
+fn an_invalid_orphan_sixel_rejects_the_live_frame() {
+    let mut state = TerminalState::new(2, 8);
+    state.negotiate(caps::Agreement::default(), None);
+    let mut first = FrameBuilder::new(8, 2, 1);
+    first.set_full_repaint(true);
+    first.extend_graphics(&[sixel_at(0, 0, 1, 1)]);
+    first.push_row(0, 0, &run("before"));
+    state.apply_frame(&first.finish()).unwrap();
+    assert!(state.sixels().is_empty());
+
+    let mut next = FrameBuilder::new(8, 2, 2);
+    next.extend_graphics(&[GraphicsRecord::SixelChunk {
+        cell_x: 0,
+        cell_y: 0,
+        pixel_x: 0,
+        pixel_y: 0,
+        pixel_width: 1,
+        pixel_height: 1,
+        payload: b"\x1bP0;1q\x1b\\".to_vec(),
+    }]);
+    next.push_row(0, 0, &run("after"));
+    assert!(
+        matches!(state.apply_frame(&next.finish()), Err(FrameError::Protocol(2, reason)) if reason == "invalid Sixel raster")
+    );
+    assert_eq!(state.applied_seq, Some(1));
+    assert!(row_text(&state, 0).starts_with("before"));
+}
+
+#[test]
 fn replacement_geometry_prunes_orphaned_sixels_before_budget_eviction() {
     let pane = structured_render::PaneRect {
         cols: 256,
