@@ -392,6 +392,7 @@ exec {shim} "$@""#,
     }
 
     fn assert_graphical() {
+        #[cfg(target_os = "linux")]
         assert!(
             std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some(),
             "graphical cases need DISPLAY or WAYLAND_DISPLAY"
@@ -634,6 +635,8 @@ while True:
                 "9",
                 "--cols",
                 "37",
+                "--startup-mode",
+                "maximized",
             ],
             "resize",
         );
@@ -646,15 +649,9 @@ while True:
             "the pane to report the window's grid",
             |r| {
                 let (rows, cols) = r.grid();
-                r.painted() && r.shows(&format!("SIZE-{rows}x{cols}"))
+                // The pane must report the maximized grid after the initial seed.
+                (rows, cols) != (9, 37) && r.painted() && r.shows(&format!("SIZE-{rows}x{cols}"))
             },
-        );
-        let (rows, cols) = replay.grid();
-        // The pane matching a grid other than the seed proves the window's resize crossed.
-        assert_ne!(
-            (rows, cols),
-            (9, 37),
-            "the window kept its seed grid; this case needs a window manager that resizes it"
         );
         // Images through the public command: the window reports its cell size over the
         // forward, the session composes both images, and the recording receives them.
