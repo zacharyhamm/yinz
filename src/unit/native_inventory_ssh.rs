@@ -380,13 +380,15 @@ exec "$INVENTORY_SSH" "$@"
         .split_once(&cancel)
         .context("CLI did not cancel its inventory SSH child")?;
     ensure!(after.contains(&reap), "missing wait for SSH pid {child}");
+    let source = yinz_types::internal_ids::SessionName::new("source");
+    let trace = format!("attach trace: probe {source:?}");
     let scan = log
-        .rsplit_once("ConnStatus send finished")
+        .rsplit_once(&format!("{trace} ConnStatus send finished"))
         .context("missing local probe")?
         .1;
     ensure!(
-        !scan.contains(" reply "),
-        "local probe expired before the signal fence"
+        !scan.contains(&format!("{trace} reply ")),
+        "local probe expired before the signal fence: {scan}"
     );
     ensure!(
         kill(Pid::from_raw(child), None) == Err(nix::errno::Errno::ESRCH),
