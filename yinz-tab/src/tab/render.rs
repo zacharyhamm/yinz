@@ -939,6 +939,11 @@ impl Tab {
             .map(move |(id, pane, extra)| {
                 let geom = pane.render_geom();
                 let inset = pane.get_content_offset();
+                let cols = geom.cols.as_usize().min(u16::MAX as usize);
+                let rows = geom.rows.as_usize().min(u16::MAX as usize);
+                // A collapsed stack has only its title row to allocate to frame insets.
+                let left = inset.left.min(cols).min(u8::MAX as usize);
+                let top = inset.top.min(rows).min(u8::MAX as usize);
                 let mut flags = extra;
                 if inset.left > 0 || inset.top > 0 {
                     flags |= PANE_FRAMED;
@@ -961,12 +966,12 @@ impl Tab {
                 let rect = PaneRect {
                     x: geom.x.min(u16::MAX as usize) as u16,
                     y: geom.y.min(u16::MAX as usize) as u16,
-                    cols: geom.cols.as_usize().min(u16::MAX as usize) as u16,
-                    rows: geom.rows.as_usize().min(u16::MAX as usize) as u16,
-                    left: inset.left.min(u8::MAX as usize) as u8,
-                    top: inset.top.min(u8::MAX as usize) as u8,
-                    right: inset.right.min(u8::MAX as usize) as u8,
-                    bottom: inset.bottom.min(u8::MAX as usize) as u8,
+                    cols: cols as u16,
+                    rows: rows as u16,
+                    left: left as u8,
+                    top: top as u8,
+                    right: inset.right.min(cols - left).min(u8::MAX as usize) as u8,
+                    bottom: inset.bottom.min(rows - top).min(u8::MAX as usize) as u8,
                     flags,
                 };
                 let scroll = yinz_terminal::output::NativePaneScroll {

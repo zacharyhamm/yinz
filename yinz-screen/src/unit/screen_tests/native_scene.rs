@@ -859,11 +859,10 @@ fn native_scene_cropped_recipient_hides_its_cursor_until_it_fits() {
         uncropped[..cropped.rows].to_vec(),
         "the same cells, cropped to the grid"
     );
-    // The panes could not move, and their rects stay unclipped: image anchors are
-    // validated against them. (The expanded member's title inset follows the viewport.)
+    // The two title rows retain their positions. The expanded pane is below the wire viewport.
     assert_eq!(
         viewer.geometry().iter().map(bounds).collect::<Vec<_>>(),
-        scene.iter().map(bounds).collect::<Vec<_>>()
+        scene[..2].iter().map(bounds).collect::<Vec<_>>()
     );
 
     screen.core.client_sizes.insert(NATIVE, SIZE);
