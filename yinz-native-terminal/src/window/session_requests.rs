@@ -42,29 +42,52 @@ fn bounded(inventory: Inventory) -> Outcome {
     Ok(ClientReply::Inventory(inventory))
 }
 
+/// The active connection supplies the machine once. Each new search can then
+/// publish its known-source reply before the host cache has been read.
+pub(super) struct Source {
+    machine: Arc<Destination>,
+    initial: Arc<Outcome>,
+}
+
+impl Source {
+    pub(super) fn new(machine: Destination) -> Self {
+        let initial = Arc::new(loading(&machine));
+        Self {
+            machine: Arc::new(machine),
+            initial,
+        }
+    }
+}
+
 fn loading(machine: &Destination) -> Outcome {
-    let mut entries = vec![Entry {
-        destination: Destination::Local,
-        name: None,
-        status: "loading…".into(),
-        current: false,
-        saved: false,
-    }];
+    let mut inventory = Inventory {
+        current_machine: Destination::Local,
+        current_server_only: false,
+        entries: vec![Entry {
+            destination: Destination::Local,
+            name: None,
+            status: "loading…".into(),
+            current: false,
+            saved: false,
+        }],
+    };
     if let Destination::Remote(alias) = machine {
-        // The alias occurs twice even before JSON escaping.
-        if alias.len() > LIMIT / 2 {
+        // Measure the fixed fields with empty aliases. Validated SSH aliases
+        // contain no JSON escapes, and the UTF-8 bytes occur exactly twice.
+        inventory.current_machine = Destination::Remote(String::new());
+        inventory.entries.push(Entry {
+            destination: Destination::Remote(String::new()),
+            ..inventory.entries[0].clone()
+        });
+        let mut budget = Budget(LIMIT);
+        serde_json::to_writer(&mut budget, &inventory).map_err(|_| TOO_LARGE.to_owned())?;
+        if alias.len() > budget.0 / 2 {
             return Err(TOO_LARGE.into());
         }
-        entries.push(Entry {
-            destination: machine.clone(),
-            ..entries[0].clone()
-        });
+        inventory.entries[1].destination = machine.clone();
     }
-    bounded(Inventory {
-        current_machine: machine.clone(),
-        current_server_only: false,
-        entries,
-    })
+    inventory.current_machine = machine.clone();
+    Ok(ClientReply::Inventory(inventory))
 }
 
 #[derive(Default)]
@@ -287,7 +310,7 @@ impl Requests {
     pub(super) fn dispatch(
         &mut self,
         request: ClientRequest,
-        machine: &Arc<Destination>,
+        source: &Source,
         paths: &Arc<RuntimePaths>,
         env: &Arc<EnvironmentVariables>,
         wake: &ReaderWake,
@@ -305,14 +328,14 @@ impl Requests {
                     .shutdown
                     .generation()
                     .map_err(|error| error.to_string())?;
-                let initial = Arc::new(loading(machine));
+                let initial = source.initial.clone();
                 let snapshot = Arc::new(Mutex::new(initial.clone()));
                 self.current = Some((id, snapshot.clone()));
                 self.pending = Some(Scan {
                     #[cfg(test)]
                     hooks: self.hooks.clone(),
                     paths: paths.clone(),
-                    machine: machine.clone(),
+                    machine: source.machine.clone(),
                     env: env.clone(),
                     cancelled,
                     snapshot: snapshot.clone(),

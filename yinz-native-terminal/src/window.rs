@@ -123,7 +123,7 @@ const INVENTORY_WAKE: u64 = u64::MAX - 1;
 
 struct App {
     requests: session_requests::Requests,
-    inventory_machine: Arc<yinz_types::session_destination::Destination>,
+    inventory_source: session_requests::Source,
     inventory_env: Arc<yinz_types::envs::EnvironmentVariables>,
     endpoint: session::Endpoint,
     handshake: session::Handshake,
@@ -1854,7 +1854,9 @@ impl App {
         retained.set_contrast(config.terminal.minimum_contrast_ratio());
         Ok(Self {
             requests: Default::default(),
-            inventory_machine: Arc::new(yinz_types::session_destination::Destination::Local),
+            inventory_source: session_requests::Source::new(
+                yinz_types::session_destination::Destination::Local,
+            ),
             inventory_env: Arc::new(config.env),
             surfaces: None,
             wake_reader,
@@ -2199,6 +2201,7 @@ impl App {
         self.write_timeout = connection.write_timeout;
         let (tx, rx) = reader_queue();
         let sender = AttachedSender(connection.sender);
+        self.requests.shutdown.install(&sender.0)?;
         let wake_reader = self.wake_reader.clone();
         let id = self.connection_id;
         let recoverable = self.recovery.is_some();
@@ -2215,8 +2218,7 @@ impl App {
                     error
                 }
             })?;
-        self.requests.shutdown.install(&sender.0)?;
-        self.inventory_machine = Arc::new(self.endpoint.machine());
+        self.inventory_source = session_requests::Source::new(self.endpoint.machine());
         self.sender = Some(sender);
         self.indexed_startup = connection.indexed.then(|| connection.name.clone());
         self.args.session_name = Some(connection.name);
@@ -2908,7 +2910,7 @@ impl App {
             ServerToClientMsg::SessionRequest(request) => {
                 let outcome = self.requests.dispatch(
                     request.request,
-                    &self.inventory_machine,
+                    &self.inventory_source,
                     &self.paths,
                     &self.inventory_env,
                     &self.wake_reader,
@@ -3311,7 +3313,7 @@ impl App {
         }
         self.connection_id = pending.id;
         self.endpoint = pending.endpoint();
-        self.inventory_machine = Arc::new(self.endpoint.machine());
+        self.inventory_source = session_requests::Source::new(self.endpoint.machine());
         self.write_timeout = pending.write_timeout();
         self.messages = Some(pending.messages);
         self.sender = pending.sender;

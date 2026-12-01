@@ -389,7 +389,7 @@ fn native_session_inventory_reply_policy_refuses_large_snapshots_and_restores_no
         peer.window.app.write_timeout = timeout;
         peer.socket.set_write_timeout(timeout).unwrap();
         let host = "a".repeat(256 * 1024);
-        peer.window.app.inventory_machine = Arc::new(Destination::Remote(host));
+        peer.window.app.inventory_source = session_requests::Source::new(Destination::Remote(host));
         for _ in 0..2 {
             let error = peer
                 .request(ClientRequest::Inventory("loading".into()))
@@ -397,7 +397,7 @@ fn native_session_inventory_reply_policy_refuses_large_snapshots_and_restores_no
             assert!(error.contains("256 KiB"), "{error}");
             assert_eq!(peer.socket.write_timeout().unwrap(), timeout);
         }
-        peer.window.app.inventory_machine = Arc::new(Destination::Local);
+        peer.window.app.inventory_source = session_requests::Source::new(Destination::Local);
         peer.window.app.requests.hooks.local = Some(Arc::new(|_| {
             use yinz_cli::session_picker::{Destination as Pick, PickerRow};
             Ok(vec![PickerRow {
