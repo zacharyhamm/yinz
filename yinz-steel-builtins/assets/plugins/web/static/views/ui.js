@@ -39,6 +39,18 @@ export function usePoller({ key, run, intervalMs, enabled = true, paused = false
   const runRef = useRef(run);
   runRef.current = run;
   const pollerRef = useRef(null);
+  const refreshOnResume = useRef(null);
+  function syncVisibility(poller) {
+    const visible = !pausedRef.current && !env.visibility.isHidden();
+    if (visible && refreshOnResume.current === poller) {
+      refreshOnResume.current = null;
+      // visibilityChanged starts a read or restores its retry timer when idle.
+      // An outstanding read predates the mutation and needs a successor.
+      if (poller.state.loading) poller.refresh({ afterInflight: true });
+    }
+    if (poller.requestId) poller.visibilityChanged();
+    else if (!pausedRef.current) poller.start();
+  }
   useEffect(() => {
     if (!enabled) {
       setState(null);
@@ -51,21 +63,25 @@ export function usePoller({ key, run, intervalMs, enabled = true, paused = false
       onUpdate: setState,
     });
     pollerRef.current = poller;
-    const unsubscribe = env.visibility.subscribe(() => poller.visibilityChanged());
+    const unsubscribe = env.visibility.subscribe(() => syncVisibility(poller));
     return () => {
       unsubscribe();
       poller.stop();
+      if (refreshOnResume.current === poller) refreshOnResume.current = null;
       if (pollerRef.current === poller) pollerRef.current = null;
     };
   }, [key, enabled]);
   useEffect(() => {
     const poller = pollerRef.current;
-    if (!poller) return;
-    if (poller.requestId) poller.visibilityChanged();
-    else if (!paused) poller.start();
+    if (poller) syncVisibility(poller);
   }, [key, enabled, paused]);
   useEffect(() => { pollerRef.current?.setIntervalMs(intervalMs); }, [intervalMs]);
-  const refresh = useCallback((options) => (!pausedRef.current && pollerRef.current ? pollerRef.current.refresh(options) : Promise.resolve(null)), []);
+  const refresh = useCallback((options) => {
+    const poller = pollerRef.current;
+    if (poller && !pausedRef.current) return poller.refresh(options);
+    if (poller && options?.afterInflight) refreshOnResume.current = poller;
+    return Promise.resolve(null);
+  }, []);
   const requestId = useCallback(() => pollerRef.current?.requestId ?? 0, []);
   return [enabled ? state : null, refresh, requestId];
 }

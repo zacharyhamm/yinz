@@ -2005,6 +2005,13 @@ async function desktopSplitNavigation(open) {
   await page.reload();
   await expectSelection(page, peer, 'details');
   await textUntil(page, '#agent-group-title', 'Reviews', 'direct link opened the peer group');
+  fx.rows = [local, other, unavailable];
+  await fixturePoll(page, fx, '/api/agents');
+  check(!await exists(page, selectedCard), 'departed peer remained selected');
+  await page.setViewportSize({ width: 719, height: 720 });
+  await until('explicit detail hides the list', async () => !await exists(page, '.list-page'));
+  await page.setViewportSize({ width: 720, height: 720 });
+  await textUntil(page, '#agent-group-title', 'Reviews', 'resizing retained the last visible group');
   await page.evaluate((hash) => { location.hash = hash; }, details);
   await expectSelection(page, other, 'details');
   const anotherRun = detailHash('another-run', 'timeline', other.id);
@@ -2033,6 +2040,11 @@ async function desktopSplitNavigation(open) {
   fx.rows = [local, legacy];
   await page.goto(`${ORIGIN}/${detailHash(legacy.run, 'details', legacy.id)}&bind=0`);
   await expectSelection(page, legacy, 'details');
+  fx.rows = [local, { ...legacy, detail_id: peer.detail_id }];
+  await fixturePoll(page, fx, '/api/agents');
+  await expectSelection(page, legacy, 'details');
+  check(await exists(page, '#banner-stored') && !await exists(page, '#composer-input'),
+    'publishing the scoped ID enabled live controls on a stored URL');
   await page.click('#details-previous');
   await expectSelection(page, legacy, 'timeline');
   await page.reload();
@@ -2043,6 +2055,35 @@ async function desktopSplitNavigation(open) {
   fx.rows.push({ ...legacy });
   await fixturePoll(page, fx, '/api/agents');
   check(!await exists(page, selectedCard), 'ambiguous source pair retained a selection');
+}
+
+async function desktopPreviewRunChange(open) {
+  for (const historyFirst of [false, true]) {
+    const { page, fx } = await open({ viewport: { width: 1024, height: 720 } });
+    await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+    const agent = row(fx, AGENT_ID, 'busy');
+    fx.rows = [agent];
+    await openList(page);
+    await textUntil(page, '#timeline', 'Message 45', 'original preview history');
+    if (historyFirst) {
+      await disclosure(page, true);
+      fx.retarget = true;
+      await fixturePoll(page, fx);
+      await textUntil(page, '#timeline', 'Retargeted run message 3', 'history retargeted the preview');
+    }
+    const updated = { ...agent, run: 'run-7b' };
+    fx.rows = [updated];
+    const card = page.locator(cardSelector(agent.id) + ' .agent-open-area');
+    await domClick(page, '#list-refresh');
+    await until('card links to the new run', async () => await card.getAttribute('href') === detailHash(updated.run));
+    await textUntil(page, '#timeline', 'Retargeted run message 3', 'preview matches the updated card');
+    if (historyFirst) check(await page.getAttribute('#detail-information-toggle', 'aria-expanded') === 'true',
+      'list update remounted a preview that already showed the new run');
+    await card.click();
+    await page.click('#tab-details');
+    await textUntil(page, '#details', 'run-7b', 'promoted preview details show the new run');
+    check(hashOf(page) === detailHash(updated.run, 'details'), 'choosing a tab restored the old run');
+  }
 }
 
 async function desktopSplitPeerReopen(open) {
@@ -2373,6 +2414,29 @@ async function desktopSplitCloseGroup(open) {
       await until('closed detail still in forward history', () => hashOf(page) === detailHash());
     }
   }
+}
+
+async function narrowCloseWithPendingList(open) {
+  const { page, fx } = await open({ viewport: { width: 1024, height: 720 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  const agent = row(fx, AGENT_ID, 'busy');
+  const neighbor = row(fx, 'live:dev:8', 'busy');
+  fx.rows = [agent, neighbor];
+  await openList(page);
+  await page.locator(cardSelector(agent.id) + ' .agent-open-area').click();
+  await idle(page);
+  await holdResponse(page, '/api/agents');
+  await domClick(page, '#list-refresh');
+  await waitForHeldResponse(page);
+  await page.setViewportSize({ width: 390, height: 640 });
+  await until('list hidden before Close', async () => !await exists(page, '.list-page'));
+  await page.click('#overflow-button');
+  await page.click('#action-close');
+  await page.locator('#sheet-close-agent').getByRole('button', { name: 'Close agent', exact: true }).click();
+  await until('Close returns to phone list', async () => hashOf(page) === '#/' && await exists(page, '.list-page'));
+  await releaseResponse(page);
+  await page.locator(cardSelector(neighbor.id)).waitFor();
+  check(!await exists(page, cardSelector(agent.id)), 'pre-close read restored the closed card');
 }
 
 async function desktopSplitLatest(open) {
@@ -4569,6 +4633,7 @@ async function main() {
     for (const scheme of ['light', 'dark']) await scenario(`compact agent list ${width}px ${scheme}`, (open) => compactAgentList(open, width, scheme));
   }
   await scenario('desktop split navigation across 719px, 720px and 1440px', desktopSplitNavigation);
+  await scenario('preview follows run changes from history and Agents', desktopPreviewRunChange);
   await scenario('list scroll survives both split breakpoint transitions', desktopSplitListPosition);
   await scenario('desktop split rejected peer card reopens', desktopSplitPeerReopen);
   await scenario('desktop split rejected runless peer waits for fresh verification', desktopSplitRunlessPeerReopen);
@@ -4577,6 +4642,7 @@ async function main() {
   await scenario('desktop split landscape inset header actions fit and work', desktopSplitLandscapeHeader);
   await scenario('desktop split close dismisses the preview confirmation', desktopSplitClose);
   await scenario('desktop split close preserves navigation and waits for fresh groups', desktopSplitCloseGroup);
+  await scenario('phone Close queues a fresh list read on resume', narrowCloseWithPendingList);
   await scenario('desktop split Latest preserves Back', desktopSplitLatest);
   await scenario('desktop split scrolling and live controls', desktopSplitControls);
   await scenario('compact agent list 1024px desktop', (open) => compactAgentList(open, 1024, 'light'));

@@ -233,7 +233,7 @@ function chooseTab(route, live) {
   return live && live.state === 'waiting' ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route, implicit, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId }) {
+export function DetailView({ env, route, implicit, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId }) {
   const peerRejected = peerStatus === 'rejected';
   const pane = useRef(null);
   useLayoutEffect(() => {
@@ -418,6 +418,7 @@ export function DetailView({ env, route, implicit, storedSource, peerStatus, rej
   }, [recoverScoped, actions, currentRef?.id, currentRef?.kind, currentRef?.session_id]);
 
   function onRetarget(previousRef) {
+    reportRetarget(store.run);
     setRetargetNotice(true);
     memory.atBottom = true;
     memory.anchor = null;

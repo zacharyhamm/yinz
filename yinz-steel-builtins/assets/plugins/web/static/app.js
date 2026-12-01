@@ -4,7 +4,7 @@ import {
   saveReturn, setNotice, takeNotice, logoutNotice, createPoller,
 } from './api.js';
 import { createSubmissions } from './submission.js';
-import { cardDetail, detailCardRow, parseHash, entryState } from './app-route.js';
+import { cardDetail, detailCardRow, peerRow, parseHash, entryState } from './app-route.js';
 import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, usePoller, cx } from './views/ui.js';
 import { groupAgents, listScrollPort, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
@@ -84,8 +84,7 @@ markEntry();
 const wideLayout = window.matchMedia('(min-width: 720px)');
 
 // Promoting a preview to its detail URL keeps the mounted controls. A change
-// of run within a live history entry is a server retarget. Following a URL
-// for a different run starts a fresh visit, even for the same agent.
+// of run keeps the controls only when the mounted store has already retargeted.
 function useDetailVisit(detail, entry, implicit, rejected) {
   const last = useRef(null);
   const sequence = useRef(0);
@@ -95,14 +94,19 @@ function useDetailVisit(detail, entry, implicit, rejected) {
   }
   const previous = last.current;
   const sameAgent = previous && detail.id === previous.detail.id && detail.bind === previous.detail.bind;
-  const retarget = sameAgent && detail.bind && detail.run && previous.detail.run && entry === previous.entry;
+  const run = detail.run || '';
+  // A history response can move the store before the implicit card catches up.
+  const samePreview = implicit && sameAgent && previous.entry === entry && previous.detail.run === detail.run;
   // A list update can add or remove a preview's run while the peer is rejected.
   const keepRejection = sameAgent && rejected && (implicit || entry === previous.entry);
-  const keep = sameAgent && (keepRejection || retarget || (detail.run || '') === (previous.detail.run || ''));
-  const key = keep ? previous.key : ++sequence.current;
-  last.current = { key, detail, entry };
+  const keep = sameAgent && (keepRejection || samePreview || previous.visit.run === run);
+  const visit = keep ? previous.visit : { key: ++sequence.current, run };
+  // Adding or removing a run replaces the store even on a rejected peer visit.
+  if (keep && !!detail.run !== !!previous.detail.run) visit.run = run;
+  last.current = { visit, detail, entry };
   return {
-    key,
+    key: visit.key,
+    retarget: (nextRun) => { visit.run = nextRun; },
     reopen: () => { last.current = null; },
   };
 }
@@ -158,7 +162,7 @@ function AgentPages({ route, env, entry }) {
   const selected = groupKey == null
     ? groups.find((group) => group.session === session && group.id === 0) ?? groups[0]
     : groups.find((group) => group.key === groupKey);
-  if (selected) previousGroup.current = selected.key;
+  if (showList && selected) previousGroup.current = selected.key;
 
   if (wide && !explicit && selected) {
     const previous = preview.current?.group === selected.key ? preview.current.route : null;
@@ -194,13 +198,14 @@ function AgentPages({ route, env, entry }) {
   }
   // An implicit preview picks the first openable card, even for duplicate public IDs.
   const storedRow = detail && !detail.bind && (explicit ? currentRow : detailCardRow(agents, detail, session));
-  const storedSource = storedRow && !cardDetail(storedRow, session).bind
+  const storedSource = storedRow && peerRow(storedRow, session) && detail.id === storedRow.id
     ? { id: storedRow.id, run: storedRow.run, storedPeer: true } : null;
   return html`<div class=${wide ? 'split-view' : null}>
     ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} setWaitingForLaunch=${setWaitingForLaunch}
       agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
       peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer} />`}
     ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit}
+      reportRetarget=${visit.retarget}
       storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}
       refreshAgents=${refresh} agentsRequestId=${agentsRequestId} />`}
   </div>`;

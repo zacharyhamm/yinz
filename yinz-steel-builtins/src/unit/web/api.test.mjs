@@ -82,6 +82,10 @@ test('stored peer routes select exactly one card with the requested public ID an
   const archive = { ...route, run: 'older', lineage: { id: original.id, run: original.run, archive: 'older', storedPeer: true } };
   assert.equal(detailCardRow([replacement, original], archive, 'local'), original);
   const published = { ...original, detail_id: `peer-detail:v1:${'a'.repeat(64)}` };
+  assert.equal(detailCardRow([replacement, published], route, 'local'), published);
+  assert.equal(detailCardRow([published, original], route, 'local'), null);
+  assert.equal(detailCardRow([published, { ...original, current_session: true }], route, 'local'), null);
+  assert.equal(detailCardRow([{ ...published, run: 'replacement' }], route, 'local'), null);
   assert.equal(detailCardRow([published], archive, 'local'), published);
   assert.equal(detailCardRow([published, original], archive, 'local'), null);
   assert.equal(detailCardRow([replacement], archive, 'local'), null);
