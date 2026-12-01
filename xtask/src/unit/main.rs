@@ -98,3 +98,25 @@ fn remote_test_redirects_exact_inventory_ssh_cases() {
         assert!(message.lines().any(|line| line == command), "{message}");
     }
 }
+
+#[test]
+fn remote_test_inventory_filter_preserves_option_operands() {
+    let inventory =
+        "tests::native_terminal_remote_ssh::inventory_ssh::window_polls_inventory_over_ssh";
+    let server = "a_resize_reaches_the_remote_pty";
+    for (args, expected) in [
+        (vec!["--exact", server, "--skip", inventory], None),
+        (
+            vec!["--skip", inventory, "--logfile", inventory, server],
+            None,
+        ),
+        (
+            vec!["--skip", inventory, "--exact", inventory],
+            Some(inventory),
+        ),
+        (vec!["--", "--skip", inventory], Some(inventory)),
+    ] {
+        let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(super::remote_test::inventory_filter(&args), expected);
+    }
+}

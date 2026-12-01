@@ -546,12 +546,12 @@ impl PendingSwitch {
         }
     }
 
-    fn report_ready(&self, geometry: Option<Geometry>, focused: bool, seq: u64) -> Result<()> {
-        let sender = self
+    fn report_ready(&self, geometry: Option<Geometry>, focused: bool, seq: u64) -> Result<&Sender> {
+        let connection = self
             .sender
             .as_ref()
             .context("destination connection is missing")?;
-        let mut sender = sender
+        let mut sender = connection
             .0
             .lock()
             .map_err(|_| anyhow!("destination IPC sender lock poisoned"))?;
@@ -574,7 +574,8 @@ impl PendingSwitch {
         }
         sender
             .set_send_timeout(self.write_timeout())
-            .context("restore native sender timeout")
+            .context("restore native sender timeout")?;
+        Ok(&connection.0)
     }
 }
 
@@ -3261,7 +3262,11 @@ impl App {
                 return Ok(());
             },
         };
-        if let Err(error) = pending.report_ready(geometry, self.focused, first.applied.seq) {
+        // Keep the source and its interrupt registered until destination setup succeeds.
+        if let Err(error) = pending
+            .report_ready(geometry, self.focused, first.applied.seq)
+            .and_then(|sender| self.requests.shutdown.install(sender))
+        {
             self.pending_failed(error, now);
             return Ok(());
         }
@@ -3307,10 +3312,7 @@ impl App {
         now: Instant,
     ) -> Result<()> {
         self.recorder.frame(&first.frame)?;
-        self.requests.detach();
-        if let Some(sender) = &pending.sender {
-            self.requests.shutdown.install(&sender.0)?;
-        }
+        self.requests.cancel();
         self.connection_id = pending.id;
         self.endpoint = pending.endpoint();
         self.inventory_source = session_requests::Source::new(self.endpoint.machine());

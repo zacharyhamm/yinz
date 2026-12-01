@@ -229,7 +229,11 @@ fn native_session_inventory_dispatch_correlates_polls_and_controls() {
     }
 }
 
-fn held_scan(peer: &mut Peer, fail: bool) -> (Receiver<()>, mpsc::Sender<()>, Arc<AtomicUsize>) {
+fn held_scan(
+    peer: &mut Peer,
+    name: &'static str,
+    fail: bool,
+) -> (Receiver<()>, mpsc::Sender<()>, Arc<AtomicUsize>) {
     let (entered, starts) = mpsc::channel();
     let (release, gate) = mpsc::channel();
     let gate = Mutex::new(gate);
@@ -244,21 +248,58 @@ fn held_scan(peer: &mut Peer, fail: bool) -> (Receiver<()>, mpsc::Sender<()>, Ar
                 .unwrap();
             anyhow::ensure!(!fail, "retired query failed");
         }
-        Ok(vec![])
+        Ok(vec![yinz_cli::session_picker::PickerRow {
+            label: name.into(),
+            destination: Some(yinz_cli::session_picker::Destination::Local(name.into())),
+            status: None,
+            current: false,
+            age: Duration::ZERO,
+            listing: yinz_cli::sessions::SessionListing::Running,
+        }])
     }));
     (starts, release, count)
 }
 
-fn finish_scan(peer: &mut Peer) {
+fn wait_for_retirement(peer: &mut Peer) {
     loop {
         let id = peer.window.next_inventory_test_wake();
-        peer.window
-            .app
-            .dispatch_user_event(id, || panic!("retirement exited"));
         if id == INVENTORY_WAKE {
             return;
         }
+        peer.window
+            .app
+            .dispatch_user_event(id, || panic!("retirement exited"));
     }
+}
+
+fn advance_inventory(peer: &mut Peer) {
+    peer.window
+        .app
+        .dispatch_user_event(INVENTORY_WAKE, || panic!("retirement exited"));
+}
+
+fn finish_scan(peer: &mut Peer) {
+    wait_for_retirement(peer);
+    advance_inventory(peer);
+}
+
+fn assert_local_row(inventory: Inventory, machine: &Destination, name: Option<&str>) {
+    assert_eq!(&inventory.current_machine, machine);
+    let rows: Vec<_> = inventory
+        .entries
+        .iter()
+        .filter(|row| row.destination == Destination::Local)
+        .collect();
+    assert_eq!(rows.len(), 1, "{inventory:?}");
+    assert_eq!(rows[0].name.as_deref(), name);
+    assert_eq!(
+        rows[0].status,
+        if name.is_some() {
+            "Running"
+        } else {
+            "loading…"
+        }
+    );
 }
 
 #[test]
@@ -296,7 +337,7 @@ fn native_session_inventory_dispatch_reports_oversized_ssh_on_its_host() {
 #[test]
 fn native_session_inventory_replacement_stale_cancel_preserves_the_original_result() {
     let mut peer = Peer::open(None);
-    let (started, release, scans) = held_scan(&mut peer, false);
+    let (started, release, scans) = held_scan(&mut peer, "retired", false);
     peer.poll("live");
     started
         .recv_timeout(yinz_test_support::default_timeout())
@@ -308,7 +349,11 @@ fn native_session_inventory_replacement_stale_cancel_preserves_the_original_resu
     );
     release.send(()).unwrap();
     finish_scan(&mut peer);
-    assert_eq!(peer.poll("live").entries[0].status, "no live sessions");
+    assert_local_row(
+        peer.poll("live"),
+        &Destination::CurrentServer,
+        Some("retired"),
+    );
     assert_eq!(scans.load(Ordering::SeqCst), 1);
 }
 
@@ -316,7 +361,7 @@ fn native_session_inventory_replacement_stale_cancel_preserves_the_original_resu
 fn native_session_inventory_replacement_one_way_cancel_retires_live_and_queued_work() {
     for queued in [false, true] {
         let mut peer = Peer::open(None);
-        let (started, release, scans) = held_scan(&mut peer, false);
+        let (started, release, scans) = held_scan(&mut peer, "retired", false);
         peer.poll("held");
         started
             .recv_timeout(yinz_test_support::default_timeout())
@@ -337,7 +382,7 @@ fn native_session_inventory_replacement_one_way_cancel_retires_live_and_queued_w
 fn native_session_inventory_replacement_coalesces_until_the_held_worker_retires() {
     for fail in [false, true] {
         let mut peer = Peer::open(None);
-        let (starts, release, scans) = held_scan(&mut peer, fail);
+        let (starts, release, scans) = held_scan(&mut peer, "retired", fail);
         peer.poll("reused");
         starts
             .recv_timeout(yinz_test_support::default_timeout())
@@ -348,21 +393,27 @@ fn native_session_inventory_replacement_coalesces_until_the_held_worker_retires(
         peer.request(ClientRequest::Switch(SwitchRequest::Cancel("19".into())))
             .unwrap();
         assert_eq!(scans.load(Ordering::SeqCst), 1);
+        let (new_start, finish, replacements) = held_scan(&mut peer, "replacement", false);
         peer.poll("reused");
         peer.responsive();
         release.send(()).unwrap();
-        peer.window
-            .pump_until(
-                "retirement wake starts newest scan",
-                yinz_test_support::default_timeout(),
-                |_| scans.load(Ordering::SeqCst) == 2,
-            )
+        // Poll after retirement but before its wake can start a new publisher.
+        wait_for_retirement(&mut peer);
+        assert_local_row(peer.poll("reused"), &Destination::CurrentServer, None);
+        advance_inventory(&mut peer);
+        new_start
+            .recv_timeout(yinz_test_support::default_timeout())
             .unwrap();
-        let deadline = Instant::now() + yinz_test_support::default_timeout();
-        while peer.poll("reused").entries[0].status != "no live sessions" {
-            assert!(Instant::now() < deadline);
-        }
-        assert_eq!(scans.load(Ordering::SeqCst), 2);
+        assert_local_row(peer.poll("reused"), &Destination::CurrentServer, None);
+        finish.send(()).unwrap();
+        finish_scan(&mut peer);
+        assert_local_row(
+            peer.poll("reused"),
+            &Destination::CurrentServer,
+            Some("replacement"),
+        );
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+        assert_eq!(replacements.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -435,22 +486,24 @@ fn native_session_inventory_partial_start_keeps_capacity_until_host_and_socket_w
         }
         peer.request(ClientRequest::CancelAll).unwrap();
         peer.window.app.requests.hooks = Default::default();
-        let new = starts.clone();
-        peer.window.app.requests.hooks.local = Some(Arc::new(move |_| {
-            new.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![])
-        }));
+        let (new_start, finish, replacements) = held_scan(&mut peer, "replacement", false);
         peer.poll("same");
         peer.responsive();
         assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(replacements.load(Ordering::SeqCst), 0);
         release.send(()).unwrap();
-        peer.window
-            .pump_until(
-                "next coordinator starts",
-                yinz_test_support::default_timeout(),
-                |_| starts.load(Ordering::SeqCst) == 2,
-            )
+        wait_for_retirement(&mut peer);
+        let machine = Destination::Remote("fixture".into());
+        assert_local_row(peer.poll("same"), &machine, None);
+        advance_inventory(&mut peer);
+        new_start
+            .recv_timeout(yinz_test_support::default_timeout())
             .unwrap();
+        assert_local_row(peer.poll("same"), &machine, None);
+        finish.send(()).unwrap();
+        finish_scan(&mut peer);
+        assert_local_row(peer.poll("same"), &machine, Some("replacement"));
+        assert_eq!(replacements.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -544,7 +597,7 @@ fn native_session_inventory_shutdown_drains_the_child_with_local_scan_still_held
     }
     for signal in [true, false] {
         let mut peer = Peer::open(Some("fixture"));
-        let (started, release, _) = held_scan(&mut peer, false);
+        let (started, release, _) = held_scan(&mut peer, "retired", false);
         let pidfile = peer.root.path().join("pid");
         yinz_test_support::write_warm_script(
             &peer.root.path().join("ssh"),
@@ -667,66 +720,78 @@ exec /bin/cat "$INPUT/$host"
 
 #[test]
 fn native_session_inventory_replacement_survives_promotion_with_the_same_discovery_id() {
-    for fail in [false, true] {
-        let mut peer = Peer::open(None);
-        let (entered, release, starts) = held_scan(&mut peer, fail);
-        peer.poll("same-id");
-        entered
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
-        let now = Instant::now();
-        let (sender, mut destination) = switch_peer();
-        let events = stage_test_switch(
-            &mut peer.window.app,
-            7,
-            now,
-            Ok(("destination".into(), sender)),
-        );
-        peer.window.app.receive_switch(7, now).unwrap();
-        events.send(Ok(destination_frame())).unwrap();
-        peer.window.app.receive_switch(7, now).unwrap();
-        assert_eq!(peer.window.app.connection_id, 7);
-        let request = |token: &str| {
-            ServerToClientMsg::SessionRequest(Request {
-                token: token.into(),
-                request: ClientRequest::Inventory("same-id".into()),
-            })
-        };
-        events.send(Ok(request("new"))).unwrap();
-        peer.window
-            .app
-            .dispatch_user_event(7, || panic!("unexpected exit"));
-        loop {
-            if let ClientToServerMsg::SessionReply(reply) =
-                destination.recv_client_msg().msg().unwrap().0
-            {
-                assert_eq!(reply.token, "new");
-                let ClientReply::Inventory(inv) = reply.result.unwrap() else {
-                    panic!("inventory")
-                };
-                assert_eq!(inv.current_machine, Destination::Local);
-                assert!(inv.entries.iter().all(|e| e.status == "loading…"));
-                break;
+    for recovering in [false, true] {
+        for fail in [false, true] {
+            let mut peer = Peer::open(None);
+            let (entered, release, starts) = held_scan(&mut peer, "retired", fail);
+            peer.poll("same-id");
+            entered
+                .recv_timeout(yinz_test_support::default_timeout())
+                .unwrap();
+
+            let now = Instant::now();
+            let (sender, mut destination) = switch_peer();
+            let app = &mut peer.window.app;
+            let (id, events, machine) = if recovering {
+                let (id, events) = stage_test_recovery(app, sender, now);
+                (id, events, Destination::Remote("fixture".into()))
+            } else {
+                let events = stage_test_switch(app, 7, now, Ok(("destination".into(), sender)));
+                (7, events, Destination::Local)
+            };
+            events.send(Ok(destination_frame())).unwrap();
+            app.receive_switch(id, now).unwrap();
+            assert_eq!(app.connection_id, id);
+            let (new_start, finish, replacements) = held_scan(&mut peer, "replacement", false);
+            let mut poll = |peer: &mut Peer, token: &str| {
+                events
+                    .send(Ok(ServerToClientMsg::SessionRequest(Request {
+                        token: token.into(),
+                        request: ClientRequest::Inventory("same-id".into()),
+                    })))
+                    .unwrap();
+                peer.window
+                    .app
+                    .dispatch_user_event(id, || panic!("destination exited"));
+                loop {
+                    if let ClientToServerMsg::SessionReply(reply) =
+                        destination.recv_client_msg().msg().unwrap().0
+                    {
+                        assert_eq!(reply.token, token);
+                        let ClientReply::Inventory(inv) = reply.result.unwrap() else {
+                            panic!("inventory")
+                        };
+                        break inv;
+                    }
+                }
+            };
+            assert_local_row(poll(&mut peer, "new"), &machine, None);
+            loop {
+                match peer.peer.recv() {
+                    ClientToServerMsg::ClientExited => break,
+                    ClientToServerMsg::SessionReply(reply) => {
+                        panic!("reply on old sender: {reply:?}")
+                    },
+                    _ => {},
+                }
             }
+            release.send(()).unwrap();
+            wait_for_retirement(&mut peer);
+            peer.window
+                .app
+                .dispatch_user_event(0, || panic!("stale reader ended new session"));
+            assert_local_row(poll(&mut peer, "retired"), &machine, None);
+            advance_inventory(&mut peer);
+            new_start
+                .recv_timeout(yinz_test_support::default_timeout())
+                .unwrap();
+            assert_local_row(poll(&mut peer, "held"), &machine, None);
+            finish.send(()).unwrap();
+            finish_scan(&mut peer);
+            assert_local_row(poll(&mut peer, "ready"), &machine, Some("replacement"));
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+            assert_eq!(replacements.load(Ordering::SeqCst), 1);
         }
-        loop {
-            match peer.peer.recv() {
-                ClientToServerMsg::ClientExited => break,
-                ClientToServerMsg::SessionReply(reply) => panic!("reply on old sender: {reply:?}"),
-                _ => {},
-            }
-        }
-        release.send(()).unwrap();
-        peer.window
-            .pump_until(
-                "promoted inventory starts",
-                yinz_test_support::default_timeout(),
-                |_| starts.load(Ordering::SeqCst) == 2,
-            )
-            .unwrap();
-        peer.window
-            .app
-            .dispatch_user_event(0, || panic!("stale reader ended new session"));
     }
 }
 
@@ -862,7 +927,7 @@ fn native_session_inventory_shutdown_signal_grace_observes_reap_before_process_e
     )
     .unwrap();
     yinz_runtime::logging::configure_logger(&peer.window.app.paths);
-    let (started, _release, _) = held_scan(&mut peer, false);
+    let (started, _release, _) = held_scan(&mut peer, "retired", false);
     let pidfile = peer.root.path().join("pid");
     yinz_test_support::write_warm_script(
         &peer.root.path().join("ssh"),
@@ -913,7 +978,7 @@ fn native_session_inventory_shutdown_signal_grace_observes_reap_before_process_e
 fn native_session_inventory_partial_start_reports_a_live_failure_after_join() {
     for unwind in [false, true] {
         let mut peer = Peer::open(Some("fixture"));
-        let (started, release, _) = held_scan(&mut peer, false);
+        let (started, release, _) = held_scan(&mut peer, "retired", false);
         let started = Mutex::new(started);
         let (failed, at_failure) = mpsc::channel();
         peer.window.app.requests.hooks.before_host = Some(Arc::new(move |index| {
@@ -960,7 +1025,7 @@ fn native_session_inventory_partial_start_reports_a_live_failure_after_join() {
 #[test]
 fn native_session_inventory_replacement_recovery_retires_queued_work_before_it_can_start() {
     let mut peer = Peer::open(Some("fixture"));
-    let (entered, release, scans) = held_scan(&mut peer, true);
+    let (entered, release, scans) = held_scan(&mut peer, "retired", true);
     peer.poll("reused");
     entered
         .recv_timeout(yinz_test_support::default_timeout())

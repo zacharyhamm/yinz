@@ -40,6 +40,33 @@ const COMPOSE_PROJECT: &str = "yinz-remote-panes";
 /// How long to wait for sshd to start accepting connections.
 const SSHD_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Find an explicit inventory filter among the arguments forwarded to libtest.
+pub(super) fn inventory_filter(args: &[OsString]) -> Option<&str> {
+    let mut args = args.iter();
+    let mut options = true;
+    while let Some(arg) = args.next() {
+        let Some(arg) = arg.to_str() else { continue };
+        if options {
+            match arg {
+                "--" => {
+                    options = false;
+                    continue;
+                },
+                "--skip" | "--logfile" | "--test-threads" | "--color" | "--format"
+                | "--shuffle-seed" | "-Z" => {
+                    args.next();
+                    continue;
+                },
+                _ => {},
+            }
+        }
+        if arg.starts_with("tests::native_terminal_remote_ssh::inventory_ssh::") {
+            return Some(arg);
+        }
+    }
+    None
+}
+
 pub fn main(sh: &Shell, flags: flags::RemoteTest) -> anyhow::Result<()> {
     let err_context = "failed to run the remote-pane tests";
     if flags.update_fixtures && (!flags.build || !cfg!(target_os = "linux")) {
@@ -62,11 +89,7 @@ pub fn main(sh: &Shell, flags: flags::RemoteTest) -> anyhow::Result<()> {
     }
 
     if flags.test
-        && let Some(name) = flags
-            .args
-            .iter()
-            .filter_map(|arg| arg.to_str())
-            .find(|name| name.starts_with("tests::native_terminal_remote_ssh::inventory_ssh::"))
+        && let Some(name) = inventory_filter(&flags.args)
     {
         anyhow::bail!(
             "Inventory SSH tests acquire their own fixture lease. After 'cargo x remote-test --build', run:\n\

@@ -48,6 +48,7 @@ wayland-backend = { version = "0.3", default-features = false, features = ["clie
 fontdb = { version = "0.23", default-features = false, features = ["std", "fs", "memmap"] }
 
 [dev-dependencies]
+nix = { workspace = true, features = ["resource"] }
 tempfile = { workspace = true }
 # Production round trips only: Grid -> serialize_native -> ScreenBuffer. Kept out of normal
 # dependencies by xtask's DEV_ONLY_DEPENDENCIES.

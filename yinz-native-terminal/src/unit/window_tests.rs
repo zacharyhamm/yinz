@@ -178,6 +178,25 @@ fn stage_test_switch(
     tx
 }
 
+/// Stage a controlled replacement on the normal retry path after losing a forward.
+#[cfg(unix)]
+fn stage_test_recovery(app: &mut App, sender: AttachedSender, now: Instant) -> (u64, ReaderSender) {
+    app.endpoint = session::Endpoint::Forwarded(Some("fixture".into()));
+    app.recovery = Some(Recovery::new(
+        "fixture".into(),
+        Replacements::default().reattach(),
+    ));
+    app.lose_connection("lost test forward".into(), now);
+    app.recovery_tick(now, SystemTime::now());
+    let pending = app.pending_switch.as_mut().unwrap();
+    pending.handshake = session::Handshake::Selected(Default::default(), None);
+    pending.opening = None;
+    pending.sender = Some(sender);
+    let (tx, messages) = reader_queue();
+    pending.messages = messages;
+    (pending.id, tx)
+}
+
 #[cfg(unix)]
 fn destination_frame() -> ServerToClientMsg {
     use crate::testing::painter::sixel_chunk;
@@ -618,6 +637,67 @@ fn native_switch_refusal_retains_source_and_supports_retry() {
         destination_peer.recv_client_msg().msg(),
         Some((ClientToServerMsg::RenderFrameAck { seq: 9 }, _))
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn native_switch_interrupt_clone_failure_preserves_source_or_retries_recovery() {
+    use nix::sys::resource::{getrlimit, setrlimit, Resource::RLIMIT_NOFILE};
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    for recovering in [false, true] {
+        let mut app = switch_app(Default::default());
+        let (source, mut source_peer) = switch_peer();
+        app.requests.shutdown.install(&source.0).unwrap();
+        app.sender = Some(source);
+        let now = Instant::now();
+        let (destination, _peer) = switch_peer();
+        let (id, events) = if recovering {
+            stage_test_recovery(&mut app, destination, now)
+        } else {
+            (
+                1,
+                stage_test_switch(&mut app, 1, now, Ok(("destination".into(), destination))),
+            )
+        };
+        events.send(Ok(destination_frame())).unwrap();
+        let source_id = app.connection_id;
+        // Existing sockets can confirm the frame, but even dropping the previous
+        // interrupt would not free a descriptor below this limit for dup.
+        let (soft, hard) = getrlimit(RLIMIT_NOFILE).unwrap();
+        setrlimit(RLIMIT_NOFILE, 0, hard).unwrap();
+        let polled = app.receive_switch(id, now);
+        setrlimit(RLIMIT_NOFILE, soft, hard).unwrap();
+        polled.unwrap();
+        assert!(app.pending_switch.is_none() && !app.exit_requested);
+        assert_eq!(app.connection_id, source_id);
+        assert_eq!(app.state.screen().cell(0, 0).character(), 's');
+        if recovering {
+            let retry = app
+                .recovery
+                .as_ref()
+                .unwrap()
+                .reconnecting
+                .as_ref()
+                .unwrap()
+                .next_retry;
+            assert!(retry.is_some());
+            assert!(app.sender.is_none());
+        } else {
+            assert!(app
+                .switch_notice
+                .as_deref()
+                .unwrap()
+                .contains("clone active socket for shutdown"));
+            app.type_text("still attached".into()).unwrap();
+            assert!(
+                matches!(source_peer.recv_client_msg().msg(), Some((ClientToServerMsg::Text(text), _)) if text == "still attached")
+            );
+            app.requests.shutdown.drain(true);
+            assert!(source_peer.recv_client_msg().is_eof());
+        }
+    }
 }
 
 #[cfg(unix)]

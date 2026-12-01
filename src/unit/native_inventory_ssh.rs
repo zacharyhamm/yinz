@@ -524,6 +524,12 @@ fn case(signal: bool) -> Result<()> {
     let shared = root.join("target/remote-test").join(&name);
     fs::create_dir(&shared)?;
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o755))?;
+    // This fixture uses the Debian guest's XDG cache. Check the specific directory
+    // on both sides of deletion, including recovery-only state with no saved layout.
+    let guest_state = format!(
+        r#""${{XDG_CACHE_HOME:-$HOME/.cache}}/yinz/{}/session_info/{name}""#,
+        *yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR
+    );
     let result = (|| {
         if !signal {
             ssh(&format!("cd /tmp && yinz --layout-string 'layout {{ pane command=\"/bin/sleep\" {{ args \"300\"; }}; }}' attach --create-background {name}"), OP)?;
@@ -542,18 +548,32 @@ fn case(signal: bool) -> Result<()> {
             deadline - Duration::from_secs(45),
         )
     })();
-    fs::write(shared.join("release"), "")?;
     let cleanup = if signal {
+        fs::write(shared.join("release"), "")?;
         // Descendants of the gated command inherit fd 9. Wait for the guest
         // command too before removing its release marker and temporary files.
         ssh(&format!("f=/usr/src/yinz/remote-test/{name}/arrived; if test -e \"$f\"; then flock -w 8 \"$f\" true; fi"), OP)
     } else {
-        ssh(&format!("yinz kill-session {name}"), OP)
+        ssh(
+            &format!(
+                r#"state={guest_state}
+status=0
+yinz kill-session {name} || status=1
+test -d "$state" || status=1
+yinz delete-session --force {name} || status=1
+test ! -e "$state" || status=1
+exit "$status""#
+            ),
+            OP,
+        )
     };
     let attested = identity.attest(root, &lease);
     fs::remove_dir_all(shared)?;
+    if let Err(error) = cleanup {
+        result.with_context(|| format!("fixture cleanup also failed: {error:#}"))?;
+        return Err(error).context("inventory SSH fixture cleanup failed");
+    }
     result?;
-    cleanup?;
     attested?;
     ensure!(
         Instant::now() < deadline,

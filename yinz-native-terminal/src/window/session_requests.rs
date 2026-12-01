@@ -95,6 +95,8 @@ struct Admissions {
     sealed: bool,
     current: Option<Arc<AtomicBool>>,
     queries: usize,
+    #[cfg(test)]
+    waiting_for_queries: Option<std::sync::mpsc::Sender<()>>,
     interrupt: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
 }
 
@@ -139,6 +141,11 @@ impl Shutdown {
         Ok(Query(self))
     }
 
+    fn run_ssh<T>(&self, cancelled: &AtomicBool, query: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _guard = self.admit(cancelled)?;
+        query()
+    }
+
     pub(crate) fn drain(&self, interrupt_source: bool) {
         let mut state = lock(&self.state);
         state.sealed = true;
@@ -154,7 +161,15 @@ impl Shutdown {
         }
         drop(
             self.drained
-                .wait_while(state, |state| state.queries != 0)
+                .wait_while(state, |state| {
+                    #[cfg(test)]
+                    if state.queries != 0
+                        && let Some(waiting) = state.waiting_for_queries.take()
+                    {
+                        waiting.send(()).unwrap();
+                    }
+                    state.queries != 0
+                })
                 .unwrap_or_else(|error| error.into_inner()),
         );
     }
@@ -208,8 +223,9 @@ impl Scan {
                 }
                 return session_discovery::local_rows(&paths);
             }
-            let _query = shutdown.admit(cancelled)?;
-            yinz_client::remote_sessions::discover(host, cancelled, &env)
+            shutdown.run_ssh(cancelled, || {
+                yinz_client::remote_sessions::discover(host, cancelled, &env)
+            })
         };
         #[cfg(test)]
         let discovery = Discovery::inventory_with_start_hook(
@@ -264,7 +280,7 @@ impl Requests {
         lock(&self.shutdown.state).interrupt.take();
     }
 
-    fn cancel(&mut self) {
+    pub(super) fn cancel(&mut self) {
         self.shutdown.cancel();
         self.pending = None;
         self.current = None;
@@ -374,3 +390,7 @@ impl Drop for Requests {
         self.shutdown.drain(false);
     }
 }
+
+#[cfg(test)]
+#[path = "../unit/inventory_admission.rs"]
+mod admission_tests;
