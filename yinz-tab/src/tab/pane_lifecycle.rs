@@ -19,6 +19,7 @@ use crate::route::NotificationEnd;
 use crate::screen::ScreenInstruction;
 use crate::ClientId;
 use std::time::Instant;
+use yinz_panes::layout_applier::LayoutPane;
 use yinz_panes::pane::Pane;
 use yinz_panes::resize_pty;
 use yinz_runtime::errors::prelude::*;
@@ -28,7 +29,6 @@ use yinz_types::geometry::FloatingPaneCoordinates;
 use yinz_types::geometry::PercentOrFixed;
 use yinz_types::geometry::SplitDirection;
 use yinz_types::input::command::RunCommand;
-use yinz_types::input::layout::Run;
 use yinz_types::internal_ids::TerminalId;
 use yinz_types::pane_size::Offset;
 use yinz_types::pane_size::PaneGeom;
@@ -91,13 +91,18 @@ impl Tab {
             && !id_stands_in_for_a_pane
             && let Some(list) = self.stack_list_id_of_member(&id)
         {
-            let removes_slot = self
+            let members_before = self.stack_lists[&list].members.len();
+            let counts_as_slot = self
                 .tiled_panes
                 .panes_contain(&self.stack_lists[&list].visible)
                 && !self.worker_slot_survives_removal(id);
             if self.close_stack_list_member(id, exit_status) {
                 self.announce_pane_closed(id);
-                self.relayout_after_slot_removal(removes_slot);
+                let shrank = self
+                    .stack_lists
+                    .get(&list)
+                    .is_none_or(|list| list.members.len() < members_before);
+                self.relayout_after_slot_removal(counts_as_slot && shrank);
                 self.repair_focus_after_pane_removal();
                 return;
             }
@@ -731,7 +736,8 @@ impl Tab {
             && let Some(mut entry) = self.suppressed_panes.remove(&pane_id)
         {
             match self.apply_tiled_placement(entry.pane, pane_id, placement, None, false) {
-                Ok(Some(pane)) => {
+                Ok(Some(mut pane)) => {
+                    self.retain_pane_tabs_transfer(&mut pane);
                     entry.pane = pane;
                     self.suppressed_panes.insert(pane_id, entry);
                 },
@@ -996,8 +1002,7 @@ impl Tab {
 
     fn tiled_placement(
         &mut self,
-        pane_id: PaneId,
-        run: &Option<Run>,
+        incoming: &LayoutPane,
         is_ui: bool,
         without_relayout: bool,
         separate: bool,
@@ -1016,7 +1021,7 @@ impl Tab {
                 || (preserve_focus && self.tiled_panes.has_separately_focused_panes()))
         {
             if let Some(prepared) =
-                self.prepare_tiled_swap(Some((pane_id, run)), None, preserve_focus, false)
+                self.prepare_tiled_swap(Some(incoming), None, preserve_focus, false)
             {
                 return Some(TiledPlacement::Swap(prepared));
             }
@@ -1037,8 +1042,7 @@ impl Tab {
         separate: bool,
     ) -> Result<Option<Box<dyn Pane>>> {
         let Some(placement) = self.tiled_placement(
-            pane_id,
-            pane.invoked_with(),
+            &LayoutPane::incoming(pane.as_ref()),
             crate::panes::is_ui_pane(pane.as_ref()),
             without_relayout,
             separate,
@@ -1174,21 +1178,20 @@ impl Tab {
 
     fn placement_to_embed(&mut self, id: PaneId, preserve_focus: bool) -> Option<TiledPlacement> {
         let pane = self.get_pane_with_id(id)?;
-        let run = pane.invoked_with().clone();
+        let incoming = LayoutPane::incoming(pane);
         let is_ui = crate::panes::is_ui_pane(pane);
-        self.available_tiled_placement(id, &run, is_ui, preserve_focus)
+        self.available_tiled_placement(&incoming, is_ui, preserve_focus)
     }
 
     fn available_tiled_placement(
         &mut self,
-        id: PaneId,
-        run: &Option<Run>,
+        incoming: &LayoutPane,
         is_ui: bool,
         preserve_focus: bool,
     ) -> Option<TiledPlacement> {
-        let placement = self.tiled_placement(id, run, is_ui, false, false, preserve_focus)?;
+        let placement = self.tiled_placement(incoming, is_ui, false, false, preserve_focus)?;
         if matches!(placement, TiledPlacement::Grid { .. })
-            && !self.tiled_panes.has_room_for_new_pane()
+            && !self.layout_applier(None).has_room_for_tiled_placement()
         {
             return None;
         }
@@ -1197,14 +1200,13 @@ impl Tab {
 
     fn tiled_stack_placement(
         &mut self,
-        id: PaneId,
-        run: &Option<Run>,
+        incoming: &LayoutPane,
         members: usize,
     ) -> Option<TiledPlacement> {
         if self.auto_layout
             && !self.is_pending
             && !self.swap_layouts.is_tiled_damaged()
-            && let Some(swap) = self.prepare_tiled_swap(Some((id, run)), Some(members), true, false)
+            && let Some(swap) = self.prepare_tiled_swap(Some(incoming), Some(members), true, false)
         {
             return Some(TiledPlacement::Swap(swap));
         }
@@ -1228,8 +1230,7 @@ impl Tab {
     pub fn has_room_for_extracted_pane(
         &mut self,
         placement: &ExtractedPanePlacement,
-        pane_id: PaneId,
-        run: &Option<Run>,
+        incoming: &LayoutPane,
         is_ui: bool,
     ) -> bool {
         match placement {
@@ -1242,10 +1243,10 @@ impl Tab {
                 .find_room_for_new_pane()
                 .is_some_and(|geometry| geometry.rows.as_usize() >= *min_height),
             ExtractedPanePlacement::Tiled => self
-                .available_tiled_placement(pane_id, run, is_ui, true)
+                .available_tiled_placement(incoming, is_ui, true)
                 .is_some(),
             ExtractedPanePlacement::TiledStack { members } => {
-                self.tiled_stack_placement(pane_id, run, *members).is_some()
+                self.tiled_stack_placement(incoming, *members).is_some()
             },
         }
     }
@@ -1275,8 +1276,7 @@ impl Tab {
             ExtractedPanePlacement::Floating | ExtractedPanePlacement::FloatingDefault { .. } => {
                 if !self.has_room_for_extracted_pane(
                     &placement,
-                    pane_id,
-                    pane.invoked_with(),
+                    &LayoutPane::incoming(pane.as_ref()),
                     crate::panes::is_ui_pane(pane.as_ref()),
                 ) {
                     return AcceptedPane::NoRoom(pane);
@@ -1298,11 +1298,10 @@ impl Tab {
             },
             ExtractedPanePlacement::TiledStack { .. } | ExtractedPanePlacement::Tiled => {
                 let prepared = if let ExtractedPanePlacement::TiledStack { members } = placement {
-                    self.tiled_stack_placement(pane_id, pane.invoked_with(), members)
+                    self.tiled_stack_placement(&LayoutPane::incoming(pane.as_ref()), members)
                 } else {
                     self.available_tiled_placement(
-                        pane_id,
-                        pane.invoked_with(),
+                        &LayoutPane::incoming(pane.as_ref()),
                         crate::panes::is_ui_pane(pane.as_ref()),
                         true,
                     )

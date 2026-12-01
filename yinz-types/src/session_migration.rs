@@ -174,9 +174,18 @@ pub struct SwapState {
     pub tiled: SwapVariants<crate::input::layout::TiledPaneLayout>,
     pub floating: SwapVariants<Vec<crate::input::layout::FloatingPaneLayout>>,
     pub current_tiled: usize,
+    #[serde(default)]
+    pub applied_tiled: Option<TiledLayoutSelection>,
     pub current_floating: usize,
     pub tiled_damaged: bool,
     pub floating_damaged: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TiledLayoutSelection {
+    pub position: usize,
+    pub variant: usize,
+    pub pane_count: usize,
 }
 
 pub type SwapVariants<Layout> = Vec<(

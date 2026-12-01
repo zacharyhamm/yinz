@@ -178,6 +178,27 @@ pub struct LayoutPane {
 }
 
 impl LayoutPane {
+    pub fn new_pane(id: PaneId, run: Option<Run>) -> Self {
+        Self {
+            id,
+            run,
+            geom: PaneGeom::default(),
+            selectable: true,
+            borderless: false,
+        }
+    }
+
+    pub fn incoming(pane: &dyn Pane) -> Self {
+        Self {
+            geom: PaneGeom::default(),
+            ..Self::existing(pane)
+        }
+    }
+
+    pub fn id(&self) -> PaneId {
+        self.id
+    }
+
     pub fn existing(pane: &dyn Pane) -> Self {
         Self {
             id: pane.pid(),
@@ -502,6 +523,26 @@ impl<'a> LayoutApplier<'a> {
         })
     }
 
+    pub fn has_room_for_tiled_placement(&mut self) -> bool {
+        if !self.tiled_panes.fullscreen_is_active() {
+            return self.tiled_panes.has_room_for_new_pane();
+        }
+        // LayoutPane::existing captures the underlying geometry of every pane, including
+        // covered panes. Solve at the current display size in case it changed while fullscreen.
+        let panes = self
+            .tiled_panes
+            .get_panes()
+            .map(|(id, pane)| {
+                (
+                    *id,
+                    self.geometry_pane(&LayoutPane::existing(pane.as_ref())),
+                )
+            })
+            .collect();
+        self.tiled_panes
+            .has_room_after_fullscreen(panes, self.os_api.box_clone())
+    }
+
     fn geometry_pane(&self, pane: &LayoutPane) -> Box<dyn Pane> {
         let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
         let kitty_image_store = Rc::new(RefCell::new(KittyImageStore::default()));
@@ -658,7 +699,7 @@ impl<'a> LayoutApplier<'a> {
         slot_count: usize,
         workers: &[WorkerLayoutSlot],
         hidden_members: &[LayoutPane],
-        incoming: Option<(PaneId, &Option<Run>)>,
+        incoming: Option<&LayoutPane>,
         preserve_focus: bool,
     ) -> Result<PreparedTiledLayout> {
         let positions_in_layout = self.flatten_layout(layout, Some(slot_count))?;
@@ -682,17 +723,8 @@ impl<'a> LayoutApplier<'a> {
                 .iter()
                 .map(|pane| (pane.id, self.geometry_pane(pane))),
         );
-        if let Some((id, run)) = incoming {
-            panes.insert(
-                id,
-                self.geometry_pane(&LayoutPane {
-                    id,
-                    geom: PaneGeom::default(),
-                    run: run.clone(),
-                    selectable: true,
-                    borderless: false,
-                }),
-            );
+        if let Some(pane) = incoming {
+            panes.insert(pane.id, self.geometry_pane(pane));
         }
         let mut existing_tab_state = ExistingTabState::new(panes);
         let mut placements = vec![];
@@ -801,22 +833,12 @@ impl<'a> LayoutApplier<'a> {
     }
 
     pub fn apply_prepared_tiled_layout(&mut self, mut prepared: PreparedTiledLayout) {
-        if prepared.preserve_focus {
-            // Expanding a member moves every client focused in that stack to it.
-            // Use destination stacks, since this layout can regroup the existing panes.
-            let mut focused_members = HashMap::new();
-            for (id, geom, _) in &prepared.placements {
-                if let Some(stack) = geom.stacked
-                    && self.tiled_panes.pane_id_is_focused(id)
-                {
-                    focused_members.insert(stack, *id);
-                }
-            }
-            for (id, geom, layout) in &mut prepared.placements {
+        let original_focus = prepared
+            .preserve_focus
+            .then(|| self.tiled_panes.active_panes());
+        if original_focus.is_some() {
+            for (_, _, layout) in &mut prepared.placements {
                 layout.focus = None;
-                if let Some(focused) = geom.stacked.and_then(|s| focused_members.get(&s)) {
-                    layout.is_expanded_in_stack = *id == *focused;
-                }
             }
         }
         let mut existing_tab_state = ExistingTabState::new(self.tiled_panes.drain());
@@ -838,6 +860,21 @@ impl<'a> LayoutApplier<'a> {
             None,
             None,
         );
+        if let Some(focus) = original_focus {
+            let tiled = &mut pane_applier.tiled_panes;
+            let focused_stacks: HashSet<_> = focus
+                .values()
+                .filter_map(|id| tiled.get_pane(*id)?.position_and_size().stacked)
+                .collect();
+            pane_applier.pane_ids_expanded_in_stack.retain(|id| {
+                !tiled
+                    .get_pane(*id)
+                    .and_then(|p| p.position_and_size().stacked)
+                    .is_some_and(|stack| focused_stacks.contains(&stack))
+            });
+            // Finalization reapplies these clients' focus and expands their final stack members.
+            tiled.set_active_panes(focus);
+        }
         pane_applier.finalize_tiled_state();
 
         LayoutApplier::offset_viewport(

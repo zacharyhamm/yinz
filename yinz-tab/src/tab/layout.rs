@@ -14,7 +14,6 @@ use yinz_panes::layout_applier::{
 use yinz_panes::pane::HoldForCommand;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::input::layout::FloatingPaneLayout;
-use yinz_types::input::layout::Run;
 use yinz_types::input::layout::RunPluginOrAlias;
 use yinz_types::input::layout::SwapFloatingLayout;
 use yinz_types::input::layout::SwapTiledLayout;
@@ -356,7 +355,7 @@ impl Tab {
 
     pub(super) fn prepare_tiled_swap(
         &mut self,
-        incoming: Option<(PaneId, &Option<Run>)>,
+        incoming: Option<&LayoutPane>,
         independent_members: Option<usize>,
         preserve_focus: bool,
         search_backwards: bool,
@@ -405,9 +404,9 @@ impl Tab {
             .checked_sub(followers)?
             + hidden_members.len()
             + usize::from(incoming.is_some());
-        if let (Some(member_count), Some((id, _))) = (independent_members, incoming) {
+        if let (Some(member_count), Some(pane)) = (independent_members, incoming) {
             slots.push(WorkerLayoutSlot {
-                representative: id,
+                representative: pane.id(),
                 followers: vec![],
                 member_count,
             });

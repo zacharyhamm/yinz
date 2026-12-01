@@ -5,6 +5,7 @@
 use super::*;
 use crate::tab::swap_layouts::SwapLayouts;
 use crate::tab::LayoutAdmission;
+use yinz_panes::layout_applier::LayoutPane;
 use yinz_types::agent::launch::LaunchReason;
 use yinz_types::input::layout::{Layout, Run, RunPluginOrAlias};
 use yinz_types::internal_ids::PluginId;
@@ -578,6 +579,8 @@ fn cycling_without_a_fitting_alternative_preserves_focus_and_expansion() {
             assert_eq!(geoms(&tab), before);
         }
         tab.toggle_active_pane_fullscreen(client);
+        let migrated = tab.swap_layouts.migration_state();
+        tab.swap_layouts.restore_migration(migrated);
         tab.previous_swap_layout().unwrap();
         assert_eq!(tab.tiled_panes.fullscreen_pane_id(), Some(agent(2)));
         assert_active_layout(&tab, "BASE");
@@ -708,7 +711,12 @@ fn ordinary_stack_members_match_individually_when_admitting_a_worker() {
         // A worker with a different command matches an ordinary stack leaf by position.
         // That leaf cannot be exchanged with the independent command leaf.
         assert!(tab
-            .prepare_tiled_swap(Some((agent(3), &None)), Some(1), true, false)
+            .prepare_tiled_swap(
+                Some(&LayoutPane::new_pane(agent(3), None)),
+                Some(1),
+                true,
+                false
+            )
             .is_none());
         assert_eq!(tab.worker_region_members(controller), members);
         assert_eq!(tab.stack_list_id_of_member(&controller), list_id);
@@ -851,14 +859,12 @@ fn a_transfer_can_be_placed_as_a_hidden_ordinary_list_member() {
         assert!(!tab.tiled_panes.has_room_for_new_pane());
         assert!(tab.has_room_for_extracted_pane(
             &ExtractedPanePlacement::Tiled,
-            agent(3),
-            &None,
+            &LayoutPane::new_pane(agent(3), None),
             false
         ));
         assert!(!tab.has_room_for_extracted_pane(
             &ExtractedPanePlacement::TiledStack { members: 2 },
-            agent(3),
-            &None,
+            &LayoutPane::new_pane(agent(3), None),
             false
         ));
         let mut source = default_tab();
@@ -976,4 +982,94 @@ fn background_placement_preserves_two_clients_focus() {
             .position_and_size()
             .is_collapsed_in_stack());
     }
+}
+
+#[test]
+fn background_layout_keeps_focus_on_a_leftover_inserted_into_a_stack() {
+    let mut tab = tab_from_worker_layout(
+        r#"layout {
+        pane focus=true
+        pane command="one"
+        pane command="two"
+    }"#,
+        3,
+    );
+    let layout = yinz_config::kdl::layout::from_kdl(
+        r#"layout {
+        pane stacked=true { pane command="one" expanded=true; pane command="two"; }
+    }"#,
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .template
+    .unwrap()
+    .0;
+    let mut applier = tab.layout_applier(None);
+    let prepared = applier
+        .prepare_tiled_relayout(&layout, 3, &[], &[], None, true)
+        .unwrap();
+    applier.apply_prepared_tiled_layout(prepared);
+    assert_eq!(tab.get_active_pane_id(ClientId::new(1)), Some(SHELL));
+    assert!(tab
+        .get_pane_with_id(SHELL)
+        .unwrap()
+        .position_and_size()
+        .is_expanded_in_stack());
+}
+
+#[test]
+fn swap_probe_cannot_split_an_incoming_ui_plugin_to_fit_existing_terminals() {
+    let mut tab = tab_from_worker_layout("layout { pane; pane; }", 2);
+    let mut source = default_tab();
+    let pane = source.get_pane_with_id(TAB_BAR).unwrap();
+    let incoming = LayoutPane::incoming(pane);
+    let layout = TiledPaneLayout {
+        run: pane.invoked_with().clone(),
+        borderless: Some(false),
+        ..Default::default()
+    };
+    assert!(!pane.selectable());
+    assert!(tab
+        .layout_applier(None)
+        .prepare_tiled_relayout(&layout, 3, &[], &[], Some(&incoming), true)
+        .is_err());
+    source.set_pane_selectable(TAB_BAR, true);
+    let incoming = LayoutPane::incoming(source.get_pane_with_id(TAB_BAR).unwrap());
+    // The same layout can split the selectable plugin when the leaf supplies a frame.
+    assert!(tab
+        .layout_applier(None)
+        .prepare_tiled_relayout(&layout, 3, &[], &[], Some(&incoming), true)
+        .is_ok());
+    let borderless_layout = TiledPaneLayout {
+        borderless: None,
+        ..layout
+    };
+    assert!(tab
+        .layout_applier(None)
+        .prepare_tiled_relayout(&borderless_layout, 3, &[], &[], Some(&incoming), true)
+        .is_err());
+    assert!(tab.tiled_panes.panes_contain(&SHELL));
+    assert!(tab.tiled_panes.panes_contain(&agent(2)));
+}
+
+#[test]
+fn hidden_editor_close_preserves_the_selected_ordinary_stack_member() {
+    let mut tab = tab_from_worker_layout(
+        "layout { pane stacked=true { pane expanded=true focus=true; pane; pane; }; }",
+        3,
+    );
+    *tab.stacked_pane_list.borrow_mut() = true;
+    tab.sync_stacked_pane_list_mode();
+    let client = ClientId::new(1);
+    tab.replace_active_pane_with_editor_pane(agent(4), client)
+        .unwrap();
+    tab.focus_pane_with_id(agent(3), false, false, client)
+        .unwrap();
+    assert!(tab.pane_is_hidden_stack_list_member(&agent(4)));
+    assert_active_layout(&tab, "BASE");
+    tab.close_pane(agent(4), false, None);
+    assert!(tab.pane_is_hidden_stack_list_member(&SHELL));
+    assert_eq!(tab.get_active_pane_id(client), Some(agent(3)));
 }

@@ -698,3 +698,25 @@ fn floating_titles_keep_frame_colors_until_fullscreen() {
         assert_eq!(cell.styles.background, Some(background));
     }
 }
+
+#[test]
+fn refused_embed_preserves_fullscreen_and_floating_list_membership() {
+    let mut tab = stack_tab(Size { cols: 80, rows: 24 }, true, PaneFrameStyle::Full);
+    let list = tab.stack_lists.values().next().unwrap().clone();
+    for id in [10, 11] {
+        let id = PaneId::Terminal(TerminalId::new(id));
+        let pane = tab.build_pane(id, None, None, None).unwrap();
+        assert!(tab.tiled_panes.insert_pane(id, pane, None).is_none());
+    }
+    tab.resize_whole_tab(Size { cols: 18, rows: 8 }).unwrap();
+    assert!(!tab.tiled_panes.has_room_for_new_pane());
+    let fullscreen = PaneId::Terminal(TerminalId::new(10));
+    tab.tiled_panes.toggle_pane_fullscreen(fullscreen);
+    assert!(tab.tiled_panes.has_room_for_new_pane());
+    assert!(!tab.embed_floating_pane(list.visible, Some(CLIENT)).unwrap());
+    assert_eq!(tab.tiled_panes.fullscreen_pane_id(), Some(fullscreen));
+    let after = &tab.stack_lists[&tab.stack_list_id_of_member(&list.visible).unwrap()];
+    assert_eq!(after.members, list.members);
+    assert_eq!(after.visible, list.visible);
+    assert!(tab.floating_panes.panes_contain(&list.visible));
+}

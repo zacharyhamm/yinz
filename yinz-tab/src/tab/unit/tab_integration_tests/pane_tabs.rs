@@ -1891,3 +1891,42 @@ fn issue85_pane_tab_close_preview_matches_loaded_children_without_mutation() {
         tab.assert_invariants();
     }
 }
+
+#[test]
+fn refused_reveal_restores_parked_pane_tab_children() {
+    let (mut tab, _receiver) =
+        create_new_tab_with_plugin_receiver(Size { cols: 80, rows: 24 }, ModeInfo::default());
+    let client = ClientId::new(1);
+    let child = PaneId::Terminal(TerminalId::new(1));
+    let info = tab.mount_pane_tabs(child, layout(), 0, client).unwrap();
+    tab.select_pane_tab(info.id, 1, client).unwrap();
+    let run = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+        "yinz:fixture-plugin-for-tests",
+        &None,
+        None,
+        None,
+    )
+    .unwrap();
+    let plugin = PluginId::new(101);
+    tab.pane_tab_loaded(info.id, 1, 1, Ok((plugin, run)))
+        .unwrap();
+    let owner = PaneId::Plugin(plugin);
+    tab.suppress_pane(owner, None);
+    let respawn = (RunCommand::default(), true);
+    tab.restore_pending_respawn(child, respawn.clone());
+    // The region has enough cells for a split, but fixed dimensions reject it at insertion.
+    let anchor = PaneId::Terminal(TerminalId::new(2));
+    let mut pane = tab.build_pane(anchor, None, None, None).unwrap();
+    pane.set_geom(yinz_types::pane_size::PaneGeom {
+        cols: yinz_types::pane_size::Dimension::fixed(80),
+        rows: yinz_types::pane_size::Dimension::fixed(24),
+        ..Default::default()
+    });
+    tab.tiled_panes.add_pane_with_existing_geom(anchor, pane);
+    assert!(tab.tiled_panes.has_room_for_new_pane());
+    tab.unsuppress_pane(owner, false);
+    assert!(tab.suppressed_panes.contains_key(&owner));
+    assert!(tab.suppressed_panes.contains_key(&child));
+    assert_eq!(tab.take_pending_respawn(child), Some(respawn));
+    assert_eq!(tab.pane_tabs_info(info.id).unwrap().pane_id, owner);
+}

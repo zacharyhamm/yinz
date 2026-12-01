@@ -1,3 +1,4 @@
+use yinz_panes::layout_applier::LayoutPane;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::TabId;
 
@@ -49,15 +50,11 @@ impl Screen {
         else {
             return false;
         };
-        let (id, run, is_ui) = (
-            pane.pid(),
-            pane.invoked_with().clone(),
-            crate::panes::is_ui_pane(pane),
-        );
+        let (incoming, is_ui) = (LayoutPane::incoming(pane), crate::panes::is_ui_pane(pane));
         self.core
             .tabs
             .get_mut(&destination)
-            .is_some_and(|tab| tab.has_room_for_extracted_pane(placement, id, &run, is_ui))
+            .is_some_and(|tab| tab.has_room_for_extracted_pane(placement, &incoming, is_ui))
     }
 
     /// Take `pane_id` out of `source` on its way to another tab, with what it needs to be put

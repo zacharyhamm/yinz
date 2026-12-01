@@ -1,5 +1,6 @@
 use super::*;
 use crate::tab::ExtractedPanePlacement;
+use yinz_panes::layout_applier::LayoutPane;
 use yinz_test_support::Watched;
 use yinz_types::internal_ids::TabId;
 
@@ -1672,8 +1673,7 @@ pub(super) fn fill_tab(screen: &mut Screen, tab_id: TabId, placement: ExtractedP
             .expect("TEST")
             .has_room_for_extracted_pane(
                 &placement,
-                PaneId::Terminal(TerminalId::new(next)),
-                &None,
+                &LayoutPane::new_pane(PaneId::Terminal(TerminalId::new(next)), None),
                 false,
             )
         {

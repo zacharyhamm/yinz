@@ -9,12 +9,7 @@ use {
     yinz_types::input::layout::TiledPaneLayout,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct TiledLayoutSelection {
-    position: usize,
-    variant: usize,
-    pane_count: usize,
-}
+pub(super) use yinz_types::session_migration::TiledLayoutSelection;
 
 #[derive(Clone, Debug, Default)]
 pub struct SwapLayouts {
@@ -58,6 +53,7 @@ impl SwapLayouts {
                 })
                 .collect(),
             current_tiled: self.current_tiled_layout_position,
+            applied_tiled: self.applied_tiled_layout,
             current_floating: self.current_floating_layout_position,
             tiled_damaged: self.is_tiled_damaged,
             floating_damaged: self.is_floating_damaged,
@@ -74,7 +70,7 @@ impl SwapLayouts {
             .into_iter()
             .map(|(layouts, name)| (layouts.into_iter().collect(), name))
             .collect();
-        self.applied_tiled_layout = None;
+        self.applied_tiled_layout = state.applied_tiled;
         self.current_tiled_layout_position = state.current_tiled;
         self.current_floating_layout_position = state.current_floating;
         self.is_tiled_damaged = state.tiled_damaged;

@@ -354,6 +354,29 @@ impl TiledPanes {
         client_id: Option<ClientId>,
         os_api: Box<dyn ServerOsApi>,
     ) -> Result<BTreeMap<PaneId, PaneGeom>> {
+        let mut scratch = self.scratch_grid(panes, os_api);
+        for pane in remaining {
+            let id = pane.pid();
+            let logical_position = pane.position_and_size().logical_position;
+            if scratch.insert_pane(id, pane, client_id).is_some() {
+                return Err(anyhow!("not enough room for retained pane {id:?}"));
+            }
+            if let Some(position) = logical_position {
+                scratch.set_pane_logical_position(id, position);
+            }
+        }
+        Ok(scratch
+            .panes
+            .into_iter()
+            .map(|(id, pane)| (id, pane.position_and_size()))
+            .collect())
+    }
+
+    fn scratch_grid(
+        &self,
+        panes: BTreeMap<PaneId, Box<dyn Pane>>,
+        os_api: Box<dyn ServerOsApi>,
+    ) -> Self {
         let mut scratch = Self::new(
             Rc::new(RefCell::new(*self.display_area.borrow())),
             Rc::new(RefCell::new(*self.viewport.borrow())),
@@ -373,21 +396,18 @@ impl TiledPanes {
         );
         scratch.panes = panes;
         scratch.active_panes = self.active_panes.clone();
-        for pane in remaining {
-            let id = pane.pid();
-            let logical_position = pane.position_and_size().logical_position;
-            if scratch.insert_pane(id, pane, client_id).is_some() {
-                return Err(anyhow!("not enough room for retained pane {id:?}"));
-            }
-            if let Some(position) = logical_position {
-                scratch.set_pane_logical_position(id, position);
-            }
-        }
-        Ok(scratch
-            .panes
-            .into_iter()
-            .map(|(id, pane)| (id, pane.position_and_size()))
-            .collect())
+        scratch
+    }
+
+    pub(crate) fn has_room_after_fullscreen(
+        &self,
+        panes: BTreeMap<PaneId, Box<dyn Pane>>,
+        os_api: Box<dyn ServerOsApi>,
+    ) -> bool {
+        let mut scratch = self.scratch_grid(panes, os_api);
+        *scratch.fullscreen_covers_ui.borrow_mut() = false;
+        scratch.rerun_layout_solver_and_rerender();
+        scratch.has_room_for_new_pane()
     }
 
     pub fn set_pane_logical_position(&mut self, pane_id: PaneId, logical_position: usize) {

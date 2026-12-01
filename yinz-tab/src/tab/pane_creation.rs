@@ -15,6 +15,7 @@ use crate::route::NotificationEnd;
 use crate::ClientId;
 use std::str;
 use std::time::Instant;
+use yinz_panes::layout_applier::LayoutPane;
 use yinz_panes::pane::HoldForCommand;
 use yinz_panes::pane::Pane;
 use yinz_panes::pane::TerminalPaneOps;
@@ -533,9 +534,12 @@ impl Tab {
         if !new_worker_slot && !self.tiled_panes.has_room_for_new_pane() {
             return Ok(LayoutAdmission::Declined { title, run });
         }
-        let Some(prepared) =
-            self.prepare_tiled_swap(Some((pid, &run)), new_worker_slot.then_some(1), true, false)
-        else {
+        let Some(prepared) = self.prepare_tiled_swap(
+            Some(&LayoutPane::new_pane(pid, run.clone())),
+            new_worker_slot.then_some(1),
+            true,
+            false,
+        ) else {
             return Ok(LayoutAdmission::Declined { title, run });
         };
         let pane = self
