@@ -14,6 +14,12 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 filter = 'binary(claude_steering) & test(claude_permission_latency)'
 threads-required = "num-test-threads"
 
+# These palette flows make many sequential render round trips across panes and clients.
+# Run them without competing integration sessions so each step can make progress under load.
+[[profile.default.overrides]]
+filter = 'binary(command_palette) & (test(=command_palette_creates_renames_navigates_and_confirms_closing) | test(=configuration_palette_session_draft_can_be_saved_unchanged_permanently))'
+threads-required = "num-test-threads"
+
 # This test runs all builtin Scheme integration cases sequentially, including
 # the real Git cleanup fixtures. Run it alone to avoid competing session and disk workloads.
 # Each case also retains its own runner timeout.
