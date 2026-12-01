@@ -3707,6 +3707,55 @@ fn width_limit_gutter_does_not_duplicate_fallback_right_boundary() {
 }
 
 #[test]
+fn width_limit_gutter_borders_continue_along_ordinary_terminals() {
+    let layout = r#"layout { pane; pane; pane split_direction="vertical" { pane; pane; }; }"#;
+    let id = |n| PaneId::Terminal(TerminalId::new(n));
+    for style in [PaneFrameStyle::None, PaneFrameStyle::Titles] {
+        for cols in [81, 120] {
+            let size = Size { cols, rows: 30 };
+            let mut tab = create_new_tab_with_layout(size, ModeInfo::default(), layout);
+            tab.set_pane_frames(style);
+            mark_agent(&mut tab, id(0));
+            let mut grid = host_grid(size);
+            for limit in [80, 0] {
+                tab.max_agent_width = limit;
+                render_into(&mut tab, &mut grid);
+                let width = if limit == 0 { cols } else { limit };
+                let left = (cols - width) / 2;
+                let right = left + width;
+                if style == PaneFrameStyle::None && right < cols {
+                    let geom = tab.get_pane_with_id(id(1)).unwrap().render_geom();
+                    let y = geom.y + geom.rows.as_usize() - 1;
+                    let cell = |x| grid.get_character_at(x, y).unwrap().character;
+                    assert_eq!((cell(right - 1), cell(right)), ('─', '│'), "cols={cols}");
+                }
+                let outer_edges: Vec<_> = [left.checked_sub(1), (right < cols).then_some(right)]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                // Sample a content row in the single terminal and in the split below it.
+                for (terminal, split) in [(id(1), false), (id(3), true)] {
+                    let geom = tab.get_pane_with_id(terminal).unwrap().render_geom();
+                    let y = geom.y + geom.rows.as_usize() / 2;
+                    let mut expected = outer_edges.clone();
+                    if split {
+                        expected.push(geom.x - 1);
+                        expected.sort_unstable();
+                    }
+                    let borders: Vec<_> = (0..cols)
+                        .filter(|&x| grid.get_character_at(x, y).unwrap().character == '│')
+                        .collect();
+                    assert_eq!(
+                        borders, expected,
+                        "{style:?}, {cols} columns, limit {limit}, row {y}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn width_limit_gutter_borders_follow_geometry_and_fullscreen() {
     let id = PaneId::Terminal(TerminalId::new(1));
     for style in [PaneFrameStyle::None, PaneFrameStyle::Titles] {

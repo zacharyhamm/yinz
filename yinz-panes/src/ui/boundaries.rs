@@ -503,19 +503,25 @@ impl Boundaries {
         color: Option<(PaletteColor, usize)>,
         chrome_colors: Option<(PaletteColor, PaletteColor)>,
     ) {
-        if rect.borderless() || rect.max_content_width() == 0 {
+        // An uncapped terminal can share the packed width of a capped agent in another row.
+        let packed_width = rect.render_width();
+        if rect.borderless() || (rect.max_content_width() == 0 && packed_width.is_none()) {
             return;
         }
         let geom = rect.render_geom();
         let original = rect.current_geom();
-        let (original_x, original_cols) = rect
-            .render_width()
-            .unwrap_or((original.x, original.cols.as_usize()));
+        let (original_x, original_cols) =
+            packed_width.unwrap_or((original.x, original.cols.as_usize()));
         let right = geom.x + geom.cols.as_usize();
         let left_gutter = geom.x > outer.x && (geom.x == self.viewport.x || geom.x > original_x);
         let right_gutter = right < outer.x + outer.cols
             && (right == self.viewport.x + self.viewport.cols
                 || right < original_x + original_cols);
+        let fallback_border_x = if self.rect_right_boundary_is_before_screen_edge(rect) {
+            right.checked_sub(1)
+        } else {
+            None
+        };
         for x in [
             left_gutter.then(|| geom.x - 1),
             right_gutter.then_some(right),
@@ -524,13 +530,13 @@ impl Boundaries {
         .flatten()
         {
             for y in geom.y..geom.y + geom.rows.as_usize() {
-                // Packing fallback can already have a shared right boundary inside
-                // the pane. Keep that symbol (including corners) instead of adding
-                // an adjacent gutter border.
+                // A fallback right border (including a corner or junction) already
+                // outlines this row. A horizontal separator still needs the gutter.
                 if x == right
-                    && right.checked_sub(1).is_some_and(|boundary_x| {
+                    && fallback_border_x.is_some_and(|boundary_x| {
                         self.boundary_characters
-                            .contains_key(&Coordinates::new(boundary_x, y))
+                            .get(&Coordinates::new(boundary_x, y))
+                            .is_some_and(|symbol| symbol.boundary_type != boundary_type::HORIZONTAL)
                     })
                 {
                     continue;
