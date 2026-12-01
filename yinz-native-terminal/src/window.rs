@@ -518,7 +518,14 @@ impl PendingSwitch {
         }
         match message {
             ServerToClientMsg::UpdateRequest(request) => {
-                reply_to_update(updates, self.id, request, sender, Some(self.deadline), self.write_timeout())?;
+                reply_to_update(
+                    updates,
+                    self.id,
+                    request,
+                    sender,
+                    Some(self.deadline),
+                    self.write_timeout(),
+                )?;
                 Ok(StagedUpdate::Waiting)
             },
             ServerToClientMsg::RenderFrame { frame } => {

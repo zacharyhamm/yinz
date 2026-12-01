@@ -12,7 +12,7 @@ type Outcome = Result<ClientReply, String>;
 
 struct Peer {
     rx: IpcReceiverWithContext<ClientToServerMsg>,
-    staged: Option<(u64, mpsc::Sender<ServerToClientMsg>)>,
+    staged: Option<(u64, ReaderSender)>,
 }
 
 impl Peer {
@@ -24,7 +24,7 @@ impl Peer {
         if let Some((id, tx)) = &self.staged
             && *id != app.connection_id
         {
-            tx.send(message).unwrap();
+            tx.send(Ok(message)).unwrap();
             app.receive_switch(*id, Instant::now()).unwrap();
         } else {
             app.handle_message(message, || panic!("unexpected exit"))
@@ -139,6 +139,8 @@ fn open(mut app: App, host: Host, endpoint: session::Endpoint) -> (App, Peer) {
                 "forwarded".into(),
                 &app.args,
                 &Default::default(),
+                app.args.opening_size(),
+                session::Limits::default(),
             )
             .unwrap();
             assert!(matches!(
@@ -154,6 +156,8 @@ fn open(mut app: App, host: Host, endpoint: session::Endpoint) -> (App, Peer) {
                 sender: Arc::new(Mutex::new(sender)),
                 endpoint,
                 name: "local".into(),
+                write_timeout: None,
+                indexed: false,
             }
         },
     };
@@ -538,7 +542,7 @@ fn native_update_route_switch_reclaims_only_the_departed_owners_capacity() {
     let mut failed = fill_last_slot(&mut app);
     let (id, events) = failed.staged.take().unwrap();
     drop(failed);
-    events.send(destination_frame()).unwrap();
+    events.send(Ok(destination_frame())).unwrap();
     app.receive_switch(id, Instant::now()).unwrap();
     assert!(app.pending_switch.is_none());
     assert_eq!(app.connection_id, 0);
@@ -631,7 +635,7 @@ fn native_update_progress_source_waits_for_cancelled_or_failed_destination() {
             // The destination can send its repaint and disappear before accepting report_ready.
             let (id, events) = dest.staged.take().unwrap();
             drop(dest);
-            events.send(destination_frame()).unwrap();
+            events.send(Ok(destination_frame())).unwrap();
             app.receive_switch(id, Instant::now()).unwrap();
             assert!(app
                 .switch_notice
@@ -661,8 +665,12 @@ fn native_update_progress_unread_active_reply_has_a_bounded_write() {
     peer.rx
         .set_recv_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    assert!(peer.request(&mut app, "first", poll("missing")).is_err());
-    assert_eq!(raw.write_timeout().unwrap(), None);
+    for write_timeout in [Some(yinz_client::remote_recovery::WRITE_TIMEOUT), None] {
+        app.write_timeout = write_timeout;
+        raw.set_write_timeout(write_timeout).unwrap();
+        assert!(peer.request(&mut app, "first", poll("missing")).is_err());
+        assert_eq!(raw.write_timeout().unwrap(), write_timeout);
+    }
     raw.set_nonblocking(true).unwrap();
     for block in [&[0u8; 8192][..], &[0][..]] {
         loop {
