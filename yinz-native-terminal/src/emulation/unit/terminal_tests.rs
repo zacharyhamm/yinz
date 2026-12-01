@@ -1214,7 +1214,9 @@ fn live_images_beneath_a_popup_stay_owned_by_their_pane() {
     assert!(chunks[0]
         .image
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .all(|pixel| pixel[3] == 255));
 
     // The pane goes away without any graphics or text records to retire its images.
