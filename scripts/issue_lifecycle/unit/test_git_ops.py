@@ -585,34 +585,78 @@ raise SystemExit(subprocess.run([{real_git!r}, *args]).returncode)
         result = self.run_request({**request, "skipCiRequest": "A different request"}, success=False)
         self.assertIn("skip request changed", result["error"])
 
-    def test_agenda_schema_and_status_are_checked_before_integration(self):
+    def test_agenda_reads_required_fields_across_schema_versions(self):
+        request = {
+            "agendaWorkspace": "default", "agendaItemId": 7,
+            "issueDigest": git_ops.digest_issue("default", self.item),
+        }
+        item = {
+            **self.item, "relationships": {"prerequisites": []},
+            "assignments": [
+                {"value": "standard", "category": 30, "source_details": {"inherited": True}},
+                {"value": {"text": {"display": "label"}, "metadata": []}},
+                {"value": {"number": None}},
+                {"value": {"date": {"recurrence": None, "temporal": {"kind": "future", "timezone": {}}},
+                           "metadata": {}}},
+                {"value": {"date": {"recurrence": None}}},
+            ],
+        }
+        with mock.patch.object(git_ops, "agenda_workspace", return_value="default"), \
+                mock.patch.object(git_ops, "command") as command:
+            for envelope in ({"schema_version": 1}, {"schema_version": 2}, {"schema_version": 99}, {}):
+                for status in ("pending", "in-progress", "waiting"):
+                    with self.subTest(envelope=envelope, status=status):
+                        command.return_value = (0, json.dumps({
+                            **envelope, "item": {**item, "status": status}, "extra": True,
+                        }), "")
+                        git_ops.check_issue(request, self.repo)
+
+    def test_agenda_rejects_missing_fields_and_ineligible_items_before_integration(self):
         request = {
             "agendaWorkspace": "default", "agendaItemId": 7,
             "issueDigest": git_ops.digest_issue("default", self.item),
         }
         with mock.patch.object(git_ops, "agenda_workspace", return_value="default"), \
                 mock.patch.object(git_ops, "command") as command:
-            for status in ("pending", "in-progress", "waiting"):
-                with self.subTest(status=status):
-                    command.return_value = (0, json.dumps({
-                        "schema_version": 1, "item": {**self.item, "status": status},
-                    }), "")
-                    git_ops.check_issue(request, self.repo)
-            for version in (0, 2, "1", True, None):
-                with self.subTest(version=version):
-                    command.return_value = (0, json.dumps({"schema_version": version, "item": self.item}), "")
-                    with self.assertRaisesRegex(git_ops.LifecycleError, "unsupported schema"):
+            for field in self.item:
+                with self.subTest(missing=field):
+                    item = {key: value for key, value in self.item.items() if key != field}
+                    command.return_value = (0, json.dumps({"item": item}), "")
+                    with self.assertRaisesRegex(git_ops.LifecycleError, field):
                         git_ops.check_issue(request, self.repo)
-            for patch in (
-                {"status": "cancelled"}, {"status": "unknown"}, {"status": None},
-                {"status": "done"}, {"completed": True},
-                {"status": "done", "completed": True},
+            for patch, message in (
+                ({"id": 8}, "different item ID"),
+                ({"id": "7"}, "different item ID"),
+                ({"text": ""}, "invalid task fields"),
+                ({"note": []}, "invalid task fields"),
+                ({"completed": "false"}, "invalid task fields"),
+                ({"blocked": 0}, "invalid task fields"),
+                ({"discarded_at": "yesterday"}, "invalid task fields"),
+                ({"status": "cancelled"}, "cancelled"),
+                ({"status": "unknown"}, "invalid task status"),
+                ({"status": None}, "invalid task status"),
+                ({"status": "done"}, "completion state"),
+                ({"completed": True}, "completion state"),
+                ({"status": "done", "completed": True}, "unblocked task outside Trash"),
+                ({"kind": "note"}, "unblocked task outside Trash"),
+                ({"discarded_at": 1}, "unblocked task outside Trash"),
+                ({"blocked": True}, "unblocked task outside Trash"),
+                ({"assignments": {}}, "invalid task fields"),
+                ({"assignments": [None]}, "invalid assignment"),
+                ({"assignments": [{}]}, "invalid assignment value"),
+                ({"assignments": [{"value": []}]}, "invalid assignment value"),
+                ({"assignments": [{"value": {}}]}, "invalid assignment value"),
+                ({"assignments": [{"value": {"date": None, "text": ""}}]}, "recurrence"),
+                ({"assignments": [{"value": {"date": {}}}]}, "recurrence"),
+                ({"assignments": [{"value": {"date": {"recurrence": False}}}]}, "Recurring"),
+                ({"assignments": [{"value": {"date": {"recurrence": {"frequency": "daily"}}, "text": ""}}]},
+                 "Recurring"),
             ):
                 with self.subTest(patch=patch):
                     command.return_value = (0, json.dumps({
-                        "schema_version": 1, "item": {**self.item, **patch},
+                        "schema_version": 2, "item": {**self.item, **patch},
                     }), "")
-                    with self.assertRaises(git_ops.LifecycleError):
+                    with self.assertRaisesRegex(git_ops.LifecycleError, message):
                         git_ops.check_issue(request, self.repo)
         self.assertFalse(self.events.exists())
 

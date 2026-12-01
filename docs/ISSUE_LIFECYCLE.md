@@ -120,11 +120,14 @@ are available through `agenda --workspace <workspace> --json info` and
 `agenda --workspace <workspace> --json item show <id>`; configured workspace and
 returned item ID identify the issue.
 
-Agenda JSON schema version 1 is required. Pending, in-progress and waiting tasks
-can enter or resume the lifecycle when their prerequisites are satisfied.
-Cancelled tasks must be reopened first; completed tasks are accepted only by
-operations that explicitly handle completion or rollback. Unsupported schema
-versions and inconsistent task status/completion fields are rejected.
+The lifecycle ignores Agenda's JSON schema version and extra fields, including
+relationship metadata. It checks the requested item ID, title, note, task kind,
+status and completion state, Trash state, and whether the task is blocked.
+Assignments must be readable. Every date assignment must explicitly report
+`recurrence: null` for the task to be eligible. Pending, in-progress and waiting
+tasks can enter or resume the lifecycle when their prerequisites are satisfied.
+Cancelled tasks must be reopened first. Completed tasks are accepted only by
+operations that explicitly handle completion or rollback.
 
 Installed Swamp loads `@yinz/issue-lifecycle` and `@yinz/agent`. Python 3.11+,
 Agenda and Git must be on `PATH`; verification needs normal Yinz build
@@ -663,7 +666,11 @@ revalidates the Git receipt, records `outcomeMet: true` with a summary citing th
 merged commit, CI gate, approved plan and code review coverage, files
 follow-ups, marks the Agenda item done and continues to close-out. Drive compares
 Agenda requirements before dispatch, so changed requirements block instead of
-completing. An explicit rollback to `summarize` (or to `merge` after it landed)
+completing. Agenda must confirm completion of exactly the requested item and
+report an empty `completion.created_items` list. If the receipt includes
+`completion.created`, the count must be zero. The lifecycle then reads the task
+again to verify its eligibility, completed state and unchanged requirements.
+An explicit rollback to `summarize` (or to `merge` after it landed)
 sets `outcomeRollback`; drive then returns `summarize` for a corrected outcome
 instead of recording one. A rollback saved before this marker existed is
 recognized by its recovery record targeting the merged state. Restarting an

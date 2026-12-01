@@ -14,7 +14,6 @@ import fcntl
 import hashlib
 import itertools
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -833,9 +832,17 @@ def check_issue(request, repo):
     try:
         document = json.loads(output)
         item = document["item"]
-        if type(document["schema_version"]) is not int or document["schema_version"] != 1 or type(item["id"]) is not int or item["id"] != item_id:
-            raise LifecycleError("Agenda returned a different item or unsupported schema")
-        if type(item["completed"]) is not bool or type(item["blocked"]) is not bool or not isinstance(item["text"], str) or not isinstance(item["note"], str) or not isinstance(item["assignments"], list):
+        if type(item["id"]) is not int or item["id"] != item_id:
+            raise LifecycleError("Agenda returned a different item ID")
+        if (
+            type(item["completed"]) is not bool
+            or type(item["blocked"]) is not bool
+            or not isinstance(item["text"], str)
+            or not item["text"]
+            or not isinstance(item["note"], str)
+            or not isinstance(item["assignments"], list)
+            or (item["discarded_at"] is not None and type(item["discarded_at"]) is not int)
+        ):
             raise LifecycleError("Agenda returned invalid task fields")
         if item["status"] not in ("pending", "in-progress", "waiting", "done", "cancelled") or item["completed"] != (item["status"] == "done"):
             raise LifecycleError("Agenda returned invalid task status or completion state")
@@ -851,18 +858,14 @@ def check_issue(request, repo):
                 continue
             if not isinstance(value, dict):
                 raise LifecycleError("Agenda returned an invalid assignment value")
-            date = value.get("date")
-            if isinstance(date, dict) and date.get("recurrence") is not None:
-                raise LifecycleError("Recurring Agenda tasks cannot be development issues")
-            if set(value) == {"text"} and isinstance(value["text"], str):
-                continue
-            if set(value) == {"number"} and type(value["number"]) in (int, float) and math.isfinite(value["number"]):
-                continue
-            if set(value) == {"date"} and isinstance(date, dict) and "recurrence" in date:
-                temporal = date.get("temporal")
-                if isinstance(temporal, dict) and temporal.get("kind") in ("floating", "zoned", "instant"):
-                    continue
-            raise LifecycleError("Agenda returned an invalid typed assignment value")
+            if "date" in value:
+                date = value["date"]
+                if not isinstance(date, dict) or "recurrence" not in date:
+                    raise LifecycleError("Agenda date assignment is missing readable recurrence")
+                if date["recurrence"] is not None:
+                    raise LifecycleError("Recurring Agenda tasks cannot be development issues")
+            elif "text" not in value and "number" not in value:
+                raise LifecycleError("Agenda returned an invalid assignment value")
         if digest_issue(workspace, item) != text_field(request, "issueDigest"):
             raise LifecycleError("Agenda issue description changed; reassess the plan before merging")
     except (KeyError, TypeError, ValueError) as error:

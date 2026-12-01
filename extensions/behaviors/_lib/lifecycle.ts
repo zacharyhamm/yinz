@@ -2602,22 +2602,9 @@ export async function agendaCommand(args: string[]): Promise<unknown> {
 }
 
 const AssignmentSchema = z.object({
-  category: z.number().int(),
-  item: z.number().int(),
-  source: z.string(),
-  value: z.union([
-    z.literal("standard"),
-    z.object({ text: z.string() }),
-    z.object({ number: z.number() }),
-    z.object({
-      date: z.object({
-        temporal: z.object({ kind: z.enum(["floating", "zoned", "instant"]) })
-          .passthrough(),
-        recurrence: z.object({}).passthrough().nullable(),
-      }),
-    }),
-  ]),
+  value: z.union([z.literal("standard"), z.object({}).loose()]),
 });
+const DateAssignmentSchema = z.object({ recurrence: z.unknown() });
 const AgendaItemSchema = z.object({
   id: z.number().int().positive().safe(),
   kind: z.enum(["task", "note"]),
@@ -2631,7 +2618,6 @@ const AgendaItemSchema = z.object({
   assignments: z.array(AssignmentSchema),
 });
 const AgendaEnvelopeSchema = z.object({
-  schema_version: z.literal(1),
   item: AgendaItemSchema,
 });
 
@@ -2678,12 +2664,19 @@ function validateAgendaItem(
   if (item.blocked) {
     throw new Error("Agenda issue has unfinished prerequisites");
   }
-  if (
-    item.assignments.some(({ value }) =>
-      typeof value === "object" && "date" in value &&
-      value.date.recurrence !== null
-    )
-  ) throw new Error("Recurring Agenda tasks cannot be development issues");
+  for (const { value } of item.assignments) {
+    if (value === "standard") continue;
+    if (Object.hasOwn(value, "date")) {
+      const { recurrence } = DateAssignmentSchema.parse(value.date);
+      if (recurrence !== null) {
+        throw new Error("Recurring Agenda tasks cannot be development issues");
+      }
+    } else if (
+      !Object.hasOwn(value, "text") && !Object.hasOwn(value, "number")
+    ) {
+      throw new Error("Agenda returned an invalid assignment value");
+    }
+  }
 }
 
 export async function readAgenda(
@@ -2859,13 +2852,14 @@ export async function completeAgenda(
     throw new Error("Agenda description changed before completion");
   }
   const completion = z.object({
-    schema_version: z.literal(1),
-    items: z.array(AgendaItemSchema),
+    items: z.tuple([z.object({
+      id: AgendaItemSchema.shape.id,
+      status: z.literal("done"),
+      completed: z.literal(true),
+    })]),
     completion: z.object({
-      completed: z.number().int().nonnegative(),
-      reopened: z.number().int().nonnegative(),
-      created: z.literal(0),
-      created_items: z.array(AgendaItemSchema).length(0),
+      created: z.literal(0).optional(),
+      created_items: z.array(z.unknown()).length(0),
     }),
   }).parse(
     await command([
@@ -2877,11 +2871,9 @@ export async function completeAgenda(
       String(expected.itemId),
     ]),
   );
-  if (
-    completion.items.length !== 1 ||
-    completion.items[0].id !== expected.itemId ||
-    !completion.items[0].completed || completion.items[0].status !== "done"
-  ) throw new Error("Agenda did not confirm issue completion");
+  if (completion.items[0].id !== expected.itemId) {
+    throw new Error("Agenda did not confirm issue completion");
+  }
   const after = await agendaRecord(
     expected.workspace,
     expected.itemId,

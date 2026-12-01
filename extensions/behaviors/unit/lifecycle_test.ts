@@ -293,7 +293,7 @@ Deno.test("rollback reopens a completed Agenda task idempotently and verifies it
       return Promise.resolve({});
     }
     return Promise.resolve({
-      schema_version: 1,
+      schema_version: 2,
       item: {
         ...agendaItem(),
         text: issue.text,
@@ -1223,31 +1223,96 @@ function agendaItem() {
   };
 }
 
-Deno.test("Agenda reads reject unsupported schemas and ineligible issue records", async () => {
+Deno.test("Agenda reads use required fields across schema versions", async () => {
+  const expected = { ...issue, digest: await digestIssue(issue) };
+  const assignments = [
+    { value: "standard", category: 1, source_details: { inherited: true } },
+    { value: { text: { display: "label" }, metadata: [] } },
+    { value: { number: null } },
+    {
+      value: {
+        date: { recurrence: null, temporal: { kind: "future", timezone: {} } },
+        metadata: {},
+      },
+    },
+    { value: { date: { recurrence: null } } },
+  ];
+  for (
+    const envelope of [{ schema_version: 1 }, { schema_version: 2 }, {
+      schema_version: 99,
+    }, {}]
+  ) {
+    for (const status of ["pending", "in-progress", "waiting", "done"]) {
+      const completed = status === "done";
+      equal(
+        await readAgenda("default", 85, completed, (args) => {
+          equal(args, [
+            "--workspace",
+            "default",
+            "--json",
+            "item",
+            "show",
+            "85",
+          ]);
+          return Promise.resolve({
+            ...envelope,
+            item: {
+              ...agendaItem(),
+              status,
+              completed,
+              assignments,
+              relationships: { prerequisites: [] },
+            },
+            extra: true,
+          });
+        }),
+        expected,
+      );
+    }
+  }
+});
+
+Deno.test("Agenda reads reject missing fields and ineligible issue records", async () => {
+  for (const field of Object.keys(agendaItem())) {
+    const item = Object.fromEntries(
+      Object.entries(agendaItem()).filter(([key]) => key !== field),
+    );
+    await rejectsAsync(
+      () => readAgenda("default", 85, false, () => Promise.resolve({ item })),
+      field,
+    );
+  }
   const cases: [Record<string, unknown>, string][] = [
     [{ kind: "note" }, "reference notes"],
+    [{ text: "" }, "text"],
+    [{ note: [] }, "note"],
     [{ discarded_at: 1 }, "trashed"],
+    [{ discarded_at: "yesterday" }, "discarded_at"],
     [{ completed: true, status: "done" }, "completed"],
+    [{ completed: "false" }, "completed"],
     [{ status: "cancelled" }, "cancelled"],
     [{ status: null }, "status"],
     [{ status: "done" }, "completion state"],
     [{ status: "pending", completed: true }, "completion state"],
     [{ status: "unknown" }, "status"],
-    [{ status: undefined }, "status"],
     [{ blocked: true }, "prerequisites"],
+    [{ blocked: 0 }, "blocked"],
     [{ id: 86 }, "different item ID"],
+    [{ id: "85" }, "id"],
+    [{ assignments: {} }, "assignments"],
+    [{ assignments: [null] }, "assignments"],
+    [{ assignments: [{}] }, "value"],
+    [{ assignments: [{ value: [] }] }, "value"],
+    [{ assignments: [{ value: {} }] }, "assignment value"],
+    [{ assignments: [{ value: { date: null, text: "" } }] }, "object"],
+    [{ assignments: [{ value: { date: {} } }] }, "recurrence"],
     [{
       assignments: [{
-        category: 1,
-        item: 85,
-        source: "Manual",
-        value: {
-          date: {
-            temporal: { kind: "floating", date: "2026-11-03" },
-            recurrence: { frequency: "daily" },
-          },
-        },
+        value: { date: { recurrence: { frequency: "daily" } }, text: "" },
       }],
+    }, "Recurring"],
+    [{
+      assignments: [{ value: { date: { recurrence: false } } }],
     }, "Recurring"],
   ];
   for (const [patch, message] of cases) {
@@ -1259,90 +1324,54 @@ Deno.test("Agenda reads reject unsupported schemas and ineligible issue records"
           false,
           () =>
             Promise.resolve({
-              schema_version: 1,
+              schema_version: 2,
               item: { ...agendaItem(), ...patch },
             }),
         ),
       message,
     );
   }
-  for (const schema_version of [0, 2, "1", true, null, undefined]) {
-    await rejectsAsync(
-      () =>
-        readAgenda(
-          "default",
-          85,
-          false,
-          () => Promise.resolve({ schema_version, item: agendaItem() }),
-        ),
-      "schema_version",
-    );
-  }
-  const observed: string[][] = [];
-  const value = await readAgenda("default", 85, false, (args) => {
-    observed.push(args);
-    return Promise.resolve({ schema_version: 1, item: agendaItem() });
-  });
-  equal(observed, [["--workspace", "default", "--json", "item", "show", "85"]]);
-  equal(value.digest, await digestIssue(value));
-  for (const status of ["pending", "in-progress", "waiting"]) {
-    equal(
-      await readAgenda(
-        "default",
-        85,
-        false,
-        () =>
-          Promise.resolve({
-            schema_version: 1,
-            item: { ...agendaItem(), status },
-          }),
-      ),
-      value,
-    );
-  }
-  equal(
-    await readAgenda("default", 85, true, () =>
-      Promise.resolve({
-        schema_version: 1,
-        item: { ...agendaItem(), status: "done", completed: true },
-      })),
-    value,
-  );
   await rejectsAsync(
     () =>
       readAgenda("default", 85, true, () =>
         Promise.resolve({
-          schema_version: 1,
           item: { ...agendaItem(), status: "cancelled" },
         })),
     "cancelled",
   );
 });
 
-Deno.test("Agenda completion rejects unsupported envelopes and non-done confirmations", async () => {
+Deno.test("Agenda completion requires a single matching done confirmation and no successor", async () => {
   const captured = { ...issue, digest: await digestIssue(issue) };
-  for (
-    const [schema_version, status, message] of [
-      [0, "done", "schema_version"],
-      [2, "done", "schema_version"],
-      [1, "pending", "confirm issue completion"],
-      [1, "cancelled", "confirm issue completion"],
-    ] as const
-  ) {
+  const confirmed = { id: 85, status: "done", completed: true };
+  const cases: [Record<string, unknown>, string][] = [
+    [{ items: [] }, "items"],
+    [{ items: [confirmed, confirmed] }, "items"],
+    [{ items: [{ ...confirmed, id: 86 }] }, "confirm issue completion"],
+    [{ items: [{ status: "done", completed: true }] }, "id"],
+    [{ items: [{ ...confirmed, status: "pending" }] }, "status"],
+    [{ items: [{ ...confirmed, completed: false }] }, "completed"],
+    [{ items: [{ id: 85, status: "done" }] }, "completed"],
+    [{ completion: {} }, "created_items"],
+    [{ completion: { created_items: {} } }, "created_items"],
+    [{ completion: { created_items: [{ id: 86 }] } }, "created_items"],
+    [{ completion: { created: 1, created_items: [] } }, "created"],
+  ];
+  for (const [patch, message] of cases) {
+    const methods: string[] = [];
     await rejectsAsync(() =>
-      completeAgenda(captured, (args) =>
-        Promise.resolve(
-          args[4] === "show" ? { schema_version: 1, item: agendaItem() } : {
-            schema_version,
-            items: [{ ...agendaItem(), status, completed: true }],
-            completion: {
-              completed: 1,
-              reopened: 0,
-              created: 0,
-              created_items: [],
-            },
+      completeAgenda(captured, (args) => {
+        const method = args[4];
+        methods.push(method);
+        return Promise.resolve(
+          method === "show" ? { item: agendaItem() } : {
+            items: [confirmed],
+            completion: { created_items: [] },
+            ...patch,
           },
-        )), message);
+        );
+      }), message);
+    equal(methods, ["show", "done"]);
   }
 });
 
@@ -1360,21 +1389,25 @@ Deno.test("Agenda completion is idempotent, checks the description, and never re
     if (args[4] === "done") {
       completed = true;
       return Promise.resolve({
-        schema_version: 1,
-        items: [{ ...item, status: "done", completed }],
-        completion: {
-          completed: item.completed ? 0 : 1,
-          reopened: 0,
-          created: 0,
-          created_items: [],
-        },
+        items: [{ id: 85, status: "done", completed }],
+        completion: { created_items: [] },
       });
     }
-    return Promise.resolve({ schema_version: 1, item });
+    return Promise.resolve({ schema_version: 2, item });
   };
   equal(await completeAgenda(captured, command), captured);
   equal(await completeAgenda(captured, command), captured);
-  assert(calls.every((args) => ["show", "done"].includes(args[4])));
+  equal(
+    calls,
+    ["show", "done", "show", "show", "done", "show"].map((method) => [
+      "--workspace",
+      "default",
+      "--json",
+      "item",
+      method,
+      "85",
+    ]),
+  );
   let writes = 0;
   await rejectsAsync(() =>
     completeAgenda(captured, (args) => {
@@ -1385,6 +1418,36 @@ Deno.test("Agenda completion is idempotent, checks the description, and never re
       });
     }), "description changed");
   equal(writes, 0);
+});
+
+Deno.test("Agenda completion rechecks eligibility and requirements after confirmation", async () => {
+  const captured = { ...issue, digest: await digestIssue(issue) };
+  const cases: [Record<string, unknown>, string][] = [
+    [{ status: "pending", completed: false }, "still pending"],
+    [{ note: "New requirements" }, "description changed during completion"],
+    [{ blocked: true }, "prerequisites"],
+    [{ assignments: undefined }, "assignments"],
+  ];
+  for (const [patch, message] of cases) {
+    let doneCalled = false;
+    await rejectsAsync(() =>
+      completeAgenda(captured, (args) => {
+        if (args[4] === "done") {
+          doneCalled = true;
+          return Promise.resolve({
+            schema_version: 2,
+            items: [{ id: 85, status: "done", completed: true }],
+            completion: { created_items: [], created: 0, completed: 1 },
+          });
+        }
+        return Promise.resolve({
+          item: doneCalled
+            ? { ...agendaItem(), status: "done", completed: true, ...patch }
+            : agendaItem(),
+        });
+      }), message);
+    assert(doneCalled);
+  }
 });
 
 Deno.test("adjudications preserve the review, gate by effective severity and reject stale or invalid dispositions", () => {
