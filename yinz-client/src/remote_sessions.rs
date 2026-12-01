@@ -411,7 +411,7 @@ fn compatible_bootstrap_with_version(
     // A discovery reply is one JSON document. Keeping its tail can discard
     // the only running session along with the beginning of the document.
     let capture = if args.get(1).is_some_and(|arg| arg == "remote-sessions") {
-        ssh::response_output
+        ssh::inventory_output
     } else {
         ssh::bootstrap_output
     };

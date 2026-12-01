@@ -4,7 +4,9 @@ use super::*;
 fn response_stdout_is_complete_while_stderr_keeps_only_its_tail() {
     let dir = tempfile::tempdir().unwrap();
     let response = dir.path().join("response");
-    let stdout: Vec<u8> = (0..RESPONSE_LIMIT).map(|i| (i % 251) as u8).collect();
+    let stdout: Vec<u8> = (0..INVENTORY_RESPONSE_LIMIT)
+        .map(|i| (i % 251) as u8)
+        .collect();
     std::fs::write(&response, &stdout).unwrap();
     let mut command = Command::new("/bin/sh");
     command
@@ -15,7 +17,8 @@ fn response_stdout_is_complete_while_stderr_keeps_only_its_tail() {
         ])
         .arg(response);
 
-    let output = response_output(&mut command, yinz_test_support::default_timeout(), None).unwrap();
+    let output =
+        inventory_output(&mut command, yinz_test_support::default_timeout(), None).unwrap();
 
     assert_eq!(output.status.code(), Some(7));
     assert_eq!(output.stdout, stdout);
@@ -28,12 +31,12 @@ fn response_stdout_is_complete_while_stderr_keeps_only_its_tail() {
 fn response_stdout_rejects_the_first_excess_byte_before_process_exit() {
     let dir = tempfile::tempdir().unwrap();
     let response = dir.path().join("response");
-    std::fs::write(&response, vec![0; RESPONSE_LIMIT + 1]).unwrap();
+    std::fs::write(&response, vec![0; INVENTORY_RESPONSE_LIMIT + 1]).unwrap();
     let mut command = Command::new("/bin/sh");
     command
         .args(["-c", "cat \"$1\" && exec /bin/sleep 60", "response-output"])
         .arg(response);
-    let error = response_output(&mut command, Duration::from_secs(15), None).unwrap_err();
+    let error = inventory_output(&mut command, Duration::from_secs(15), None).unwrap_err();
     assert!(error.is::<ResponseTooLarge>(), "{error:#}");
 }
 
@@ -79,7 +82,7 @@ fn forwarding_uses_configured_child_environment_without_mutating_parent() {
 #[test]
 fn pending_cancellation_prevents_ssh_spawning() {
     let cancelled = AtomicBool::new(true);
-    for read in [bootstrap_output, response_output] {
+    for read in [bootstrap_output, response_output, inventory_output] {
         let error = read(
             &mut Command::new("/no/bootstrap/executable"),
             Duration::from_secs(30),

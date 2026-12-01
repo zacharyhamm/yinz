@@ -213,13 +213,13 @@ fn large_remote_configuration_preserves_custom_plugin_aliases() {
     let config = Config::from_kdl(
         &format!(
             "plugins {{ custom-remote location=\"yinz:tab-bar\" {{ greeting \"{}\"; }}; }}",
-            "x".repeat(128 * 1024)
+            "x".repeat(4 * 1024 * 1024)
         ),
         None,
     )
     .unwrap();
     let response = serde_json::to_vec(&config.to_string(false).unwrap()).unwrap();
-    assert!(response.len() > 64 * 1024);
+    assert!(response.len() > 4 * 1024 * 1024);
     let dir = tempfile::tempdir().unwrap();
     let response_path = dir.path().join("response.json");
     std::fs::write(&response_path, response).unwrap();

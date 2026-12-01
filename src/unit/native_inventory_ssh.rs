@@ -7,6 +7,7 @@ use nix::{
     sys::signal::{kill, killpg, Signal},
     unistd::Pid,
 };
+use prost::Message;
 use std::io::{Read, Write};
 use std::{
     fs,
@@ -20,6 +21,7 @@ use std::{
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
+use yinz_ipc::client_server_contract::client_server_contract as wire;
 use yinz_ipc::ipc::{
     ClientToServerMsg as Client, IpcReceiverWithContext, IpcSenderWithContext,
     ServerToClientMsg as Server,
@@ -315,6 +317,15 @@ exec "$INVENTORY_SSH" "$@"
     peer.frame(1, 'A')?;
     peer.ack(1)?;
     yinz_runtime::remote_hosts::remember(paths.cache_dir(), ALIAS)?;
+    // Pace a length-prefixed Connected frame one byte per poll to refresh the
+    // production 500 ms read timeout. Leave enough bytes for both 15 s waits
+    // at the 5 ms polling interval, withholding the final byte throughout.
+    let connected = wire::ServerToClientMsg::from(Peer::advertisement("x".repeat(8192)));
+    let mut frame = u32::try_from(connected.encoded_len())?
+        .to_le_bytes()
+        .to_vec();
+    connected.encode(&mut frame)?;
+    let mut remaining = &frame[..frame.len() - 1];
     peer.request("signal", "held")?;
     let mut response = accept(&source)?;
     let mut held = Peer::new(response.try_clone()?)?;
@@ -322,17 +333,6 @@ exec "$INVENTORY_SSH" "$@"
         matches!(held.next()?, Client::ConnStatus),
         "expected client-local scan"
     );
-    // One byte per poll keeps the production 500 ms read timeout refreshed.
-    // Encode enough of a real Connected message for both 15 s waits, even at
-    // the 5 ms polling interval. Always withhold its final byte.
-    let (encoded, mut bytes) = UnixStream::pair()?;
-    Peer::new(encoded)?
-        .send
-        .send_server_msg(Peer::advertisement("x".repeat(8192)))?;
-    let mut frame = Vec::new();
-    bytes.read_to_end(&mut frame)?;
-    frame.pop();
-    let mut remaining = frame.as_slice();
     let mut progress = || -> std::io::Result<()> {
         let mut byte = [0];
         remaining.read_exact(&mut byte)?;

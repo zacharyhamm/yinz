@@ -16,7 +16,7 @@ pub(crate) const SSH_OUTPUT_CAPACITY: usize = 64 * 1024;
 
 // Inventory is one JSON document, including saved and unavailable sessions that
 // callers may later filter. Bound its wire representation per SSH process.
-const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
+const INVENTORY_RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct ResponseTooLarge;
@@ -26,7 +26,7 @@ impl std::fmt::Display for ResponseTooLarge {
         write!(
             f,
             "SSH response exceeds the {} MiB limit",
-            RESPONSE_LIMIT / (1024 * 1024)
+            INVENTORY_RESPONSE_LIMIT / (1024 * 1024)
         )
     }
 }
@@ -41,7 +41,7 @@ pub struct HostForward {
     pub(crate) stderr: Option<SshOutputCapture>,
 }
 
-/// Capture a bounded structured response or the final 64 KiB of diagnostic output.
+/// Drain SSH output according to the calling command's capture policy.
 // shortcut: one polling thread per capture; share readiness polling if host counts grow large.
 pub struct SshOutputCapture {
     stop: Arc<AtomicBool>,
@@ -51,7 +51,8 @@ pub struct SshOutputCapture {
 
 enum CapturePolicy {
     Tail,
-    Response,
+    Complete,
+    Inventory,
 }
 
 impl SshOutputCapture {
@@ -86,8 +87,8 @@ impl SshOutputCapture {
                     match pipe.read(&mut chunk) {
                         Ok(0) => break,
                         Ok(read) => {
-                            if matches!(policy, CapturePolicy::Response)
-                                && read > RESPONSE_LIMIT - output.len()
+                            if matches!(policy, CapturePolicy::Inventory)
+                                && read > INVENTORY_RESPONSE_LIMIT - output.len()
                             {
                                 exceeded.store(true, Ordering::Release);
                                 break;
@@ -220,13 +221,22 @@ pub fn bootstrap_output(
     command_output(command, timeout, cancelled, CapturePolicy::Tail)
 }
 
-/// Read a structured response up to 4 MiB, retaining only the final 64 KiB of stderr.
+/// Read a structured response in full, retaining only the final 64 KiB of stderr.
 pub fn response_output(
     command: &mut Command,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Output> {
-    command_output(command, timeout, cancelled, CapturePolicy::Response)
+    command_output(command, timeout, cancelled, CapturePolicy::Complete)
+}
+
+/// Read a session inventory up to 4 MiB, retaining only the final 64 KiB of stderr.
+pub fn inventory_output(
+    command: &mut Command,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Output> {
+    command_output(command, timeout, cancelled, CapturePolicy::Inventory)
 }
 
 fn command_output(
