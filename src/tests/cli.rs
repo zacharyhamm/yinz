@@ -359,10 +359,15 @@ fn terminal_command_selects_the_update_capable_graphical_entry() {
         panic!("expected a terminal command");
     };
     yinz_native_terminal::exercise_cli_window_entry(|| {
-        crate::native_remote::run_cli(&yinz_runtime::RuntimePaths::from_process().unwrap(), args, &opts, |result| {
-            assert_eq!(result?, yinz_native_terminal::Ended::Normally);
-            Ok(())
-        })
+        crate::native_remote::run_cli(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
+            args,
+            &opts,
+            |result| {
+                assert_eq!(result?, yinz_native_terminal::Ended::Normally);
+                Ok(())
+            },
+        )
     })
     .unwrap();
 }

@@ -221,7 +221,7 @@ pub(crate) fn run_cli(
     match route(args, opts) {
         Launch::Managed(host) => finish(run(paths, args.clone(), opts.clone(), host.into())),
         Launch::LocalWindow => finish(
-            yinz_native_terminal::run_graphical_cli(
+            yinz_native_terminal::run_graphical_cli_with_updates(
                 Arc::new(paths.clone()),
                 args.clone(),
                 opts.clone(),

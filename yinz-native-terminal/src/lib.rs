@@ -68,22 +68,42 @@ pub fn run(
         let connection = session::connect(&paths, &args, &opts, args.opening_size())?;
         session::headless(connection, &args)
     } else {
-        window::run(paths, args, opts, None, None)
+        window::run(paths, args, opts, None, None, Host::Embedding)
     }
 }
 
-/// Open a local window in the Yinz CLI, which owns process signals and implements the update helper.
+/// The local graphical CLI owns process signals through its exit handler.
 pub fn run_graphical_cli(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     args: yinz_cli::args::TerminalArgs,
     opts: yinz_cli::args::CliArgs,
     exit: RemoteExit,
 ) -> anyhow::Result<()> {
+    graphical_cli(paths, args, opts, exit, Host::Embedding)
+}
+
+/// Open a graphical CLI window whose executable provides the Yinz update helper.
+pub fn run_graphical_cli_with_updates(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
+    args: yinz_cli::args::TerminalArgs,
+    opts: yinz_cli::args::CliArgs,
+    exit: RemoteExit,
+) -> anyhow::Result<()> {
+    graphical_cli(paths, args, opts, exit, Host::YinzCli)
+}
+
+fn graphical_cli(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
+    args: yinz_cli::args::TerminalArgs,
+    opts: yinz_cli::args::CliArgs,
+    exit: RemoteExit,
+    host: Host,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         !args.headless && opts.remote.is_none(),
         "expected a local graphical window"
     );
-    window::run(paths, args, opts, None, Some(exit))
+    window::run(paths, args, opts, None, Some(exit), host)
 }
 
 pub mod host_reply;
@@ -113,7 +133,7 @@ pub fn run_forwarded(
         session::headless(connection?, &args)
     } else {
         // A failed open reaches the same startup error surface as a local connection.
-        window::run(paths, args, opts, Some(connection), None)
+        window::run(paths, args, opts, Some(connection), None, Host::Embedding)
     }
 }
 

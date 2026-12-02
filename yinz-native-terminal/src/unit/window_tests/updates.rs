@@ -5,7 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use yinz_ipc::ipc::{IpcReceiverWithContext, IpcSenderWithContext};
 use yinz_types::update_client::{
-    ClientReply, ClientRequest, ParticipantRequest as Work, SourceArtifact,
+    ClientReply, ClientRequest, ParticipantRequest as Work, Request, SourceArtifact,
 };
 
 type Outcome = Result<ClientReply, String>;
@@ -99,11 +99,34 @@ impl Peer {
     }
 }
 
-fn cli_window(paths: Arc<yinz_runtime::RuntimePaths>, args: TerminalArgs, opts: CliArgs) -> Result<()> {
-    crate::run_graphical_cli(paths, args, opts, crate::RemoteExit {
-        publish: |_| panic!("unexpected signal"),
-        terminate: |_| panic!("unexpected exit"),
-    })
+const TEST_EXIT: crate::RemoteExit = crate::RemoteExit {
+    publish: |_| panic!("unexpected signal"),
+    terminate: |_| panic!("unexpected exit"),
+};
+
+fn cli_window(
+    paths: Arc<yinz_runtime::RuntimePaths>,
+    args: TerminalArgs,
+    opts: CliArgs,
+) -> Result<()> {
+    crate::run_graphical_cli_with_updates(paths, args, opts, TEST_EXIT)
+}
+
+#[test]
+fn native_update_route_signal_handler_alone_keeps_updates_disabled() {
+    let (mut app, mut peer) = open_local(CliArgs::default(), |paths, args, opts| {
+        crate::run_graphical_cli(paths, args, opts, TEST_EXIT)
+    });
+    assert!(app.updates.is_none());
+    assert_eq!(
+        peer.request(
+            &mut app,
+            "inventory",
+            ClientRequest::Participant(Work::Inventory)
+        )
+        .unwrap_err(),
+        "update participation is disabled for this attachment"
+    );
 }
 
 fn open_local(

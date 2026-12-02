@@ -50,7 +50,7 @@ use yinz_types::input::options::Options;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::{Size, SizeInPixels};
 use yinz_types::position::Position;
-use yinz_types::update_client::{Reply, Request};
+use yinz_types::update_client;
 
 mod blur;
 use blur::BlurState;
@@ -387,7 +387,7 @@ struct SwitchFrame {
 fn reply_to_update(
     updates: Option<&mut Updates>,
     owner: u64,
-    request: Request,
+    request: update_client::Request,
     sender: &Sender,
     deadline: Option<Instant>,
     write_timeout: Option<Duration>,
@@ -410,7 +410,7 @@ fn reply_to_update(
     };
     match updates {
         Some(updates) => updates.reply_to(owner, request, send),
-        None => send(Reply {
+        None => send(update_client::Reply {
             token: request.token,
             result: Err("update participation is disabled for this attachment".into()),
         }),
@@ -729,12 +729,8 @@ pub fn run(
     opts: CliArgs,
     forwarded: Option<Result<session::Connection>>,
     cli_exit: Option<crate::remote::RemoteExit>,
+    host: Host,
 ) -> Result<()> {
-    let host = if cli_exit.is_some() {
-        Host::YinzCli
-    } else {
-        Host::Embedding
-    };
     #[cfg(any(test, feature = "attachment-test-support"))]
     if let Some(observer) = crate::local_entry_test::OBSERVER.take() {
         observer
