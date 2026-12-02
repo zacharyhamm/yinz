@@ -605,8 +605,29 @@ load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
         assert_eq!(code, 0, "{output}");
         serde_json::from_str::<Vec<serde_json::Value>>(&output).unwrap()
     };
-    yinz.send_stdin(b"\x1b[<2;5;5M\x1b[<2;5;5m");
-    yinz.wait_until("A's agent menu", |s| s.contains("Fork agent"));
+    // Under load the 100ms hook deadline can install the configured fallback.
+    // With no selection, only that fallback shows Copy. Reopen it to request
+    // a new hook response, while still requiring the agent actions to appear.
+    macro_rules! open_agent_menu {
+        ($client:expr, $description:literal) => {{
+            let mut attempts = 0;
+            loop {
+                $client.send_stdin(b"\x1b[<2;5;5M\x1b[<2;5;5m");
+                let menu = $client.wait_until($description, |s| {
+                    s.contains("Copy")
+                        || (s.contains("Duplicate agent") && s.contains("Fork agent"))
+                });
+                if menu.contains("Duplicate agent") {
+                    break menu;
+                }
+                attempts += 1;
+                assert!(attempts < 5, "hook repeatedly timed out: {}", $description);
+                $client.send_stdin(&keys::ESC);
+                $client.wait_until("configured fallback dismissed", |s| !s.contains("Copy"));
+            }
+        }};
+    }
+    open_agent_menu!(yinz, "A's agent menu");
     yinz.send_stdin(b"\x1b[B\x1b[B\r");
     yinz.wait_until("A's fork picker", |s| s.contains("forking claude in alpha"));
     let first_picker = panes()
@@ -614,10 +635,7 @@ load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
         .find(|p| p["plugin_url"] == "yinz:new-agent")
         .unwrap();
 
-    other.send_stdin(b"\x1b[<2;5;5M\x1b[<2;5;5m");
-    let menu = other.wait_until("B's agent menu", |s| {
-        s.contains("Duplicate agent") && s.contains("Fork agent")
-    });
+    let menu = open_agent_menu!(other, "B's agent menu");
     let (column, row) = position_of(&menu, "Fork agent");
     other.send_stdin(&sgr_press(column + 1, row + 1));
     other.send_stdin(&sgr_release(column + 1, row + 1));
@@ -646,8 +664,7 @@ load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
     other.wait_until("B closes its picker", |s| {
         s.contains("SOURCE codex") && !s.contains("Fork agent")
     });
-    other.send_stdin(b"\x1b[<2;5;5M\x1b[<2;5;5m");
-    other.wait_until("B's duplicate menu", |s| s.contains("Duplicate agent"));
+    open_agent_menu!(other, "B's duplicate menu");
     other.send_stdin(b"\x1b[B\r");
     let duplicate = yinz.expect_pty_spawn();
     assert_eq!(
