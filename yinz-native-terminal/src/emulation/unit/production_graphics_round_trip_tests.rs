@@ -554,7 +554,16 @@ impl Scene {
         });
         let (panes, scroll): (Vec<_>, Vec<_>) = tiled
             .chain(floats)
-            .map(|(pane, rect)| (rect, NativePaneScroll { pane, state: None }))
+            .map(|(pane, rect)| {
+                (
+                    rect,
+                    NativePaneScroll {
+                        pane,
+                        supervisor: None,
+                        state: None,
+                    },
+                )
+            })
             .unzip();
         let mut sizes = HashMap::new();
         let mut presentations = HashMap::new();

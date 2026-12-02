@@ -5,6 +5,12 @@ use yinz_types::{session_update, update_client};
 
 type Answer = mpsc::Sender<Result<update_client::ClientReply, String>>;
 
+/// A graphical resume must pass native admission before applying ordinary attachment effects.
+pub(crate) fn unadmitted_native_resume(assets: &yinz_types::input::cli_assets::CliAssets) -> bool {
+    assets.native_resume.is_some()
+        || (assets.native_update.is_some() && assets.update_resume.is_some())
+}
+
 fn identity() -> session_update::ServerIdentity {
     session_update::ServerIdentity {
         server_pid: std::process::id(),

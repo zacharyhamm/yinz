@@ -71,6 +71,18 @@ fn main() {
         }
         return;
     }
+    #[cfg(all(feature = "native-terminal", target_os = "linux"))]
+    if std::env::args().nth(1).as_deref() == Some(yinz_native_terminal::CLIPBOARD_OWNER_ARG) {
+        let result = std::env::args()
+            .nth(2)
+            .context("missing private clipboard helper mode")
+            .and_then(|mode| yinz_native_terminal::clipboard_owner_main(&mode));
+        if let Err(error) = result {
+            eprintln!("Error: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some(yinz_types::update_client::RESUME_ARG) {
         let paths = &process_paths();
         yinz_runtime::logging::configure_logger(paths);
@@ -78,10 +90,23 @@ fn main() {
             .nth(2)
             .context("missing client resume path")
             .and_then(|path| {
-                yinz_client::update::resume_client(
-                    std::sync::Arc::new(paths.clone()),
-                    std::path::Path::new(&path),
-                )
+                let paths = std::sync::Arc::new(paths.clone());
+                let path = std::path::Path::new(&path);
+                #[cfg(feature = "native-terminal")]
+                {
+                    yinz_client::update::dispatch_resume(paths, path, |paths, claim| {
+                        yinz_native_terminal::resume_client(
+                            paths,
+                            claim,
+                            yinz_native_terminal::RemoteExit {
+                                publish: crate::remote_commands::publish_exit_signal,
+                                terminate: crate::remote_commands::exit,
+                            },
+                        )
+                    })
+                }
+                #[cfg(not(feature = "native-terminal"))]
+                yinz_client::update::resume_client(paths, path)
             });
         match result {
             Ok(status) => std::process::exit(status),

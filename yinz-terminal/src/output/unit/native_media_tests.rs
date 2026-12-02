@@ -396,6 +396,7 @@ mod budget {
                     (1..=3)
                         .map(|id| NativePaneScroll {
                             pane: pane(id),
+                            supervisor: None,
                             state: None,
                         })
                         .collect(),

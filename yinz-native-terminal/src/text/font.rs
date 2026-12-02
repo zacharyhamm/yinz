@@ -200,7 +200,7 @@ pub fn bold_weight(regular: u16) -> u16 {
         .min(MAX_FONT_WEIGHT)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FontFeature {
     pub tag: [u8; 4],
     pub value: u16,
@@ -214,7 +214,7 @@ impl FontFeature {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CellAdjust {
     pub line_height: f32,
     pub cell_width: f32,
@@ -260,7 +260,7 @@ pub(crate) enum CellChange {
     GlyphPlacement,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FontOptions {
     pub family: Option<String>,
     /// Families for one style each, taking that style's face from `family`'s

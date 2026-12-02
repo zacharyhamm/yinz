@@ -8,6 +8,8 @@ mod diagnostics {
 pub mod emulation;
 pub mod input {
     pub mod clipboard;
+    #[cfg(target_os = "linux")]
+    pub(crate) mod clipboard_owner;
     pub mod composition;
     pub mod keyboard;
     pub mod links;
@@ -43,6 +45,7 @@ mod testing {
 }
 
 mod remote;
+mod resume;
 mod session;
 mod window;
 pub use remote::{run_remote, Ended, Prepare, Reattach, RemoteExit};
@@ -118,6 +121,32 @@ fn graphical_cli(
         "expected a local graphical window"
     );
     run_local(paths, args, opts, Some(exit), host)
+}
+
+/// Decode the private native record before opening a display, or connecting to a server.
+pub fn resume_client(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
+    claim: yinz_client::update::resume::NativeClaim,
+    exit: RemoteExit,
+) -> anyhow::Result<i32> {
+    let state: resume::NativeResume = claim.decode()?;
+    state.validate()?;
+    state.installation.verify()?;
+    let paths = std::sync::Arc::new(
+        (*paths)
+            .clone()
+            .with_data_dir(state.installation.data_dir.clone()),
+    );
+    window::run_resume(paths, state, claim, exit)?;
+    Ok(0)
+}
+
+#[cfg(target_os = "linux")]
+pub const CLIPBOARD_OWNER_ARG: &str = input::clipboard_owner::ARG;
+
+#[cfg(target_os = "linux")]
+pub fn clipboard_owner_main(mode: &str) -> anyhow::Result<()> {
+    input::clipboard_owner::run(mode)
 }
 
 pub mod host_reply;

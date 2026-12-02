@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 libc = { workspace = true }
 signal-hook = { workspace = true }
-nix = { workspace = true, features = ["fs"] }
+nix = { workspace = true, features = ["fs", "poll", "resource", "user"] }
 yinz-key-codec = { workspace = true }
 yinz-session = { workspace = true }
 yinz-types = { workspace = true }
@@ -25,6 +25,7 @@ base64 = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+uuid = { workspace = true }
 unicode-width = { workspace = true }
 interprocess = { workspace = true }
 glow = { version = "0.17", default-features = false }
@@ -40,6 +41,7 @@ arboard = { version = "3.6", default-features = false, features = ["wayland-data
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", default-features = false }
+wl-clipboard-rs = { version = "0.9", default-features = false }
 # Already locked through winit; used only to detect the compositor's blur protocol.
 wayland-client = { version = "0.31", default-features = false }
 wayland-backend = { version = "0.3", default-features = false, features = ["client_system", "dlopen"] }

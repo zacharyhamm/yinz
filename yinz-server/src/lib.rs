@@ -1672,6 +1672,25 @@ fn run_server(
                 remove_client!(client, os_input, session_state, session_data);
                 continue;
             }
+            if let ServerInstruction::FirstClientConnected(assets, client)
+            | ServerInstruction::AttachClient(assets, _, _, client) = &instruction
+                && update::unadmitted_native_resume(assets)
+            {
+                let client = *client;
+                os_input
+                    .send_to_client(
+                        client,
+                        ServerToClientMsg::Exit {
+                            exit_reason: ExitReason::Error(
+                                "native resume has no authorized destination attachment".into(),
+                            ),
+                        },
+                    )
+                    .context("refuse native resume before attachment dispatch")
+                    .non_fatal();
+                remove_client!(client, os_input, session_state, session_data);
+                continue;
+            }
             // Advertise on the attachment itself: ConnStatus probes use a separate,
             // short-lived socket and cannot negotiate a later connection's capabilities.
             if let ServerInstruction::FirstClientConnected(_, client_id)

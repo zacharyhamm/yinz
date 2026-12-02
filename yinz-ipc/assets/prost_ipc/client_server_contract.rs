@@ -1598,6 +1598,10 @@ pub struct CliAssets {
     pub checked_native_layout: bool,
     #[prost(bool, tag="24")]
     pub retains_source_on_switch: bool,
+    #[prost(uint32, optional, tag="25")]
+    pub native_update: ::core::option::Option<u32>,
+    #[prost(string, optional, tag="26")]
+    pub native_resume_json: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

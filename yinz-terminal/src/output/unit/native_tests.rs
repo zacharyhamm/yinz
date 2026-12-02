@@ -15,7 +15,11 @@ fn set_image_pane(output: &mut Output, client: ClientId, pane: PaneId, cols: u16
                 ..Default::default()
             }],
         },
-        vec![NativePaneScroll { pane, state: None }],
+        vec![NativePaneScroll {
+            pane,
+            supervisor: None,
+            state: None,
+        }],
     );
 }
 
@@ -2053,10 +2057,12 @@ mod scroll_hints {
             vec![
                 NativePaneScroll {
                     pane: pane(1),
+                    supervisor: None,
                     state: None,
                 },
                 NativePaneScroll {
                     pane: pane(2),
+                    supervisor: None,
                     state: Some((offset, epoch)),
                 },
             ],
@@ -2154,5 +2160,66 @@ mod scroll_hints {
         let mut output = Output::default();
         frame(&mut output, &mut states, client, geometry(10), (0, 1));
         assert!(frame(&mut output, &mut states, client, geometry(10), (4, 1)).is_empty());
+    }
+}
+
+#[test]
+fn native_resume_pane_association_tracks_clipped_geometry_and_negotiation() {
+    use yinz_types::{
+        internal_ids::TerminalId,
+        render_negotiation::PANE_ASSOCIATIONS,
+        structured_render::{GeometryRecord, PaneAssociation, PaneRect, PANE_SELECTABLE},
+    };
+    let client = ClientId::new(1);
+    let visible = TerminalId::new(4);
+    let supervisor = *b"0123456789ab";
+    let rect = PaneRect {
+        rows: 3,
+        cols: 5,
+        flags: PANE_SELECTABLE,
+        ..Default::default()
+    };
+    for negotiated in [false, true] {
+        let mut output = Output::default();
+        output.client_character_chunks.insert(client, vec![]);
+        output.set_native_geometry(
+            client,
+            GeometryRecord {
+                panes: vec![PaneRect { x: 20, ..rect }, rect],
+            },
+            vec![
+                NativePaneScroll {
+                    pane: PaneId::Terminal(TerminalId::new(3)),
+                    supervisor: Some(*b"aaaaaaaaaaaa"),
+                    state: None,
+                },
+                NativePaneScroll {
+                    pane: PaneId::Terminal(visible),
+                    supervisor: Some(supervisor),
+                    state: None,
+                },
+            ],
+        );
+        let mut state = NativeRenderState::default();
+        if negotiated {
+            state.agreement.features |= PANE_ASSOCIATIONS;
+        }
+        let frames = output.serialize_native(
+            &mut HashMap::from([(client, state)]),
+            &HashMap::from([(client, Size { rows: 3, cols: 10 })]),
+            &HashMap::new(),
+        );
+        let frame = decode(&frames[&client]).unwrap();
+        assert_eq!(frame.geometry().unwrap().panes, vec![rect]);
+        let association = PaneAssociation {
+            pane: 0,
+            terminal: visible,
+            supervisor,
+        };
+        let expected = negotiated
+            .then_some(association)
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(frame.pane_associations(), expected);
     }
 }

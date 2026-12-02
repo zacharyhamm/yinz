@@ -7330,10 +7330,12 @@ dependencies = [
  "swash",
  "tempfile",
  "unicode-width 0.2.2",
+ "uuid",
  "vte 0.15.0",
  "wayland-backend",
  "wayland-client",
  "winit",
+ "wl-clipboard-rs",
  "x11rb",
  "yinz-cli",
  "yinz-client",
@@ -7915,6 +7917,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width 0.2.2",
  "url",
+ "uuid",
 ]
 
 [[package]]

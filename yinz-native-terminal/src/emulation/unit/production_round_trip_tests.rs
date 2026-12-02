@@ -551,6 +551,7 @@ mod scene {
                 (0..2)
                     .map(|index| yinz_terminal::output::NativePaneScroll {
                         pane: PaneId::Terminal(TerminalId::new(index)),
+                        supervisor: None,
                         state: None,
                     })
                     .collect(),
@@ -847,6 +848,7 @@ mod shifts {
                     pane: yinz_terminal::panes::PaneId::Terminal(
                         yinz_types::internal_ids::TerminalId::new(1),
                     ),
+                    supervisor: None,
                     state: self.grid.viewport_scroll_state(),
                 }];
                 for client in &clients {
@@ -1179,6 +1181,7 @@ mod shifts {
                 pane: yinz_terminal::panes::PaneId::Terminal(
                     yinz_types::internal_ids::TerminalId::new(1),
                 ),
+                supervisor: None,
                 state: trip.grid.viewport_scroll_state(),
             }],
         );

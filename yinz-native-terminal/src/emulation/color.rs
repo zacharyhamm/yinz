@@ -27,7 +27,7 @@ pub const ANSI_16: [Srgb; 16] = [
 const DIM_NUMERATOR: u32 = 2;
 const DIM_DENOMINATOR: u32 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Paints {
     pub foreground: Srgb,
     pub background: Srgb,

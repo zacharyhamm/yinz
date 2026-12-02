@@ -1,0 +1,15 @@
+{
+  "operation": "operation-1",
+  "source_client": 7,
+  "cli_args": {"debug": false},
+  "config": "theme \"solarized-dark\"\n",
+  "options": {},
+  "remote_host": "user@example",
+  "target": {
+    "name": "legacy-session",
+    "tab_position": 2,
+    "pane_id": [42, false],
+    "layout": null,
+    "cwd": null
+  }
+}

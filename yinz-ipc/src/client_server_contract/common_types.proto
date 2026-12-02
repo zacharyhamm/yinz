@@ -975,6 +975,8 @@ message CliAssets {
   optional string update_themes = 22;
   bool checked_native_layout = 23;
   bool retains_source_on_switch = 24;
+  optional uint32 native_update = 25;
+  optional string native_resume_json = 26;
 }
 
 message LayoutInfo {

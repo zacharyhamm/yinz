@@ -16,6 +16,7 @@ use crate::render::scene::{
     RowContext, RowScene, SceneInputs,
 };
 use crate::render::scroll_animation::{ScrollAnimations, ScrollLayer, ScrollSettings};
+use crate::resume::{self, NativeResume};
 use crate::session::{self, Recorder, Sender};
 use crate::text::font::{points_to_pixels, CellChange, FontOptions};
 use crate::Host;
@@ -129,6 +130,9 @@ struct App {
     inventory_source: session_requests::Source,
     inventory_env: Arc<yinz_types::envs::EnvironmentVariables>,
     updates: Option<Updates>,
+    resume: Option<PendingResume>,
+    normal_bounds: Option<resume::Bounds>,
+    configure_pending: bool,
     endpoint: session::Endpoint,
     handshake: session::Handshake,
     surfaces: Option<Surfaces>,
@@ -228,6 +232,31 @@ struct App {
     write_timeout: Option<Duration>,
     /// Set when recovery ends the run, which the loop's handlers then exit.
     exit_requested: bool,
+}
+
+struct PendingResume {
+    state: NativeResume,
+    claim: Option<yinz_client::update::resume::NativeClaim>,
+    geometry: Option<Geometry>,
+    frame: Option<u64>,
+    selection_checked: bool,
+    grant: Option<(String, update_client::NativeGrant)>,
+    next_activation: Option<Instant>,
+    activation_uncertain: bool,
+    deadline: Instant,
+}
+
+impl PendingResume {
+    fn validate_grant(&self, grant: &update_client::NativeGrant) -> Result<()> {
+        anyhow::ensure!(
+            grant.operation == self.state.operation.to_string()
+                && grant.source_client == self.state.source_client
+                && grant.claim == self.state.claim(1)
+                && grant.frame > 0,
+            "stale or unrelated native resume grant"
+        );
+        Ok(())
+    }
 }
 
 /// The wake a remote run's worker and signal handler post; connection ids never reach it.
@@ -420,6 +449,30 @@ fn reply_to_update(
 
 impl PendingSwitch {
     fn stage(app: &App, id: u64, target: SessionConnection, destination: String) -> Result<Self> {
+        Self::stage_with(
+            app,
+            id,
+            destination,
+            move |paths, args, opts, size, deadline| {
+                session::connect_to(paths, args, opts, size, Some(&target), Some(deadline))
+            },
+        )
+    }
+
+    fn stage_with(
+        app: &App,
+        id: u64,
+        destination: String,
+        connect: impl FnOnce(
+                &yinz_runtime::RuntimePaths,
+                &TerminalArgs,
+                &CliArgs,
+                Size,
+                Instant,
+            ) -> Result<session::Connection>
+            + Send
+            + 'static,
+    ) -> Result<Self> {
         let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
         let (opened_tx, opened_rx) = mpsc::sync_channel(1);
         let (tx, messages) = reader_queue();
@@ -432,8 +485,7 @@ impl PendingSwitch {
             .name("native-switch-reader".into())
             .spawn(move || {
                 let wake = || wake_reader(id);
-                match session::connect_to(&paths, &args, &opts, size, Some(&target), Some(deadline))
-                {
+                match connect(&paths, &args, &opts, size, deadline) {
                     Ok(connection) => {
                         let opened = Ok((connection.name, AttachedSender(connection.sender)));
                         if opened_tx.send(opened).is_ok() && wake() {
@@ -801,6 +853,76 @@ pub fn run(
     event_loop
         .run_app(&mut app)
         .context("run native event loop")?;
+    match app.error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn run_resume(
+    paths: Arc<yinz_runtime::RuntimePaths>,
+    state: NativeResume,
+    claim: yinz_client::update::resume::NativeClaim,
+    exit: crate::remote::RemoteExit,
+) -> Result<()> {
+    let event_loop = EventLoop::<u64>::with_user_event()
+        .build()
+        .context("initialize native resume event loop")?;
+    let proxy = event_loop.create_proxy();
+    let signal_proxy = proxy.clone();
+    let mut app = App::new(
+        paths,
+        TerminalArgs {
+            startup_mode: Some(state.window.mode()),
+            ..Default::default()
+        },
+        state.reload.opts(&state.installation),
+        (
+            Config {
+                terminal: state.settings.clone(),
+                ..Default::default()
+            },
+            Options::default(),
+        ),
+        Arc::new(move |id| proxy.send_event(id).is_ok()),
+        || Clipboard::restore(&state.clipboard),
+    )?;
+    app.zoom = state.zoom;
+    app.scale = state.scale;
+    app.cache = GlyphCache::new(
+        state
+            .fonts
+            .stack(1.0)
+            .context("load resumed native fonts")?,
+    );
+    app.active_fonts = state.fonts.clone();
+    app.paints = state.paints;
+    app.normal_bounds = state.window.normal.clone();
+    app.resume = Some(PendingResume {
+        state,
+        claim: Some(claim),
+        geometry: None,
+        frame: None,
+        selection_checked: false,
+        grant: None,
+        next_activation: None,
+        activation_uncertain: false,
+        deadline: Instant::now() + FIRST_FRAME_TIMEOUT,
+    });
+    let attachment = Arc::new(crate::remote::Attachment::default());
+    attachment.attach();
+    app.requests.shutdown = attachment.shutdown.clone();
+    app.attachment = Some(attachment.clone());
+    let _signals = crate::remote::graphical_signals(
+        attachment,
+        exit,
+        Box::new(move || {
+            let _ = signal_proxy.send_event(REMOTE_WAKE);
+        }),
+    )?;
+    event_loop
+        .run_app(&mut app)
+        .context("run native resume event loop")?;
     match app.error {
         Some(error) => Err(error),
         None => Ok(()),
@@ -1926,6 +2048,9 @@ impl App {
             ),
             inventory_env: Arc::new(config.env),
             updates: None,
+            resume: None,
+            normal_bounds: None,
+            configure_pending: false,
             surfaces: None,
             wake_reader,
             state: TerminalState::new(opening_size.rows, opening_size.cols),
@@ -2289,6 +2414,14 @@ impl App {
             },
             _ => None,
         };
+        #[cfg(target_os = "linux")]
+        if self.updates.is_some() && self.args.record.is_none() && self.args.duration_secs.is_none()
+        {
+            self.clipboard
+                .lock()
+                .map_err(|_| anyhow!("native clipboard lock poisoned"))?
+                .enable_owner();
+        }
         let (tx, rx) = reader_queue();
         let sender = AttachedSender(connection.sender);
         self.requests.shutdown.install(&sender.0)?;
@@ -2354,7 +2487,14 @@ impl App {
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let metrics = self.cache.metrics();
         let startup = self.startup_mode;
-        let remembered = remembered_size(startup, &window_state_path(&self.paths));
+        let remembered = self
+            .resume
+            .as_ref()
+            .map(|resume| {
+                let [width, height] = resume.state.window.starting_bounds().inner;
+                (width, height)
+            })
+            .or_else(|| remembered_size(startup, &window_state_path(&self.paths)));
         let target = StartupSize::resolve(&self.args, &self.settings, remembered);
         #[cfg(target_os = "linux")]
         let backend = if winit::platform::x11::ActiveEventLoopExtX11::is_x11(event_loop) {
@@ -2411,11 +2551,31 @@ impl App {
             ))
         };
         attrs = attrs.with_inner_size(hint);
+        let mut fullscreen_monitor = None;
+        if let Some(resume) = &self.resume {
+            let saved = &resume.state.window;
+            let bounds = saved.starting_bounds();
+            let monitor = bounds
+                .monitor
+                .as_ref()
+                .and_then(|m| m.find(event_loop.available_monitors()));
+            attrs = attrs.with_inner_size(bounds.hint(monitor.as_ref()));
+            if backend != WindowBackend::Wayland
+                && let Some(position) = monitor.as_ref().and_then(|m| bounds.position(m))
+            {
+                attrs = attrs.with_position(position);
+            }
+            fullscreen_monitor = saved
+                .current
+                .monitor
+                .as_ref()
+                .and_then(|m| m.find(event_loop.available_monitors()));
+        }
         if startup == StartupMode::Maximized {
             attrs = attrs.with_maximized(true);
         }
         if startup == StartupMode::Fullscreen {
-            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(fullscreen_monitor)));
         }
         #[cfg(target_os = "linux")]
         {
@@ -2460,7 +2620,7 @@ impl App {
         window.set_ime_allowed(true);
         self.update_fonts(self.zoom, window.scale_factor());
         let extent = window.inner_size();
-        if client_sized(startup) && self.startup_error.is_none() {
+        if (client_sized(startup) || self.resume.is_some()) && self.startup_error.is_none() {
             let mut correction = StartupCorrection {
                 target,
                 hint,
@@ -2508,6 +2668,7 @@ impl App {
                 .current_monitor()
                 .and_then(|monitor| monitor.refresh_rate_millihertz()),
         );
+        self.configure_pending = true;
         self.surfaces = Some(Surfaces {
             renderer,
             context,
@@ -2543,7 +2704,10 @@ impl App {
         self.refresh_geometry()
     }
     fn update_fonts(&mut self, zoom: f32, scale: f64) {
-        let requested = effective_font_options(&self.settings, zoom, scale);
+        let requested = self.resume.as_ref().map_or_else(
+            || effective_font_options(&self.settings, zoom, scale),
+            |resume| resume.state.fonts_at_scale(scale),
+        );
         let replacement = match prepare_fonts(&self.active_fonts, &requested) {
             Ok(replacement) => replacement,
             Err(error) => {
@@ -2608,6 +2772,10 @@ impl App {
             if !placement_ready {
                 return Ok(());
             }
+            if self.resume.is_some() {
+                self.opening = None;
+                return self.resize_to(size);
+            }
             let monitor = monitor
                 .map(|monitor| monitor.size())
                 .unwrap_or(PhysicalSize::new(STARTUP_AXIS_LIMIT, STARTUP_AXIS_LIMIT));
@@ -2632,6 +2800,378 @@ impl App {
         self.resize_to(size)?;
         self.opening = None;
         Ok(())
+    }
+
+    fn sample_normal_bounds(&mut self) {
+        if self.opening.is_some() || !std::mem::take(&mut self.configure_pending) {
+            return;
+        }
+        let Some(surfaces) = &self.surfaces else {
+            return;
+        };
+        let window = &surfaces.window;
+        #[cfg(target_os = "linux")]
+        let wayland = !self.x11;
+        #[cfg(not(target_os = "linux"))]
+        let wayland = false;
+        let windowed = !window.is_maximized() && window.fullscreen().is_none();
+        if windowed {
+            resume::sample_normal(
+                &mut self.normal_bounds,
+                resume::Bounds::observe(window, wayland),
+                windowed,
+                window.is_minimized(),
+                window.has_focus(),
+            );
+        }
+    }
+
+    fn advance_native_resume(&mut self, now: Instant) -> Result<()> {
+        let Some(pending) = &self.resume else {
+            return Ok(());
+        };
+        if pending.activation_uncertain {
+            return Ok(());
+        }
+        if now >= pending.deadline {
+            if pending.claim.is_none() {
+                self.native_activation_uncertain();
+                return Ok(());
+            }
+            bail!("native client resume timed out");
+        }
+        if self.opening.is_some() {
+            return Ok(());
+        }
+        if pending.geometry.is_none() {
+            let geometry = self
+                .live_geometry()?
+                .context("missing measured native resume geometry")?;
+            let extent = self
+                .surfaces
+                .as_ref()
+                .context("missing native resume window")?
+                .window
+                .inner_size();
+            check_startup_extent(extent, geometry.grid)?;
+            let connection = session::connect_resume(
+                &self.paths,
+                &self.opts,
+                &pending.state,
+                geometry.grid,
+                pending.deadline,
+            )?;
+            self.connection_geometry = ConnectionGeometry::new(geometry.grid, now);
+            self.open_connection(Some(connection), Host::YinzCli)?;
+            if let Some(pending) = &mut self.resume {
+                pending.geometry = Some(geometry);
+            }
+            // AttachClient already carried the measured grid. Bound the baseline configuration
+            // to those dimensions before the server sees the native render offer.
+            self.state
+                .set_cell_size(geometry.cell.width as u32, geometry.cell.height as u32);
+            for message in geometry.messages(None) {
+                if matches!(&message, ClientToServerMsg::TerminalPixelDimensions { .. }) {
+                    self.send(message)?;
+                }
+            }
+            return Ok(());
+        }
+        if pending.claim.is_some() {
+            anyhow::ensure!(
+                self.live_geometry()? == pending.geometry,
+                "native resume window geometry changed before presentation; retry the retained record"
+            );
+        }
+        if pending.next_activation.is_some_and(|next| now >= next)
+            && let Err(error) = self.send_native_activation(now)
+        {
+            log::warn!("could not retry native resume activation: {error:#}");
+            self.native_activation_uncertain();
+        }
+        Ok(())
+    }
+
+    fn verify_native_restart(&self, restart: &update_client::NativeRestart) -> Result<()> {
+        anyhow::ensure!(
+            self.resume.is_none()
+                && self.connection_geometry.received_frame
+                && self.args.record.is_none()
+                && self.args.duration_secs.is_none()
+                && self.args.session_name.as_deref() == Some(restart.source_name.as_str()),
+            "native restart does not identify the current eligible window"
+        );
+        let operation = restart.operation.to_string();
+        let executable = &restart.installation.executable;
+        self.updates
+            .as_ref()
+            .context("native replacement is disabled for this window")?
+            .validate_restart(&operation, executable, &restart.target)?;
+        anyhow::ensure!(
+            !restart.operation.is_nil()
+                && !restart.attempt.is_nil()
+                && restart.source_client.get() > 0
+                && restart.source != restart.destination,
+            "invalid native restart identity"
+        );
+        Ok(())
+    }
+
+    fn prepare_native_restart(
+        &mut self,
+        restart: &update_client::NativeRestart,
+    ) -> Result<yinz_client::update::resume::NativeRecord> {
+        let executable = &restart.installation.executable;
+        let data_dir = self
+            .opts
+            .data_dir
+            .as_deref()
+            .unwrap_or(self.paths.data_dir())
+            .canonicalize()
+            .context("resolve the window's update data directory")?;
+        anyhow::ensure!(
+            data_dir == restart.installation.data_dir,
+            "native restart names a different update data directory"
+        );
+        let installation = resume::Installation {
+            host: uuid::Uuid::parse_str(&restart.installation.host)
+                .context("decode native installation identity")?,
+            executable: executable.clone(),
+            data_dir,
+        };
+        installation.verify_host()?;
+        let window = &self
+            .surfaces
+            .as_ref()
+            .context("native restart requires a live window")?
+            .window;
+        #[cfg(target_os = "linux")]
+        let wayland = !self.x11;
+        #[cfg(not(target_os = "linux"))]
+        let wayland = false;
+        let current = resume::Bounds::observe(window, wayland)
+            .context("capture live native window bounds")?;
+        let mut clipboard = self
+            .clipboard
+            .lock()
+            .map_err(|_| anyhow!("native clipboard lock poisoned"))?;
+        let mut record = yinz_client::update::resume::NativeRecord::create(&self.paths)?;
+        let mut state = NativeResume {
+            operation: restart.operation,
+            source_client: restart.source_client,
+            attempt: restart.attempt,
+            source: restart.source.clone(),
+            destination: restart.destination.clone(),
+            target: restart.target.clone(),
+            installation,
+            reload: resume::Reload {
+                config: self.opts.config.clone(),
+                config_dir: self.opts.config_dir.clone(),
+            },
+            settings: self.settings.clone(),
+            paints: self.paints,
+            zoom: self.zoom,
+            scale: self.scale,
+            fonts: self.active_fonts.clone(),
+            window: resume::WindowState {
+                current,
+                normal: self.normal_bounds.clone(),
+                maximized: window.is_maximized(),
+                fullscreen: window.fullscreen().is_some(),
+            },
+            clipboard: clipboard.capture()?,
+            selection: self.selection.migration_selection(&restart.pane_map),
+        };
+        #[cfg(target_os = "linux")]
+        {
+            state.clipboard.lease = clipboard.arm_owner(&record.path(), restart.operation)?;
+        }
+        state.validate()?;
+        if let Err(error) = record.write(&state) {
+            if state.selection.take().is_none() {
+                return Err(error);
+            }
+            record.write(&state)?;
+        }
+        Ok(record)
+    }
+
+    fn handle_native_restart(&mut self, token: String, restart: update_client::NativeRestart) {
+        let sender = self.sender.as_ref().map(|sender| sender.0.clone());
+        let write_timeout = self.write_timeout;
+        let reply = |result| {
+            session::send_reply(
+                sender.as_ref().context("missing native restart sender")?,
+                ClientToServerMsg::UpdateReply(update_client::Reply {
+                    token: token.clone(),
+                    result,
+                }),
+                write_timeout,
+            )
+        };
+        if token.is_empty() || token.len() > 256 {
+            reply(Err("invalid native restart token".into())).non_fatal();
+            return;
+        }
+        if let Err(error) = self.verify_native_restart(&restart) {
+            reply(Err(format!("{error:#}"))).non_fatal();
+            return;
+        }
+        let failure = match self.prepare_native_restart(&restart) {
+            Ok(record) => reply(Ok(update_client::ClientReply::Restarting))
+                .and_then(|()| record.exec(&restart.installation.executable)),
+            Err(error) => {
+                reply(Err(format!("{error:#}"))).non_fatal();
+                Err(error)
+            },
+        };
+        #[cfg(target_os = "linux")]
+        if let Ok(mut clipboard) = self.clipboard.lock() {
+            clipboard.disarm_owner();
+        }
+        if let Err(error) = failure {
+            self.recover_native_restart(restart, &error);
+        }
+    }
+
+    fn recover_native_restart(
+        &mut self,
+        restart: update_client::NativeRestart,
+        error: &anyhow::Error,
+    ) {
+        let operation = restart.operation;
+        let expected = restart.destination;
+        let Some(name) = restart
+            .target
+            .name
+            .as_ref()
+            .map(|name| name.as_str().to_owned())
+        else {
+            self.show_switch_notice("migrated session", error);
+            return;
+        };
+        log::warn!("native executable replacement failed before readiness: {error:#}");
+        if let Some(pending) = self.pending_switch.take() {
+            self.retire_updates(pending.id);
+        }
+        self.begin_switch(restart.target, move |app, id, focus, destination| {
+            PendingSwitch::stage_with(
+                app,
+                id,
+                destination,
+                move |paths, _, opts, size, deadline| {
+                    session::connect_verified(
+                        paths, opts, &focus, &expected, operation, size, deadline, None,
+                    )
+                },
+            )
+        });
+        if self.pending_switch.is_none() && self.switch_notice.is_none() {
+            self.show_switch_notice(&name, error);
+        }
+    }
+
+    fn handle_native_resume_update(&mut self, request: &update_client::Request) -> Result<bool> {
+        let Some(pending) = &mut self.resume else {
+            return Ok(false);
+        };
+        use update_client::ClientRequest;
+        match &request.request {
+            ClientRequest::NativeReady(grant) => {
+                pending.validate_grant(grant)?;
+                if let Some((token, previous)) = &pending.grant {
+                    anyhow::ensure!(
+                        token == &request.token && previous == grant,
+                        "native resume baseline changed before activation"
+                    );
+                } else {
+                    pending.grant = Some((request.token.clone(), grant.clone()));
+                    self.pacer.schedule();
+                }
+            },
+            ClientRequest::NativeActivated(grant) => {
+                pending.validate_grant(grant)?;
+                anyhow::ensure!(
+                    pending.claim.is_none()
+                        && pending.grant.as_ref().is_some_and(|(token, expected)| {
+                            token == &request.token && expected == grant
+                        }),
+                    "native resume activation preceded presentation and consumption"
+                );
+                self.resume = None;
+                self.connection_geometry.reported = None;
+                self.publish_palette()?;
+                self.refresh_geometry()?;
+                self.pacer.schedule();
+            },
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn native_resume_presented(&mut self, now: Instant) -> Result<()> {
+        let Some(pending) = &self.resume else {
+            return Ok(());
+        };
+        let Some((_, grant)) = &pending.grant else {
+            return Ok(());
+        };
+        if pending.claim.is_none() || Some(grant.frame) != pending.frame {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.live_geometry()? == pending.geometry,
+            "native resume window changed before record consumption"
+        );
+        #[cfg(target_os = "linux")]
+        if let Some(lease) = pending.state.clipboard.lease.as_ref() {
+            let path = pending
+                .claim
+                .as_ref()
+                .context("missing clipboard recovery record")?
+                .path();
+            self.clipboard
+                .lock()
+                .map_err(|_| anyhow!("native clipboard lock poisoned"))?
+                .adopt_owner(&path, lease.clone())?;
+        }
+        let claim = self
+            .resume
+            .as_mut()
+            .and_then(|pending| pending.claim.take())
+            .context("missing presented native resume claim")?;
+        claim.consume()?;
+        if let Err(error) = self.send_native_activation(now) {
+            log::warn!("could not deliver native resume activation: {error:#}");
+            self.native_activation_uncertain();
+        }
+        Ok(())
+    }
+
+    fn native_activation_uncertain(&mut self) {
+        if let Some(pending) = &mut self.resume {
+            pending.activation_uncertain = true;
+            pending.next_activation = None;
+            self.pacer.schedule();
+        }
+    }
+
+    fn send_native_activation(&mut self, now: Instant) -> Result<()> {
+        let pending = self
+            .resume
+            .as_mut()
+            .context("missing native resume activation")?;
+        let (token, grant) = pending
+            .grant
+            .as_ref()
+            .context("missing native resume grant")?;
+        pending.next_activation = Some(now + Duration::from_millis(500));
+        let token = token.clone();
+        let result = Ok(update_client::ClientReply::NativeResumed(grant.clone()));
+        self.send(ClientToServerMsg::UpdateReply(update_client::Reply {
+            token,
+            result,
+        }))
     }
 
     fn record_window_observation(&mut self) {
@@ -2737,6 +3277,10 @@ impl App {
         self.last_measured_geometry = Some(geometry);
         self.state
             .set_cell_size(geometry.cell.width as u32, geometry.cell.height as u32);
+        if self.resume.is_some() {
+            self.pacer.schedule();
+            return Ok(());
+        }
         for message in self.connection_geometry.messages(geometry) {
             if let ClientToServerMsg::TerminalResize { new_size } = &message {
                 self.selection
@@ -2744,7 +3288,7 @@ impl App {
             }
             self.send(message)?;
         }
-        if self.connection_geometry.received_frame {
+        if self.connection_geometry.received_frame && self.resume.is_none() {
             self.connection_geometry.reported = Some(geometry);
         }
         self.pacer.schedule();
@@ -3041,6 +3585,13 @@ impl App {
                 }
             },
             ServerToClientMsg::UpdateRequest(request) => {
+                if let update_client::ClientRequest::NativeRestart(restart) = request.request {
+                    self.handle_native_restart(request.token, *restart);
+                    return Ok(());
+                }
+                if self.handle_native_resume_update(&request)? {
+                    return Ok(());
+                }
                 reply_to_update(
                     self.updates.as_mut(),
                     self.connection_id,
@@ -3059,15 +3610,17 @@ impl App {
                 self.finish_attachment(exit_reason)?;
                 exit();
             },
-            ServerToClientMsg::SwitchSession { connect_to_session } => {
+            ServerToClientMsg::SwitchSession { connect_to_session } if self.resume.is_none() => {
                 self.begin_switch(connect_to_session, PendingSwitch::stage);
             },
             ServerToClientMsg::ClipboardUpdate { content } => {
-                if let Some(text) = crate::emulation::kitty::clipboard_update(&content) {
+                if self.resume.is_none()
+                    && let Some(text) = crate::emulation::kitty::clipboard_update(&content)
+                {
                     self.set_clipboard(text);
                 }
             },
-            ServerToClientMsg::ConfigFileUpdated => self.reload()?,
+            ServerToClientMsg::ConfigFileUpdated if self.resume.is_none() => self.reload()?,
             ServerToClientMsg::SetMouseMode { enabled } => self.mouse_mode = enabled,
             ServerToClientMsg::ForwardQueryToHost {
                 token, query_bytes, ..
@@ -3104,6 +3657,31 @@ impl App {
     }
 
     fn handle_frame(&mut self, frame: &[u8], now: impl Fn() -> Instant) -> Result<()> {
+        if let Some(pending) = &mut self.resume
+            && pending.claim.is_some()
+        {
+            let view = yinz_types::structured_render::decode(frame)
+                .map_err(FrameError::Undecodable)
+                .context("decode native resume baseline")?;
+            let head = view.header();
+            let grid = pending
+                .geometry
+                .context("native resume frame arrived before measurement")?
+                .grid;
+            anyhow::ensure!(
+                head.full_repaint()
+                    && usize::from(head.cols) == grid.cols
+                    && usize::from(head.rows) == grid.rows,
+                "native resume requires a full repaint for the measured grid"
+            );
+            if let Some((_, grant)) = &pending.grant {
+                anyhow::ensure!(
+                    head.seq == grant.frame,
+                    "native resume frame does not match the grant"
+                );
+            }
+            pending.frame = Some(head.seq);
+        }
         if !self.connection_geometry.received_frame {
             self.handshake.begin_frames(&mut self.state)?;
             self.cancel_scroll_animations();
@@ -3213,7 +3791,9 @@ impl App {
         if self.connection_geometry.received_frame {
             self.observe_cursor_trail(Instant::now(), self.composition.shown().as_ref());
         }
-        self.send(ClientToServerMsg::HostTerminalFocusChanged { focused })?;
+        if self.resume.is_none() {
+            self.send(ClientToServerMsg::HostTerminalFocusChanged { focused })?;
+        }
         self.cursor_options_changed(previous);
         Ok(())
     }
@@ -3272,7 +3852,10 @@ impl App {
                 .window
                 .request_user_attention(Some(winit::window::UserAttentionType::Informational));
         }
-        if let Some(text) = self.state.take_copied_text() {
+        let copied = self.state.take_copied_text();
+        if self.resume.is_none()
+            && let Some(text) = copied
+        {
             self.set_clipboard(text);
         }
         self.pacer.schedule();
@@ -3513,6 +4096,20 @@ impl App {
                         .unwrap_or("current session"),
                 ),
             }
+        } else if self
+            .resume
+            .as_ref()
+            .is_some_and(|pending| pending.activation_uncertain)
+        {
+            Notice::Text("The server did not confirm this window's update. Use yinz update to inspect recovery.")
+        } else if self.resume.as_ref().is_some_and(|pending| {
+            pending.claim.is_some()
+                && pending
+                    .grant
+                    .as_ref()
+                    .is_none_or(|(_, grant)| Some(grant.frame) != pending.frame)
+        }) {
+            Notice::Text("Waiting for the migrated window to be restored.")
         } else if !self.connection_geometry.received_frame {
             Notice::Text(
                 "Waiting for the first repaint. Input will be available when the session appears.",
@@ -3530,6 +4127,19 @@ impl App {
             .map(|surfaces| surfaces.window.inner_size());
         if let Some(size) = extent {
             self.measure_geometry(size)?;
+        }
+        if let Some(pending) = &mut self.resume
+            && !pending.selection_checked
+            && pending
+                .grant
+                .as_ref()
+                .is_some_and(|(_, grant)| Some(grant.frame) == pending.frame)
+        {
+            if let Some(saved) = &pending.state.selection {
+                self.selection
+                    .restore_migration_selection(&self.state, saved);
+            }
+            pending.selection_checked = true;
         }
         let preedit = self.composition.shown();
         self.retained.set_selection(self.selection.range());
@@ -3595,6 +4205,7 @@ impl App {
                 .context("present native terminal frame")?;
             let presented = Instant::now();
             self.pacer.drawn(presented);
+            self.native_resume_presented(presented)?;
             // A tiny surface can swap successfully with no room to draw its notice.
             // Only an actual notice arms its keys. The replacement frame has no notice.
             if notice
@@ -3690,6 +4301,19 @@ impl App {
                 _ => {},
             }
         }
+        if self.resume.is_some()
+            && matches!(
+                event,
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::Ime(_)
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::CursorMoved { .. }
+                    | WindowEvent::ModifiersChanged(_)
+            )
+        {
+            return Ok(());
+        }
         let pane_ready = self.connection_geometry.received_frame && !self.recovery_blocks_input();
         match event {
             WindowEvent::CloseRequested => {
@@ -3697,6 +4321,7 @@ impl App {
                 exit();
             },
             WindowEvent::Resized(_) => {
+                self.configure_pending = true;
                 if let Some(opening) = &mut self.opening {
                     opening.placement_signal(Instant::now());
                     if opening.backend == WindowBackend::Wayland
@@ -3712,6 +4337,7 @@ impl App {
                 self.resize()?;
             },
             WindowEvent::Moved(_) => {
+                self.configure_pending = true;
                 if let Some(opening) = &mut self.opening {
                     opening.placement_signal(Instant::now());
                 }
@@ -3720,6 +4346,7 @@ impl App {
                 scale_factor,
                 mut inner_size_writer,
             } => {
+                self.configure_pending = true;
                 if let Some(opening) = &mut self.opening {
                     opening.placement_signal(Instant::now());
                     if opening.backend == WindowBackend::X11
@@ -3833,6 +4460,8 @@ impl App {
                     if pressed {
                         let (row, col) = self.cell();
                         self.selection.start(row, col);
+                    } else {
+                        self.selection.finalize_migration_selection(&self.state);
                     }
                     self.pacer.schedule();
                 } else if button == MouseButton::Middle
@@ -4283,7 +4912,18 @@ impl App {
             Ok(None) => return,
         };
         if let Err(error) = result {
-            self.fail_with(error, exit);
+            if self
+                .resume
+                .as_ref()
+                .is_some_and(|pending| pending.claim.is_none())
+            {
+                log::warn!("lost native resume activation channel: {error:#}");
+                self.messages = None;
+                self.sender = None;
+                self.native_activation_uncertain();
+            } else {
+                self.fail_with(error, exit);
+            }
         }
     }
 
@@ -4362,7 +5002,7 @@ impl ApplicationHandler<u64> for App {
         }
         if let Err(error) = self.open(event_loop) {
             self.open_failed(error, || event_loop.exit());
-        } else {
+        } else if self.resume.is_none() {
             self.publish_initial_attachment_state(|| event_loop.exit());
         }
     }
@@ -4388,6 +5028,11 @@ impl ApplicationHandler<u64> for App {
             self.fail(error, event_loop);
             return;
         }
+        if let Err(error) = self.advance_native_resume(now) {
+            self.fail(error, event_loop);
+            return;
+        }
+        self.sample_normal_bounds();
         self.record_window_observation();
         if self.first_frame_overdue(now) {
             self.fail(
@@ -4426,6 +5071,13 @@ impl ApplicationHandler<u64> for App {
             self.pacer.schedule();
         }
         let mut wake = self.next_blink;
+        if let Some(pending) = &self.resume
+            && !pending.activation_uncertain
+        {
+            wake = wake
+                .min(pending.next_activation.unwrap_or(pending.deadline))
+                .min(pending.deadline);
+        }
         if let Some(opening) = &self.opening {
             let deadline = opening.wake_at();
             if deadline > now {

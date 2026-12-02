@@ -676,6 +676,115 @@ fn attached_client_update_reexecs_published_inode_preserving_input_focus_and_ter
 }
 
 #[test]
+fn native_resume_server_rejects_unissued_claims_before_attach() {
+    use yinz_types::{
+        input::cli_assets::CliAssets,
+        pane_size::Size,
+        update_client::{NativeClaim, NATIVE_RESUME_REVISION},
+    };
+    let fixture = Fixture::new();
+    fixture.start();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut control = Peer::connect(&fixture.socket());
+    let mut active = Peer::connect(&fixture.socket());
+    active
+        .sender
+        .send_client_msg(ClientToServerMsg::AttachClient {
+            cli_assets: CliAssets {
+                terminal_window_size: Size { rows: 29, cols: 96 },
+                ..Default::default()
+            },
+            tab_number_to_focus: Some(TabNumber::new(1)),
+            pane_to_focus: None,
+        })
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match active.receiver.recv_server_msg_until(deadline) {
+            IpcRecv::Msg(ServerToClientMsg::Render { .. }, _) => break,
+            IpcRecv::Msg(_, _) => {},
+            _ => panic!("first client did not receive its settled render"),
+        }
+    }
+    let identity: yinz_types::session_update::ServerIdentity = serde_json::from_value(
+        control
+            .request(&operation, SessionCommand::Identity)
+            .unwrap(),
+    )
+    .unwrap();
+    let before = control.inventory(&operation);
+    assert_eq!(before.clients.len(), 1);
+    let pane_layout = || -> Vec<PaneInfo> {
+        serde_json::from_slice(&fixture.success(&[
+            "--session",
+            SESSION,
+            "action",
+            "list-panes",
+            "--json",
+        ]))
+        .unwrap()
+    };
+    // The ordinary client is working on tab one, with both real terminals present.
+    let panes_before = pane_layout();
+    for (op, original) in [
+        (uuid::Uuid::new_v4().to_string(), before.clients[0].id),
+        (operation.clone(), ClientId::new(1000)),
+    ] {
+        let mut pending = Peer::connect(&fixture.socket());
+        pending
+            .sender
+            .send_client_msg(ClientToServerMsg::AttachClient {
+                cli_assets: CliAssets {
+                    native_update: Some(NATIVE_RESUME_REVISION),
+                    native_resume: Some(NativeClaim {
+                        attempt: uuid::Uuid::new_v4(),
+                        generation: 1,
+                        destination: identity.clone(),
+                    }),
+                    update_resume: Some((op, original)),
+                    terminal_window_size: Size { rows: 8, cols: 20 },
+                    ..Default::default()
+                },
+                tab_number_to_focus: Some(TabNumber::new(2)),
+                pane_to_focus: None,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match pending.receiver.recv_server_msg_until(deadline) {
+                IpcRecv::Msg(
+                    ServerToClientMsg::Exit {
+                        exit_reason: yinz_ipc::ipc::ExitReason::Error(error),
+                    },
+                    _,
+                ) => {
+                    assert!(
+                        error.contains("no authorized destination attachment"),
+                        "{error}"
+                    );
+                    break;
+                },
+                // The router acknowledges processing the request independently of the
+                // main loop's decision about whether to admit the attachment.
+                IpcRecv::Msg(ServerToClientMsg::UnblockInputThread, _) => {},
+                IpcRecv::Msg(message, _) => {
+                    panic!("unexpected native resume response: {message:?}")
+                },
+                _ => panic!("native resume refusal did not arrive"),
+            }
+        }
+        assert_eq!(control.inventory(&operation).clients, before.clients);
+        let geometry = |panes: &[PaneInfo]| {
+            panes
+                .iter()
+                .map(|pane| (pane.id, pane.pane_rows, pane.pane_columns, pane.is_focused))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(geometry(&pane_layout()), geometry(&panes_before));
+    }
+}
+
+#[test]
 fn session_update_refuses_legacy_client_without_sending_unknown_messages() {
     let fixture = Fixture::new();
     fixture.start();

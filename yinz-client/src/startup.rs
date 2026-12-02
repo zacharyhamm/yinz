@@ -157,6 +157,8 @@ impl<'a> StartupContext<'a> {
             supports_session_requests: true,
             supports_in_place_update: true,
             supports_source_update: true,
+            native_update: None,
+            native_resume: None,
             checked_native_layout: false,
             retains_source_on_switch: false,
             update_target: None,

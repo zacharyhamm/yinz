@@ -1688,3 +1688,27 @@ from the Zellij checkout at commit
 font licenses are retained under `yinz-native-terminal/`. Session startup,
 configuration integration, and structured frame production use Yinz's existing
 crate boundaries and IPC transport.
+
+### Private executable replacement records
+
+The internal `--resume-client` entry recognizes versioned native-window state
+and the existing terminal state format. A native record is limited to 4 MiB
+of serialized data and lives in an owner-only directory. The reader locks
+and verifies the file while processing it. A failed validation or a failed
+first presentation leaves the record available for retry. A build without
+native terminal support refuses native records and retains the input file.
+
+The native entry restores font settings and zoom at the measured display scale.
+It keeps the last normal window bounds independently of maximized and
+fullscreen geometry. It uses a matching monitor when one is identifiable.
+Global window placement remains compositor-managed on Wayland.
+
+Linux desktop clipboard ownership can be transferred through a private lease
+bound to the record. Clipboard reads for capture run separately from the
+owner, with a total deadline and a size limit. The resume entry never writes
+a saved desktop snapshot back to the system clipboard. The memory clipboard
+and optional visual selection use independent state.
+
+The destination server currently rejects native resume attachments before
+applying focus or size. Coordinator-driven native replacement requires the
+destination's provisional attachment and activation protocol.

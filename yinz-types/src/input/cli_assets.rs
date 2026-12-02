@@ -29,6 +29,12 @@ pub struct CliAssets {
     /// Source artifact transfers and running-image identity are supported by this client.
     #[serde(default)]
     pub supports_source_update: bool,
+    /// Native graphical replacement uses an independent negotiated revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_update: Option<u32>,
+    /// A pending graphical successor claims an attempt issued by the destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_resume: Option<crate::update_client::NativeClaim>,
     /// The native client resolved its layout identity with checked reads.
     #[serde(default)]
     pub checked_native_layout: bool,

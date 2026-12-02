@@ -1,5 +1,4 @@
 //! Client-local update helpers and restart state. Downloads never run on the render thread.
-use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -12,6 +11,11 @@ use std::{
 };
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{data::SessionConnection, update_client::*};
+
+pub mod resume;
+
+pub use resume::{dispatch_resume, resume_client};
+pub(crate) use resume::{Restart, Resume};
 
 static INSTALLATION_PATH: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
 
@@ -29,7 +33,6 @@ fn installation_path(
 }
 
 const MAX_HELPER_BYTES: u64 = 1024 * 1024;
-const MAX_RESUME_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_REQUESTS: usize = 64;
 
 type JobKey = (u64, String);
@@ -209,7 +212,11 @@ impl Updates {
                 }
                 key
             },
-            ClientRequest::Restart { .. } | ClientRequest::Ready { .. } => {
+            ClientRequest::Restart { .. }
+            | ClientRequest::Ready { .. }
+            | ClientRequest::NativeRestart(_)
+            | ClientRequest::NativeReady(_)
+            | ClientRequest::NativeActivated(_) => {
                 bail!("restart readiness must pass through the client render loop")
             },
         };
@@ -287,7 +294,7 @@ impl Updates {
         }))
     }
 
-    pub(crate) fn validate_restart(
+    pub fn validate_restart(
         &self,
         operation: &str,
         executable: &Path,
@@ -438,124 +445,6 @@ fn read_bounded(mut file: File, maximum: u64) -> Result<Vec<u8>> {
         "update file exceeded its limit"
     );
     Ok(bytes)
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct Resume {
-    pub operation: String,
-    pub source_client: yinz_types::data::ClientId,
-    pub cli_args: yinz_cli::args::CliArgs,
-    #[serde(serialize_with = "config_kdl")]
-    pub config: yinz_config::config::Config,
-    pub options: yinz_types::input::options::Options,
-    pub remote_host: Option<String>,
-    pub target: SessionConnection,
-}
-
-fn config_kdl<S: serde::Serializer>(
-    config: &yinz_config::config::Config,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let text = config.to_string(false).map_err(serde::ser::Error::custom)?;
-    serializer.serialize_str(&text)
-}
-
-/// A [`Resume`] as written, its configuration still KDL text: layouts its actions name resolve
-/// against the session's layout dir, which only the resumed process can find.
-#[derive(Deserialize)]
-struct ResumeFile {
-    operation: String,
-    source_client: yinz_types::data::ClientId,
-    cli_args: yinz_cli::args::CliArgs,
-    config: String,
-    options: yinz_types::input::options::Options,
-    remote_host: Option<String>,
-    target: SessionConnection,
-}
-
-impl Resume {
-    pub(crate) fn decode(bytes: &[u8], search: &yinz_runtime::ConfigSearch) -> Result<Self> {
-        let file: ResumeFile =
-            serde_json::from_slice(bytes).context("decode client resume state")?;
-        let layout_dir =
-            yinz_config::config::session_layout_dir(file.cli_args.config_dir.as_deref(), search);
-        let config =
-            yinz_config::config::Config::from_kdl_in(&file.config, None, layout_dir.as_deref())
-                .map_err(|error| anyhow!("{error}"))
-                .context("decode resumed client configuration")?;
-        Ok(Self {
-            operation: file.operation,
-            source_client: file.source_client,
-            cli_args: file.cli_args,
-            config,
-            options: file.options,
-            remote_host: file.remote_host,
-            target: file.target,
-        })
-    }
-}
-
-pub(crate) struct Restart {
-    pub executable: PathBuf,
-    pub resume: Resume,
-}
-
-impl Restart {
-    /// Called only after all terminal modes have been restored. A failed exec leaves the old
-    /// client alive, and the caller reconnects it instead of claiming replacement succeeded.
-    pub fn exec(&self) -> Result<()> {
-        let mut file = tempfile::Builder::new()
-            .prefix(".yinz-client-resume-")
-            .tempfile()
-            .context("create private client resume file")?;
-        serde_json::to_writer(&mut file, &self.resume).context("write client resume state")?;
-        file.flush().context("flush client resume state")?;
-        file.as_file()
-            .sync_all()
-            .context("sync client resume state")?;
-        anyhow::ensure!(
-            file.as_file()
-                .metadata()
-                .context("inspect client resume state")?
-                .len()
-                <= MAX_RESUME_BYTES,
-            "client resume state exceeded its limit"
-        );
-        let error = Command::new(&self.executable)
-            .arg(RESUME_ARG)
-            .arg(file.path())
-            .exec();
-        // The temporary file remains owned here on failure and is removed by Drop.
-        Err(error).context("replace attached client executable")
-    }
-}
-
-/// Entry point for the hidden resume command. Only private, regular, same-user files are read.
-pub fn resume_client(
-    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
-    path: &Path,
-) -> Result<i32> {
-    use std::os::unix::fs::OpenOptionsExt;
-    anyhow::ensure!(
-        path.file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with(".yinz-client-resume-")),
-        "invalid client resume file name"
-    );
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(path)
-        .context("open client resume state")?;
-    let metadata = file.metadata().context("inspect client resume state")?;
-    anyhow::ensure!(
-        metadata.is_file()
-            && metadata.uid() == nix::unistd::geteuid().as_raw()
-            && metadata.mode() & 0o077 == 0,
-        "client resume state must be a private file owned by this user"
-    );
-    let resume = Resume::decode(&read_bounded(file, MAX_RESUME_BYTES)?, paths.config())?;
-    std::fs::remove_file(path).context("remove consumed client resume state")?;
-    run_resume(paths, resume, true)
 }
 
 pub(crate) fn run_resume(

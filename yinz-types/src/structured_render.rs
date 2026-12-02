@@ -24,6 +24,7 @@ const RECORD_KIND_SHIFT: u8 = 10;
 // Chunk and cancel records appear only on attachments that agreed chunked media.
 const GRAPHICS_KIND_TRANSFER_CHUNK: u8 = 11;
 const GRAPHICS_KIND_TRANSFER_CANCEL: u8 = 12;
+const RECORD_KIND_PANE_ASSOCIATIONS: u8 = 13;
 const TRANSFER_CHUNK_HEADER_LEN: usize = 24;
 
 const GEOMETRY_HEADER_LEN: usize = 8;
@@ -1218,6 +1219,50 @@ impl ClusterInterner {
     }
 }
 
+/// Frame-local association to a terminal supervisor. It is scoped to the server and
+/// attachment that produced this frame. A pane index alone is a presentation coordinate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PaneAssociation {
+    pub pane: u16,
+    pub terminal: crate::internal_ids::TerminalId,
+    pub supervisor: [u8; 12],
+}
+
+impl PaneAssociation {
+    pub const MAX_ENTRIES: usize = 1024;
+    const ENTRY_LEN: usize = 18;
+
+    pub fn valid_supervisor(supervisor: &[u8; 12]) -> bool {
+        supervisor.iter().all(u8::is_ascii_hexdigit)
+    }
+
+    fn decode(payload: &[u8]) -> Option<Vec<Self>> {
+        if payload.is_empty()
+            || payload.len() > Self::MAX_ENTRIES * Self::ENTRY_LEN
+            || !payload.len().is_multiple_of(Self::ENTRY_LEN)
+        {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(payload.len() / Self::ENTRY_LEN);
+        let mut previous = None;
+        for entry in payload.as_chunks::<{ Self::ENTRY_LEN }>().0 {
+            let pane = u16::from_le_bytes(entry[..2].try_into().ok()?);
+            let terminal = crate::internal_ids::TerminalId::new(take_u32(entry, 2)?);
+            let supervisor = entry[6..].try_into().ok()?;
+            if previous.is_some_and(|index| pane <= index) || !Self::valid_supervisor(&supervisor) {
+                return None;
+            }
+            previous = Some(pane);
+            entries.push(Self {
+                pane,
+                terminal,
+                supervisor,
+            });
+        }
+        Some(entries)
+    }
+}
+
 fn record_is_decodable(version: u8, kind: u8, medium: u8, payload: &[u8]) -> bool {
     match kind {
         RECORD_KIND_CLUSTERS => {
@@ -1482,6 +1527,23 @@ impl FrameBuilder {
         });
     }
 
+    pub fn push_pane_associations(&mut self, entries: &[PaneAssociation]) {
+        if entries.is_empty() || entries.len() > PaneAssociation::MAX_ENTRIES {
+            return;
+        }
+        self.push_record(
+            RECORD_KIND_PANE_ASSOCIATIONS,
+            GRAPHICS_MEDIUM_INLINE,
+            |out| {
+                for entry in entries {
+                    out.extend_from_slice(&entry.pane.to_le_bytes());
+                    put_u32(out, entry.terminal.get());
+                    out.extend_from_slice(&entry.supervisor);
+                }
+            },
+        );
+    }
+
     pub fn push_scroll(&mut self, record: &ScrollRecord) {
         if record.is_empty() {
             return;
@@ -1549,6 +1611,7 @@ pub struct FrameView<'a> {
     header: FrameHeader,
     buffer: &'a [u8],
     has_scroll_record: bool,
+    associations: Vec<PaneAssociation>,
 }
 
 /// Sequence of an already serialized frame, without decoding its variable-sized sections.
@@ -1634,6 +1697,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
 
     let mut at = graphics_offset;
     let mut has_scroll_record = false;
+    let mut associations = None;
     while at < graphics_end {
         let header_end = at
             .checked_add(GRAPHICS_RECORD_HEADER_LEN)
@@ -1653,12 +1717,14 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         if payload_end > graphics_end {
             return Err(DecodeError::BadGraphicsRecord);
         }
-        if !record_is_decodable(
-            version,
-            buffer[at],
-            buffer[at + 1],
-            &buffer[header_end..payload_end],
-        ) {
+        let payload = &buffer[header_end..payload_end];
+        if buffer[at] == RECORD_KIND_PANE_ASSOCIATIONS {
+            if version < 4 || associations.is_some() || buffer[at + 1] != GRAPHICS_MEDIUM_INLINE {
+                return Err(DecodeError::BadGraphicsRecord);
+            }
+            associations =
+                Some(PaneAssociation::decode(payload).ok_or(DecodeError::BadGraphicsRecord)?);
+        } else if !record_is_decodable(version, buffer[at], buffer[at + 1], payload) {
             return Err(DecodeError::BadGraphicsRecord);
         }
         has_scroll_record |= buffer[at] == RECORD_KIND_SCROLL;
@@ -1691,6 +1757,7 @@ pub fn decode(buffer: &[u8]) -> Result<FrameView<'_>, DecodeError> {
         header,
         buffer,
         has_scroll_record,
+        associations: associations.unwrap_or_default(),
     };
     let mut clusters: Option<ClusterRecord> = None;
     let mut at = cells_offset;
@@ -1849,6 +1916,10 @@ impl<'a> FrameView<'a> {
             at = align_up(payload_end, 4);
         }
         shifts
+    }
+
+    pub fn pane_associations(&self) -> &[PaneAssociation] {
+        &self.associations
     }
 
     /// Includes records whose entries cancel when combined by `scroll`.

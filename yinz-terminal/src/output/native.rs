@@ -422,6 +422,7 @@ impl NativeRenderState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativePaneScroll {
     pub pane: PaneId,
+    pub supervisor: Option<[u8; 12]>,
     /// Lines scrolled back into the scrollback and the epoch the count belongs to; `None`
     /// for a pane without scrollback.
     pub state: Option<(usize, u64)>,
@@ -1397,17 +1398,33 @@ impl Output {
                 state.pane_content = content;
                 let mut wire_geometry = GeometryRecord::default();
                 let mut visible_scroll = Vec::new();
+                let mut associations = Vec::new();
                 for (index, pane) in geometry.panes.into_iter().chain(popups).enumerate() {
                     if let Some(mut rect) = pane.clip_to(cols, rows) {
                         rect.x += dx as u16;
                         rect.y += dy as u16;
-                        wire_geometry.panes.push(rect);
                         if let Some(pane_scroll) = scroll.get(index) {
                             visible_scroll.push(*pane_scroll);
+                            if state.agreement.features & caps::PANE_ASSOCIATIONS != 0
+                                && scroll.len() == pane_count
+                                && rect.selectable()
+                                && !rect.popup()
+                                && let Some(supervisor) = pane_scroll.supervisor
+                                && let PaneId::Terminal(terminal) = pane_scroll.pane
+                                && let Ok(pane) = u16::try_from(wire_geometry.panes.len())
+                            {
+                                associations.push(PaneAssociation {
+                                    pane,
+                                    terminal,
+                                    supervisor,
+                                });
+                            }
                         }
+                        wire_geometry.panes.push(rect);
                     }
                 }
                 builder.push_geometry(&wire_geometry);
+                builder.push_pane_associations(&associations);
                 if scroll.len() == pane_count {
                     // Hints index the geometry, so they mean nothing to a client whose geometry
                     // (popups included, as the reader compares it) just changed or whose cells

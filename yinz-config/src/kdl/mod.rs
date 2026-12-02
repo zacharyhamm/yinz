@@ -1128,6 +1128,14 @@ impl Config {
         terminal_settings(&fragment.parse()?)
     }
 
+    /// Apply the terminal KDL value constraints to settings reconstructed from another format.
+    pub fn validate_terminal_settings(settings: &TerminalConfig) -> Result<(), ConfigError> {
+        if let Some(node) = native_terminal::to_kdl(settings) {
+            native_terminal::from_kdl(&node)?;
+        }
+        Ok(())
+    }
+
     /// Parse a configuration with no layout dir: a layout named by an action resolves only
     /// against a configured `layout_dir`, else to a builtin. To parse a session's configuration
     /// text, use [`Config::from_kdl_in`] with [`crate::config::session_layout_dir`].

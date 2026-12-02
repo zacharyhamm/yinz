@@ -12,6 +12,7 @@ pub const KITTY: u32 = 4;
 pub const SIXEL: u32 = 8;
 pub const SHIFTS: u32 = 16;
 pub const SCROLL: u32 = 32;
+pub const PANE_ASSOCIATIONS: u32 = 64;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -20,7 +21,7 @@ pub const CHUNKED: u32 = 4;
 /// What a server selected before row shifts and scroll metadata were produced. The legacy
 /// boolean profile and older shipped readers reject scroll records, so they keep this set.
 const LEGACY: u32 = GEOMETRY | LINKS | KITTY | SIXEL;
-const PRODUCED: u32 = LEGACY | SHIFTS | SCROLL;
+const PRODUCED: u32 = LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS;
 const READABLE: u32 = PRODUCED;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +125,9 @@ impl Offer {
         }
         if features & GEOMETRY == 0 || version < 3 {
             features &= !SCROLL;
+        }
+        if features & GEOMETRY == 0 || version < 4 {
+            features &= !PANE_ASSOCIATIONS;
         }
         let mut media = if features & (KITTY | SIXEL) != 0 {
             INLINE

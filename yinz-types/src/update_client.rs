@@ -10,6 +10,48 @@ pub const UNSUPPORTED_CLIENT: &str =
 pub const PARTICIPANT_ARG: &str = "--update-participant";
 pub const RESUME_ARG: &str = "--resume-client";
 
+/// Native replacement protocol and versioned record support. Kept separate from ANSI restart.
+pub const NATIVE_RESUME_REVISION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeClaim {
+    pub attempt: uuid::Uuid,
+    pub generation: u32,
+    pub destination: crate::session_update::ServerIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeGrant {
+    pub operation: String,
+    pub source_client: crate::data::ClientId,
+    pub claim: NativeClaim,
+    pub frame: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeRestart {
+    pub operation: uuid::Uuid,
+    pub source_client: crate::data::ClientId,
+    pub source: crate::session_update::ServerIdentity,
+    pub source_name: crate::internal_ids::SessionName,
+    pub destination: crate::session_update::ServerIdentity,
+    pub attempt: uuid::Uuid,
+    pub installation: crate::session_update::Installation,
+    pub target: SessionConnection,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pane_map: Vec<NativePaneMigration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativePaneMigration {
+    pub source: crate::internal_ids::TerminalId,
+    pub destination: crate::internal_ids::TerminalId,
+    pub supervisor: [u8; 12],
+}
+
 /// Immutable identity of one server-built archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceArtifact {
@@ -91,6 +133,9 @@ pub enum ClientRequest {
         operation: String,
         source_client: crate::data::ClientId,
     },
+    NativeRestart(Box<NativeRestart>),
+    NativeReady(NativeGrant),
+    NativeActivated(NativeGrant),
     Restart {
         operation: String,
         source_client: crate::data::ClientId,
@@ -105,6 +150,7 @@ pub enum ClientReply {
     Participant(serde_json::Value),
     /// The old client has accepted restart; this is not an acknowledgement of the new client.
     Restarting,
+    NativeResumed(NativeGrant),
     /// A replacement client has successfully written its first session render.
     Resumed {
         operation: String,

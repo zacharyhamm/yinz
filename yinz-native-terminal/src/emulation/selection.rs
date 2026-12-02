@@ -1,4 +1,6 @@
-use crate::emulation::screen_buffer::ScreenBuffer;
+use crate::emulation::{screen_buffer::ScreenBuffer, terminal::TerminalState};
+use serde::{Deserialize, Serialize};
+use yinz_types::structured_render::{PaneAssociation, PaneRect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
@@ -85,6 +87,44 @@ pub(crate) struct LocalSelection {
     range: Option<Selection>,
     captured: Option<CapturedSelection>,
     pending: Option<(usize, usize)>,
+    finalized: Option<FinalizedSelection>,
+}
+
+/// Selection text and neighboring display units. Pane identity comes from the exact frame
+/// that finalized the drag and the coordinator's adopted terminal map.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MigrationSelection {
+    pub source: PaneAssociation,
+    pub destination: yinz_types::internal_ids::TerminalId,
+    pattern: Vec<String>,
+    before: usize,
+    selected: usize,
+    reverse: bool,
+}
+
+struct FinalizedSelection {
+    source: PaneAssociation,
+    rect: PaneRect,
+    capture: CapturedSelection,
+}
+
+impl MigrationSelection {
+    const MAX_UNITS: usize = 2048;
+    const MAX_BYTES: usize = 64 * 1024;
+
+    pub fn valid(&self) -> bool {
+        PaneAssociation::valid_supervisor(&self.source.supervisor)
+            && !self.pattern.is_empty()
+            && self.pattern.len() <= Self::MAX_UNITS
+            && self.selected > 0
+            && self
+                .before
+                .checked_add(self.selected)
+                .is_some_and(|end| end <= self.pattern.len())
+            && self.pattern.iter().all(|unit| !unit.is_empty())
+            && serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= Self::MAX_BYTES)
+    }
 }
 
 struct CapturedSelection {
@@ -223,6 +263,103 @@ impl LocalSelection {
         }
     }
 
+    pub(crate) fn finalize_migration_selection(&mut self, state: &TerminalState) {
+        self.finalized = None;
+        let Some(range) = self.range.filter(|range| !range.is_empty()) else {
+            return;
+        };
+        let (start, end) = range.ordered();
+        let cols = state.size().cols;
+        let cells = (end.0 - start.0) * cols + end.1 - start.1 + 1;
+        // Even if every unit is double-width, a larger region cannot fit this record.
+        if cells > MigrationSelection::MAX_UNITS * 2 {
+            return;
+        }
+        let Some(source) = state.pane_associations().iter().copied().find(|entry| {
+            let pane = &state.geometry().panes[usize::from(entry.pane)];
+            pane.content_contains(range.anchor.1 as u16, range.anchor.0 as u16)
+                && pane.content_contains(range.head.1 as u16, range.head.0 as u16)
+        }) else {
+            return;
+        };
+        let rect = state.geometry().panes[usize::from(source.pane)];
+        if !unoccluded_pane(state, usize::from(source.pane)) {
+            return;
+        }
+        let capture = CapturedSelection::new(state, range);
+        if capture.mappable
+            && capture.pattern.len() <= MigrationSelection::MAX_UNITS
+            && capture.pattern.iter().map(String::len).sum::<usize>()
+                <= MigrationSelection::MAX_BYTES
+        {
+            self.finalized = Some(FinalizedSelection {
+                source,
+                rect,
+                capture,
+            });
+        }
+    }
+
+    pub(crate) fn migration_selection(
+        &self,
+        pane_map: &[yinz_types::update_client::NativePaneMigration],
+    ) -> Option<MigrationSelection> {
+        let finalized = self.finalized.as_ref()?;
+        let mut mappings = pane_map.iter().filter(|mapping| {
+            mapping.source == finalized.source.terminal
+                && mapping.supervisor == finalized.source.supervisor
+        });
+        let destination = mappings.next()?.destination;
+        if mappings.next().is_some() {
+            return None;
+        }
+        let capture = &finalized.capture;
+        let saved = MigrationSelection {
+            source: finalized.source,
+            destination,
+            pattern: capture.pattern.clone(),
+            before: capture.before,
+            selected: capture.selected,
+            reverse: capture.reverse,
+        };
+        saved.valid().then_some(saved)
+    }
+
+    pub(crate) fn restore_migration_selection(
+        &mut self,
+        state: &TerminalState,
+        saved: &MigrationSelection,
+    ) {
+        self.clear();
+        let mut associations = state.pane_associations().iter().filter(|entry| {
+            entry.terminal == saved.destination && entry.supervisor == saved.source.supervisor
+        });
+        let Some(association) = associations.next() else {
+            return;
+        };
+        if associations.next().is_some() || !unoccluded_pane(state, usize::from(association.pane)) {
+            return;
+        }
+        let pane = usize::from(association.pane);
+        let index = state.geometry().panes[..pane]
+            .iter()
+            .filter(|pane| !pane.popup())
+            .count();
+        let Some(region) = Region::of(state, Some(index)) else {
+            return;
+        };
+        if let Some((range, _)) = unique_match(
+            state,
+            region,
+            &saved.pattern,
+            saved.before,
+            saved.selected,
+            saved.reverse,
+        ) {
+            self.range = Some(range);
+        }
+    }
+
     pub(crate) fn text(&self, buffer: &ScreenBuffer) -> Option<String> {
         self.captured
             .as_ref()
@@ -310,6 +447,25 @@ impl LocalSelection {
                 self.range = None;
                 capture.location = None;
             }
+        }
+        if self.finalized.as_ref().is_some_and(|saved| {
+            // During release the source tab can disappear before Restart. Only the adopted
+            // mapping can authorize a later restore of that saved selection.
+            state.geometry().panes.iter().any(|pane| {
+                pane.x == saved.rect.x
+                    && pane.y == saved.rect.y
+                    && pane.cols == saved.rect.cols
+                    && pane.rows == saved.rect.rows
+            }) && (!state.pane_associations().contains(&saved.source)
+                || !unoccluded_pane(state, usize::from(saved.source.pane))
+                || !saved.capture.valid_location(state, &applied.damage))
+                || state.pane_associations().iter().any(|entry| {
+                    entry.supervisor == saved.source.supervisor
+                        && (entry != &saved.source
+                            || state.geometry().panes[usize::from(entry.pane)] != saved.rect)
+                })
+        }) {
+            self.finalized = None;
         }
         Ok(applied)
     }
@@ -459,68 +615,109 @@ impl CapturedSelection {
                 }
             }
         }
-        // KMP makes ambiguous/repetitive viewports linear in units + pattern,
-        // with only pattern-sized position history and eight context units.
-        let pattern = &self.pattern;
-        let mut prefix = vec![0; pattern.len()];
-        for index in 1..pattern.len() {
-            let mut matched = prefix[index - 1];
-            while matched > 0 && pattern[index] != pattern[matched] {
-                matched = prefix[matched - 1];
-            }
-            if pattern[index] == pattern[matched] {
-                matched += 1;
-            }
-            prefix[index] = matched;
-        }
-        let mut positions = std::collections::VecDeque::new();
-        let mut matched = 0;
-        let mut found = None;
-        for (text, position) in region.units(state.screen()) {
-            positions.push_back(position);
-            if positions.len() > pattern.len() {
-                positions.pop_front();
-            }
-            while matched > 0 && text != pattern[matched] {
-                matched = prefix[matched - 1];
-            }
-            if text == pattern[matched] {
-                matched += 1;
-            }
-            if matched == pattern.len() {
-                if found.is_some() {
-                    return None;
-                }
-                let start = positions[self.before].anchor;
-                let end = positions[self.before + self.selected - 1].head;
-                // A viewport-coordinate highlight cannot represent pane-local
-                // wrapping without painting intervening chrome/other panes.
-                if start.0 != end.0 && region.cols != state.size().cols {
-                    return None;
-                }
-                let range = if self.reverse {
-                    Selection {
-                        anchor: end,
-                        head: start,
-                    }
-                } else {
-                    Selection {
-                        anchor: start,
-                        head: end,
-                    }
-                };
-                found = Some((
-                    range,
-                    VerifiedLocation {
-                        units: positions.iter().copied().collect(),
-                        panes: panes.clone(),
-                    },
-                ));
-                matched = prefix[matched - 1];
-            }
-        }
-        found
+        let (range, units) = unique_match(
+            state,
+            region,
+            &self.pattern,
+            self.before,
+            self.selected,
+            self.reverse,
+        )?;
+        Some((
+            range,
+            VerifiedLocation {
+                units,
+                panes: panes.clone(),
+            },
+        ))
     }
+}
+
+fn unoccluded_pane(state: &TerminalState, index: usize) -> bool {
+    let Some(pane) = state.geometry().panes.get(index) else {
+        return false;
+    };
+    let x = u32::from(pane.content_x());
+    let y = u32::from(pane.content_y());
+    let end_x = x + u32::from(pane.content_cols());
+    let end_y = y + u32::from(pane.content_rows());
+    pane.selectable()
+        && !pane.popup()
+        && !pane.plugin_ui()
+        && state.geometry().panes[index + 1..].iter().all(|above| {
+            let above_x = u32::from(above.x);
+            let above_y = u32::from(above.y);
+            end_x <= above_x
+                || above_x + u32::from(above.cols) <= x
+                || end_y <= above_y
+                || above_y + u32::from(above.rows) <= y
+        })
+}
+
+/// KMP bounds matching work on ambiguous or repetitive viewports.
+fn unique_match(
+    state: &TerminalState,
+    region: Region,
+    pattern: &[String],
+    before: usize,
+    selected: usize,
+    reverse: bool,
+) -> Option<(Selection, Vec<Selection>)> {
+    if pattern.is_empty() || selected == 0 || before.checked_add(selected)? > pattern.len() {
+        return None;
+    }
+    let mut prefix = vec![0; pattern.len()];
+    for index in 1..pattern.len() {
+        let mut matched = prefix[index - 1];
+        while matched > 0 && pattern[index] != pattern[matched] {
+            matched = prefix[matched - 1];
+        }
+        if pattern[index] == pattern[matched] {
+            matched += 1;
+        }
+        prefix[index] = matched;
+    }
+    let mut positions = std::collections::VecDeque::new();
+    let mut matched = 0;
+    let mut found = None;
+    for (text, position) in region.units(state.screen()) {
+        positions.push_back(position);
+        if positions.len() > pattern.len() {
+            positions.pop_front();
+        }
+        while matched > 0 && text != pattern[matched] {
+            matched = prefix[matched - 1];
+        }
+        if text == pattern[matched] {
+            matched += 1;
+        }
+        if matched == pattern.len() {
+            if found.is_some() {
+                return None;
+            }
+            let start = positions[before].anchor;
+            let end = positions[before + selected - 1].head;
+            // A viewport-coordinate highlight cannot represent pane-local
+            // wrapping without painting intervening chrome/other panes.
+            if start.0 != end.0 && region.cols != state.size().cols {
+                return None;
+            }
+            let range = if reverse {
+                Selection {
+                    anchor: end,
+                    head: start,
+                }
+            } else {
+                Selection {
+                    anchor: start,
+                    head: end,
+                }
+            };
+            found = Some((range, positions.iter().copied().collect()));
+            matched = prefix[matched - 1];
+        }
+    }
+    found
 }
 
 #[cfg(test)]

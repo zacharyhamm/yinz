@@ -248,6 +248,7 @@ pub struct TerminalState {
     signals: Signals,
     assembly: NotificationAssembly,
     geometry: GeometryRecord,
+    pane_associations: Vec<structured_render::PaneAssociation>,
     geometry_stamp: u64,
     shared_media: bool,
     live: Option<(caps::Agreement, Option<Arc<MediaRoot>>)>,
@@ -276,6 +277,7 @@ impl TerminalState {
             signals: Signals::default(),
             assembly: NotificationAssembly::default(),
             geometry: GeometryRecord::default(),
+            pane_associations: Vec::new(),
             geometry_stamp: 0,
             shared_media: true,
             live: None,
@@ -288,6 +290,7 @@ impl TerminalState {
     pub fn negotiate(&mut self, agreement: caps::Agreement, root: Option<Arc<MediaRoot>>) {
         self.live = Some((agreement, root));
         self.applied_seq = None;
+        self.pane_associations.clear();
         // A new attachment starts its own transfers; nothing of the last one completes.
         self.transfers = Transfers::default();
     }
@@ -298,6 +301,10 @@ impl TerminalState {
 
     pub fn geometry(&self) -> &GeometryRecord {
         &self.geometry
+    }
+
+    pub(crate) fn pane_associations(&self) -> &[structured_render::PaneAssociation] {
+        &self.pane_associations
     }
 
     pub fn graphics_stamp(&self) -> GraphicsStamp {
@@ -374,6 +381,7 @@ impl TerminalState {
             }
             // Scroll records carry no cells; the window's animation consumer reads them.
             if view.has_scroll_record() && features & caps::SCROLL == 0
+                || !view.pane_associations().is_empty() && features & caps::PANE_ASSOCIATIONS == 0
                 || geometry.is_some() && features & caps::GEOMETRY == 0
                 || features & caps::LINKS == 0
                     && (!view.links().entries.is_empty()
@@ -417,6 +425,17 @@ impl TerminalState {
                 staged = Some((graphics, sixels));
             }
         }
+        if view.pane_associations().iter().any(|entry| {
+            geometry
+                .as_ref()
+                .and_then(|geometry| geometry.panes.get(usize::from(entry.pane)))
+                .is_none_or(|pane| !pane.selectable() || pane.popup() || pane.plugin_ui())
+        }) {
+            return Err(FrameError::Protocol(
+                h.seq,
+                "pane association is outside the frame geometry".into(),
+            ));
+        }
         before(self, &view);
         let applied = self
             .screen
@@ -428,6 +447,11 @@ impl TerminalState {
         if applied.cleared {
             self.graphics.clear();
             self.sixels.clear();
+        }
+        self.pane_associations.clear();
+        if self.live.is_some() {
+            self.pane_associations
+                .extend_from_slice(view.pane_associations());
         }
         self.consume_sideband(view.sideband());
         if let Some((graphics, sixels)) = staged {

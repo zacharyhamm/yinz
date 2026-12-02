@@ -855,6 +855,8 @@ fn test_client_messages() {
             supports_session_requests: true,
             supports_in_place_update: true,
             supports_source_update: true,
+            native_update: None,
+            native_resume: None,
             checked_native_layout: false,
             retains_source_on_switch: false,
             update_target: None,
@@ -885,6 +887,8 @@ fn test_client_messages() {
             supports_session_requests: true,
             supports_in_place_update: true,
             supports_source_update: true,
+            native_update: None,
+            native_resume: None,
             checked_native_layout: false,
             retains_source_on_switch: false,
             update_target: None,
@@ -985,6 +989,8 @@ fn test_client_messages() {
             supports_session_requests: true,
             supports_in_place_update: true,
             supports_source_update: true,
+            native_update: None,
+            native_resume: None,
             checked_native_layout: false,
             retains_source_on_switch: false,
             update_target: None,
@@ -6255,6 +6261,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
     let older = CliAssets::try_from(decoded).unwrap();
     assert!(!older.supports_session_requests);
     assert!(!older.supports_source_update);
+    assert!(older.native_update.is_none() && older.native_resume.is_none());
     let first = ProtoClientToServerMsg::try_from(ClientToServerMsg::FirstClientConnected {
         cli_assets: CliAssets {
             supports_session_requests: true,
@@ -6289,6 +6296,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
     assert!(!json.supports_session_requests);
     assert!(!json.supports_in_place_update);
     assert!(!json.supports_source_update);
+    assert!(json.native_update.is_none() && json.native_resume.is_none());
     assert!(json.update_target.is_none() && json.update_source_session.is_none());
     assert!(json.update_resume.is_none() && json.update_configuration.is_none());
     assert!(json.update_themes.is_none());
@@ -6777,4 +6785,43 @@ fn render_negotiation_presence_and_legacy_wire_tags() {
             typed
         );
     }
+}
+
+#[test]
+fn native_resume_handoff_claim_and_grant_roundtrip() {
+    use yinz_types::{session_update::ServerIdentity, update_client::*};
+
+    let operation = "8a2328e7-6ecc-4ecb-9534-31228ac5a5ad".to_owned();
+    let claim = NativeClaim {
+        attempt: "80b18ee3-2902-4134-98a2-80989dba2280".parse().unwrap(),
+        generation: 2,
+        destination: ServerIdentity {
+            server_pid: 101,
+            server_instance: "destination".into(),
+        },
+    };
+    let source_client = ClientId::new(7);
+    let grant = NativeGrant {
+        operation: operation.clone(),
+        source_client,
+        claim: claim.clone(),
+        frame: 3,
+    };
+    test_client_roundtrip!(ClientToServerMsg::AttachClient {
+        cli_assets: CliAssets {
+            native_update: Some(NATIVE_RESUME_REVISION),
+            native_resume: Some(claim),
+            update_resume: Some((operation.clone(), source_client)),
+            ..Default::default()
+        },
+        tab_number_to_focus: None,
+        pane_to_focus: None,
+    });
+    test_client_roundtrip!(ClientToServerMsg::UpdateReply(Reply {
+        token: operation,
+        result: Ok(ClientReply::NativeResumed(grant)),
+    }));
+    assert!(CliAssets::default().native_update.is_none());
+    assert!(CliAssets::default().native_resume.is_none());
+    assert!(!CliAssets::default().supports_in_place_update);
 }

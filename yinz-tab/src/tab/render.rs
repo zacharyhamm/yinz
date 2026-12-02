@@ -974,8 +974,20 @@ impl Tab {
                     bottom: inset.bottom.min(rows - top).min(u8::MAX as usize) as u8,
                     flags,
                 };
+                let supervisor = match id {
+                    PaneId::Terminal(id)
+                        if self.overlay_panes.get(&PaneId::Terminal(id)).is_none() =>
+                    {
+                        self.os_api
+                            .question_supervisor(id)
+                            .and_then(|reference| <[u8; 12]>::try_from(reference.as_bytes()).ok())
+                            .filter(PaneAssociation::valid_supervisor)
+                    },
+                    _ => None,
+                };
                 let scroll = yinz_terminal::output::NativePaneScroll {
                     pane: id,
+                    supervisor,
                     state: pane.viewport_scroll_state(),
                 };
                 (rect, scroll)

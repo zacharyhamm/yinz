@@ -411,6 +411,148 @@ fn missing_named(
     }
 }
 
+/// Attach exclusively to the server incarnation that received the migrated session. The
+/// identity request and AttachClient share one stream, so a renamed or replaced socket
+/// cannot redirect focus or resume state between verification and attachment.
+pub(crate) fn connect_resume(
+    paths: &yinz_runtime::RuntimePaths,
+    opts: &CliArgs,
+    resume: &crate::resume::NativeResume,
+    size: Size,
+    deadline: Instant,
+) -> Result<Connection> {
+    connect_verified(
+        paths,
+        opts,
+        &resume.target,
+        &resume.destination,
+        resume.operation,
+        size,
+        deadline,
+        Some(resume),
+    )
+}
+
+pub(crate) fn connect_verified(
+    paths: &yinz_runtime::RuntimePaths,
+    opts: &CliArgs,
+    target: &yinz_types::data::SessionConnection,
+    destination: &yinz_types::session_update::ServerIdentity,
+    operation: uuid::Uuid,
+    size: Size,
+    deadline: Instant,
+    resume: Option<&crate::resume::NativeResume>,
+) -> Result<Connection> {
+    use yinz_types::{session_update, update_client};
+    let name = target
+        .name
+        .as_ref()
+        .context("missing native resume destination")?;
+    yinz_client::remote_sessions::validate_name(name.as_str())
+        .context("validate migrated session endpoint name")?;
+    ensure!(
+        target.layout.is_none() && target.cwd.is_none(),
+        "migrated session requires an attach-only target"
+    );
+    let path = paths.socket_path(name)?;
+    let stream =
+        yinz_ipc::consts::ipc_connect(&path).context("connect to the migrated native session")?;
+    let mut sender = IpcSenderWithContext::new(stream);
+    let mut receiver = sender
+        .get_receiver()
+        .context("open native resume receiver")?;
+    let token = uuid::Uuid::new_v4().to_string();
+    let operation = operation.to_string();
+    sender
+        .send_client_msg_until(
+            ClientToServerMsg::SessionUpdate(session_update::Request {
+                token: token.clone(),
+                operation: operation.clone(),
+                command: session_update::Command::Identity,
+            }),
+            deadline,
+        )
+        .context("query native resume destination")?;
+    let status = loop {
+        use yinz_ipc::ipc::IpcRecv;
+        match receiver.recv_server_msg_until(deadline) {
+            IpcRecv::Msg(ServerToClientMsg::SessionUpdateReply(reply), _)
+                if reply.token == token && reply.operation == operation =>
+            {
+                break reply.result.map_err(anyhow::Error::msg)?;
+            },
+            IpcRecv::Msg(ServerToClientMsg::Exit { exit_reason }, _) => {
+                bail!("native resume destination refused the identity request: {exit_reason}");
+            },
+            IpcRecv::Msg(_, _) if Instant::now() < deadline => {},
+            _ => bail!("native resume destination did not answer the identity request"),
+        }
+    };
+    let actual: session_update::ServerIdentity = serde_json::from_value(status.clone())
+        .context("decode native resume destination identity")?;
+    ensure!(
+        &actual == destination,
+        "native resume destination is a different server incarnation"
+    );
+    ensure!(
+        status["initialized"].as_bool() == Some(true)
+            && status["update_operation"].as_str() == Some(operation.as_str()),
+        "native resume destination does not own this update operation"
+    );
+    ensure!(
+        resume.is_none()
+            || status["native_resume"].as_u64()
+                == Some(u64::from(update_client::NATIVE_RESUME_REVISION)),
+        "the migrated server does not support this native resume protocol"
+    );
+
+    let ClientToServerMsg::AttachClient { mut cli_assets, .. } = yinz_client::native_first_message(
+        paths,
+        opts,
+        &Default::default(),
+        &Default::default(),
+        None,
+        None,
+        None,
+        size,
+        false,
+        true,
+        None,
+    ) else {
+        bail!("native resume must attach without creating a session");
+    };
+    if let Some(resume) = resume {
+        cli_assets.native_update = Some(update_client::NATIVE_RESUME_REVISION);
+        cli_assets.native_resume = Some(resume.claim(1));
+        cli_assets.update_resume = Some((operation, resume.source_client));
+    }
+    sender
+        .send_client_msg_until(
+            ClientToServerMsg::AttachClient {
+                cli_assets,
+                tab_number_to_focus: target.tab_position,
+                pane_to_focus: target.pane_id,
+            },
+            deadline,
+        )
+        .context("attach to the verified native resume destination")?;
+    receiver
+        .set_recv_timeout(None)
+        .context("restore native receive policy")?;
+    sender
+        .set_send_timeout(None)
+        .context("restore native send policy")?;
+    Ok(Connection {
+        sender: Arc::new(Mutex::new(sender)),
+        receiver,
+        name: name.as_str().to_owned(),
+        endpoint: Endpoint::Local,
+        write_timeout: Some(Duration::from_secs(2)),
+        indexed: false,
+        named_startup: false,
+    })
+}
+
 pub(crate) fn indexed_attachment_error(name: &str, error: anyhow::Error) -> anyhow::Error {
     error.context(IndexedAttachmentContext { name: name.into() })
 }

@@ -1229,3 +1229,88 @@ fn a_tiled_pane_under_floating_panes_is_not_remapped() {
     );
     assert_eq!(local.text(state.screen()).as_deref(), Some("ABCD"));
 }
+
+#[test]
+fn native_resume_selection_requires_the_finalized_supervisor_and_unique_content() {
+    use yinz_types::{
+        internal_ids::TerminalId,
+        render_negotiation::{Agreement, PANE_ASSOCIATIONS},
+        structured_render::{
+            FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, WireCell, PANE_SELECTABLE,
+        },
+        update_client::NativePaneMigration,
+    };
+    let source = TerminalId::new(7);
+    let destination = TerminalId::new(9);
+    let supervisor = *b"012345abcdef";
+    let bind = |terminal, supervisor| PaneAssociation {
+        pane: 0,
+        terminal,
+        supervisor,
+    };
+    let frame = |seq, association, content: &str| {
+        let mut builder = FrameBuilder::new(20, 2, seq);
+        builder.set_full_repaint(true);
+        builder.push_geometry(&GeometryRecord {
+            panes: vec![PaneRect {
+                cols: 20,
+                rows: 2,
+                flags: PANE_SELECTABLE,
+                ..Default::default()
+            }],
+        });
+        builder.push_pane_associations(&[association]);
+        let cells: Vec<_> = content
+            .chars()
+            .map(|ch| WireCell {
+                ch: ch as u32,
+                ..WireCell::BLANK
+            })
+            .collect();
+        builder.push_row(0, 0, &cells);
+        builder.finish()
+    };
+    let terminal = |initial| {
+        let mut state = TerminalState::new(2, 20);
+        let defaults = Agreement::default();
+        state.negotiate(
+            Agreement {
+                features: defaults.features | PANE_ASSOCIATIONS,
+                ..defaults
+            },
+            None,
+        );
+        state
+            .apply_frame(&frame(1, initial, "hello world"))
+            .unwrap();
+        state
+    };
+    let mut state = terminal(bind(source, supervisor));
+    let mut selection = LocalSelection::default();
+    selection.start(0, 1);
+    selection.extend(0, 4);
+    selection.finalize_migration_selection(&state);
+    let pane_map = [NativePaneMigration {
+        source,
+        destination,
+        supervisor,
+    }];
+    let saved = selection.migration_selection(&pane_map).unwrap();
+
+    let migrated = terminal(bind(destination, supervisor));
+    let mut restored = LocalSelection::default();
+    restored.restore_migration_selection(&migrated, &saved);
+    assert_eq!(restored.text(migrated.screen()).as_deref(), Some("ello"));
+
+    let reused_id = terminal(bind(destination, *b"abcdef012345"));
+    restored.restore_migration_selection(&reused_id, &saved);
+    assert!(restored.range().is_none());
+
+    selection
+        .apply_frame(
+            &mut state,
+            &frame(2, bind(source, *b"abcdef012345"), "hello world"),
+        )
+        .unwrap();
+    assert!(selection.migration_selection(&pane_map).is_none());
+}

@@ -9,6 +9,10 @@ pub type ClipboardHandle = Arc<Mutex<Clipboard>>;
 
 pub struct Clipboard {
     backend: Backend,
+    #[cfg(target_os = "linux")]
+    keep_owner: bool,
+    #[cfg(target_os = "linux")]
+    owner: Option<super::clipboard_owner::Owner>,
 }
 
 enum Backend {
@@ -17,10 +21,37 @@ enum Backend {
 }
 
 impl Clipboard {
+    pub(crate) fn restore(saved: &crate::resume::ClipboardState) -> Self {
+        use crate::resume::ClipboardText;
+        let text = |selection: &ClipboardText| match selection {
+            ClipboardText::Text(text) => text.clone(),
+            _ => String::new(),
+        };
+        if saved.memory {
+            Self {
+                backend: Backend::Memory {
+                    clipboard: text(&saved.regular),
+                    primary: text(&saved.primary),
+                },
+                #[cfg(target_os = "linux")]
+                keep_owner: false,
+                #[cfg(target_os = "linux")]
+                owner: None,
+            }
+        } else {
+            // A snapshot never establishes that the current system owner is the same one.
+            Self::open()
+        }
+    }
+
     pub fn open() -> Self {
         match arboard::Clipboard::new() {
             Ok(clipboard) => Self {
                 backend: Backend::System(Box::new(clipboard)),
+                #[cfg(target_os = "linux")]
+                keep_owner: false,
+                #[cfg(target_os = "linux")]
+                owner: None,
             },
             Err(e) => {
                 report!(
@@ -38,10 +69,94 @@ impl Clipboard {
                 clipboard: String::new(),
                 primary: String::new(),
             },
+            #[cfg(target_os = "linux")]
+            keep_owner: false,
+            #[cfg(target_os = "linux")]
+            owner: None,
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn enable_owner(&mut self) {
+        self.keep_owner = true;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_owned(&mut self, primary: bool, text: &str) -> anyhow::Result<()> {
+        if self.owner.is_none() {
+            self.owner = Some(super::clipboard_owner::Owner::start()?);
+        }
+        if let Some(owner) = &mut self.owner {
+            owner.set(primary, text)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture(&mut self) -> anyhow::Result<crate::resume::ClipboardState> {
+        use crate::resume::{ClipboardState, ClipboardText};
+        match &mut self.backend {
+            Backend::Memory { clipboard, primary } => Ok(ClipboardState {
+                memory: true,
+                regular: ClipboardText::Text(clipboard.clone()),
+                primary: ClipboardText::Text(primary.clone()),
+                #[cfg(target_os = "linux")]
+                lease: None,
+            }),
+            #[cfg(target_os = "linux")]
+            Backend::System(_) => super::clipboard_owner::capture(),
+            #[cfg(not(target_os = "linux"))]
+            Backend::System(clipboard) => Ok(ClipboardState {
+                memory: false,
+                regular: clipboard
+                    .get_text()
+                    .map_or(ClipboardText::Indeterminate, ClipboardText::Text),
+                primary: ClipboardText::Unsupported,
+            }),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn arm_owner(
+        &mut self,
+        record: &std::path::Path,
+        operation: uuid::Uuid,
+    ) -> anyhow::Result<Option<super::clipboard_owner::Lease>> {
+        let Some(owner) = &mut self.owner else {
+            return Ok(None);
+        };
+        let lease = super::clipboard_owner::Lease::new(record, operation)?;
+        owner.arm(record.to_owned(), lease.clone())?;
+        Ok(Some(lease))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn disarm_owner(&mut self) {
+        if let Some(owner) = &mut self.owner
+            && owner.disarm().is_err()
+        {
+            report!("could not disarm the native clipboard lease");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn adopt_owner(
+        &mut self,
+        record: &std::path::Path,
+        lease: super::clipboard_owner::Lease,
+    ) -> anyhow::Result<()> {
+        self.owner = Some(super::clipboard_owner::Owner::adopt(record, lease)?);
+        self.enable_owner();
+        Ok(())
+    }
+
     pub fn set(&mut self, text: &str) {
+        #[cfg(target_os = "linux")]
+        if self.keep_owner && matches!(self.backend, Backend::System(_)) {
+            if let Err(error) = self.write_owned(false, text) {
+                report!("failed to write the clipboard: {error:#}");
+            }
+            return;
+        }
         match &mut self.backend {
             Backend::System(clipboard) => {
                 if let Err(e) = clipboard.set_text(text) {
@@ -70,6 +185,13 @@ impl Clipboard {
     }
 
     pub fn set_primary(&mut self, text: &str) {
+        #[cfg(target_os = "linux")]
+        if self.keep_owner && matches!(self.backend, Backend::System(_)) {
+            if let Err(error) = self.write_owned(true, text) {
+                report!("failed to write the primary selection: {error:#}");
+            }
+            return;
+        }
         match &mut self.backend {
             Backend::System(clipboard) => set_primary_text(clipboard, text),
             Backend::Memory { primary, .. } => {

@@ -230,3 +230,23 @@ fn restored_clients_resolve_named_user_layouts_in_the_session_layout_dir() {
         .expect("client restoration is recorded");
     assert_eq!(restored.keybinds, source.keybinds);
 }
+
+#[test]
+fn native_resume_assets_cannot_fall_through_to_ordinary_attach() {
+    use yinz_types::update_client::{NativeClaim, NATIVE_RESUME_REVISION};
+    let mut assets = CliAssets {
+        update_resume: Some(("operation".into(), ClientId::new(3))),
+        ..Default::default()
+    };
+    assert!(!unadmitted_native_resume(&assets));
+    assets.native_update = Some(NATIVE_RESUME_REVISION);
+    assert!(unadmitted_native_resume(&assets));
+    assets.update_resume = None;
+    assert!(!unadmitted_native_resume(&assets));
+    assets.native_resume = Some(NativeClaim {
+        attempt: uuid::Uuid::new_v4(),
+        generation: 1,
+        destination: identity(),
+    });
+    assert!(unadmitted_native_resume(&assets));
+}
