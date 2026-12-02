@@ -486,14 +486,34 @@ export const behavior = {
             throw new Error("Record a code review before verifying");
           }
           await reviewedHead(context, state, state.codeReview.commit);
-          return runVerification(context, state, {
-            reportAgendaStatus,
-            gitOperation,
-            id: () => crypto.randomUUID(),
-            now: () => new Date().toISOString(),
-            verificationSettings: (c) =>
-              loadVerificationSettings(c, gitOperation),
-          });
+          try {
+            return await runVerification(context, state, {
+              reportAgendaStatus,
+              gitOperation,
+              id: () => crypto.randomUUID(),
+              now: () => new Date().toISOString(),
+              verificationSettings: (c) =>
+                loadVerificationSettings(c, gitOperation),
+            });
+          } catch (error) {
+            if (context.signal.aborted) {
+              // The replacement verification may have been saved before the interruption.
+              try {
+                const saved = await loadState(context);
+                if (saved.verification?.status === "failed") {
+                  await reportAgendaStatus(context, "waiting", "cleanup");
+                }
+              } catch (readError) {
+                context.logger.info(
+                  "Could not read verification after cancellation: {error}",
+                  {
+                    error: String(readError),
+                  },
+                );
+              }
+            }
+            throw error;
+          }
         }),
     },
     ready: recordedTransition(
@@ -596,7 +616,7 @@ export const behavior = {
             }
             return await reconcileOrIntegrate(context, state, attempt);
           } catch (error) {
-            await reportAgendaStatus(context, "waiting", "merge-failure");
+            await reportAgendaStatus(context, "waiting", "cleanup");
             throw error;
           }
         }),

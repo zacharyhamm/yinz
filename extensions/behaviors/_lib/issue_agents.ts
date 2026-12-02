@@ -1875,7 +1875,7 @@ async function directWorker<T>(
   try {
     return await work();
   } catch (error) {
-    await dependencies.reportAgendaStatus(context, "waiting");
+    await dependencies.reportAgendaStatus(context, "waiting", "cleanup");
     throw error;
   }
 }

@@ -62,6 +62,7 @@ import {
   type Handle,
   InspectionSchema,
   loadState,
+  needsCorrectedOutcome,
   normalizeReceipt,
   saveState,
   uniqueHandles,
@@ -1707,11 +1708,7 @@ async function drive(
           "Merge authorization is recorded; run merge with the required CI gate (a waiver requires its own explicit user request)",
         );
       } else if (state.phase === "merged") {
-        // A rollback saved before outcomeRollback existed is identified by its
-        // recovery record, whose target was this merged state.
-        const legacyOutcomeRollback = recovery?.id === state.rollbackId &&
-          recovery?.next.phase === "merged";
-        if (state.outcomeRollback || legacyOutcomeRollback) {
+        if (await needsCorrectedOutcome(state, () => recovery)) {
           return await handoff(
             "summarize",
             "The recorded outcome was rolled back; compare the merge receipt with the requirements and record the corrected outcome",

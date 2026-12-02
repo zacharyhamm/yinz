@@ -418,11 +418,11 @@ export async function withIssue<T>(
 export async function reportAgendaStatus(
   context: Context,
   status: AgendaWorkStatus,
-  mode: "work" | "reconcile" | "merge-failure" = "work",
+  mode: "work" | "reconcile" | "cleanup" = "work",
 ) {
   try {
     const deadline = AbortSignal.timeout(2000);
-    const signal = mode === "merge-failure" && context.signal.aborted
+    const signal = mode === "cleanup"
       ? deadline
       : AbortSignal.any([context.signal, deadline]);
     await setAgendaWorkStatus(
@@ -462,6 +462,23 @@ async function unresolvedWorkerFailure(context: Context) {
     unresolvedAgentTask(task);
 }
 
+const RecoveryTarget = z.object({
+  id: z.uuid(),
+  next: z.object({ phase: StateSchema.shape.phase }),
+}).nullish();
+
+/** Older summarize rollbacks recorded their target only in the recovery resource. */
+export async function needsCorrectedOutcome(
+  state: LifecycleState,
+  readRecovery: () => unknown,
+) {
+  if (state.phase !== "merged") return false;
+  if (state.outcomeRollback) return true;
+  if (!state.rollbackId) return false;
+  const recovery = RecoveryTarget.parse(await readRecovery());
+  return recovery?.id === state.rollbackId && recovery.next.phase === "merged";
+}
+
 /** Called under the issue lock after a successful controller operation. */
 export async function reconcileAgendaStatus(
   context: Context,
@@ -482,7 +499,10 @@ export async function reconcileAgendaStatus(
   const waiting =
     handoff?.status === "current" && handoffMatchesState(handoff, state)
       ? handoff.decision !== "integrate" || !!state.attempt
-      : (state.phase === "merged" && state.outcomeRollback === true) ||
+      : await needsCorrectedOutcome(
+        state,
+        () => context.readResource("recovery"),
+      ) ||
         (state.phase === "ready" && !!state.attempt) ||
         (state.phase === "implementing" &&
           state.verification?.status === "failed") ||

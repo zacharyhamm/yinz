@@ -8,6 +8,11 @@ import {
   reviewFingerprint,
   transition,
 } from "../_lib/lifecycle.ts";
+import {
+  createAgentMethods,
+  defaultDependencies,
+  type IssueAgentContext,
+} from "../_lib/issue_agents.ts";
 import { HandoffSchema } from "../_lib/issue_driver.ts";
 import {
   type Context,
@@ -1143,6 +1148,37 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
+Deno.test("repeated start recognizes a merged legacy outcome rollback by recovery ID and target phase", async () => {
+  const repo = await tempRepo();
+  const previousPath = Deno.env.get("PATH");
+  try {
+    const bin = await stubAgenda(repo);
+    Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
+    const rollbackId = crypto.randomUUID();
+    const merged = { ...createState(issue), phase: "merged", rollbackId };
+    const fixture = fakeContext(repo, merged);
+    for (
+      const [id, phase, status] of [
+        [rollbackId, "merged", "waiting"],
+        [crypto.randomUUID(), "merged", "in-progress"],
+        [rollbackId, "merged", "waiting"],
+        [rollbackId, "ready", "in-progress"],
+      ]
+    ) {
+      fixture.resources.set("recovery", { id, next: { ...merged, phase } });
+      await behavior.methods.start.execute({}, fixture.context);
+      equal(
+        JSON.parse(await Deno.readTextFile(join(bin, "item.json"))).item.status,
+        status,
+      );
+    }
+  } finally {
+    if (previousPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", previousPath);
+    await Deno.remove(repo, { recursive: true });
+  }
+});
+
 Deno.test("start with newWorktree records the created canonical worktree; repeated start resumes", async () => {
   const repo = await tempRepo();
   const previousPath = Deno.env.get("PATH");
@@ -1242,6 +1278,78 @@ Deno.test("direct worker leaves the Agenda item pending without a matching lifec
     await rejects(run, "does not match");
     equal(await status(), "pending");
     assert(!fixture.resources.has("agent-task"));
+  } finally {
+    if (previousPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", previousPath);
+    await Deno.remove(repo, { recursive: true });
+  }
+});
+
+Deno.test("cancelled direct workers restore waiting and release the lock when cleanup stalls", async () => {
+  const repo = await tempRepo();
+  const previousPath = Deno.env.get("PATH");
+  try {
+    const bin = await stubAgenda(repo);
+    Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
+    const status = async () =>
+      JSON.parse(await Deno.readTextFile(join(bin, "item.json"))).item.status;
+    const fixture = fakeContext(
+      repo,
+      createState({ ...issue, digest: await digestIssue(issue) }),
+    );
+    const methods = createAgentMethods({
+      ...defaultDependencies,
+      submissionPreflight: () => Promise.resolve(),
+      captureCloseoutOrigin: undefined,
+      publishAssignment: () => Promise.resolve(),
+    });
+    const logs: string[] = [];
+    for (const attempt of ["run", "recover", "stalled cleanup"]) {
+      const controller = new AbortController();
+      const context: IssueAgentContext = {
+        ...fixture.context,
+        signal: controller.signal,
+        logger: { info: (_message, values) => logs.push(String(values.error)) },
+        dataRepository: { getContent: () => Promise.resolve(null) },
+        runModel: async ({ method }) => {
+          if (method === "open") return { ok: true };
+          equal(method, attempt === "run" ? "run" : "recover");
+          equal(await status(), "in-progress");
+          if (attempt === "stalled cleanup") {
+            await Deno.writeTextFile(
+              join(bin, "agenda"),
+              "#!/bin/sh\nexec sleep 10\n",
+            );
+          }
+          controller.abort(new Error("worker interrupted"));
+          throw controller.signal.reason;
+        },
+      };
+      await rejects(() =>
+        attempt === "run"
+          ? methods.run_agent.execute({
+            role: "triage",
+            session: "development",
+            control: { session: "development", paneId: "terminal_1" },
+            kind: "claude",
+            startupTimeoutSeconds: 120,
+            timeoutSeconds: 600,
+          }, context)
+          : methods.resume_agent.execute({}, context), "worker interrupted");
+      if (attempt === "stalled cleanup") {
+        assert(
+          logs.some((log) => log.includes("TimeoutError")),
+          logs.join("\n"),
+        );
+        const next = {
+          ...fakeContext(repo).context,
+          signal: AbortSignal.timeout(5000),
+        };
+        await withIssue(next, () => Promise.resolve());
+      } else {
+        equal(await status(), "waiting");
+      }
+    }
   } finally {
     if (previousPath === undefined) Deno.env.delete("PATH");
     else Deno.env.set("PATH", previousPath);
@@ -1423,6 +1531,71 @@ Deno.test("implement with no arguments adopts the recorded worker worktree and i
   }
 });
 
+async function reviewedMarker(repo: string) {
+  let state = transition(
+    createState({ ...issue, digest: await digestIssue(issue) }),
+    "triage",
+    { classification: "bug", summary: "Confirmed reproduction" },
+  );
+  state = transition(state, "plan", {
+    summary: "Add a marker",
+    steps: [{ id: "marker", description: "Add marker", files: ["m.txt"] }],
+    testingStrategy: "Inspect the marker",
+    checks: [
+      {
+        id: "contents",
+        command: ["grep", "-c", "marker", "m.txt"],
+        covers: ["marker"],
+      },
+      {
+        id: "quoting",
+        command: ["sh", "-c", 'printf "%s\\n" "$0"; exit 3', "a b; c"],
+        covers: ["marker"],
+      },
+    ],
+  });
+  state = transition(state, "review_plan", { planVersion: 1, findings: [] });
+  state = transition(state, "approve", { planVersion: 1, request: "Go" });
+  const fixture = fakeContext(repo, state);
+  const worktree = join(repo, "worktrees", "issue-85");
+  await behavior.methods.implement.execute(
+    { worktree, branch: "issue-85" },
+    fixture.context,
+  );
+  await Deno.writeTextFile(join(worktree, "m.txt"), "marker\n");
+  await git(worktree, "add", "m.txt");
+  await git(
+    worktree,
+    "-c",
+    "user.name=Lifecycle Test",
+    "-c",
+    "user.email=test@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
+    "commit",
+    "-m",
+    "Add marker",
+  );
+  const head = new TextDecoder().decode(
+    (await new Deno.Command("git", {
+      cwd: worktree,
+      args: ["rev-parse", "HEAD"],
+      stdout: "piped",
+    }).output()).stdout,
+  ).trim();
+  fixture.resources.set(
+    "state",
+    transition(await loadState(fixture.context), "review_code", {
+      planVersion: 1,
+      commit: head,
+      steps: [{ id: "marker", status: "implemented" }],
+      findings: [],
+    }),
+  );
+  fixture.resources.set("state", withUx(await loadState(fixture.context)));
+  return { fixture, worktree, head };
+}
+
 Deno.test("verify runs approved checks at the reviewed commit and refuses a moved or dirty worktree", async () => {
   const repo = await tempRepo();
   const previousPath = Deno.env.get("PATH");
@@ -1431,67 +1604,7 @@ Deno.test("verify runs approved checks at the reviewed commit and refuses a move
     await Deno.mkdir(bin);
     await stubAgenda(repo, false, bin);
     Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
-    let state = transition(
-      createState({ ...issue, digest: await digestIssue(issue) }),
-      "triage",
-      { classification: "bug", summary: "Confirmed reproduction" },
-    );
-    state = transition(state, "plan", {
-      summary: "Add a marker",
-      steps: [{ id: "marker", description: "Add marker", files: ["m.txt"] }],
-      testingStrategy: "Inspect the marker",
-      checks: [
-        {
-          id: "contents",
-          command: ["grep", "-c", "marker", "m.txt"],
-          covers: ["marker"],
-        },
-        {
-          id: "quoting",
-          command: ["sh", "-c", 'printf "%s\\n" "$0"; exit 3', "a b; c"],
-          covers: ["marker"],
-        },
-      ],
-    });
-    state = transition(state, "review_plan", { planVersion: 1, findings: [] });
-    state = transition(state, "approve", { planVersion: 1, request: "Go" });
-    const fixture = fakeContext(repo, state);
-    const worktree = join(repo, "worktrees", "issue-85");
-    await behavior.methods.implement.execute(
-      { worktree, branch: "issue-85" },
-      fixture.context,
-    );
-    await Deno.writeTextFile(join(worktree, "m.txt"), "marker\n");
-    await git(worktree, "add", "m.txt");
-    await git(
-      worktree,
-      "-c",
-      "user.name=Lifecycle Test",
-      "-c",
-      "user.email=test@example.invalid",
-      "-c",
-      "commit.gpgsign=false",
-      "commit",
-      "-m",
-      "Add marker",
-    );
-    const head = new TextDecoder().decode(
-      (await new Deno.Command("git", {
-        cwd: worktree,
-        args: ["rev-parse", "HEAD"],
-        stdout: "piped",
-      }).output()).stdout,
-    ).trim();
-    fixture.resources.set(
-      "state",
-      transition(await loadState(fixture.context), "review_code", {
-        planVersion: 1,
-        commit: head,
-        steps: [{ id: "marker", status: "implemented" }],
-        findings: [],
-      }),
-    );
-    fixture.resources.set("state", withUx(await loadState(fixture.context)));
+    const { fixture, worktree, head } = await reviewedMarker(repo);
     await behavior.methods.verify.execute({}, fixture.context);
     const verification = (await loadState(fixture.context)).verification!;
     equal(verification.commit, head);
@@ -1568,6 +1681,93 @@ Deno.test("verify runs approved checks at the reviewed commit and refuses a move
       "clean implementation worktree's current commit",
     );
     equal(await loadState(fixture.context), before);
+  } finally {
+    if (previousPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", previousPath);
+    await Deno.remove(repo, { recursive: true });
+  }
+});
+
+Deno.test("cancelled direct verification retries reconcile the saved evidence", async () => {
+  const repo = await Deno.realPath(await tempRepo());
+  const previousPath = Deno.env.get("PATH");
+  try {
+    const bin = await stubAgenda(repo);
+    Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
+    const status = async () =>
+      JSON.parse(await Deno.readTextFile(join(bin, "item.json"))).item.status;
+    const { fixture } = await reviewedMarker(repo);
+    await behavior.methods.verify.execute({}, fixture.context);
+    const failed = await loadState(fixture.context);
+    equal(failed.verification?.status, "failed");
+    equal(await status(), "waiting");
+
+    const helper = join(repo, "scripts", "issue_lifecycle", "git_ops.py");
+    const original = join(repo, "original-git-helper.py");
+    await Deno.rename(helper, original);
+    const started = join(repo, "verifying");
+    for (const stage of ["rebase-probe", "check", "after-save"]) {
+      const retry = fakeContext(repo, failed);
+      await Deno.writeTextFile(
+        helper,
+        `import io, json, pathlib, runpy, signal, sys, time
+raw = sys.stdin.read()
+action = json.loads(raw)["action"]
+if action == "verification-settings":
+    print(json.dumps({"rebaseProbe": True, "baselineChecks": []}))
+elif action == ${JSON.stringify(stage)}:
+    def interrupted(*args):
+        print(json.dumps({"error": "verification interrupted"}))
+        sys.exit(1)
+    signal.signal(signal.SIGTERM, interrupted)
+    pathlib.Path(${JSON.stringify(started)}).touch()
+    time.sleep(10)
+    sys.exit("fixture did not cancel verification")
+elif action == "check":
+    print(json.dumps({"exitCode": 0, "durationMs": 1, "worktreeUnchanged": True}))
+else:
+    sys.stdin = io.StringIO(raw)
+    runpy.run_path(${JSON.stringify(original)}, run_name="__main__")
+`,
+      );
+      if (stage === "after-save") {
+        const write = retry.context.writeResource;
+        retry.context.writeResource = async (spec, name, value) => {
+          const handle = await write(spec, name, value);
+          if (name === "state") {
+            retry.controller.abort(new Error("verification interrupted"));
+            throw retry.controller.signal.reason;
+          }
+          return handle;
+        };
+        await rejects(
+          () => behavior.methods.verify.execute({}, retry.context),
+          "verification interrupted",
+        );
+        equal((await loadState(retry.context)).verification?.status, "passed");
+        equal(await status(), "in-progress");
+      } else {
+        using watcher = Deno.watchFs(repo);
+        const verify = rejects(
+          () => behavior.methods.verify.execute({}, retry.context),
+          "verification interrupted",
+        );
+        const cancel = async () => {
+          for await (const event of watcher) {
+            if (event.paths.includes(started)) {
+              equal(await status(), "in-progress");
+              retry.controller.abort(new Error("verification interrupted"));
+              return;
+            }
+          }
+        };
+        await Promise.race([cancel(), verify]);
+        await verify;
+        await Deno.remove(started);
+        equal(await loadState(retry.context), failed);
+        equal(await status(), "waiting");
+      }
+    }
   } finally {
     if (previousPath === undefined) Deno.env.delete("PATH");
     else Deno.env.set("PATH", previousPath);
