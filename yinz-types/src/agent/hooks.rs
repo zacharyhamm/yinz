@@ -130,6 +130,8 @@ pub const MUSE_HOOK_TIMEOUT_SECONDS: u64 = 5;
 /// Without yinz on PATH, installed hooks can still report through their absolute binary path.
 pub const CLAUDE_HOOK_REPORT_COMMAND: &str = r#"command -v yinz >/dev/null 2>&1 || exit 0; if [ -n "$YINZ_REMOTE_PANE_TOKEN" ]; then yinz --pty-broker report claude; else yinz action agent-report --hook-json; fi"#;
 
+pub const CLAUDE_QUESTION_COMMAND: &str = r#"if [ -n "$YINZ_PANE_REF" ] && [ -z "$YINZ_REMOTE_PANE_TOKEN" ] && command -v yinz >/dev/null 2>&1; then exec yinz --claude-question; fi"#;
+
 pub const CLAUDE_QUESTION_TIMEOUT_SECONDS: u64 = 3600;
 
 /// A second, simultaneous responder scoped to Claude's question picker.
@@ -232,7 +234,7 @@ pub fn hook_handler(command: &str, timeout: u64) -> Value {
 pub fn claude_hook_settings(command: &str) -> Value {
     let mut settings = hook_settings(CLAUDE_HOOK_EVENTS, command, CLAUDE_HOOK_TIMEOUT_SECONDS);
     if let Some(groups) = settings["hooks"]["PermissionRequest"].as_array_mut() {
-        groups.push(claude_question_hook(r#"if [ -n "$YINZ_PANE_REF" ] && [ -z "$YINZ_REMOTE_PANE_TOKEN" ] && command -v yinz >/dev/null 2>&1; then exec yinz --claude-question; fi"#));
+        groups.push(claude_question_hook(CLAUDE_QUESTION_COMMAND));
     }
     settings
 }

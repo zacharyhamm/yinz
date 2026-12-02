@@ -452,7 +452,7 @@ impl Pair {
                             Value::String(number.checked_sub(sequence_offset).unwrap().to_string());
                     }
                     legacy_provider_agents(&mut command);
-                    normalize_command_settings(&mut command);
+                    normalize_command_settings(&mut command, current);
                     command
                 })
                 .collect::<Vec<_>>()
@@ -776,7 +776,7 @@ fn run_persistence_comparison_preserves_writes_and_requires_current_guards() {
 // Native and Wasm builds use different serde_json object-map features. Claude
 // interprets --settings as JSON, so object key order is not an argv difference.
 // Every other argument remains byte-for-byte comparable.
-fn normalize_command_settings(value: &mut Value) {
+fn normalize_command_settings(value: &mut Value, current: bool) {
     match value {
         Value::Object(object) => {
             if object.contains_key("path")
@@ -793,18 +793,32 @@ fn normalize_command_settings(value: &mut Value) {
                         && let Some(raw) = args[index].as_str()
                         && let Ok(mut settings) = serde_json::from_str::<Value>(raw)
                     {
+                        // The Wasm recordings predate the inline Claude question responder.
+                        if current
+                            && let Some(groups) = settings
+                                .pointer_mut("/hooks/PermissionRequest")
+                                .and_then(Value::as_array_mut)
+                        {
+                            use yinz_types::agent::{
+                                claude_question_hook, CLAUDE_QUESTION_COMMAND,
+                            };
+                            let responder = claude_question_hook(CLAUDE_QUESTION_COMMAND);
+                            if groups.last() == Some(&responder) {
+                                groups.pop();
+                            }
+                        }
                         settings.sort_all_objects();
                         args[index] = Value::String(settings.to_string());
                     }
                 }
             }
             for child in object.values_mut() {
-                normalize_command_settings(child);
+                normalize_command_settings(child, current);
             }
         },
         Value::Array(values) => {
             for child in values {
-                normalize_command_settings(child);
+                normalize_command_settings(child, current);
             }
         },
         _ => {},
@@ -827,13 +841,13 @@ fn settings_normalization_only_changes_valid_settings_json_in_commands() {
         ..Default::default()
     })
     .unwrap();
-    normalize_command_settings(&mut command);
+    normalize_command_settings(&mut command, true);
     assert_eq!(command["args"][1], r#"{"a":true,"z":[{"a":1,"b":2}]}"#);
     assert_eq!(command["args"][3], r#"{ "z": 2, "a": 1 }"#);
     assert_eq!(command["args"][5], "{broken JSON");
     assert_eq!(command["args"][6], "--settings");
     let mut unrelated = serde_json::json!({"args":["--settings", "{ \"z\": 2, \"a\": 1 }"]});
     let expected = unrelated.clone();
-    normalize_command_settings(&mut unrelated);
+    normalize_command_settings(&mut unrelated, true);
     assert_eq!(unrelated, expected);
 }
