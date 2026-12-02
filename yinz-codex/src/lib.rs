@@ -1068,7 +1068,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
                         let mut value: Value = serde_json::from_str(&text).context("parse Codex UI message")?;
                         if questions.discard_native_reply(&value) { continue; }
                         registration.conversations.borrow_mut().request(&value, registration)?;
-                        questions.selected(registration.conversations.borrow().selected.as_deref());
+                        questions.selected(registration);
                         let text = if inject_pane_env(&mut value, &registration.registry.env) {
                             value.to_string().into()
                         } else {

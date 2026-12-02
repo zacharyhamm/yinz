@@ -17,22 +17,30 @@ fn hook() -> HookEvent {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct QuestionFixture {
-    pub id: &'static str,
     pub text: &'static str,
     pub discovery: Duration,
+    pub deferred: yinz_test_support::Watched<bool>,
+    pub partial: yinz_test_support::Watched<bool>,
     pub missing: yinz_test_support::Watched<Option<Instant>>,
 }
 
 impl Default for QuestionFixture {
     fn default() -> Self {
         Self {
-            id: "first",
             text: "Which color?",
             discovery: QUESTION_DISCOVERY_TIMEOUT,
+            deferred: Default::default(),
+            partial: Default::default(),
             missing: Default::default(),
         }
     }
+}
+
+pub(crate) fn question_input(text: &str) -> Value {
+    json!({"questions":[{"question":text, "header":"Color",
+                         "options":[{"label":"Blue","description":""}]}]})
 }
 
 pub(crate) fn run_question_hook(
@@ -44,9 +52,8 @@ pub(crate) fn run_question_hook(
 ) -> Result<Vec<u8>> {
     let raw = json!({
         "session_id":"conversation", "hook_event_name":"PermissionRequest", "tool_name":"AskUserQuestion",
-        "transcript_path":registry.with_extension("jsonl"), "tool_use_id":fixture.id,
-        "tool_input":{"questions":[{"question":fixture.text, "header":"Color",
-                                    "options":[{"label":"Blue","description":""}]}]}
+        "transcript_path":registry.with_extension("jsonl"),
+        "tool_input":question_input(fixture.text)
     });
     let status = ClaudeStatusObservation {
         path: registry,
@@ -60,7 +67,11 @@ pub(crate) fn run_question_hook(
         || Some((identity, status)),
         &mut output,
         fixture.discovery,
-        || *fixture.missing.lock() = Some(Instant::now()),
+        |state| match state {
+            QuestionWait::MissingRegistry => *fixture.missing.lock() = Some(Instant::now()),
+            QuestionWait::PartialTranscript => *fixture.partial.lock() = true,
+            QuestionWait::DeferredAnswer => *fixture.deferred.lock() = true,
+        },
     )?;
     Ok(output)
 }
@@ -85,7 +96,7 @@ fn claude_question_transcript_retires_on_completion_or_supersession() {
             transcript_path: Some(path.to_str().unwrap().into()),
             ..hook()
         };
-        let mut request = question::Request::open(&hook).unwrap();
+        let mut request = question::Request::open(&hook, &Value::Null).unwrap();
         assert_eq!(request.current(), Some(false));
         writeln!(file, "{}", call("first")).unwrap();
         writeln!(file, "{}", result("unrelated")).unwrap();
@@ -98,6 +109,39 @@ fn claude_question_transcript_retires_on_completion_or_supersession() {
         writeln!(file).unwrap();
         assert_eq!(request.current(), None);
     }
+}
+
+#[test]
+fn claude_question_without_hook_id_requires_a_unique_outstanding_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("root.jsonl");
+    let input = question_input("Which color?");
+    let hook = HookEvent {
+        transcript_path: Some(path.to_str().unwrap().into()),
+        ..hook()
+    };
+    let call = |id, input: &Value| {
+        json!({"sessionId":"conversation","type":"assistant",
+        "message":{"content":[{"type":"tool_use","name":"AskUserQuestion","id":id,"input":input}]}})
+    };
+    let mut file = std::fs::File::create(&path).unwrap();
+    writeln!(file, "{}", call("other", &question_input("Which shape?"))).unwrap();
+    let current = || question::Request::open(&hook, &input).unwrap().current();
+    assert_eq!(current(), Some(false));
+    writeln!(file, "{}", call("first", &input)).unwrap();
+    writeln!(file, "{}", call("second", &input)).unwrap();
+    assert_eq!(current(), None);
+    let result = |id| {
+        json!({"sessionId":"conversation","type":"user",
+        "message":{"content":[{"type":"tool_result","tool_use_id":id}]}})
+    };
+    writeln!(file, "{}", result("first")).unwrap();
+    let mut bound = question::Request::open(&hook, &input).unwrap();
+    assert_eq!(bound.current(), Some(true));
+    writeln!(file, "{}", result("second")).unwrap();
+    writeln!(file, "{}", call("third", &input)).unwrap();
+    assert_eq!(bound.current(), None);
+    assert_eq!(current(), Some(true));
 }
 
 #[test]

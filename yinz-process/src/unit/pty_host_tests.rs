@@ -2854,7 +2854,7 @@ fn detected_agent_theme_retention_starts_enriches_and_ends_on_control_channel() 
 
 #[test]
 fn claude_question_discovery_and_retirement_follow_the_native_request() {
-    use crate::claude_turn::tests::{run_question_hook, QuestionFixture};
+    use crate::claude_turn::tests::{question_input, run_question_hook, QuestionFixture};
     use crate::questions::{request, Answer, Submission};
     use serde_json::{json, Value};
 
@@ -2881,9 +2881,9 @@ fn claude_question_discovery_and_retirement_follow_the_native_request() {
         "statusUpdatedAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
     }).to_string();
     let transcript = registry.with_extension("jsonl");
-    let tool_use = |id: &str| {
+    let tool_use = |id: &str, text: &str| {
         json!({"sessionId":"conversation", "type":"assistant",
-        "message":{"content":[{"type":"tool_use","id":id,"name":"AskUserQuestion"}]}})
+        "message":{"content":[{"type":"tool_use","id":id,"name":"AskUserQuestion","input":question_input(text)}]}})
     };
     let append = |row: Value| {
         use std::io::Write;
@@ -2897,7 +2897,7 @@ fn claude_question_discovery_and_retirement_follow_the_native_request() {
         )
         .unwrap();
     };
-    append(tool_use("first"));
+    append(tool_use("first", "Which color?"));
     let launch = |token, fixture| {
         let sockets = sockets.to_owned();
         let reference = reference.to_owned();
@@ -2936,7 +2936,7 @@ fn claude_question_discovery_and_retirement_follow_the_native_request() {
 
     let fixture = QuestionFixture::default();
     let missing = fixture.missing.clone();
-    let live = launch(started, fixture);
+    let live = launch(started, fixture.clone());
     let first = missing.wait_until(
         "responder to observe missing registry",
         TEST_TIMEOUT,
@@ -2966,7 +2966,42 @@ fn claude_question_discovery_and_retirement_follow_the_native_request() {
         )
         .unwrap()
     };
-    assert_eq!(submit(&submission), true);
+    let submit_during_append = |row: Value, submission: &Submission, fixture: &QuestionFixture| {
+        use std::io::Write;
+        let mut transcript = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        write!(transcript, "{row}").unwrap();
+        fixture.partial.wait_until(
+            "responder to see partial transcript",
+            TEST_TIMEOUT,
+            |seen| seen.then_some(()),
+        );
+        assert_eq!(query()["token"], submission.token);
+        std::thread::scope(|scope| {
+            let reply = scope.spawn(|| {
+                request(
+                    sockets,
+                    reference,
+                    "claude",
+                    "conversation",
+                    Some(submission),
+                )
+            });
+            fixture
+                .deferred
+                .wait_until("responder to hold the answer", TEST_TIMEOUT, |seen| {
+                    seen.then_some(())
+                });
+            writeln!(transcript).unwrap();
+            reply.join().unwrap()
+        })
+    };
+    assert_eq!(
+        submit_during_append(json!({"type":"progress"}), &submission, &fixture).unwrap(),
+        true
+    );
     let result: Value = serde_json::from_slice(&finish(live)).unwrap();
     let decision = &result["hookSpecificOutput"]["decision"];
     assert_eq!(decision["behavior"], "allow");
@@ -2979,7 +3014,6 @@ fn claude_question_discovery_and_retirement_follow_the_native_request() {
     for (next, question) in [("second", "Which shape?"), ("third", "Which shape?")] {
         std::fs::remove_file(&registry).unwrap();
         let fixture = QuestionFixture {
-            id: previous,
             text: if previous == "first" {
                 "Which color?"
             } else {
@@ -2997,7 +3031,7 @@ fn claude_question_discovery_and_retirement_follow_the_native_request() {
             json!({"sessionId":"conversation","type":"user","message":{"content":[
             {"type":"tool_result","tool_use_id":previous}]}}),
         );
-        append(tool_use(next));
+        append(tool_use(next, question));
         std::fs::write(&registry, &waiting).unwrap();
         assert!(finish(missed).is_empty());
         assert!(query().is_null());
@@ -3005,7 +3039,6 @@ fn claude_question_discovery_and_retirement_follow_the_native_request() {
         let current = launch(
             started,
             QuestionFixture {
-                id: next,
                 text: question,
                 discovery: Duration::from_millis(300),
                 ..Default::default()
@@ -3024,7 +3057,6 @@ fn claude_question_discovery_and_retirement_follow_the_native_request() {
         previous = next;
     }
     let active = || QuestionFixture {
-        id: previous,
         text: "Which shape?",
         ..Default::default()
     };
@@ -3038,6 +3070,14 @@ fn claude_question_discovery_and_retirement_follow_the_native_request() {
     // A newer terminal state also cancels a responder still waiting to register.
     assert!(finish(launch(started, active())).is_empty());
     std::fs::write(&registry, &waiting).unwrap();
+    let fixture = active();
+    let completing = launch(started, fixture.clone());
+    submission.token = opened();
+    let completed = json!({"sessionId":"conversation","type":"user","message":{"content":[
+        {"type":"tool_result","tool_use_id":previous}]}});
+    assert!(submit_during_append(completed, &submission, &fixture).is_err());
+    assert!(finish(completing).is_empty());
+    append(tool_use("last", "Which shape?"));
     let abandoned = launch(started, active());
     submission.token = opened();
     // Leave the exited owner unreaped and its registry untouched until the hook retires.

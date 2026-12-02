@@ -1,12 +1,16 @@
 //! Correlate a session-wide picker record with the native call that owns it.
 use super::*;
+use std::collections::HashSet;
 use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 
 pub(super) struct Request<'a> {
     path: &'a Path,
     session: &'a str,
-    id: &'a str,
+    id: Option<String>,
+    input: &'a Value,
+    candidates: HashSet<String>,
+    latest_match: Option<String>,
     reader: BufReader<std::fs::File>,
     offset: u64,
     line: Vec<u8>,
@@ -14,9 +18,13 @@ pub(super) struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    pub fn open(hook: &'a HookEvent) -> Option<Self> {
+    pub fn open(hook: &'a HookEvent, input: &'a Value) -> Option<Self> {
         let path = Path::new(hook.transcript_path.as_deref()?);
-        let id = hook.tool_use_id.as_deref().filter(|id| !id.is_empty())?;
+        let id = hook
+            .tool_use_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -43,6 +51,9 @@ impl<'a> Request<'a> {
             path,
             session: &hook.session_id,
             id,
+            input,
+            candidates: HashSet::new(),
+            latest_match: None,
             reader,
             offset,
             line: vec![],
@@ -72,32 +83,60 @@ impl<'a> Request<'a> {
             self.offset += read as u64;
             remaining -= read as u64;
             if self.line.last() != Some(&b'\n') {
-                return Some(false);
+                break;
             }
             let row: Value = serde_json::from_slice(&self.line).ok()?;
             self.line.clear();
             if row["sessionId"] != self.session || row["isSidechain"] == true {
                 continue;
             }
-            for block in row["message"]["content"].as_array().into_iter().flatten() {
-                if row["type"] == "assistant"
-                    && block["type"] == "tool_use"
-                    && block["name"] == "AskUserQuestion"
-                {
-                    if block["id"] == self.id {
+            self.observe(&row)?;
+        }
+        // Scan the whole available batch before binding: completed calls may have identical input.
+        if self.id.is_none() {
+            if self.candidates.len() > 1 {
+                return None;
+            }
+            if let Some(call) = &self.latest_match
+                && self.candidates.remove(call)
+            {
+                self.id = self.latest_match.take();
+                self.active = true;
+            }
+        }
+        Some(self.active && self.line.is_empty())
+    }
+
+    fn observe(&mut self, row: &Value) -> Option<()> {
+        for block in row["message"]["content"].as_array().into_iter().flatten() {
+            if row["type"] == "assistant"
+                && block["type"] == "tool_use"
+                && block["name"] == "AskUserQuestion"
+            {
+                let call = block["id"].as_str().filter(|id| !id.is_empty())?;
+                if let Some(id) = &self.id {
+                    if call == id {
                         self.active = true;
                     } else if self.active {
                         return None;
                     }
-                }
-                if row["type"] == "user"
-                    && block["type"] == "tool_result"
-                    && block["tool_use_id"] == self.id
-                {
-                    return None;
+                } else {
+                    self.latest_match = (&block["input"] == self.input).then(|| call.to_owned());
+                    if self.latest_match.is_some() {
+                        self.candidates.insert(call.to_owned());
+                    }
                 }
             }
+            if row["type"] == "user"
+                && block["type"] == "tool_result"
+                && let Some(call) = block["tool_use_id"].as_str()
+            {
+                if self.id.as_deref() == Some(call) {
+                    return None;
+                }
+                self.candidates.remove(call);
+            }
         }
-        Some(self.active && self.line.is_empty())
+        Some(())
     }
 }

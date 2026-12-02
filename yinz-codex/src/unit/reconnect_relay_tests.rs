@@ -268,7 +268,7 @@ async fn question_replies_are_one_shot_and_connection_scoped() {
     let mut reg = registration(root.path(), reference);
     reg.socket_dir = root.path().to_owned();
     reg.conversations
-        .replace(loaded_conversations(&reg, &["selected"]));
+        .replace(loaded_conversations(&reg, &["other", "selected"]));
     let message = json!({"method":"item/tool/requestUserInput","id":1,"params":{
         "threadId":"selected","turnId":"turn","questions":[{"id":"q","header":"Color",
         "question":"Which color?","options":[{"label":"Blue","description":"Cool"}]}]}});
@@ -276,17 +276,17 @@ async fn question_replies_are_one_shot_and_connection_scoped() {
     let path = reg.socket_dir.join("pty/abcdef012345.sock");
     std::fs::create_dir(path.parent().unwrap()).unwrap();
     let supervisor = UnixListener::bind(path).unwrap();
-    let mut old = None;
-    for _ in 0..2 {
-        // The replacement transport gets the same JSON-RPC id and identical labels.
-        let mut questions = questions::Questions::default();
-        // On this current-thread runtime the registration task cannot run until we yield.
-        // Let the native picker win immediately, then reuse its JSON-RPC id.
-        let mut cancelled = message.clone();
-        cancelled["params"]["questions"][0]["id"] = json!("cancelled");
-        questions.observe(&cancelled, &reg);
-        assert!(!questions.discard_native_reply(&native));
-        questions.observe(&message, &reg);
+    let select = |questions: &mut questions::Questions, thread| {
+        reg.conversations
+            .borrow_mut()
+            .request(
+                &json!({"method":"turn/steer","params":{"threadId":thread}}),
+                &reg,
+            )
+            .unwrap();
+        questions.selected(&reg);
+    };
+    let accept = async || {
         let (provider, _) = tokio::time::timeout(timeout, supervisor.accept())
             .await
             .expect("Codex did not register the question")
@@ -305,6 +305,37 @@ async fn question_replies_are_one_shot_and_connection_scoped() {
         };
         assert_eq!(group[0].id, "q");
         assert_eq!(conversation, "selected");
+        (token, provider)
+    };
+    let mut old = None;
+    for _ in 0..2 {
+        // The replacement transport gets the same JSON-RPC id and identical labels.
+        let mut questions = questions::Questions::default();
+        // On this current-thread runtime the registration task cannot run until we yield.
+        // Let the native picker win immediately, then reuse its JSON-RPC id.
+        let mut cancelled = message.clone();
+        cancelled["params"]["questions"][0]["id"] = json!("cancelled");
+        questions.observe(&cancelled, &reg);
+        assert!(!questions.discard_native_reply(&native));
+        questions.observe(&message, &reg);
+        let (previous, previous_socket) = accept().await;
+        select(&mut questions, "other");
+        select(&mut questions, "selected");
+        let (token, mut provider) = accept().await;
+        assert_ne!(previous, token);
+        // The old registration can no longer submit or acknowledge an answer.
+        previous_socket.set_nonblocking(true).unwrap();
+        let mut previous_socket = tokio::net::UnixStream::from_std(previous_socket).unwrap();
+        assert_eq!(
+            tokio::time::timeout(
+                timeout,
+                tokio::io::AsyncReadExt::read(&mut previous_socket, &mut [0; 1])
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            0
+        );
         assert_ne!(old.replace(token.clone()), Some(token));
         serde_json::to_writer(&provider, &native["result"]["answers"]).unwrap();
         provider.shutdown(std::net::Shutdown::Write).unwrap();
@@ -324,6 +355,20 @@ async fn question_replies_are_one_shot_and_connection_scoped() {
             .expect("Codex did not register the replacement")
             .unwrap();
         assert!(!questions.discard_native_reply(&native));
+        assert!(questions.discard_native_reply(&native));
+        select(&mut questions, "other");
+        questions.observe(&message, &reg);
+        questions.observe(
+            &json!({"method":"serverRequest/resolved",
+            "params":{"threadId":"selected","requestId":1}}),
+            &reg,
+        );
+        select(&mut questions, "selected");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), supervisor.accept())
+                .await
+                .is_err()
+        );
         assert!(questions.discard_native_reply(&native));
     }
 }
