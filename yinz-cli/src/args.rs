@@ -1,8 +1,9 @@
 use crate::options::CliOptions;
 use crate::setup::Setup;
 use clap::builder::styling::{AnsiColor, Color, Style, Styles};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use yinz_types::geometry::{Direction, Resize};
 use yinz_types::input::options::Options;
@@ -148,10 +149,49 @@ impl CliArgs {
         false
     }
     pub fn options(&self) -> Option<Options> {
-        if let Some(Command::Options(options)) = &self.command {
-            return Some((**options).clone().into());
+        let raw = match self.command.as_ref()? {
+            Command::Options(options) => options.as_ref(),
+            Command::Sessions(Sessions::Attach { options, .. }) => {
+                let SessionCommand::Options(raw) = options.as_deref()?;
+                raw
+            },
+            Command::Terminal(args) => args.session_options()?,
+            _ => return None,
+        };
+        Some(raw.clone().into())
+    }
+
+    /// Parse process arguments, preserving the positional session named `options`.
+    pub fn try_parse_invocation(
+        argv: impl IntoIterator<Item = impl Into<OsString>>,
+    ) -> Result<Self, clap::Error> {
+        let argv: Vec<_> = argv.into_iter().map(Into::into).collect();
+        let parsed = Self::try_parse_from(&argv);
+        // A named child or a child with an override is unambiguous. Retry an
+        // empty nameless child, or a rejected old spelling with flags after
+        // the name, against the original positional grammar.
+        match &parsed {
+            Ok(Self {
+                command: Some(Command::Terminal(args)),
+                ..
+            }) if args.session_name.is_none()
+                && args.session_options() == Some(&CliOptions::default()) => {},
+            Err(error)
+                if error.use_stderr()
+                    && argv.iter().any(|arg| arg == "terminal")
+                    && argv.iter().any(|arg| arg == "options") => {},
+            _ => return parsed,
         }
-        None
+        let literal = Self::command().mut_subcommand("terminal", |terminal| {
+            clap::Command::new("terminal")
+                .override_usage(TERMINAL_USAGE)
+                .args(terminal.get_arguments().cloned())
+        });
+        match literal.try_get_matches_from(&argv) {
+            Ok(mut matches) => Self::from_arg_matches_mut(&mut matches),
+            Err(error) if error.kind() == clap::error::ErrorKind::ArgumentConflict => Err(error),
+            Err(_) => parsed,
+        }
     }
 }
 
@@ -448,12 +488,15 @@ const TERMINAL_REMOTE_HELP: &str = "Open the window on a session on this SSH hos
      alias through OpenSSH. Attach to SESSION_NAME, create it there with --create, or without a \
      name attach to the host's only running session. Configure the session on the remote host.";
 
+const TERMINAL_USAGE: &str = "yinz terminal [OPTIONS] [SESSION_NAME] [options [SESSION_OPTIONS]...]\n       yinz terminal [OPTIONS] -- SESSION_NAME\n       yinz terminal --index <N> [OPTIONS] [options <SESSION_OPTION>...]";
+
 #[derive(Debug, Subcommand, Clone, Serialize, Deserialize)]
 pub enum Command {
     /// Open a native GPU terminal window.
     #[command(
-        override_usage = "yinz terminal [OPTIONS] [--] [SESSION_NAME]\n       yinz terminal --index <N> [OPTIONS]",
-        after_help = "Examples:\n  yinz terminal --remote HOST NAME           Attach to session NAME on HOST over SSH\n  yinz terminal --remote HOST NAME --create  Create NAME on HOST if it does not exist\n  yinz terminal --remote HOST                Attach to HOST's only running session\n\nHOST is an ssh_config alias or user@host, reached with key or agent authentication.",
+        disable_help_subcommand = true,
+        override_usage = TERMINAL_USAGE,
+        after_help = "Examples:\n  yinz terminal --create demo options --pane-frames false\n  yinz terminal demo options --help\n  yinz terminal --create -- options          Create the literal session named options\n  yinz --session=options terminal --create options --pane-frames false\n  yinz terminal --remote HOST NAME           Attach to session NAME on HOST over SSH\n  yinz terminal --remote HOST NAME --create  Create NAME on HOST if it does not exist\n  yinz terminal --remote HOST                Attach to HOST's only running session\n\nHOST is an ssh_config alias or user@host, reached with key or agent authentication.",
         // The global --remote help describes `yinz --remote`; describe this command's use.
         defer = |cmd| cmd.mut_args(|arg| if arg.get_id() == "remote" {
             arg.help(TERMINAL_REMOTE_HELP).long_help(None)
@@ -2739,7 +2782,7 @@ tail -f /tmp/my-live-logfile | yinz action pipe --name logs --plugin file:/path/
 
 #[cfg(test)]
 #[path = "unit/args_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 /// Native terminal options. The default command continues to use the current terminal.
 #[derive(Debug, Parser, Clone, Default, Serialize, Deserialize)]
@@ -2747,6 +2790,10 @@ pub struct TerminalArgs {
     /// Session name, local or on the --remote host. With neither a name nor --index, attach to the
     /// only running session (locally, create one when none is running).
     pub session_name: Option<String>,
+    /// Override session configuration for this local invocation.
+    #[clap(subcommand)]
+    #[serde(default)]
+    pub options: Option<Box<SessionCommand>>,
     /// Zero-based index of a responding local session, oldest socket modification time first
     #[clap(long, value_name = "N", conflicts_with_all = ["session_name", "create"])]
     pub index: Option<usize>,
@@ -2772,6 +2819,11 @@ pub struct TerminalArgs {
 }
 
 impl TerminalArgs {
+    pub fn session_options(&self) -> Option<&CliOptions> {
+        let SessionCommand::Options(options) = self.options.as_deref()?;
+        Some(options)
+    }
+
     pub fn opening_size(&self) -> yinz_types::pane_size::Size {
         yinz_types::pane_size::Size {
             rows: usize::from(self.rows.unwrap_or(40)),

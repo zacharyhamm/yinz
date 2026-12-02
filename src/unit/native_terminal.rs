@@ -1,6 +1,5 @@
 //! Native frames from a real session, through the production protobuf writer.
 #![cfg(unix)]
-use clap::Parser;
 use std::os::unix::process::CommandExt;
 use std::{
     fs,
@@ -114,6 +113,12 @@ impl NativeFixture {
         command
     }
 
+    fn headless_terminal(&self, session: &str, create: bool, recording: &Path) -> Command {
+        let mut command = self.terminal(session, create, recording);
+        command.arg("--headless");
+        command
+    }
+
     // Each fixture session has a single interactive client. Detach it once its
     // recording contains the expected output, including on a slow first attach.
     fn capture_until(
@@ -129,14 +134,10 @@ impl NativeFixture {
             "expected a fresh capture at {}",
             path.display()
         );
-        let mut child = command
-            .arg("--headless")
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
+        let mut child = GuardedChild::spawn(command.stderr(Stdio::inherit()));
         let mut recording = Recording::default();
         while_running(
-            &mut child,
+            child.child(),
             what,
             yinz_test_support::default_timeout(),
             || {
@@ -144,8 +145,18 @@ impl NativeFixture {
                 ready(&recording).then_some(())
             },
         );
-        self.action(session, &["detach"]);
-        assert_success(child.wait_with_output().unwrap());
+        let mut detach = self.command();
+        detach.args(["--session", session, "action", "detach"]);
+        assert_success(
+            GuardedChild::spawn(&mut detach)
+                .wait_with_output()
+                .expect("detach native client"),
+        );
+        assert_success(
+            child
+                .wait_with_output()
+                .expect("reap detached native client"),
+        );
         recording.read(path);
         recording
     }
@@ -318,7 +329,7 @@ fn native_headless_creates_and_reattaches_with_structured_content() {
             .fixture
             .path()
             .join(format!("{session}-{create}.frames"));
-        let mut command = fixture.terminal(session, create, &path);
+        let mut command = fixture.headless_terminal(session, create, &path);
         if explicit {
             command.args(["--cols", "96", "--rows", "26"]);
         }
@@ -330,7 +341,7 @@ fn native_headless_creates_and_reattaches_with_structured_content() {
             std::thread::Builder::new()
                 .stack_size(32 * 1024 * 1024)
                 .spawn(move || {
-                    let cli = yinz_cli::args::CliArgs::try_parse_from(argv).unwrap();
+                    let cli = yinz_cli::args::CliArgs::try_parse_invocation(argv).unwrap();
                     let (config, layout, options, _, _) =
                         yinz_cli::setup::Setup::native_connection_config(
                             &cli,
@@ -379,6 +390,46 @@ fn native_headless_creates_and_reattaches_with_structured_content() {
 }
 
 #[test]
+fn native_headless_session_options_override_layout_shell() {
+    let fixture = NativeFixture::new();
+    let root = fixture.fixture.path();
+    let shells = [root.join("a"), root.join("b"), root.join("c")];
+    const MARKER: &str = "explicit-shell-ran";
+    for (shell, marker) in shells
+        .iter()
+        .zip(["config-shell-ran", "layout-shell-ran", MARKER])
+    {
+        yinz_test_support::write_warm_script(
+            shell,
+            &format!("printf '%s\\n' {marker}\nexec /bin/sh"),
+        );
+    }
+    fs::write(
+        &fixture.config,
+        format!(
+            "{}default_shell \"{}\"\n",
+            native_config(NATIVE_PADDING),
+            shells[0].display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &fixture.layout,
+        format!(
+            "default_shell \"{}\"\nlayout {{ pane; }}",
+            shells[1].display()
+        ),
+    )
+    .unwrap();
+    let path = root.join("shell.frames");
+    let mut command = fixture.headless_terminal("demo", true, &path);
+    command.args(["options", "--default-shell"]).arg(&shells[2]);
+    fixture.capture_until("demo", &mut command, &path, MARKER, |recording| {
+        recording.grid_and_marker(MARKER).is_some()
+    });
+}
+
+#[test]
 fn native_scroll_reconstructs_from_shifts() {
     const MARKER: &str = "native-scroll-marker";
     let fixture = NativeFixture::new();
@@ -393,7 +444,7 @@ fn native_scroll_reconstructs_from_shifts() {
     let path = fixture.fixture.path().join("scroll.frames");
     let scrolled = fixture.capture_until(
         session,
-        &mut fixture.terminal(session, true, &path),
+        &mut fixture.headless_terminal(session, true, &path),
         &path,
         MARKER,
         |recording| recording.grid_and_marker(MARKER).is_some(),
@@ -406,7 +457,7 @@ fn native_scroll_reconstructs_from_shifts() {
     let path = fixture.fixture.path().join("reattached.frames");
     let reattached = fixture.capture_until(
         session,
-        &mut fixture.terminal(session, false, &path),
+        &mut fixture.headless_terminal(session, false, &path),
         &path,
         MARKER,
         |recording| recording.grid_and_marker(MARKER).is_some(),
@@ -463,7 +514,7 @@ fn native_startup_layout_error_and_explicit_size_retry() {
     let recording = fixture.capture_until(
         "good-opening",
         fixture
-            .terminal("good-opening", true, &path)
+            .headless_terminal("good-opening", true, &path)
             .args(["--rows", "60"]),
         &path,
         CONTENT,
@@ -485,7 +536,7 @@ fn native_startup_layout_error_and_explicit_size_retry() {
     let path = fixture.fixture.path().join("partial.frames");
     let recording = fixture.capture_until(
         "partial-opening",
-        &mut fixture.terminal("partial-opening", true, &path),
+        &mut fixture.headless_terminal("partial-opening", true, &path),
         &path,
         CONTENT,
         |recording| recording.grid_and_marker(CONTENT) == Some((120, 40)),
@@ -1652,7 +1703,7 @@ fn native_startup_preserves_launching_terminal_output_processing() {
     fixture.capture_until(
         "from-shell",
         fixture
-            .terminal("from-shell", true, &path)
+            .headless_terminal("from-shell", true, &path)
             .stdin(Stdio::from(pty.slave.try_clone().unwrap())),
         &path,
         CONTENT,

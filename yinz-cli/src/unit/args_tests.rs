@@ -1,6 +1,102 @@
 use crate::actions::PathResolution;
 
 #[test]
+fn native_session_options_keep_literal_targets_and_native_flags() {
+    for (tail, name, create, headless) in [
+        (&["--create", "options"][..], "options", true, false),
+        (&["options", "--create"], "options", true, false),
+        (&["options", "--headless"], "options", false, true),
+        (&["--create", "--", "options"], "options", true, false),
+        (&["--", "-dev"], "-dev", false, false),
+        (&["help"], "help", false, false),
+    ] {
+        let cli = try_parse_cli(
+            ["yinz", "--session=fallback", "terminal"]
+                .iter()
+                .chain(tail)
+                .copied(),
+        )
+        .unwrap();
+        let Some(Command::Terminal(args)) = cli.command else {
+            panic!("expected terminal")
+        };
+        assert_eq!(args.session_name.as_deref(), Some(name));
+        assert!(args.options.is_none());
+        assert_eq!((args.create, args.headless), (create, headless));
+    }
+    for tail in [["--index", "0", "options"], ["options", "--index", "0"]] {
+        let error = try_parse_cli(["yinz", "terminal"].into_iter().chain(tail)).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert_terminal_index_usage(&error.to_string());
+    }
+}
+
+#[test]
+fn native_session_options_parse_explicit_overrides_and_selectors() {
+    for (prefix, session, name, index, create) in [
+        (
+            &["terminal", "--create", "demo"][..],
+            None,
+            Some("demo"),
+            None,
+            true,
+        ),
+        (
+            &["--session=options", "terminal", "--create"],
+            Some("options"),
+            None,
+            None,
+            true,
+        ),
+        (&["terminal", "--index", "0"], None, None, Some(0), false),
+        (&["terminal"], None, None, None, false),
+        (
+            &["terminal", "--working-directory", "options"],
+            None,
+            None,
+            None,
+            false,
+        ),
+    ] {
+        let cli = try_parse_cli(["yinz"].into_iter().chain(prefix.iter().copied()).chain([
+            "options",
+            "--pane-frames",
+            "false",
+        ]))
+        .unwrap();
+        assert_eq!(cli.session.as_deref(), session);
+        let Some(Command::Terminal(args)) = cli.command else {
+            panic!("expected terminal")
+        };
+        assert_eq!(args.session_name.as_deref(), name);
+        assert_eq!((args.index, args.create), (index, create));
+        let options = args.session_options().unwrap();
+        assert_eq!(options.pane_frames, Some(false));
+        assert_eq!(options.mouse_mode, None);
+    }
+    let cli = try_parse_cli(["yinz", "terminal", "demo", "options"]).unwrap();
+    let Some(Command::Terminal(args)) = cli.command else {
+        panic!("expected terminal")
+    };
+    assert_eq!(args.session_name.as_deref(), Some("demo"));
+    assert_eq!(args.session_options(), Some(&CliOptions::default()));
+    for prefix in [&["yinz"][..], &["yinz", "attach", "demo"]] {
+        let cli =
+            try_parse_cli(
+                prefix
+                    .iter()
+                    .copied()
+                    .chain(["options", "--pane-frames", "false"]),
+            )
+            .unwrap();
+        assert_eq!(cli.options().unwrap().pane_frames, Some(false));
+    }
+    let help = try_parse_cli(["yinz", "terminal", "demo", "options", "--help"]).unwrap_err();
+    assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+    assert!(help.to_string().contains("--pane-frames"));
+}
+
+#[test]
 fn terminal_index_parses_and_conflicts_with_other_selectors() {
     use clap::error::ErrorKind;
     let args = try_parse_cli(["yinz", "terminal", "--index", "0", "--headless"]).unwrap();
@@ -44,12 +140,17 @@ fn assert_terminal_index_usage(text: &str) {
     let mut lines = text.lines().skip_while(|line| !line.starts_with("Usage:"));
     assert_eq!(
         lines.next(),
-        Some("Usage: yinz terminal [OPTIONS] [--] [SESSION_NAME]"),
+        Some("Usage: yinz terminal [OPTIONS] [SESSION_NAME] [options [SESSION_OPTIONS]...]"),
         "{text}"
     );
     assert_eq!(
         lines.next().map(str::trim),
-        Some("yinz terminal --index <N> [OPTIONS]"),
+        Some("yinz terminal [OPTIONS] -- SESSION_NAME"),
+        "{text}"
+    );
+    assert_eq!(
+        lines.next().map(str::trim),
+        Some("yinz terminal --index <N> [OPTIONS] [options <SESSION_OPTION>...]"),
         "{text}"
     );
 }
@@ -216,8 +317,11 @@ fn native_terminal_help_shows_remote_attach_and_create() {
             "{help}"
         );
         // The global --remote text describes `yinz --remote`, which this command contradicts.
-        // Clap wraps help to the terminal width; compare the words.
-        let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        // The local examples below the flag descriptions can use the root --session selector.
+        let (flags, examples) = help.split_once("Examples:").unwrap();
+        assert!(examples
+            .contains("yinz --session=options terminal --create options --pane-frames false"));
+        let words = flags.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             words.contains("Open the window on a session on this SSH host or ssh_config alias"),
             "{help}"
@@ -320,7 +424,6 @@ fn help_preserves_the_existing_cli() {
 }
 
 use super::*;
-use clap::Parser;
 use hegel::generators;
 
 const CLI_PARSE_STACK_SIZE: usize = 32 * 1024 * 1024;
@@ -353,15 +456,15 @@ fn legacy_hocus_launchers_remain_compatible_with_running_servers() {
 /// clap's derived builder for `CliArgs` needs ~2.5MB of stack in a debug build (the
 /// derive expands the huge `CliAction` enum into one unoptimized function), more than
 /// libtest's 2MiB per-test threads. Parse on a thread with room.
-fn try_parse_cli<I, S>(args: I) -> Result<CliArgs, clap::Error>
+pub(crate) fn try_parse_cli<I, S>(args: I) -> Result<CliArgs, clap::Error>
 where
     I: IntoIterator<Item = S>,
-    S: Into<String>,
+    S: Into<OsString>,
 {
-    let args: Vec<String> = args.into_iter().map(Into::into).collect();
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     std::thread::Builder::new()
         .stack_size(CLI_PARSE_STACK_SIZE)
-        .spawn(move || CliArgs::try_parse_from(args))
+        .spawn(move || CliArgs::try_parse_invocation(args))
         .expect("failed to spawn cli parse thread")
         .join()
         .expect("cli parse thread panicked")

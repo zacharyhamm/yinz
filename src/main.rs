@@ -21,7 +21,6 @@ mod web_cli;
 #[cfg(target_os = "windows")]
 compile_error!("Yinz does not support Windows");
 
-use clap::Parser;
 use yinz_runtime::logging::*;
 use {
     yinz_cli::args::CliAction, yinz_cli::args::CliArgs, yinz_cli::args::Command,
@@ -219,7 +218,8 @@ fn main() {
         }
     }
 
-    let mut opts = CliArgs::parse();
+    let mut opts =
+        CliArgs::try_parse_invocation(std::env::args_os()).unwrap_or_else(|error| error.exit());
     // Resolved once, after argument parsing, so `--help` and `--version` need no paths.
     let paths = &process_paths();
     for session in [opts.session.as_deref(), update_session(&opts)]

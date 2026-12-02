@@ -13,8 +13,8 @@ use yinz_config::assets::*;
 use yinz_runtime::logging::startup_stage;
 #[allow(unused_imports)]
 use {
-    crate::args::CliArgs, crate::args::Command, crate::args::SessionCommand, crate::args::Sessions,
-    yinz_config::config::Config, yinz_config::config::ConfigError, yinz_config::consts::FEATURES,
+    crate::args::CliArgs, crate::args::Command, yinz_config::config::Config,
+    yinz_config::config::ConfigError, yinz_config::consts::FEATURES,
     yinz_config::consts::YINZ_DEFAULT_THEMES, yinz_runtime::consts::VERSION,
     yinz_runtime::errors::prelude::*, yinz_runtime::home::*, yinz_runtime::ConfigSearch,
     yinz_runtime::RuntimePaths, yinz_types::data::LayoutInfo, yinz_types::input::layout::Layout,
@@ -203,7 +203,7 @@ impl Setup {
         let mut config = load_config_with(cli_args, load, paths.config())?;
         let options = theme_loader(checked)(
             &mut config,
-            merge_attach_command_options(cli_args.options(), cli_args),
+            cli_args.options(),
             cli_args.config_dir.clone(),
             paths.config(),
         )?;
@@ -253,7 +253,7 @@ impl Setup {
         };
         let apply_themes = theme_loader(checked);
         let config = startup_stage("cli.config", || load_config_with(cli_args, load, search))?;
-        let cli_config_options = merge_attach_command_options(cli_args.options(), cli_args);
+        let cli_config_options = cli_args.options();
 
         let mut config_without_layout = config.clone();
         let (layout_info, mut config) = startup_stage("cli.layout", || {
@@ -539,26 +539,6 @@ impl Setup {
                 |_| {},
             );
         };
-    }
-}
-
-fn merge_attach_command_options(
-    cli_config_options: Option<Options>,
-    cli_args: &CliArgs,
-) -> Option<Options> {
-    if let Some(Command::Sessions(Sessions::Attach { options, .. })) = cli_args.command.clone() {
-        match options.clone().as_deref() {
-            Some(SessionCommand::Options(options)) => match cli_config_options {
-                Some(cli_config_options) => Some(crate::options::merge_from_cli(
-                    &cli_config_options,
-                    options.to_owned().into(),
-                )),
-                None => Some(options.to_owned().into()),
-            },
-            _ => cli_config_options,
-        }
-    } else {
-        cli_config_options
     }
 }
 

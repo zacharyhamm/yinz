@@ -20,7 +20,9 @@ fn validate(args: &TerminalArgs, opts: &CliArgs, host: &str) -> Result<()> {
         "yinz terminal --index selects local sessions and cannot be used with --remote"
     );
     anyhow::ensure!(
-        args.working_directory.is_none()
+        args.session_options()
+            .is_none_or(|options| options == &Default::default())
+            && args.working_directory.is_none()
             && opts.session.is_none()
             && opts.server.is_none()
             && opts.pty_host.is_none()

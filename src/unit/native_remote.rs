@@ -12,8 +12,7 @@ fn with_stack(test: impl FnOnce() + Send + 'static) {
 }
 
 fn terminal(args: &[&str]) -> (TerminalArgs, CliArgs) {
-    use clap::Parser;
-    let opts = CliArgs::try_parse_from(args).unwrap();
+    let opts = CliArgs::try_parse_invocation(args.iter().copied()).unwrap();
     let Some(yinz_cli::args::Command::Terminal(terminal)) = opts.command.clone() else {
         panic!("{args:?} did not parse as terminal");
     };
@@ -24,6 +23,16 @@ fn terminal(args: &[&str]) -> (TerminalArgs, CliArgs) {
 fn local_overrides_are_refused_before_any_ssh() {
     with_stack(|| {
         for args in [
+            vec![
+                "yinz",
+                "terminal",
+                "--remote",
+                "box",
+                "demo",
+                "options",
+                "--pane-frames",
+                "false",
+            ],
             vec![
                 "yinz",
                 "terminal",
@@ -83,6 +92,15 @@ fn create_needs_a_session_and_names_and_hosts_are_validated() {
         assert!(validate(&args, &opts, "box").is_err());
         let (args, opts) = terminal(&["yinz", "terminal", "--remote=-oProxyCommand=x", "demo"]);
         assert!(validate(&args, &opts, "-oProxyCommand=x").is_err());
+        for argv in [
+            &["yinz", "--remote", "box", "terminal", "--create", "options"][..],
+            &["yinz", "terminal", "options", "--remote", "box"],
+        ] {
+            let (args, opts) = terminal(argv);
+            assert_eq!(args.session_name.as_deref(), Some("options"));
+            assert_eq!(opts.remote.as_deref(), Some("box"));
+            validate(&args, &opts, "box").unwrap();
+        }
         for args in [
             vec!["yinz", "terminal", "--remote", "box", "demo"],
             vec![

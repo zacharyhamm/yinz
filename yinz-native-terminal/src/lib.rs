@@ -64,6 +64,9 @@ pub fn run(
         opts.remote.is_none(),
         "a remote native terminal must be started through run_remote"
     );
+    if let Some(options) = args.session_options() {
+        options.validate_native_overrides()?;
+    }
     if args.headless {
         let connection = session::connect(&paths, &args, &opts, args.opening_size())?;
         session::headless(connection, &args)

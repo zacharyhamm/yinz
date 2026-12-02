@@ -9,6 +9,54 @@ fn sessions(names: &[&str]) -> Vec<(SessionName, Duration)> {
         .collect()
 }
 
+fn parse_native(argv: &[&std::ffi::OsStr]) -> CliArgs {
+    let argv: Vec<_> = argv.iter().map(|arg| arg.to_os_string()).collect();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || CliArgs::try_parse_invocation(argv).unwrap())
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+#[test]
+fn native_session_options_literal_route() {
+    let opts = parse_native(&["yinz", "terminal", "--create", "options"].map(std::ffi::OsStr::new));
+    let Some(yinz_cli::args::Command::Terminal(args)) = &opts.command else {
+        panic!("expected terminal")
+    };
+    assert!(args.create);
+    assert_eq!(
+        select_session_name(args, &opts, &sessions(&["unrelated"]), None).unwrap(),
+        "options"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn native_session_options_reject_invalid_shell_before_startup() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let opts = parse_native(&[
+        OsStr::new("yinz"),
+        OsStr::new("terminal"),
+        OsStr::new("--headless"),
+        OsStr::new("demo"),
+        OsStr::new("options"),
+        OsStr::new("--default-shell"),
+        OsStr::from_bytes(b"/bin/\xff"),
+    ]);
+    let Some(yinz_cli::args::Command::Terminal(args)) = opts.command.clone() else {
+        panic!("expected terminal")
+    };
+    let error = crate::run(crate::testing::paths(), args, opts)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("--default-shell") && error.contains("UTF-8"),
+        "{error}"
+    );
+}
+
 #[test]
 fn recording_fifo_requires_a_ready_reader() {
     use std::io::Read;

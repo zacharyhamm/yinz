@@ -359,6 +359,41 @@ pub struct CliOptions {
     #[serde(default)]
     pub locked_escape_timeout_ms: Option<u64>,
 }
+impl CliOptions {
+    /// Check explicitly supplied native overrides before opening IPC encodes
+    /// sizes as uint32 and paths as protobuf strings.
+    pub fn validate_native_overrides(&self) -> yinz_runtime::errors::prelude::Result<()> {
+        use yinz_runtime::errors::prelude::*;
+        for (flag, value) in [
+            ("--scroll-buffer-size", self.scroll_buffer_size),
+            (
+                "--scrollback-lines-to-serialize",
+                self.scrollback_lines_to_serialize,
+            ),
+            ("--agent-pane-min-columns", self.agent_pane_min_columns),
+            ("--agent-pane-min-rows", self.agent_pane_min_rows),
+        ] {
+            if value.is_some_and(|n| u32::try_from(n).is_err()) {
+                return Err(anyhow!("{flag} must be at most {}", u32::MAX));
+            }
+        }
+        for (flag, path) in [
+            ("--default-shell", &self.default_shell),
+            ("--default-cwd", &self.default_cwd),
+            ("--default-layout", &self.default_layout),
+            ("--layout-dir", &self.layout_dir),
+            ("--theme-dir", &self.theme_dir),
+            ("--user-plugin-dir", &self.user_plugin_dir),
+            ("--scrollback-editor", &self.scrollback_editor),
+        ] {
+            if path.as_ref().is_some_and(|path| path.to_str().is_none()) {
+                return Err(anyhow!("{flag} requires a UTF-8 path"));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl From<CliOptions> for Options {
     fn from(value: CliOptions) -> Self {
         Self {

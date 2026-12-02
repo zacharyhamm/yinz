@@ -1,5 +1,5 @@
 use crate::{
-    args::{CliArgs, Command, SessionCommand, Sessions},
+    args::{tests::try_parse_cli, CliArgs, Command, SessionCommand, Sessions},
     options::merge_from_cli,
     setup::Setup,
 };
@@ -109,4 +109,113 @@ fn attach_boolean_options_survive_setup_and_the_final_command_merge() -> Result<
         .context("spawn attach options test")?
         .join()
         .unwrap()
+}
+
+#[test]
+fn native_cli_sizes_fit_the_opening_message() {
+    for flag in [
+        "--scroll-buffer-size",
+        "--scrollback-lines-to-serialize",
+        "--agent-pane-min-columns",
+        "--agent-pane-min-rows",
+    ] {
+        let parse = |value| try_parse_cli(["yinz", "terminal", "demo", "options", flag, value]);
+        let Some(Command::Terminal(args)) = parse("4294967295").unwrap().command else {
+            panic!("expected terminal")
+        };
+        let raw = args.session_options().unwrap();
+        raw.validate_native_overrides().unwrap();
+        let value = match flag {
+            "--scroll-buffer-size" => raw.scroll_buffer_size,
+            "--scrollback-lines-to-serialize" => raw.scrollback_lines_to_serialize,
+            "--agent-pane-min-columns" => raw.agent_pane_min_columns,
+            "--agent-pane-min-rows" => raw.agent_pane_min_rows,
+            _ => unreachable!(),
+        };
+        assert_eq!(value, Some(u32::MAX as usize));
+        let error = match parse("4294967296") {
+            Ok(CliArgs {
+                command: Some(Command::Terminal(args)),
+                ..
+            }) => args
+                .session_options()
+                .unwrap()
+                .validate_native_overrides()
+                .unwrap_err()
+                .to_string(),
+            Err(error) if usize::BITS < 64 => error.to_string(),
+            other => panic!("unexpected parse result: {other:?}"),
+        };
+        assert!(error.contains(flag), "{error}");
+        if usize::BITS >= 64 {
+            assert!(error.contains("4294967295"), "{error}");
+        }
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let cli = try_parse_cli([
+            "yinz",
+            "terminal",
+            "demo",
+            "options",
+            "--max-agent-width",
+            "4294967296",
+        ])
+        .unwrap();
+        let Some(Command::Terminal(args)) = cli.command else {
+            panic!("expected terminal")
+        };
+        let raw = args.session_options().unwrap();
+        raw.validate_native_overrides().unwrap();
+        assert_eq!(raw.max_agent_width, Some(4294967296));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn native_cli_paths_fit_the_opening_message() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let parse = |tail: &[&OsStr]| {
+        let cli = try_parse_cli(
+            ["yinz", "terminal", "demo", "options"]
+                .map(OsStr::new)
+                .into_iter()
+                .chain(tail.iter().copied()),
+        )
+        .unwrap();
+        let Some(Command::Terminal(args)) = cli.command else {
+            panic!("expected terminal")
+        };
+        args
+    };
+    let omitted = parse(&[]);
+    let raw = omitted.session_options().unwrap();
+    raw.validate_native_overrides().unwrap();
+    assert!(raw.default_shell.is_none());
+    let shell = OsStr::new("/bin/雪�");
+    let valid = parse(&[OsStr::new("--default-shell"), shell]);
+    let raw = valid.session_options().unwrap();
+    raw.validate_native_overrides().unwrap();
+    assert_eq!(
+        raw.default_shell.as_deref(),
+        Some(std::path::Path::new(shell))
+    );
+    for flag in [
+        "--default-shell",
+        "--default-cwd",
+        "--default-layout",
+        "--layout-dir",
+        "--theme-dir",
+        "--user-plugin-dir",
+        "--scrollback-editor",
+    ] {
+        let invalid = parse(&[OsStr::new(flag), OsStr::from_bytes(b"/bad/\xff")]);
+        let error = invalid
+            .session_options()
+            .unwrap()
+            .validate_native_overrides()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(flag) && error.contains("UTF-8"), "{error}");
+    }
 }

@@ -11,6 +11,28 @@ yinz terminal --index 0
 yinz terminal --working-directory ~/project --startup-mode maximized
 ```
 
+For a fresh local session, put root flags such as `--layout` before `terminal`.
+Put native flags such as `--create` before the `options` child command. Explicit
+options override layout settings, and layout settings override the configuration
+file. For example, this opens a session with pane frames disabled even if the
+layout enables them.
+
+```sh
+yinz --layout compact terminal --create demo options --pane-frames false
+yinz terminal demo options --help
+```
+
+A lone `options` still names a session. Both of the first two commands below
+create or attach to that literal name. The third uses the root session selector
+so it can also pass overrides. With `--remote`, configure session options on
+the remote host.
+
+```sh
+yinz terminal --create options
+yinz terminal --create -- options
+yinz --session=options terminal --create options --pane-frames false
+```
+
 `yinz terminal --index N` and `yinz attach --index N` count responding local
 sessions from zero. The default `yinz list-sessions` shows those sessions first
 in index order. It sorts by the socket's full-precision modification time,

@@ -40,6 +40,85 @@ fn from_cli_args(cli_args: &CliArgs) -> (Config, Option<LayoutInfo>, Options, Co
 }
 
 #[test]
+fn native_session_options_override_layout_and_config() {
+    use std::fs;
+    use yinz_types::data::InputMode;
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
+    let config = root.path().join("config.kdl");
+    let layouts = root.path().join("custom-layouts");
+    fs::create_dir(&layouts).unwrap();
+    fs::write(
+        &config,
+        "default_mode \"locked\"\npane_frames true\nmouse_mode false\ndefault_layout \"compact\"\n",
+    )
+    .unwrap();
+    let chosen = layouts.join("chosen.kdl");
+    for (layout_mode, cli_mode, expected) in [
+        (true, true, InputMode::Tab),
+        (true, false, InputMode::Pane),
+        (false, false, InputMode::Locked),
+    ] {
+        let mode = if layout_mode {
+            "default_mode \"pane\"\n"
+        } else {
+            ""
+        };
+        fs::write(
+            &chosen,
+            format!("{mode}pane_frames true\nscroll_buffer_size 765\nlayout {{ pane; }}"),
+        )
+        .unwrap();
+        let mut argv = vec![
+            "yinz",
+            "--config-dir",
+            root.path().to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "terminal",
+            "--create",
+            "demo",
+            "options",
+            "--default-layout",
+            "chosen",
+            "--layout-dir",
+            layouts.to_str().unwrap(),
+        ];
+        if cli_mode {
+            argv.extend(["--default-mode", "tab", "--pane-frames", "false"]);
+        }
+        let args = crate::args::tests::try_parse_cli(argv).unwrap();
+        let (_, identity, merged, _, without_layout) =
+            Setup::native_connection_config(&args, &paths).unwrap();
+        let Some(LayoutInfo::File(file, _)) = identity else {
+            panic!("expected selected layout file")
+        };
+        assert_eq!(
+            fs::canonicalize(file).unwrap(),
+            chosen.canonicalize().unwrap()
+        );
+        assert_eq!(merged.default_mode, Some(expected));
+        assert_eq!(merged.pane_frames, Some(!cli_mode));
+        assert_eq!(merged.mouse_mode, Some(false));
+        assert_eq!(merged.scroll_buffer_size, Some(765));
+        let (_, window) = Setup::native_window_config(&args, &paths).unwrap();
+        assert_eq!(window, without_layout);
+        assert_eq!(
+            window.default_mode,
+            Some(if cli_mode {
+                InputMode::Tab
+            } else {
+                InputMode::Locked
+            })
+        );
+        assert_eq!(window.pane_frames, Some(!cli_mode));
+        assert_ne!(window.scroll_buffer_size, Some(765));
+    }
+}
+
+#[test]
 fn default_config_with_no_cli_arguments() {
     let cli_args = CliArgs::default();
     let (config, layout_info, options, _, _) = from_cli_args(&cli_args);
