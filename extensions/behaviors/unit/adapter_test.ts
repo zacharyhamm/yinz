@@ -453,6 +453,8 @@ print(json.dumps(result))
     const log = join(repo, "agenda-log.json");
     await Deno.writeTextFile(store, "[]");
     await Deno.writeTextFile(log, "[]");
+    const parentPatch = join(repo, "parent-patch.json");
+    await Deno.writeTextFile(parentPatch, "{}");
     const bin = join(repo, "vault-bin");
     await Deno.writeTextFile(
       join(bin, "agenda"),
@@ -464,7 +466,14 @@ calls = json.load(open(log)); calls.append(args); json.dump(calls, open(log, "w"
 items = json.load(open(store))
 assert args[:3] == ["--workspace", "default", "--json"], args
 issue = json.loads(${JSON.stringify(JSON.stringify(issueItem))})
+issue.update(json.load(open(${JSON.stringify(parentPatch)})))
 if args[3:5] == ["item", "show"]:
+    if args[5] != "85":
+        found = next((item for item in items if str(item["id"]) == args[5]), None)
+        if found is None:
+            print(json.dumps({"error": {"code": "operation_failed", "message": f"Item {args[5]} does not exist"}}), file=sys.stderr)
+            sys.exit(1)
+        issue.update(found)
     print(json.dumps({"schema_version": 1, "item": issue}))
 elif args[3:5] == ["item", "done"]:
     print(json.dumps({"schema_version": 1, "items": [issue], "completion": {"completed": 1, "reopened": 0, "created": 0, "created_items": []}}))
@@ -472,9 +481,30 @@ elif args[3:5] == ["item", "list"]:
     assert args[5] == "--search" and args[7:] == ["--status", "all"], args
     found = [i for i in items if args[6] in i["note"]]
     print(json.dumps({"schema_version": 1, "items": found, "offset": 0, "total": len(found)}))
+elif args[3:5] == ["link", "list"]:
+    if not items or os.path.exists(${
+        JSON.stringify(join(repo, "link-failure"))
+      }):
+        sys.exit("link lookup failed")
+    assert args[5:] == ["--item", str(items[0]["id"]), "--kind", "related"]
+    if os.path.exists(${JSON.stringify(join(repo, "edit-during-filing"))}):
+        json.dump({"text": "Changed"}, open(${
+        JSON.stringify(parentPatch)
+      }, "w"))
+    print(json.dumps({"links": items[0].get("links", [])}))
+elif args[3:5] == ["link", "add"]:
+    assert args[5:] == ["85", str(items[0]["id"]), "--kind", "related"]
+    assert "links" not in items[0]
+    items[0]["links"] = [{"kind": "related", "source": 85, "target": items[0]["id"]}]
+    json.dump(items, open(store, "w"))
+    if items[0]["id"] == 200:
+        sys.exit(1)  # Committed link, lost reply.
+    print(json.dumps({"links": items[0]["links"]}))
 elif args[3:5] == ["item", "add"]:
     assert args[6] == "--note", args
-    item = {"id": 200 + len(items), "kind": "task", "text": args[5], "note": args[7]}
+    item = {"id": 201 if os.path.exists(${
+        JSON.stringify(join(repo, "purged"))
+      }) else 200, "kind": "task", "text": args[5], "note": args[7]}
     items.append(item); json.dump(items, open(store, "w"))
     # The first add is created but its reply is lost.
     if os.path.exists(${JSON.stringify(join(repo, "lose-reply"))}):
@@ -490,6 +520,24 @@ else:
     Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
     const fixture = fakeContext(repo, state);
     const summary = { outcomeMet: true as const, summary: "Delivered" };
+    const summarize = () =>
+      behavior.methods.summarize.execute(summary, fixture.context);
+    for (
+      const [patch, message] of [
+        [{ text: "Changed" }, "description changed"],
+        [{ status: "cancelled", completed: false }, "cancelled"],
+      ] as const
+    ) {
+      await Deno.writeTextFile(parentPatch, JSON.stringify(patch));
+      await rejects(summarize, message);
+    }
+    assert(
+      JSON.parse(await Deno.readTextFile(log)).every((args: string[]) =>
+        args[4] === "show"
+      ),
+    );
+    equal(fixture.writes, []);
+    await Deno.writeTextFile(parentPatch, "{}");
     await rejects(
       () => behavior.methods.summarize.execute(summary, fixture.context),
       "Agenda exited 1",
@@ -497,6 +545,29 @@ else:
     const interrupted = await loadState(fixture.context);
     equal(interrupted.phase, "merged");
     equal(interrupted.reviewFollowUps![0].agendaItem?.status, "creating");
+    await rejects(
+      () => behavior.methods.summarize.execute(summary, fixture.context),
+      "Agenda exited 1",
+    );
+    const linked = await loadState(fixture.context);
+    equal(linked.phase, "merged");
+    equal(linked.reviewFollowUps![0].agendaItem?.itemId, 200);
+    await Deno.writeTextFile(join(repo, "link-failure"), "");
+    await rejects(summarize, "link lookup failed");
+    equal(
+      (await loadState(fixture.context)).reviewFollowUps![0].agendaItem,
+      linked.reviewFollowUps![0].agendaItem,
+    );
+    await Deno.remove(join(repo, "link-failure"));
+    await Deno.writeTextFile(join(repo, "edit-during-filing"), "");
+    await rejects(summarize, "description changed");
+    assert(
+      !JSON.parse(await Deno.readTextFile(log)).some((args: string[]) =>
+        args[4] === "done"
+      ),
+    );
+    await Deno.remove(join(repo, "edit-during-filing"));
+    await Deno.writeTextFile(parentPatch, "{}");
     const { dataHandles } = await behavior.methods.summarize.execute(
       summary,
       fixture.context,
@@ -526,10 +597,32 @@ else:
     const calls = JSON.parse(await Deno.readTextFile(log)) as string[][];
     // The issue item is only read and completed, never edited.
     assert(!calls.some((c) => c[4] === "edit"));
-    equal(calls.filter((c) => c[4] === "add").length, 1);
+    equal(calls.filter((c) => c[3] === "item" && c[4] === "add").length, 1);
+    equal(calls.filter((c) => c[3] === "link" && c[4] === "add").length, 1);
     // A completed summarize files nothing again.
     await behavior.methods.summarize.execute(summary, fixture.context);
     equal(JSON.parse(await Deno.readTextFile(store)).length, 1);
+    // Outcome rollback retains the saved ID; purge it and lose the replacement add reply.
+    fixture.resources.set("state", { ...linked, outcomeRollback: true });
+    await Deno.writeTextFile(store, "[]");
+    await Deno.writeTextFile(join(repo, "purged"), "");
+    await Deno.writeTextFile(join(repo, "lose-reply"), "");
+    await rejects(summarize, "Agenda exited 1");
+    equal((await loadState(fixture.context)).reviewFollowUps![0].agendaItem, {
+      marker: filed.marker,
+      status: "creating",
+    });
+    await summarize();
+    const recovered = await loadState(fixture.context);
+    equal(recovered.phase, "done");
+    equal(recovered.reviewFollowUps![0].agendaItem?.itemId, 201);
+    const replacements = JSON.parse(await Deno.readTextFile(store));
+    equal(replacements.length, 1);
+    equal(replacements[0].links, [{
+      kind: "related",
+      source: 85,
+      target: 201,
+    }]);
   } finally {
     if (previousPath === undefined) Deno.env.delete("PATH");
     else Deno.env.set("PATH", previousPath);
@@ -537,9 +630,11 @@ else:
   }
 });
 
-Deno.test("existing lifecycle start resumes without writing or consulting Agenda", async () => {
+Deno.test("existing lifecycle start resumes without replacing lifecycle state", async () => {
   const repo = await tempRepo();
+  const previousPath = Deno.env.get("PATH");
   try {
+    Deno.env.set("PATH", `${await stubAgenda(repo)}:${previousPath ?? ""}`);
     const state = createState(issue);
     const fixture = fakeContext(repo, state);
     const result = await behavior.methods.start.execute({
@@ -558,6 +653,8 @@ Deno.test("existing lifecycle start resumes without writing or consulting Agenda
     );
     equal(fixture.writes, []);
   } finally {
+    if (previousPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", previousPath);
     await Deno.remove(repo, { recursive: true });
   }
 });
@@ -582,7 +679,10 @@ else:
 `,
     );
     await Deno.chmod(join(bin, "yinz"), 0o755);
-    Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
+    Deno.env.set(
+      "PATH",
+      `${bin}:${await stubAgenda(repo)}:${previousPath ?? ""}`,
+    );
     const busy =
       "Controller has background work, a draft or unverified input; inspect before closeout";
     await Deno.writeTextFile(
@@ -646,6 +746,84 @@ else:
   }
 });
 
+Deno.test("Agenda projection stops a stalled subprocess on deadline or cancellation and releases the issue lock", async () => {
+  const repo = await Deno.realPath(await tempRepo());
+  const previousPath = Deno.env.get("PATH");
+  const bin = join(repo, "vault-bin");
+  try {
+    const agenda = join(bin, "agenda");
+    Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
+    for (const cancel of [false, true]) {
+      const pidFile = join(repo, `pid-${cancel}`);
+      await Deno.writeTextFile(
+        agenda,
+        `#!/usr/bin/env python3
+import os, pathlib, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pid_file = pathlib.Path(${JSON.stringify(pidFile)})
+temp = pid_file.with_suffix(".tmp")
+leader = os.getpid()
+if os.fork():
+    if ${cancel ? "True" : "False"}:
+        os._exit(0)
+    os.wait()
+    os._exit(0)
+temp.write_text(f"{leader} {os.getpid()}")
+temp.rename(pid_file)
+time.sleep(8)
+pid_file.write_text("exited naturally")
+`,
+      );
+      await Deno.chmod(agenda, 0o755);
+      const fixture = fakeContext(repo, createState(issue));
+      const logs: string[] = [];
+      fixture.context.logger.info = (_message, values) =>
+        logs.push(String(values.error));
+      using watcher = Deno.watchFs(repo);
+      const projected = withIssue(
+        fixture.context,
+        () => Promise.resolve("committed"),
+      );
+      if (cancel) {
+        const cancelOnSpawn = async () => {
+          for await (const event of watcher) {
+            if (event.paths.includes(pidFile)) {
+              fixture.controller.abort(new Error("operator cancelled"));
+              return;
+            }
+          }
+        };
+        await Promise.race([cancelOnSpawn(), projected]);
+      }
+      equal(await projected, "committed");
+      assert(
+        logs.some((log) =>
+          log.includes(cancel ? "operator cancelled" : "TimeoutError")
+        ),
+        logs.join("\n"),
+      );
+      for (const pid of (await Deno.readTextFile(pidFile)).split(" ")) {
+        assert(/^\d+$/.test(pid), pid);
+        // A killed orphan may be a zombie until the system reaps it.
+        const ps = await new Deno.Command("ps", {
+          args: ["-o", "stat=", "-p", pid],
+          stdout: "piped",
+        }).output();
+        const status = new TextDecoder().decode(ps.stdout).trim();
+        assert(
+          !status || status.startsWith("Z"),
+          `Agenda process ${pid} survived: ${status}`,
+        );
+      }
+      await withIssue(fakeContext(repo).context, () => Promise.resolve());
+    }
+  } finally {
+    if (previousPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", previousPath);
+    await Deno.remove(repo, { recursive: true });
+  }
+});
+
 Deno.test("issue ownership rejects a second behavior before invoking its operation", async () => {
   const repo = await tempRepo();
   try {
@@ -691,28 +869,7 @@ Deno.test("lifecycle origin and implementation adoption canonicalize aliases and
   try {
     const bin = join(repo, "bin");
     await Deno.mkdir(bin);
-    const agenda = join(bin, "agenda");
-    const envelope = {
-      schema_version: 1,
-      item: {
-        id: issue.itemId,
-        kind: "task",
-        text: issue.text,
-        note: issue.note,
-        status: "pending",
-        completed: false,
-        blocked: false,
-        discarded_at: null,
-        assignments: [],
-      },
-    };
-    await Deno.writeTextFile(
-      agenda,
-      `#!/bin/sh\ncat <<'AGENDA_JSON'\n${
-        JSON.stringify(envelope)
-      }\nAGENDA_JSON\n`,
-    );
-    await Deno.chmod(agenda, 0o755);
+    await stubAgenda(repo, false, bin);
     Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
     const parent = join(repo, "worktrees");
     const alias = join(repo, "alias");
@@ -922,8 +1079,11 @@ Deno.test("lifecycle origin and implementation adoption canonicalize aliases and
   }
 });
 
-async function stubAgenda(repo: string, completed = false): Promise<string> {
-  const bin = join(repo, "agenda-bin");
+async function stubAgenda(
+  repo: string,
+  completed = false,
+  bin = join(repo, "agenda-bin"),
+): Promise<string> {
   await Deno.mkdir(bin, { recursive: true });
   const envelope = {
     schema_version: 1,
@@ -939,11 +1099,29 @@ async function stubAgenda(repo: string, completed = false): Promise<string> {
       assignments: [],
     },
   };
+  const store = join(bin, "item.json");
+  await Deno.writeTextFile(store, JSON.stringify(envelope));
   await Deno.writeTextFile(
     join(bin, "agenda"),
-    `#!/bin/sh\ncat <<'AGENDA_JSON'\n${
-      JSON.stringify(envelope)
-    }\nAGENDA_JSON\n`,
+    `#!/usr/bin/env python3
+import json, pathlib, sys
+store = pathlib.Path(${JSON.stringify(store)})
+record = json.loads(store.read_text())
+args = sys.argv[1:]
+assert args[:4] == ["--workspace", "default", "--json", "item"]
+if args[4:] == ["show", "85"]:
+    print(json.dumps(record))
+else:
+    assert args[4] == "status" and args[5] in ("in-progress", "waiting") and args[6:] == ["85"]
+    assert record["item"]["status"] != args[5], "redundant status write"
+    fail = store.with_name("fail-status-once")
+    if fail.exists():
+        fail.unlink()
+        sys.exit(1)
+    record["item"]["status"] = args[5]
+    store.write_text(json.dumps(record))
+    print(json.dumps({"items": [record["item"]]}))
+`,
   );
   await Deno.chmod(join(bin, "agenda"), 0o755);
   return bin;
@@ -963,7 +1141,8 @@ Deno.test("start with newWorktree records the created canonical worktree; repeat
   const repo = await tempRepo();
   const previousPath = Deno.env.get("PATH");
   try {
-    Deno.env.set("PATH", `${await stubAgenda(repo)}:${previousPath ?? ""}`);
+    const bin = await stubAgenda(repo);
+    Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
     const fixture = fakeContext(repo);
     const logged: string[] = [];
     fixture.context.logger = {
@@ -995,6 +1174,17 @@ Deno.test("start with newWorktree records the created canonical worktree; repeat
       equal(await loadState(fixture.context), started);
       equal(fixture.writes.length, writes);
     }
+    // Repeated start leaves a failed assignment for the operator to resolve.
+    fixture.resources.set("agent-task", {
+      status: "running",
+      lastError: "Launch rejected",
+    });
+    await behavior.methods.start.execute({}, fixture.context);
+    equal(
+      JSON.parse(await Deno.readTextFile(join(bin, "item.json"))).item.status,
+      "waiting",
+    );
+    fixture.resources.delete("agent-task");
     // A start that lost its state adopts the existing worktree without creating it.
     fixture.resources.set("state", null);
     logged.length = 0;
@@ -1005,6 +1195,46 @@ Deno.test("start with newWorktree records the created canonical worktree; repeat
     equal((await loadState(fixture.context)).workerWorktree, canonical);
     assert(!logged.includes("Created {worktree} on {branch} from local main"));
     equal(JSON.parse(await Deno.readTextFile(owners)).owners, confirmed);
+  } finally {
+    if (previousPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", previousPath);
+    await Deno.remove(repo, { recursive: true });
+  }
+});
+
+Deno.test("direct worker preparation marks a newly blocked claimed issue waiting", async () => {
+  const repo = await tempRepo();
+  const previousPath = Deno.env.get("PATH");
+  try {
+    const bin = await stubAgenda(repo);
+    Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
+    const fixture = fakeContext(repo);
+    await behavior.methods.start.execute(
+      { newWorktree: true },
+      fixture.context,
+    );
+    const store = join(bin, "item.json");
+    const record = JSON.parse(await Deno.readTextFile(store));
+    equal(record.item.status, "in-progress");
+    record.item.blocked = true;
+    await Deno.writeTextFile(store, JSON.stringify(record));
+    await rejects(() =>
+      behavior.methods.run_agent.execute({
+        role: "triage",
+        session: "development",
+        control: { session: "development", paneId: "terminal_1" },
+        kind: "claude",
+        startupTimeoutSeconds: 120,
+        timeoutSeconds: 600,
+      }, {
+        ...fixture.context,
+        runModel() {
+          throw new Error("unexpected worker launch");
+        },
+        dataRepository: { getContent: () => Promise.resolve(null) },
+      }), "blocked by unfinished prerequisites");
+    equal(JSON.parse(await Deno.readTextFile(store)).item.status, "waiting");
+    assert(!fixture.resources.has("agent-task"));
   } finally {
     if (previousPath === undefined) Deno.env.delete("PATH");
     else Deno.env.set("PATH", previousPath);
@@ -1062,28 +1292,7 @@ Deno.test("implement with no arguments adopts the recorded worker worktree and i
   try {
     const bin = join(repo, "bin");
     await Deno.mkdir(bin);
-    const agenda = join(bin, "agenda");
-    const envelope = {
-      schema_version: 1,
-      item: {
-        id: issue.itemId,
-        kind: "task",
-        text: issue.text,
-        note: issue.note,
-        status: "pending",
-        completed: false,
-        blocked: false,
-        discarded_at: null,
-        assignments: [],
-      },
-    };
-    await Deno.writeTextFile(
-      agenda,
-      `#!/bin/sh\ncat <<'AGENDA_JSON'\n${
-        JSON.stringify(envelope)
-      }\nAGENDA_JSON\n`,
-    );
-    await Deno.chmod(agenda, 0o755);
+    await stubAgenda(repo, false, bin);
     Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
     const worktree = join(repo, "worktrees", "issue-85");
     await git(repo, "worktree", "add", "-b", "issue-85", worktree);
@@ -1163,28 +1372,7 @@ Deno.test("verify runs approved checks at the reviewed commit and refuses a move
   try {
     const bin = join(repo, "bin");
     await Deno.mkdir(bin);
-    const agenda = join(bin, "agenda");
-    const envelope = {
-      schema_version: 1,
-      item: {
-        id: issue.itemId,
-        kind: "task",
-        text: issue.text,
-        note: issue.note,
-        status: "pending",
-        completed: false,
-        blocked: false,
-        discarded_at: null,
-        assignments: [],
-      },
-    };
-    await Deno.writeTextFile(
-      agenda,
-      `#!/bin/sh\ncat <<'AGENDA_JSON'\n${
-        JSON.stringify(envelope)
-      }\nAGENDA_JSON\n`,
-    );
-    await Deno.chmod(agenda, 0o755);
+    await stubAgenda(repo, false, bin);
     Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
     let state = transition(
       createState({ ...issue, digest: await digestIssue(issue) }),
@@ -1336,28 +1524,7 @@ Deno.test("decision methods bind to the current handoff and derive recorded valu
   try {
     const bin = join(repo, "bin");
     await Deno.mkdir(bin);
-    const agenda = join(bin, "agenda");
-    const envelope = {
-      schema_version: 1,
-      item: {
-        id: issue.itemId,
-        kind: "task",
-        text: issue.text,
-        note: issue.note,
-        status: "pending",
-        completed: false,
-        blocked: false,
-        discarded_at: null,
-        assignments: [],
-      },
-    };
-    await Deno.writeTextFile(
-      agenda,
-      `#!/bin/sh\ncat <<'AGENDA_JSON'\n${
-        JSON.stringify(envelope)
-      }\nAGENDA_JSON\n`,
-    );
-    await Deno.chmod(agenda, 0o755);
+    await stubAgenda(repo, false, bin);
     Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
     let state = transition(
       createState({ ...issue, digest: await digestIssue(issue) }),
@@ -1403,6 +1570,45 @@ Deno.test("decision methods bind to the current handoff and derive recorded valu
     };
     const approval = "a6da10b0-c980-4b82-b920-640238095f1a";
     await publish("approve_plan", approval);
+    // Lose the optional post-approval read after the original handoff was consumed.
+    for (const name of ["state", "handoff"]) {
+      for (const malformed of [false, true]) {
+        const interrupted = fakeContext(repo, state);
+        interrupted.resources.set("handoff", fixture.resources.get("handoff"));
+        const read = interrupted.context.readResource;
+        interrupted.context.readResource = (key) => {
+          if (
+            key === name &&
+            (interrupted.resources.get("state") as LifecycleState).phase ===
+              "approved"
+          ) {
+            return malformed
+              ? Promise.resolve({})
+              : Promise.reject(new Error("lost read"));
+          }
+          return read(key);
+        };
+        const logs: string[] = [];
+        interrupted.context.logger.info = (message) => logs.push(message);
+        const saved = await behavior.methods.approve.execute(
+          { handoffId: approval, request: "Approve plan version 1" },
+          interrupted.context,
+        );
+        assert(saved.dataHandles.some((handle) => handle.name === "state"));
+        equal(
+          HandoffSchema.parse(interrupted.resources.get("handoff")).status,
+          "invalidated",
+        );
+        assert(
+          logs.some((log) => log.includes("next lifecycle action will retry")),
+        );
+      }
+    }
+    const status = async () =>
+      JSON.parse(await Deno.readTextFile(join(bin, "item.json"))).item.status;
+    await behavior.methods.start.execute({}, fixture.context);
+    equal(await status(), "waiting");
+    await Deno.writeTextFile(join(bin, "fail-status-once"), "");
     const before = await loadState(fixture.context);
     await rejects(
       () =>
@@ -1421,6 +1627,13 @@ Deno.test("decision methods bind to the current handoff and derive recorded valu
       planVersion: 1,
       request: "Approve plan version 1",
     });
+    // Approval is durable even when Agenda is unavailable. Resume reconciles
+    // the saved state without submitting or recording another approval.
+    equal(await status(), "waiting");
+    const writes = fixture.writes.length;
+    await behavior.methods.start.execute({}, fixture.context);
+    equal(await status(), "in-progress");
+    equal(fixture.writes.length, writes);
     const worktree = join(repo, "worktrees", "issue-85");
     await behavior.methods.implement.execute(
       { worktree, branch: "issue-85" },
@@ -1638,26 +1851,7 @@ Deno.test("a failed merge gate is recorded with its log, survives repair and app
     const bin = join(repo, "bin");
     await Deno.mkdir(bin);
     await Deno.mkdir(join(repo, "cargo-home"));
-    const envelope = {
-      schema_version: 1,
-      item: {
-        id: issue.itemId,
-        kind: "task",
-        text: issue.text,
-        note: issue.note,
-        status: "pending",
-        completed: false,
-        blocked: false,
-        discarded_at: null,
-        assignments: [],
-      },
-    };
-    await Deno.writeTextFile(
-      join(bin, "agenda"),
-      `#!/bin/sh\ncat <<'AGENDA_JSON'\n${
-        JSON.stringify(envelope)
-      }\nAGENDA_JSON\n`,
-    );
+    await stubAgenda(repo, false, bin);
     // The first gate fails one test; later gates pass.
     const counter = join(repo, "cargo-home", "calls");
     await Deno.writeTextFile(
@@ -1678,7 +1872,6 @@ print(">> ci phase test: passed")
 print("\\n>> All checks passed")
 `,
     );
-    await Deno.chmod(join(bin, "agenda"), 0o755);
     await Deno.chmod(join(bin, "cargo"), 0o755);
     Deno.env.set("PATH", `${bin}:${saved.PATH ?? ""}`);
     Deno.env.set("CARGO_HOME", join(repo, "cargo-home"));
@@ -2047,6 +2240,7 @@ Deno.test("review pair rejects direct verification before any subprocess", async
     await rejects(
       () =>
         runVerification(fixture.context, test, {
+          reportAgendaStatus: () => Promise.resolve(),
           gitOperation: () => {
             subprocesses++;
             return Promise.resolve({});
@@ -2068,7 +2262,10 @@ Deno.test("review pair rejects direct verification before any subprocess", async
 
 Deno.test("review pair guards unlanded legacy attempts but reconciles a landed merge receipt", async () => {
   const repo = await tempRepo();
+  const previousPath = Deno.env.get("PATH");
   try {
+    const bin = join(repo, "agenda-bin");
+    Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
     const head = "a".repeat(40);
     const state: LifecycleState = {
       ...createState(issue),
@@ -2101,7 +2298,21 @@ Deno.test("review pair guards unlanded legacy attempts but reconciles a landed m
     };
     const log = join(repo, "operations.jsonl");
     const helper = join(repo, "scripts", "issue_lifecycle", "git_ops.py");
-    for (const status of ["missing", "verified", "failed", "merged"]) {
+    for (
+      const status of [
+        "missing",
+        "verified",
+        "failed",
+        "unreadable",
+        "malformed",
+        "merged",
+      ]
+    ) {
+      await stubAgenda(repo, false, bin);
+      const store = join(bin, "item.json");
+      const record = JSON.parse(await Deno.readTextFile(store));
+      record.item.status = "in-progress";
+      await Deno.writeTextFile(store, JSON.stringify(record));
       const raw = {
         status,
         attemptId: state.attempt!.id,
@@ -2132,7 +2343,10 @@ if request["action"] == "inspect":
         },"branch":"fixture","head":"${head}","main":"${head}","clean":True}))
  sys.exit(0)
 assert request["action"] == "receipt", request
-print(${JSON.stringify(JSON.stringify(raw))})\n`,
+if ${JSON.stringify(status)} == "unreadable":
+ print(json.dumps({"error":"cannot read receipt"}))
+ sys.exit(1)
+print(${JSON.stringify(JSON.stringify(status === "malformed" ? {} : raw))})\n`,
       );
       const fixture = fakeContext(repo, state);
       if (status === "merged") {
@@ -2149,7 +2363,16 @@ print(${JSON.stringify(JSON.stringify(raw))})\n`,
               { skipCiRequest: "" },
               fixture.context,
             ),
-          "Current UX review",
+          status === "unreadable"
+            ? "cannot read receipt"
+            : status === "malformed"
+            ? "status"
+            : "Current UX review",
+        );
+        equal((await loadState(fixture.context)).attempt, state.attempt);
+        equal(
+          JSON.parse(await Deno.readTextFile(store)).item.status,
+          "waiting",
         );
       }
       equal(
@@ -2158,6 +2381,8 @@ print(${JSON.stringify(JSON.stringify(raw))})\n`,
       );
     }
   } finally {
+    if (previousPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", previousPath);
     await Deno.remove(repo, { recursive: true });
   }
 });
@@ -2168,28 +2393,7 @@ Deno.test("controller plan methods reject policy-violating checks before recordi
   try {
     const bin = join(repo, "bin");
     await Deno.mkdir(bin);
-    const agenda = join(bin, "agenda");
-    const envelope = {
-      schema_version: 1,
-      item: {
-        id: issue.itemId,
-        kind: "task",
-        text: issue.text,
-        note: issue.note,
-        status: "pending",
-        completed: false,
-        blocked: false,
-        discarded_at: null,
-        assignments: [],
-      },
-    };
-    await Deno.writeTextFile(
-      agenda,
-      `#!/bin/sh\ncat <<'AGENDA_JSON'\n${
-        JSON.stringify(envelope)
-      }\nAGENDA_JSON\n`,
-    );
-    await Deno.chmod(agenda, 0o755);
+    await stubAgenda(repo, false, bin);
     Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
     const commit = "a".repeat(40);
     const plan = (command: string[]) => ({

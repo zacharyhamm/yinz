@@ -25,6 +25,7 @@ import {
   reviewFingerprint,
   reviewScope,
   rollbackState,
+  setAgendaWorkStatus,
   transition,
   validatePlanReview,
   verificationFailureItems,
@@ -1339,6 +1340,76 @@ Deno.test("Agenda reads reject missing fields and ineligible issue records", asy
         })),
     "cancelled",
   );
+});
+
+Deno.test("blocked Agenda diagnostics share one deadline for prerequisites and children", async () => {
+  for (const stall of ["prerequisites:85", "children:85"]) {
+    const lookups: string[] = [];
+    const signals: (AbortSignal | undefined)[] = [];
+    await rejectsAsync(
+      () =>
+        readAgenda("default", 85, false, (args, signal) => {
+          if (args[4] === "show") {
+            return Promise.resolve({
+              item: { ...agendaItem(), blocked: true },
+            });
+          }
+          const relation = args.at(-1)!;
+          lookups.push(relation);
+          signals.push(signal);
+          if (relation !== stall) {
+            return Promise.resolve({ items: [agendaItem()] });
+          }
+          if (!signal) throw new Error("missing deadline");
+          return new Promise((_resolve, reject) =>
+            signal.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
+            })
+          );
+        }),
+      stall === "children:85"
+        ? "prerequisites: #85"
+        : "blocked by unfinished prerequisites",
+    );
+    equal(
+      lookups,
+      stall === "children:85" ? ["prerequisites:85", stall] : [stall],
+    );
+    assert(
+      signals[0]?.aborted && signals.every((signal) => signal === signals[0]),
+    );
+  }
+});
+
+Deno.test("Agenda status sync preserves terminal, trashed and matching tasks and checks the receipt", async () => {
+  for (
+    const patch of [
+      { status: "done", completed: true },
+      { status: "cancelled" },
+      { discarded_at: 1 },
+      { kind: "note", status: null },
+      { status: "waiting" },
+    ]
+  ) {
+    await setAgendaWorkStatus("default", 85, "waiting", (args) => {
+      equal(args.slice(3), ["item", "show", "85"]);
+      return Promise.resolve({ item: { ...agendaItem(), ...patch } });
+    });
+  }
+  for (
+    const patch of [{ id: 3 }, { status: "in-progress" }, { completed: true }]
+  ) {
+    await rejectsAsync(
+      () =>
+        setAgendaWorkStatus("default", 85, "waiting", (args) =>
+          Promise.resolve(
+            args[4] === "show"
+              ? { item: agendaItem() }
+              : { items: [{ ...agendaItem(), status: "waiting", ...patch }] },
+          )),
+      "did not confirm",
+    );
+  }
 });
 
 Deno.test("Agenda completion requires a single matching done confirmation and no successor", async () => {

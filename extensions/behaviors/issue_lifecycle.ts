@@ -54,6 +54,7 @@ import {
   mergeLogName,
   normalizeFailure,
   normalizeReceipt,
+  reportAgendaStatus,
   saveState,
   uniqueHandles,
   withIssue,
@@ -486,6 +487,7 @@ export const behavior = {
           }
           await reviewedHead(context, state, state.codeReview.commit);
           return runVerification(context, state, {
+            reportAgendaStatus,
             gitOperation,
             id: () => crypto.randomUUID(),
             now: () => new Date().toISOString(),
@@ -582,69 +584,19 @@ export const behavior = {
             });
             // Persist intent before invoking Git: recovery never guesses an attempt.
             await saveState(context, "begin_merge", state);
-          } else if (
-            args.skipCiRequest &&
-            args.skipCiRequest !== state.attempt.skipCiRequest
-          ) {
-            throw new Error(
-              "Cannot change the CI exception on an existing attempt; repair and authorize a new attempt",
-            );
           }
-          // A landed receipt remains a historical fact, even without new review fields.
-          const existing = await gitOperation(context, {
-            action: "receipt",
-            attemptId: state.attempt!.id,
-          });
-          if (
-            z.object({ status: z.string() }).parse(existing).status === "merged"
-          ) {
-            return saveState(
-              context,
-              "reconcile_merge",
-              transition(state, "merged", {
-                receipt: normalizeReceipt(existing, state),
-              }),
-            );
-          }
-          requireCurrentReviews(state, state.attempt!.originalHead);
-          requireReviewAcceptance(state);
           const attempt = state.attempt!;
-          const implementation = state.implementation!;
           try {
-            const raw = await gitOperation(context, {
-              action: "integrate",
-              worktree: implementation.worktree,
-              expectedBranch: implementation.branch,
-              expectedHead: attempt.originalHead,
-              attemptId: attempt.id,
-              issueKey: `${state.issue.workspace}/${state.issue.itemId}`,
-              issueDigest: state.issue.digest,
-              agendaWorkspace: state.issue.workspace,
-              agendaItemId: state.issue.itemId,
-              ...(attempt.skipCiRequest
-                ? { skipCiRequest: attempt.skipCiRequest }
-                : {}),
-            }, mergeLogName(attempt.id));
-            const receipt = normalizeReceipt(raw, state);
-            return await saveState(
-              context,
-              "merged",
-              transition(state, "merged", { receipt }),
-            );
+            if (
+              args.skipCiRequest && args.skipCiRequest !== attempt.skipCiRequest
+            ) {
+              throw new Error(
+                "Cannot change the CI exception on an existing attempt; repair and authorize a new attempt",
+              );
+            }
+            return await reconcileOrIntegrate(context, state, attempt);
           } catch (error) {
-            // Keep intent and failure evidence. repair checks the durable Git receipt
-            // before clearing them, including a merge interrupted before Swamp saved it.
-            const message = error instanceof Error
-              ? error.message
-              : String(error);
-            const failure = await failedReceipt(context, state, attempt.id);
-            await saveState(
-              context,
-              "merge_failed",
-              failure
-                ? recordMergeFailure(state, failure)
-                : { ...state, lastFailure: message },
-            );
+            await reportAgendaStatus(context, "waiting");
             throw error;
           }
         }),
@@ -689,6 +641,68 @@ export const behavior = {
     },
   },
 };
+
+async function reconcileOrIntegrate(
+  context: Context,
+  state: LifecycleState,
+  attempt: NonNullable<LifecycleState["attempt"]>,
+) {
+  // A landed receipt remains a historical fact, even without new review fields.
+  const existing = await gitOperation(context, {
+    action: "receipt",
+    attemptId: attempt.id,
+  });
+  if (
+    z.object({ status: z.string() }).parse(existing).status === "merged"
+  ) {
+    return saveState(
+      context,
+      "reconcile_merge",
+      transition(state, "merged", {
+        receipt: normalizeReceipt(existing, state),
+      }),
+    );
+  }
+  requireCurrentReviews(state, attempt.originalHead);
+  requireReviewAcceptance(state);
+  const implementation = state.implementation!;
+  await reportAgendaStatus(context, "in-progress");
+  try {
+    const raw = await gitOperation(context, {
+      action: "integrate",
+      worktree: implementation.worktree,
+      expectedBranch: implementation.branch,
+      expectedHead: attempt.originalHead,
+      attemptId: attempt.id,
+      issueKey: `${state.issue.workspace}/${state.issue.itemId}`,
+      issueDigest: state.issue.digest,
+      agendaWorkspace: state.issue.workspace,
+      agendaItemId: state.issue.itemId,
+      ...(attempt.skipCiRequest
+        ? { skipCiRequest: attempt.skipCiRequest }
+        : {}),
+    }, mergeLogName(attempt.id));
+    const receipt = normalizeReceipt(raw, state);
+    return await saveState(
+      context,
+      "merged",
+      transition(state, "merged", { receipt }),
+    );
+  } catch (error) {
+    // Keep intent and failure evidence. repair checks the durable Git receipt
+    // before clearing them, including a merge interrupted before Swamp saved it.
+    const message = error instanceof Error ? error.message : String(error);
+    const failure = await failedReceipt(context, state, attempt.id);
+    await saveState(
+      context,
+      "merge_failed",
+      failure
+        ? recordMergeFailure(state, failure)
+        : { ...state, lastFailure: message },
+    );
+    throw error;
+  }
+}
 
 /**
  * The active attempt's failed Git receipt, or undefined when Git recorded no

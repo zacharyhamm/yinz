@@ -2580,18 +2580,57 @@ export async function digestIssue(
   ).join("");
 }
 
-export type AgendaCommand = (args: string[]) => Promise<unknown>;
+export type AgendaCommand = (
+  args: string[],
+  signal?: AbortSignal,
+) => Promise<unknown>;
 
-export async function agendaCommand(args: string[]): Promise<unknown> {
-  const result = await new Deno.Command("agenda", {
+class AgendaCommandError extends Error {
+  constructor(code: number, readonly stderr: string) {
+    super(`Agenda exited ${code}: ${stderr}`);
+  }
+
+  missingItem(id: number): boolean {
+    try {
+      const { error } = JSON.parse(this.stderr);
+      return error.code === "operation_failed" &&
+        error.message === `Item ${id} does not exist`;
+    } catch {
+      return false;
+    }
+  }
+}
+
+export async function agendaCommand(
+  args: string[],
+  signal?: AbortSignal,
+): Promise<unknown> {
+  signal?.throwIfAborted();
+  const child = new Deno.Command("agenda", {
     args,
+    // A wrapper may exit while its descendants still hold the output pipes.
+    detached: signal !== undefined,
+    stdin: "null",
     stdout: "piped",
     stderr: "piped",
-  }).output();
+  }).spawn();
+  const stop = () => {
+    try {
+      Deno.kill(-child.pid, "SIGKILL");
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+  };
+  signal?.addEventListener("abort", stop, { once: true });
+  const result = await child.output().finally(() =>
+    signal?.removeEventListener("abort", stop)
+  );
+  signal?.throwIfAborted();
   const decode = new TextDecoder();
   if (!result.success) {
-    throw new Error(
-      `Agenda exited ${result.code}: ${decode.decode(result.stderr).trim()}`,
+    throw new AgendaCommandError(
+      result.code,
+      decode.decode(result.stderr).trim(),
     );
   }
   try {
@@ -2661,9 +2700,6 @@ function validateAgendaItem(
   if (item.completed && !allowCompleted) {
     throw new Error("Agenda issue is already completed");
   }
-  if (item.blocked) {
-    throw new Error("Agenda issue has unfinished prerequisites");
-  }
   for (const { value } of item.assignments) {
     if (value === "standard") continue;
     if (Object.hasOwn(value, "date")) {
@@ -2679,14 +2715,116 @@ function validateAgendaItem(
   }
 }
 
+export type AgendaWorkStatus = "in-progress" | "waiting";
+
+/** Update an open task and verify Agenda's single-item mutation receipt. */
+export async function setAgendaWorkStatus(
+  workspace: string,
+  itemId: number,
+  status: AgendaWorkStatus,
+  command: AgendaCommand = agendaCommand,
+) {
+  const item = await agendaRecord(workspace, itemId, command);
+  if (
+    item.kind !== "task" || item.discarded_at !== null || item.completed ||
+    item.status === "cancelled" || item.status === status
+  ) return;
+  // A claimed issue may acquire a dependency while work is in progress.
+  // Its blocked flag is independent of the controller's work status.
+  validateAgendaItem(item, false);
+  const receipt = z.object({ items: z.tuple([AgendaItemSchema]) }).parse(
+    await command([
+      "--workspace",
+      workspace,
+      "--json",
+      "item",
+      "status",
+      status,
+      String(itemId),
+    ]),
+  );
+  const [updated] = receipt.items;
+  if (
+    updated.id !== itemId || updated.status !== status || updated.completed ||
+    updated.kind !== "task" || updated.discarded_at !== null
+  ) {
+    throw new Error("Agenda did not confirm the requested task status");
+  }
+}
+
+async function blockingRelationships(
+  workspace: string,
+  itemId: number,
+  command: AgendaCommand,
+) {
+  const deadline = AbortSignal.timeout(2000);
+  const groups: string[] = [];
+  for (const relation of ["prerequisites", "children"]) {
+    if (deadline.aborted) break;
+    try {
+      const { items } = z.object({ items: z.array(AgendaItemSchema) }).parse(
+        await command([
+          "--workspace",
+          workspace,
+          "--json",
+          "item",
+          "list",
+          "--kind",
+          "task",
+          "--related",
+          `${relation}:${itemId}`,
+        ], deadline),
+      );
+      const blockers = items.filter((item) =>
+        !item.completed && item.discarded_at === null &&
+        (relation === "prerequisites" || item.status !== "cancelled")
+      );
+      if (blockers.length) {
+        groups.push(
+          `${relation}: ${
+            blockers.map((item) => `#${item.id} ${item.text} (${item.status})`)
+              .join(", ")
+          }`,
+        );
+      }
+    } catch {
+      // Relationship details are advisory. The original blocked flag is authoritative.
+    }
+  }
+  return groups.join("; ");
+}
+
+async function eligibleAgendaRecord(
+  workspace: string,
+  itemId: number,
+  allowCompleted: boolean,
+  command: AgendaCommand,
+) {
+  const item = await agendaRecord(workspace, itemId, command);
+  validateAgendaItem(item, allowCompleted);
+  if (item.blocked) {
+    const details = await blockingRelationships(workspace, itemId, command);
+    throw new Error(
+      details
+        ? `Agenda issue is blocked by ${details}`
+        : "Agenda issue is blocked by unfinished prerequisites or open child tasks",
+    );
+  }
+  return item;
+}
+
 export async function readAgenda(
   workspace: string,
   itemId: number,
   allowCompleted = false,
   command: AgendaCommand = agendaCommand,
 ): Promise<Issue> {
-  const item = await agendaRecord(workspace, itemId, command);
-  validateAgendaItem(item, allowCompleted);
+  const item = await eligibleAgendaRecord(
+    workspace,
+    itemId,
+    allowCompleted,
+    command,
+  );
   const issue = { workspace, itemId, text: item.text, note: item.note };
   return IssueSchema.parse({ ...issue, digest: await digestIssue(issue) });
 }
@@ -2696,8 +2834,12 @@ export async function requireCompletedAgenda(
   issue: Issue,
   command: AgendaCommand = agendaCommand,
 ) {
-  const item = await agendaRecord(issue.workspace, issue.itemId, command);
-  validateAgendaItem(item, true);
+  const item = await eligibleAgendaRecord(
+    issue.workspace,
+    issue.itemId,
+    true,
+    command,
+  );
   if (
     !item.completed ||
     await digestIssue({ ...issue, text: item.text, note: item.note }) !==
@@ -2714,8 +2856,12 @@ export async function reopenAgenda(
   issue: Issue,
   command: AgendaCommand = agendaCommand,
 ): Promise<void> {
-  const item = await agendaRecord(issue.workspace, issue.itemId, command);
-  validateAgendaItem(item, true);
+  const item = await eligibleAgendaRecord(
+    issue.workspace,
+    issue.itemId,
+    true,
+    command,
+  );
   const digest = await digestIssue({
     ...issue,
     text: item.text,
@@ -2836,21 +2982,86 @@ export async function fileFollowUpItem(
   return added.item.id;
 }
 
+/** A deferred finding is related work, independent of issue completion. */
+export async function linkFollowUpItem(
+  issue: Issue,
+  itemId: number,
+  command: AgendaCommand = agendaCommand,
+) {
+  const args = ["--workspace", issue.workspace, "--json", "link"];
+  const related = (raw: unknown) =>
+    z.object({
+      links: z.array(
+        z.object({ source: z.number(), target: z.number(), kind: z.string() }),
+      ),
+    }).parse(raw).links.some((link) =>
+      link.kind === "related" &&
+      ((link.source === issue.itemId && link.target === itemId) ||
+        (link.source === itemId && link.target === issue.itemId))
+    );
+  if (
+    related(
+      await command([
+        ...args,
+        "list",
+        "--item",
+        String(itemId),
+        "--kind",
+        "related",
+      ]),
+    )
+  ) return;
+  if (
+    !related(
+      await command([
+        ...args,
+        "add",
+        String(issue.itemId),
+        String(itemId),
+        "--kind",
+        "related",
+      ]),
+    )
+  ) {
+    throw new Error("Agenda did not confirm the follow-up link");
+  }
+}
+
+/** Only an explicit missing-item response permits replacing a saved follow-up. */
+export async function missingFollowUp(
+  workspace: string,
+  itemId: number,
+): Promise<boolean> {
+  try {
+    await agendaRecord(workspace, itemId, agendaCommand);
+    return false;
+  } catch (error) {
+    if (error instanceof AgendaCommandError && error.missingItem(itemId)) {
+      return true;
+    }
+    throw error;
+  }
+}
+
+export async function checkCompletionIssue(issue: Issue, read = readAgenda) {
+  const expected = IssueSchema.parse(issue);
+  const current = await read(expected.workspace, expected.itemId, true);
+  if (current.digest !== expected.digest) {
+    throw new Error("Agenda description changed before completion");
+  }
+  return expected;
+}
+
 /** Complete only the captured issue; retries preserve its description and verify the result. */
 export async function completeAgenda(
   issue: Issue,
   command: AgendaCommand = agendaCommand,
 ): Promise<Issue> {
-  const expected = IssueSchema.parse(issue);
-  const current = await readAgenda(
-    expected.workspace,
-    expected.itemId,
-    true,
-    command,
+  const expected = await checkCompletionIssue(
+    issue,
+    (workspace, id, allowCompleted) =>
+      readAgenda(workspace, id, allowCompleted, command),
   );
-  if (current.digest !== expected.digest) {
-    throw new Error("Agenda description changed before completion");
-  }
   const completion = z.object({
     items: z.tuple([z.object({
       id: AgendaItemSchema.shape.id,
@@ -2874,12 +3085,12 @@ export async function completeAgenda(
   if (completion.items[0].id !== expected.itemId) {
     throw new Error("Agenda did not confirm issue completion");
   }
-  const after = await agendaRecord(
+  const after = await eligibleAgendaRecord(
     expected.workspace,
     expected.itemId,
+    true,
     command,
   );
-  validateAgendaItem(after, true);
   if (!after.completed) {
     throw new Error("Agenda issue is still pending after completion");
   }

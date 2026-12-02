@@ -1,11 +1,15 @@
 /** Local process and ownership boundary for the Yinz development lifecycle. */
+import { handoffMatchesState } from "./handoff_next.ts";
 import { join } from "node:path";
 import { z } from "npm:zod@4.6.7";
 import {
+  agendaCommand,
+  type AgendaWorkStatus,
   type LifecycleState,
   type MergeFailure,
   MergeFailureSchema,
   ReceiptSchema,
+  setAgendaWorkStatus,
   StateSchema,
 } from "./lifecycle.ts";
 
@@ -395,10 +399,90 @@ export async function withIssue<T>(
       await Deno.writeTextFile(temporary, JSON.stringify(owner));
       await Deno.rename(temporary, `${stem}.json`);
     }
-    return await work();
+    const result = await work();
+    try {
+      await reconcileAgendaStatus(context);
+    } catch (error) {
+      context.logger.info(
+        "Could not derive Agenda status: {error}. The next lifecycle action will retry.",
+        { error: String(error) },
+      );
+    }
+    return result;
   } finally {
     lock.close();
   }
+}
+
+/** Status is a projection. A delivery failure must preserve the controller result. */
+export async function reportAgendaStatus(
+  context: Context,
+  status: AgendaWorkStatus,
+) {
+  try {
+    const signal = AbortSignal.any([context.signal, AbortSignal.timeout(2000)]);
+    await setAgendaWorkStatus(
+      context.globalArgs.workspace,
+      context.globalArgs.itemId,
+      status,
+      (args) => agendaCommand(args, signal),
+    );
+  } catch (error) {
+    context.logger.info(
+      "Could not sync Agenda status to {status}: {error}. The next lifecycle action will retry.",
+      {
+        status,
+        error: String(error),
+      },
+    );
+  }
+}
+
+const TaskProgress = z.object({
+  status: z.string(),
+  cleanup: z.string().optional(),
+  lastError: z.string().optional(),
+});
+
+export function unresolvedAgentTask(task: z.infer<typeof TaskProgress>) {
+  if (task.status === "completed") return task.cleanup === "pending";
+  return task.status !== "discarded" && task.status !== "superseded";
+}
+
+async function unresolvedWorkerFailure(context: Context) {
+  const task = TaskProgress.nullish().parse(
+    await context.readResource("agent-task"),
+  );
+  return task != null && task.lastError !== undefined &&
+    unresolvedAgentTask(task);
+}
+
+/** Called under the issue lock after a successful controller operation. */
+export async function reconcileAgendaStatus(
+  context: Context,
+  report = reportAgendaStatus,
+) {
+  const raw = await context.readResource("state");
+  if (raw == null) return;
+  const state = StateSchema.parse(raw);
+  if (state.phase === "done") return;
+  const handoff = z.object({
+    status: z.string(),
+    decision: z.string(),
+    state: z.unknown().optional(),
+    stateDigest: z.string().optional(),
+  }).nullish().parse(await context.readResource("handoff"));
+  // A fresh integrate handoff can proceed on its saved authorization. An
+  // interrupted attempt needs inspection before the controller can resume.
+  const waiting =
+    handoff?.status === "current" && handoffMatchesState(handoff, state)
+      ? handoff.decision !== "integrate" || !!state.attempt
+      : (state.phase === "merged" && state.outcomeRollback === true) ||
+        (state.phase === "ready" && !!state.attempt) ||
+        (state.phase === "implementing" &&
+          state.verification?.status === "failed") ||
+        await unresolvedWorkerFailure(context);
+  await report(context, waiting ? "waiting" : "in-progress");
 }
 
 export async function loadState(context: Context): Promise<LifecycleState> {

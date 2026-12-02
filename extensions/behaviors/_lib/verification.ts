@@ -13,7 +13,12 @@ import {
   verificationPlan,
   VerificationSchema,
 } from "./lifecycle.ts";
-import { type Context, type gitOperation, saveState } from "./runtime.ts";
+import {
+  type Context,
+  type gitOperation,
+  type reportAgendaStatus,
+  saveState,
+} from "./runtime.ts";
 
 export { checkOutcome, displayCommand } from "./lifecycle.ts";
 
@@ -44,6 +49,7 @@ export async function loadVerificationSettings(
 
 export interface VerificationDependencies {
   gitOperation: typeof gitOperation;
+  reportAgendaStatus: typeof reportAgendaStatus;
   id: () => string;
   now: () => string;
   verificationSettings: (context: Context) => Promise<VerificationSettings>;
@@ -198,6 +204,7 @@ export async function runVerification(
     await dependencies.verificationSettings(context),
   );
   context.signal.throwIfAborted();
+  await dependencies.reportAgendaStatus(context, "in-progress");
   const probe = settings.rebaseProbe
     ? await rebaseProbe(context, dependencies, review.commit)
     : undefined;

@@ -1,3 +1,7 @@
+import {
+  type CompletionDependencies,
+  completionDependencies,
+} from "./issue_completion.ts";
 import { captureCloseoutOrigin, offerCloseout } from "./issue_closeout.ts";
 import { yinzCommand, type YinzRunner } from "./yinz_agent.ts";
 /** Assign pane work and consume acknowledged Swamp evidence independently of chat. */
@@ -16,16 +20,13 @@ import { AgentKindSchema } from "./worker_selection.ts";
 import {
   activeReviewFix,
   codeReviewFingerprint,
-  completeAgenda,
   deferredPlanFindings,
   describeMergeFailure,
-  fileFollowUpItem,
   implementationReviewFingerprint,
   initialPlanning,
   type LifecycleState,
   planningGeneration,
   priorImplementationFindings,
-  readAgenda,
   recordFeedback,
   refreshIssue,
   reopenAgenda,
@@ -63,8 +64,10 @@ import {
   invalidateHandoff,
   loadState,
   normalizeReceipt,
+  reportAgendaStatus,
   saveState,
   submissionPreflight,
+  unresolvedAgentTask,
   withIssue,
 } from "./runtime.ts";
 import {
@@ -340,18 +343,14 @@ export type IssueAgentContext = Context & {
   };
 };
 
-export interface IssueAgentDependencies {
+export interface IssueAgentDependencies extends CompletionDependencies {
   notificationRunner: YinzRunner;
   captureCloseoutOrigin?: typeof captureCloseoutOrigin;
   offerCloseout?: typeof offerCloseout;
   withIssue: typeof withIssue;
-  readAgenda: typeof readAgenda;
   inspect: typeof inspect;
-  gitOperation: typeof gitOperation;
   reopenAgenda: typeof reopenAgenda;
-  /** Post-merge completion: closes the Agenda issue and files follow-ups. */
-  completeAgenda: typeof completeAgenda;
-  fileFollowUpItem: typeof fileFollowUpItem;
+  reportAgendaStatus: typeof reportAgendaStatus;
   realPath: (path: string) => Promise<string>;
   id: () => string;
   now: () => string;
@@ -388,12 +387,10 @@ export const defaultDependencies: IssueAgentDependencies = {
   captureCloseoutOrigin,
   offerCloseout,
   withIssue,
-  readAgenda,
+  reportAgendaStatus,
   inspect,
-  gitOperation,
+  ...completionDependencies,
   reopenAgenda,
-  completeAgenda,
-  fileFollowUpItem,
   realPath: (path) => Deno.realPath(path),
   id: () => crypto.randomUUID(),
   now: () => new Date().toISOString(),
@@ -448,11 +445,7 @@ export async function assertNoPendingAgent(context: Context) {
       );
     }
   }
-  if (
-    task &&
-    ((task.status === "completed" && task.cleanup === "pending") ||
-      !["completed", "discarded", "superseded"].includes(task.status))
-  ) {
+  if (task && unresolvedAgentTask(task)) {
     throw new Error(
       `Pane task ${task.behaviorName} is unresolved; use resume-agent, or an explicitly requested rollback/restart-agent`,
     );
@@ -1541,6 +1534,7 @@ export async function runTask(
   // Recorded operator acceptance never observes or prompts the pane again.
   if (task.acceptance) return applyResult(context, task, dependencies);
   await saveTask(context, task);
+  await dependencies.reportAgendaStatus(context, "in-progress");
   try {
     if (task.submission) {
       await dependencies.submissionPreflight(context);
@@ -1871,9 +1865,37 @@ async function finishDiscard(context: IssueAgentContext, task: Task) {
   };
 }
 
+// Direct actions hand unresolved work back to the operator. Drive owns its retry loop.
+async function directWorker<T>(
+  context: IssueAgentContext,
+  dependencies: IssueAgentDependencies,
+  work: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    await dependencies.reportAgendaStatus(context, "waiting");
+    throw error;
+  }
+}
+
+function runDirectTask(
+  context: IssueAgentContext,
+  task: Task,
+  dependencies: IssueAgentDependencies,
+  recover = false,
+) {
+  return directWorker(
+    context,
+    dependencies,
+    () => runTask(context, task, dependencies, recover),
+  );
+}
+
 export async function resumeTask(
   context: IssueAgentContext,
   dependencies: IssueAgentDependencies,
+  run = runTask,
 ) {
   const task = AgentTaskSchema.parse(await context.readResource("agent-task"));
   if (task.discard) return finishDiscard(context, task);
@@ -1882,7 +1904,7 @@ export async function resumeTask(
   ) {
     return applyResult(context, task, dependencies);
   }
-  return runTask(context, task, dependencies, true);
+  return run(context, task, dependencies, true);
 }
 
 /**
@@ -1902,7 +1924,7 @@ export async function resumeRollback(
       await context.readResource("agent-task"),
     );
     if (task.id === recovery.replacement.id) {
-      return resumeTask(context, dependencies);
+      return resumeTask(context, dependencies, runDirectTask);
     }
   }
   return result;
@@ -1939,7 +1961,7 @@ export function createAgentMethods(
           if (task.evidence) {
             return task.status === "completed"
               ? applyResult(context, task, dependencies)
-              : runTask(context, task, dependencies, true);
+              : runDirectTask(context, task, dependencies, true);
           }
           const current = await loadState(context);
           if (stateDigest(current) !== taskBeforeDigest(task)) {
@@ -1992,7 +2014,7 @@ export function createAgentMethods(
             bytes &&
             SubmissionSchema.parse(JSON.parse(new TextDecoder().decode(bytes)))
                 .status === "accepted"
-          ) return runTask(context, task, dependencies, true);
+          ) return runDirectTask(context, task, dependencies, true);
           if (task.continuation?.request !== args.request) {
             assertContinuationEligible(await childState(context, task));
           }
@@ -2013,19 +2035,22 @@ export function createAgentMethods(
             };
           task = { ...task, continuation };
           await saveTask(context, task);
-          if (task.assignmentFiles) {
-            await dependencies.publishAssignment(
-              await withBefore(context, task),
-              diffs(context, dependencies),
-            );
-          }
-          const outcome = await context.runModel({
-            definition: task.behaviorName,
-            method: "continue",
-            arguments: { id: continuation.id, prompt: continuation.prompt },
+          return directWorker(context, dependencies, async () => {
+            await dependencies.reportAgendaStatus(context, "in-progress");
+            if (task.assignmentFiles) {
+              await dependencies.publishAssignment(
+                await withBefore(context, task),
+                diffs(context, dependencies),
+              );
+            }
+            const outcome = await context.runModel({
+              definition: task.behaviorName,
+              method: "continue",
+              arguments: { id: continuation.id, prompt: continuation.prompt },
+            });
+            if (!outcome.ok) throw new Error(outcome.error.message);
+            return applyResult(context, task, dependencies);
           });
-          if (!outcome.ok) throw new Error(outcome.error.message);
-          return applyResult(context, task, dependencies);
         }),
     },
     rollback: {
@@ -2098,7 +2123,7 @@ export function createAgentMethods(
               args,
             );
           }
-          return resumeTask(context, dependencies);
+          return resumeTask(context, dependencies, runDirectTask);
         }),
     },
     run_agent: {
@@ -2108,15 +2133,17 @@ export function createAgentMethods(
       // Swamp merges behavior globals into method arguments before parsing.
       arguments: Input.strip(),
       execute: (input: z.infer<typeof Input>, context: IssueAgentContext) =>
-        dependencies.withIssue(context, async () => {
+        dependencies.withIssue(context, () => {
           const args = Input.parse(input);
-          const task = await prepareTask(
-            context,
-            args,
-            await assertNoPendingAgent(context),
-            dependencies,
-          );
-          return runTask(context, task, dependencies);
+          return directWorker(context, dependencies, async () => {
+            const task = await prepareTask(
+              context,
+              args,
+              await assertNoPendingAgent(context),
+              dependencies,
+            );
+            return runTask(context, task, dependencies);
+          });
         }),
     },
     resume_agent: {
@@ -2127,7 +2154,7 @@ export function createAgentMethods(
       execute: (_args: Record<string, never>, context: IssueAgentContext) =>
         dependencies.withIssue(context, async () => {
           await assertNoPendingRecovery(context);
-          return resumeTask(context, dependencies);
+          return resumeTask(context, dependencies, runDirectTask);
         }),
     },
     discard_agent: {

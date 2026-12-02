@@ -337,6 +337,9 @@ print(json.dumps(response))
             command.extend(["--input-file", "-"])
         return self.command(command, stdin=json.dumps(inputs) if inputs is not None else None, cwd=cwd)
 
+    def agenda_status(self):
+        return self.agenda("item", "show", str(self.item_id))["item"]["status"]
+
     def state(self):
         document = json.loads(self.lifecycle("status"))
         records = document["results"]
@@ -361,11 +364,13 @@ print(json.dumps(response))
         nested = worktree / "nested"
         nested.mkdir()
         self.lifecycle("start", cwd=nested)
+        self.assertEqual(self.agenda_status(), "in-progress")
         self.lifecycle("start")  # A later caller in control cannot replace the origin.
         self.assertEqual(self.state()["workerWorktree"], str(worktree.resolve()))
         self.env["YINZ_SMOKE_TIMEOUT"] = "1"
         handoff = json.loads(self.lifecycle("drive", {"agent": {"session": "smoke", "kind": "claude"}}))
         self.assertEqual(handoff["decision"], "approve_plan", handoff)
+        self.assertEqual(self.agenda_status(), "waiting")
         self.assertEqual(handoff["planVersion"], 1)
         self.assertEqual(self.handoff_state(handoff)["planReview"], {"planVersion": 1, "findings": []})
         for label in ("Proposed behavior", "Implementation steps", "Tests:", "Assumptions:", "Plan review findings", "controlling agent must collect and present"):
@@ -382,8 +387,10 @@ print(json.dumps(response))
         self.assertEqual(observed[observed.index("--submission") + 1], submitted[submitted.index("--submission") + 1])
         resumed = json.loads(self.lifecycle("drive"))
         self.assertEqual(resumed["id"], handoff["id"])
+        self.assertEqual(self.agenda_status(), "waiting")
         self.assertEqual(len(self.yinz_log.read_text().splitlines()), len(calls))
         self.lifecycle("approve", {"planVersion": 1, "request": "Approve this disposable fixture plan"})
+        self.assertEqual(self.agenda_status(), "in-progress")
         self.assertEqual(len(self.yinz_log.read_text().splitlines()), len(calls))
         # drive adopts the recorded origin and its checked-out branch, then implements there.
         implemented = json.loads(self.lifecycle("drive"))
@@ -394,6 +401,27 @@ print(json.dumps(response))
         spawns = [call["args"] for call in later if call["args"][3] == "spawn"]
         self.assertEqual(len(spawns), 3)
         self.assertTrue(all(args[args.index("--cwd") + 1] == str(worktree.resolve()) for args in spawns))
+
+    def test_agenda_blockers_and_external_cancellation(self):
+        parent = str(self.item_id)
+        child = self.agenda("item", "add", "Fix child", "--parent", parent)["item"]["id"]
+        prerequisite = self.agenda("item", "add", "Fix prerequisite")["item"]["id"]
+        self.agenda("dependency", "add", parent, str(prerequisite))
+        self.agenda("item", "status", "cancelled", str(prerequisite))
+        with self.assertRaises(AssertionError) as failure:
+            self.lifecycle("start")
+        self.assertIn(f"prerequisites: #{prerequisite} Fix prerequisite (cancelled)", str(failure.exception))
+        self.assertIn(f"children: #{child} Fix child (pending)", str(failure.exception))
+        self.assertEqual(self.agenda_status(), "pending")
+        self.assertFalse((self.repo / ".worktrees" / f"issue-{parent}").exists())
+        self.agenda("dependency", "remove", parent, str(prerequisite))
+        self.agenda("item", "status", "cancelled", str(child))
+        self.lifecycle("start")
+        self.assertEqual(self.agenda_status(), "in-progress")
+        self.agenda("item", "status", "cancelled", parent)
+        handoff = json.loads(self.lifecycle("drive"))
+        self.assertEqual(handoff["decision"], "blocked")
+        self.assertEqual(self.agenda_status(), "cancelled")
 
     def test_installed_start_on_main_creates_canonical_issue_worktree(self):
         # The control checkout is on main, so start creates the canonical issue worktree there.
@@ -884,7 +912,7 @@ raise SystemExit(result.returncode)
         self.lifecycle("rollback", {"step": "summarize", "request": "Repeat close-out in the fixture"})
         self.assertEqual(self.state()["phase"], "merged")
         self.assertEqual(self.state()["receipt"], receipt)
-        self.assertFalse(self.agenda("item", "show", str(self.item_id))["item"]["completed"])
+        self.assertEqual(self.agenda_status(), "waiting")
         self.lifecycle("merge")
         self.assertEqual(len(self.cargo_log.read_text().splitlines()), 1)
         self.lifecycle("summarize", {"outcomeMet": True, "summary": "Close-out replay verified."})
@@ -892,7 +920,7 @@ raise SystemExit(result.returncode)
         self.assertEqual(self.state()["phase"], "classified")
         self.assertEqual(self.state()["planVersion"], 1)
         self.assertNotIn("plan", self.state())
-        self.assertFalse(self.agenda("item", "show", str(self.item_id))["item"]["completed"])
+        self.assertEqual(self.agenda_status(), "in-progress")
         self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), receipt["mergedCommit"])
         self.assertEqual(self.git(self.repo, "status", "--short"), "")
 
@@ -1000,7 +1028,7 @@ raise SystemExit(result.returncode)
         self.lifecycle("ready", {"commit": commit, "mergeRequest": request})
         return commit
 
-    def direct_through_reviews(self, name):
+    def direct_through_reviews(self, name, findings=()):
         """Record triage through both reviews directly, without worker launches."""
         worktree = self.root / f"{name}-worktree"
         self.git(self.repo, "worktree", "add", "-b", f"{name}-issue", str(worktree))
@@ -1021,13 +1049,15 @@ raise SystemExit(result.returncode)
         commit = self.git(worktree, "rev-parse", "HEAD")
         self.lifecycle("review-code", {
             "planVersion": 1, "commit": commit,
-            "steps": [{"id": "marker", "status": "implemented"}], "findings": [],
+            "steps": [{"id": "marker", "status": "implemented"}], "findings": list(findings),
         })
         self.record_ux(commit)
         return worktree, commit
 
     def test_installed_ready_handoff_chains_merge_to_completion(self):
-        _, commit = self.direct_through_reviews("chain")
+        _, commit = self.direct_through_reviews("chain", findings=[
+            {"id": "nit", "severity": "low", "description": "Clarify marker wording"}
+        ])
         authorize = json.loads(self.lifecycle("drive"))
         self.assertEqual(authorize["decision"], "authorize_merge", authorize)
         self.assertEqual(authorize["commit"], commit)
@@ -1041,7 +1071,11 @@ raise SystemExit(result.returncode)
         self.assertEqual(state["phase"], "done")
         self.assertTrue(state["outcome"]["outcomeMet"])
         self.assertIn(state["receipt"]["mergedCommit"], state["outcome"]["summary"])
-        self.assertTrue(self.agenda("item", "show", str(self.item_id))["item"]["completed"])
+        self.assertEqual(self.agenda_status(), "done")
+        [follow_up] = state["reviewFollowUps"]
+        item_id = follow_up["agendaItem"]["itemId"]
+        [link] = self.agenda("link", "list", "--item", str(item_id))["links"]
+        self.assertEqual(link, {"kind": "related", "source": self.item_id, "target": item_id})
         self.assertEqual(state["mergeAuthorization"]["commit"], commit)
         self.assertEqual(state["mergeAuthorization"]["request"], "Merge the disposable smoke fixture locally.")
         self.assertEqual(len(self.cargo_log.read_text().splitlines()), 1)

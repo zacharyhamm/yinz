@@ -49,7 +49,12 @@ import {
   StateSchema,
   transition,
 } from "../_lib/lifecycle.ts";
-import { GitOperationError, loadState, saveState } from "../_lib/runtime.ts";
+import {
+  GitOperationError,
+  loadState,
+  reconcileAgendaStatus,
+  saveState,
+} from "../_lib/runtime.ts";
 import { compactIssue } from "../_lib/issue_compaction.ts";
 import {
   NO_VERIFICATION_EXTRAS,
@@ -334,6 +339,7 @@ function harness(
     agentRunner: undefined as YinzRunner | undefined,
     agentId: () => "submission-1",
     agendaReads: 0,
+    workStatuses: [] as string[],
     // Agenda already marks the issue done; readers must allow completion.
     agendaCompleted: false,
     controlTab: 0,
@@ -646,14 +652,22 @@ function harness(
       return Promise.resolve({ code: 0, stdout: "", stderr: "" });
     },
     offerCloseout,
-    withIssue: async (_context, operation) => {
+    withIssue: async (context, operation) => {
       assert(!issueLocked, "Nested issue lock");
       issueLocked = true;
       try {
-        return await operation();
+        const result = await operation();
+        await reconcileAgendaStatus(context, dependencies.reportAgendaStatus);
+        return result;
       } finally {
         issueLocked = false;
       }
+    },
+    linkFollowUpItem: () => Promise.resolve(),
+    missingFollowUp: () => Promise.resolve(false),
+    reportAgendaStatus: (_context, status) => {
+      controls.workStatuses.push(status);
+      return Promise.resolve();
     },
     readAgenda: (_workspace, _itemId, allowCompleted) => {
       controls.agendaReads++;
@@ -1242,11 +1256,22 @@ Deno.test("a rejected launch can be discarded explicitly then dispatched with co
     () => h.methods.resume_agent.execute({}, h.context),
     "discard-agent",
   );
+  equal(h.controls.workStatuses, [
+    "in-progress",
+    "waiting",
+    "in-progress",
+    "waiting",
+  ]);
   await rejects(
     () =>
       h.methods.run_agent.execute({ ...options, role: "triage" }, h.context),
     "unresolved",
   );
+  // A no-op controller action (such as repeated start) reconciles saved state.
+  await reconcileAgendaStatus(h.context, (_context, status) => {
+    equal(status, "waiting");
+    return Promise.resolve();
+  });
   // The server's receipt proves the stop, so no attestation is needed.
   const discard = {
     request: "Discard the rejected launch so I can use supported effort",
@@ -1267,6 +1292,7 @@ Deno.test("a rejected launch can be discarded explicitly then dispatched with co
   );
   h.resources.set("state", rejectedTask.before);
   await h.methods.discard_agent.execute(discard, h.context);
+  equal(h.controls.workStatuses.at(-1), "in-progress");
   assert(AgentStateSchema.parse(h.child.get("state")).launchReceipt);
   equal(AgentTaskSchema.parse(h.resources.get("agent-task")).discard, {
     ...discard,
@@ -4517,6 +4543,12 @@ Deno.test("driver reconciles a lost child response from durable completion witho
   h.controls.runErrorQueue = ["Swamp child response lost"];
   await h.drive.execute({ agent: options }, h.context);
   equal(result(h).decision, "approve_plan");
+  assert(
+    h.controls.workStatuses.slice(0, -1).every((status) =>
+      status === "in-progress"
+    ),
+  );
+  equal(h.controls.workStatuses.at(-1), "waiting");
   const triage = triageTask(h);
   equal(
     h.calls.filter((call) => call.name === triage.behaviorName)
@@ -6251,6 +6283,7 @@ Deno.test("drive records the outcome and closes the Agenda issue once a merge la
   ) assert(done.outcome!.summary.includes(text), done.outcome!.summary);
   equal(h.controls.completed.map((item) => item.itemId), [85]);
   assert(result(h).decision !== "summarize");
+  equal(h.controls.workStatuses, []);
   // Completion is idempotent on later passes.
   await h.drive.execute({}, h.context);
   equal(h.controls.completed.length, 1);
@@ -8410,6 +8443,12 @@ Deno.test("driver keeps observing timeouts when evidence is unaccepted or the pa
     equal(result(h).decision, "approve_plan");
     equal(dispatchedRoles(h), ["triage", "plan", "review_plan"]);
     equal(h.waits(), 4);
+    equal(h.controls.workStatuses.at(-1), "waiting");
+    assert(
+      h.controls.workStatuses.slice(0, -1).every((status) =>
+        status === "in-progress"
+      ),
+    );
     const logs = h.timeoutLogs();
     equal(logs.length, 4);
     assert(

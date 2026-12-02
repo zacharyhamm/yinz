@@ -820,6 +820,35 @@ def digest_issue(workspace, item):
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def agenda_blocker_message(repo, workspace, item_id):
+    generic = "Agenda issue is blocked by unfinished prerequisites or open child tasks"
+    deadline = time.monotonic() + 2
+    groups = []
+    for relation in ("prerequisites", "children"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return generic
+        try:
+            code, output, _ = command(
+                ["agenda", "--workspace", workspace, "--json", "item", "list", "--kind", "task",
+                 "--related", f"{relation}:{item_id}"], repo, check=False, timeout=remaining,
+            )
+        except subprocess.TimeoutExpired:
+            return generic
+        if code:
+            continue
+        try:
+            rows = json.loads(output)["items"]
+            blockers = [f"#{row['id']} {row['text']} ({row['status']})" for row in rows
+                        if row["discarded_at"] is None and not row["completed"]
+                        and (relation == "prerequisites" or row["status"] != "cancelled")]
+        except (ValueError, KeyError, TypeError):
+            continue
+        if blockers:
+            groups.append(f"{relation}: {', '.join(blockers)}")
+    return "Agenda issue is blocked by " + "; ".join(groups) if groups else generic
+
+
 def check_issue(request, repo):
     workspace = text_field(request, "agendaWorkspace")
     agenda_workspace(repo, workspace, run=lambda args: command(args, repo)[1])
@@ -848,8 +877,10 @@ def check_issue(request, repo):
             raise LifecycleError("Agenda returned invalid task status or completion state")
         if item["status"] == "cancelled":
             raise LifecycleError("Agenda issue is cancelled; reopen it before continuing")
-        if item["kind"] != "task" or item["completed"] or item["discarded_at"] is not None or item["blocked"]:
+        if item["kind"] != "task" or item["completed"] or item["discarded_at"] is not None:
             raise LifecycleError("Agenda issue must be a pending, unblocked task outside Trash")
+        if item["blocked"]:
+            raise LifecycleError(agenda_blocker_message(repo, workspace, item_id))
         for assignment in item["assignments"]:
             if not isinstance(assignment, dict):
                 raise LifecycleError("Agenda returned an invalid assignment")

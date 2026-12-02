@@ -120,14 +120,40 @@ are available through `agenda --workspace <workspace> --json info` and
 `agenda --workspace <workspace> --json item show <id>`; configured workspace and
 returned item ID identify the issue.
 
-The lifecycle ignores Agenda's JSON schema version and extra fields, including
-relationship metadata. It checks the requested item ID, title, note, task kind,
-status and completion state, Trash state, and whether the task is blocked.
+The lifecycle reads the Agenda fields it uses across JSON schema versions. It
+checks the requested item ID, title, note, task kind, status and completion
+state, Trash state, and whether the task is blocked.
 Assignments must be readable. Every date assignment must explicitly report
 `recurrence: null` for the task to be eligible. Pending, in-progress and waiting
 tasks can enter or resume the lifecycle when their prerequisites are satisfied.
 Cancelled tasks must be reopened first. Completed tasks are accepted only by
-operations that explicitly handle completion or rollback.
+operations that explicitly handle completion or rollback. For a blocked issue, the
+controller lists unfinished prerequisites and open child tasks by ID and title
+when Agenda supplies relationship details. A cancelled prerequisite still blocks
+its dependents. A cancelled child no longer blocks its parent.
+
+The controller marks a confirmed claim **in-progress**. An open issue changes to
+**waiting** at a handoff requiring human action, including ordinary approvals and
+blockers. A failed direct worker run or resume also returns the issue to
+**waiting**. Accepting a decision resumes **in-progress**, including with
+`--no-drive`. An authorized merge stays in progress through CI. An interrupted
+attempt waits for inspection. Completion marks the task **done** before optional
+close-out. Rollback that reopens a task resumes status tracking. The controller
+rechecks the live status on subsequent actions, so a lost status update can be
+retried by running `drive`. The launcher's `status` command only reads records.
+
+These queries use the configured Agenda workspace.
+
+```sh
+agenda --workspace "$AGENDA_WORKSPACE" item list --status waiting
+agenda --workspace "$AGENDA_WORKSPACE" item list --status in-progress
+agenda --workspace "$AGENDA_WORKSPACE" --json item list --ready | jq '.items[] | select(.status == "pending") | {id, text}'
+```
+
+The last query lists unstarted, structurally ready tasks. Agenda's `pending`
+list filter also includes in-progress and waiting tasks. Use the lifecycle
+handoff for the decision or recovery command and `agenda --workspace
+"$AGENDA_WORKSPACE" item history ID` for previous titles and notes.
 
 Installed Swamp loads `@yinz/issue-lifecycle` and `@yinz/agent`. Python 3.11+,
 Agenda and Git must be on `PATH`; verification needs normal Yinz build
@@ -655,9 +681,13 @@ completing the Agenda issue, completion (automatic in `drive` after a merge, or
 `summarize`) files each remaining follow-up of the
 current requirements as its own Agenda item. It records `agendaItem: {marker,
 status: "creating"}` first, searches for the marker on retry before adding, and
-stores the created item's ID. It never edits the issue's own note, whose content
-is part of the issue digest. A failed add blocks completion with a retryable
-error and leaves the issue `merged`.
+stores the created item's ID. It ensures a symmetric Agenda `related` link
+between the issue and follow-up before completion. A retry with a saved ID
+checks the existing link before adding it. If Agenda confirms the saved item was
+purged, completion searches by its original marker and saves the recovered or
+replacement ID. Completion checks the issue title, note and eligibility before
+filing follow-ups and again before marking the issue done.
+A failed add or link leaves the issue `merged` for the next completion attempt.
 
 #### Automatic completion
 

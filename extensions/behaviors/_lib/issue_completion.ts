@@ -3,10 +3,14 @@ import { z } from "npm:zod@4.6.7";
 import {
   ActionSchemas,
   activeFollowUps,
+  checkCompletionIssue,
   completeAgenda,
   fileFollowUpItem,
   followUpMarker,
   type LifecycleState,
+  linkFollowUpItem,
+  missingFollowUp,
+  readAgenda,
   transition,
 } from "./lifecycle.ts";
 import {
@@ -21,13 +25,19 @@ export type Outcome = z.infer<typeof ActionSchemas.done>;
 
 export interface CompletionDependencies {
   gitOperation: typeof gitOperation;
+  readAgenda: typeof readAgenda;
   completeAgenda: typeof completeAgenda;
   fileFollowUpItem: typeof fileFollowUpItem;
+  linkFollowUpItem: typeof linkFollowUpItem;
+  missingFollowUp: typeof missingFollowUp;
 }
 export const completionDependencies: CompletionDependencies = {
   gitOperation,
+  readAgenda,
   completeAgenda,
   fileFollowUpItem,
+  linkFollowUpItem,
+  missingFollowUp,
 };
 
 /**
@@ -51,10 +61,22 @@ export async function completeIssue(
   // Validate the outcome before any Agenda write.
   transition(state, "done", outcome);
   const filed: Handle[] = [];
-  for (const followUp of activeFollowUps(state)) {
-    if (followUp.agendaItem?.status === "created") continue;
+  const followUps = activeFollowUps(state);
+  if (followUps.length) {
+    await checkCompletionIssue(state.issue, deps.readAgenda);
+  }
+  for (const followUp of followUps) {
     const marker = followUp.agendaItem?.marker ?? followUpMarker(followUp);
-    if (!followUp.agendaItem) {
+    if (followUp.agendaItem?.itemId) {
+      const id = followUp.agendaItem.itemId;
+      try {
+        await deps.linkFollowUpItem(state.issue, id);
+        continue;
+      } catch (error) {
+        if (!await deps.missingFollowUp(state.issue.workspace, id)) throw error;
+      }
+    }
+    if (followUp.agendaItem?.status !== "creating") {
       // Record intent first: a retry searches for the marker before adding.
       followUp.agendaItem = { marker, status: "creating" };
       filed.push(
@@ -66,6 +88,7 @@ export async function completeIssue(
     filed.push(
       ...(await saveState(context, "file_follow_up", state)).dataHandles,
     );
+    await deps.linkFollowUpItem(state.issue, itemId);
   }
   const next = transition(state, "done", outcome);
   await deps.completeAgenda(state.issue);

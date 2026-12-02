@@ -640,7 +640,7 @@ raise SystemExit(subprocess.run([{real_git!r}, *args]).returncode)
                 ({"status": "done", "completed": True}, "unblocked task outside Trash"),
                 ({"kind": "note"}, "unblocked task outside Trash"),
                 ({"discarded_at": 1}, "unblocked task outside Trash"),
-                ({"blocked": True}, "unblocked task outside Trash"),
+                ({"blocked": True}, "unfinished prerequisites or open child tasks"),
                 ({"assignments": {}}, "invalid task fields"),
                 ({"assignments": [None]}, "invalid assignment"),
                 ({"assignments": [{}]}, "invalid assignment value"),
@@ -659,6 +659,26 @@ raise SystemExit(subprocess.run([{real_git!r}, *args]).returncode)
                     with self.assertRaisesRegex(git_ops.LifecycleError, message):
                         git_ops.check_issue(request, self.repo)
         self.assertFalse(self.events.exists())
+
+    def test_blocker_diagnostics_share_a_deadline(self):
+        request = {
+            "agendaWorkspace": "default", "agendaItemId": 7,
+            "issueDigest": git_ops.digest_issue("default", self.item),
+        }
+        blocked = (0, json.dumps({"item": {**self.item, "blocked": True}}), "")
+        details = (0, json.dumps({"items": [self.item]}), "")
+        for first_lookup_stalls in (True, False):
+            replies = [blocked] if first_lookup_stalls else [blocked, details]
+            with self.subTest(first_lookup_stalls=first_lookup_stalls), \
+                    mock.patch.object(git_ops, "agenda_workspace", return_value="default"), \
+                    mock.patch.object(git_ops.time, "monotonic", side_effect=[10, 10, 11.5]), \
+                    mock.patch.object(git_ops, "command", side_effect=[
+                        *replies, subprocess.TimeoutExpired("agenda", 2),
+                    ]) as command:
+                with self.assertRaisesRegex(git_ops.LifecycleError, "unfinished prerequisites or open child tasks"):
+                    git_ops.check_issue(request, self.repo)
+                budgets = [call.kwargs["timeout"] for call in command.call_args_list[1:]]
+                self.assertEqual(budgets, [2] if first_lookup_stalls else [2, 0.5])
 
     def test_recurring_or_malformed_live_agenda_item_is_rejected(self):
         worktree = self.branch("issue-a")
