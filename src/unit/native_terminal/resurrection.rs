@@ -780,6 +780,120 @@ fn implicit_directories(f: &NativeFixture) -> [PathBuf; 2] {
 }
 
 #[test]
+fn named_first_run_loads_a_site_plugin_by_relative_file_url() {
+    use yinz_runtime::{session_checkpoint::NamedStartup, PathInputs, RuntimePaths};
+
+    let f = NativeFixture::new();
+    // Freeze a real opening with a fixture-owned system directory instead of writing /etc.
+    let root = f.fixture.path();
+    let mut inputs = PathInputs::for_root(root);
+    inputs.test_cache_dir = Some(f.cache.clone());
+    inputs.socket_dir = Some(f.fixture.socket_dir().into());
+    let site = &inputs.system_config_dir;
+    fs::create_dir_all(site.join("plugins")).unwrap();
+    fs::create_dir_all(site.join("config.d")).unwrap();
+    fs::write(
+        site.join("plugins/site.scm"),
+        r#"(define (load config) (yinz-log "SITE_WORKER_READY"))"#,
+    )
+    .unwrap();
+    fs::write(
+        site.join("config.d/site.kdl"),
+        r#"detachable_panes false
+load_plugins clear-defaults=true { "file:site.scm"; }"#,
+    )
+    .unwrap();
+    let paths = RuntimePaths::resolve(&inputs).unwrap();
+    let (config, choice) =
+        yinz_config::config::Config::select_named_config(None, None, paths.config()).unwrap();
+    let message = yinz_client::native_first_message(
+        &paths,
+        &yinz_cli::args::CliArgs {
+            data_dir: Some(root.join("data")),
+            ..Default::default()
+        },
+        &config.options,
+        &config.env,
+        Some(yinz_types::data::LayoutInfo::File(
+            f.layout.to_str().unwrap().into(),
+            Default::default(),
+        )),
+        None,
+        Some(&choice),
+        yinz_types::pane_size::Size {
+            rows: 30,
+            cols: 100,
+        },
+        true,
+        false,
+        None,
+    );
+    let selection = NamedStartup {
+        name: NAME.into(),
+        session_info_dir: paths.session_info_dir().into(),
+        checkpoint: None,
+        config: choice,
+        force: false,
+    };
+    let socket = socket(&f);
+    assert_success(
+        f.command()
+            .arg("--server")
+            .arg(&socket)
+            .args(["--server-termios", "null", "--named-native-startup"])
+            .arg(serde_json::to_string(&selection).unwrap())
+            .output()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "{}", f.log_text());
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+    let stream = yinz_ipc::consts::ipc_connect(&socket).unwrap();
+    let mut sender =
+        yinz_ipc::ipc::IpcSenderWithContext::<yinz_ipc::ipc::ClientToServerMsg>::new(stream);
+    sender.send_client_msg_until(message, deadline).unwrap();
+    let wait_for_plugin = |marker: &str| {
+        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        while !f.log_text().contains(marker) {
+            assert!(
+                Instant::now() < deadline,
+                "missing {marker}: {}",
+                f.log_text()
+            );
+            std::thread::park_timeout(Duration::from_millis(20));
+        }
+    };
+    wait_for_plugin("SITE_WORKER_READY");
+    let main = selection.config.main.unwrap();
+    assert!(main.is_file());
+    // A managed reconfigure sends the directory to the plugin host again.
+    fs::write(
+        site.join("plugins/second.scm"),
+        r#"(define (load config) (yinz-log "SECOND_SITE_WORKER_READY"))"#,
+    )
+    .unwrap();
+    f.action(
+        NAME,
+        &[
+            "reconfigure",
+            "--write",
+            "--kdl",
+            r#"default_mode "locked"
+load_plugins { "file:second.scm"; }"#,
+        ],
+    );
+    wait_for_plugin("SECOND_SITE_WORKER_READY");
+    assert!(main
+        .parent()
+        .unwrap()
+        .join("config.d/yinz-managed.kdl")
+        .is_file());
+    assert!(!site.join("config.d/yinz-managed.kdl").exists());
+}
+
+#[test]
 fn implicit_bootstrap_preserves_drop_ins_and_managed_settings_for_the_next_launch() {
     let f = NativeFixture::new();
     let [home, platform] = implicit_directories(&f);

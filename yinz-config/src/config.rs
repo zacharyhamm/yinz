@@ -701,6 +701,7 @@ impl Config {
         let config = Self::read_selected_layers(
             choice.main.as_deref().filter(|_| present),
             choice.opening_dir(),
+            None,
             mode,
             mode.reader(),
             None,
@@ -766,13 +767,14 @@ impl Config {
             },
             (None, None) => None,
         };
-        Self::read_selected_layers(main, config_dir, mode, read_main, managed_file)?
+        Self::read_selected_layers(main, config_dir, None, mode, read_main, managed_file)?
             .resolve_repositories_in(config_path, config_dir)
     }
 
     fn read_selected_layers(
         main: Option<&Path>,
         config_dir: Option<&Path>,
+        site_dir: Option<&Path>,
         mode: ConfigRead,
         read_main: impl FnOnce(&Path) -> io::Result<String>,
         managed_file: Option<&mut Option<ManagedConfigRevision>>,
@@ -792,6 +794,13 @@ impl Config {
                 read_main,
                 home::get_layout_dir(config_dir.clone()).as_deref(),
             )?;
+        }
+        if let Some(site) = site_dir {
+            // Keep relative repositories anchored to the layer that supplied them.
+            config = config.resolve_repositories_in(main, config_dir.as_deref())?;
+            let site_overlay = home::get_config_overlay_dir(Some(site.to_owned()));
+            config.load_overlay_dir(site_overlay.as_deref(), mode, None)?;
+            config = config.resolve_repositories_in(main, Some(site))?;
         }
         config.load_overlay_dir(overlay_dir.as_deref(), mode, managed_file)?;
         Ok(config)
@@ -1735,6 +1744,21 @@ impl ConfigWatchDirs {
         }
     }
 
+    fn site_dir(&self) -> Option<&Path> {
+        match self {
+            Self::Session { .. } => None,
+            Self::Named(choice) => choice.site_dir(),
+        }
+    }
+
+    fn existing_overlay_dirs(&self) -> BTreeSet<PathBuf> {
+        [self.site_dir().map(Path::to_owned), self.layers()]
+            .into_iter()
+            .filter_map(home::get_config_overlay_dir)
+            .filter(|dir| dir.is_dir())
+            .collect()
+    }
+
     fn repository_dir<'a>(&'a self, layers: Option<&'a Path>) -> Option<&'a Path> {
         match self {
             Self::Session { .. } => layers,
@@ -1861,6 +1885,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
         let config = Config::read_selected_layers(
             Some(config_file_path),
             config_dir.as_deref(),
+            dirs.site_dir(),
             mode,
             |_| Ok(main_text.to_owned()),
             Some(&mut managed_revision),
@@ -1890,8 +1915,22 @@ async fn watch_config_file_changes_inner<F, Fut>(
         ))
     }
 
-    fn existing_overlay_dir(dirs: &ConfigWatchDirs) -> Option<PathBuf> {
-        home::get_config_overlay_dir(dirs.layers()).filter(|dir| dir.is_dir())
+    fn register_overlays(
+        watcher: &mut PollWatcher,
+        directories: impl Iterator<Item = PathBuf>,
+    ) -> BTreeSet<PathBuf> {
+        let mut registered = BTreeSet::new();
+        for directory in directories {
+            match watcher.watch(&directory, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    registered.insert(directory);
+                },
+                Err(error) => {
+                    log::error!("Failed to watch config drop-in dir {directory:?}: {error}")
+                },
+            }
+        }
+        registered
     }
 
     fn event_is_in_theme_dir(event: &Event, theme_dir: Option<&Path>) -> bool {
@@ -1924,7 +1963,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
         // Register the drop-in directory before reading the baseline. The session loaded its
         // configuration before this watcher started, so a drop-in created during the baseline
         // read is already in the baseline: only its discovery after registration publishes it.
-        let mut watched_overlay_dir = existing_overlay_dir(&dirs);
+        let overlay_dirs = dirs.existing_overlay_dirs();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut watcher = match PollWatcher::new(
             move |res: Result<Event, notify::Error>| {
@@ -1942,14 +1981,8 @@ async fn watch_config_file_changes_inner<F, Fut>(
                 break;
             },
         };
-        let mut overlay_watch_failed = false;
-        if let Some(directory) = &watched_overlay_dir
-            && let Err(error) = watcher.watch(directory, RecursiveMode::NonRecursive)
-        {
-            log::error!("Failed to watch config drop-in dir {directory:?}: {error}");
-            watched_overlay_dir = None;
-            overlay_watch_failed = true;
-        }
+        let mut watched_overlay_dirs = register_overlays(&mut watcher, overlay_dirs.into_iter());
+        let mut invalid_watches = BTreeSet::new();
         if let Ok(main) = &initial_main {
             on_main_read(&main.text);
         }
@@ -2002,17 +2035,16 @@ async fn watch_config_file_changes_inner<F, Fut>(
                             None => break false,
                             Some(Err(error)) => {
                                 log::error!("Config watcher event error: {error}");
-                                if watched_overlay_dir.as_ref().is_some_and(|directory| {
-                                    !directory.is_dir()
-                                        || error.paths.iter().any(|path| path.starts_with(directory))
-                                }) {
-                                    overlay_watch_failed = true;
+                                invalid_watches.extend(watched_overlay_dirs.iter().filter(|directory| {
+                                    !directory.is_dir() || error.paths.iter().any(|path| path.starts_with(directory))
+                                }).cloned());
+                                if !invalid_watches.is_empty() {
                                     continue;
                                 }
                                 break false;
                             },
                             Some(Ok(event)) => {
-                                let overlay_event = watched_overlay_dir.as_ref().is_some_and(|directory| {
+                                let overlay_event = watched_overlay_dirs.iter().any(|directory| {
                                     event.paths.iter().any(|path| {
                                         path.starts_with(directory) && path.extension().is_some_and(|extension| extension == "kdl")
                                     })
@@ -2023,35 +2055,28 @@ async fn watch_config_file_changes_inner<F, Fut>(
                                 {
                                     continue;
                                 }
-                                managed_event |= watched_overlay_dir.as_ref().is_some_and(|directory| {
-                                    let managed = directory.join(MANAGED_CONFIG_FILE_NAME);
-                                    event.paths.contains(&managed)
+                                managed_event |= home::get_config_overlay_dir(dirs.layers()).is_some_and(|directory| {
+                                    event.paths.contains(&directory.join(MANAGED_CONFIG_FILE_NAME))
                                 });
                                 true
                             },
                         }
                     },
                     _ = presence_probe.tick() => {
-                        let overlay_dir = existing_overlay_dir(&dirs);
-                        let changed = overlay_dir != watched_overlay_dir || overlay_watch_failed;
-                        if changed {
-                            overlay_watch_failed = false;
-                            if let Some(previous) = watched_overlay_dir.take() {
-                                watcher.unwatch(&previous).context("unwatch removed config drop-in directory").non_fatal();
-                            }
-                            if let Some(directory) = overlay_dir {
-                                match watcher.watch(&directory, RecursiveMode::NonRecursive) {
-                                    Ok(()) => watched_overlay_dir = Some(directory),
-                                    Err(error) => {
-                                        log::error!("Failed to watch config drop-in dir {directory:?}: {error}");
-                                        overlay_watch_failed = true;
-                                    },
-                                }
-                            }
-                            // Register before loading so a racing write is read or observed.
-                            managed_event |= watched_overlay_dir.is_some();
+                        let overlay_dirs = dirs.existing_overlay_dirs();
+                        invalid_watches.extend(watched_overlay_dirs.difference(&overlay_dirs).cloned());
+                        let removed = !invalid_watches.is_empty();
+                        for previous in std::mem::take(&mut invalid_watches) {
+                            watcher.unwatch(&previous).context("unwatch config drop-in directory").non_fatal();
+                            watched_overlay_dirs.remove(&previous);
                         }
-                        (changed && !overlay_watch_failed) || dependency_retry_pending
+                        // Register before loading so a racing write is read or observed.
+                        let added = register_overlays(&mut watcher, overlay_dirs.difference(&watched_overlay_dirs).cloned());
+                        managed_event |= home::get_config_overlay_dir(dirs.layers())
+                            .is_some_and(|dir| added.contains(&dir));
+                        let changed = removed || !added.is_empty();
+                        watched_overlay_dirs.extend(added);
+                        changed || dependency_retry_pending
                     },
                     _ = tokio::time::sleep_until(settle_at.unwrap_or_else(Instant::now)),
                         if settle_at.is_some() => false,

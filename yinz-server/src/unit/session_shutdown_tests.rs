@@ -216,7 +216,7 @@ fn failed_worker_spawns_preserve_partial_startup_until_the_server_queue_disconne
                     ..Default::default()
                 },
                 Config::default(),
-                PluginAliases::default(),
+                None,
                 ClientId::new(1),
             );
             SPAWN_FAILURE.with(|injection| injection.take());

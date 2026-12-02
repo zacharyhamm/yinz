@@ -151,7 +151,7 @@ use {
     yinz_types::input::keybinds::Keybinds, yinz_types::input::layout::FloatingPaneLayout,
     yinz_types::input::layout::Layout, yinz_types::input::layout::PluginAlias,
     yinz_types::input::layout::Run, yinz_types::input::layout::RunPluginOrAlias,
-    yinz_types::input::options::Options, yinz_types::input::plugins::PluginAliases,
+    yinz_types::input::options::Options,
 };
 
 pub use yinz_types::internal_ids::{ClientId, PluginId, TerminalId};
@@ -1857,7 +1857,9 @@ fn run_server(
                             layout.clone(),
                             cli_assets.clone(),
                             config.clone(),
-                            config.plugins.clone(),
+                            named
+                                .as_ref()
+                                .and_then(|selection| selection.config.site_dir()),
                             client_id,
                         )
                     })
@@ -3427,7 +3429,7 @@ fn init_session(
     layout: Layout,
     cli_assets: CliAssets,
     mut config: Config,
-    plugin_aliases: PluginAliases,
+    site_dir: Option<&Path>,
     client_id: ClientId,
 ) -> Result<()> {
     use yinz_runtime::logging::startup_stage;
@@ -3578,6 +3580,9 @@ fn init_session(
         config_file_path: cli_assets.config_file_path.clone(),
         config_dir: cli_assets.config_dir.clone(),
     });
+
+    session.session_configuration.site_plugin_dir =
+        yinz_runtime::home::get_user_plugin_dir(site_dir.map(Path::to_path_buf));
 
     log::info!(
         "startup: spawning pty thread at {:?}",
@@ -3732,9 +3737,13 @@ fn init_session(
         // a session started with `--config-dir` must load plugins from the folder
         // `yinz setup --check` names for it.
         let user_plugin_dir = context.paths.config().user_plugin_dir_or_default(
-            config_options.user_plugin_dir.clone(),
+            config_options
+                .user_plugin_dir
+                .clone()
+                .or_else(|| session.session_configuration.site_plugin_dir.clone()),
             cli_assets.config_dir.clone(),
         );
+        let plugin_aliases = config.plugins.clone();
         let mut background_plugins = config.background_plugins.clone();
         // Agent support is a host requirement independent of configuration ownership.
         background_plugins.insert(RunPluginOrAlias::RunPlugin(

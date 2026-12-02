@@ -162,6 +162,50 @@ fn named_main_reload_preserves_repository_base_and_discovers_new_drop_ins() {
     expect_mouse_mode(true);
 }
 
+#[test]
+fn named_first_run_watcher_publishes_site_and_user_layers_together() {
+    use std::fs;
+    use yinz_types::data::InputMode;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let site = root.path().join("system");
+    let search = ConfigSearch::new(
+        Some(home.clone()),
+        root.path().join("platform"),
+        site.clone(),
+    );
+    let site_overlays = site.join("config.d");
+    fs::create_dir_all(&site_overlays).unwrap();
+    let site_file = site_overlays.join("site.kdl");
+    fs::write(&site_file, "mouse_mode false\ndefault_mode \"normal\"").unwrap();
+    let (initial, choice) = Config::select_named_config(None, None, &search).unwrap();
+    assert_eq!(initial.options.mouse_mode, Some(false));
+    fs::create_dir(&home).unwrap();
+    let main = home.join("config.kdl");
+    fs::write(&main, FIRST_RUN_CONFIG).unwrap();
+    let watcher = Watching::start_with_dirs(main, ConfigWatchDirs::Named(choice), |_| {});
+
+    Config::write_managed_fragment(&home.join("config.d"), r#"default_mode "locked""#).unwrap();
+    let expect_publication = |mouse| {
+        watcher.changes.wait_until(
+            "site mouse mode and per-user preset published",
+            WAIT,
+            |changes| {
+                let change = changes.last()?;
+                (change.requires_live_reload
+                    && change.config.options.mouse_mode == Some(mouse)
+                    && change.config.options.default_mode == Some(InputMode::Locked))
+                .then_some(())
+            },
+        );
+    };
+    expect_publication(false);
+    watcher.clear();
+    fs::write(&site_file, "mouse_mode true\ndefault_mode \"normal\"").unwrap();
+    expect_publication(true);
+}
+
 impl Drop for Watching {
     fn drop(&mut self) {
         self.task.abort();

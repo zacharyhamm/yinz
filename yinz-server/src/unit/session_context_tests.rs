@@ -76,7 +76,7 @@ fn every_worker_bus_carries_the_one_session_context() {
                 ..Default::default()
             },
             Config::default(),
-            PluginAliases::default(),
+            None,
             ClientId::new(1),
         );
         SPAWN_FAILURE.with(|injection| injection.take());

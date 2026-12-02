@@ -45,6 +45,15 @@ impl NamedConfig {
             .or_else(|| self.candidates.first().map(PathBuf::as_path))
     }
 
+    /// An implicit first run can read site assets while saving its bootstrap and edits per user.
+    pub fn site_dir(&self) -> Option<&Path> {
+        self.layers.as_deref().filter(|dir| {
+            self.bootstrap_dir
+                .as_deref()
+                .is_some_and(|bootstrap| bootstrap != *dir)
+        })
+    }
+
     /// Base for relative repositories on reload. An explicit main can supply its own base.
     pub fn session_layers(&self) -> Option<&Path> {
         self.bootstrap_dir.as_deref().or(self.layers.as_deref())

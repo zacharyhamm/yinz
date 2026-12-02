@@ -3,6 +3,7 @@ use super::*;
 use yinz_config::config::{ConfigWatchDirs, ManagedConfigRevision};
 use yinz_config::screen_config::ApplicationThemeConfig;
 use yinz_types::input::native_terminal::TerminalConfig;
+use yinz_types::input::plugins::PluginAliases;
 use yinz_types::keys::KeyWithModifier;
 
 #[path = "configuration_editor.rs"]
@@ -294,6 +295,8 @@ impl BackgroundPluginConfiguration {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionConfiguration {
+    /// Fallback for plugin workers when the first opening read site layers and saves per user.
+    pub(super) site_plugin_dir: Option<PathBuf>,
     pending_editor_reload: Option<Config>,
     startup_axes_save: Option<ManagedConfigRevision>,
     editor_overrides: Vec<yinz_types::configuration::Patch>,
@@ -753,7 +756,11 @@ impl SessionMetaData {
         let mut effective_changes = Vec::with_capacity(config_changes.len());
         for (client_id, new_config) in config_changes {
             self.locked_escapes.remove(&client_id);
-            let new_config = self.session_configuration.with_plugin_defaults(new_config);
+            let mut new_config = self.session_configuration.with_plugin_defaults(new_config);
+            if new_config.options.user_plugin_dir.is_none() {
+                new_config.options.user_plugin_dir =
+                    self.session_configuration.site_plugin_dir.clone();
+            }
             if client_id != ClientId::NONE {
                 self.pending_mouse_updates
                     .push((client_id, new_config.options.mouse_mode.unwrap_or(true)));
