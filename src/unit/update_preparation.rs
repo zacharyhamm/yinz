@@ -364,6 +364,7 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
         Absent,
         OtherInstallation,
         DisconnectedDuringInventory(&'static str),
+        DisconnectedDuringRollback(&'static str),
         InventoryBusy,
         RollbackBusy,
     }
@@ -375,6 +376,8 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
         OtherInstallation,
         DisconnectedDuringInventory(yinz_types::update_client::DISCONNECTED_CLIENT),
         DisconnectedDuringInventory("update participant has disconnected"),
+        DisconnectedDuringRollback(yinz_types::update_client::DISCONNECTED_CLIENT),
+        DisconnectedDuringRollback("update participant has disconnected"),
         InventoryBusy,
         RollbackBusy,
     ] {
@@ -431,10 +434,10 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
                         serde_json::to_value(&installation).unwrap(),
                     )),
                 },
-                ClientRequest::Participant(ParticipantRequest::Rollback { .. })
-                    if matches!(state, RollbackBusy) =>
-                {
-                    Err(ROLLBACK_BUSY.into())
+                ClientRequest::Participant(ParticipantRequest::Rollback { .. }) => match state {
+                    DisconnectedDuringRollback(reason) => Err(reason.into()),
+                    RollbackBusy => Err(ROLLBACK_BUSY.into()),
+                    _ => panic!("unexpected rollback"),
                 },
                 request => panic!("unexpected client request: {request:?}"),
             }
@@ -460,7 +463,7 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
                 );
                 assert!(!error.contains("no reachable client"), "{error}");
             },
-            DisconnectedDuringInventory(reason) => {
+            DisconnectedDuringInventory(reason) | DisconnectedDuringRollback(reason) => {
                 assert!(
                     error.contains(&format!("client {live_client}: {reason}")),
                     "{error}"
@@ -478,7 +481,10 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
             error.to_lowercase().contains("reconnect"),
             matches!(
                 state,
-                Absent | OtherInstallation | DisconnectedDuringInventory(_)
+                Absent
+                    | OtherInstallation
+                    | DisconnectedDuringInventory(_)
+                    | DisconnectedDuringRollback(_)
             ),
             "{error}"
         );

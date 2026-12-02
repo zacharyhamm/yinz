@@ -402,6 +402,7 @@ fn reply_to_update(
                 ClientToServerMsg::UpdateReply(reply),
                 deadline.map_or(limit, |end| limit.min(end)),
             )
+            .map_err(session::mark_send_failure)
             .context("send native update reply")?;
         sender
             .set_send_timeout(write_timeout)

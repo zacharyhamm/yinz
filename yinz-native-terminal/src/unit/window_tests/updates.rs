@@ -655,6 +655,12 @@ fn native_update_progress_source_waits_for_cancelled_or_failed_destination() {
 fn native_update_progress_unread_active_reply_has_a_bounded_write() {
     use std::io::{ErrorKind, Write};
     let mut app = switch_app(Default::default());
+    app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
+    app.recovery = Some(Recovery::new(
+        "host".into(),
+        Replacements::default().reattach(),
+    ));
+    assert!(app.recoverable());
     let (mut raw, remote) = UnixStream::pair().unwrap();
     let sender = IpcSenderWithContext::new(Stream::from(raw.try_clone().unwrap()).into());
     app.sender = Some(AttachedSender(Arc::new(Mutex::new(sender))));
@@ -668,7 +674,10 @@ fn native_update_progress_unread_active_reply_has_a_bounded_write() {
     for write_timeout in [Some(yinz_client::remote_recovery::WRITE_TIMEOUT), None] {
         app.write_timeout = write_timeout;
         raw.set_write_timeout(write_timeout).unwrap();
-        assert!(peer.request(&mut app, "first", poll("missing")).is_err());
+        assert_eq!(
+            peer.request(&mut app, "first", poll("missing")),
+            Err("update participation is disabled for this attachment".into())
+        );
         assert_eq!(raw.write_timeout().unwrap(), write_timeout);
     }
     raw.set_nonblocking(true).unwrap();
@@ -705,6 +714,8 @@ fn native_update_progress_unread_active_reply_has_a_bounded_write() {
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         done.send(()).unwrap();
+        app.fail_with(error, || panic!("a lost forward should reconnect"));
+        assert!(app.recovering());
     });
 }
 

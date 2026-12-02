@@ -1293,7 +1293,7 @@ fn rollback_participant(
             serde_json::from_value::<Installation>(value)
                 .context("decode rollback participant identity")
         });
-        match identity {
+        let (error, identifying) = match identity {
             Ok(identity) if same_installation(&identity, &participant.installation) => {
                 match client_participant(
                     source,
@@ -1302,25 +1302,24 @@ fn rollback_participant(
                     request.clone(),
                 ) {
                     Ok(value) => return Ok(value),
-                    Err(error) => rollback_errors.push(format!("client {}: {error:#}", client.id)),
+                    Err(error) => (error, false),
                 }
             },
-            Ok(_) => {},
-            // Older servers used a second diagnostic when the attachment was
-            // already gone at ID resolution, before routing the request.
-            Err(error)
-                if matches!(
-                    error.to_string().as_str(),
-                    yinz_types::update_client::DISCONNECTED_CLIENT
-                        | "update participant has disconnected"
-                ) =>
-            {
-                rollback_errors.push(format!(
-                    "client {}: {error:#}. Reconnect its client and retry recovery",
-                    client.id
-                ));
-            },
-            Err(error) => inventory_errors.push(format!("client {}: {error:#}", client.id)),
+            Ok(_) => continue,
+            Err(error) => (error, true),
+        };
+        let detail = format!("client {}: {error:#}", client.id);
+        // Either RPC can lose the attachment. Older servers used a second
+        // diagnostic when the client had already gone at ID resolution.
+        if matches!(
+            error.to_string().as_str(),
+            yinz_types::update_client::DISCONNECTED_CLIENT | "update participant has disconnected"
+        ) {
+            rollback_errors.push(format!("{detail}. Reconnect its client and retry recovery"));
+        } else if identifying {
+            inventory_errors.push(detail);
+        } else {
+            rollback_errors.push(detail);
         }
     }
     if !inventory_errors.is_empty() {
