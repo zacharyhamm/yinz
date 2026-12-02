@@ -103,6 +103,10 @@ export function Freshness({ state, now, id }) {
 const STATE_LABELS = { waiting: 'Needs you', busy: 'Working', idle: 'Idle' };
 const STATE_GLYPHS = { waiting: '!', busy: '●', idle: '○' };
 
+export function paneTitle(row, name) {
+  return row?.pane?.trim() ? `[${row.pane}] ${name}` : name;
+}
+
 export function stateLabel(state) {
   if (typeof state !== 'string' || !state.trim()) return 'Unknown';
   return Object.hasOwn(STATE_LABELS, state) ? STATE_LABELS[state] : state;

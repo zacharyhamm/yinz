@@ -7,7 +7,7 @@ import { sameTarget, targetOf, validTarget } from '../submission.js';
 import { controlTarget, detailHash, detailListRow, isPeerDetail, isScopedPeer } from '../app-route.js';
 import {
   html, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, useNow,
-  ServerHtml, StateBadge, UsageColumn, Banner, responseText, cx,
+  ServerHtml, StateBadge, UsageColumn, Banner, paneTitle, responseText, cx,
 } from './ui.js';
 import { MoveSheet, CloseSheet } from './manage.js';
 import { Sheet, ConfirmSheet } from './sheets.js';
@@ -560,8 +560,9 @@ export function DetailView({ env, route, implicit, reportRetarget, storedSource,
   const items = useMemo(() => (store ? store.items() : []), [store, version]);
   const waitingForAgent = actions && ((scope !== null && sending === scope)
     || (!stale && (live.state === 'busy' || awaitingStatus?.scope === scope)));
-  const title = live && live.title ? String(live.title) : store && store.meta.header && store.meta.header.name ? String(store.meta.header.name)
+  const name = live && live.title ? String(live.title) : store && store.meta.header && store.meta.header.name ? String(store.meta.header.name)
     : scoped ? 'Peer agent' : route.id;
+  const title = paneTitle(live, name);
   useEffect(() => {
     if (!implicit) document.title = `${title} · ${env.config.title}`;
   }, [title, implicit]);

@@ -126,7 +126,7 @@
     (assert-equal (hash-remove body "agents") (hash-remove listing "agents"))
     (assert-equal (map (lambda (row) (hash-remove row "html")) (hash-ref body "agents"))
       (list grouped-row ungrouped-row))
-    (assert (w-contains? html "&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;"))
+    (assert (w-contains? html "<strong class=\"agent-title\">[7] &lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;</strong>"))
     (assert (w-contains? html "&lt;b&gt;hi&lt;/b&gt;"))
     (assert (w-contains? html "data-state=\"waiting\""))
     (assert (w-contains? html "data-redundant-state=\"waiting\""))
@@ -137,6 +137,17 @@
     (define head (w-request "HEAD" "/api/agents"))
     (w-ok listing)
     (assert-equal (w-status head) 200)))
+
+(test "agent titles include pane zero and omit unavailable pane numbers" (lambda ()
+    (w-load)
+    (define id (w-get "/api/agents"))
+    (define untitled (hash-insert row "title" ""))
+    (w-ok (hash-insert listing "agents"
+        (list (t-merge untitled (hash "pane" "0" "pane_id" "terminal_0"))
+          (hash-remove (hash-remove untitled "pane") "pane_id"))))
+    (define rows (hash-ref (w-body id) "agents"))
+    (assert (w-contains? (hash-ref (car rows) "html") "<strong class=\"agent-title\">[0] claude</strong>"))
+    (assert (w-contains? (hash-ref (cadr rows) "html") "<strong class=\"agent-title\">claude</strong>"))))
 
 (test "decorated peer rows keep their own labels when the legacy row ID is shared" (lambda ()
     (w-load)

@@ -1,6 +1,6 @@
 // Agents pages: one session-scoped tab group at a time.
 import { describeError, freshnessText } from '../api.js';
-import { html, useState, useEffect, useLayoutEffect, useRef, useNow, ServerHtml, RowBadges, stateLabel, QuickKeys, Banner, responseText, cx } from './ui.js';
+import { html, useState, useEffect, useLayoutEffect, useRef, useNow, ServerHtml, RowBadges, paneTitle, stateLabel, QuickKeys, Banner, responseText, cx } from './ui.js';
 import { Sheet, ConfirmSheet } from './sheets.js';
 import { cardDetail, controlTarget, detailHash, groupHash, isScopedPeer, validGroupId } from '../app-route.js';
 import { StartSheet, LaunchWait } from './manage.js';
@@ -176,7 +176,7 @@ function AgentCard({ row, session, href, identity, current, env, onKeys, onNext,
     ${!href ? html`<span class="hint">${nonblank(row.prompt_unavailable) ? row.prompt_unavailable
       : 'Live controls are unavailable. Refresh Agents to try again.'}</span>` : null}`;
   return html`<li class=${cx('agent-card', `card-${row.state || 'unknown'}`, row.wait_needs_a_person && 'card-needs-person')} data-agent-id=${row.id} data-agent-ref=${identity}>
-    ${href ? html`<a class="card-main agent-open-area" href=${href} onClick=${onOpen} aria-current=${current ? 'page' : null} aria-label=${`Open ${row.title || row.id}, ${stateLabel(row.state)}`}>${content}</a>`
+    ${href ? html`<a class="card-main agent-open-area" href=${href} onClick=${onOpen} aria-current=${current ? 'page' : null} aria-label=${`Open ${paneTitle(row, row.title || row.id)}, ${stateLabel(row.state)}`}>${content}</a>`
       : html`<div class="card-main">${content}</div>`}
     ${onNext ? html`<button type="button" class="link-button card-waiting-next"
       onClick=${onNext}>Next waiting agent</button>` : null}

@@ -151,7 +151,9 @@ function row(fx, id, state, extra = {}) {
   const preview = chars.slice(0, 160).join('') + (chars.length > 160 || r.last_reply?.truncated ? '…' : '');
   const badges = (r.badges || []).map((b) => `<span class="badge" data-tone="${esc(b.tone || '')}">${esc(b.text)}</span>`).join('');
   const stateMarker = defaultStatus && r.status === defaultStatus ? ` data-redundant-state="${esc(state)}"` : '';
-  r.html = `<div class="agent-row" data-state="${esc(r.state)}"><div class="agent-row-heading"><span class="agent-glyph" aria-hidden="true">${esc(r.glyph)}</span><strong class="agent-title">${esc(r.title.trim() ? r.title : r.provider)}</strong><span class="agent-status"${stateMarker}>${esc(r.status)}</span></div><div class="agent-meta">${[r.provider, r.project, r.branch].filter((s) => s && s.trim()).map(esc).join(' · ')}</div>${badges ? `<div class="badges">${badges}</div>` : ''}${source.trim() ? `<p class="agent-reply">${esc(preview)}</p>` : ''}</div>`;
+  const name = r.title.trim() ? r.title : r.provider;
+  const title = r.pane ? `[${r.pane}] ${name}` : name;
+  r.html = `<div class="agent-row" data-state="${esc(r.state)}"><div class="agent-row-heading"><span class="agent-glyph" aria-hidden="true">${esc(r.glyph)}</span><strong class="agent-title">${esc(title)}</strong><span class="agent-status"${stateMarker}>${esc(r.status)}</span></div><div class="agent-meta">${[r.provider, r.project, r.branch].filter((s) => s && s.trim()).map(esc).join(' · ')}</div>${badges ? `<div class="badges">${badges}</div>` : ''}${source.trim() ? `<p class="agent-reply">${esc(preview)}</p>` : ''}</div>`;
   if (r.wrapper) r.html = `<div class="custom-row">${r.html}</div>`;
   return r;
 }
@@ -1721,7 +1723,8 @@ async function detailFallbacks(open) {
   fx.live = { title: '', state: 'paused', host: 'remote host', current_session: false, session: 'peer', focused: true };
   await fixturePoll(page, fx);
   check((await textOf(page, '.detail-summary .state-text')) === 'paused', 'unknown state lost label');
-  check((await textOf(page, '.detail-summary .header-title')) === headerFields(fx, 'run-7').name, 'header name fallback lost');
+  check((await textOf(page, '.detail-summary .header-title')) === `[7] ${headerFields(fx, 'run-7').name}`, 'header name fallback lost');
+  check((await page.title()).startsWith(`[7] ${headerFields(fx, 'run-7').name} · `), 'browser title omits the pane number');
   // The palette's identity line: provider, state, host and pane ID.
   await textUntil(page, '#detail-header-html .agent-header-identity', '@remote host', 'identity host');
   const identity = await textOf(page, '#detail-header-html .agent-header-identity');
@@ -1745,6 +1748,7 @@ async function detailFallbacks(open) {
   fx.gone = true;
   await fixturePoll(page, fx);
   await textUntil(page, '#banner-agent-gone', 'gone', 'gone agent banner');
+  check(await textOf(page, '.detail-summary .header-title') === headerFields(fx, 'run-7').name, 'gone agent retained a pane number');
   check(!(await exists(page, '#overflow-button')), 'gone agent retained actions');
   await page.click('#tab-details');
   await page.click('#details-previous');
@@ -1826,7 +1830,7 @@ async function compactAgentList(open, width, scheme) {
   check(metrics.height < (width === 320 ? 240 : 220), `reference card too tall: ${metrics.height}px at ${width}px`);
   check(await textOf(page, `${cardSelector(AGENT_ID)} .agent-reply`) === 'Ready for your review.', 'short reply changed');
   check(JSON.stringify(await page.locator('.list-main .state-text:visible').allTextContents()) === JSON.stringify(['Needs you', 'Working']), 'card state badges missing or reordered');
-  check(await page.getByRole('link', { name: 'Open Review the change, Needs you', exact: true }).count() === 1, 'card link label omits the agent state');
+  check(await page.getByRole('link', { name: 'Open [7] Review the change, Needs you', exact: true }).count() === 1, 'card link label omits the agent state');
   check(await page.locator('.list-main .agent-status:visible').count() === 0, 'duplicate default status visible through a wrapper');
   check(await page.evaluate(() => getComputedStyle(document.querySelector('.card-needs-person')).borderLeftColor !== getComputedStyle(document.querySelector('.card-busy')).borderLeftColor), 'needs-person emphasis lost');
   await noHorizontalOverflow(page, `compact list ${width}px ${scheme}`);
@@ -1889,7 +1893,7 @@ async function compactAgentList(open, width, scheme) {
       longMeta: document.querySelector('.card-waiting .agent-meta').textContent,
     };
   });
-  check(edge.title === '界🙂'.repeat(100) && edge.titleWrapped && edge.titleUnclipped, 'long Unicode title lost or clipped');
+  check(edge.title === `[10] ${'界🙂'.repeat(100)}` && edge.titleWrapped && edge.titleUnclipped, 'long Unicode title lost or clipped');
   check(edge.metaHidden && edge.replies === 1, 'empty metadata/reply occupied a row');
   check(edge.reply === `${'界🙂'.repeat(80)}…`, 'Unicode reply preview damaged');
   check(edge.longMeta.includes('project'.repeat(30)) && edge.longMeta.includes('branch'.repeat(30)), 'long metadata lost');
@@ -2180,7 +2184,7 @@ async function desktopSplitSharedAgents(open) {
   const agent = row(fx, AGENT_ID, 'idle', { run: '' });
   fx.rows = [agent];
   await openApp(page, detailHash('', 'timeline'));
-  await textUntil(page, '#detail-header .header-title', agent.title, 'direct narrow runless detail');
+  await textUntil(page, '#detail-header .header-title', `[7] ${agent.title}`, 'direct narrow runless detail');
   await idle(page);
   check(!await exists(page, '.list-page') && await fetchCount(page, '/api/agents') === 1, 'direct entry did not use one Agents read');
   await page.setViewportSize({ width: 1024, height: 720 });
@@ -2855,10 +2859,10 @@ async function peerGroupOwnership(open) {
     ]),
   ]));
   const expected = [
-    ['Source default', 'Session new-name', [[source.id, source.title, 'session new-name']]],
-    ['Replacement default', 'Session old-name', [[replacement.id, replacement.title, 'session old-name']]],
-    ['Tab group unavailable', 'Session new-name', [[missing.id, missing.title, 'session new-name']]],
-    ['Tab group unavailable', 'Session old-name', [[replacementMissing.id, replacementMissing.title, 'session old-name']]],
+    ['Source default', 'Session new-name', [[source.id, `[7] ${source.title}`, 'session new-name']]],
+    ['Replacement default', 'Session old-name', [[replacement.id, `[7] ${replacement.title}`, 'session old-name']]],
+    ['Tab group unavailable', 'Session new-name', [[missing.id, `[8] ${missing.title}`, 'session new-name']]],
+    ['Tab group unavailable', 'Session old-name', [[replacementMissing.id, `[8] ${replacementMissing.title}`, 'session old-name']]],
   ];
   await until('the reused name shows its own page', async () => JSON.stringify(await sections()) === JSON.stringify([expected[1]]));
   check(hashOf(page) === groupRoute('old-name', 0), 'peer rename changed the URL of the selected page');
@@ -2947,7 +2951,7 @@ async function peerFocusAcrossRepublication(open, control) {
       'the replacement inherited the focused key');
     await until('key re-enabled', () => original.isEnabled());
   } else {
-    await textUntil(page, '#detail-header .header-title', renamed.title, 'Enter opens the original peer');
+    await textUntil(page, '#detail-header .header-title', `[7] ${renamed.title}`, 'Enter opens the original peer');
     check(decodeURIComponent(await hashOf(page)).startsWith(`#/a/${renamed.detail_id}?`), 'opened the wrong selector');
     await until('Screen uses the scoped ref', () => fx.bodies('/api/agent/term').some((body) => body.agent.id === renamed.detail_id));
     await domClick(page, '#detail-back');
@@ -2970,7 +2974,7 @@ async function scopedPeerDetails(open) {
   await openList(page);
   const openCard = (name, owner) => peerRegion(page, name, owner).getByRole('link', { name: 'Open', exact: true }).click();
   await openCard('Source', 'new-peer');
-  await textUntil(page, '#detail-header .header-title', renamed.title, 'runless source title');
+  await textUntil(page, '#detail-header .header-title', `[7] ${renamed.title}`, 'runless source title');
   await page.locator('#composer-input').fill('Original attempted prompt');
   fx.fail.set('/api/agent/prompt', { mode: 'abort', times: 1 });
   await page.click('#composer-send');
