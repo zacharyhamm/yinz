@@ -403,7 +403,9 @@ fn missing_named(
 ) -> String {
     let missing = missing_session_message(name, sessions, args);
     if force {
-        format!("--force-run-commands requires a saved checkpoint for {name:?}. {missing}")
+        format!(
+            "--force-run-commands requires a saved checkpoint for {name:?}. Remove that flag to start fresh. {missing}"
+        )
     } else {
         missing
     }
@@ -973,9 +975,11 @@ pub(crate) fn missing_session_message(
     sessions: &[(SessionName, Duration)],
     args: &TerminalArgs,
 ) -> String {
-    let mut message = format!("Session {name:?} does not exist. ");
+    let mut message = format!("Session {name:?} does not exist.");
     if args.session_options().is_some() {
-        message.push_str("To create it with your options, add --create immediately after `terminal` in your original command.");
+        if !args.create {
+            message.push_str(" To create it with your options, add --create immediately after `terminal` in your original command.");
+        }
     } else {
         let argument = shell_argument(name);
         let argument = if name.starts_with('-') {
@@ -983,7 +987,9 @@ pub(crate) fn missing_session_message(
         } else {
             argument
         };
-        message.push_str(&format!("Create it with `yinz terminal --create {argument}`."));
+        message.push_str(&format!(
+            " Create it with `yinz terminal --create {argument}`."
+        ));
     }
     if !sessions.is_empty() {
         message.push_str(&format!(

@@ -181,6 +181,7 @@ fn open(mut app: App, host: Host, endpoint: session::Endpoint) -> (App, Peer) {
                 name: "local".into(),
                 write_timeout: None,
                 indexed: false,
+                named_startup: false,
             }
         },
     };

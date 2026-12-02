@@ -148,6 +148,7 @@ yinz terminal NAME --force-run-commands
 yinz --session NAME terminal --force-run-commands
 ```
 
+Place `--force-run-commands` before `options` when supplying session overrides.
 Force applies only to this local restoration. Later tabs and window switches
 use their normal startup behavior. If the name is live or another window is
 starting it, attach with `yinz terminal -- NAME` in the same socket directory.

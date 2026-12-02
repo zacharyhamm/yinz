@@ -172,6 +172,37 @@ fn forced_template_runs_once_and_next_tab_stays_held() {
 }
 
 #[test]
+fn forced_named_restore_keeps_nested_session_options() {
+    let f = NativeFixture::new();
+    let custom_shell = f.fixture.path().join("custom-shell");
+    const SHELL_MARKER: &str = "NATIVE_RESTORE_OPTIONS";
+    yinz_test_support::write_warm_script(
+        &custom_shell,
+        &format!("printf '%s\\n' {SHELL_MARKER}\nexec /bin/sh"),
+    );
+    let held = held_pane(&f, "saved", MARKER);
+    save(&f.cache, &format!("layout {{ {held} pane; }}"));
+    let path = f.fixture.path().join("nested-options.frames");
+    let mut child = GuardedChild::spawn(
+        f.command()
+            .args([
+                "--session",
+                NAME,
+                "terminal",
+                "--force-run-commands",
+                "--headless",
+                "--record",
+            ])
+            .arg(&path)
+            .args(["options", "--default-shell"])
+            .arg(custom_shell),
+    );
+    observed(&mut child, &path, MARKER);
+    observed(&mut child, &path, SHELL_MARKER);
+    counts(&f);
+}
+
+#[test]
 fn concurrent_restorers_serialize_until_opening_write() {
     let f = NativeFixture::new();
     seed(&f, false);
@@ -1066,17 +1097,19 @@ fn headless_live_attach_before_initialization_reports_retry_and_leaves_daemon_av
             .output()
             .unwrap(),
     );
-    let end = Instant::now() + yinz_test_support::default_timeout();
-    while !socket.exists() {
-        assert!(Instant::now() < end);
-        std::thread::park_timeout(Duration::from_millis(5));
-    }
+    let timeout = yinz_test_support::default_timeout();
+    let end = Instant::now() + timeout;
+    let stream = yinz_client::os_input_output::connect_with_deadline(
+        &socket,
+        timeout,
+        Duration::from_millis(5),
+    )
+    .unwrap();
     let inode = fs::metadata(&socket).unwrap().ino();
     failure(
         start(&f, false, false, "early").0,
         &["still starting", "yinz terminal -- restored"],
     );
-    let stream = yinz_ipc::consts::ipc_connect(&socket).unwrap();
     let mut sender =
         yinz_ipc::ipc::IpcSenderWithContext::<yinz_ipc::ipc::ClientToServerMsg>::new(stream);
     let mut reader = sender

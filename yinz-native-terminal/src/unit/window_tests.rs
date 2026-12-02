@@ -11601,15 +11601,18 @@ fn native_resurrection_graphical_write_failure_waits_for_the_server_on_its_reade
         let tx = IpcSenderWithContext::<ClientToServerMsg>::new(Stream::from(local).into());
         let (wake, ready) = mpsc::channel();
         app.wake_reader = Arc::new(move |id| wake.send(id).is_ok());
-        app.open_connection(Some(session::Connection {
-            receiver: tx.get_receiver().unwrap(),
-            sender: Arc::new(Mutex::new(tx)),
-            endpoint: session::Endpoint::Local,
-            name: "restored".into(),
-            indexed: false,
-            named_startup: true,
-            write_timeout: None,
-        }))
+        app.open_connection(
+            Some(session::Connection {
+                receiver: tx.get_receiver().unwrap(),
+                sender: Arc::new(Mutex::new(tx)),
+                endpoint: session::Endpoint::Local,
+                name: "restored".into(),
+                indexed: false,
+                named_startup: true,
+                write_timeout: None,
+            }),
+            Host::Embedding,
+        )
         .unwrap();
         let dispatch = |app: &mut App| {
             let id = ready.recv_timeout(Duration::from_secs(5)).unwrap();
