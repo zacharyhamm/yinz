@@ -219,6 +219,7 @@ impl Trace {
         legacy_project_fields(&mut input);
         legacy_duplicate_binding(&mut input);
         let mut expected_input = step.input.clone();
+        default_recorded_pane_metadata(&mut expected_input);
         remove_retired_tab_binding(&mut expected_input);
         assert!(
             input == expected_input,
@@ -289,6 +290,7 @@ impl Trace {
                 }
             }
             let mut expected_reply = call.reply.clone();
+            default_recorded_pane_metadata(&mut expected_reply);
             // Shared browsing dropped recursive listings. Retain the old transcript while
             // adapting its driver request to today's PickRequest decoder.
             if self.transcript.plugin == "file-finder"
@@ -574,6 +576,22 @@ fn reference_trace_compression_preserves_full_transcript_and_root_placeholder() 
         ),
         json!("/temporary/test-root/file 日本語")
     );
+}
+
+/// The original guests received PaneInfo records before panes could carry annotations.
+fn default_recorded_pane_metadata(value: &mut Value) {
+    match value {
+        Value::Object(fields)
+            if fields.contains_key("id")
+                && fields.contains_key("is_plugin")
+                && fields.contains_key("pane_content_rows") =>
+        {
+            fields.entry("metadata").or_insert_with(|| json!({}));
+        },
+        Value::Object(fields) => fields.values_mut().for_each(default_recorded_pane_metadata),
+        Value::Array(items) => items.iter_mut().for_each(default_recorded_pane_metadata),
+        _ => {},
+    }
 }
 
 fn remove_retired_tab_binding(input: &mut Value) {
