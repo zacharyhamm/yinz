@@ -72,9 +72,12 @@ fn pane_tabs_metadata_roundtrip_omits_terminal_backed_wrappers() {
                     None,
                     None,
                 )
-                .with_pane_state(&Default::default(), Some(&tabs), None, |id| {
-                    Some([("yinz.issue".into(), serde_json::json!(id.to_string()))].into())
-                });
+                .with_pane_state(
+                    &Default::default(),
+                    Some((&tabs, None)),
+                    None,
+                    |id| Some([("yinz.issue".into(), serde_json::json!(id.to_string()))].into()),
+                );
                 let mut metadata = SessionLayoutMetadata::default();
                 let (tiled, floats) = if floating {
                     (vec![], vec![pane])

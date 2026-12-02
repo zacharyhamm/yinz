@@ -55,6 +55,18 @@ fn panes_closed_with_surviving_tab(
     closing
 }
 
+fn hidden_live_terminals(tab: &Tab) -> Vec<PaneId> {
+    tab.get_all_pane_ids()
+        .into_iter()
+        .filter(|id| {
+            matches!(id, PaneId::Terminal(_))
+                && tab.get_pane_with_id(*id).is_some_and(|pane| {
+                    !pane.selectable() && !pane.terminal().is_some_and(|term| term.exited())
+                })
+        })
+        .collect()
+}
+
 fn is_layout_chrome(tab: &Tab, id: PaneId) -> bool {
     tab.get_pane_with_id(id).is_some_and(|pane| {
         !pane.selectable()
@@ -1200,7 +1212,7 @@ impl Screen {
                 }
                 let excluded = (source == id).then_some(pane);
                 let revealed = excluded.and_then(|pane| tab.pane_revealed_by_single_close(pane));
-                let transferred =
+                let (transferred, _) =
                     self.panes_transferred_at_teardown(tab, excluded, revealed, !usable.is_empty());
                 let closing =
                     panes_closed_with_surviving_tab(tab, excluded, revealed, &transferred);
@@ -1252,7 +1264,7 @@ impl Screen {
         excluded: Option<PaneId>,
         revealed: Option<PaneId>,
         preserve_guards: bool,
-    ) -> HashSet<PaneId> {
+    ) -> (HashSet<PaneId>, HashSet<yinz_types::pane_tabs::PaneTabsId>) {
         let original_slot = |id| {
             if Some(id) == revealed {
                 excluded.unwrap_or(id)
@@ -1262,9 +1274,9 @@ impl Screen {
         };
         let parked: HashSet<_> = self
             .guarded_panes(preserve_guards)
-            .filter(|&id| {
-                Some(id) != excluded && tab.overlay_placement_for(original_slot(id)).is_none()
-            })
+            .filter(|&id| tab.overlay_placement_for(original_slot(id)).is_none())
+            .chain(hidden_live_terminals(tab))
+            .filter(|&id| Some(id) != excluded)
             .map(|id| tab.pane_owner_for_extraction(id))
             .filter(|id| {
                 tab.has_pane_with_pid(id) && tab.multipane_info(original_slot(*id)).is_none()
@@ -1286,11 +1298,18 @@ impl Screen {
                     .filter_map(pane_in_slot)
             })
             .collect();
-        tab.include_overlay_dependents(&mut transferred, |id| {
+        let groups = tab.include_overlay_dependents(&mut transferred, |id| {
             Some(id) != excluded && Some(id) != revealed && !parked.contains(&id)
         });
         transferred.extend(parked);
-        transferred
+        (transferred, groups)
+    }
+
+    pub(super) fn metadata_bytes_after_tab_close(&self, tab: &Tab) -> Result<usize> {
+        let (transferred, groups) = self.panes_transferred_at_teardown(tab, None, None, false);
+        let closing = panes_closed_with_surviving_tab(tab, None, None, &transferred);
+        tab.relocated_metadata_bytes(&closing, &groups)
+            .map_err(|e| anyhow!(e))
     }
 
     /// Settle tab lifetime after each instruction. Pending layouts are never destinations.
@@ -1535,17 +1554,7 @@ impl Screen {
                 tab_to_close.suppress_pane(id, None);
             }
         }
-        let hidden_live: Vec<_> = tab_to_close
-            .get_all_pane_ids()
-            .into_iter()
-            .filter(|id| {
-                matches!(id, PaneId::Terminal(_))
-                    && tab_to_close.get_pane_with_id(*id).is_some_and(|pane| {
-                        !pane.selectable() && !pane.terminal().is_some_and(|term| term.exited())
-                    })
-            })
-            .collect();
-        for id in hidden_live {
+        for id in hidden_live_terminals(&tab_to_close) {
             tab_to_close.suppress_pane(id, None);
         }
         let mut pane_ids = tab_to_close.get_all_pane_ids();

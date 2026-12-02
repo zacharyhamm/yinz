@@ -1206,6 +1206,43 @@ fn override_metadata_uses_live_survivors_and_releases_surplus_tab_capacity() {
                     .unwrap()
                     .create_warp_companion(hidden_id, hidden, None)
                     .unwrap();
+                let (_, overlay) = super::overlays::open_overlay_plugin(
+                    &mut screen,
+                    crate::PluginId::new(6),
+                    surplus,
+                    Default::default(),
+                );
+                let tab = screen.core.tabs.get_mut(&surplus).unwrap();
+                let descriptors =
+                    ["overlay", "dormant"].map(|label| yinz_types::pane_tabs::PaneTabDescriptor {
+                        metadata: [("x".into(), label.into())].into(),
+                        label: label.into(),
+                        location: "yinz:configuration".into(),
+                        configuration: Default::default(),
+                        initial_cwd: None,
+                    });
+                let overlay_bytes: usize = descriptors
+                    .iter()
+                    .map(|d| pane_metadata_bytes(&d.metadata).unwrap())
+                    .sum();
+                tab.mount_pane_tabs(
+                    overlay,
+                    yinz_types::pane_tabs::PaneTabsLayout {
+                        active: 0,
+                        tabs: descriptors.into(),
+                    },
+                    0,
+                    ClientId::new(1),
+                )
+                .unwrap();
+                let parked = PaneId::Terminal(TerminalId::new(7));
+                let parked_layout = FloatingPaneLayout {
+                    metadata: [("x".into(), "parked".into())].into(),
+                    ..Default::default()
+                };
+                let parked_bytes = pane_metadata_bytes(&parked_layout.metadata).unwrap();
+                tab.create_warp_companion(parked, parked_layout, None)
+                    .unwrap();
                 let mut layout = layout_at(0, 1);
                 let replacement = &mut layout.tiled_layout.children[0];
                 replacement.run = Some(Run::Cwd("/replacement".into()));
@@ -1213,7 +1250,10 @@ fn override_metadata_uses_live_survivors_and_releases_surplus_tab_capacity() {
                     "x".into(),
                     "a replacement larger than all three original maps combined".into(),
                 );
-                let mut bytes = hidden_bytes + pane_metadata_bytes(&replacement.metadata).unwrap();
+                let mut bytes = overlay_bytes
+                    + parked_bytes
+                    + hidden_bytes
+                    + pane_metadata_bytes(&replacement.metadata).unwrap();
                 for (id, retain) in [(terminal, retain_terminals), (plugin, retain_plugins)] {
                     if retain {
                         bytes += pane_metadata_bytes(&screen.get_pane_info(id).unwrap().metadata)
@@ -1255,6 +1295,17 @@ fn override_metadata_uses_live_survivors_and_releases_surplus_tab_capacity() {
                             .metadata["x"],
                         "a replacement larger than all three original maps combined"
                     );
+                    assert_eq!(
+                        screen.get_pane_info(overlay).unwrap().metadata["x"],
+                        "overlay"
+                    );
+                    assert_eq!(
+                        screen.get_pane_info(parked).unwrap().metadata["x"],
+                        "parked"
+                    );
+                    screen
+                        .check_resulting_metadata_capacity(0, screen.core.tabs.values())
+                        .unwrap();
                     assert!(screen.check_metadata_capacity(1).is_err());
                 } else {
                     assert!(result.unwrap_err().to_string().contains("4 MiB"));
@@ -1270,6 +1321,45 @@ fn override_metadata_uses_live_survivors_and_releases_surplus_tab_capacity() {
             }
         }
     }
+}
+
+#[test]
+fn startup_rejects_inherited_metadata_before_opening_any_tabs() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use yinz_bus::screen::{InitialTab, InitialTabOrigin};
+    let mut screen = create_fixed_size_screen();
+    let client = ClientId::new(1);
+    let floating = FloatingPaneLayout {
+        metadata: [("x".into(), "a".repeat(48 * 1024).into())].into(),
+        ..Default::default()
+    };
+    screen.core.default_layout.template = Some((Default::default(), vec![floating; 48]));
+    let (tx, rx) = channels::unbounded();
+    screen.core.bus.senders.to_server = Some(SenderWithContext::new(tx));
+    let tab = InitialTab {
+        name: None,
+        tiled: Some(Default::default()),
+        floating: vec![],
+        completion: None,
+    };
+    assert!(process_instruction(
+        &mut screen,
+        &mut EventLoopState::default(),
+        ScreenInstruction::OpenInitialTabs {
+            origin: InitialTabOrigin::Startup,
+            cwd: None,
+            default_shell: None,
+            tabs: vec![tab.clone(), tab],
+            swap_tiled: vec![],
+            swap_floating: vec![],
+            focused: TabPosition::new(0),
+            client_id: client,
+        },
+    )
+    .unwrap()
+    .is_continue());
+    assert!(screen.core.tabs.is_empty());
+    assert!(rx.try_iter().any(|(op, _)| matches!(op, ServerInstruction::OpeningLayoutFailed { client_id, cause } if client_id == client && cause.contains("4 MiB"))));
 }
 
 #[test]
@@ -1316,6 +1406,7 @@ fn plugin_import_reserves_all_inherited_floating_panes_before_opening_tabs() {
             &mut screen,
             &mut state,
             ScreenInstruction::OpenInitialTabs {
+                origin: yinz_bus::screen::InitialTabOrigin::PluginImport,
                 cwd: None,
                 default_shell: None,
                 tabs,

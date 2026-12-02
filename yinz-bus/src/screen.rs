@@ -56,6 +56,12 @@ use {
 /// Project probes finish outside the screen thread and are applied by version.
 pub type AgentEventProjectMemberships = BTreeMap<String, Result<Option<Vec<PaneId>>, String>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitialTabOrigin {
+    Startup,
+    PluginImport,
+}
+
 #[derive(Debug, Clone)]
 pub struct InitialTab {
     pub completion: Option<NotificationEnd>,
@@ -328,6 +334,7 @@ pub enum ScreenInstruction {
     UndoRenamePane(ClientId, Option<NotificationEnd>),
     /// Reserve the entire opening before any asynchronous layout can land or fail.
     OpenInitialTabs {
+        origin: InitialTabOrigin,
         cwd: Option<PathBuf>,
         default_shell: Option<TerminalAction>,
         tabs: Vec<InitialTab>,

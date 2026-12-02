@@ -670,13 +670,13 @@ impl PaneLayoutMetadata {
     pub fn with_pane_state(
         mut self,
         metadata: &yinz_types::data::PaneMetadataMap,
-        tabs: Option<&yinz_types::pane_tabs::PaneTabsInfo>,
+        tabs: Option<(&yinz_types::pane_tabs::PaneTabsInfo, Option<usize>)>,
         pending_tabs: Option<&yinz_types::pane_tabs::PaneTabsLayout>,
         live_metadata: impl Fn(PaneId) -> Option<yinz_types::data::PaneMetadataMap>,
     ) -> Self {
         // Terminal-backed groups are runtime-only; layout descriptors can only restore plugins.
         self.pane_tabs = match tabs {
-            Some(tabs) => tabs.layout_with_metadata(live_metadata),
+            Some((tabs, blank_slot)) => tabs.layout_with_metadata(blank_slot, live_metadata),
             None => pending_tabs.cloned().and_then(|mut layout| {
                 layout
                     .tabs

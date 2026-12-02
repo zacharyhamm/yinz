@@ -1883,6 +1883,7 @@ pub fn start_server_impl(
                             session
                                 .senders
                                 .send_to_screen(ScreenInstruction::OpenInitialTabs {
+                                    origin: yinz_bus::screen::InitialTabOrigin::Startup,
                                     cwd,
                                     default_shell,
                                     tabs,

@@ -4353,7 +4353,8 @@ impl Screen {
                     )
                     .with_pane_state(
                         p.metadata(),
-                        p.pane_tabs(),
+                        p.pane_tabs()
+                            .map(|info| (info, tab.blank_pane_tab_slot(info.id))),
                         p.pending_pane_tabs_layout(),
                         |id| {
                             tab.get_pane_with_id(id)
@@ -4414,7 +4415,8 @@ impl Screen {
                 )
                 .with_pane_state(
                     p.metadata(),
-                    p.pane_tabs(),
+                    p.pane_tabs()
+                        .map(|info| (info, tab.blank_pane_tab_slot(info.id))),
                     p.pending_pane_tabs_layout(),
                     |id| {
                         tab.get_pane_with_id(id)

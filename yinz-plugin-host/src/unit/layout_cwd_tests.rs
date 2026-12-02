@@ -452,6 +452,9 @@ fn plugin_import_returns_tab_ids_in_layout_order() {
         let mut env = crate::test_env::test_env();
         let (tx, rx) = channels::unbounded();
         env.senders.to_screen = Some(SenderWithContext::new(tx));
+        let client = env.client_id;
+        let (plugin_tx, plugin_rx) = channels::unbounded();
+        env.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
         let host = thread::spawn(move || {
             let (op, _) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
             let ScreenInstruction::OpenInitialTabs { tabs, focused, .. } = op else {
@@ -474,6 +477,11 @@ fn plugin_import_returns_tab_ids_in_layout_order() {
             new_tabs_with_layout(&mut env, kdl)
         };
         host.join().unwrap();
+        let events: Vec<_> = plugin_rx.try_iter().map(|(op, _)| op).collect();
+        assert!(
+            matches!(events.as_slice(), [PluginInstruction::Update(updates)]
+            if matches!(updates.as_slice(), [(None, Some(id), yinz_types::data::Event::InputReceived)] if *id == client))
+        );
         assert_eq!(
             response.unwrap(),
             crate::response::DecodedResponse::Json(serde_json::json!([27, 12]))

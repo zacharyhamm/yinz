@@ -247,7 +247,7 @@ pin_context_to_instruction! {
         "ResizeDecreaseRight",
     ];
     targets: [
-        ("OpenInitialTabs", ScreenInstruction::OpenInitialTabs { cwd: None, default_shell: None, tabs: vec![], swap_tiled: vec![], swap_floating: vec![], focused: yinz_types::internal_ids::TabPosition::new(0), client_id: ClientId::new(1) }, "NewTab"),
+        ("OpenInitialTabs", ScreenInstruction::OpenInitialTabs { origin: crate::screen::InitialTabOrigin::Startup, cwd: None, default_shell: None, tabs: vec![], swap_tiled: vec![], swap_floating: vec![], focused: yinz_types::internal_ids::TabPosition::new(0), client_id: ClientId::new(1) }, "NewTab"),
         ("NativeRenderRequest", ScreenInstruction::NativeRenderRequest(ClientId::new(1), yinz_types::render_negotiation::Request::Withdraw), "Render"),
         ("SealNativePrefix", ScreenInstruction::SealNativePrefix(ClientId::new(1), 0), "Render"),
         ("SetStructuredRenderSupport", ScreenInstruction::SetStructuredRenderSupport { client_id: ClientId::new(1), supported: true }, "Render"),

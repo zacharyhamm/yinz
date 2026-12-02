@@ -67,8 +67,14 @@ impl Screen {
                     .with_context(|| format!("Failed to override layout for tab {id}"))?;
                 projected.insert(id, bytes);
             }
+            let mut bytes = projected.values().sum();
+            for id in &cleanup.surplus {
+                if let Some(tab) = self.core.tabs.get(id) {
+                    bytes += self.metadata_bytes_after_tab_close(tab)?;
+                }
+            }
             self.check_resulting_metadata_capacity(
-                projected.values().sum(),
+                bytes,
                 self.core.tabs.values().filter(|tab| {
                     !projected.contains_key(&tab.id) && !cleanup.surplus.contains(&tab.id)
                 }),

@@ -558,6 +558,7 @@ pub(super) fn dispatch(
             tabs::close_tab(screen, client_id)?
         },
         ScreenInstruction::OpenInitialTabs {
+            origin,
             cwd,
             default_shell,
             tabs,
@@ -567,6 +568,7 @@ pub(super) fn dispatch(
             client_id,
         } => tabs::open_initial_tabs(
             screen,
+            origin,
             cwd,
             default_shell,
             tabs,

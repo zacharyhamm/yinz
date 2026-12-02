@@ -97,6 +97,11 @@ fn a_replaced_blank_pane_tab_cannot_be_reclaimed_while_another_slot_loads() {
     .unwrap();
     let info = tab.mount_pane_tabs(pane, layout(), 0, client).unwrap();
     assert!(tab.detach_pane_tab_plugin(original));
+    let metadata: yinz_types::data::PaneMetadataMap =
+        [("issue".into(), "blank edit".into())].into();
+    *tab.get_pane_with_id_mut(pane).unwrap().metadata_mut() = metadata.clone();
+    let bytes = yinz_types::data::pane_metadata_bytes(&metadata).unwrap();
+    assert_eq!(tab.retained_metadata_bytes().unwrap(), bytes);
     tab.select_pane_tab(info.id, 0, client).unwrap();
     tab.select_pane_tab(info.id, 1, client).unwrap();
     let generation = receiver
@@ -110,6 +115,15 @@ fn a_replaced_blank_pane_tab_cannot_be_reclaimed_while_another_slot_loads() {
             _ => None,
         })
         .unwrap();
+    let saved = tab
+        .pane_tabs_info(info.id)
+        .unwrap()
+        .layout_with_metadata(tab.blank_pane_tab_slot(info.id), |id| {
+            tab.get_pane_with_id(id).map(|p| p.metadata().clone())
+        })
+        .unwrap();
+    assert_eq!(saved.active, 1);
+    assert_eq!(saved.tabs[0].metadata, metadata);
     let replacement = PluginId::new(101);
     let run = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
         "yinz:fixture-plugin-for-tests",
@@ -126,6 +140,13 @@ fn a_replaced_blank_pane_tab_cannot_be_reclaimed_while_another_slot_loads() {
     assert_eq!(replaced.pane_id, PaneId::Plugin(replacement));
     assert_eq!(replaced.tabs[0].plugin_id, Some(replacement));
     assert!(!tab.has_pane_with_pid(&pane));
+    assert_eq!(
+        tab.get_pane_info(PaneId::Plugin(replacement))
+            .unwrap()
+            .metadata,
+        metadata
+    );
+    assert_eq!(tab.retained_metadata_bytes().unwrap(), bytes);
 }
 
 #[test]
@@ -200,7 +221,7 @@ fn pane_tabs_retain_children_share_selection_and_isolate_input() {
         )
         .unwrap();
         let second = PluginId::new(101);
-        tab.pane_tab_loaded(info.id, 1, generation, Ok((second, run)))
+        tab.pane_tab_loaded(info.id, 1, generation, Ok((second, run.clone())))
             .unwrap();
         assert_eq!(
             tab.get_pane_with_id(PaneId::Plugin(second))
@@ -244,7 +265,8 @@ fn pane_tabs_retain_children_share_selection_and_isolate_input() {
         assert_eq!(tab.pane_tabs_info(info.id).unwrap().active, 0);
         tab.focus_pane_tabs(info.id, true, client).unwrap();
         assert_eq!(tab.pane_tabs_info(info.id).unwrap().bar_focused, [client]);
-        let mut destination = create_new_tab(Size { cols: 50, rows: 16 }, ModeInfo::default());
+        let (mut destination, loads) =
+            create_new_tab_with_plugin_receiver(Size { cols: 50, rows: 16 }, ModeInfo::default());
         let moved = tab.extract_pane(first, true).unwrap();
         assert!(tab.pane_tabs_info(info.id).is_none());
         assert!(matches!(
@@ -286,11 +308,54 @@ fn pane_tabs_retain_children_share_selection_and_isolate_input() {
         );
         destination.select_pane_tab(info.id, 0, client).unwrap();
         let tab = &mut destination;
+        let metadata: yinz_types::data::PaneMetadataMap = [("edited".into(), 4.into())].into();
+        *tab.get_pane_with_id_mut(PaneId::Plugin(second))
+            .unwrap()
+            .metadata_mut() = metadata.clone();
+        let bytes = tab.retained_metadata_bytes().unwrap();
         tab.close_pane_tab_child(info.id, 1).unwrap();
         assert_eq!(
             tab.pane_tabs_info(info.id).unwrap().tabs[1].state,
             PaneTabLoadState::Unloaded
         );
+        assert_eq!(
+            tab.pane_tabs_info(info.id).unwrap().tabs[1]
+                .descriptor
+                .metadata,
+            metadata
+        );
+        assert_eq!(tab.retained_metadata_bytes().unwrap(), bytes);
+        tab.select_pane_tab(info.id, 1, client).unwrap();
+        let generation = loads
+            .try_iter()
+            .find_map(|(op, _)| match op {
+                PluginInstruction::LoadPaneTab {
+                    index: 1,
+                    generation,
+                    descriptor,
+                    ..
+                } => {
+                    assert_eq!(descriptor.metadata, metadata);
+                    Some(generation)
+                },
+                _ => None,
+            })
+            .unwrap();
+        tab.pane_tab_loaded(info.id, 1, generation, Ok((second, run)))
+            .unwrap();
+        assert_eq!(
+            tab.get_pane_info(PaneId::Plugin(second)).unwrap().metadata,
+            metadata
+        );
+        tab.close_pane_tab_child(info.id, 1).unwrap();
+        tab.select_pane_tab(info.id, 0, client).unwrap();
+        assert_eq!(
+            tab.pane_tabs_info(info.id).unwrap().tabs[1]
+                .descriptor
+                .metadata,
+            metadata
+        );
+        assert_eq!(tab.retained_metadata_bytes().unwrap(), bytes);
         tab.close_pane_tabs(info.id).unwrap();
         assert!(tab.pane_tabs_info(info.id).is_none());
         assert!(tab.get_pane_with_id(first).is_none());

@@ -622,7 +622,7 @@ fn initially_suppressed_modals_accept_geometry_before_or_after_reveal() {
 ///
 /// A plugin rather than a terminal because `move_to_focused_tab` is a `LaunchOrFocusPlugin` thing:
 /// the pane is looked up by its `RunPluginOrAlias`, which is why that comes back out.
-fn open_overlay_plugin(
+pub(super) fn open_overlay_plugin(
     screen: &mut Screen,
     plugin_id: yinz_types::internal_ids::PluginId,
     tab_id: TabId,

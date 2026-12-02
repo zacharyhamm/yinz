@@ -27,6 +27,7 @@ pub(super) fn close_tab(screen: &mut Screen, client_id: ClientId) -> Result<()> 
 
 pub(super) fn open_initial_tabs(
     screen: &mut Screen,
+    origin: yinz_bus::screen::InitialTabOrigin,
     cwd: Option<PathBuf>,
     default_shell: Option<TerminalAction>,
     mut tabs: Vec<InitialTab>,
@@ -45,6 +46,20 @@ pub(super) fn open_initial_tabs(
         })
         .and_then(|bytes| screen.check_metadata_capacity(bytes));
     if let Err(err) = capacity {
+        if origin == yinz_bus::screen::InitialTabOrigin::Startup
+            && screen.core.tabs.is_empty()
+            && !screen.core.opening_layout_landed
+        {
+            return screen
+                .core
+                .bus
+                .senders
+                .send_to_server(ServerInstruction::OpeningLayoutFailed {
+                    client_id,
+                    cause: err.to_string(),
+                })
+                .context("report rejected opening layout");
+        }
         for tab in &mut tabs {
             if let Some(completion) = tab.completion.as_mut() {
                 completion.set_exit_status(1);

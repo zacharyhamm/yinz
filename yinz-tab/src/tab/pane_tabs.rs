@@ -117,13 +117,18 @@ impl Tab {
         self.pane_tabs.get(&id).map(|tabs| tabs.info.clone())
     }
 
+    /// The displayed placeholder owns this unloaded slot's metadata until it is replaced.
+    pub fn blank_pane_tab_slot(&self, id: PaneTabsId) -> Option<usize> {
+        self.pane_tabs.get(&id)?.blank_slot
+    }
+
     pub fn pane_tabs_layout_for_warp(&self, pane: &dyn Pane) -> Option<PaneTabsLayout> {
         let Some(view) = pane.pane_tabs() else {
             return pane.pending_pane_tabs_layout().cloned();
         };
         let mounted = self.pane_tabs.get(&view.id);
         let info = mounted.map_or(view, |tabs| &tabs.info);
-        let mut layout = info.layout_with_metadata(|id| {
+        let mut layout = info.layout_with_metadata(self.blank_pane_tab_slot(view.id), |id| {
             self.get_pane_with_id(id)
                 .map(|member| member.metadata().clone())
         })?;
@@ -412,7 +417,7 @@ impl Tab {
             .pane;
         child.set_geom(geom);
         child.set_borderless_with_content_offset(borderless, offset);
-        let previous = if self.overlay_panes.panes_contain(&current) {
+        let mut previous = if self.overlay_panes.panes_contain(&current) {
             self.overlay_panes
                 .replace_pane(current, child)
                 .context("failed to replace overlay tab")?
@@ -432,7 +437,23 @@ impl Tab {
                 .replace_pane(current, child)
                 .context("failed to replace tiled tab")?
         };
-        if self.pane_tabs[&id]
+        if let Some(index) = self.pane_tabs[&id].blank_slot {
+            let metadata = std::mem::take(previous.metadata_mut());
+            if self.pane_tabs[&id].info.tabs[index].pane_id() == Some(target) {
+                *self
+                    .get_pane_with_id_mut(target)
+                    .context("replacement pane tab disappeared")?
+                    .metadata_mut() = metadata;
+            } else {
+                self.pane_tabs
+                    .get_mut(&id)
+                    .context("pane tabs disappeared")?
+                    .info
+                    .tabs[index]
+                    .descriptor
+                    .metadata = metadata;
+            }
+        } else if self.pane_tabs[&id]
             .info
             .tabs
             .iter()
@@ -531,7 +552,8 @@ impl Tab {
             // Keep the displayed pane as a blank slot until retry replaces it. It owns no guest.
             if PaneId::Plugin(plugin) != tabs.info.pane_id {
                 let pane = PaneId::Plugin(plugin);
-                if self.suppressed_panes.remove(&pane).is_some() {
+                if let Some(mut entry) = self.suppressed_panes.remove(&pane) {
+                    slot.descriptor.metadata = std::mem::take(entry.pane.metadata_mut());
                     self.worker_stacks.remove(&pane);
                 }
             } else {
@@ -563,8 +585,28 @@ impl Tab {
         &self,
         closed: &HashSet<PaneId>,
     ) -> Result<usize, &'static str> {
+        Ok(self.pending_metadata_bytes
+            + self.pane_metadata_bytes_except(closed, |tabs| {
+                tabs.has_surviving_member(|id| !closed.contains(&id))
+            })?)
+    }
+
+    pub fn relocated_metadata_bytes(
+        &self,
+        closed: &HashSet<PaneId>,
+        transferred_groups: &HashSet<PaneTabsId>,
+    ) -> Result<usize, &'static str> {
+        // Only overlay containers carry their slot descriptors into the destination tab.
+        self.pane_metadata_bytes_except(closed, |tabs| transferred_groups.contains(&tabs.info.id))
+    }
+
+    fn pane_metadata_bytes_except(
+        &self,
+        closed: &HashSet<PaneId>,
+        keep_group: impl Fn(&PaneTabs) -> bool,
+    ) -> Result<usize, &'static str> {
         use yinz_types::data::pane_metadata_bytes;
-        let mut bytes = self.pending_metadata_bytes;
+        let mut bytes = 0;
         for pane in self
             .rendered_panes()
             .map(|(_, pane)| pane)
@@ -581,7 +623,7 @@ impl Tab {
             }
         }
         for tabs in self.pane_tabs.values() {
-            if !tabs.has_surviving_member(|id| !closed.contains(&id)) {
+            if !keep_group(tabs) {
                 continue;
             }
             for slot in &tabs.info.tabs {

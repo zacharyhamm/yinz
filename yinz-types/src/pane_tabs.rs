@@ -93,6 +93,7 @@ impl PaneTabsInfo {
     /// Only plugin-backed compositions can be rebuilt from layout descriptors.
     pub fn layout_with_metadata(
         &self,
+        blank_slot: Option<usize>,
         live_metadata: impl Fn(PaneId) -> Option<crate::data::PaneMetadataMap>,
     ) -> Option<PaneTabsLayout> {
         if self.tabs.iter().any(|slot| slot.terminal_id.is_some()) {
@@ -103,9 +104,13 @@ impl PaneTabsInfo {
             tabs: self
                 .tabs
                 .iter()
-                .map(|slot| {
+                .enumerate()
+                .map(|(index, slot)| {
                     let mut descriptor = slot.descriptor.clone();
-                    if let Some(map) = slot.pane_id().and_then(&live_metadata) {
+                    let pane = slot
+                        .pane_id()
+                        .or_else(|| (blank_slot == Some(index)).then_some(self.pane_id));
+                    if let Some(map) = pane.and_then(&live_metadata) {
                         descriptor.metadata = map;
                     }
                     descriptor
