@@ -184,7 +184,7 @@ impl LayoutSource {
     }
 }
 
-fn is_layout_path(path: &Path) -> bool {
+pub(crate) fn is_layout_path(path: &Path) -> bool {
     path.extension().is_some() || path.components().count() > 1
 }
 

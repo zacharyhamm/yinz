@@ -32,6 +32,19 @@ mod config_write_test;
 
 type ConfigResult = Result<Config, ConfigError>;
 
+#[derive(Default)]
+pub(crate) struct LayoutSelections {
+    pub(crate) default_layout: bool,
+    pub(crate) layout_dir: bool,
+}
+
+impl LayoutSelections {
+    fn include(&mut self, layer: Self) {
+        self.default_layout |= layer.default_layout;
+        self.layout_dir |= layer.layout_dir;
+    }
+}
+
 /// Main configuration.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -787,9 +800,8 @@ impl Config {
         let overlay_dir = home::get_config_overlay_dir(config_dir.map(Path::to_path_buf));
 
         let mut config = Config::from_default_assets()?;
-        let mut layout_base = site_dir.or(config_dir);
         if let Some(path) = main {
-            let (layered, selects_layout) = Config::read_config_layer(
+            let (layered, _) = Config::read_config_layer(
                 path,
                 Some(config),
                 mode,
@@ -797,22 +809,38 @@ impl Config {
                 home::get_layout_dir(config_dir.map(Path::to_path_buf)).as_deref(),
             )?;
             config = layered;
-            if selects_layout {
-                layout_base = config_dir;
+        }
+        let Some(site) = site_dir else {
+            config.load_overlay_dir(overlay_dir.as_deref(), mode, managed_file)?;
+            return Ok((config, config_dir));
+        };
+
+        // Keep relative repositories anchored to the layer that supplied them.
+        config = config.resolve_repositories_in(main, config_dir)?;
+        let site_overlay = home::get_config_overlay_dir(Some(site.to_owned()));
+        let site_layout = config.load_overlay_dir(site_overlay.as_deref(), mode, None)?;
+        config = config.resolve_repositories_in(main, Some(site))?;
+        let user_layout = config.load_overlay_dir(overlay_dir.as_deref(), mode, managed_file)?;
+
+        let layout_name = config.options.default_layout.as_deref();
+        let site_supplies_layout = if config.options.layout_dir.is_some()
+            && layout_name.is_none_or(|path| !crate::layout::is_layout_path(path))
+        {
+            site_layout.layout_dir && !user_layout.layout_dir
+        } else if layout_name.is_some() {
+            site_layout.default_layout && !user_layout.default_layout
+        } else {
+            // The implicit default searches the user's layouts before the retained site layouts.
+            match home::get_layout_dir(config_dir.map(Path::to_path_buf)) {
+                Some(layouts) => !mode.exists(&layouts.join("default.kdl"))?,
+                None => true,
             }
-        }
-        if let Some(site) = site_dir {
-            // Keep relative repositories anchored to the layer that supplied them.
-            config = config.resolve_repositories_in(main, config_dir)?;
-            let site_overlay = home::get_config_overlay_dir(Some(site.to_owned()));
-            if config.load_overlay_dir(site_overlay.as_deref(), mode, None)? {
-                layout_base = Some(site);
-            }
-            config = config.resolve_repositories_in(main, Some(site))?;
-        }
-        if config.load_overlay_dir(overlay_dir.as_deref(), mode, managed_file)? {
-            layout_base = config_dir;
-        }
+        };
+        let layout_base = if site_supplies_layout {
+            Some(site)
+        } else {
+            config_dir
+        };
         Ok((config, layout_base))
     }
 }
@@ -972,16 +1000,16 @@ impl Config {
         overlay_dir: Option<&Path>,
         mode: ConfigRead,
         mut managed_file: Option<&mut Option<ManagedConfigRevision>>,
-    ) -> Result<bool, ConfigError> {
+    ) -> Result<LayoutSelections, ConfigError> {
         let Some(overlay_dir) = overlay_dir else {
-            return Ok(false);
+            return Ok(LayoutSelections::default());
         };
         let entries = match std::fs::read_dir(overlay_dir) {
             Ok(entries) => entries,
             Err(error) if mode == ConfigRead::Saved && error.kind() != io::ErrorKind::NotFound => {
                 return Err(ConfigError::IoPath(error, overlay_dir.into()));
             },
-            Err(_) => return Ok(false),
+            Err(_) => return Ok(LayoutSelections::default()),
         };
         let mut paths = Vec::new();
         for entry in entries {
@@ -1005,7 +1033,7 @@ impl Config {
         }
         paths.sort();
         let read = mode.reader();
-        let mut selects_layout = false;
+        let mut layout = LayoutSelections::default();
         for path in paths {
             let text = match read(&path) {
                 Ok(text) => text,
@@ -1049,9 +1077,9 @@ impl Config {
             .then(|| ManagedConfigRevision(std::sync::Arc::new(text.clone())));
             let layout_dir = home::get_layout_dir(overlay_dir.parent().map(Path::to_path_buf));
             match Config::parse_layer_text(&path, text, Some(base), mode, layout_dir.as_deref()) {
-                Ok((layered, layer_selects_layout)) => {
+                Ok((layered, layer_layout)) => {
                     *self = layered;
-                    selects_layout |= layer_selects_layout;
+                    layout.include(layer_layout);
                     if let Some(revision) = revision
                         && let Some(observed) = &mut managed_file
                     {
@@ -1067,7 +1095,7 @@ impl Config {
                 ),
             }
         }
-        Ok(selects_layout)
+        Ok(layout)
     }
 
     /// Inspect explicit startup axes in a reconfigure fragment, without inherited values.
@@ -1279,7 +1307,7 @@ impl Config {
         mode: ConfigRead,
         read: impl FnOnce(&Path) -> io::Result<String>,
         layout_dir: Option<&Path>,
-    ) -> Result<(Config, bool), ConfigError> {
+    ) -> Result<(Config, LayoutSelections), ConfigError> {
         if path.extension().and_then(|extension| extension.to_str()) == Some("lua") {
             return Err(ConfigError::UnsupportedFormat(
                 "Lua configuration is no longer supported".into(),
@@ -1306,7 +1334,7 @@ impl Config {
         default_config: Option<Config>,
         mode: ConfigRead,
         layout_dir: Option<&Path>,
-    ) -> Result<(Config, bool), ConfigError> {
+    ) -> Result<(Config, LayoutSelections), ConfigError> {
         match Config::parse_config_layer(&kdl_config, default_config, mode, layout_dir) {
             Ok(layer) => Ok(layer),
             Err(ConfigError::KdlDeserializationError(kdl_error)) => {

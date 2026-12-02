@@ -20,7 +20,7 @@ use yinz_types::style::{
 };
 use {
     crate::config::Config, crate::config::ConfigError, crate::config::ConfigRead,
-    crate::config::KdlError, crate::config::NotWritableIn,
+    crate::config::KdlError, crate::config::LayoutSelections, crate::config::NotWritableIn,
 };
 use {crate::permission::GrantedPermission, crate::permission::PermissionCache};
 use {
@@ -1156,18 +1156,21 @@ impl Config {
             .map(|(config, _)| config)
     }
 
-    /// Return whether this layer selected a default layout, even if the name is unchanged.
+    /// Track explicit layout selections, including a selection that repeats an inherited value.
     pub(crate) fn parse_config_layer(
         kdl_config: &str,
         base_config: Option<Config>,
         mode: ConfigRead,
         layout_dir: Option<&Path>,
-    ) -> Result<(Config, bool), ConfigError> {
+    ) -> Result<(Config, LayoutSelections), ConfigError> {
         let mut config = base_config.unwrap_or_default();
         let kdl_config: KdlDocument = kdl_config.parse()?;
 
         let config_options = crate::kdl::options::from_kdl(&kdl_config)?;
-        let mut selects_layout = config_options.default_layout.is_some();
+        let mut layout = LayoutSelections {
+            default_layout: config_options.default_layout.is_some(),
+            layout_dir: config_options.layout_dir.is_some(),
+        };
         config.options = config.options.merge(config_options);
         // Actions resolve a named layout while they parse. Without a configured layout dir they
         // use the session's, which only the loader knows; the stored options keep `None`.
@@ -1242,7 +1245,16 @@ impl Config {
         }
         if let Some(edits) = single_top_level_block(&kdl_config, crate::editor::EDITS_BLOCK)? {
             let patches = crate::editor::patches_from_kdl(edits)?;
-            selects_layout |= patches.iter().any(|patch| patch.path == ["default_layout"]);
+            // A reset restores the value from before the edits block, including any setting
+            // declared by this layer outside the block.
+            let edits_select = |option: &str| {
+                patches
+                    .iter()
+                    .rfind(|patch| patch.path == [option])
+                    .is_some_and(|patch| !patch.reset)
+            };
+            layout.default_layout |= edits_select("default_layout");
+            layout.layout_dir |= edits_select("layout_dir");
             config = crate::editor::apply_with(&config, &patches, mode, |error| {
                 ConfigError::new_kdl_error(error, edits.span().offset(), edits.span().len())
             })?;
@@ -1254,7 +1266,7 @@ impl Config {
                 .unwrap_or_else(|| kdl_config.span());
             ConfigError::new_kdl_error(error, span.offset(), span.len())
         })?;
-        Ok((config, selects_layout))
+        Ok((config, layout))
     }
     /// The whole configuration as KDL text. `Err` when a keybinding or context menu item holds
     /// an action with no config spelling: the text is refused rather than written without it.

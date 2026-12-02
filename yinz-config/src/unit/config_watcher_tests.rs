@@ -162,6 +162,23 @@ fn named_main_reload_preserves_repository_base_and_discovers_new_drop_ins() {
     expect_mouse_mode(true);
 }
 
+fn watch_site_backed_first_run(home: &Path, site: &Path) -> (Config, Watching) {
+    use std::fs;
+
+    let search = ConfigSearch::new(
+        Some(home.to_owned()),
+        home.with_file_name("platform"),
+        site.to_owned(),
+    );
+    let (initial, choice) = Config::select_named_config(None, None, &search).unwrap();
+    assert_eq!(choice.site_dir(), Some(site));
+    fs::create_dir(home).unwrap();
+    let main = home.join("config.kdl");
+    fs::write(&main, FIRST_RUN_CONFIG).unwrap();
+    let watcher = Watching::start_with_dirs(main, ConfigWatchDirs::Named(choice), |_| {});
+    (initial, watcher)
+}
+
 #[test]
 fn named_first_run_watcher_publishes_site_and_user_layers_together() {
     use std::fs;
@@ -171,11 +188,6 @@ fn named_first_run_watcher_publishes_site_and_user_layers_together() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let site = root.path().join("system");
-    let search = ConfigSearch::new(
-        Some(home.clone()),
-        root.path().join("platform"),
-        site.clone(),
-    );
     let site_overlays = site.join("config.d");
     fs::create_dir_all(&site_overlays).unwrap();
     fs::create_dir(site.join("layouts")).unwrap();
@@ -190,12 +202,8 @@ fn named_first_run_watcher_publishes_site_and_user_layers_together() {
         format!("mouse_mode {mouse}\ndefault_mode \"normal\"\ndefault_layout \"siteboard\"")
     };
     fs::write(&site_file, site_settings(false)).unwrap();
-    let (initial, choice) = Config::select_named_config(None, None, &search).unwrap();
+    let (initial, watcher) = watch_site_backed_first_run(&home, &site);
     assert_eq!(initial.options.mouse_mode, Some(false));
-    fs::create_dir(&home).unwrap();
-    let main = home.join("config.kdl");
-    fs::write(&main, FIRST_RUN_CONFIG).unwrap();
-    let watcher = Watching::start_with_dirs(main, ConfigWatchDirs::Named(choice), |_| {});
 
     Config::write_managed_fragment(&home.join("config.d"), r#"default_mode "locked""#).unwrap();
     let expect_publication = |mouse, padding, base: &Path| {
@@ -229,6 +237,113 @@ fn named_first_run_watcher_publishes_site_and_user_layers_together() {
     Config::write_managed_fragment(&home.join("config.d"), r#"default_layout "siteboard""#)
         .unwrap();
     expect_publication(true, 4.0, &home);
+}
+
+#[test]
+fn named_first_run_watcher_reset_keeps_inherited_site_layout() {
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let site = root.path().join("system");
+    fs::create_dir_all(site.join("config.d")).unwrap();
+    fs::create_dir(site.join("layouts")).unwrap();
+    fs::write(
+        site.join("config.d/site.kdl"),
+        r#"default_layout "siteboard""#,
+    )
+    .unwrap();
+    fs::write(
+        site.join("layouts/siteboard.kdl"),
+        "layout { pane; }\nterminal { padding 2; }",
+    )
+    .unwrap();
+    let (_, watcher) = watch_site_backed_first_run(&home, &site);
+
+    fs::create_dir(home.join("config.d")).unwrap();
+    fs::write(
+        home.join("config.d/user.kdl"),
+        "configuration_edits { reset \"default_layout\"; }\nterminal { ligatures false; }",
+    )
+    .unwrap();
+    watcher.expect(Some(false), 2.0, None);
+    assert!(!home.join("layouts/siteboard.kdl").exists());
+}
+
+#[test]
+fn named_first_run_watcher_prefers_user_implicit_default_layout() {
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let site = root.path().join("system");
+    fs::create_dir_all(site.join("layouts")).unwrap();
+    fs::write(
+        site.join("layouts/default.kdl"),
+        "layout { pane; }\nterminal { padding 2; }",
+    )
+    .unwrap();
+    let (_, watcher) = watch_site_backed_first_run(&home, &site);
+    let main = home.join("config.kdl");
+    fs::write(&main, "terminal { ligatures false; }").unwrap();
+    watcher.expect(Some(false), 2.0, None);
+
+    fs::create_dir(home.join("layouts")).unwrap();
+    let user_default = home.join("layouts/default.kdl");
+    fs::write(&user_default, "layout { pane; }\nterminal { padding 4; }").unwrap();
+    fs::write(&main, "terminal { ligatures true; }").unwrap();
+    watcher.expect(Some(true), 4.0, None);
+
+    fs::remove_file(user_default).unwrap();
+    fs::write(&main, "terminal { ligatures false; }").unwrap();
+    watcher.expect(Some(false), 2.0, None);
+}
+
+#[test]
+fn named_first_run_watcher_uses_user_repository_base_for_layout_dir_override() {
+    use std::fs;
+    use yinz_types::input::layout::RunPluginLocation;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let site = root.path().join("system");
+    fs::create_dir_all(site.join("config.d")).unwrap();
+    fs::create_dir(site.join("layouts")).unwrap();
+    fs::write(
+        site.join("config.d/site.kdl"),
+        r#"default_layout "siteboard"
+plugins { from_site repo="./site-tools"; }"#,
+    )
+    .unwrap();
+    let layout = |padding| {
+        format!(
+            "layout {{ pane; }}\nterminal {{ padding {padding}; }}\nplugins {{ from_layout repo=\"./tools\"; }}"
+        )
+    };
+    fs::write(site.join("layouts/siteboard.kdl"), layout(2)).unwrap();
+    let (_, watcher) = watch_site_backed_first_run(&home, &site);
+
+    let override_dir = home.join("custom-layouts");
+    fs::create_dir(&override_dir).unwrap();
+    fs::write(override_dir.join("siteboard.kdl"), layout(4)).unwrap();
+    fs::create_dir(home.join("config.d")).unwrap();
+    fs::write(
+        home.join("config.d/user.kdl"),
+        format!("layout_dir {:?}", override_dir.to_str().unwrap()),
+    )
+    .unwrap();
+    watcher.expect(None, 4.0, None);
+    let changes = watcher.changes.lock();
+    let aliases = &changes.last().unwrap().config.plugins.aliases;
+    for (alias, expected) in [
+        ("from_layout", home.join("tools")),
+        ("from_site", site.join("site-tools")),
+    ] {
+        let RunPluginLocation::Git(plugin) = &aliases[alias].location else {
+            panic!("expected a local repository for {alias}");
+        };
+        assert_eq!(Path::new(&plugin.repo), expected);
+    }
 }
 
 impl Drop for Watching {
