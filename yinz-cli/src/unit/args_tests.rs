@@ -130,16 +130,61 @@ fn native_session_options_misplaced_flags_keep_their_meaning() {
 }
 
 #[test]
+fn native_session_options_misplaced_create_index_retries_keep_overrides() {
+    let mut argv = vec![
+        "yinz",
+        "terminal",
+        "--index",
+        "0",
+        "options",
+        "--pane-frames",
+        "false",
+        "--create",
+    ];
+    let error = try_parse_cli(argv.iter().copied()).unwrap_err().to_string();
+    assert!(error.contains("first remove the trailing --create, keeping your session options. Retry to attach by index"), "{error}");
+    assert!(
+        error.contains("also replace --index and its value with --create NAME"),
+        "{error}"
+    );
+
+    assert_eq!(argv.pop(), Some("--create"));
+    let Some(Command::Terminal(attach)) = try_parse_cli(argv.iter().copied()).unwrap().command
+    else {
+        panic!("expected terminal")
+    };
+    assert_eq!(attach.index, Some(0));
+    assert!(!attach.create);
+    assert_eq!(attach.session_options().unwrap().pane_frames, Some(false));
+
+    argv[2..4].copy_from_slice(&["--create", "demo"]);
+    let Some(Command::Terminal(create)) = try_parse_cli(argv).unwrap().command else {
+        panic!("expected terminal")
+    };
+    assert!(create.create);
+    assert_eq!(create.index, None);
+    assert_eq!(create.session_name.as_deref(), Some("demo"));
+    assert_eq!(create.session_options(), attach.session_options());
+}
+
+#[test]
 fn native_session_options_misplaced_create_respects_destination() {
-    for (prefix, hint) in [
-        (&["terminal", "--index", "0"][..], "remove --create to attach by index, or replace --index and its value with --create NAME"),
-        (&["terminal", "--remote", "box", "demo"], "configure the session on the remote host"),
-        (&["--remote=box", "terminal", "demo"], "configure the session on the remote host"),
+    for prefix in [
+        &["terminal", "--remote", "box", "demo"][..],
+        &["--remote=box", "terminal", "demo"],
     ] {
-        let error = try_parse_cli(["yinz"].into_iter().chain(prefix.iter().copied())
-            .chain(["options", "--pane-frames", "false", "--create"])).unwrap_err();
+        let error = try_parse_cli(["yinz"].into_iter().chain(prefix.iter().copied()).chain([
+            "options",
+            "--pane-frames",
+            "false",
+            "--create",
+        ]))
+        .unwrap_err();
         let text = error.to_string();
-        assert!(text.contains(hint), "{text}");
+        assert!(
+            text.contains("configure the session on the remote host"),
+            "{text}"
+        );
         assert!(!text.contains(TERMINAL_CREATE_EXAMPLE), "{text}");
     }
     let trailing_remote = try_parse_cli([

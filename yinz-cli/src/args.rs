@@ -2897,7 +2897,9 @@ impl TerminalArgs {
             "--layout" | "-l" => "move --layout and its value before `terminal` in your original command",
             "--startup-mode" => "move --startup-mode and its value before `options` in your original command",
             "--create" | "-c" if remote => "to create a remote session, use `yinz terminal --remote HOST --create NAME` and configure the session on the remote host",
-            "--create" | "-c" if self.index.is_some() => "remove --create to attach by index, or replace --index and its value with --create NAME before `options` to create a named session",
+            "--create" | "-c" if self.index.is_some() => return Some(format!(
+                "first remove the trailing {flag}, keeping your session options. Retry to attach by index. To create a named session, also replace --index and its value with --create NAME before retrying"
+            )),
             "--create" | "-c" => return Some(format!("put --create before options, as in `{TERMINAL_CREATE_EXAMPLE}`")),
             _ => return None,
         };
