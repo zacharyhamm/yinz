@@ -393,7 +393,8 @@ fn native_headless_creates_and_reattaches_with_structured_content() {
 fn native_headless_session_options_override_layout_shell() {
     let fixture = NativeFixture::new();
     let root = fixture.fixture.path();
-    let shells = [root.join("a"), root.join("b"), root.join("c")];
+    // Exercise KDL escaping even when the test run parent has a simple name.
+    let shells = [root.join("a\""), root.join("b\""), root.join("c")];
     const MARKER: &str = "explicit-shell-ran";
     for (shell, marker) in shells
         .iter()
@@ -407,17 +408,17 @@ fn native_headless_session_options_override_layout_shell() {
     fs::write(
         &fixture.config,
         format!(
-            "{}default_shell \"{}\"\n",
+            "{}default_shell {}\n",
             native_config(NATIVE_PADDING),
-            shells[0].display()
+            kdl::KdlValue::from(shells[0].to_str().unwrap())
         ),
     )
     .unwrap();
     fs::write(
         &fixture.layout,
         format!(
-            "default_shell \"{}\"\nlayout {{ pane; }}",
-            shells[1].display()
+            "default_shell {}\nlayout {{ pane; }}",
+            kdl::KdlValue::from(shells[1].to_str().unwrap())
         ),
     )
     .unwrap();

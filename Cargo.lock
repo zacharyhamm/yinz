@@ -6961,6 +6961,7 @@ dependencies = [
  "insta",
  "interprocess",
  "isahc",
+ "kdl",
  "log",
  "miette 7.6.0",
  "names",

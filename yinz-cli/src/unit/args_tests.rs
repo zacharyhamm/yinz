@@ -32,6 +32,41 @@ fn native_session_options_keep_literal_targets_and_native_flags() {
 }
 
 #[test]
+fn native_session_options_literal_parent_diagnostics() {
+    use clap::error::ErrorKind;
+    for flag in ["-h", "--help"] {
+        let help = try_parse_cli(["yinz", "terminal", "options", "--create", flag]).unwrap_err();
+        let expected = try_parse_cli(["yinz", "terminal", flag]).unwrap_err();
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+        assert_eq!(help.to_string(), expected.to_string());
+    }
+    let parse_mode =
+        |name| try_parse_cli(["yinz", "terminal", name, "--startup-mode", "mistake"]).unwrap_err();
+    let error = parse_mode("options");
+    assert_eq!(error.kind(), ErrorKind::ValueValidation);
+    assert_eq!(error.to_string(), parse_mode("demo").to_string());
+
+    let child =
+        try_parse_cli(["yinz", "terminal", "options", "--pane-frames", "mistake"]).unwrap_err();
+    assert!(child.to_string().contains("mistake"));
+    let mixed = try_parse_cli([
+        "yinz",
+        "terminal",
+        "options",
+        "--pane-frames",
+        "false",
+        "--create",
+    ])
+    .unwrap_err();
+    assert!(mixed.to_string().contains("unexpected argument '--create'"));
+    let unknown = try_parse_cli(["yinz", "terminal", "options", "--create", "--typo"]).unwrap_err();
+    assert!(unknown.to_string().contains("unexpected argument '--typo'"));
+    let named =
+        try_parse_cli(["yinz", "terminal", "demo", "options", "--create", "--help"]).unwrap_err();
+    assert_eq!(named.kind(), ErrorKind::UnknownArgument);
+}
+
+#[test]
 fn native_session_options_parse_explicit_overrides_and_selectors() {
     for (prefix, session, name, index, create) in [
         (

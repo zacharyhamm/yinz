@@ -165,21 +165,31 @@ impl CliArgs {
     pub fn try_parse_invocation(
         argv: impl IntoIterator<Item = impl Into<OsString>>,
     ) -> Result<Self, clap::Error> {
+        use clap::error::{ContextKind, ErrorKind};
+
         let argv: Vec<_> = argv.into_iter().map(Into::into).collect();
         let parsed = Self::try_parse_from(&argv);
-        // A named child or a child with an override is unambiguous. Retry an
-        // empty nameless child, or a rejected old spelling with flags after
-        // the name, against the original positional grammar.
+        let ambiguous_child = |args: &Self| {
+            matches!(&args.command, Some(Command::Terminal(terminal))
+                if terminal.session_name.is_none() && terminal.session_options() == Some(&CliOptions::default()))
+        };
         match &parsed {
-            Ok(Self {
-                command: Some(Command::Terminal(args)),
-                ..
-            }) if args.session_name.is_none()
-                && args.session_options() == Some(&CliOptions::default()) => {},
+            Ok(args) if ambiguous_child(args) => {},
             Err(error)
-                if error.use_stderr()
+                if error.kind() == ErrorKind::UnknownArgument
                     && argv.iter().any(|arg| arg == "terminal")
-                    && argv.iter().any(|arg| arg == "options") => {},
+                    && argv.iter().any(|arg| arg == "options") =>
+            {
+                // Inspect what Clap consumed before rejecting the flag. A name
+                // or a parsed override already identifies the child grammar.
+                let partial = Self::command()
+                    .ignore_errors(true)
+                    .try_get_matches_from(&argv)
+                    .and_then(|mut matches| Self::from_arg_matches_mut(&mut matches));
+                if !partial.as_ref().is_ok_and(ambiguous_child) {
+                    return parsed;
+                }
+            },
             _ => return parsed,
         }
         let literal = Self::command().mut_subcommand("terminal", |terminal| {
@@ -189,8 +199,22 @@ impl CliArgs {
         });
         match literal.try_get_matches_from(&argv) {
             Ok(mut matches) => Self::from_arg_matches_mut(&mut matches),
-            Err(error) if error.kind() == clap::error::ErrorKind::ArgumentConflict => Err(error),
-            Err(_) => parsed,
+            // Display the complete parent help, including its subcommands,
+            // inherited flag descriptions and examples.
+            Err(error) if error.kind() == ErrorKind::DisplayHelp => {
+                Self::try_parse_from([argv[0].as_os_str(), "terminal".as_ref(), "--help".as_ref()])
+            },
+            // If neither grammar recognizes the flag, retain the original
+            // child diagnostic. Otherwise the positional parser got farther.
+            Err(error)
+                if error.kind() == ErrorKind::UnknownArgument
+                    && parsed.as_ref().is_err_and(|child| {
+                        child.get(ContextKind::InvalidArg) == error.get(ContextKind::InvalidArg)
+                    }) =>
+            {
+                parsed
+            },
+            Err(error) => Err(error),
         }
     }
 }
