@@ -2853,8 +2853,8 @@ fn detected_agent_theme_retention_starts_enriches_and_ends_on_control_channel() 
 }
 
 #[test]
-fn claude_question_retires_when_its_owner_exits_with_a_waiting_status_file() {
-    use crate::claude_turn::tests::run_question_hook;
+fn claude_question_discovery_and_retirement_follow_the_native_request() {
+    use crate::claude_turn::tests::{run_question_hook, QuestionFixture};
     use crate::questions::{request, Answer, Submission};
     use serde_json::{json, Value};
 
@@ -2880,11 +2880,31 @@ fn claude_question_retires_when_its_owner_exits_with_a_waiting_status_file() {
         "waitingFor":"input needed",
         "statusUpdatedAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
     }).to_string();
-    let launch = |token| {
+    let transcript = registry.with_extension("jsonl");
+    let tool_use = |id: &str| {
+        json!({"sessionId":"conversation", "type":"assistant",
+        "message":{"content":[{"type":"tool_use","id":id,"name":"AskUserQuestion"}]}})
+    };
+    let append = |row: Value| {
+        use std::io::Write;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&transcript)
+                .unwrap(),
+            "{row}"
+        )
+        .unwrap();
+    };
+    append(tool_use("first"));
+    let launch = |token, fixture| {
         let sockets = sockets.to_owned();
         let reference = reference.to_owned();
         let registry = registry.clone();
-        std::thread::spawn(move || run_question_hook(&sockets, &reference, (pid, token), registry))
+        std::thread::spawn(move || {
+            run_question_hook(&sockets, &reference, (pid, token), registry, fixture)
+        })
     };
     let finish = |hook: JoinHandle<Result<Vec<u8>>>| {
         wait_until(|| hook.is_finished(), "Claude question hook to exit");
@@ -2901,12 +2921,32 @@ fn claude_question_retires_when_its_owner_exits_with_a_waiting_status_file() {
         );
         token.unwrap()
     };
-    assert!(finish(launch(started - 1)).is_empty());
+    assert!(finish(launch(started - 1, QuestionFixture::default())).is_empty());
     assert!(query().is_null());
 
-    let live = launch(started);
-    // Exercise publication after the former one-second startup deadline.
-    std::thread::sleep(Duration::from_millis(1200));
+    let unavailable = QuestionFixture {
+        discovery: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let missing = unavailable.missing.clone();
+    let expired = launch(started, unavailable);
+    missing.wait_until("first missing registry read", TEST_TIMEOUT, |at| *at);
+    assert!(finish(expired).is_empty());
+    assert!(query().is_null());
+
+    let fixture = QuestionFixture::default();
+    let missing = fixture.missing.clone();
+    let live = launch(started, fixture);
+    let first = missing.wait_until(
+        "responder to observe missing registry",
+        TEST_TIMEOUT,
+        |at| *at,
+    );
+    missing.wait_until(
+        "discovery to continue past one second",
+        TEST_TIMEOUT,
+        |at| at.filter(|t| t.duration_since(first) >= Duration::from_millis(1200)),
+    );
     std::fs::write(&registry, &waiting).unwrap();
     let mut submission = Submission {
         token: opened(),
@@ -2935,7 +2975,60 @@ fn claude_question_retires_when_its_owner_exits_with_a_waiting_status_file() {
         json!({"Which color?":"Indigo"})
     );
 
-    let replaced = launch(started);
+    let mut previous = "first";
+    for (next, question) in [("second", "Which shape?"), ("third", "Which shape?")] {
+        std::fs::remove_file(&registry).unwrap();
+        let fixture = QuestionFixture {
+            id: previous,
+            text: if previous == "first" {
+                "Which color?"
+            } else {
+                "Which shape?"
+            },
+            ..Default::default()
+        };
+        let missing = fixture.missing.clone();
+        let missed = launch(started, fixture);
+        missing.wait_until("first picker discovery", TEST_TIMEOUT, |at| *at);
+        let mut busy: Value = serde_json::from_str(&waiting).unwrap();
+        busy["status"] = json!("busy");
+        std::fs::write(&registry, busy.to_string()).unwrap();
+        append(
+            json!({"sessionId":"conversation","type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":previous}]}}),
+        );
+        append(tool_use(next));
+        std::fs::write(&registry, &waiting).unwrap();
+        assert!(finish(missed).is_empty());
+        assert!(query().is_null());
+
+        let current = launch(
+            started,
+            QuestionFixture {
+                id: next,
+                text: question,
+                discovery: Duration::from_millis(300),
+                ..Default::default()
+            },
+        );
+        submission.token = opened();
+        submission.answers[0].id = question.into();
+        // A confirmed picker remains answerable beyond its discovery deadline.
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(submit(&submission), true);
+        let result: Value = serde_json::from_slice(&finish(current)).unwrap();
+        assert_eq!(
+            result["hookSpecificOutput"]["decision"]["updatedInput"]["answers"][question],
+            "Indigo"
+        );
+        previous = next;
+    }
+    let active = || QuestionFixture {
+        id: previous,
+        text: "Which shape?",
+        ..Default::default()
+    };
+    let replaced = launch(started, active());
     opened();
     let mut idle: Value = serde_json::from_str(&waiting).unwrap();
     idle["status"] = json!("idle");
@@ -2943,9 +3036,9 @@ fn claude_question_retires_when_its_owner_exits_with_a_waiting_status_file() {
     assert!(finish(replaced).is_empty());
     wait_until(|| query().is_null(), "replaced picker to retire");
     // A newer terminal state also cancels a responder still waiting to register.
-    assert!(finish(launch(started)).is_empty());
+    assert!(finish(launch(started, active())).is_empty());
     std::fs::write(&registry, &waiting).unwrap();
-    let abandoned = launch(started);
+    let abandoned = launch(started, active());
     submission.token = opened();
     // Leave the exited owner unreaped and its registry untouched until the hook retires.
     drop(owner.stdin.take());
@@ -2956,7 +3049,7 @@ fn claude_question_retires_when_its_owner_exits_with_a_waiting_status_file() {
     );
     assert!(submit(&submission)["error"].is_string());
     assert!(owner.wait().unwrap().success());
-    assert!(finish(launch(started)).is_empty());
+    assert!(finish(launch(started, active())).is_empty());
     assert!(query().is_null());
     assert_eq!(std::fs::read_to_string(registry).unwrap(), waiting);
     host.send(&ServerToHostMsg::Terminate);

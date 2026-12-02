@@ -1166,3 +1166,21 @@ fn secret_question_result_is_removed_before_archiving() {
     assert!(event.tool_response.is_none());
     assert!(!normalized.contains("fixture-private-value"));
 }
+
+#[test]
+fn failed_question_diagnostic_is_archived_only_for_nonsecret_groups() {
+    let sentinel = "fixture-private-diagnostic";
+    for flag in ["is_secret", "isSecret"] {
+        for secret in [true, false] {
+            let raw = json!({"hook_event_name":"PostToolUseFailure","tool_name":"request_user_input",
+                "session_id":"s","tool_input":{"questions":[{"id":"public"},{"id":"x",flag:secret}]},
+                "error":sentinel});
+            let (event, normalized) = parse_hook_event("codex", raw.to_string()).unwrap();
+            let capture = yinz_types::agent::tool_capture::prepare("codex", &event).unwrap();
+            assert_eq!(capture.status, "failed");
+            assert_eq!(event.error.is_some(), !secret);
+            assert_eq!(capture.error.is_some(), !secret);
+            assert_eq!(normalized.contains(sentinel), !secret);
+        }
+    }
+}

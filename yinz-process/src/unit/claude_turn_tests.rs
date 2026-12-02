@@ -17,15 +17,35 @@ fn hook() -> HookEvent {
     }
 }
 
+pub(crate) struct QuestionFixture {
+    pub id: &'static str,
+    pub text: &'static str,
+    pub discovery: Duration,
+    pub missing: yinz_test_support::Watched<Option<Instant>>,
+}
+
+impl Default for QuestionFixture {
+    fn default() -> Self {
+        Self {
+            id: "first",
+            text: "Which color?",
+            discovery: QUESTION_DISCOVERY_TIMEOUT,
+            missing: Default::default(),
+        }
+    }
+}
+
 pub(crate) fn run_question_hook(
     sockets: &Path,
     reference: &str,
     identity: (u32, u64),
     registry: PathBuf,
+    fixture: QuestionFixture,
 ) -> Result<Vec<u8>> {
     let raw = json!({
         "session_id":"conversation", "hook_event_name":"PermissionRequest", "tool_name":"AskUserQuestion",
-        "tool_input":{"questions":[{"question":"Which color?", "header":"Color",
+        "transcript_path":registry.with_extension("jsonl"), "tool_use_id":fixture.id,
+        "tool_input":{"questions":[{"question":fixture.text, "header":"Color",
                                     "options":[{"label":"Blue","description":""}]}]}
     });
     let status = ClaudeStatusObservation {
@@ -39,8 +59,45 @@ pub(crate) fn run_question_hook(
         raw,
         || Some((identity, status)),
         &mut output,
+        fixture.discovery,
+        || *fixture.missing.lock() = Some(Instant::now()),
     )?;
     Ok(output)
+}
+
+#[test]
+fn claude_question_transcript_retires_on_completion_or_supersession() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("root.jsonl");
+    let row =
+        |role, block| json!({"sessionId":"conversation","type":role,"message":{"content":[block]}});
+    let call = |id| {
+        row(
+            "assistant",
+            json!({"type":"tool_use","name":"AskUserQuestion","id":id}),
+        )
+    };
+    let result = |id| row("user", json!({"type":"tool_result","tool_use_id":id}));
+    for terminal in [result("first"), call("second")] {
+        let mut file = std::fs::File::create(&path).unwrap();
+        let hook = HookEvent {
+            tool_use_id: Some("first".into()),
+            transcript_path: Some(path.to_str().unwrap().into()),
+            ..hook()
+        };
+        let mut request = question::Request::open(&hook).unwrap();
+        assert_eq!(request.current(), Some(false));
+        writeln!(file, "{}", call("first")).unwrap();
+        writeln!(file, "{}", result("unrelated")).unwrap();
+        let mut sidechain = call("child");
+        sidechain["isSidechain"] = true.into();
+        writeln!(file, "{sidechain}").unwrap();
+        assert_eq!(request.current(), Some(true));
+        write!(file, "{terminal}").unwrap();
+        assert_eq!(request.current(), Some(false));
+        writeln!(file).unwrap();
+        assert_eq!(request.current(), None);
+    }
 }
 
 #[test]

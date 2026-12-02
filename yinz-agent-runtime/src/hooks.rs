@@ -133,13 +133,14 @@ fn parse_provider_hook_event(
     {
         // Native tool results can echo a password verbatim. Drop the result before
         // normalization builds a second (archive) preview of it.
-        for key in ["tool_response", "tool_capture"] {
+        for key in ["tool_response", "tool_capture", "error"] {
             if let Some(fields) = raw.as_object_mut() {
                 fields.remove(key);
             }
         }
         event.tool_response = None;
         event.tool_capture = None;
+        event.error = None;
         json = serde_json::to_string(&raw)?;
     }
     let Some((start, tail, mut transcript)) = transcript_tail(&raw) else {

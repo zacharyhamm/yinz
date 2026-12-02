@@ -18,6 +18,7 @@ use yinz_types::agent::HookEvent;
 mod notifications;
 mod permissions;
 mod prompts;
+mod question;
 mod recovery;
 
 pub const OBSERVER_FLAG: &str = "--claude-turn-observer";
@@ -1496,8 +1497,12 @@ pub fn answer_question(paths: &yinz_runtime::RuntimePaths, reference: &str) -> R
             Some((identity, ClaudeStatusObservation::new(identity.0)?))
         },
         std::io::stdout(),
+        QUESTION_DISCOVERY_TIMEOUT,
+        || {},
     )
 }
+
+const QUESTION_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn answer_question_from(
     sockets: &Path,
@@ -1505,6 +1510,8 @@ fn answer_question_from(
     raw: Value,
     owner: impl FnOnce() -> Option<((u32, u64), ClaudeStatusObservation)>,
     mut output: impl Write,
+    discovery_timeout: Duration,
+    missing_record: impl Fn(),
 ) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     let hook: HookEvent =
@@ -1524,6 +1531,9 @@ fn answer_question_from(
     };
     let (pid, started) = identity;
     let Some(since) = since_ms(started) else {
+        return Ok(());
+    };
+    let Some(mut request) = question::Request::open(&hook) else {
         return Ok(());
     };
     let generation = |record: &Value| {
@@ -1546,16 +1556,22 @@ fn answer_question_from(
     runtime.block_on(async {
         let mut system = System::new();
         // Claude starts the permission handler before publishing the native picker.
-        let lifetime = Duration::from_secs(yinz_types::agent::CLAUDE_QUESTION_TIMEOUT_SECONDS);
-        let first = tokio::time::timeout(lifetime, async {
+        let first = tokio::time::timeout(discovery_timeout, async {
             let mut tick = tokio::time::interval(Duration::from_millis(100));
             loop {
                 tick.tick().await;
                 if !incarnation_alive(&mut system, identity) {
                     break None;
                 }
-                if let Some(record) = status.process_record(pid, since) {
+                let record = status.process_record(pid, since);
+                let Some(active) = request.current() else {
+                    break None;
+                };
+                if let Some(record) = record {
                     if let Some(opened) = generation(&record) {
+                        if !active {
+                            continue;
+                        }
                         break Some(opened);
                     }
                     // A subsequent idle state, different picker, or session switch ends this hook.
@@ -1567,6 +1583,8 @@ fn answer_question_from(
                     {
                         break None;
                     }
+                } else {
+                    missing_record();
                 }
             }
         })
@@ -1586,12 +1604,17 @@ fn answer_question_from(
         tokio::pin!(answer);
         // Claude can leave the losing hook alive after the TUI answers. A change
         // of picker generation retires it even when the next text is identical.
+        let mut still_open = || {
+            incarnation_alive(&mut system, identity)
+                && picker() == Some(opened)
+                && request.current() == Some(true)
+        };
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         let (answers, mut client) = loop {
             tokio::select! {
                 result = &mut answer => break result?,
                 _ = tick.tick() => {
-                    if !incarnation_alive(&mut system, identity) || picker() != Some(opened) {
+                    if !still_open() {
                         return Ok(());
                     }
                 }
@@ -1602,7 +1625,7 @@ fn answer_question_from(
             "hookEventName":"PermissionRequest",
             "decision":{"behavior":"allow","updatedInput":input}
         }});
-        if picker() != Some(opened) || !incarnation_alive(&mut system, identity) {
+        if !still_open() {
             return Ok(());
         }
         serde_json::to_writer(&mut output, &result).context("answer native Claude question")?;
