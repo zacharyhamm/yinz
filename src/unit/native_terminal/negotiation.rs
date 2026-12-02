@@ -88,7 +88,7 @@ pub(super) fn start_images(mode: &str) -> NativeFixture {
     let capture = path.join("create.frames");
     fixture.capture_until(
         SESSION,
-        &mut fixture.terminal(SESSION, true, &capture),
+        &mut fixture.headless_terminal(SESSION, true, &capture),
         &capture,
         "initial native repaint",
         |recording| {
@@ -1678,7 +1678,7 @@ fn attachment_generation_graphical_keybinding_keeps_source_until_promotion() {
         let capture = root.join(format!("{name}.frames"));
         fixture.capture_until(
             name,
-            &mut fixture.terminal(name, true, &capture),
+            &mut fixture.headless_terminal(name, true, &capture),
             &capture,
             "pane ready",
             |recording| {

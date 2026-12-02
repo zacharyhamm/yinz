@@ -72,7 +72,7 @@ fn start_named(fixture: &NativeFixture, name: &str, marker: &str) {
     let capture = fixture.fixture.path().join(format!("{name}.frames"));
     fixture.capture_until(
         name,
-        &mut fixture.terminal(name, true, &capture),
+        &mut fixture.headless_terminal(name, true, &capture),
         &capture,
         marker,
         |recording| recording.grid_and_marker(marker).is_some(),
@@ -126,6 +126,7 @@ fn native_headless_index_uses_the_default_list_and_ansi_attachment_order() {
     command
         .args([
             "terminal",
+            "--headless",
             "--index",
             "1",
             "--duration-secs",
@@ -294,7 +295,7 @@ fn native_headless_index_never_resurrects_a_disappearing_responder() {
     let recording = fixture.capture_until(
         name,
         fixture
-            .terminal(name, false, &capture)
+            .headless_terminal(name, false, &capture)
             .arg("--duration-secs")
             .arg("30"),
         &capture,

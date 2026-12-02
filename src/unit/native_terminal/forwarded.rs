@@ -829,7 +829,7 @@ fn start_forward() -> NativeFixture {
     let capture = path.join("create.frames");
     fixture.capture_until(
         FORWARD,
-        &mut fixture.terminal(FORWARD, true, &capture),
+        &mut fixture.headless_terminal(FORWARD, true, &capture),
         &capture,
         "the forward fixture",
         |recording| recording.grid_and_marker("READY").is_some(),
