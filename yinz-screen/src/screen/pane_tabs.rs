@@ -87,19 +87,24 @@ impl Screen {
                 layout,
                 existing,
             } => {
-                let bytes = layout
-                    .tabs
-                    .iter()
-                    .try_fold(0, |sum, slot| {
-                        yinz_types::data::pane_metadata_bytes(&slot.metadata)
-                            .map(|bytes| sum + bytes)
-                    })
-                    .map_err(|e| anyhow!(e))?;
                 anyhow::ensure!(
-                    bytes == 0 || !self.warp.metadata_write_blocked(pane_id),
+                    !self.warp.metadata_write_blocked(pane_id)
+                        || layout.tabs.iter().all(|slot| slot.metadata.is_empty()),
                     "destination does not support pane metadata"
                 );
-                self.check_metadata_capacity(bytes)?;
+                let owner = self
+                    .tab_containing_pane(pane_id)
+                    .and_then(|tab| tab.get_pane_with_id(pane_id))
+                    .context("pane tabs mount pane not found")?;
+                let before = yinz_types::data::pane_metadata_bytes(owner.metadata())
+                    .map_err(|e| anyhow!(e))?;
+                let after = yinz_types::input::layout::pane_tab_mount_metadata_bytes(
+                    owner.metadata(),
+                    &layout,
+                    existing,
+                )
+                .map_err(|e| anyhow!(e))?;
+                self.check_metadata_capacity(after.saturating_sub(before))?;
                 self.tab_containing_pane_mut(pane_id)
                     .context("pane tabs mount pane not found")?
                     .mount_pane_tabs(pane_id, layout, existing, client)?

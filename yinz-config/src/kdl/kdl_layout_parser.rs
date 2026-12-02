@@ -566,11 +566,7 @@ impl<'a> KdlLayoutParser<'a> {
         Ok(merged)
     }
 
-    fn validate_bubblewrap_layout(
-        &self,
-        layout: &Layout,
-        node: &KdlNode,
-    ) -> Result<(), ConfigError> {
+    fn validate_expanded_layout(&self, layout: &Layout, node: &KdlNode) -> Result<(), ConfigError> {
         let validate_run = |run: &Option<Run>| {
             if matches!(run, Some(Run::Command(command)) if command.target.is_bubblewrap() && command.command.as_os_str().is_empty())
             {
@@ -599,6 +595,13 @@ impl<'a> KdlLayoutParser<'a> {
             floating.extend(panes.values().flatten());
         }
         while let Some(pane) = tiled.pop() {
+            if !pane.children.is_empty() && !pane.metadata.is_empty() {
+                return Err(kdl_parsing_error!(
+                    "Split containers cannot retain pane metadata; put it on a leaf pane"
+                        .to_owned(),
+                    node
+                ));
+            }
             validate_run(&pane.run)?;
             tiled.extend(&pane.children);
         }
@@ -2863,7 +2866,7 @@ impl<'a> KdlLayoutParser<'a> {
             .swap_floating_layouts
             .append(&mut swap_floating_layouts);
         if let Some(node) = kdl_swap_layout.nodes().first() {
-            self.validate_bubblewrap_layout(&existing_layout, node)?;
+            self.validate_expanded_layout(&existing_layout, node)?;
         }
         Ok(existing_layout)
     }
@@ -3042,7 +3045,7 @@ impl<'a> KdlLayoutParser<'a> {
                 layout_node
             ));
         }
-        self.validate_bubblewrap_layout(&layout, layout_node)?;
+        self.validate_expanded_layout(&layout, layout_node)?;
         Ok(layout)
     }
 }

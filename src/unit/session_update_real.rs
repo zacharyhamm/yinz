@@ -494,6 +494,7 @@ fn migration_with_web(rollback: bool, web: bool) {
             UpdateCommand::ReleaseMigration {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
+                destination_pane_metadata: false,
             },
         )
         .unwrap();
@@ -645,6 +646,7 @@ fn live_update_retries_partial_source_readoption_after_transient_supervisor_fail
             UpdateCommand::ReleaseMigration {
                 snapshot: path.clone(),
                 forward_agent_reports: false,
+                destination_pane_metadata: false,
             },
         )
         .unwrap();
@@ -735,6 +737,7 @@ fn live_update_preserves_sparse_terminal_identities_and_next_allocation() {
             UpdateCommand::ReleaseMigration {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
+                destination_pane_metadata: false,
             },
         )
         .unwrap();
@@ -833,6 +836,7 @@ fn retired_source_duplicate_update_returns_the_original_active_operation() {
             UpdateCommand::ReleaseMigration {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
+                destination_pane_metadata: false,
             },
         )
         .unwrap();
@@ -1030,6 +1034,7 @@ fn live_update_lays_out_adopted_tabs_for_the_replacement_screen() {
             UpdateCommand::ReleaseMigration {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
+                destination_pane_metadata: false,
             },
         )
         .unwrap();
@@ -1164,6 +1169,7 @@ fn live_update_preserves_layout_defaults_for_new_tabs() {
             UpdateCommand::ReleaseMigration {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
+                destination_pane_metadata: false,
             },
         )
         .unwrap();
@@ -1292,6 +1298,7 @@ fn live_update_carries_theme_directory_themes_to_the_replacement() {
             UpdateCommand::ReleaseMigration {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
+                destination_pane_metadata: false,
             },
         )
         .unwrap();
@@ -1408,6 +1415,7 @@ fn fixture_unwind_stops_retired_source_private_destination_and_adopted_panes() {
             UpdateCommand::ReleaseMigration {
                 snapshot: snapshot.clone(),
                 forward_agent_reports: false,
+                destination_pane_metadata: false,
             },
         )
         .unwrap();

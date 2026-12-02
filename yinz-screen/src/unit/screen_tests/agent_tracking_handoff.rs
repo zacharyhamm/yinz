@@ -1845,6 +1845,7 @@ fn release_for_live_update(
         client: CLIENT,
         deadline: Instant::now() + yinz_test_support::default_timeout(),
         forward_agent_reports: forward,
+        destination_pane_metadata: false,
         reply,
     });
     let defer = |source: &mut Screen| {

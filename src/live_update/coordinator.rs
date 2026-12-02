@@ -969,12 +969,29 @@ pub(super) fn execute_release(
         reconcile_update_participants(paths, store, source, &release, &migration)?;
         store.journal.migration = Some(migration);
         store.save()?;
+        let destination_pane_metadata = {
+            let transaction = update::transaction::Transaction::open(
+                &inventory.executable,
+                inventory
+                    .assets
+                    .data_dir
+                    .as_deref()
+                    .unwrap_or_else(|| paths.data_dir()),
+                &operation,
+            )?;
+            anyhow::ensure!(
+                transaction.status() == update::transaction::Status::Prepared,
+                "server installation is not prepared for migration"
+            );
+            validate_capabilities(&transaction.binary())?.pane_metadata
+        };
         store.phase(Phase::Transfer)?;
         let released = source.request(
             &operation,
             Command::ReleaseMigration {
                 snapshot: store.journal.snapshot.clone(),
                 forward_agent_reports: true,
+                destination_pane_metadata,
             },
         )?;
         source_forwards = released["agent_reports"].as_bool() == Some(true);

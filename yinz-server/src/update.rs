@@ -402,6 +402,7 @@ fn dispatch(
         Command::ReleaseMigration {
             snapshot,
             forward_agent_reports,
+            destination_pane_metadata,
         } => {
             if !senders
                 .session_update_quiesced
@@ -425,6 +426,7 @@ fn dispatch(
                 snapshot,
                 client,
                 *forward_agent_reports,
+                *destination_pane_metadata,
                 Duration::from_secs(120),
             )?;
             // The complete terminal state stays in the private durable snapshot;

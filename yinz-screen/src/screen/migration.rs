@@ -49,6 +49,7 @@ pub(super) struct MigrationState {
     /// The coordinator takes this source's unapplied agent reports for the replacement,
     /// so the snapshot may carry lifecycle tracking.
     forward_agent_reports: bool,
+    destination_pane_metadata: bool,
 }
 
 struct ReleaseCompletion {
@@ -473,6 +474,7 @@ impl Screen {
                 client,
                 deadline,
                 forward_agent_reports,
+                destination_pane_metadata,
                 reply,
             } => {
                 let result: Result<()> = (|| {
@@ -516,6 +518,7 @@ impl Screen {
                         held,
                         deadline,
                         forward_agent_reports,
+                        destination_pane_metadata,
                         reply.clone(),
                     );
                     self.core
@@ -1659,6 +1662,7 @@ impl super::MigrationController {
         held: HashMap<TerminalId, HeldTerminal>,
         deadline: Instant,
         forward_agent_reports: bool,
+        destination_pane_metadata: bool,
         reply: Reply<SessionMigrationSnapshot>,
     ) {
         self.preparing_migration = None;
@@ -1677,6 +1681,7 @@ impl super::MigrationController {
             replay_tabs: Default::default(),
             pending_host_drain: None,
             forward_agent_reports,
+            destination_pane_metadata,
         });
     }
 
@@ -1701,6 +1706,7 @@ impl super::MigrationController {
             replay_tabs: Default::default(),
             pending_host_drain: None,
             forward_agent_reports: false,
+            destination_pane_metadata: false,
         });
     }
 
@@ -2076,6 +2082,14 @@ impl super::MigrationController {
                 .iter_mut()
                 .map(|(id, tab)| core.migration_tab_snapshot(agents, *id, tab, &addresses))
                 .collect::<Result<_>>()?;
+            if !state.destination_pane_metadata {
+                for tab in &state.snapshot.tabs {
+                    anyhow::ensure!(
+                        !tab.has_pane_metadata().map_err(|e| anyhow!(e))?,
+                        "destination does not support pane metadata"
+                    );
+                }
+            }
             if !state.forward_agent_reports {
                 omit_agent_tracking(&mut state.snapshot);
             }

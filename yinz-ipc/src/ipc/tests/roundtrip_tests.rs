@@ -285,6 +285,7 @@ fn test_client_messages() {
         session_update::Command::ReleaseMigration {
             snapshot: "/tmp/session snapshot.json".into(),
             forward_agent_reports: true,
+            destination_pane_metadata: true,
         },
         session_update::Command::TakeAgentReports,
         session_update::Command::ReplayAgentReports { reports: vec![] },

@@ -168,6 +168,20 @@ fn staged_update_requires_each_contract_independently() {
 }
 
 #[test]
+fn staged_update_defaults_missing_pane_metadata_support_to_false() {
+    let directory = tempfile::tempdir().unwrap();
+    let executable = directory.path().join("yinz");
+    let mut peer = serde_json::to_value(capabilities()).unwrap();
+    assert_eq!(
+        peer.as_object_mut().unwrap().remove("pane_metadata"),
+        Some(true.into())
+    );
+    let script = format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", peer);
+    yinz_test_support::write_warm_script(&executable, &script);
+    assert!(!validate_capabilities(&executable).unwrap().pane_metadata);
+}
+
+#[test]
 fn staged_update_contracts_allow_different_release_labels() {
     let directory = tempfile::tempdir().unwrap();
     let executable = directory.path().join("yinz");

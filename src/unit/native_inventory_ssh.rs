@@ -110,6 +110,7 @@ impl Peer {
         Server::Connected {
             native_render_revision: Some(caps::REVISION),
             warp_companions: false,
+            warp_pane_metadata: false,
             warp_held_terminals: false,
             warp_agent_tracking: false,
             warp_terminal_state: 0,

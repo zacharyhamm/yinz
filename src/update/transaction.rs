@@ -575,7 +575,7 @@ impl Transaction {
         )
     }
 
-    fn binary(&self) -> PathBuf {
+    pub(crate) fn binary(&self) -> PathBuf {
         self.journal.binary_root.join("binary")
     }
     fn generation(&self) -> PathBuf {

@@ -102,6 +102,32 @@ pub struct MigrationTab {
     pub state: TabState,
 }
 
+impl MigrationTab {
+    pub fn has_pane_metadata(&self) -> Result<bool, &'static str> {
+        use crate::input::layout::{layout_metadata_bytes, layout_slot_metadata_bytes};
+        if layout_metadata_bytes(&self.payload.tiled_layout, &self.payload.floating_layout)? != 0 {
+            return Ok(true);
+        }
+        for (variants, _) in &self.state.swap.tiled {
+            for (_, layout) in variants {
+                if layout_metadata_bytes(layout, &[])? != 0 {
+                    return Ok(true);
+                }
+            }
+        }
+        for (variants, _) in &self.state.swap.floating {
+            for (_, panes) in variants {
+                for pane in panes {
+                    if layout_slot_metadata_bytes(&pane.metadata, pane.pane_tabs.as_ref())? != 0 {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MigrationPhase {
     Prepared,

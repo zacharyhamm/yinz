@@ -135,6 +135,7 @@ fn releasing_the_last_tab_retains_source_server_and_durable_recovery_state() {
         client: ClientId::new(1),
         deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
         forward_agent_reports: false,
+        destination_pane_metadata: false,
         reply,
     });
     assert!(screen.transfer.migration.is_some());
@@ -244,6 +245,7 @@ fn cancelling_preparation_releases_the_action_gate_and_rejects_late_barriers() {
         client: ClientId::new(1),
         deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
         forward_agent_reports: false,
+        destination_pane_metadata: false,
         reply,
     });
     let (reply, result) = crossbeam::channel::bounded(1);
@@ -1141,6 +1143,7 @@ fn migration_preflights_wait_or_refuse_each_outstanding_transfer() {
                                 + yinz_test_support::default_timeout(),
                             snapshot: path.clone(),
                             forward_agent_reports: false,
+                            destination_pane_metadata: false,
                             reply,
                         });
                         if blocked {
@@ -1493,6 +1496,7 @@ fn check_mixed_slot_placement(damage: Option<StateDamage>) {
         client,
         deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
         forward_agent_reports: false,
+        destination_pane_metadata: false,
         reply,
     });
     let addresses = vec![

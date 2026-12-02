@@ -61,6 +61,7 @@ fn cold_recovery_worker() {
             SessionCommand::ReleaseMigration {
                 snapshot: store.journal.snapshot.clone(),
                 forward_agent_reports: false,
+                destination_pane_metadata: false,
             },
         )
         .unwrap();

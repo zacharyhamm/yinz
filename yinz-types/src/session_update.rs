@@ -51,6 +51,8 @@ pub enum Command {
         /// tracking; an older coordinator leaves this unset.
         #[serde(default)]
         forward_agent_reports: bool,
+        #[serde(default)]
+        destination_pane_metadata: bool,
     },
     AdoptMigration {
         snapshot: PathBuf,
@@ -142,6 +144,8 @@ pub struct Capabilities {
     pub ssh_bootstrap: usize,
     pub update: u32,
     pub migration: u32,
+    #[serde(default)]
+    pub pane_metadata: bool,
 }
 
 /// All generations on the same host and canonical installation share this identity.

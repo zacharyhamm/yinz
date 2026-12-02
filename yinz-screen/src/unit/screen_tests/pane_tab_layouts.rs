@@ -301,6 +301,121 @@ fn warp_reveals_hidden_pane_tabs_with_each_plugins_metadata() {
 }
 
 #[test]
+fn mount_charges_net_pane_metadata_growth_at_capacity() {
+    use yinz_types::data::{pane_metadata_bytes, MAX_SESSION_METADATA_BYTES};
+    use yinz_types::pane_tabs::PaneTabsCommand;
+
+    for (replacement, dormant, fits) in [
+        ("abcdefgh", None, true),
+        ("", Some(""), true),
+        ("", Some("x"), false),
+    ] {
+        let (mut screen, _loads) = screen_with_plugins();
+        let pane = PaneId::Terminal(TerminalId::new(1));
+        let original = "abcdefgh";
+        screen
+            .update_pane_metadata(pane, "x".into(), Some(original.into()))
+            .unwrap();
+        let before = pane_metadata_bytes(&screen.get_pane_info(pane).unwrap().metadata).unwrap();
+        screen
+            .core
+            .tabs
+            .get_mut(&TAB)
+            .unwrap()
+            .pending_metadata_bytes = MAX_SESSION_METADATA_BYTES - before;
+        let mut layout = strip(1);
+        for slot in &mut layout.tabs {
+            slot.metadata.clear();
+        }
+        layout.tabs[1]
+            .metadata
+            .insert("x".into(), replacement.into());
+        if let Some(value) = dormant {
+            layout.tabs[0].metadata.insert("y".into(), value.into());
+        }
+        let result = screen.pane_tabs_command(
+            PaneTabsCommand::Mount {
+                pane_id: pane,
+                layout,
+                existing: 1,
+            },
+            CLIENT,
+        );
+        if fits {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().to_string().contains("4 MiB"));
+            assert!(screen.get_pane_info(pane).unwrap().pane_tabs.is_none());
+        }
+        assert_eq!(
+            screen.get_pane_info(pane).unwrap().metadata["x"],
+            if fits { replacement } else { original }
+        );
+    }
+}
+
+#[test]
+fn migration_to_legacy_destination_rejects_live_and_dormant_pane_metadata() {
+    use yinz_bus::migration::ScreenRequest;
+    for dormant in [false, true] {
+        let (mut source, _loads) = screen_with_plugins();
+        let mut layout = strip(0);
+        for slot in &mut layout.tabs {
+            slot.metadata.clear();
+        }
+        if dormant {
+            layout.tabs[1].metadata.insert("x".into(), true.into());
+        }
+        let plugin = PluginId::new(2);
+        let pane = PaneId::Plugin(plugin);
+        source
+            .apply_layout(
+                plugin_layout(&layout),
+                vec![],
+                vec![],
+                vec![],
+                [(plugin_run(&layout.tabs[0]), vec![plugin])].into(),
+                TAB,
+                true,
+                CLIENT,
+                None,
+            )
+            .unwrap();
+        source.close_tab_by_id(TabId::new(0)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let operation = uuid::Uuid::new_v4().to_string();
+        let (reply, released) = channels::bounded(1);
+        source.session_migration(ScreenRequest::Release {
+            operation: operation.clone(),
+            snapshot: dir.path().join("session.json"),
+            client: CLIENT,
+            deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
+            forward_agent_reports: false,
+            destination_pane_metadata: false,
+            reply,
+        });
+        if !dormant {
+            source
+                .update_pane_metadata(pane, "x".into(), Some(true.into()))
+                .unwrap();
+        }
+        source.session_migration(ScreenRequest::InputDrained {
+            operation,
+            result: Ok(vec![]),
+        });
+        assert!(released
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .contains("does not support pane metadata"));
+        assert!(source.transfer.migration.is_none());
+        assert!(source
+            .update_pane_metadata(pane, "still_live".into(), Some(true.into()))
+            .unwrap());
+    }
+}
+
+#[test]
 fn migration_reveals_hidden_plugin_strip_with_snapshot_time_metadata() {
     use yinz_bus::migration::ScreenRequest;
     use yinz_bus::pty::{AdoptedPane, AdoptedTabPanes};
@@ -346,6 +461,7 @@ fn migration_reveals_hidden_plugin_strip_with_snapshot_time_metadata() {
         client: CLIENT,
         deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
         forward_agent_reports: false,
+        destination_pane_metadata: true,
         reply,
     });
     assert!(source.transfer.migration.is_some());

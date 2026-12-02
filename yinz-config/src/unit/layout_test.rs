@@ -3982,6 +3982,20 @@ fn pane_metadata_import_limits_apply_after_template_expansion() {
 }
 
 #[test]
+fn pane_metadata_on_expanded_split_containers_is_rejected() {
+    let metadata = r##"metadata=r#"{"x":1}"#"##;
+    for body in [
+        format!("pane {metadata} {{ pane; }}"),
+        format!("pane_template name=\"split\" {metadata} {{ children; }}\n split {{ pane; }}"),
+        format!("swap_tiled_layout name=\"swap\" {{ tab {{ pane {metadata} {{ pane; }}; }}; }}"),
+    ] {
+        let layout = format!("layout {{\n{body}\n}}");
+        let error = crate::kdl::layout::from_kdl(&layout, None, None, None).unwrap_err();
+        assert!(format!("{error:?}").contains("leaf pane"), "{error:?}");
+    }
+}
+
+#[test]
 fn pane_metadata_children_require_inline_json() {
     for pane in [
         "pane { metadata; }",

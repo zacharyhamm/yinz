@@ -801,20 +801,30 @@ pub fn layout_slot_metadata_bytes(
     tabs: Option<&crate::pane_tabs::PaneTabsLayout>,
 ) -> Result<usize, &'static str> {
     use crate::data::pane_metadata_bytes;
+    match tabs {
+        Some(tabs) => pane_tab_mount_metadata_bytes(map, tabs, tabs.active),
+        None => pane_metadata_bytes(map),
+    }
+}
+
+pub fn pane_tab_mount_metadata_bytes(
+    map: &crate::data::PaneMetadataMap,
+    tabs: &crate::pane_tabs::PaneTabsLayout,
+    existing: usize,
+) -> Result<usize, &'static str> {
+    use crate::data::pane_metadata_bytes;
     let mut active_bytes = pane_metadata_bytes(map)?;
     let mut dormant_bytes = 0;
-    if let Some(tabs) = tabs {
-        for (index, descriptor) in tabs.tabs.iter().enumerate() {
-            let bytes = pane_metadata_bytes(&descriptor.metadata)?;
-            if index != tabs.active {
-                dormant_bytes += bytes;
-            } else if map.is_empty() {
-                active_bytes = bytes;
-            } else if bytes > 0 {
-                let mut merged = map.clone();
-                merged.extend(descriptor.metadata.clone());
-                active_bytes = pane_metadata_bytes(&merged)?;
-            }
+    for (index, descriptor) in tabs.tabs.iter().enumerate() {
+        let bytes = pane_metadata_bytes(&descriptor.metadata)?;
+        if index != existing {
+            dormant_bytes += bytes;
+        } else if map.is_empty() {
+            active_bytes = bytes;
+        } else if bytes > 0 {
+            let mut merged = map.clone();
+            merged.extend(descriptor.metadata.clone());
+            active_bytes = pane_metadata_bytes(&merged)?;
         }
     }
     Ok(active_bytes + dormant_bytes)
