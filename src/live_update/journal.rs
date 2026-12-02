@@ -87,6 +87,28 @@ pub struct Journal {
     pub errors: Vec<String>,
 }
 
+// These prefixes identify the update failure in format-1 journals, including
+// journals written before named recovery could report the outcome.
+pub(super) const PREPARATION_FAILED: &str = "Preparation failed: ";
+pub(super) const PUBLICATION_FAILED: &str = "Publication failed: ";
+pub(super) const HANDOFF_FAILED: &str = "Handoff failed: ";
+
+impl Journal {
+    pub(super) fn failed_update_reason(&self) -> Option<&str> {
+        if !self.source_restored {
+            // Discovery stopped without staging an installation.
+            return self.errors.last().map(String::as_str);
+        }
+        // Rollback can also follow a coordinator interruption with no recorded
+        // update failure. Its own retry diagnostics belong only to the history.
+        self.errors.iter().map(String::as_str).find(|error| {
+            [PREPARATION_FAILED, PUBLICATION_FAILED, HANDOFF_FAILED]
+                .iter()
+                .any(|prefix| error.starts_with(prefix))
+        })
+    }
+}
+
 pub struct Store {
     pub directory: PathBuf,
     pub journal: Journal,

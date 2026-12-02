@@ -947,7 +947,7 @@ pub(super) fn execute_release(
         store
             .journal
             .errors
-            .push(format!("Preparation failed: {error:#}"));
+            .push(format!("{}{error:#}", journal::PREPARATION_FAILED));
         recover(paths, store, source, None)?;
         return Err(error);
     }
@@ -1022,7 +1022,7 @@ pub(super) fn execute_release(
             store
                 .journal
                 .errors
-                .push(format!("Publication failed: {error:#}"));
+                .push(format!("{}{error:#}", journal::PUBLICATION_FAILED));
             recover(paths, store, source, None)?;
             return Err(error);
         },
@@ -1084,7 +1084,7 @@ pub(super) fn execute_release(
         store
             .journal
             .errors
-            .push(format!("Handoff failed: {error:#}"));
+            .push(format!("{}{error:#}", journal::HANDOFF_FAILED));
         store.save()?;
         if store.journal.phase == Phase::Reconnect {
             // Once clients are rendering the replacement, reversing ownership could

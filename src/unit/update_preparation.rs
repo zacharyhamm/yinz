@@ -385,7 +385,7 @@ fn recovery_commit_reports_installation_failure_in_returned_and_latest_error() {
             mode: Default::default(),
         });
     let installation = Installation {
-        host: "client-host".into(),
+        host: "client\thost".into(),
         executable: "/client/yinz".into(),
         data_dir: "/client/data".into(),
         running_version: "1.0.0".into(),
@@ -422,7 +422,7 @@ fn recovery_commit_reports_installation_failure_in_returned_and_latest_error() {
     let error = format!("{:#}", run_store(&paths, store).unwrap_err());
     for expected in [
         "replacement session is active",
-        "/client/yinz on client-host",
+        "/client/yinz on client\thost",
         "/client/data",
         "client 2",
         "still runs an older release",

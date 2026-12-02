@@ -198,6 +198,32 @@ fn retry_before_inventory_rejects_a_different_source_mode() {
 }
 
 #[test]
+fn restored_update_reason_excludes_recovery_only_history() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Store::open(
+        &root.path().join("session"),
+        root.path(),
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .unwrap();
+    let journal = &mut store.journal;
+    journal.phase = Phase::Failed;
+    journal.source_restored = true;
+    let retry = "Reconnect its client and retry recovery";
+    for cause in [
+        None,
+        Some("Preparation failed: missing release"),
+        Some("Publication failed: installation changed"),
+        Some("Handoff failed: could not adopt panes"),
+    ] {
+        journal.errors = cause.into_iter().map(str::to_owned).collect();
+        journal.errors.push(format!("Recovery incomplete: {retry}"));
+        journal.errors.push(retry.into());
+        assert_eq!(journal.failed_update_reason(), cause);
+    }
+}
+
+#[test]
 fn named_recovery_retires_unidentified_discovery_without_contacting_the_socket_owner() {
     use std::os::unix::net::UnixListener;
     use yinz_runtime::{PathInputs, RuntimePaths};
@@ -217,12 +243,16 @@ fn named_recovery_retires_unidentified_discovery_without_contacting_the_socket_o
         .unwrap_err()
         .to_string();
     assert!(error.contains(&operation), "{error}");
-    assert!(error.contains(r"local\tsession"), "{error:?}");
-    assert!(!error.contains('\t'));
+    assert!(error.contains(name), "{error:?}");
     assert!(error.contains("Start a new update"), "{error}");
     let store = Store::open_active(&socket, paths.data_dir()).unwrap();
     assert_eq!(store.journal.phase, Phase::Failed);
-    assert_eq!(store.journal.errors.last(), Some(&error));
+    let reason = store.journal.errors.last().unwrap();
+    assert!(reason.contains(name));
+    assert_eq!(
+        error,
+        format!("{reason} Start a new update in the intended session.")
+    );
     assert!(store.journal.source.is_none());
     drop(store);
     super::super::recover_session(&paths, name, None).unwrap();

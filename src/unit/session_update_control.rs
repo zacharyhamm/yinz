@@ -14,7 +14,7 @@ fn record_interrupted_update(socket: &Path, source: &mut Peer, data: &Path, phas
         "source":inventory, "migration":null, "release":{"tag_name":"v0.1.1", "assets":[]},
         "participants":[], "snapshot":directory.join("snapshot.json"), "mapping":null,
         "restarted_clients":[], "disconnected_clients":[], "restart_required":[],
-        "errors":["source server is newer than the selected release; refusing downgrade"]
+        "errors":[]
     });
     fs::write(
         directory.join("journal.json"),
@@ -81,21 +81,67 @@ fn external_recovery_reopens_input_before_installation_staging() {
     ]);
     assert!(!conflict.status.success());
     assert!(String::from_utf8_lossy(&conflict.stderr).contains("conflicting --session values"));
-    let pending = yinz_runtime::session_update::read_active(&data, &session.socket())
+    let mut pending = yinz_runtime::session_update::read_active(&data, &session.socket())
         .unwrap()
         .unwrap();
     assert_eq!(pending["phase"], "Prepare");
-    let result = session.success(&recover);
-    let progress = String::from_utf8(result.stderr).unwrap();
+    // The installation is temporarily unavailable during rollback. Its path and
+    // the original preparation diagnostic both contain terminal controls.
+    let executable = session.0.path().join("missing\tinstallation");
+    let cause = "Preparation failed: refusing downgrade\r\nrelease\u{1b} unavailable";
+    pending["errors"] = serde_json::json!([cause]);
+    pending["participants"] = serde_json::json!([{
+        "route": "Server", "state": "preparing", "installation": {
+            "host": "local", "executable": executable, "data_dir": data,
+            "running_version": "1.0.0", "installed_version": "1.0.0", "target": "test",
+            "capabilities": {"build_version": "1.0.0", "client_server": 1, "ssh_bootstrap": 1,
+                             "update": 1, "migration": 1}
+        }
+    }]);
+    fs::write(
+        data.join("updates").join(&operation).join("journal.json"),
+        serde_json::to_vec(&pending).unwrap(),
+    )
+    .unwrap();
+    let failed = session.run(&recover);
+    assert!(!failed.status.success());
+    let progress = String::from_utf8(failed.stderr).unwrap();
     assert!(
         progress.contains(NAME) && progress.contains(&operation) && progress.contains("Prepare"),
         "{progress}"
     );
+    let pending = yinz_runtime::session_update::read_active(&data, &session.socket())
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending["phase"], "RecoveryRequired");
+    let retry_error = pending["errors"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(
+        retry_error.contains("missing\tinstallation"),
+        "{retry_error:?}"
+    );
+    assert!(
+        progress.contains(&retry_error.escape_debug().to_string()),
+        "{progress:?}"
+    );
+    assert!(!progress.contains('\t'), "{progress:?}");
+
+    fs::copy("/usr/bin/true", &executable).unwrap();
+    let result = session.success(&recover);
     let output = String::from_utf8(result.stdout).unwrap();
     assert!(output.contains(&operation));
     assert!(output.contains("previous installation was restored"));
-    let reason = output.find("refusing downgrade").unwrap();
+    let reason = output.find(&cause.escape_debug().to_string()).unwrap();
     assert!(reason < output.find("Start a new update").unwrap());
+    assert!(
+        !output.contains("missing") && !output.contains(['\r', '\u{1b}']),
+        "{output:?}"
+    );
     let repeat = session.success(&[
         "--data-dir",
         data.to_str().unwrap(),
@@ -113,6 +159,8 @@ fn external_recovery_reopens_input_before_installation_staging() {
     assert_eq!(journal["operation"], operation);
     assert_eq!(journal["phase"], "Failed");
     assert_eq!(journal["source_restored"], true);
+    assert_eq!(journal["errors"], pending["errors"]);
+    assert_eq!(journal["errors"][0], cause);
     let default_journal =
         yinz_runtime::session_update::read_active(&default_data, &session.socket())
             .unwrap()
@@ -134,7 +182,7 @@ fn named_recovery_reports_source_build_before_the_server_answers() {
     use std::os::{fd::AsFd, unix::net::UnixListener};
 
     let (session, _) = setup();
-    let data = session.0.path().join("data/yinz");
+    let data = session.0.path().join("source\tdata");
     let mut source = Peer::connect(&session.socket());
     let socket = session.socket().with_file_name("interrupted");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -170,10 +218,15 @@ fn named_recovery_reports_source_build_before_the_server_answers() {
         &operation,
         "Discover",
         "Yinz source update pane",
-        directory.join("source/build.log").to_str().unwrap(),
+        &directory
+            .join("source/build.log")
+            .to_string_lossy()
+            .escape_debug()
+            .to_string(),
     ] {
         assert!(output.contains(expected), "{output}");
     }
+    assert!(!output.contains('\t'), "{output:?}");
     let repeat = session.success(&[
         "--data-dir",
         data.to_str().unwrap(),

@@ -242,6 +242,7 @@ fn main() {
                 )),
                 (Some(name), _) | (_, Some(name)) => {
                     live_update::recover_session(paths, name, opts.data_dir.as_deref())
+                        .map_err(|error| anyhow::anyhow!("{}", format!("{error:#}").escape_debug()))
                 },
                 (None, None) => update::recover(paths, opts.data_dir.as_deref()),
             }

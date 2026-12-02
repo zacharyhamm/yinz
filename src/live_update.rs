@@ -55,8 +55,7 @@ pub(crate) fn recover_session(
     session: &str,
     data_dir: Option<&Path>,
 ) -> Result<()> {
-    yinz_session::sessions::validate_session_name(session)
-        .map_err(|error| anyhow!("{}", error.escape_debug()))?;
+    yinz_session::sessions::validate_session_name(session).map_err(anyhow::Error::msg)?;
     // A reboot can remove the socket directory while the session journal survives.
     yinz_runtime::shared::ensure_secure_dir(paths.socket_dir())
         .context("restore session update socket directory")?;
@@ -65,7 +64,6 @@ pub(crate) fn recover_session(
         data_dir.unwrap_or(paths.data_dir()),
     )?;
     let operation = &store.journal.operation;
-    let session = session.escape_debug();
     let journal = match store.journal.phase {
         journal::Phase::Complete | journal::Phase::Failed => store.journal,
         journal::Phase::Discover if store.journal.source.is_none() => {
@@ -84,13 +82,18 @@ pub(crate) fn recover_session(
                 "update {operation} has no recorded source identity for session {session}"
             );
             eprintln!(
-                "Recovering session {session}, update {operation} (recorded phase {:?}).",
+                "Recovering session {}, update {operation} (recorded phase {:?}).",
+                session.escape_debug(),
                 store.journal.phase
             );
             if store.journal.source_build && store.journal.phase == journal::Phase::Discover {
                 eprintln!(
                     "Follow compilation in the Yinz source update pane or its log at {}.",
-                    store.directory.join("source/build.log").display()
+                    store
+                        .directory
+                        .join("source/build.log")
+                        .to_string_lossy()
+                        .escape_debug()
                 );
             }
             coordinator::run_store(paths, store)?
@@ -110,10 +113,14 @@ pub(crate) fn recover_session(
             journal.operation
         ),
     };
-    println!("Session {session}, update {}: {outcome}", journal.operation);
+    println!(
+        "Session {}, update {}: {outcome}",
+        session.escape_debug(),
+        journal.operation
+    );
     if journal.phase == journal::Phase::Failed {
-        if let Some(reason) = journal.errors.last() {
-            println!("Last recorded error: {reason}");
+        if let Some(reason) = journal.failed_update_reason() {
+            println!("Update failed: {}", reason.escape_debug());
         }
         println!("Start a new update in the intended session to try again.");
     }
