@@ -157,15 +157,13 @@ impl Screen {
     /// Collects the session's current shape and hands it to the pty thread to write to disk.
     pub(super) fn save_session(&mut self, completion_tx: Option<NotificationEnd>) -> Result<()> {
         let err_context = || "Failed to save session";
-        let sockets = self
+        let context = self
             .core
             .bus
             .senders
             .context()
             .with_context(err_context)?
-            .paths
-            .socket_dir()
-            .to_path_buf();
+            .clone();
 
         self.update_active_pane_ids();
         let pane_manifest = self.generate_and_report_pane_state()?;
@@ -180,7 +178,7 @@ impl Screen {
         let available_layouts = vec![];
 
         let creation_time = {
-            let sock_path = sockets.join(&self.core.session_name);
+            let sock_path = context.paths.socket_dir().join(&self.core.session_name);
             std::fs::metadata(&sock_path)
                 .ok()
                 .and_then(|f| f.created().ok().or_else(|| f.modified().ok()))
@@ -191,6 +189,7 @@ impl Screen {
         let session_info = SessionInfo {
             name: self.core.session_name.clone(),
             web_peer_instance: Some(self.core.instance_id.to_string()),
+            host_id: Some(context.host_id.clone()),
             tabs: tab_infos,
             panes: pane_manifest,
             connected_clients: self.core.active_tab_ids.keys().len(),

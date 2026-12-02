@@ -12,7 +12,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     data::{PaneInfo, SessionInfo},
     input::actions::Action,
-    internal_ids::{ClientId, SessionName, TabId, TabPosition},
+    internal_ids::{ClientId, HostId, SessionName, TabId, TabPosition},
 };
 
 pub(in crate::screen) enum LiveAgentTab<'a> {
@@ -27,16 +27,18 @@ pub(in crate::screen) enum LiveAgentTab<'a> {
 #[derive(Clone)]
 pub(in crate::screen) struct LiveAgent {
     pub(in crate::screen) session: SessionName,
-    host: String,
+    pub(in crate::screen) current_session: bool,
+    host_id: Option<HostId>,
     pub(in crate::screen) pane: PaneInfo,
     pub(in crate::screen) metadata: BTreeMap<String, String>,
 }
 impl LiveAgent {
     pub(in crate::screen) fn id(&self) -> String {
+        let host = self.host_id.as_ref().map_or("", HostId::as_str);
         format!(
             "live-agent:{}:{}:{}:{}",
-            self.host.len(),
-            self.host,
+            host.len(),
+            host,
             self.session,
             self.pane.id
         )
@@ -70,13 +72,14 @@ impl LiveAgent {
                 .filter(|cwd| !cwd.is_empty())
                 .or(self.pane.cwd.as_ref())
                 .cloned(),
-            run: self
-                .run()
-                .map(|id| yinz_bus::command_palette::AgentRunSource {
+            run: self.run().zip(self.host_id.clone()).map(|(id, host_id)| {
+                yinz_bus::command_palette::AgentRunSource {
                     id,
-                    host_id: yinz_types::internal_ids::HostId::new(self.host.clone()),
+                    host_id,
                     session: self.session.clone(),
-                }),
+                    include_legacy: self.current_session,
+                }
+            }),
         }
     }
 
@@ -86,12 +89,9 @@ impl LiveAgent {
         crate::ui::command_palette::AgentPresentation::from_pane(&self.pane)
     }
 
-    pub(in crate::screen) fn usage_unavailable(
-        &self,
-        session: &SessionName,
-    ) -> Option<&'static str> {
+    pub(in crate::screen) fn usage_unavailable(&self) -> Option<&'static str> {
         match &self.pane.target {
-            _ if self.session != *session => Some("Quota unavailable for peer-session agents"),
+            _ if !self.current_session => Some("Quota unavailable for peer-session agents"),
             yinz_types::command::PaneTarget::Ssh { .. } => Some("Quota unavailable for SSH agents"),
             yinz_types::command::PaneTarget::Bubblewrap { .. } => {
                 Some("Quota unavailable for isolated agents")
@@ -175,18 +175,7 @@ impl LiveAgent {
                 })
     }
     pub(in crate::screen) fn run(&self) -> Option<String> {
-        let a = self.pane.agent.as_ref()?;
-        a.run_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                a.session_id
-                    .as_ref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| format!("{}:{}", a.kind, s.trim()))
-            })
+        self.pane.agent.as_ref()?.history_run()
     }
     pub(in crate::screen) fn text(&self) -> String {
         let mut text = LIVE_FIELDS
@@ -334,9 +323,8 @@ impl Screen {
         &'a self,
     ) -> Vec<(LiveAgent, LiveAgentTab<'a>)> {
         let mut agents = Vec::new();
-        // Rows carry the session's host id, as everything written for this server does.
-        let host = match self.core.bus.senders.context() {
-            Ok(context) => context.host_id.to_string(),
+        let local_host = match self.core.bus.senders.context() {
+            Ok(context) => &context.host_id,
             Err(error) => {
                 log::error!("cannot list live agents: {error:#}");
                 return agents;
@@ -349,7 +337,10 @@ impl Screen {
             if pane.exited || a.state == yinz_types::agent::AgentState::Exited {
                 return;
             }
-            let host = host.clone();
+            let host_id = match &tab {
+                LiveAgentTab::Local(_) => Some(local_host),
+                LiveAgentTab::Peer { session, .. } => session.host_id.as_ref(),
+            };
             let mut metadata = BTreeMap::from([
                 ("title".into(), pane.title.clone()),
                 ("provider".into(), a.kind.clone()),
@@ -362,13 +353,21 @@ impl Screen {
                 ),
                 ("source".into(), format!("{:?}", a.source).to_lowercase()),
                 ("session".into(), session.to_string()),
-                ("host".into(), host.clone()),
                 (
                     "target".into(),
-                    pane.target.display().unwrap_or_else(|| "local".into()),
+                    match &pane.target {
+                        yinz_types::command::PaneTarget::Local => "local".into(),
+                        yinz_types::command::PaneTarget::Ssh { host } => host.clone(),
+                        yinz_types::command::PaneTarget::Bubblewrap { root } => {
+                            format!("Bubblewrap {}", root.display())
+                        },
+                    },
                 ),
                 ("pane".into(), pane.id.to_string()),
             ]);
+            if let Some(host_id) = host_id {
+                metadata.insert("host".into(), host_id.to_string());
+            }
             for (k, v) in [
                 ("directory", a.cwd.as_ref().or(pane.cwd.as_ref())),
                 ("agent-session", a.session_id.as_ref()),
@@ -388,7 +387,8 @@ impl Screen {
             agents.push((
                 LiveAgent {
                     session: session.clone(),
-                    host,
+                    current_session: matches!(tab, LiveAgentTab::Local(_)),
+                    host_id: host_id.cloned(),
                     pane,
                     metadata,
                 },
@@ -839,7 +839,7 @@ impl Screen {
             return;
         };
         let provider = agent.kind.replace('◆', "");
-        let reason = live.usage_unavailable(&self.core.session_name);
+        let reason = live.usage_unavailable();
         if let Some(reason) = reason {
             let usage = yinz_types::agent::control::ProviderUsage {
                 provider,

@@ -562,3 +562,10 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 .agent-form .form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 .agent-form p { overflow-wrap: anywhere; }
+
+.question-form fieldset { border: 0; margin: 0 0 1rem; padding: 0; min-width: 0; }
+.question-form legend { font-weight: 600; }
+.question-form small { display: block; font-weight: normal; }
+.question-choice { display: flex; align-items: baseline; gap: .65rem; padding: .55rem 0; cursor: pointer; }
+.question-custom { display: grid; gap: .25rem; }
+.question-form { overflow-wrap: anywhere; }

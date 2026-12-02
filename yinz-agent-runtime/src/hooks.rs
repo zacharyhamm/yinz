@@ -70,7 +70,10 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(HookEve
     Ok((event, json))
 }
 
-fn parse_provider_hook_event(kind: &str, json: String) -> serde_json::Result<(HookEvent, String)> {
+fn parse_provider_hook_event(
+    kind: &str,
+    mut json: String,
+) -> serde_json::Result<(HookEvent, String)> {
     // Compatibility with OpenCode hook files installed before TypeScript agent providers.
     // Current adapters already emit the shared HookEvent wire format.
     if kind == "opencode" {
@@ -118,6 +121,27 @@ fn parse_provider_hook_event(kind: &str, json: String) -> serde_json::Result<(Ho
         return Ok((event, json));
     }
     let mut raw: Value = serde_json::from_str(&json)?;
+    if event.tool_name.as_deref() == Some("request_user_input")
+        && event
+            .tool_input
+            .as_ref()
+            .and_then(|i| i["questions"].as_array())
+            .is_some_and(|qs| {
+                qs.iter()
+                    .any(|q| q["isSecret"] == true || q["is_secret"] == true)
+            })
+    {
+        // Native tool results can echo a password verbatim. Drop the result before
+        // normalization builds a second (archive) preview of it.
+        for key in ["tool_response", "tool_capture"] {
+            if let Some(fields) = raw.as_object_mut() {
+                fields.remove(key);
+            }
+        }
+        event.tool_response = None;
+        event.tool_capture = None;
+        json = serde_json::to_string(&raw)?;
+    }
     let Some((start, tail, mut transcript)) = transcript_tail(&raw) else {
         return Ok((event, json));
     };

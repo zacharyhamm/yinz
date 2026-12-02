@@ -30,6 +30,29 @@ const page = (fields) => ({
   previous_run: null, origin_run: null, resumable: false, status: '', navigation: {}, activity_ranges: [], ...fields,
 });
 
+test('an unavailable question stays bound to the last confirmed agent, conversation and run', () => {
+  const ref = { id: 'pane', kind: 'codex', session_id: 'conversation' };
+  const live = { ref, run: 'run' };
+  const question = { token: 'token', questions: [] };
+  for (const [next, retained] of [
+    [live, true],
+    [{ ...live, ref: { ...ref, id: 'other-pane' } }, false],
+    [{ ...live, ref: { ...ref, session_id: 'replacement' } }, false],
+    [{ ...live, ref: { ...ref, kind: 'claude' } }, false],
+    [{ ...live, run: 'other-run' }, false],
+  ]) {
+    const store = new TimelineStore({ run: 'run', agent: ref.id });
+    const deliver = (fields) => store.apply(store.ticket('latest'), page(fields));
+    deliver({ live: { ...live, pending_question: question } });
+    // A question may arrive before its archive is created.
+    deliver({ run: next.run, live: { ...next, question_unavailable: true }, status: 'No recorded history' });
+    assert.equal(store.meta.live.pending_question, retained ? question : undefined);
+    deliver({ run: next.run, live: { ...next, pending_question: null } });
+    deliver({ run: next.run, live: { ...next, question_unavailable: true } });
+    assert.equal(store.meta.live.pending_question, undefined);
+  }
+});
+
 test('reopens a timeline with its older pages and delivery cursor while live state awaits confirmation', () => {
   const cache = new TimelineCache();
   const view = { run: 'run', agent: 'live:local:7' };

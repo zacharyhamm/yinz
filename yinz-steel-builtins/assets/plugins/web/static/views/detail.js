@@ -58,6 +58,51 @@ function useScrollLayout(ref, capture, restore, content, layoutKey, beforeResize
   return measure;
 }
 
+function QuestionForm({ group, submit, stale }) {
+  const [answers, setAnswers] = useState(() => group.questions.map(q => ({ id: q.id, choices: [], text: null })));
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(false);
+  function update(index, answer) {
+    setAnswers(previous => previous.map((old, i) => i === index ? answer : old));
+  }
+  async function send(event) {
+    event.preventDefault();
+    if (busy || done || stale) return;
+    setBusy(true);
+    try {
+      if (await submit({ token: group.token, answers })) {
+        setAnswers([]);
+        setDone(true);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+  if (done) return html`<p role="status">Answer submitted.</p>`;
+  return html`<form class="question-form timeline-item" onSubmit=${send}>
+    ${group.questions.map((q, i) => {
+      const answer = answers[i];
+      const type = q.multiple ? 'checkbox' : 'radio';
+      return html`<fieldset disabled=${busy || stale} key=${q.id}>
+        <legend>${q.header && q.header !== q.question ? html`<small>${q.header}</small>` : null}${q.question}</legend>
+        ${q.options.map((choice, j) => html`<label class="question-choice" key=${j}>
+          <input type=${type} name=${group.token + i} checked=${answer.choices.includes(j)}
+            onChange=${e => update(i, { ...answer, text: q.multiple ? answer.text : null,
+              choices: q.multiple ? (e.currentTarget.checked ? [...answer.choices, j] : answer.choices.filter(v => v !== j)) : [j] })} />
+          <span>${choice.label}${choice.description ? html`<small>${choice.description}</small>` : null}</span>
+        </label>`)}
+        ${q.custom ? html`<label class="question-custom">${q.options.length ? 'Other answer' : 'Your answer'}
+          <input type=${q.secret ? 'password' : 'text'} autocomplete="off" value=${answer.text || ''}
+            onInput=${e => update(i, { ...answer, choices: q.multiple ? answer.choices : [], text: e.currentTarget.value || null })} />
+        </label>` : null}
+      </fieldset>`;
+    })}
+    ${stale ? html`<p role="status">Checking whether this question is still open…</p>` : null}
+    <button class="button button-primary" type="submit" disabled=${busy || stale || answers.some(a => !a.choices.length && !a.text?.trim())}>
+      ${busy ? 'Submitting…' : 'Submit answers'}</button>
+  </form>`;
+}
+
 function TimelineItem({ item, onTools, onEvent }) {
   if (item.kind === 'tools') {
     const n = Number.isInteger(item.tool_calls) ? item.tool_calls : 0;
@@ -81,7 +126,8 @@ function TimelineItem({ item, onTools, onEvent }) {
  * the first visible item is kept in place (prepends, group splits, reader close)
  * and a "New messages" control appears.
  */
-function Timeline({ items, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, loaded, waitingForAgent, layoutKey, beforeResize }) {
+function Timeline({ items, live, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, loaded, waitingForAgent, layoutKey, beforeResize }) {
+  const group = live?.pending_question;
   const ref = useRef(null);
   const [fresh, setFresh] = useState(false);
   const lastKey = useRef(memory.lastKey);
@@ -114,7 +160,13 @@ function Timeline({ items, memory, earlier, loadingEarlier, onEarlier, onTools, 
     lastKey.current = last;
     memory.lastKey = last;
   }, [items]);
-  const measure = useScrollLayout(ref, capture, restore, items, `${layoutKey}|${waitingForAgent}`, beforeResize);
+  const measure = useScrollLayout(ref, capture, restore, items, `${layoutKey}|${waitingForAgent}|${group?.token || ''}`, beforeResize);
+  // Replace the matching tail preview while the provider request owns the form.
+  const preview = group?.questions.map(q => [q.header !== q.question && q.header, q.question,
+    ...q.options.map(option => '- ' + option.label)].filter(Boolean).join('\n')).join('\n\n');
+  const tail = items.at(-1);
+  const formKey = group && JSON.stringify([live.ref.id, live.ref.kind, live.ref.session_id, live.run, group.token]);
+  const form = group ? html`<${QuestionForm} key=${formKey} group=${group} submit=${submit} stale=${stale || live.question_unavailable} />` : null;
   const toBottom = () => {
     const el = ref.current;
     if (!el) return;
@@ -126,9 +178,10 @@ function Timeline({ items, memory, earlier, loadingEarlier, onEarlier, onTools, 
     <div class="timeline-scroll" ref=${ref} onScroll=${measure} id="timeline" aria-live="off">
       ${earlier ? html`<div class="timeline-earlier"><button type="button" class="button" id="timeline-earlier" disabled=${loadingEarlier}
         onClick=${onEarlier}>${loadingEarlier ? 'Loading…' : 'Load earlier'}</button></div>` : null}
-      ${loaded && !items.length ? html`<p class="empty">No messages in this run yet.</p>` : null}
+      ${loaded && !items.length && !group ? html`<p class="empty">No messages in this run yet.</p>` : null}
       ${!loaded ? html`<p class="empty">Loading timeline…</p>` : null}
-      ${items.map((item) => html`<${TimelineItem} key=${item.key} item=${item} onTools=${onTools} onEvent=${onEvent} />`)}
+      ${items.map((item) => form && item === tail && item.kind === 'question' && item.markdown === preview ? null : html`<${TimelineItem} key=${item.key} item=${item} onTools=${onTools} onEvent=${onEvent} />`)}
+      ${form}
       <div class="timeline-response" role="status" aria-live="polite">${waitingForAgent ? html`
         <span class="timeline-spinner" aria-hidden="true"></span>Waiting for agent…
       ` : null}</div>
@@ -545,6 +598,15 @@ export function DetailView({ env, route, implicit, reportRetarget, storedSource,
     };
   }
 
+  async function submitQuestion(submission) {
+    const result = await env.api.post('/api/agent/question/answer', { agent: currentRef, run: live.run, submission });
+    if (!visit.signal.aborted) {
+      if (!result.ok || !result.data?.submitted) env.toast(result.ok ? 'This question has closed.' : describeError(result));
+      refreshTail({ afterInflight: true });
+    }
+    return result.ok && result.data?.submitted;
+  }
+
   async function interrupt() {
     if (!actions) return;
     const r = await env.api.post('/api/agent/keys', { agent: currentRef, keys: ['esc'] });
@@ -622,7 +684,7 @@ export function DetailView({ env, route, implicit, reportRetarget, storedSource,
     </div>
     <div class=${cx('detail-body', stale && 'is-stale')}>
       <div id=${`panel-${activeTab}`} role="tabpanel" aria-labelledby=${`tab-${activeTab}`} class="panel">
-        ${activeTab === 'timeline' ? html`<${Timeline} items=${items} memory=${memory} loaded=${!store || store.loaded || store.confirmed} waitingForAgent=${waitingForAgent} layoutKey=${informationOpen} beforeResize=${beforeResize}
+        ${activeTab === 'timeline' ? html`<${Timeline} items=${items} stale=${stale} live=${actions && live.run === store?.run ? live : null} submit=${submitQuestion} memory=${memory} loaded=${!store || store.loaded || store.confirmed} waitingForAgent=${waitingForAgent} layoutKey=${informationOpen} beforeResize=${beforeResize}
           earlier=${store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
           onTools=${(item) => setSheet({ type: 'tools', item })} onEvent=${(item) => setSheet({ type: 'event', item })} />` : null}
         ${activeTab === 'term' ? (actions ? html`<${TermPanel} key=${JSON.stringify(currentRef)} env=${env}

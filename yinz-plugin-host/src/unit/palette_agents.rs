@@ -944,6 +944,7 @@ fn live_agent_last_reply_selects_assistant_prose_and_bounds_literal_previews() {
         id: recorded.id.clone(),
         host_id: recorded.host_id.clone(),
         session: recorded.yinz_session_name.clone(),
+        include_legacy: true,
     };
     assert_eq!(history::last_reply(&data, &source).unwrap(), None);
     data.plugin_data()
@@ -1056,6 +1057,7 @@ fn live_agent_last_reply_isolates_hosts_sessions_and_runs_and_accepts_legacy_his
         id: recorded.id.clone(),
         host_id: recorded.host_id.clone(),
         session: recorded.yinz_session_name.clone(),
+        include_legacy: true,
     };
     assert_eq!(history::last_reply(&undefined, &source).unwrap(), None);
     data.plugin_data()
@@ -1125,19 +1127,16 @@ fn live_agent_last_reply_isolates_hosts_sessions_and_runs_and_accepts_legacy_his
             &rows::run_mutations(&recorded, REV_ABSENT),
         )
         .unwrap();
+    let mut legacy = AgentRunSource {
+        id: recorded.id,
+        ..source
+    };
     assert_eq!(
-        history::last_reply(
-            &data,
-            &AgentRunSource {
-                id: recorded.id.clone(),
-                ..source
-            }
-        )
-        .unwrap()
-        .unwrap()
-        .text,
+        history::last_reply(&data, &legacy).unwrap().unwrap().text,
         "owned reply"
     );
+    legacy.include_legacy = false;
+    assert_eq!(history::last_reply(&data, &legacy).unwrap(), None);
 }
 
 #[test]

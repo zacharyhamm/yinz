@@ -474,6 +474,7 @@ impl Screen {
         let session_info = SessionInfo {
             name: self.core.session_name.clone(),
             web_peer_instance: None,
+            host_id: None,
             tabs: tab_infos,
             panes: pane_manifest,
             connected_clients: self.core.active_tab_ids.keys().len(),
@@ -502,6 +503,7 @@ impl Screen {
             return Ok(());
         }
         session_info.web_peer_instance = Some(self.core.instance_id.to_string());
+        session_info.host_id = Some(self.core.bus.senders.context()?.host_id.clone());
         let err_context = || "Failed to report session info".to_string();
 
         self.core

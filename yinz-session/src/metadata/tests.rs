@@ -197,6 +197,7 @@ fn serialize_and_deserialize_session_info_with_data() {
         tab_history: Default::default(),
         pane_history: Default::default(),
         web_peer_instance: None,
+        host_id: None,
         creation_time: Duration::from_secs(300),
     };
     let serialized = crate::metadata::session_info::to_string(&session_info).unwrap();
@@ -392,4 +393,60 @@ fn pane_hook_recency_survives_peer_metadata_and_is_optional_for_old_peers() {
         assert_eq!(decoded.panes, session.panes);
         assert_eq!(encoded.contains("last_hook_at_ms"), stamp.is_some());
     }
+}
+
+#[test]
+fn live_peer_question_owner_survives_checkpoint() {
+    use yinz_types::command::PaneTarget;
+
+    let pane = PaneInfo {
+        agent: Some(
+            serde_json::from_value(serde_json::json!({
+                "kind": "claude", "state": "Waiting", "session_id": "conversation",
+                "run_id": "archived-run", "wait_needs_a_person": true
+            }))
+            .unwrap(),
+        ),
+        ..Default::default()
+    };
+    let mut session = SessionInfo::new("peer".into());
+    session.host_id = Some("publisher".into());
+    session.panes.panes.insert(
+        TabPosition::new(0),
+        vec![
+            pane.clone(),
+            PaneInfo {
+                target: PaneTarget::ssh("user@build-box").unwrap(),
+                host: Some("build-box".into()),
+                ..pane.clone()
+            },
+            PaneInfo {
+                target: PaneTarget::Bubblewrap {
+                    root: "/workspace/primary checkout".into(),
+                },
+                ..pane
+            },
+        ],
+    );
+    let encoded = session_info::to_string(&session).unwrap();
+    let decoded = session_info::from_string(&encoded, &"serving".into()).unwrap();
+    assert_eq!(decoded.panes, session.panes);
+    assert_eq!(decoded.host_id, session.host_id);
+    let legacy = encoded
+        .lines()
+        .filter(|line| {
+            !matches!(
+                line.split_whitespace().next(),
+                Some("host" | "target" | "host_id")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let decoded = session_info::from_string(&legacy, &"serving".into()).unwrap();
+    assert!(decoded.host_id.is_none());
+    let panes = &decoded.panes.panes[&TabPosition::new(0)];
+    assert_eq!(panes.len(), 3);
+    assert!(panes
+        .iter()
+        .all(|pane| pane.host.is_none() && pane.target.is_local()));
 }

@@ -60,7 +60,7 @@ fn pi_extension(yinz: &Path) -> String {
 ///
 /// A missed bump is silent and total: `status` calls the old script current, and every event
 /// on a machine installed before the change goes nowhere.
-const SCRIPT_VERSION: u32 = 14;
+const SCRIPT_VERSION: u32 = 15;
 
 /// The same discipline for the generated opencode plugin, which is one file rather than a
 /// script plus a settings block. Bumped whenever [`opencode_plugin`] changes.
@@ -442,7 +442,7 @@ finish "$1"
             "",
             "exit 0",
             "",
-            "it never writes to stdout, which some events inject into context",
+            "only the question responder writes to stdout, to return a selected answer",
         ),
         HookAgent::Codex => unreachable!("Codex uses the session router above"),
         HookAgent::Muse => unreachable!("Muse uses the session router above"),
@@ -488,6 +488,10 @@ finish "$1"
 
 YINZ_BIN={yinz}
 [ -x "$YINZ_BIN" ] || YINZ_BIN=yinz
+if [ "$1" = question ]; then
+    [ -z "${token_env}" ] || exit 0
+    exec "$YINZ_BIN" --claude-question
+fi
 
 # Either way the event travels on stdin rather than as an argument, clear of execve's
 # per-argument limit.
@@ -587,6 +591,11 @@ fn install_events_into(
         // No `matcher`: an entry without one fires on every occurrence of the
         // event, which is what every one of them and both reporting feeds want.
         groups.push(json!({ "hooks": [handler(command, timeout)] }));
+        if events == CLAUDE_EVENTS && *event == "PermissionRequest" {
+            groups.push(yinz_types::agent::claude_question_hook(&format!(
+                "{command} question"
+            )));
+        }
     }
     Ok(settings)
 }

@@ -132,9 +132,14 @@ pub(crate) fn assistant_reply(
 ) -> Result<Option<AssistantReply>, String> {
     use agent_proto::agents::rows;
     let backend = Reader(data);
+    let host = if source.include_legacy {
+        store::host_or_legacy(&source.host_id)
+    } else {
+        Pred::eq("host_id", &source.host_id)
+    };
     let owned = FetchRequest::entity(rows::RUN_ENTITY)
         .filter(Pred::eq("uid", source.id.clone()))
-        .filter(store::host_or_legacy(&source.host_id))
+        .filter(host.clone())
         .filter(Pred::eq("yinz_session_name", source.session.clone()))
         .select(["uid"])
         .limit(1);
@@ -143,7 +148,7 @@ pub(crate) fn assistant_reply(
     }
     let mut request = FetchRequest::entity(rows::ENTRY_ENTITY)
         .filter(Pred::eq("run_id", source.id.clone()))
-        .filter(store::host_or_legacy(&source.host_id))
+        .filter(host)
         .filter(Pred::is_in("kind", ["message", "result"]))
         .select(["revision", "text"])
         .sort_by("revision", SortDir::Desc)

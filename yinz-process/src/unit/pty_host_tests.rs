@@ -40,6 +40,15 @@ impl TestHost {
     /// Boots a supervisor in a thread over a socketpair and completes the
     /// handshake, returning once `HelloAck` is in hand.
     fn start() -> (Self, SupervisorId, Option<PathBuf>) {
+        Self::start_in(
+            yinz_runtime::RuntimePaths::from_process()
+                .unwrap()
+                .socket_dir()
+                .to_owned(),
+        )
+    }
+
+    fn start_in(sockets: PathBuf) -> (Self, SupervisorId, Option<PathBuf>) {
         let (server_end, host_end) = UnixStream::pair().expect("socketpair failed");
         let handle = std::thread::spawn(move || {
             serve(
@@ -49,10 +58,7 @@ impl TestHost {
                     // Never in tests: signal_hook registration is process-wide and
                     // would hijack the test harness's SIGINT.
                     handle_signals: false,
-                    sockets: yinz_runtime::RuntimePaths::from_process()
-                        .unwrap()
-                        .socket_dir()
-                        .to_path_buf(),
+                    sockets,
                 },
             )
         });
@@ -2844,4 +2850,288 @@ fn detected_agent_theme_retention_starts_enriches_and_ends_on_control_channel() 
         crate::pty_host::client::terminate_via_socket(&socket).unwrap();
         host.join();
     }
+}
+
+#[test]
+fn claude_question_retires_when_its_owner_exits_with_a_waiting_status_file() {
+    use crate::claude_turn::tests::run_question_hook;
+    use crate::questions::{request, Answer, Submission};
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sockets = dir.path();
+    let (mut host, host_id, _) = TestHost::start_in(sockets.to_owned());
+    let (_pid, _master) = host.spawn(sh("exec cat"));
+    let reference = host_id.as_str();
+    let query = || request(sockets, reference, "claude", "conversation", None).unwrap();
+
+    let mut owner = Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = owner.id();
+    let sys_pid = sysinfo::Pid::from_u32(pid);
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sys_pid]), true);
+    let started = crate::process_start::start_token(system.process(sys_pid).unwrap()).unwrap();
+    let registry = sockets.join(format!("{pid}.json"));
+    let waiting = json!({
+        "pid":pid, "kind":"interactive", "sessionId":"conversation", "status":"waiting",
+        "waitingFor":"input needed",
+        "statusUpdatedAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+    }).to_string();
+    std::fs::write(&registry, &waiting).unwrap();
+    let launch = |token| {
+        let sockets = sockets.to_owned();
+        let reference = reference.to_owned();
+        let registry = registry.clone();
+        std::thread::spawn(move || run_question_hook(&sockets, &reference, (pid, token), registry))
+    };
+    let finish = |hook: JoinHandle<Result<Vec<u8>>>| {
+        wait_until(|| hook.is_finished(), "Claude question hook to exit");
+        hook.join().unwrap().unwrap()
+    };
+    let opened = || {
+        let mut token = None;
+        wait_until(
+            || {
+                token = query()["token"].as_str().map(str::to_owned);
+                token.is_some()
+            },
+            "Claude question to register",
+        );
+        token.unwrap()
+    };
+    assert!(finish(launch(started - 1)).is_empty());
+    assert!(query().is_null());
+
+    let live = launch(started);
+    let mut submission = Submission {
+        token: opened(),
+        answers: vec![Answer {
+            id: "Which color?".into(),
+            choices: vec![],
+            text: Some("Indigo".into()),
+        }],
+    };
+    let submit = |submission: &Submission| {
+        request(
+            sockets,
+            reference,
+            "claude",
+            "conversation",
+            Some(submission),
+        )
+        .unwrap()
+    };
+    assert_eq!(submit(&submission), true);
+    let result: Value = serde_json::from_slice(&finish(live)).unwrap();
+    let decision = &result["hookSpecificOutput"]["decision"];
+    assert_eq!(decision["behavior"], "allow");
+    assert_eq!(
+        decision["updatedInput"]["answers"],
+        json!({"Which color?":"Indigo"})
+    );
+
+    let abandoned = launch(started);
+    submission.token = opened();
+    // Leave the exited owner unreaped and its registry untouched until the hook retires.
+    drop(owner.stdin.take());
+    assert!(finish(abandoned).is_empty());
+    wait_until(
+        || query().is_null(),
+        "supervisor to retire the Claude question",
+    );
+    assert!(submit(&submission)["error"].is_string());
+    assert!(owner.wait().unwrap().success());
+    assert!(finish(launch(started)).is_empty());
+    assert!(query().is_null());
+    assert_eq!(std::fs::read_to_string(registry).unwrap(), waiting);
+    host.send(&ServerToHostMsg::Terminate);
+    host.join();
+}
+
+#[tokio::test]
+async fn question_endpoint_rejects_stale_token_and_retires_after_submission() {
+    use crate::questions::{parse, request, Answer, Pending, Submission};
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+    use yinz_runtime::consts::YINZ_SOCK_MAX_LENGTH;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let suffix = "/pty/abcdef012345.sock";
+    let sockets = dir
+        .path()
+        .join("s".repeat(YINZ_SOCK_MAX_LENGTH - 2 - dir.path().as_os_str().len() - suffix.len()));
+    std::fs::create_dir(&sockets).unwrap();
+    let (mut host, host_id, path) = TestHost::start_in(sockets.clone());
+    assert_eq!(path.unwrap().as_os_str().len(), YINZ_SOCK_MAX_LENGTH - 1);
+    let (_pid, _master) = host.spawn(sh("exec cat"));
+    let reference = host_id.as_str();
+    let session_path = sockets.join("q");
+    let session = UnixListener::bind(&session_path).unwrap();
+    let group = json!([{"id":"color","header":"Color","question":"Which color?","options":[{"label":"Red","description":""},{"label":"Blue","description":""}]}]);
+    let register = || {
+        Pending::open(
+            &sockets,
+            reference,
+            "codex",
+            "session",
+            parse("codex", &group).unwrap(),
+        )
+        .unwrap()
+    };
+    let cancelled = register();
+    let listener = register();
+    assert_eq!(
+        request(&sockets, reference, "codex", "session", None).unwrap()["token"],
+        cancelled.token()
+    );
+    let stale_token = cancelled.token().to_owned();
+    drop(cancelled);
+    drop(session);
+    std::fs::remove_file(&session_path).unwrap();
+    let _session = UnixListener::bind(&session_path).unwrap();
+    let token = listener.token().to_owned();
+    let submit_sockets = sockets.clone();
+    let submit_reference = host_id.clone();
+    let submit = tokio::task::spawn_blocking(move || {
+        let sockets = submit_sockets;
+        let reference = submit_reference.as_str();
+        let send = |submission: Option<&Submission>| {
+            request(&sockets, reference, "codex", "session", submission).unwrap()
+        };
+        assert_eq!(send(None)["token"], token);
+        assert!(request(&sockets, reference, "codex", "another", None)
+            .unwrap()
+            .is_null());
+        let mut submission = Submission {
+            token: stale_token,
+            answers: vec![Answer {
+                id: "color".into(),
+                choices: vec![4],
+                text: None,
+            }],
+        };
+        assert!(send(Some(&submission))["error"].is_string());
+        submission.token = token;
+        assert_eq!(send(Some(&submission))["invalid"], true);
+        submission.answers[0].choices = vec![1];
+        assert_eq!(send(Some(&submission)), true);
+        assert!(send(Some(&submission))["error"].is_string());
+    });
+    let (answer, mut client) = tokio::time::timeout(TEST_TIMEOUT, listener.wait())
+        .await
+        .expect("provider never received its answer")
+        .unwrap();
+    assert_eq!(answer, json!({"color":{"answers":["Blue"]}}));
+    host.send(&ServerToHostMsg::Query);
+    assert!(matches!(host.recv(), HostToServerMsg::Status(_)));
+    assert!(request(&sockets, reference, "codex", "session", None)
+        .unwrap()
+        .is_null());
+    assert!(
+        !submit.is_finished(),
+        "submitted before the provider acknowledged"
+    );
+    client.write_all(b"true").await.unwrap();
+    submit.await.unwrap();
+    host.send(&ServerToHostMsg::Terminate);
+    host.join();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Linux Bubblewrap user namespaces"]
+async fn bubblewrap_question_uses_read_only_supervisor_mount() {
+    use crate::questions::{parse, request, Answer, Pending, Submission};
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+
+    const MOUNT: &str = "/run/yinz-control/cv1";
+    const CHILD: &str = "YINZ_TEST_SANDBOX_QUESTION";
+    if std::env::var_os(CHILD).is_some() {
+        let sockets = Path::new(MOUNT);
+        assert_eq!(
+            std::fs::write(sockets.join("probe"), [])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EROFS)
+        );
+        let questions = parse("codex", &json!([{"id":"q","question":"Which?","header":"Pick","options":[{"label":"Blue","description":"cool"}]}])).unwrap();
+        let provider = Pending::open(
+            sockets,
+            &std::env::var("YINZ_PANE_REF").unwrap(),
+            "codex",
+            "sandbox",
+            questions,
+        )
+        .unwrap();
+        let _ready = UnixStream::connect(sockets.join("ready")).unwrap();
+        let (answer, mut client) = tokio::time::timeout(TEST_TIMEOUT, provider.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer, json!({"q":{"answers":["Blue"]}}));
+        client.write_all(b"true").await.unwrap();
+        return;
+    }
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let ready = tokio::net::UnixListener::bind(dir.path().join("ready")).unwrap();
+    let (mut host, host_id, _) = TestHost::start_in(dir.path().to_owned());
+    let cmd = RunCommand {
+        command: "bwrap".into(),
+        args: vec![
+            "--unshare-user".into(),
+            "--unshare-pid".into(),
+            "--die-with-parent".into(),
+            "--ro-bind".into(),
+            "/".into(),
+            "/".into(),
+            "--proc".into(),
+            "/proc".into(),
+            "--tmpfs".into(),
+            "/run".into(),
+            "--ro-bind".into(),
+            dir.path().display().to_string(),
+            MOUNT.into(),
+            "--setenv".into(),
+            CHILD.into(),
+            "1".into(),
+            "--".into(),
+            std::env::current_exe().unwrap().display().to_string(),
+            "--ignored".into(),
+            "--exact".into(),
+            "pty_host::host::pty_host_tests::bubblewrap_question_uses_read_only_supervisor_mount"
+                .into(),
+        ],
+        ..Default::default()
+    };
+    let (_pid, _master) = host.spawn(cmd);
+    tokio::time::timeout(TEST_TIMEOUT, ready.accept())
+        .await
+        .expect("sandbox did not register its question")
+        .unwrap();
+    let query = |submission: Option<&Submission>| {
+        request(dir.path(), host_id.as_str(), "codex", "sandbox", submission).unwrap()
+    };
+    let token = query(None)["token"].as_str().unwrap().to_owned();
+    let submission = Submission {
+        token,
+        answers: vec![Answer {
+            id: "q".into(),
+            choices: vec![0],
+            text: None,
+        }],
+    };
+    assert_eq!(query(Some(&submission)), true);
+    assert!(matches!(
+        host.recv(),
+        HostToServerMsg::ChildExited { status: Some(0) }
+    ));
+    assert!(query(None).is_null());
+    assert!(query(Some(&submission))["error"].is_string());
+    host.send(&ServerToHostMsg::Terminate);
+    host.join();
 }

@@ -893,6 +893,9 @@ pub struct SessionInfo {
     /// Live Screen incarnation from the local session checkpoint.
     #[serde(skip)]
     pub web_peer_instance: Option<String>,
+    /// Installation that published this checkpoint and owns its archive rows.
+    #[serde(skip)]
+    pub host_id: Option<HostId>,
     pub tabs: Vec<TabInfo>,
     pub panes: PaneManifest,
     pub connected_clients: usize,

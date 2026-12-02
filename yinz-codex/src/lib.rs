@@ -1,4 +1,5 @@
 //! Bind a Codex UI's selected conversation to its pane while retaining the shared daemon.
+mod questions;
 mod usage;
 use futures_util::{future::OptionFuture, SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,7 @@ struct Binding {
 }
 
 struct Registration {
+    socket_dir: PathBuf,
     registry: registry::Registration,
     /// The yinz binary that announces selected conversations to the pane, if any.
     reporter: Option<PathBuf>,
@@ -55,6 +57,7 @@ struct Registration {
 impl Registration {
     fn new(root: &Path, env: HashMap<String, String>, agent: &AgentEnvironment) -> Result<Self> {
         Ok(Self {
+            socket_dir: agent.socket_dir.clone(),
             registry: registry::Registration::new(
                 root,
                 "ui-",
@@ -1048,8 +1051,13 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
     .context("timed out establishing Codex daemon WebSocket connection")?
     .context("establish Codex daemon WebSocket connection")?;
     registration.reconnect(program).await?;
+    let mut questions = questions::Questions::default();
     loop {
         tokio::select! {
+            (reply, mut client) = questions.next() => {
+                backend.send(Message::text(reply.to_string())).await.context("answer Codex question")?;
+                let _ = client.write_all(b"true").await;
+            },
             message = ui.next() => {
                 let Some(message) = message else {
                     backend.close(None).await.context("close Codex daemon connection")?;
@@ -1058,7 +1066,9 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
                 match message.context("read Codex UI message")? {
                     Message::Text(text) => {
                         let mut value: Value = serde_json::from_str(&text).context("parse Codex UI message")?;
+                        if questions.discard_native_reply(&value) { continue; }
                         registration.conversations.borrow_mut().request(&value, registration)?;
+                        questions.selected(registration.conversations.borrow().selected.as_deref());
                         let text = if inject_pane_env(&mut value, &registration.registry.env) {
                             value.to_string().into()
                         } else {
@@ -1087,6 +1097,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
                     Message::Text(text) => {
                         let value: Value = serde_json::from_str(&text).context("parse Codex daemon reply")?;
                         let hooks = registration.conversations.borrow_mut().response(&value, registration)?;
+                        questions.observe(&value, registration);
                         registration.reports.borrow_mut().extend(hooks);
                         registration.flush_reports(program).await;
                         ui.send(Message::Text(text)).await.context("forward Codex daemon reply")?;

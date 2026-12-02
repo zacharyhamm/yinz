@@ -331,6 +331,9 @@
     (%web-app-require "agent" "submission_id" "text") %web-app-same)
   (%web-app-post "/api/agent/focus" "focus" (hash "agent" %web-app-agent-ref) (%web-app-require "agent")
     (lambda (payload) (hash "ok" payload)))
+  (%web-app-post "/api/agent/question/answer" "answer_question"
+    (hash "agent" %web-app-agent-ref "run" %web-app-identity "submission" (%web-app-keep hash?))
+    (%web-app-require "agent" "run" "submission") %web-app-same)
   (%web-app-post "/api/agent/term" "terminal" (hash "agent" %web-app-agent-ref "after" %web-app-identity)
     (%web-app-require "agent") %web-app-same)
   (%web-app-post "/api/agent/term/input" "terminal_input"

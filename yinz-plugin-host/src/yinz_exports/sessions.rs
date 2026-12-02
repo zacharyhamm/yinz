@@ -556,6 +556,13 @@ pub(super) fn get_disconnect_targets(env: &mut PluginEnv) -> Result<DecodedRespo
 pub(crate) fn session_list_snapshot(
     env: &PluginEnv,
 ) -> Result<yinz_types::data::SessionListSnapshot> {
+    scan_session_list(&env.paths, &env.senders)
+}
+
+pub(super) fn scan_session_list(
+    paths: &yinz_runtime::RuntimePaths,
+    senders: &yinz_bus::thread_bus::ThreadSenders,
+) -> Result<yinz_types::data::SessionListSnapshot> {
     use yinz_bus::background_jobs::{scan_session_list_default_dirs, session_scan_state};
     use yinz_types::data::SessionListSnapshot;
 
@@ -570,7 +577,7 @@ pub(crate) fn session_list_snapshot(
 
             let (mut live_sessions_map, mut resurrectable_sessions_map) =
                 scan_session_list_default_dirs(
-                    &env.paths,
+                    paths,
                     &session_name,
                     &current.available_layouts,
                     &plugin_list,
@@ -586,12 +593,10 @@ pub(crate) fn session_list_snapshot(
                 live_sessions_map.insert(session_name, current);
             }
 
-            let _ = env
-                .senders
-                .send_to_screen(ScreenInstruction::UpdateSessionInfos(
-                    live_sessions_map.clone(),
-                    resurrectable_sessions_map.clone(),
-                ));
+            let _ = senders.send_to_screen(ScreenInstruction::UpdateSessionInfos(
+                live_sessions_map.clone(),
+                resurrectable_sessions_map.clone(),
+            ));
 
             let snapshot = SessionListSnapshot {
                 live_sessions: live_sessions_map.into_values().collect(),

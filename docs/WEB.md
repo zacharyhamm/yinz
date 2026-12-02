@@ -321,9 +321,21 @@ plugin configuration or secrets.
   characters, with an ellipsis for locally or upstream truncated text, and display
   at most three lines. Blank replies take no space. Open the agent's timeline and
   message reader for longer content. Badges mark peer sessions, the
-  desktop-focused agent and remote hosts. Waiting cards have quick keys and an
-  **Open** button. The header has icons for **Switch group** and **Refresh**. The menu has **Log out** and **Log out everywhere**, which
-  asks for confirmation.
+  desktop-focused agent, SSH hosts and Bubblewrap checkout roots. Waiting cards
+  have quick keys and an **Open** button. The header has icons for **Switch group**
+  and **Refresh**. The menu has **Log out** and **Log out everywhere**, which asks
+  for confirmation.
+- When a tracked Codex or Claude Code pane asks a multiple-choice question,
+  open **Timeline**, select the answers, and choose **Submit answers**. The terminal
+  picker stays available. Answering in either place closes the form on the next
+  refresh. If Yinz temporarily loses contact with the question owner, the form
+  keeps your selections and text in memory. You can submit again once the owner
+  confirms the same question is open. A replacement question starts blank.
+  Claude supports multiple selections when the question offers them.
+  Live answers require a local supervised pane on the web server’s machine,
+  including Bubblewrap panes and panes in peer sessions. Claude must publish its interactive picker
+  status, as it does in Claude Code 2.1.334. For Claude started outside the Yinz agent
+  launcher, refresh the hook with `yinz hooks install --agent claude` and restart Claude.
 - At 720 CSS pixels and wider, the current group stays on the left while
   **Timeline**, **Term**, and **Details** open on the right. A group initially
   shows the first card with an Open link. The panes scroll independently.

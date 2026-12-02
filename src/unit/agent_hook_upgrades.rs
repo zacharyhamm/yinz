@@ -17,7 +17,14 @@ fn reinstall_replaces_legacy_reports_and_keeps_other_handlers() {
             let text = installed["hooks"][*event].to_string();
             assert!(!text.contains("hocus-hook"));
             assert!(text.contains("user-handler"));
-            assert_eq!(text.matches("yinz-hook.sh").count(), 1);
+            let pick = events == CLAUDE_EVENTS && *event == "PermissionRequest";
+            assert_eq!(text.matches("yinz-hook.sh").count(), 1 + usize::from(pick));
+            if pick {
+                assert_eq!(
+                    installed["hooks"][*event][2],
+                    yinz_types::agent::claude_question_hook("yinz-hook.sh question")
+                );
+            }
         }
     }
 }

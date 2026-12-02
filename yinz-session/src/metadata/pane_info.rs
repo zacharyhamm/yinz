@@ -115,9 +115,14 @@ pub fn decode_from_kdl(
             .unwrap_or_default(),
         pane_tabs: None,
         multipane: None,
-        host: None,
-        target: Default::default(),
-        agent: None,
+        host: optional_string_node!("host"),
+        target: optional_string_node!("target")
+            .map(|encoded| serde_json::from_str(&encoded))
+            .transpose()
+            .map_err(|error| format!("Failed to parse pane target: {error}"))?
+            .unwrap_or_default(),
+        agent: optional_string_node!("agent")
+            .and_then(|encoded| serde_json::from_str(&encoded).ok()),
         program_status: Default::default(),
         id: yinz_types::pane_id::PaneId::from_legacy(id, is_plugin),
         is_focused,
@@ -201,6 +206,15 @@ pub fn encode_to_kdl(value: &PaneInfo) -> anyhow::Result<KdlDocument> {
         int_node!("exit_status", exit_status);
     }
     bool_node!("is_held", value.is_held);
+    if let Some(host) = &value.host {
+        string_node!("host", host.as_str());
+    }
+    if !value.target.is_local() {
+        string_node!("target", serde_json::to_string(&value.target)?);
+    }
+    if let Some(agent) = &value.agent {
+        string_node!("agent", serde_json::to_string(agent)?);
+    }
     if let Some(at) = value.last_hook_at_ms {
         int_node!("last_hook_at_ms", at);
     }

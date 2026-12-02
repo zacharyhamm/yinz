@@ -224,6 +224,7 @@ pub struct SessionScanState {
     pub current_session_name: Arc<Mutex<SessionName>>,
     pub current_session_info: Arc<Mutex<SessionInfo>>,
     pub current_session_plugin_list: Arc<Mutex<BTreeMap<PluginId, RunPlugin>>>,
+    pub last_web_peer_scan: Arc<Mutex<Option<Instant>>>,
 }
 
 static SESSION_SCAN_STATE: std::sync::OnceLock<SessionScanState> = std::sync::OnceLock::new();
@@ -266,6 +267,7 @@ fn background_jobs_with_runtime(
         current_session_name: current_session_name.clone(),
         current_session_info: current_session_info.clone(),
         current_session_plugin_list: current_session_plugin_list.clone(),
+        last_web_peer_scan: Arc::default(),
     });
     let mut command_palette_sessions: Option<Arc<AtomicBool>> = None;
     let last_render_request: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));

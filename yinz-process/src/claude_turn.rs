@@ -50,16 +50,7 @@ pub fn observe_restored(
     };
     let deadline = Instant::now() + Duration::from_secs(24 * 60 * 60);
     while Instant::now() < deadline {
-        let pid = sysinfo::Pid::from_u32(identity.0);
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[pid]),
-            true,
-            ProcessRefreshKind::nothing().without_tasks(),
-        );
-        if !system
-            .process(pid)
-            .is_some_and(|p| same_incarnation(p, identity.1))
-        {
+        if !incarnation_alive(&mut system, identity) {
             return;
         }
         if reader
@@ -568,6 +559,18 @@ fn is_claude_process(process: &sysinfo::Process) -> bool {
 /// Whether `process` is the incarnation whose start token is `started`.
 fn same_incarnation(process: &sysinfo::Process, started: u64) -> bool {
     start_token(process) == Some(started) && process.status() != sysinfo::ProcessStatus::Zombie
+}
+
+fn incarnation_alive(system: &mut System, (pid, started): (u32, u64)) -> bool {
+    let pid = sysinfo::Pid::from_u32(pid);
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().without_tasks(),
+    );
+    system
+        .process(pid)
+        .is_some_and(|process| same_incarnation(process, started))
 }
 
 /// The earliest registry update this incarnation could have written. The wall-clock start
@@ -1140,19 +1143,10 @@ fn watch_background(
 /// Fails once the observed process exits or its conversation marker changes.
 fn alive(system: &mut System, observation: &Observation) -> Result<()> {
     let kind = &observation.kind;
-    let (process_id, start_time) = observation
+    let identity = observation
         .process
         .with_context(|| format!("cannot identify {kind} process"))?;
-    let pid = sysinfo::Pid::from_u32(process_id);
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::nothing(),
-    );
-    if !system
-        .process(pid)
-        .is_some_and(|process| same_incarnation(process, start_time))
-    {
+    if !incarnation_alive(system, identity) {
         return Err(anyhow!("{kind} process exited"));
     }
     if let Some(marker) = &observation.conversation_file
@@ -1487,3 +1481,116 @@ pub(crate) fn send(
 #[cfg(test)]
 #[path = "unit/claude_turn_tests.rs"]
 pub(crate) mod tests;
+
+/// Claude runs PermissionRequest responders alongside its native picker. Keep
+/// the responder open while this process reports the same picker generation.
+pub fn answer_question(paths: &yinz_runtime::RuntimePaths, reference: &str) -> Result<()> {
+    let raw: Value = serde_json::from_reader(std::io::stdin().take(1024 * 1024))
+        .context("read Claude question hook")?;
+    answer_question_from(
+        paths.socket_dir(),
+        reference,
+        raw,
+        || {
+            let identity = agent_ancestor("claude")?;
+            Some((identity, ClaudeStatusObservation::new(identity.0)?))
+        },
+        std::io::stdout(),
+    )
+}
+
+fn answer_question_from(
+    sockets: &Path,
+    reference: &str,
+    raw: Value,
+    owner: impl FnOnce() -> Option<((u32, u64), ClaudeStatusObservation)>,
+    mut output: impl Write,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let hook: HookEvent =
+        serde_json::from_value(raw.clone()).context("decode Claude question hook")?;
+    if hook.is_worker()
+        || hook.hook_event_name != "PermissionRequest"
+        || hook.tool_name.as_deref() != Some("AskUserQuestion")
+    {
+        return Ok(());
+    }
+    let mut input = raw["tool_input"].clone();
+    let Some(questions) = crate::questions::parse("claude", &input["questions"]) else {
+        return Ok(());
+    };
+    let Some((identity, status)) = owner() else {
+        return Ok(());
+    };
+    let (pid, started) = identity;
+    let Some(since) = since_ms(started) else {
+        return Ok(());
+    };
+    let picker = || {
+        let record = status.record(pid, &hook.session_id, since)?;
+        (record["status"] == "waiting" && record["waitingFor"] == "input needed")
+            .then(|| record["statusUpdatedAt"].as_u64())
+            .flatten()
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("start Claude question responder")?;
+    runtime.block_on(async {
+        let mut system = System::new();
+        // Claude starts the permission handler before publishing the native picker.
+        let first = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                tick.tick().await;
+                if !incarnation_alive(&mut system, identity) {
+                    break None;
+                }
+                if let Some(opened) = picker() {
+                    break Some(opened);
+                }
+            }
+        })
+        .await;
+        let Ok(Some(opened)) = first else {
+            return Ok(());
+        };
+
+        let pending = crate::questions::Pending::open(
+            sockets,
+            reference,
+            "claude",
+            &hook.session_id,
+            questions,
+        )?;
+        let answer = pending.wait();
+        tokio::pin!(answer);
+        // Claude can leave the losing hook alive after the TUI answers. A change
+        // of picker generation retires it even when the next text is identical.
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        let (answers, mut client) = loop {
+            tokio::select! {
+                result = &mut answer => break result?,
+                _ = tick.tick() => {
+                    if !incarnation_alive(&mut system, identity) || picker() != Some(opened) {
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        input["answers"] = answers;
+        let result = serde_json::json!({"hookSpecificOutput":{
+            "hookEventName":"PermissionRequest",
+            "decision":{"behavior":"allow","updatedInput":input}
+        }});
+        if picker() != Some(opened) || !incarnation_alive(&mut system, identity) {
+            return Ok(());
+        }
+        serde_json::to_writer(&mut output, &result).context("answer native Claude question")?;
+        output
+            .flush()
+            .context("flush native Claude question answer")?;
+        let _ = client.write_all(b"true").await;
+        Ok(())
+    })
+}

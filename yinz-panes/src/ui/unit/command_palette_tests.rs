@@ -523,6 +523,7 @@ fn agent_search_prioritizes_exact_projects_and_worktrees_over_fuzzy_scores() {
                     provider: "codex".into(),
                     state: yinz_types::agent::AgentState::Idle,
                     host: None,
+                    bubblewrap: None,
                     pane_id: id.into(),
                     activity: String::new(),
                     last_reply: None,

@@ -396,6 +396,16 @@ fn live_agent_activity_follows_state_and_falls_back_to_literal_title() {
         );
         pane.target = PaneTarget::Local;
         assert_eq!(AgentPresentation::from_pane(&pane).unwrap().host, None);
+        pane.target = PaneTarget::Bubblewrap {
+            root: "/work/isolated".into(),
+        };
+        assert_eq!(
+            AgentPresentation::from_pane(&pane)
+                .unwrap()
+                .bubblewrap
+                .as_deref(),
+            Some("/work/isolated")
+        );
         pane.agent = None;
         assert!(AgentPresentation::from_pane(&pane).is_none());
     }

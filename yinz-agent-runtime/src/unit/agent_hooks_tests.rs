@@ -1156,3 +1156,13 @@ fn claude_stop_snapshot_distinguishes_empty_from_missing_or_malformed() {
         .claude_notifications
         .is_none_or(|e| !e.snapshot));
 }
+
+#[test]
+fn secret_question_result_is_removed_before_archiving() {
+    let raw = json!({"hook_event_name":"PostToolUse","tool_name":"request_user_input","session_id":"s",
+        "tool_input":{"questions":[{"id":"x","isSecret":true}]},
+        "tool_response":{"answers":{"x":{"answers":["fixture-private-value"]}}}});
+    let (event, normalized) = parse_hook_event("codex", raw.to_string()).unwrap();
+    assert!(event.tool_response.is_none());
+    assert!(!normalized.contains("fixture-private-value"));
+}

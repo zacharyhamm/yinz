@@ -492,6 +492,7 @@ fn web_agents_list_uses_shared_order_and_peer_usage_without_local_collection() {
 }
 #[test]
 fn web_agents_list_isolates_peer_labels_for_aliased_rows() {
+    use agent_proto::agents::{rows, RunEntry, RunEntryKind};
     use project_data::{
         location::Location,
         projects::{self, Repository},
@@ -502,6 +503,34 @@ fn web_agents_list_isolates_peer_labels_for_aliased_rows() {
     original.tab_group_session = "renamed".into();
     replacement.tab_group_session = "stored".into();
     assert_eq!(original.label_source.id, replacement.label_source.id);
+    let checkout = directory.path().join("alpha");
+    let checkout = checkout.to_str().unwrap();
+    let serving = Arc::new(yinz_runtime::RuntimeContext::new(
+        crate::test_env::test_paths(),
+        "serving-host".into(),
+    ));
+    // Both a different installation and an unattributed entry overlap the peer's run.
+    for (revision, host, text) in [
+        (5, serving.host_id.clone(), "serving installation reply"),
+        (6, Default::default(), "unattributed reply"),
+    ] {
+        let entry = RunEntry {
+            revision,
+            kind: RunEntryKind::Message,
+            text: text.into(),
+            created_at_ms: None,
+            worker_id: None,
+            conversation_turn_id: None,
+            event_id: None,
+            tool: None,
+        };
+        data.plugin_data()
+            .apply(
+                project_data::store::SHARED,
+                &[rows::entry_mutation("replacement", &host, &entry)],
+            )
+            .unwrap();
+    }
     let mut locations = serde_json::Map::new();
     for (agent, project, branch, run, owner) in [
         (&mut original, "alpha", "release", "run", "stored"),
@@ -509,11 +538,16 @@ fn web_agents_list_isolates_peer_labels_for_aliased_rows() {
     ] {
         let path = directory.path().join(project);
         let path = path.to_str().unwrap();
-        let location = Location::local(path);
+        let host = (project == "beta").then(|| "builder".to_owned());
+        let location = Location::new(host.clone(), checkout);
+        let mut registered = projects::validate(project, path).unwrap();
+        registered.remote = Some(format!("git@example.com:team/{project}.git"));
         locations.insert(
             location.key(),
             json!(Repository {
-                root: path.into(),
+                root: checkout.into(),
+                host: host.clone(),
+                remote: registered.remote.clone(),
                 branch: Some(branch.into()),
                 worktree_status: Some(projects::WorktreeStatus::Primary),
                 ..Default::default()
@@ -522,14 +556,14 @@ fn web_agents_list_isolates_peer_labels_for_aliased_rows() {
         data.plugin_data()
             .apply(
                 project_data::store::SHARED,
-                &[projects::to_mutation(
-                    &projects::validate(project, path).unwrap(),
-                )],
+                &[projects::to_mutation(&registered)],
             )
             .unwrap();
-        agent.label_source.cwd = Some(path.into());
+        agent.label_source.cwd = Some(checkout.into());
+        agent.label_source.host = host;
         agent.label_source.run = Some(palette::AgentRunSource {
             id: run.into(),
+            include_legacy: false,
             host_id: yinz_types::internal_ids::HostId::new("test-host"),
             session: owner.into(),
         });
@@ -543,15 +577,26 @@ fn web_agents_list_isolates_peer_labels_for_aliased_rows() {
         }),
     )
     .unwrap();
-    for has_reply in [true, false] {
-        if !has_reply {
-            replacement.label_source.run.as_mut().unwrap().session = "different-owner".into();
+    for owner in [Some("stored"), Some("different-owner"), None] {
+        match owner {
+            Some(session) => {
+                replacement.label_source.run.as_mut().unwrap().session = session.into()
+            },
+            None => replacement.label_source.run = None,
         }
         for agents in [
             vec![original.clone(), replacement.clone()],
             vec![replacement.clone(), original.clone()],
         ] {
-            let result = with_snapshot(json!({"op":"list"}), agents, &data);
+            let result = with_snapshot_from(
+                json!({"op":"list"}),
+                agents,
+                &data,
+                ThreadSenders {
+                    context: Some(serving.clone()),
+                    ..Default::default()
+                },
+            );
             let rows = result["ok"]["agents"].as_array().unwrap();
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0]["tab_group_session"], "renamed");
@@ -560,7 +605,7 @@ fn web_agents_list_isolates_peer_labels_for_aliased_rows() {
             assert_eq!(rows[0]["last_reply"]["text"], "needle run 220");
             assert_eq!(rows[1]["project"], "beta");
             assert_eq!(rows[1]["branch"], "develop");
-            if has_reply {
+            if owner == Some("stored") {
                 assert_eq!(
                     rows[1]["last_reply"]["text"],
                     "unrelated replacement message"
@@ -668,6 +713,90 @@ fn web_agents_controls_keep_complete_guard_and_uncertain_submission_and_sanitize
         });
     }
 }
+#[test]
+fn web_agents_history_distinguishes_closed_questions_from_unavailable_lookups() {
+    use nix::poll::{poll, PollFd, PollFlags};
+    use std::os::{fd::AsFd, unix::net::UnixListener};
+    use yinz_process::{pty_host::protocol, questions::QuestionRequest};
+
+    let (_dir, data) = history_navigation_data();
+    let context = crate::test_env::test_context();
+    let sockets = context.paths.socket_dir();
+    std::fs::create_dir_all(protocol::socket_dir(sockets)).unwrap();
+    let owner = "0123456789ab";
+    let listener = UnixListener::bind(protocol::socket_path(sockets, &owner.into())).unwrap();
+    // Only the supervisor's successful null reply confirms closure.
+    for (reference, supervisor_reply) in [
+        (None, None),
+        (Some("aaaaaaaaaaaa"), None),
+        (Some(owner), Some(Value::Null)),
+        (Some(owner), Some(json!({"token":"first","questions":[]}))),
+    ] {
+        let agent = live("local", AgentState::Waiting, true);
+        let request = json!({"op":"history","agent":agent.id,"run":"run"});
+        let (tx, rx) = channels::unbounded();
+        let senders = ThreadSenders {
+            context: Some(context.clone()),
+            to_screen: Some(SenderWithContext::new(tx)),
+            ..Default::default()
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| loop {
+                match rx.recv_timeout(Duration::from_secs(5)).unwrap().0 {
+                    ScreenInstruction::WebLiveAgents { reply } => {
+                        reply.send(vec![agent.clone()]).unwrap()
+                    },
+                    ScreenInstruction::AgentControlReply(
+                        AgentRequest::WebGuarded {
+                            action: WebAgentAction::QuestionOwner { run },
+                            expected_kind,
+                            expected_session_id,
+                            ..
+                        },
+                        reply,
+                    ) => {
+                        assert_eq!(
+                            (
+                                run.as_str(),
+                                expected_kind.as_str(),
+                                expected_session_id.as_str()
+                            ),
+                            ("run", "codex", "conversation")
+                        );
+                        let mut response = AgentResponse::new(AgentOutcome::Ok);
+                        response.output = reference.map(str::to_owned);
+                        reply.send(response).unwrap();
+                        break;
+                    },
+                    _ => panic!("unexpected question lookup"),
+                }
+            });
+            if let Some(value) = &supervisor_reply {
+                scope.spawn(|| {
+                    let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+                    assert_eq!(poll(&mut fds, 5000u16).unwrap(), 1);
+                    let (mut stream, _) = listener.accept().unwrap();
+                    assert!(matches!(protocol::read_msg(&mut stream).unwrap(), Some(protocol::ServerToHostMsg::Question(
+                        QuestionRequest::Query { kind, conversation, submission: None }
+                    )) if kind == "codex" && conversation == "conversation"));
+                    protocol::write_msg(&mut stream, value).unwrap();
+                });
+            }
+            let response = handle(&request.to_string(), ClientId::new(1), &senders, &data);
+            let page = &response["ok"];
+            assert!(!page["events"].as_array().unwrap().is_empty());
+            assert_eq!(
+                page["live"].get("pending_question"),
+                supervisor_reply.as_ref()
+            );
+            assert_eq!(
+                page["live"]["question_unavailable"] == true,
+                supervisor_reply.is_none()
+            );
+        });
+    }
+}
+
 #[test]
 fn web_agents_history_preserves_navigation_and_empty_activity_replacements() {
     let c = |revision| Cursor {
@@ -889,6 +1018,7 @@ fn siri_archive_reads_exclude_worker_messages() {
     let (_dir, data) = history_navigation_data();
     let source = palette::AgentRunSource {
         id: "run".into(),
+        include_legacy: true,
         host_id: yinz_types::internal_ids::HostId::new("test-host"),
         session: "stored".into(),
     };

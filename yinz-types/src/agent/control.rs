@@ -178,6 +178,9 @@ pub enum WebAgentAction {
     },
     /// Read-only check of the owning Screen, accepted only under WebPeerGuarded.
     VerifyFocus,
+    QuestionOwner {
+        run: String,
+    },
     SubmissionStatus {
         submission_id: String,
     },
@@ -308,6 +311,9 @@ impl WebAgentAction {
             },
             Self::SubmissionStatus { .. } => {
                 return Err("Submission lookup requires an owning screen guard".into())
+            },
+            Self::QuestionOwner { .. } => {
+                return Err("Question requires an owning screen guard".into())
             },
             Self::VerifyFocus => {
                 return Err("Focus verification requires a peer instance guard".into())

@@ -22,6 +22,8 @@
 // which describes a boundary the cache already reaches. Adopting it after
 // history is exhausted would offer "Load earlier" again.
 
+import { sameTarget } from './submission.js';
+
 export const TOOL_KINDS = new Set(['tool_call', 'tool_result']);
 export const TOOLS_PAGE_REVISIONS = 30;
 const NO_RECORDED_HISTORY = 'No recorded history';
@@ -319,6 +321,7 @@ export class TimelineStore {
       this.validateRestoredCursor = false;
     }
     const previousRun = this.run;
+    const previousLive = this.meta.live;
     if (switched || unavailable) {
       this.reset({ run: page.run, history: unavailable ? null : destination });
       if (switched) this.meta.retargetedAt = previousRun;
@@ -333,9 +336,17 @@ export class TimelineStore {
       }
       this.confirmed = true;
       this.navigation = navigation;
+      let live = page.live || null;
+      // Only a failed lookup can carry a question forward. A successful
+      // lookup with a null question confirms the provider closed it.
+      if (live?.question_unavailable && previousLive?.pending_question
+          && !switched && !page.agent_gone && live.run === page.run
+          && previousLive.run === live.run && sameTarget(previousLive.ref, live.ref)) {
+        live = { ...live, pending_question: previousLive.pending_question };
+      }
       this.meta = {
         ...this.meta,
-        live: page.live || null,
+        live,
         header: page.header || null,
         header_html: typeof page.header_html === 'string' ? page.header_html : '',
         details_html: typeof page.details_html === 'string' ? page.details_html : '',

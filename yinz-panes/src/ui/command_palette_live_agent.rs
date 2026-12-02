@@ -10,6 +10,7 @@ pub struct AgentPresentation {
     pub provider: String,
     pub state: AgentState,
     pub host: Option<String>,
+    pub bubblewrap: Option<String>,
     pub pane_id: String,
     pub activity: String,
     pub last_reply: Option<yinz_bus::command_palette::AgentReplyPreview>,
@@ -45,6 +46,10 @@ impl AgentPresentation {
             },
             state,
             host: pane.target.display().map(|host| one_line(&host)),
+            bubblewrap: pane
+                .target
+                .bubblewrap_root()
+                .map(|root| one_line(&root.to_string_lossy())),
             pane_id: pane.id.legacy_parts().0.to_string(),
             activity,
             last_reply: None,
@@ -87,11 +92,20 @@ impl AgentPresentation {
                 },
             ),
         );
-        if let Some(host) = &self.host {
+        let location = self
+            .host
+            .as_ref()
+            .map(|host| format!(" @{host}"))
+            .or_else(|| {
+                self.bubblewrap
+                    .as_ref()
+                    .map(|root| format!(" Bubblewrap {root}"))
+            });
+        if let Some(location) = location {
             append(
                 &mut main,
                 &styled(
-                    &format!(" @{host}"),
+                    &location,
                     MdStyle {
                         color: Some(3),
                         ..Default::default()

@@ -518,6 +518,7 @@ fn event_loop(
     // `None` once the server has gone away: that is the Attached -> Detached
     // transition, and it is the only thing that lets us start reading the master.
     let mut attached_control = Some(control);
+    let mut questions = crate::questions::QuestionRegistry::default();
 
     loop {
         // Rebuilt each pass: which descriptors are interesting depends on state,
@@ -531,6 +532,9 @@ fn event_loop(
         // processes with nothing else ordering them, and an `Attach` that arrived
         // first would be refused for a pane its owner had already let go of.
         let mut sources: Vec<PollSource> = Vec::with_capacity(4);
+        // Retire disconnected providers before routing a simultaneous lookup.
+        // Descending indices stay valid as earlier ready entries are removed.
+        sources.extend((0..questions.len()).rev().map(PollSource::Question));
         if attached_control.is_some() {
             sources.push(PollSource::Control);
         }
@@ -548,6 +552,7 @@ fn event_loop(
             .iter()
             .map(|source| {
                 let fd: BorrowedFd = match source {
+                    PollSource::Question(i) => questions.provider(*i).as_fd(),
                     PollSource::Control => attached_control.as_ref().unwrap().as_fd(),
                     PollSource::Wake => wake_rx.as_fd(),
                     PollSource::Listener => listener.as_ref().unwrap().as_fd(),
@@ -578,6 +583,7 @@ fn event_loop(
 
         for source in ready {
             match source {
+                PollSource::Question(i) => questions.retire(i),
                 PollSource::Control => {
                     let Some(stream) = attached_control.as_mut() else {
                         continue;
@@ -615,6 +621,7 @@ fn event_loop(
                     while let Ok(event) = event_rx.try_recv() {
                         match event {
                             HostEvent::ChildExited(status) => {
+                                questions = Default::default();
                                 on_child_exited(ctx, status, attached_control.as_mut())?;
                             },
                             HostEvent::ChildStopped(signal) => {
@@ -641,30 +648,32 @@ fn event_loop(
                 PollSource::Listener => {
                     if let Some(listener) = listener.as_ref() {
                         match listener.accept() {
-                            Ok((stream, _)) => match serve_cli_connection(ctx, stream) {
-                                CliOutcome::Done => {},
-                                CliOutcome::TerminateWithCompletion(mut stream) => {
-                                    let error = terminate(ctx, &event_rx)
-                                        .err()
-                                        .map(|error| format!("{error:#}"));
-                                    let reply = HostToServerMsg::TerminationComplete {
-                                        terminated: true,
-                                        error,
-                                    };
-                                    let _ = write_msg(&mut stream, &reply);
-                                    return Ok(());
-                                },
-                                CliOutcome::Terminate => {
-                                    terminate(ctx, &event_rx).non_fatal();
-                                    return Ok(());
-                                },
-                                CliOutcome::Attached(stream) => {
-                                    // `attach` refuses while a server is attached, so
-                                    // there is nothing here to displace. Say so rather
-                                    // than silently dropping a live server's channel.
-                                    debug_assert!(attached_control.is_none());
-                                    attached_control = Some(stream);
-                                },
+                            Ok((stream, _)) => {
+                                match serve_cli_connection(ctx, stream, &mut questions) {
+                                    CliOutcome::Done => {},
+                                    CliOutcome::TerminateWithCompletion(mut stream) => {
+                                        let error = terminate(ctx, &event_rx)
+                                            .err()
+                                            .map(|error| format!("{error:#}"));
+                                        let reply = HostToServerMsg::TerminationComplete {
+                                            terminated: true,
+                                            error,
+                                        };
+                                        let _ = write_msg(&mut stream, &reply);
+                                        return Ok(());
+                                    },
+                                    CliOutcome::Terminate => {
+                                        terminate(ctx, &event_rx).non_fatal();
+                                        return Ok(());
+                                    },
+                                    CliOutcome::Attached(stream) => {
+                                        // `attach` refuses while a server is attached, so
+                                        // there is nothing here to displace. Say so rather
+                                        // than silently dropping a live server's channel.
+                                        debug_assert!(attached_control.is_none());
+                                        attached_control = Some(stream);
+                                    },
+                                }
                             },
                             Err(e) => {
                                 log::warn!("pty-host {} accept failed: {e}", ctx.host_id)
@@ -682,6 +691,7 @@ fn event_loop(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PollSource {
+    Question(usize),
     Control,
     Wake,
     Listener,
@@ -704,6 +714,7 @@ fn handle_server_msg(
     event_rx: &Receiver<HostEvent>,
 ) -> Result<ControlOutcome> {
     match msg {
+        ServerToHostMsg::Question(_) => Ok(ControlOutcome::Continue),
         ServerToHostMsg::Relabel {
             expected_session,
             session_name,
@@ -910,11 +921,26 @@ enum CliOutcome {
 }
 
 /// Handles one `pty-host list|kill|adopt` connection inline.
-fn serve_cli_connection(ctx: &mut HostContext, mut stream: UnixStream) -> CliOutcome {
+fn serve_cli_connection(
+    ctx: &mut HostContext,
+    mut stream: UnixStream,
+    questions: &mut crate::questions::QuestionRegistry,
+) -> CliOutcome {
     // A wedged or malicious client must not be able to stall the supervisor.
     let _ = stream.set_read_timeout(Some(CLI_CONNECTION_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLI_CONNECTION_TIMEOUT));
     match read_msg::<ServerToHostMsg, _>(&mut stream) {
+        Ok(Some(ServerToHostMsg::Question(request))) => {
+            if matches!(request, crate::questions::QuestionRequest::Query { .. })
+                || ctx
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.exit_status.is_none())
+            {
+                questions.handle(request, stream).non_fatal();
+            }
+            CliOutcome::Done
+        },
         Ok(Some(ServerToHostMsg::AgentTheme(event))) => {
             if ctx
                 .session

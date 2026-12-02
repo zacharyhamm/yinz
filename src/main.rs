@@ -136,6 +136,12 @@ fn main() {
         }
         std::process::exit(1);
     }
+    if std::env::args().nth(1).as_deref() == Some("--claude-question") {
+        if let Ok(reference) = std::env::var("YINZ_PANE_REF") {
+            yinz_process::claude_turn::answer_question(&process_paths(), &reference).non_fatal();
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some(yinz_process::claude_turn::OBSERVER_FLAG) {
         if yinz_process::claude_turn::run(yinz_runtime::RuntimePaths::from_process).is_err() {
             std::process::exit(1);

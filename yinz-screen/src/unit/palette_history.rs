@@ -4,7 +4,8 @@ use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
 fn live_agent() -> LiveAgent {
     LiveAgent {
         session: "one".into(),
-        host: "host-a".into(),
+        current_session: true,
+        host_id: Some("host-a".into()),
         metadata: BTreeMap::new(),
         pane: PaneInfo {
             agent: Some(AgentInfo {
@@ -37,7 +38,7 @@ fn live_identity_qualifies_host_session_and_provider_session_but_allows_metadata
     assert_ne!(changed.id(), original.id());
     assert!(!original.same(&changed));
     changed = refreshed.clone();
-    changed.host = "host-b".into();
+    changed.host_id = Some("host-b".into());
     assert_ne!(changed.id(), original.id());
     assert!(!original.same(&changed));
     changed = refreshed.clone();

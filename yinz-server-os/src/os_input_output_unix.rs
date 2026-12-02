@@ -527,6 +527,17 @@ impl UnixPtyBackend {
         Ok(())
     }
 
+    pub fn question_supervisor(&self, id: TerminalId) -> Option<String> {
+        Some(
+            self.terminal_id_to_host
+                .lock()
+                .ok()?
+                .get(&id)?
+                .host_id
+                .to_string(),
+        )
+    }
+
     /// Terminate every supervisor this server still owns after pane teardown.
     pub fn shutdown_pty_hosts(&self) {
         let Ok(_ownership) = self.ownership.lock() else {

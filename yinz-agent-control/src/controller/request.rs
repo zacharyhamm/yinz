@@ -216,6 +216,20 @@ impl super::AgentController {
                     return None;
                 }
                 let lowered = match action {
+                    WebAgentAction::QuestionOwner { run } => {
+                        let mut response = AgentResponse::new(AgentOutcome::TargetChanged);
+                        if matches!(expected_kind.as_str(), "claude" | "codex")
+                            && status.agent.history_run().as_ref() == Some(&run)
+                            && host
+                                .pane_info(pane_id)
+                                .is_some_and(|pane| !pane.exited && !pane.is_held)
+                        {
+                            response.outcome = AgentOutcome::Ok;
+                            response.output = host.question_supervisor(pane_id);
+                        }
+                        self.agent_reply(host, &client, response);
+                        return None;
+                    },
                     WebAgentAction::SubmissionStatus { submission_id } => {
                         let mut response = AgentResponse::new(AgentOutcome::StatusUnavailable);
                         if let Some(receipt) = self.submission(pane_id, &submission_id)

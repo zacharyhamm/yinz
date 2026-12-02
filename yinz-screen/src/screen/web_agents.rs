@@ -23,7 +23,7 @@ impl Screen {
                 .into_iter()
                 .filter_map(|(live, tab)| {
                     let presentation = live.presentation()?;
-                    let current_session = matches!(tab, LiveAgentTab::Local(_));
+                    let current_session = live.current_session;
                     let (tab_group_session, tab_group, peer_instance) = match tab {
                         LiveAgentTab::Local(tab) => (
                             &self.core.session_name,
@@ -84,7 +84,7 @@ impl Screen {
                             }),
                         selectable: live.pane.is_selectable,
                         suppressed: live.pane.is_suppressed,
-                        usage_unavailable: live.usage_unavailable(&self.core.session_name),
+                        usage_unavailable: live.usage_unavailable(),
                         details: live.text(),
                         header: WebLiveHeader {
                             name: header.name,

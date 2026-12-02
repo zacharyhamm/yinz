@@ -152,6 +152,12 @@ pub fn from_string(
         .unwrap_or_default();
     Ok(SessionInfo {
         name: name.into(),
+        host_id: kdl_document
+            .get("host_id")
+            .and_then(|node| node.entries().first())
+            .and_then(|entry| entry.value().as_string())
+            .filter(|value| !value.is_empty())
+            .map(Into::into),
         web_peer_instance: kdl_document
             .get("web_peer_instance")
             .and_then(|node| node.entries().first())
@@ -255,6 +261,11 @@ pub fn to_string(value: &SessionInfo) -> anyhow::Result<String> {
     pane_history.set_children(pane_history_children);
 
     kdl_document.nodes_mut().push(name);
+    if let Some(host_id) = &value.host_id {
+        let mut node = KdlNode::new("host_id");
+        node.push(host_id.as_str());
+        kdl_document.nodes_mut().push(node);
+    }
     if let Some(instance) = &value.web_peer_instance {
         let mut node = KdlNode::new("web_peer_instance");
         node.push(instance.as_str());

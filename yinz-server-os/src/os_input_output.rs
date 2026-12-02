@@ -1527,6 +1527,9 @@ impl TerminalSupervision for ServerOsInputOutput {
     ) -> Result<Option<TerminalId>> {
         self.pty_backend.terminal_for_pane_ref(reference)
     }
+    fn question_supervisor(&self, id: TerminalId) -> Option<String> {
+        self.pty_backend.question_supervisor(id)
+    }
     fn set_session_state(&mut self, state: yinz_runtime::envs::SessionState) {
         self.pty_backend.set_session_state(state);
     }

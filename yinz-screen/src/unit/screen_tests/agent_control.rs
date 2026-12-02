@@ -17997,6 +17997,72 @@ fn web_agents_refused_move_removes_only_the_unused_new_group() {
 }
 
 #[test]
+fn web_agents_snapshot_uses_checkpoint_owner_and_checkout_host_independently() {
+    use yinz_session::metadata::session_info;
+
+    let (mut screen, _, _) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    screen.log_and_report_session_state().unwrap();
+    let current = screen.core.session_name.clone();
+    let mut peer = screen.core.peer_sessions_cache[&current].clone();
+    assert_eq!(peer.host_id.as_ref(), Some(&test_context().host_id));
+    let (to_pty, pty) = channels::unbounded();
+    screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
+    screen.save_session(None).unwrap();
+    let saved = pty
+        .try_iter()
+        .find_map(|(instruction, _)| match instruction {
+            PtyInstruction::SaveSessionToDisk { session_info, .. } => Some(session_info),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(saved.host_id, peer.host_id);
+    peer.name = "peer".into();
+    peer.web_peer_instance = Some(uuid::Uuid::new_v4().to_string());
+    let pane = peer
+        .panes
+        .panes
+        .values_mut()
+        .flatten()
+        .find(|p| p.id == PANE)
+        .unwrap();
+    pane.target = PaneTarget::ssh("builder").unwrap();
+    pane.host = Some("builder".into());
+    pane.agent.as_mut().unwrap().cwd = Some("/work/project".into());
+
+    for host_id in [Some("publisher".into()), None] {
+        peer.host_id = host_id.clone();
+        let checkpoint = session_info::to_string(&peer).unwrap();
+        screen.core.peer_sessions_cache.insert(
+            "renamed-socket".into(),
+            session_info::from_string(&checkpoint, &current).unwrap(),
+        );
+        let row = web_agents_snapshot(&mut screen)
+            .into_iter()
+            .find(|row| !row.current_session)
+            .unwrap();
+        assert_eq!(row.host.as_deref(), Some("builder"));
+        assert_eq!(row.label_source.host.as_deref(), Some("builder"));
+        assert_eq!(row.label_source.cwd.as_deref(), Some("/work/project"));
+        assert_eq!(row.session, peer.name);
+        assert!(row.run.is_some());
+        assert_eq!(
+            row.label_source.run.as_ref().map(|run| (
+                &run.host_id,
+                &run.session,
+                run.include_legacy
+            )),
+            host_id.as_ref().map(|host| (host, &peer.name, false))
+        );
+        let host = host_id.as_ref().map_or("", |id| id.as_str());
+        assert_eq!(
+            row.id,
+            format!("live-agent:{}:{host}:peer:{PANE}", host.len())
+        );
+    }
+}
+
+#[test]
 fn web_agents_snapshot_matches_palette_and_supports_detached_peers_and_exited_exclusion() {
     use yinz_types::{
         data::TabInfo,
@@ -18121,10 +18187,7 @@ fn web_agents_snapshot_matches_palette_and_supports_detached_peers_and_exited_ex
             row.header.session_id.as_deref(),
             Some(header.session_id.as_str())
         );
-        assert_eq!(
-            row.usage_unavailable,
-            same.usage_unavailable(&screen.core.session_name)
-        );
+        assert_eq!(row.usage_unavailable, same.usage_unavailable());
     }
     let local = live.iter().find(|a| a.current_session).unwrap();
     let remote = live.iter().find(|row| row.matches(&original_ref)).unwrap();

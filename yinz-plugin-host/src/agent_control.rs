@@ -4,12 +4,15 @@ use crate::{PaneId, PluginInstruction};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process;
+use std::time::Duration;
 use yinz_bus::pty::PtyInstruction;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::thread_bus::ThreadSenders;
 use yinz_runtime::errors::prelude::*;
 use yinz_storage::data_access::DataAccess;
-use yinz_types::agent::control::{AgentOutcome, AgentRequest, AgentResponse, MAX_TIMEOUT_MS};
+use yinz_types::agent::control::{
+    AgentOutcome, AgentRequest, AgentResponse, WebAgentAction, MAX_TIMEOUT_MS,
+};
 use yinz_types::agent::{AgentSpawnSpec, SpawnedAgent};
 use yinz_types::data::{DataError, FetchRequest, SpawnAgentResponse};
 use yinz_types::plugin_data::DataValue;
@@ -68,6 +71,15 @@ pub(super) fn spawn_agent_for_control(
             &senders.session.current(),
         )
     })
+}
+
+pub(super) fn web_control_timeout(action: &WebAgentAction) -> Duration {
+    // History polls also need time to read the supervisor and return the archive.
+    if matches!(action, WebAgentAction::QuestionOwner { .. }) {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(32)
+    }
 }
 
 pub fn control_agent(
@@ -174,8 +186,12 @@ pub fn control_agent(
         let timeout = match &request {
             AgentRequest::Prompt { timeout_ms, .. }
             | AgentRequest::Wait { timeout_ms, .. }
-            | AgentRequest::WaitTurn { timeout_ms, .. } => (*timeout_ms).min(MAX_TIMEOUT_MS),
-            _ => 30_000,
+            | AgentRequest::WaitTurn { timeout_ms, .. } => {
+                Duration::from_millis((*timeout_ms).min(MAX_TIMEOUT_MS) + 2000)
+            },
+            AgentRequest::WebGuarded { action, .. }
+            | AgentRequest::WebPeerGuarded { action, .. } => web_control_timeout(action),
+            _ => Duration::from_secs(32),
         };
         let project = match &request {
             AgentRequest::List { project } => project.clone(),
@@ -185,17 +201,16 @@ pub fn control_agent(
         senders
             .send_to_screen(ScreenInstruction::AgentControlReply(request, reply))
             .map_err(|e| format!("cannot route agent request: {e:#}"))?;
-        let mut response =
-            match receiver.recv_timeout(std::time::Duration::from_millis(timeout + 2000)) {
-                Ok(response) => response,
-                Err(error) => {
-                    let mut response = AgentResponse::new(AgentOutcome::TimedOut);
-                    response.message = Some(format!(
-                        "agent request outcome unknown; inspect before retrying: {error}"
-                    ));
-                    return Ok(response);
-                },
-            };
+        let mut response = match receiver.recv_timeout(timeout) {
+            Ok(response) => response,
+            Err(error) => {
+                let mut response = AgentResponse::new(AgentOutcome::TimedOut);
+                response.message = Some(format!(
+                    "agent request outcome unknown; inspect before retrying: {error}"
+                ));
+                return Ok(response);
+            },
+        };
         if let Some(project) = project {
             let pending = filter_project(&mut response, &project, data, |pane_id, cwd| {
                 let (reply, receiver) = crossbeam::channel::bounded(1);

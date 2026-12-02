@@ -172,6 +172,21 @@ pub struct AgentInfo {
 }
 
 impl AgentInfo {
+    pub fn history_run(&self) -> Option<String> {
+        self.run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("{}:{s}", self.kind))
+            })
+    }
+
     /// Whether this record is a wait that a person has to answer.
     ///
     /// The two halves have to be read together: `wait_needs_a_person` is only meaningful while

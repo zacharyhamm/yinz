@@ -35,6 +35,9 @@ pub type RestoredObserverRegistration = (
 /// Observations and terminal mutations supplied by the owner of the pane layout.
 pub trait AgentHost {
     fn pane_info(&self, pane: PaneId) -> Option<PaneInfo>;
+    fn question_supervisor(&self, _pane: PaneId) -> Option<String> {
+        None
+    }
     fn session_name(&self) -> &str;
     /// This installation's host id, carried from the session's runtime context.
     fn host_id(&self) -> yinz_runtime::errors::prelude::Result<yinz_types::internal_ids::HostId>;

@@ -255,3 +255,67 @@ async fn reconnect_replays_cancelled_selection_reports_before_new_requests() {
     .unwrap();
     assert!(registration.reports.borrow().is_empty());
 }
+
+#[tokio::test]
+async fn question_replies_are_one_shot_and_connection_scoped() {
+    use std::io::Read;
+    use tokio::net::UnixListener;
+    use yinz_process::pty_host::protocol::{read_msg, ServerToHostMsg};
+    use yinz_process::questions::QuestionRequest;
+    let timeout = std::time::Duration::from_secs(10);
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let reference = "abcdef012345";
+    let mut reg = registration(root.path(), reference);
+    reg.socket_dir = root.path().to_owned();
+    reg.conversations
+        .replace(loaded_conversations(&reg, &["selected"]));
+    let message = json!({"method":"item/tool/requestUserInput","id":1,"params":{
+        "threadId":"selected","turnId":"turn","questions":[{"id":"q","header":"Color",
+        "question":"Which color?","options":[{"label":"Blue","description":"Cool"}]}]}});
+    let native = json!({"id":1,"result":{"answers":{"q":{"answers":["Blue"]}}}});
+    let path = reg.socket_dir.join("pty/abcdef012345.sock");
+    std::fs::create_dir(path.parent().unwrap()).unwrap();
+    let supervisor = UnixListener::bind(path).unwrap();
+    let mut old = None;
+    for _ in 0..2 {
+        // The replacement transport gets the same JSON-RPC id and identical labels.
+        let mut questions = questions::Questions::default();
+        questions.observe(&message, &reg);
+        let (provider, _) = tokio::time::timeout(timeout, supervisor.accept())
+            .await
+            .expect("Codex did not register the question")
+            .unwrap();
+        let mut provider = provider.into_std().unwrap();
+        provider.set_nonblocking(false).unwrap();
+        provider.set_read_timeout(Some(timeout)).unwrap();
+        let Some(ServerToHostMsg::Question(QuestionRequest::Register {
+            token,
+            conversation,
+            ..
+        })) = read_msg(&mut provider).unwrap()
+        else {
+            panic!("expected question registration");
+        };
+        assert_eq!(conversation, "selected");
+        assert_ne!(old.replace(token.clone()), Some(token));
+        serde_json::to_writer(&provider, &native["result"]["answers"]).unwrap();
+        provider.shutdown(std::net::Shutdown::Write).unwrap();
+        let (response, mut socket) = tokio::time::timeout(timeout, questions.next())
+            .await
+            .expect("Codex did not receive its answer");
+        assert_eq!(response, native);
+        assert!(questions.discard_native_reply(&native));
+        socket.write_all(b"true").await.unwrap();
+        drop(socket);
+        let mut ack = [0; 4];
+        provider.read_exact(&mut ack).unwrap();
+        assert_eq!(&ack, b"true");
+        questions.observe(&message, &reg);
+        let (_cancelled, _) = tokio::time::timeout(timeout, supervisor.accept())
+            .await
+            .expect("Codex did not register the replacement")
+            .unwrap();
+        assert!(!questions.discard_native_reply(&native));
+        assert!(questions.discard_native_reply(&native));
+    }
+}

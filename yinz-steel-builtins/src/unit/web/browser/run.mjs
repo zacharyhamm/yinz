@@ -380,6 +380,11 @@ function agentRoute(fx, entry) {
     }
     return [200, { response: { outcome: fx.prompt, submission_id: body.submission_id, acknowledged: true, prompt_delivery: 'started' } }];
   }
+  if (p === '/api/agent/question/answer') {
+    if (!validRef(body?.agent) || body.run !== fx.live.run || body.submission?.token !== fx.live.pending_question?.token) return invalid('question');
+    fx.live.pending_question = null;
+    return [200, { submitted: true }];
+  }
   if (p === '/api/agent/keys') {
     if (!exactKeys(body, ['agent', 'keys']) || !validRef(body.agent) || !Array.isArray(body.keys) || !body.keys.length || body.keys.length > 8) return invalid('shape');
     return [200, { response: { outcome: 'ok', acknowledged: true, message: `keys delivered ${XSS(4)}` } }];
@@ -4012,6 +4017,83 @@ async function composerKeyboard(open) {
   check(fx.count('/api/agent/prompt') === 1, 'picking a prompt sent it');
 }
 
+async function answerQuestion(open) {
+  const { page, fx } = await open({ width: 390 });
+  fx.live.run = 'run-7';
+  const group = { token: 'first', questions: [
+    { id: 'color', header: 'Color', question: 'Which colors?', multiple: true, custom: false,
+      options: [{ label: 'Red', description: 'Warm' }, { label: 'Blue', description: 'Cool' }] },
+    { id: 'note', header: 'Note', question: 'What note?', secret: true, custom: true, options: [] },
+  ] };
+  fx.live.pending_question = group;
+  await openDetail(page);
+  const form = page.locator('.question-form');
+  const mounted = await form.elementHandle();
+  async function interruptLookup() {
+    delete fx.live.pending_question;
+    fx.live.question_unavailable = true;
+    await fixturePoll(page, fx);
+  }
+  async function resolveLookup(question) {
+    delete fx.live.question_unavailable;
+    fx.live.pending_question = question;
+    await fixturePoll(page, fx);
+  }
+  const red = form.getByRole('checkbox', { name: /Red/ });
+  const blue = form.getByRole('checkbox', { name: /Blue/ });
+  const note = form.locator('input[type=password]');
+  const submit = form.getByRole('button', { name: 'Submit answers' });
+  await red.focus();
+  await page.keyboard.press('Space');
+  await blue.check();
+  await note.fill('fixture answer');
+  fx.latest += 1;
+  await interruptLookup();
+  check(await mounted.evaluate(el => el.isConnected), 'question form unmounted during lookup failure');
+  check(await exists(page, `#timeline [data-key="e${fx.latest}"]`), 'timeline stopped refreshing during question lookup failure');
+  check(await red.isDisabled() && await blue.isDisabled() && await note.isDisabled() && await submit.isDisabled(),
+    'unavailable question remained editable');
+  check(await red.isChecked() && await blue.isChecked() && await note.inputValue() === 'fixture answer',
+    'unavailable question lost the draft');
+  await form.evaluate(el => el.requestSubmit());
+  await resolveLookup(group);
+  check(await submit.isEnabled() && await note.isEnabled() && await red.isChecked() && await blue.isChecked()
+    && await note.inputValue() === 'fixture answer', 'same-token recovery lost the draft');
+  check(fx.count('/api/agent/question/answer') === 0, 'submitted while the question was unavailable');
+  await noHorizontalOverflow(page, 'grouped question');
+  await submit.press('Enter');
+  await form.waitFor({ state: 'hidden' });
+  const [body] = fx.bodies('/api/agent/question/answer');
+  check(JSON.stringify(body.submission.answers) === JSON.stringify([
+    { id: 'color', choices: [0, 1], text: null }, { id: 'note', choices: [], text: 'fixture answer' },
+  ]) && body.submission.token === 'first', 'wrong grouped answers');
+  await resolveLookup({ ...group, token: 'second' });
+  await red.check();
+  await note.fill('second draft');
+  await interruptLookup();
+  await resolveLookup({ ...group, token: 'third' });
+  check(!await red.isChecked() && !await note.inputValue(), 'replacement token inherited old answers');
+  await red.check();
+  await note.fill('prior conversation');
+  fx.live.ref = { ...REF7B };
+  await fixturePoll(page, fx);
+  check(!await red.isChecked() && !await note.inputValue(), 'new conversation inherited same-token answers');
+  await blue.check();
+  await note.fill('leaving this agent');
+  delete fx.live.ref;
+  await page.evaluate(hash => { location.hash = hash; }, detailHash('run-7', 'timeline', 'live:dev:8'));
+  await until('replacement agent has a fresh question', async () => await form.isVisible() && !await note.inputValue());
+  check(!await blue.isChecked(), 'different agent inherited same-token choices');
+  await red.check();
+  await note.fill('closed in the terminal');
+  await interruptLookup();
+  await resolveLookup(null);
+  await form.waitFor({ state: 'hidden' });
+  await interruptLookup();
+  check(!await form.isVisible(), 'failed lookup revived a closed question');
+  check(fx.count('/api/agent/question/answer') === 1, 'terminal resolution repeated a web answer');
+}
+
 async function timelineResponseSpinner(open) {
   const { page, fx } = await open();
   const spinner = '#timeline .timeline-spinner';
@@ -4698,6 +4780,7 @@ async function main() {
   }
   await scenario('keyboard-only login, session-only token, repeated entry', keyboardLogin);
   await scenario('remembered login across tabs and contexts', rememberedLogin);
+  await scenario('grouped chat question at phone width', answerQuestion);
   await scenario('phone layout 320px: overflow, touch targets, text-only server strings', (open) => phoneLayout(open, 320));
   await scenario('phone layout 390px: overflow, touch targets, text-only server strings', (open) => phoneLayout(open, 390));
   await scenario('iPhone 16 Screen key row with defaults', (open) => iphoneScreenKeys(open));

@@ -204,6 +204,10 @@ pub trait TerminalSupervision: Send + Sync {
     /// pane reports an event. A default no-op for the same reason as
     /// `set_child_state_callback`.
     fn set_agent_report_callback(&self, _cb: AgentReportCb) {}
+    /// Stable local supervisor identity for provider question endpoints.
+    fn question_supervisor(&self, _id: TerminalId) -> Option<String> {
+        None
+    }
     /// Whether new panes get a detachable pty-host supervisor. Config only
     /// arrives with the first client, long after the backend is built, so this is
     /// set once at session init. Defaulted so mock implementations are unaffected.

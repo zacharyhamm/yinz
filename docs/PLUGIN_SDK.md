@@ -1262,7 +1262,15 @@ as JSON, with only the listed `*html` fields added.
 | `POST /api/agent/screen` | `agent`, optional `lines` (1–200, default 80) | `screen` | `html` from the response's `output` |
 | `POST /api/agent/term` | `agent`, optional `after` cursor | `terminal` | none |
 | `POST /api/agent/term/input` | `agent`, `data` (base64 keyboard bytes, `{"mouse":"<base64>"}` for mouse reports, or a key such as `{"bare_key":"Enter","key_modifiers":["Shift"]}`) | `terminal_input` | none |
+| `POST /api/agent/question/answer` | `agent`, `run`, `submission` with the live question token and ordered answers (`id`, zero-based `choices`, optional `text`) | `answer_question` | none |
 | `POST /api/agent/keys` | `agent`, `keys` (1–8 native key names) | `keys` | none |
+
+For a live Claude or Codex conversation, `GET /api/history` includes the open
+question group in `live.pending_question`. A null value clears the form. If
+the owner or its supervisor is unavailable, history still returns events and
+sets `live.question_unavailable` to true. Clients can retain the draft in
+memory for the same agent, conversation and run. Enable submission again when
+the owner returns the same question token.
 
 `GET /api/agent/launch-choices` returns the serving session name in `session`.
 Supply a `group` ID from that session to open a new tab in that group. Omitting

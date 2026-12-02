@@ -126,6 +126,8 @@ pub struct AgentRunSource {
     /// The recording server's host, independent of an agent's SSH target.
     pub host_id: yinz_types::internal_ids::HostId,
     pub session: yinz_types::internal_ids::SessionName,
+    /// The local palette can also read history recorded before host attribution.
+    pub include_legacy: bool,
 }
 
 /// One distinct prompt offered for reuse, newest use first in its list.

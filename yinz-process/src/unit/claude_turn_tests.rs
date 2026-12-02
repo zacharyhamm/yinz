@@ -17,6 +17,32 @@ fn hook() -> HookEvent {
     }
 }
 
+pub(crate) fn run_question_hook(
+    sockets: &Path,
+    reference: &str,
+    identity: (u32, u64),
+    registry: PathBuf,
+) -> Result<Vec<u8>> {
+    let raw = json!({
+        "session_id":"conversation", "hook_event_name":"PermissionRequest", "tool_name":"AskUserQuestion",
+        "tool_input":{"questions":[{"question":"Which color?", "header":"Color",
+                                    "options":[{"label":"Blue","description":""}]}]}
+    });
+    let status = ClaudeStatusObservation {
+        path: registry,
+        after_ms: 0,
+    };
+    let mut output = Vec::new();
+    answer_question_from(
+        sockets,
+        reference,
+        raw,
+        || Some((identity, status)),
+        &mut output,
+    )?;
+    Ok(output)
+}
+
 #[test]
 fn recovery_observer_lock_scopes_process_conversation_and_route_and_releases_on_exit() {
     let dir = tempfile::tempdir().unwrap();

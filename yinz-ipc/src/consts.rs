@@ -265,8 +265,13 @@ pub fn ipc_probe(path: &std::path::Path) -> std::io::Result<()> {
 
 #[cfg(unix)]
 pub fn ipc_connect(path: &std::path::Path) -> std::io::Result<interprocess::local_socket::Stream> {
-    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
-    use std::os::unix::net::UnixStream;
+    ipc_connect_unix(path).map(|s| interprocess::os::unix::uds_local_socket::Stream::from(s).into())
+}
+
+/// Connect with the IPC backlog deadline and return a stream supporting half-close.
+#[cfg(unix)]
+pub fn ipc_connect_unix(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::AsRawFd;
 
     let (addr, addr_len) = unix_socket_address(path)?;
     let fd = nonblocking_unix_stream_socket()?;
@@ -325,10 +330,7 @@ pub fn ipc_connect(path: &std::path::Path) -> std::io::Result<interprocess::loca
         return Err(std::io::Error::last_os_error());
     }
 
-    // Safety: `fd` is a connected unix stream socket, and ownership of the
-    // descriptor moves to the `UnixStream` here.
-    let stream = unsafe { UnixStream::from_raw_fd(fd.into_raw_fd()) };
-    Ok(interprocess::os::unix::uds_local_socket::Stream::from(stream).into())
+    Ok(std::os::unix::net::UnixStream::from(fd))
 }
 
 #[cfg(unix)]

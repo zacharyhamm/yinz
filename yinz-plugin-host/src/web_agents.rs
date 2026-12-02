@@ -97,6 +97,11 @@ enum Operation {
         filter: history::ReplyFilter,
     },
     Prompts {},
+    AnswerQuestion {
+        agent: WebAgentRef,
+        run: String,
+        submission: yinz_process::questions::Submission,
+    },
     SubmissionStatus {
         agent: WebAgentRef,
         submission_id: String,
@@ -354,6 +359,10 @@ impl Operation {
             Self::Destinations { agent } | Self::Close { agent } | Self::Focus { agent } => {
                 agent_ref(agent)?
             },
+            Self::AnswerQuestion { agent, run, .. } => {
+                agent_ref(agent)?;
+                identifier(run)?;
+            },
             Self::SubmissionStatus {
                 agent,
                 submission_id,
@@ -429,6 +438,26 @@ fn snapshot(senders: &ThreadSenders) -> Result<Vec<WebLiveAgent>> {
     rx.recv_timeout(Duration::from_secs(5))
         .map_err(|_| error("unavailable", "Live agent snapshot unavailable"))
 }
+
+// Web clients also browse detached sessions, where no open desktop palette
+// is refreshing the peer cache. Share one scan across concurrent phone polls.
+fn refresh_web_peers(senders: &ThreadSenders) {
+    let Some(state) = yinz_bus::background_jobs::session_scan_state() else {
+        return;
+    };
+    let Ok(context) = senders.context() else {
+        return;
+    };
+    let Ok(mut last) = state.last_web_peer_scan.try_lock() else {
+        return;
+    };
+    if last.is_none_or(|when| when.elapsed() >= Duration::from_secs(2)) {
+        if let Err(error) = super::sessions::scan_session_list(&context.paths, senders) {
+            log::warn!("Cannot refresh peer agents: {error:#}");
+        }
+        *last = Some(Instant::now());
+    }
+}
 fn labels(
     live: &[WebLiveAgent],
     data: &DataAccess,
@@ -480,6 +509,9 @@ fn row(live: &WebLiveAgent, label: Option<&palette::AgentLabels>) -> Value {
             None
         },
         "usage_unavailable":live.usage_unavailable});
+    if let Some(root) = live.pane.target.bubblewrap_root() {
+        row["bubblewrap"] = json!(root.to_string_lossy());
+    }
     if let Some(tab) = &live.local_tab {
         row["location"] = json!({"group":live.tab_group,"tab":{"id":tab.id,"name":tab.name}});
     }
@@ -562,25 +594,39 @@ fn control(
     data: &DataAccess,
 ) -> Result<Value> {
     let live = target(senders, &agent)?;
+    let response = control_response(&live, &agent, action, client, senders, data)?;
+    Ok(json!({"response":response}))
+}
+
+fn control_response(
+    live: &WebLiveAgent,
+    agent: &WebAgentRef,
+    action: WebAgentAction,
+    client: ClientId,
+    senders: &ThreadSenders,
+    data: &DataAccess,
+) -> Result<AgentResponse> {
     let lookup = matches!(action, WebAgentAction::SubmissionStatus { .. });
     let submission_id = action.submission_id().map(str::to_owned);
     let mut response = if live.current_session {
         let request = AgentRequest::WebGuarded {
             pane_id: live.pane.id,
-            expected_kind: agent.kind,
-            expected_session_id: agent.session_id,
+            expected_kind: agent.kind.clone(),
+            expected_session_id: agent.session_id.clone(),
             action,
         };
         agent_control::control_agent(request, client, senders, data)
     } else {
         let expected_instance = live
             .peer_instance
+            .clone()
             .ok_or_else(|| error("target_changed", "Peer identity unavailable"))?;
+        let deadline = Instant::now() + agent_control::web_control_timeout(&action);
         let request = AgentRequest::WebPeerGuarded {
             expected_instance,
             pane_id: live.pane.id,
-            expected_kind: agent.kind,
-            expected_session_id: agent.session_id,
+            expected_kind: agent.kind.clone(),
+            expected_session_id: agent.session_id.clone(),
             action,
         };
         // Only a session obtained from this fresh snapshot can become a route.
@@ -588,7 +634,7 @@ fn control(
             &socket_dir(senders)?,
             &live.tab_group_session,
             request,
-            Instant::now() + Duration::from_secs(32),
+            deadline,
         )
         .unwrap_or_else(|message| {
             let mut response = AgentResponse::new(AgentOutcome::Failed);
@@ -607,8 +653,55 @@ fn control(
     if let Some(output) = &mut response.output {
         output.retain(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'));
     }
-    Ok(json!({"response":response}))
+    Ok(response)
 }
+
+fn question(
+    live: &WebLiveAgent,
+    agent: &WebAgentRef,
+    run: String,
+    submission: Option<yinz_process::questions::Submission>,
+    client: ClientId,
+    senders: &ThreadSenders,
+    data: &DataAccess,
+) -> Result<Value> {
+    let guard = control_response(
+        live,
+        agent,
+        WebAgentAction::QuestionOwner { run },
+        client,
+        senders,
+        data,
+    )?;
+    if guard.outcome == AgentOutcome::TargetChanged {
+        return Err(error("target_changed", "Agent or run changed"));
+    }
+    let reference = guard
+        .output
+        .filter(|_| guard.outcome == AgentOutcome::Ok)
+        .ok_or_else(|| error("unavailable", "Question owner is unavailable."))?;
+    let result = yinz_process::questions::request(
+        &socket_dir(senders)?,
+        &reference,
+        &agent.kind,
+        &agent.session_id,
+        submission.as_ref(),
+    )
+    .map_err(|_| {
+        error(
+            "unavailable",
+            "Question response unavailable. Refresh to check its status.",
+        )
+    })?;
+    if result["invalid"] == true {
+        return Err(invalid("Choose a valid answer for each question."));
+    }
+    if let Some(message) = result["error"].as_str() {
+        return Err(error("question_closed", message));
+    }
+    Ok(result)
+}
+
 fn read(
     action: HistoryAction,
     tz: Option<&str>,
@@ -1057,6 +1150,7 @@ fn execute(
         },
         Operation::Close { agent } => manage(agent, WebManageAction::Close, client, senders),
         Operation::List {} => {
+            refresh_web_peers(senders);
             let live = snapshot(senders)?;
             let sources = live
                 .iter()
@@ -1225,6 +1319,15 @@ fn execute(
             senders,
             data,
         ),
+        Operation::AnswerQuestion {
+            agent,
+            run,
+            submission,
+        } => {
+            let live = target(senders, &agent)?;
+            let result = question(&live, &agent, run, Some(submission), client, senders, data)?;
+            Ok(json!({"submitted": result == true}))
+        },
         Operation::Terminal { agent, after } => control(
             agent,
             WebAgentAction::Terminal { after },
@@ -1293,6 +1396,9 @@ fn execute(
             mut after_revision,
         } => {
             let live = if let Some(id) = &agent {
+                if id.starts_with(PEER_DETAIL_PREFIX) {
+                    refresh_web_peers(senders);
+                }
                 detail_target(snapshot(senders)?, id)
             } else {
                 None
@@ -1329,7 +1435,7 @@ fn execute(
                     query: query.clone(),
                 }
             };
-            adapt(
+            let mut page = adapt(
                 read(action, tz.as_deref(), client, senders, data)?,
                 &run,
                 live.as_ref(),
@@ -1337,7 +1443,36 @@ fn execute(
                 retargeted,
                 agent.as_deref(),
                 !query.is_empty(),
-            )
+            )?;
+            if query.is_empty()
+                && let Some(id) = agent
+                && let Some(live) = live
+                && let Some(info) = live.pane.agent.as_ref()
+                && matches!(info.kind.as_str(), "codex" | "claude")
+                && let Some(session_id) =
+                    info.session_id.as_ref().filter(|id| valid_web_identity(id))
+            {
+                match question(
+                    &live,
+                    &WebAgentRef {
+                        id,
+                        kind: info.kind.clone(),
+                        session_id: session_id.clone(),
+                    },
+                    run,
+                    None,
+                    client,
+                    senders,
+                    data,
+                ) {
+                    Ok(group) => page["live"]["pending_question"] = group,
+                    Err(error) if error.code == "target_changed" => {
+                        page["live"]["pending_question"] = Value::Null
+                    },
+                    Err(_) => page["live"]["question_unavailable"] = json!(true),
+                }
+            }
+            Ok(page)
         },
         Operation::Tools {
             run,

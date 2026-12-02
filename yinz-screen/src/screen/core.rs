@@ -29,6 +29,12 @@ impl ScreenCore {
 }
 
 impl AgentHost for ScreenCore {
+    fn question_supervisor(&self, pane: PaneId) -> Option<String> {
+        let PaneId::Terminal(id) = pane else {
+            return None;
+        };
+        self.bus.os_input.as_ref()?.question_supervisor(id)
+    }
     fn restore_terminal_state(&mut self, pane: PaneId, state: &str) {
         for tab in self.tabs.values_mut() {
             if let Some(target) = tab.get_pane_with_id_mut(pane) {
