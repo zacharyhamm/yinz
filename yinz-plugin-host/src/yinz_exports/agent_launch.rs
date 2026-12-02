@@ -18,6 +18,7 @@ use yinz_bus::thread_bus::ThreadSenders;
 use yinz_runtime::errors::prelude::*;
 use yinz_storage::data_access::DataAccess;
 use yinz_types::agent::control::{AgentOutcome, AgentResponse};
+use yinz_types::agent::launch::LaunchReason;
 use yinz_types::agent::{AgentLaunchResources, AgentSpawnSpec, SpawnedAgent};
 use yinz_types::command::{CommandToRun, GitCheckout, PaneTarget};
 use yinz_types::data::{
@@ -144,9 +145,17 @@ impl PreparedAgent {
 }
 
 #[derive(Debug)]
-pub(super) struct AgentSpawnError(pub(super) Box<AgentResponse>);
+pub(super) struct AgentSpawnError {
+    pub(super) response: Box<AgentResponse>,
+    pub(super) reason: Option<LaunchReason>,
+}
 
 impl AgentSpawnError {
+    pub(super) fn with_reason(mut self, reason: LaunchReason) -> Self {
+        self.reason = Some(reason);
+        self
+    }
+
     pub(super) fn failed(
         message: impl Into<String>,
         resources: Option<AgentLaunchResources>,
@@ -157,11 +166,14 @@ impl AgentSpawnError {
             message.into()
         ));
         response.launch_resources = resources;
-        Self(Box::new(response))
+        Self {
+            response: Box::new(response),
+            reason: None,
+        }
     }
 
     pub(super) fn into_response(self) -> AgentResponse {
-        *self.0
+        *self.response
     }
 }
 
@@ -169,7 +181,10 @@ impl From<String> for AgentSpawnError {
     fn from(message: String) -> Self {
         let mut response = AgentResponse::new(AgentOutcome::Rejected);
         response.message = Some(message);
-        Self(Box::new(response))
+        Self {
+            response: Box::new(response),
+            reason: None,
+        }
     }
 }
 
@@ -181,7 +196,12 @@ impl From<&str> for AgentSpawnError {
 
 impl std::fmt::Display for AgentSpawnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0.message.as_deref().unwrap_or("agent launch failed"))
+        f.write_str(
+            self.response
+                .message
+                .as_deref()
+                .unwrap_or("agent launch failed"),
+        )
     }
 }
 
@@ -416,7 +436,10 @@ pub(super) fn spawn_agent_prepared(
             .spawned
             .ok_or_else(|| "launch omitted its pane".into())
     } else {
-        Err(AgentSpawnError(Box::new(response)))
+        Err(AgentSpawnError {
+            response: Box::new(response),
+            reason: None,
+        })
     }
 }
 
@@ -536,11 +559,11 @@ pub(super) fn spawn_agent_prepared_with_gate(
     // Only this reservation can start; a revoked placeholder cannot be replaced by a new one.
     let prepared = prepare(&mut spec).map_err(|mut failure| {
         failure
-            .0
+            .response
             .launch_resources
             .get_or_insert_with(Default::default)
             .tab_id = Some(slot.tab_id);
-        gate.revoke(yinz_types::agent::launch::LaunchReason::PrepareFailed);
+        gate.revoke(failure.reason.unwrap_or(LaunchReason::PrepareFailed));
         let _ =
             senders.send_to_screen(ScreenInstruction::ClosePane(slot.pane_id, None, None, None));
         failure
@@ -619,7 +642,7 @@ pub(super) fn wait_for_agent_placement(
                 "agent launch timed out; outcome is unknown and a late placement may still complete",
                 Some(resources.clone()),
             );
-            failure.0.outcome = AgentOutcome::TimedOut;
+            failure.response.outcome = AgentOutcome::TimedOut;
             Err(failure)
         },
     }

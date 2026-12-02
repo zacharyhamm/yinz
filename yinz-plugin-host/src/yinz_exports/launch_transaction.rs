@@ -246,6 +246,9 @@ pub(super) fn status(id: &str, senders: &ThreadSenders, data: &DataAccess) -> Ag
                     receipt.outcome = match receipt.reason {
                         Some(
                             LaunchReason::PrepareFailed
+                            | LaunchReason::SourceChanged
+                            | LaunchReason::TransportUnavailable
+                            | LaunchReason::SourceLookupFailed
                             | LaunchReason::ExecFailed
                             | LaunchReason::RegistrationFailed,
                         ) => LaunchOutcome::Failed,
@@ -304,6 +307,7 @@ type Preparation<'a> = Box<
 >;
 #[derive(Default)]
 pub(super) struct LaunchPreflight<'a> {
+    pub(super) group: Option<u32>,
     pub(super) placeholder: Option<CommandToRun>,
     pub(super) prepare: Option<Preparation<'a>>,
 }
@@ -341,6 +345,10 @@ pub(super) fn launch_with_prepare(
 pub(super) enum LaunchSource {
     Cli,
     Web,
+    WebAgent {
+        agent: yinz_bus::web::WebAgentRef,
+        fork_provider: Option<String>,
+    },
 }
 
 /// Only a newly recorded intent runs preflight. Its preparation callback can
@@ -359,9 +367,19 @@ pub(super) fn launch_with_preflight<'a>(
         &yinz_types::agent::AgentSpawnSpec,
     ) -> Result<LaunchPreflight<'a>, AgentSpawnError>,
 ) -> AgentResponse {
+    let existing_directory = matches!(source, LaunchSource::WebAgent { .. });
     let digest = match source {
         LaunchSource::Cli => request.digest(),
         LaunchSource::Web => request.web_digest(),
+        LaunchSource::WebAgent {
+            agent,
+            fork_provider,
+        } => web_source_digest(
+            &agent.id,
+            &agent.kind,
+            &agent.session_id,
+            fork_provider.as_deref(),
+        ),
     };
     let digest = match digest {
         Ok(digest) => digest,
@@ -460,11 +478,12 @@ pub(super) fn launch_with_preflight<'a>(
     let preflight = preflight(&request.spec);
     let result = preflight.and_then(|preflight| {
         let LaunchPreflight {
+            group,
             placeholder,
             prepare,
         } = preflight;
         spawn_agent_prepared_with_gate(
-            placement,
+            group.map_or(placement, AgentPlacement::NewTabInGroup),
             request.spec,
             client,
             senders,
@@ -491,7 +510,7 @@ pub(super) fn launch_with_preflight<'a>(
                     .map_err(|mut error| {
                         if let Some(root) = project_progress.retained {
                             error
-                                .0
+                                .response
                                 .launch_resources
                                 .get_or_insert_with(Default::default)
                                 .cwd = Some(root);
@@ -515,6 +534,7 @@ pub(super) fn launch_with_preflight<'a>(
             },
         )
     });
+    let failure_reason = result.as_ref().err().and_then(|error| error.reason);
     let mut response = finish_spawn(result, senders);
     let (mut receipt, mut rev) = progress.into_inner();
     let state = gate.snapshot();
@@ -527,7 +547,8 @@ pub(super) fn launch_with_preflight<'a>(
     receipt.resources.terminal_allocated = state.allocated.is_some();
     receipt.resources.placeholder_owned = state.slot.is_some();
     receipt.resources.created_tab = state.destination.as_ref().is_some_and(|d| d.created);
-    if receipt.resources.git.is_empty()
+    if !existing_directory
+        && receipt.resources.git.is_empty()
         && let Some(resources) = &receipt.resources.checkout
         && let Some(path) = &resources.cwd
     {
@@ -543,7 +564,7 @@ pub(super) fn launch_with_preflight<'a>(
         });
     }
     receipt.resources.process_owned = state.claimed;
-    receipt.reason = state.revoked;
+    receipt.reason = state.revoked.or(failure_reason);
     if state.registered && state.running && !state.exited && state.revoked.is_none() {
         receipt.outcome = LaunchOutcome::Started;
         receipt.phase = LaunchPhase::Finished;

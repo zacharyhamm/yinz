@@ -73,6 +73,17 @@ impl OfferedProvider {
             .map(Self::Custom)
     }
 
+    /// A live pane can report a recognized builtin that the new-agent picker omits.
+    pub fn from_live_agent(kind: &str) -> Option<Self> {
+        Self::resolve(kind).or_else(|| {
+            yinz_types::agent::KINDS
+                .iter()
+                .copied()
+                .find(|&builtin| builtin == kind)
+                .map(Self::Builtin)
+        })
+    }
+
     /// Plan with the selected executable and argument grammar for the entire launch.
     pub fn plan(&self, spec: &Spec) -> Result<(CommandToRun, GitCheckout), String> {
         let (kind, provider, program) = match self {

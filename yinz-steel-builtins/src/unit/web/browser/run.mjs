@@ -319,7 +319,7 @@ function exactKeys(value, keys) {
     && Object.keys(value).length === keys.length && keys.every((k) => Object.hasOwn(value, k));
 }
 const validRef = (a) => exactKeys(a, ['id', 'kind', 'session_id']) && ['id', 'kind', 'session_id'].every((k) => typeof a[k] === 'string' && a[k].trim());
-const launchPanes = new Map([['codex', '7'], ['muse', 'terminal_7']]);
+const launchPanes = new Map([['codex', '7'], ['muse', 'terminal_7'], ['cursor', 'terminal_9']]);
 
 function agentRoute(fx, entry) {
   const { path: p, body } = entry;
@@ -341,14 +341,20 @@ function agentRoute(fx, entry) {
     if (!paneId || body.project !== 'Review' || body.checkout?.path !== '/review') return invalid('checkout');
     return [200, { session: 'browser-check', pane_id: paneId, kind: body.kind }];
   }
+  if (p === '/api/agent/dupe' || p === '/api/agent/fork') {
+    const fork = p.endsWith('/fork');
+    if (!exactKeys(body, fork ? ['agent', 'submission_id', 'kind'] : ['agent', 'submission_id'])
+        || !validRef(body.agent) || (fork && body.kind === body.agent.kind)) return invalid('source launch');
+    return [200, { session: 'browser-check', pane_id: 'terminal_9', kind: body.kind ?? body.agent.kind }];
+  }
   if (p === '/api/agent/launch-status') {
     if (!exactKeys(body, ['submission_id', 'agent']) || !validRef(body.agent)) return invalid('launch identity');
-    const original = fx.bodies('/api/agent/launch').find((launch) => launch.submission_id === body.submission_id);
+    const original = ['launch', 'dupe', 'fork'].flatMap((op) => fx.bodies('/api/agent/' + op)).find((launch) => launch.submission_id === body.submission_id);
     if (!original || !body.submission_id.startsWith(fx.launchInstance + '.')) {
       return [409, { error: { code: 'target_changed', message: 'The server restarted after this launch.' } }];
     }
-    const agent = agents(fx).agents.find((a) => a.current_session && a.pane_id === launchPanes.get(original.kind)
-      && a.ref.id === body.agent.id && a.ref.session_id === body.agent.session_id && a.ref.kind === original.kind);
+    const agent = agents(fx).agents.find((a) => a.current_session && a.pane_id === (original.agent ? 'terminal_9' : launchPanes.get(original.kind))
+      && a.ref.id === body.agent.id && a.ref.session_id === body.agent.session_id && a.ref.kind === (original.kind ?? original.agent.kind));
     if (!agent) return [409, { error: { code: 'target_changed', message: 'The original agent changed.' } }];
     return [200, { session: agent.session, pane_id: agent.pane_id, agent: agent.ref }];
   }
@@ -3112,9 +3118,13 @@ async function manageAgent(open) {
   await submitStart.click();
   await textUntil(page, '#sheet-start [role=alert]', 'Cannot reach', 'uncertain launch');
   const key = 'yinz.web.v1.pending-launch';
-  const savedLaunch = () => page.evaluate((k) => JSON.parse(sessionStorage.getItem(k)), key);
+  const savedLaunch = () => page.evaluate((k) => {
+    const saved = JSON.parse(sessionStorage.getItem(k));
+    return saved?.body ?? saved;
+  }, key);
   const saved = await savedLaunch();
   check(!Object.hasOwn(saved, 'group'), 'empty list supplied a launch group');
+  await page.evaluate(([key, body]) => sessionStorage.setItem(key, JSON.stringify(body)), [key, saved]);
   fx.launchInstance = 'browser-instance-new';
   await page.reload();
   await page.click('#start-agent');
@@ -3288,7 +3298,7 @@ async function manageClosedLaunchGroup(open, reopen) {
     check(fresh.group === 4, 'reopened sheet did not target the fresh group');
     await textUntil(page, '#sheet-start [role=alert]', 'The reserved tab closed.', 'reserved tab failure shown');
     check(!await useActive.isVisible(), 'reserved tab failure offered another destination');
-    check(await page.evaluate(() => sessionStorage.getItem('yinz.web.v1.pending-launch')) === JSON.stringify(fresh),
+    check(await page.evaluate(() => sessionStorage.getItem('yinz.web.v1.pending-launch')) === JSON.stringify({ operation: 'launch', body: fresh }),
       'reserved tab failure lost the saved submission');
   } else {
     check(!Object.hasOwn(fresh, 'group'), 'active-group launch retained a destination');
@@ -3332,7 +3342,7 @@ async function manageLateLaunch(open, returnToOrigin) {
   const [submitted] = fx.bodies('/api/agent/launch');
   check(returnToOrigin ? !Object.hasOwn(submitted, 'group') : submitted.group === 1,
     'launch did not use the displayed session and group');
-  check(await page.evaluate(() => sessionStorage.getItem('yinz.web.v1.pending-launch')) === JSON.stringify(submitted),
+  check(await page.evaluate(() => sessionStorage.getItem('yinz.web.v1.pending-launch')) === JSON.stringify({ operation: 'launch', body: submitted }),
     'abandoned launch lost the original submission');
   await checkLaunch.click();
   await until('retry uses original launch destination', () => fx.bodies('/api/agent/launch').length === 2);
@@ -3353,8 +3363,8 @@ async function manageLaunchWait(open, mode) {
   await sheet.getByRole('button', { name: 'Start agent', exact: true }).click();
   await textUntil(page, '.banner', 'Waiting for codex', 'waiting for conversation');
   const key = 'yinz.web.v1.pending-launch';
-  const saved = await page.evaluate((key) => sessionStorage.getItem(key), key);
-  if (mode === 'dismiss') check(JSON.parse(saved).group === 0, 'empty local group page lost group zero');
+  let saved = await page.evaluate((key) => sessionStorage.getItem(key), key);
+  if (mode === 'dismiss') check(JSON.parse(saved).body.group === 0, 'empty local group page lost group zero');
   const verification = '/api/agent/launch-status';
   if (mode === 'expiry') {
     await context.clock.fastForward(60001);
@@ -3381,6 +3391,14 @@ async function manageLaunchWait(open, mode) {
     await page.evaluate(() => history.back());
     await page.locator('#start-agent').waitFor();
     await releaseResponse(page);
+  } else if (mode === 'superseded') {
+    await waitForHeldResponse(page);
+    const replacement = JSON.parse(saved);
+    replacement.body.submission_id += '-replacement';
+    saved = JSON.stringify(replacement);
+    await page.evaluate(([key, value]) => sessionStorage.setItem(key, value), [key, saved]);
+    await releaseResponse(page);
+    await page.locator('#start-agent').waitFor();
   } else if (mode === 'candidate') {
     await waitForHeldResponse(page);
     fx.rows = [];
@@ -3405,6 +3423,123 @@ async function manageLaunchWait(open, mode) {
   check(fx.count('/api/agent/launch') === 1 && fx.count(verification) === (mode === 'expiry' ? 0 : 1),
     'unexpected launch or concurrent verification');
   check(!hashOf(page).startsWith('#/a/') && (mode === 'leave' || fx.count('/api/history') === 0), 'unverified conversation opened');
+}
+
+async function launchFromAgent(open, operation) {
+  const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
+  await openDetail(page);
+  const action = async (name) => {
+    await page.click('#overflow-button');
+    await page.click('#action-' + name);
+  };
+  const endpoint = '/api/agent/' + operation;
+  const sheet = page.locator('#sheet-start');
+  const kind = operation === 'fork' ? 'cursor' : 'codex';
+  if (operation === 'fork') {
+    await action('fork');
+    await sheet.getByLabel('Provider').locator('option[value="cursor"]').waitFor({ state: 'attached' });
+    check(await sheet.getByRole('button', { name: 'Fork agent' }).isDisabled(), 'Fork preselected a provider');
+    check(await sheet.locator('option[value="codex"]').count() === 0, 'Fork offered the source provider');
+    await sheet.getByRole('button', { name: 'Cancel' }).click();
+    check(fx.count(endpoint) === 0, 'Cancel launched an agent');
+  }
+  fx.fail.set(endpoint, { mode: 'abort', times: 1 });
+  await action(operation);
+  if (operation === 'fork') {
+    await sheet.getByLabel('Provider').selectOption(kind);
+    await sheet.getByRole('button', { name: 'Fork agent' }).click();
+  }
+  await textUntil(page, '#sheet-start [role=alert]', 'Cannot reach', 'source launch reply lost');
+  const [submitted] = fx.bodies(endpoint);
+  check(submitted.agent.session_id === REF7.session_id, 'wrong source conversation');
+  await sheet.getByRole('button', { name: 'Cancel' }).click();
+  await action(operation === 'fork' ? 'dupe' : 'fork');
+  const checkLaunch = sheet.getByRole('button', { name: 'Check launch' });
+  if (operation === 'dupe') {
+    await holdResponse(page, endpoint);
+    await checkLaunch.click();
+    await waitForHeldResponse(page);
+    await page.evaluate(() => { window.location.hash = '#/'; });
+    await page.locator('#start-agent').waitFor();
+    const destination = groupRoute('browser-check', 0);
+    await until('left source detail for its group', () => hashOf(page) === destination);
+    await releaseResponse(page);
+    await nextFrame(page);
+    check(hashOf(page) === destination, 'late Dupe response navigated away');
+    await page.click('#start-agent');
+  }
+  await checkLaunch.click();
+  await textUntil(page, '.banner', 'Waiting for ' + kind, 'source launch recovered');
+  const attempts = fx.bodies(endpoint);
+  check(attempts.length === (operation === 'dupe' ? 3 : 2)
+    && attempts.every((body) => JSON.stringify(body) === JSON.stringify(submitted)),
+    'recovery changed the operation or body');
+  const id = 'live:dev:9';
+  fx.rows = [row(fx, AGENT_ID, 'idle'), row(fx, id, 'idle', { pane_id: 'terminal_9', provider: kind,
+    ref: { id, kind, session_id: 'new-conversation' } })];
+  await until('verified new conversation opened', () => decodeURIComponent(hashOf(page)).includes(id));
+  check(fx.bodies('/api/agent/launch-status').some((b) => b.submission_id === submitted.submission_id
+    && b.agent.session_id === 'new-conversation'), 'missing verification');
+}
+
+async function splitLaunchWait(open, forget) {
+  const { page, fx } = await open({ viewport: { width: 1024, height: 720 } });
+  await openDetail(page);
+  await page.click('#overflow-button');
+  await page.click(forget ? '#action-fork' : '#action-dupe');
+  const sheet = page.locator('#sheet-start');
+  if (forget) {
+    await sheet.getByLabel('Provider').selectOption('muse');
+    await sheet.getByRole('button', { name: 'Fork agent' }).click();
+  }
+  const guidance = page.locator('.banner').filter({ hasText: forget ? 'Send Muse' : 'Waiting for codex' });
+  await guidance.waitFor();
+  await page.click('#overflow-button');
+  await sheetReady(page, 'sheet-overflow', 'actions open during launch verification');
+  await page.keyboard.press('Escape');
+  await guidance.waitFor();
+  await domClick(page, '.event-read');
+  await sheetReady(page, 'sheet-reader', 'event reader open during launch verification');
+  await page.keyboard.press('Escape');
+  await guidance.waitFor();
+  await page.click('#start-agent');
+  if (forget) {
+    await sheet.getByRole('button', { name: 'Forget launch' }).click();
+    await page.locator('#sheet-forget-launch').getByRole('button', { name: 'Forget launch' }).click();
+    await guidance.waitFor({ state: 'detached' });
+    check(fx.count('/api/agent/launch-status') === 0, 'verified a forgotten Muse launch');
+    return;
+  }
+  await sheet.getByRole('button', { name: 'Check launch' }).click();
+  await until('both panes waiting for the launch', async () => await guidance.count() === 2);
+  await page.setViewportSize({ width: 390, height: 640 });
+  await until('only the detail wait remains', async () => await guidance.count() === 1);
+  const id = 'live:dev:9';
+  fx.rows = [row(fx, AGENT_ID, 'idle'), row(fx, id, 'idle', { pane_id: 'terminal_9',
+    ref: { id, kind: 'codex', session_id: 'split-child' } })];
+  await until('remaining detail wait verifies the child', () => decodeURIComponent(hashOf(page)).includes(id));
+  check(fx.bodies('/api/agent/launch-status').some((body) => body.agent.session_id === 'split-child'),
+    'child opened without launch verification');
+}
+
+async function dismissDetailLaunch(open) {
+  const { page, fx } = await open();
+  await openDetail(page);
+  const origin = hashOf(page);
+  await page.click('#overflow-button');
+  await page.click('#action-dupe');
+  const guidance = page.locator('.banner').filter({ hasText: 'Waiting for codex' });
+  await guidance.waitFor();
+  await holdResponse(page, '/api/agent/launch-status');
+  const id = 'live:dev:9';
+  fx.rows = [row(fx, AGENT_ID, 'idle'), row(fx, id, 'idle', { pane_id: 'terminal_9',
+    ref: { id, kind: 'codex', session_id: 'dismissed-child' } })];
+  await waitForHeldResponse(page);
+  await guidance.getByRole('button', { name: 'Dismiss' }).click();
+  await releaseResponse(page);
+  await guidance.waitFor({ state: 'detached' });
+  await nextFrame(page);
+  check(hashOf(page) === origin, 'dismissed launch opened the child');
 }
 
 async function manageMuseLaunch(open) {
@@ -3460,7 +3595,7 @@ async function manageMuseLaunch(open) {
   await page.locator('#start-agent').click();
   await sheet.getByRole('button', { name: 'Check launch' }).click();
   await guidance.waitFor();
-  check(fx.count(launch) === 2 && fx.bodies(launch).every((body) => JSON.stringify(body) === saved),
+  check(fx.count(launch) === 2 && fx.bodies(launch).every((body) => JSON.stringify(body) === JSON.stringify(JSON.parse(saved).body)),
     'checking Muse did not reuse the original submission');
   await context.clock.fastForward(60001);
   check(await guidance.isVisible() && await savedLaunch() === saved && fx.count(verification) === 0,
@@ -3470,7 +3605,7 @@ async function manageMuseLaunch(open) {
   fx.rows = [row(fx, AGENT_ID, 'idle', { title: 'Muse', provider: 'muse', pane_id: pane, ref: muse })];
   await waitForHeldResponse(page);
   const [request] = fx.bodies(verification);
-  check(fx.count(verification) === 1 && request.submission_id === JSON.parse(saved).submission_id
+  check(fx.count(verification) === 1 && request.submission_id === JSON.parse(saved).body.submission_id
     && JSON.stringify(request.agent) === JSON.stringify(muse), 'verification used a different Muse launch or identity');
   check(hashOf(page) === list && await savedLaunch() === saved, 'Muse opened or cleared the receipt before verification');
   await releaseResponse(page);
@@ -3510,7 +3645,7 @@ async function peerDesktopFocus(open) {
     fx.fail.set('/api/agent/focus', { mode: 'reply', times: 1, status, body });
     await page.click('#overflow-button');
     await sheetReady(page, 'sheet-overflow', 'Focus actions are available');
-    check(!(await exists(page, '#action-move, #action-close')), 'peer offered local management actions');
+    check(!(await exists(page, '#action-move, #action-dupe, #action-fork, #action-close')), 'peer offered local management actions');
     await page.click('#action-focus');
   };
   for (const message of ['Focus is temporarily unavailable while the peer publishes its renamed session.', 'No terminal attached']) {
@@ -3946,8 +4081,9 @@ async function sheetsKeyboard(open) {
   await tabUntil(page, 'overflow-button', { max: 10 });
   await page.keyboard.press('Enter');
   await until('actions sheet', async () => (await exists(page, '#sheet-overflow')) && focusInside(page, 'sheet-overflow'));
-  await assertTrap(page, 'sheet-overflow');
-  await tabUntil(page, 'action-keys', { max: 6 });
+  const actionStops = await page.locator('#sheet-overflow button:enabled').count();
+  await assertTrap(page, 'sheet-overflow', actionStops);
+  await tabUntil(page, 'action-keys', { max: actionStops });
   await page.keyboard.press('Enter');
   await until('keys sheet', async () => (await exists(page, '#sheet-keys')) && focusInside(page, 'sheet-keys'));
   for (const key of ['1', 'enter']) {
@@ -4838,9 +4974,15 @@ async function main() {
   await scenario('Agents start, move and close on a phone: reopen after deleted launch group', (open) => manageClosedLaunchGroup(open, true));
   await scenario('Agents start, move and close on a phone: late launch with new sheet', (open) => manageLateLaunch(open, false));
   await scenario('Agents start, move and close on a phone: late launch after Forward', (open) => manageLateLaunch(open, true));
-  for (const mode of ['restart', 'dismiss', 'expiry', 'leave', 'candidate']) {
+  for (const mode of ['restart', 'dismiss', 'expiry', 'leave', 'candidate', 'superseded']) {
     await scenario(`Agents start, move and close on a phone: launch ${mode}`, (open) => manageLaunchWait(open, mode));
   }
+  for (const op of ['dupe', 'fork']) {
+    await scenario('Agents ' + op + ' on a phone', (open) => launchFromAgent(open, op));
+  }
+  await scenario('Agents split launch wait after list unmounts', (open) => splitLaunchWait(open, false));
+  await scenario('Agents split launch wait dismissed from detail', dismissDetailLaunch);
+  await scenario('Agents split launch wait after forgetting Muse', (open) => splitLaunchWait(open, true));
   await scenario('Agents start, move and close on a phone: Muse first prompt', manageMuseLaunch);
   await scenario('Agents start, move and close on a phone: late close', manageLateClose);
   await scenario('Agents peer desktop Focus response and controls', peerDesktopFocus);

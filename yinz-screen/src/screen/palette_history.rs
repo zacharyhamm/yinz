@@ -396,7 +396,7 @@ impl Screen {
             ));
         };
         for tab in self.core.tabs.values() {
-            for pane in tab.pane_infos() {
+            for pane in self.local_pane_infos(tab) {
                 add(&self.core.session_name, pane, LiveAgentTab::Local(tab.id));
             }
         }

@@ -46,6 +46,15 @@ enum Operation {
         project: Option<String>,
     },
     Launch(WebLaunch),
+    Dupe {
+        submission_id: String,
+        agent: WebAgentRef,
+    },
+    Fork {
+        submission_id: String,
+        agent: WebAgentRef,
+        kind: String,
+    },
     LaunchStatus {
         submission_id: String,
         agent: WebAgentRef,
@@ -330,7 +339,21 @@ impl Operation {
                     _ => {},
                 }
             },
-            Self::LaunchStatus {
+            Self::Fork {
+                kind,
+                agent,
+                submission_id,
+            } => {
+                identifier(kind)?;
+                agent_ref(agent)?;
+                yinz_types::agent::control::validate_submission_id(submission_id)
+                    .map_err(invalid)?;
+            },
+            Self::Dupe {
+                agent,
+                submission_id,
+            }
+            | Self::LaunchStatus {
                 submission_id,
                 agent,
             } => {
@@ -895,11 +918,7 @@ fn launch(
         launch_transaction::{LaunchPreflight, LaunchSource},
     };
     use yinz_agent_runtime::launch::OfferedProvider;
-    use yinz_types::agent::{
-        control::AgentPlacement,
-        launch::{LaunchOutcome, LaunchRequest},
-        AgentSpawnSpec,
-    };
+    use yinz_types::agent::{control::AgentPlacement, launch::LaunchRequest, AgentSpawnSpec};
 
     let WebLaunch {
         submission_id: id,
@@ -946,6 +965,7 @@ fn launch(
             let original = CheckoutIdentity::open(&cwd)?;
             let paths = agent_control::session_paths(senders)?;
             Ok(LaunchPreflight {
+                group: None,
                 placeholder: Some(placeholder),
                 prepare: Some(Box::new(move |spec| {
                     let (current, cwd) = resolve()?;
@@ -966,6 +986,11 @@ fn launch(
             })
         },
     );
+    launch_reply(response, &kind, senders)
+}
+
+fn launch_reply(response: AgentResponse, kind: &str, senders: &ThreadSenders) -> Result<Value> {
+    use yinz_types::agent::launch::{LaunchOutcome, LaunchReason};
     let receipt = response
         .launch
         .ok_or_else(|| error("unavailable", "Launch receipt unavailable"))?;
@@ -1005,9 +1030,12 @@ fn launch(
             ))
         },
         outcome => {
-            let code = match outcome {
-                LaunchOutcome::Rejected => "invalid",
-                LaunchOutcome::Conflict => "launch_conflict",
+            let code = match (outcome, receipt.reason) {
+                (_, Some(LaunchReason::SourceChanged)) => "target_changed",
+                (_, Some(LaunchReason::TransportUnavailable)) => "unavailable",
+                (_, Some(LaunchReason::SourceLookupFailed)) => "failed",
+                (LaunchOutcome::Rejected, _) => "invalid",
+                (LaunchOutcome::Conflict, _) => "launch_conflict",
                 _ => "launch_failed",
             };
             Err(error(
@@ -1018,6 +1046,122 @@ fn launch(
             ))
         },
     }
+}
+
+fn launch_from_agent(
+    id: String,
+    agent: WebAgentRef,
+    fork_provider: Option<String>,
+    client: ClientId,
+    senders: &ThreadSenders,
+    data: &DataAccess,
+) -> Result<Value> {
+    use super::agent_launch::AgentSpawnError;
+    use super::agent_launch::OpeningPromptPolicy;
+    use super::launch_transaction::{LaunchPreflight, LaunchSource};
+    use std::os::unix::fs::OpenOptionsExt;
+    use yinz_agent_runtime::launch::OfferedProvider;
+    use yinz_types::agent::launch::LaunchReason;
+    use yinz_types::agent::{control::AgentPlacement, launch::LaunchRequest, AgentSpawnSpec};
+    let kind = fork_provider.as_ref().unwrap_or(&agent.kind);
+    let resolve = || {
+        let live = target(senders, &agent).map_err(|e| {
+            let reason = match e.code {
+                "target_changed" => LaunchReason::SourceChanged,
+                "unavailable" => LaunchReason::TransportUnavailable,
+                _ => LaunchReason::SourceLookupFailed,
+            };
+            AgentSpawnError::from(e.message).with_reason(reason)
+        })?;
+        if !live.current_session || live.session != senders.session.current() {
+            return Err(
+                AgentSpawnError::from("Source agent is outside the serving session")
+                    .with_reason(LaunchReason::SourceChanged),
+            );
+        }
+        let group = live.tab_group.ok_or("Source group closed")?.id;
+        let cwd = palette_agents::source_directory(
+            live.pane.agent.as_ref().ok_or("Source agent closed")?,
+            live.pane.cwd.as_deref(),
+        )?;
+        Ok((group, cwd.to_owned(), live.pane.target))
+    };
+    let response = super::launch_transaction::launch_with_preflight(
+        id,
+        LaunchRequest {
+            placement: AgentPlacement::NewTab(None),
+            spec: AgentSpawnSpec {
+                kind: Some(kind.clone()),
+                ..Default::default()
+            },
+            project: None,
+            cwd: None,
+            remote_host: None,
+            new_project: None,
+        },
+        client,
+        senders,
+        data,
+        OpeningPromptPolicy::Reject,
+        None,
+        Some(kind.clone()),
+        LaunchSource::WebAgent {
+            agent: agent.clone(),
+            fork_provider: fork_provider.clone(),
+        },
+        |spec| {
+            if fork_provider.as_ref() == Some(&agent.kind) {
+                return Err("Choose a different provider".into());
+            }
+            let provider = if fork_provider.is_some() {
+                OfferedProvider::resolve(kind)
+            } else {
+                OfferedProvider::from_live_agent(kind)
+            }
+            .ok_or("Provider is unavailable")?;
+            let pinned = resolve()?;
+            let (group, cwd, target) = &pinned;
+            let paths = agent_control::session_paths(senders)?;
+            let (mut command, _) = provider.plan(&AgentSpawnSpec {
+                hooks: Some(!target.is_remote()),
+                ..spec.clone()
+            })?;
+            command.target = target.clone();
+            let mut prepared = palette_agents::prepare_existing_command(&paths, cwd, command)?;
+            palette_agents::mark_agent_command(&mut prepared.command);
+            let directory = if target.is_remote() {
+                None
+            } else {
+                Some(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECTORY)
+                        .open(cwd)
+                        .map_err(|e| format!("Open source directory: {e}"))?,
+                )
+            };
+            Ok(LaunchPreflight {
+                group: Some(*group),
+                placeholder: Some(prepared.command.clone()),
+                prepare: Some(Box::new(move |_| {
+                    if resolve()? != pinned {
+                        return Err(AgentSpawnError::from(
+                            "Source agent changed during pane reservation",
+                        )
+                        .with_reason(LaunchReason::SourceChanged));
+                    }
+                    if let Some(directory) = directory
+                        && file_identity(directory.metadata())?
+                            != file_identity(std::fs::metadata(&prepared.cwd))?
+                    {
+                        return Err("Source directory changed during pane reservation".into());
+                    }
+                    Ok(prepared)
+                })),
+            })
+        },
+    );
+    launch_reply(response, kind, senders)
 }
 
 fn launch_status(
@@ -1076,6 +1220,15 @@ fn launch_status(
 // project is replaced at the same pathname its inode cannot be recycled.
 struct CheckoutIdentity(std::fs::File);
 
+fn file_identity(
+    metadata: std::io::Result<std::fs::Metadata>,
+) -> std::result::Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+    metadata
+        .map(|m| (m.dev(), m.ino()))
+        .map_err(|e| format!("Identify directory: {e}"))
+}
+
 impl CheckoutIdentity {
     fn open(cwd: &std::path::Path) -> std::result::Result<Self, String> {
         let output = std::process::Command::new("git")
@@ -1097,13 +1250,7 @@ impl CheckoutIdentity {
     }
 
     fn verify(&self, cwd: &std::path::Path) -> std::result::Result<(), String> {
-        use std::os::unix::fs::MetadataExt;
-        let identity = |file: &std::fs::File| {
-            file.metadata()
-                .map(|m| (m.dev(), m.ino()))
-                .map_err(|e| format!("Identify Git directory: {e}"))
-        };
-        if identity(&self.0)? != identity(&Self::open(cwd)?.0)? {
+        if file_identity(self.0.metadata())? != file_identity(Self::open(cwd)?.0.metadata())? {
             return Err("Selected checkout changed during pane reservation".into());
         }
         Ok(())
@@ -1137,6 +1284,15 @@ fn execute(
                 json!({"server_instance":yinz_bus::agent_launch::server_instance(),"session":senders.session.current(),"providers":yinz_agent_runtime::launch::offered(), "projects":registry.keys().collect::<Vec<_>>(), "worktrees":checkouts}),
             )
         },
+        Operation::Dupe {
+            submission_id,
+            agent,
+        } => launch_from_agent(submission_id, agent, None, client, senders, data),
+        Operation::Fork {
+            submission_id,
+            agent,
+            kind,
+        } => launch_from_agent(submission_id, agent, Some(kind), client, senders, data),
         Operation::Launch(request) => launch(request, client, senders, data),
         Operation::LaunchStatus {
             submission_id,

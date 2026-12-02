@@ -208,6 +208,113 @@ fn web_agents_launch_conflicts_with_cli_in_either_order_and_recovers_its_own_rec
 }
 
 #[test]
+fn web_agents_source_launch_replays_lookup_errors() {
+    use crate::yinz_exports::launch_transaction::tests::Host;
+
+    for op in ["dupe", "fork"] {
+        for expected in ["target_changed", "unavailable"] {
+            let (_dir, data) = data();
+            let host = Host::new(false, true, false);
+            let mut senders = host.senders.clone();
+            let (tx, rx) = channels::unbounded();
+            senders.to_screen = Some(SenderWithContext::new(tx));
+            let source = live("source-session", AgentState::Idle, true);
+            let mut request = json!({"op": op, "submission_id": format!("{}.lookup", yinz_bus::agent_launch::server_instance()),
+                "agent":{"id":source.id, "kind":"codex", "session_id":"conversation"}});
+            if op == "fork" {
+                request["kind"] = json!("cursor");
+            }
+            let request = request.to_string();
+            thread::scope(|scope| {
+                let first = scope.spawn(|| handle(&request, ClientId::new(1), &senders, &data));
+                let (ScreenInstruction::WebLiveAgents { reply }, _) =
+                    rx.recv_timeout(Duration::from_secs(10)).unwrap()
+                else {
+                    panic!("expected a source lookup");
+                };
+                if expected == "target_changed" {
+                    reply.send(Vec::new()).unwrap();
+                }
+                // Holding the sender open without a snapshot exercises the real timeout.
+                assert_eq!(first.join().unwrap()["error"]["code"], expected);
+                assert_eq!(
+                    handle(&request, ClientId::new(1), &senders, &data)["error"]["code"],
+                    expected
+                );
+                assert!(rx.try_recv().is_err(), "replay requested another snapshot");
+            });
+            assert!(host.commands.lock().is_empty());
+        }
+    }
+}
+
+#[test]
+fn web_agents_source_launch_requires_the_pinned_group_and_live_source() {
+    use crate::yinz_exports::launch_transaction::tests::Host;
+    use yinz_types::agent::{control::AgentPlacement, launch::LaunchReason};
+    for closed_group in [false, true] {
+        let (dir, data) = data();
+        let host = Host::new(false, true, false);
+        host.senders.session.set("source-session".into());
+        let mut source = live("source-session", AgentState::Idle, true);
+        source.pane.cwd = Some(dir.path().to_str().unwrap().into());
+        let group = 21;
+        source.tab_group.as_mut().unwrap().id = group;
+        let mut request = json!({"op":"dupe","submission_id":format!("{}.changed", yinz_bus::agent_launch::server_instance()),
+            "agent":{"id":source.id,"kind":"codex","session_id":"conversation"}});
+        if closed_group {
+            request["op"] = json!("fork");
+            request["kind"] = json!("cursor");
+        }
+        let mut moved = source.clone();
+        moved.tab_group.as_mut().unwrap().id += 1;
+        let (tx, rx) = channels::unbounded();
+        thread::scope(|scope| {
+            // Interleave the source change with real host admission at the screen boundary.
+            let destination = &host.senders;
+            scope.spawn(move || {
+                let mut snapshots = [source, moved].into_iter();
+                while let Ok((instruction, _)) = rx.recv() {
+                    match instruction {
+                        ScreenInstruction::WebLiveAgents { reply } => {
+                            reply.send(vec![snapshots.next().unwrap()]).unwrap();
+                        },
+                        ScreenInstruction::ResolveAgentTab {
+                            placement,
+                            launch,
+                            reply,
+                            ..
+                        } if closed_group => {
+                            assert_eq!(placement, AgentPlacement::NewTabInGroup(group));
+                            launch.revoke(LaunchReason::RequestedGroupClosed);
+                            reply.send(Err("Source group closed".into())).unwrap();
+                        },
+                        other => destination.send_to_screen(other).unwrap(),
+                    }
+                }
+                assert_eq!(snapshots.len(), usize::from(closed_group));
+            });
+            let mut senders = host.senders.clone();
+            senders.to_screen = Some(SenderWithContext::new(tx));
+            let response = handle(&request.to_string(), ClientId::new(1), &senders, &data);
+            if closed_group {
+                assert_eq!(
+                    response["error"]["code"], "destination_closed",
+                    "{response}"
+                );
+            } else {
+                assert_eq!(response["error"]["code"], "target_changed", "{response}");
+                assert!(response["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Source agent changed"));
+            }
+        });
+        assert!(host.commands.lock().is_empty());
+    }
+}
+
+#[test]
 fn web_agents_launch_status_rejects_reused_pane_with_same_conversation() {
     use crate::yinz_exports::launch_transaction::{status, tests::Host};
     use yinz_bus::agent_launch::{server_instance, LaunchGate};

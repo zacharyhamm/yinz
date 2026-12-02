@@ -359,6 +359,10 @@ plugin configuration or secrets.
   the choices. **Cancel** keeps it available. If Yinz confirms the destination
   group closed, **Start in active group** opens a fresh submission for the
   serving session’s active group.
+- In **More actions**, **Dupe agent** starts a fresh conversation with the same
+  provider. **Fork agent…** lets you choose a different provider. Both open a
+  new tab in the source agent’s group using its directory and execution host.
+  **Check launch** can recover either action from the same browser tab.
 - In a serving-session agent's **More actions** menu, **Move agent** shows its
   location and lets you choose a group and tab by name and ID. You can also
   create a tab in an existing group, or create a group and move into its first

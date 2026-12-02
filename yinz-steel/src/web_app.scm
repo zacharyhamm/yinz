@@ -314,6 +314,12 @@
     (hash "kind" %web-app-identity "project" %web-app-identity "checkout" (%web-app-keep hash?)
       "group" (%web-app-keep (lambda (id) (%web-app-integer? id 0 4294967295))) "submission_id" %web-app-launch-id)
     (%web-app-require "kind" "project" "checkout" "submission_id") %web-app-same)
+  (%web-app-post "/api/agent/dupe" "dupe"
+    (hash "submission_id" %web-app-launch-id "agent" %web-app-agent-ref)
+    (%web-app-require "submission_id" "agent") %web-app-same)
+  (%web-app-post "/api/agent/fork" "fork"
+    (hash "submission_id" %web-app-launch-id "agent" %web-app-agent-ref "kind" %web-app-identity)
+    (%web-app-require "submission_id" "agent" "kind") %web-app-same)
   (%web-app-post "/api/agent/launch-status" "launch_status"
     (hash "submission_id" %web-app-launch-id "agent" %web-app-agent-ref)
     (%web-app-require "submission_id" "agent") %web-app-same)

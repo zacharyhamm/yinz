@@ -133,10 +133,11 @@ function AgentPages({ route, env, entry }) {
 
   const explicit = route.view === 'detail';
   const showList = wide || !explicit;
-  const [waitingForLaunch, setWaitingForLaunch] = useState(false);
+  const [listWait, setListWait] = useState(false);
+  const [detailWait, setDetailWait] = useState(false);
   const [state, refresh, agentsRequestId] = usePoller({
-    key: 'agents', paused: !showList && !(route.bind && !route.run),
-    intervalMs: waitingForLaunch ? Math.min(1000, env.config.poll.list_ms) : env.config.poll.list_ms,
+    key: 'agents', paused: !showList && !listWait && !detailWait && !(route.bind && !route.run),
+    intervalMs: listWait === 'fast' || detailWait === 'fast' ? Math.min(1000, env.config.poll.list_ms) : env.config.poll.list_ms,
     env,
     run: async ({ signal }) => {
       const r = await env.api.get('/api/agents', { signal });
@@ -201,11 +202,11 @@ function AgentPages({ route, env, entry }) {
   const storedSource = storedRow && peerRow(storedRow, session) && detail.id === storedRow.id
     ? { id: storedRow.id, run: storedRow.run, storedPeer: true } : null;
   return html`<div class=${wide ? 'split-view' : null}>
-    ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} agentsRequestId=${agentsRequestId} setWaitingForLaunch=${setWaitingForLaunch}
+    ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} agentsRequestId=${agentsRequestId} setWaitingForLaunch=${setListWait}
       agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
       peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer} />`}
     ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit}
-      reportRetarget=${visit.retarget}
+      setWaitingForLaunch=${setDetailWait} reportRetarget=${visit.retarget}
       storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}
       refreshAgents=${refresh} agentsRequestId=${agentsRequestId} />`}
   </div>`;

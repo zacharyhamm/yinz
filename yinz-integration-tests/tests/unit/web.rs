@@ -610,6 +610,16 @@ fn report_session_start(
     kind: &str,
     conversation: &str,
 ) {
+    report_session_start_in(session, terminal, kind, conversation, None);
+}
+
+fn report_session_start_in(
+    session: &yinz_integration_tests::TestSession,
+    terminal: &yinz_integration_tests::FakePtyHandle,
+    kind: &str,
+    conversation: &str,
+    cwd: Option<&std::path::Path>,
+) {
     // Use the real report IPC contract; the in-process CLI action builder reads hook
     // JSON before the fake client's stdin exists.
     use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
@@ -621,6 +631,7 @@ fn report_session_start(
     let hook = HookEvent {
         hook_event_name: "SessionStart".into(),
         session_id: conversation.into(),
+        cwd: cwd.map(|path| path.to_str().unwrap().to_owned()),
         source: Some("startup".into()),
         ..Default::default()
     };
@@ -1905,7 +1916,7 @@ fn web_builtin_manage_agent_routes() {
     // the web group use a fresh tab per submission in the displayed group.
     let group = &moved["location"]["group"]["id"];
     let mut tabs = vec![moved_tab["id"].clone()];
-    for id in ["grouped-1", "grouped-2"] {
+    for (id, operation) in [("grouped-1", "dupe"), ("grouped-2", "fork")] {
         let mut request = json!({"submission_id":format!("{instance}.{id}"),"kind":"codex",
             "project":"web-project","checkout":{"type":"existing","path":root},"group":group});
         let body = request.to_string();
@@ -1927,6 +1938,21 @@ fn web_builtin_manage_agent_routes() {
         let tab = &row["location"]["tab"]["id"];
         assert!(!tabs.contains(tab));
         tabs.push(tab.clone());
+        // The source reported its conversation but only its terminal supplied the cwd.
+        let mut source_body =
+            json!({"agent":row["ref"], "submission_id":format!("{instance}.{id}-{operation}")});
+        if operation == "fork" {
+            source_body["kind"] = json!("cursor");
+        }
+        call_ok(
+            addr,
+            "POST",
+            &format!("/api/agent/{operation}"),
+            &token,
+            &source_body.to_string(),
+        );
+        let child = session.expect_pty_spawn();
+        assert_eq!(child.run_command().cwd.as_deref(), Some(root.as_path()));
         request["group"] = inventory["current_group"].clone();
         assert_eq!(
             call(
@@ -1940,6 +1966,150 @@ fn web_builtin_manage_agent_routes() {
             "launch_conflict"
         );
     }
+
+    let unrelated = write_git_repository("unregistered-source", "main");
+    let non_git = tempfile::tempdir().unwrap();
+    let worktree = non_git.path().join("worktree");
+    assert!(std::process::Command::new("git")
+        .current_dir(unrelated)
+        .args(["worktree", "add", "--detach"])
+        .arg(&worktree)
+        .status()
+        .unwrap()
+        .success());
+    let mut recovered = Vec::new();
+    for (op, kind, cwd) in [
+        ("dupe", "codex", worktree.as_path()),
+        ("fork", "cursor", non_git.path()),
+    ] {
+        report_session_start_in(&session, &agent, "codex", "web-native", Some(cwd));
+        let endpoint = format!("/api/agent/{op}");
+        let mut request = json!({"agent":reference, "submission_id":format!("{instance}.{op}")});
+        if op == "fork" {
+            request["kind"] = json!(kind);
+        }
+        let body = request.to_string();
+        assert_eq!(
+            call(addr, "POST", &endpoint, None, &body).error_code(401),
+            "unauthenticated"
+        );
+        let reply = call_ok(addr, "POST", &endpoint, &token, &body);
+        assert_eq!(reply["kind"], kind);
+        let pane = session.expect_pty_spawn();
+        assert_eq!(pane.run_command().cwd.as_deref(), Some(cwd));
+        assert!(pane.run_command().target.is_local());
+        let executable = if kind == "cursor" {
+            "cursor-agent"
+        } else {
+            kind
+        };
+        assert!(pane.run_command().args.iter().any(|arg| arg == executable));
+        report_session_start(&session, &pane, kind, op);
+        let rows = list();
+        let child = rows["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["pane_id"] == reply["pane_id"])
+            .unwrap();
+        assert_eq!(&child["location"]["group"]["id"], group);
+        assert!(!tabs.contains(&child["location"]["tab"]["id"]));
+        tabs.push(child["location"]["tab"]["id"].clone());
+        if op == "fork" {
+            request["kind"] = json!("claude");
+            assert_eq!(
+                call(addr, "POST", &endpoint, Some(&token), &request.to_string()).error_code(409),
+                "launch_conflict"
+            );
+        } else {
+            let fork = json!({"agent":reference, "submission_id":request["submission_id"], "kind":"cursor"});
+            assert_eq!(
+                call(
+                    addr,
+                    "POST",
+                    "/api/agent/fork",
+                    Some(&token),
+                    &fork.to_string()
+                )
+                .error_code(409),
+                "launch_conflict"
+            );
+        }
+        request["agent"] = child["ref"].clone();
+        if op == "fork" {
+            request["kind"] = json!(kind);
+        }
+        assert_eq!(
+            call(addr, "POST", &endpoint, Some(&token), &request.to_string()).error_code(409),
+            "launch_conflict"
+        );
+        recovered.push((endpoint, body, reply));
+    }
+    report_session_start_in(
+        &session,
+        &agent,
+        "codex",
+        "web-native",
+        Some(&root.join("gone")),
+    );
+    assert_eq!(
+        call(
+            addr,
+            "POST",
+            "/api/agent/dupe",
+            Some(&token),
+            &json!({"agent":reference,"submission_id":format!("{instance}.gone")}).to_string()
+        )
+        .error_code(400),
+        "invalid"
+    );
+
+    let ssh = yinz_types::command::PaneTarget::ssh("build-box").unwrap();
+    let remote_dir = Path::new("/remote-only/project");
+    assert_eq!(
+        session
+            .run_actions_reporting(vec![Action::NewTiledPane {
+                direction: None,
+                command: Some(yinz_types::input::command::RunCommandAction {
+                    command: "codex".into(),
+                    target: ssh.clone(),
+                    ..Default::default()
+                }),
+                pane_name: None,
+                near_current_pane: false,
+                no_focus: true,
+                borderless: None,
+                tab_id: None,
+            }])
+            .0,
+        0
+    );
+    let remote = session.expect_pty_spawn();
+    report_session_start_in(
+        &session,
+        &remote,
+        "codex",
+        "remote-source",
+        Some(remote_dir),
+    );
+    let rows = list();
+    let source = rows["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["ref"]["session_id"] == "remote-source")
+        .unwrap();
+    let request = json!({"submission_id":format!("{instance}.remote"),"agent":source["ref"]});
+    call_ok(
+        addr,
+        "POST",
+        "/api/agent/dupe",
+        &token,
+        &request.to_string(),
+    );
+    let child = session.expect_pty_spawn();
+    assert_eq!(child.run_command().target, ssh);
+    assert_eq!(child.run_command().cwd.as_deref(), Some(remote_dir));
 
     close_reserved_web_tab_during_checkout(
         &session,
@@ -1960,6 +2130,23 @@ fn web_builtin_manage_agent_routes() {
         call(addr, "POST", "/api/agent/close", Some(&token), &target).error_code(409),
         "target_changed"
     );
+    for operation in ["dupe", "fork"] {
+        let endpoint = format!("/api/agent/{operation}");
+        let mut body =
+            json!({"agent":reference,"submission_id":format!("{instance}.stale-{operation}")});
+        if operation == "fork" {
+            body["kind"] = json!("cursor");
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                call(addr, "POST", &endpoint, Some(&token), &body.to_string()).error_code(409),
+                "target_changed"
+            );
+        }
+    }
+    for (endpoint, body, reply) in recovered {
+        assert_eq!(call_ok(addr, "POST", &endpoint, &token, &body), reply);
+    }
     let archived = history(None);
     assert_eq!(archived["run"], run.id, "{archived}");
     assert_eq!(archived["events"][0]["markdown"], run.entries[0].text);

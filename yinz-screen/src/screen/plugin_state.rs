@@ -166,14 +166,10 @@ impl Screen {
         }
         Ok(tab_infos)
     }
-    pub(super) fn generate_and_report_pane_state(&mut self) -> Result<PaneManifest> {
-        self.agents.invalidate_event_snapshot();
-        let mut pane_manifest = PaneManifest::default();
-        for tab in self.core.tabs.values() {
-            pane_manifest.panes.insert(tab.position, tab.pane_infos());
-        }
+    pub(super) fn local_pane_infos(&self, tab: &Tab) -> Vec<PaneInfo> {
+        let mut panes = tab.pane_infos();
         // A plugin pane is not a process in a folder, so it is left without one.
-        for pane_info in pane_manifest.panes.values_mut().flatten() {
+        for pane_info in &mut panes {
             let PaneId::Terminal(terminal_id) = pane_info.id else {
                 continue;
             };
@@ -183,6 +179,17 @@ impl Screen {
                 .get(&terminal_id)
                 .map(|cwd| cwd.to_string_lossy().into_owned());
             pane_info.host = self.core.terminal_hosts.get(&terminal_id).cloned();
+        }
+        panes
+    }
+
+    pub(super) fn generate_and_report_pane_state(&mut self) -> Result<PaneManifest> {
+        self.agents.invalidate_event_snapshot();
+        let mut pane_manifest = PaneManifest::default();
+        for tab in self.core.tabs.values() {
+            pane_manifest
+                .panes
+                .insert(tab.position, self.local_pane_infos(tab));
         }
         let mut plugin_updates = vec![];
         let client_ids: Vec<ClientId> = self.core.active_tab_ids.keys().copied().collect();

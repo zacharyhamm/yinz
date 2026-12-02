@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn launch_transaction_legacy_request_digests_are_stable() {
+    let request = LaunchRequest {
+        placement: AgentPlacement::NewTab(None),
+        spec: yinz_types::agent::AgentSpawnSpec {
+            kind: Some("codex".into()),
+            ..Default::default()
+        },
+        cwd: Some("/work".into()),
+        project: None,
+        remote_host: None,
+        new_project: None,
+    };
+    assert_eq!(
+        request.digest().unwrap(),
+        "df864e8be86b101adb93fa26ea84c47cb76ee3425984832f2c8a70c689218a7d"
+    );
+    assert_eq!(
+        request.web_digest().unwrap(),
+        "139b0a5255aa002a849f4449e7529891602ab72e88401234cb6cd96fb59a4277"
+    );
+}
+
+#[test]
 fn launch_transaction_journal_scopes_and_guards_the_authors_revision() {
     let directory = tempfile::tempdir().unwrap();
     let data = DataAccess::sqlite(directory.path());

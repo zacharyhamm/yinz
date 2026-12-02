@@ -535,12 +535,7 @@ pub(crate) fn execute(
                 .as_ref()
                 .ok_or("Focused pane is not an agent")?;
             let kind = kind.as_ref().unwrap_or(&agent.kind);
-            let cwd = agent
-                .cwd
-                .as_ref()
-                .filter(|p| !p.is_empty())
-                .or(source.cwd.as_ref())
-                .ok_or("Source agent has no working directory")?;
+            let cwd = source_directory(agent, source.cwd.as_deref())?;
             let spec = AgentSpawnSpec {
                 kind: Some(kind.clone()),
                 ..Default::default()
@@ -593,17 +588,37 @@ pub(super) fn project_launch(
     Ok((spec, cwd))
 }
 
+pub(super) fn source_directory<'a>(
+    agent: &'a yinz_types::agent::AgentInfo,
+    pane_cwd: Option<&'a str>,
+) -> Result<&'a str, &'static str> {
+    agent
+        .cwd
+        .as_deref()
+        .filter(|cwd| !cwd.is_empty())
+        .or(pane_cwd)
+        .ok_or("Source agent has no working directory")
+}
+
 fn existing_command(
     paths: &yinz_runtime::RuntimePaths,
     kind: &str,
     cwd: &str,
     target: PaneTarget,
 ) -> Result<PreparedAgent, AgentSpawnError> {
-    if !target.is_remote() && !Path::new(cwd).is_dir() {
+    let command = yinz_agent_runtime::launch::command_in_context(kind, None, target)?;
+    prepare_existing_command(paths, cwd, command)
+}
+
+pub(super) fn prepare_existing_command(
+    paths: &yinz_runtime::RuntimePaths,
+    cwd: &str,
+    mut command: yinz_types::command::CommandToRun,
+) -> Result<PreparedAgent, AgentSpawnError> {
+    if !command.target.is_remote() && !Path::new(cwd).is_dir() {
         return Err("Agent directory no longer exists".into());
     }
-    let mut command =
-        yinz_agent_runtime::launch::command_in_context(kind, Some(cwd.into()), target)?;
+    command.cwd = Some(cwd.into());
     yinz_agent_runtime::pi::prepare_command(&mut command, &paths.agent_environment())?;
     Ok(PreparedAgent {
         git: Vec::new(),
@@ -632,6 +647,18 @@ fn launch(
     )?))
 }
 
+pub(super) fn mark_agent_command(command: &mut yinz_types::command::CommandToRun) {
+    if command.path != Path::new("env") {
+        command
+            .args
+            .insert(0, command.path.to_string_lossy().into_owned());
+        command.path = "env".into();
+    }
+    command
+        .args
+        .insert(0, format!("{}=1", yinz_types::agent::AGENT_PANE_ENV));
+}
+
 pub(super) fn launch_prepared(
     client: yinz_types::internal_ids::ClientId,
     senders: &ThreadSenders,
@@ -645,17 +672,7 @@ pub(super) fn launch_prepared(
         let mut prepared = prepare(spec)?;
         still_valid()
             .map_err(|error| AgentSpawnError::failed(error, Some(prepared.resources())))?;
-        if prepared.command.path != Path::new("env") {
-            prepared
-                .command
-                .args
-                .insert(0, prepared.command.path.to_string_lossy().into_owned());
-            prepared.command.path = "env".into();
-        }
-        prepared
-            .command
-            .args
-            .insert(0, format!("{}=1", yinz_types::agent::AGENT_PANE_ENV));
+        mark_agent_command(&mut prepared.command);
         Ok(prepared)
     };
     let response = match spawn_agent_prepared(

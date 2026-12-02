@@ -1252,6 +1252,8 @@ as JSON, with only the listed `*html` fields added.
 | `POST /api/agent/assistant-reply` | `agent`, `run`, `filter` | `assistant_reply` | none |
 | `GET /api/agent/launch-choices` | optional `project` | `launch_choices` | none |
 | `POST /api/agent/launch` | `submission_id`, `kind`, `project`, `checkout`, optional numeric `group` | `launch` | none |
+| `POST /api/agent/dupe` | `submission_id`, `agent` | `dupe` | none |
+| `POST /api/agent/fork` | `submission_id`, `agent`, `kind` | `fork` | none |
 | `POST /api/agent/launch-status` | `submission_id`, `agent` | `launch_status` | none |
 | `POST /api/agent/destinations` | `agent` | `destinations` | none |
 | `POST /api/agent/move` | `agent`, `destination` | `move` | none |
@@ -1282,8 +1284,7 @@ matches the receipt's `session`, `pane_id` and provider (`kind`). Send
 `{submission_id, agent}` to `POST /api/agent/launch-status` using the original
 submission ID. Open the conversation only after verification returns the
 expected `{session, pane_id, agent}`. A stale receipt or changed target returns
-HTTP `409` with `target_changed`. To recover, resend the saved body to
-`POST /api/agent/launch` with the same submission ID.
+HTTP `409` with `target_changed`. To recover, resend the saved body to the original launch, dupe, or fork endpoint with the same submission ID.
 
 Prompt, keys and screen return the native `{response:AgentResponse}` with
 HTTP `200` for every outcome, including `timed_out`, `target_changed` and

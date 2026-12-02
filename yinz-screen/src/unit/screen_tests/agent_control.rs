@@ -18410,6 +18410,20 @@ fn web_agents_snapshot_excludes_the_serving_sessions_former_self_after_rename() 
 }
 
 #[test]
+fn web_agents_snapshot_includes_terminal_cwd_when_agent_omits_it() {
+    let (mut screen, _, _) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    screen
+        .core
+        .terminal_cwds
+        .insert(TerminalId::new(7), "/work/source".into());
+
+    let live = web_agents_snapshot(&mut screen).pop().unwrap();
+    assert_eq!(live.pane.agent.unwrap().cwd, None);
+    assert_eq!(live.pane.cwd.as_deref(), Some("/work/source"));
+}
+
+#[test]
 fn web_agents_snapshot_includes_floating_and_suppressed_panes() {
     let (mut screen, _, _) = setup_with_placement(
         "codex",

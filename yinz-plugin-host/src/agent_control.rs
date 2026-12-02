@@ -121,7 +121,7 @@ pub fn control_agent(
             } => {
                 let mut spec = spec;
                 if let Err(error) = validate_automation_spec(&mut spec) {
-                    return Ok(*error.0);
+                    return Ok(error.into_response());
                 }
                 return Ok(super::launch_transaction::launch(
                     format!(

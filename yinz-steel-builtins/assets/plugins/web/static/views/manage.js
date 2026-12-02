@@ -44,10 +44,12 @@ function LoadStatus({ reply, retry }) {
   return html`<p class="error-text" role="alert">${describeError(reply)} <button type="button" class="link-button" onClick=${retry}>Retry</button></p>`;
 }
 
-function ActionForm({ id, title, onClose, submit, label, disabled, danger, children }) {
+function ActionForm({ id, title, onClose, submit, label, disabled, danger, autoSubmit, children }) {
   const lock = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const form = useRef(null);
+  useEffect(() => { if (autoSubmit && !disabled) form.current?.requestSubmit(); }, [autoSubmit, disabled]);
   async function onSubmit(event) {
     event.preventDefault();
     if (disabled || lock.current) return;
@@ -64,7 +66,7 @@ function ActionForm({ id, title, onClose, submit, label, disabled, danger, child
   }
   const dismiss = () => { if (!lock.current) onClose(); };
   return html`<${Sheet} id=${id} title=${title} onClose=${dismiss}>
-    <form class="agent-form" onSubmit=${onSubmit}>
+    <form ref=${form} class="agent-form" onSubmit=${onSubmit}>
       <fieldset disabled=${busy}>${children}</fieldset>
       ${error ? html`<p class="error-text" role="alert">${error}</p>` : null}
       <div class="form-actions"><button type="button" class="button" onClick=${dismiss} disabled=${busy}>Cancel</button>
@@ -77,15 +79,19 @@ const pendingLaunchKey = 'yinz.web.v1.pending-launch';
 
 function savedLaunch(storage) {
   try {
-    const body = JSON.parse(storage.get(pendingLaunchKey).value);
-    if (typeof body?.submission_id === 'string' && typeof body.kind === 'string'
+    const saved = JSON.parse(storage.get(pendingLaunchKey).value);
+    const { operation, body } = saved?.operation ? saved : { operation: 'launch', body: saved };
+    if ((operation === 'dupe' || operation === 'fork') && typeof body?.submission_id === 'string'
+        && ['id', 'kind', 'session_id'].every((key) => typeof body.agent?.[key] === 'string')
+        && (operation === 'dupe' || typeof body.kind === 'string')) return { operation, body };
+    if (operation === 'launch' && typeof body?.submission_id === 'string' && typeof body.kind === 'string'
         && typeof body.project === 'string' && (body.checkout?.type === 'new'
-          ? typeof body.checkout.branch === 'string' : typeof body.checkout?.path === 'string')) return body;
+          ? typeof body.checkout.branch === 'string' : typeof body.checkout?.path === 'string')) return { operation, body };
   } catch { /* No readable launch in this tab. */ }
   return null;
 }
 
-export function StartSheet({ env, groupKey, onUseActiveGroup, onClose, onLaunched }) {
+export function StartSheet({ env, groupKey, operation = 'launch', agent, onUseActiveGroup, onClose, onLaunched }) {
   const mounted = useRef(true);
   useLayoutEffect(() => () => { mounted.current = false; }, []);
   const [pending, setPending] = useState(() => savedLaunch(env.session));
@@ -106,26 +112,36 @@ export function StartSheet({ env, groupKey, onUseActiveGroup, onClose, onLaunche
   const create = checkout === 'new';
   const ready = choices?.ok && providers.includes(provider) && projects.includes(project)
     && (create ? !!branch.trim() : trees.some((w) => w.path === checkout));
+  const entry = useRef(window.history.state?.yinzIndex);
   async function launch() {
     setForgetError('');
-    let body = pending;
-    if (!body) {
+    let submission = pending || savedLaunch(env.session);
+    if (!pending && submission) {
+      setPending(submission);
+      return { ok: true };
+    }
+    if (!submission) {
       const [session, group] = groupKey ? JSON.parse(groupKey) : [];
       const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
-      body = { submission_id: choices.data.server_instance + '.' + nonce, kind: provider, project,
+      const submission_id = choices.data.server_instance + '.' + nonce;
+      const body = agent ? { submission_id, agent, ...(operation === 'fork' ? { kind: provider } : {}) }
+        : { submission_id, kind: provider, project,
         ...(group != null && session === choices.data.session ? { group } : {}),
         checkout: create ? { type: 'new', branch: branch.trim() } : { type: 'existing', path: checkout } };
-      if (!env.session.set(pendingLaunchKey, JSON.stringify(body)).ok) {
+      submission = { operation, body };
+      if (!env.session.set(pendingLaunchKey, JSON.stringify(submission)).ok) {
         return { message: 'Allow session storage so this launch can be recovered.' };
       }
-      setPending(body);
+      setPending(submission);
     }
-    const r = await env.api.post('/api/agent/launch', body);
-    if (!mounted.current) return r;
+    const { body } = submission;
+    const kind = body.kind ?? body.agent.kind;
+    const r = await env.api.post('/api/agent/' + submission.operation, body);
+    if (!mounted.current || window.history.state?.yinzIndex !== entry.current) return r;
     setDestinationClosed(body.group != null && r.code === 'destination_closed');
-    if (r.ok && (typeof r.data?.pane_id !== 'string' || typeof r.data.session !== 'string' || r.data.kind !== body.kind)) return { kind: 'malformed' };
+    if (r.ok && (typeof r.data?.pane_id !== 'string' || typeof r.data.session !== 'string' || r.data.kind !== kind)) return { kind: 'malformed' };
     if (r.ok) {
-      const expiresAt = body.kind === 'muse' ? null : Date.now() + 60000;
+      const expiresAt = kind === 'muse' ? null : Date.now() + 60000;
       onLaunched({ ...r.data, body, expiresAt });
     }
     return r;
@@ -137,9 +153,10 @@ export function StartSheet({ env, groupKey, onUseActiveGroup, onClose, onLaunche
     }
     setForgetError('');
     if (useActiveGroup) {
-      onUseActiveGroup(pending.group);
+      onUseActiveGroup(pending.body.group);
       return;
     }
+    if (agent) { onClose(); return; }
     setDestinationClosed(false);
     setPending(null);
     retry();
@@ -148,11 +165,25 @@ export function StartSheet({ env, groupKey, onUseActiveGroup, onClose, onLaunche
     message="The original agent may already be running. Starting again could create a second agent."
     confirmLabel="Forget launch" danger onConfirm=${forget} onClose=${() => setConfirmForget(false)} />`;
   if (pending) return html`<${ActionForm} id="sheet-start" title="Start agent" label="Check launch" submit=${launch} onClose=${onClose}>
-    <p>${pending.kind} in ${pending.project} · ${pending.checkout.branch ?? pending.checkout.path}</p>
-    ${destinationClosed ? html`<button type="button" class="button" onClick=${() => forget(true)}>Start in active group</button>` : null}
+    <p>${pending.operation === 'launch'
+      ? `${pending.body.kind} in ${pending.body.project} · ${pending.body.checkout.branch ?? pending.body.checkout.path}`
+      : `${pending.operation === 'fork' ? 'Fork' : 'Dupe'} agent · ${pending.body.kind ?? pending.body.agent.kind}`}</p>
+    ${destinationClosed && onUseActiveGroup ? html`<button type="button" class="button" onClick=${() => forget(true)}>Start in active group</button>` : null}
     <button type="button" class="link-button" onClick=${() => setConfirmForget(true)}>Forget launch</button>
     ${forgetError ? html`<p class="error-text" role="alert">${forgetError}</p>` : null}
   <//>`;
+  if (agent) {
+    const fork = operation === 'fork';
+    const title = fork ? 'Fork agent' : 'Dupe agent';
+    const alternatives = providers.filter((kind) => kind !== agent.kind);
+    return html`<${ActionForm} id="sheet-start" title=${title} label=${title} onClose=${onClose}
+      autoSubmit=${!fork} disabled=${!choices?.ok || (fork && !alternatives.includes(provider))} submit=${launch}>
+      ${fork ? html`<label>Provider<select required value=${provider} onChange=${(e) => setProvider(e.target.value)}>
+        <option value="">Choose a provider</option>${alternatives.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
+      </select></label>` : null}
+      <${LoadStatus} reply=${choices} retry=${retry} />
+    <//>`;
+  }
   return html`<${ActionForm} id="sheet-start" title="Start agent" label="Start agent" disabled=${!ready} submit=${launch} onClose=${onClose}>
     <label>Provider<select required value=${provider} onChange=${(e) => setProvider(e.target.value)}>
       <option value="">Choose a provider</option>${providers.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
@@ -178,13 +209,15 @@ export function LaunchWait({ env, launched, data, onDone, setWaiting, bannerRef 
   const { expiresAt } = launched;
   const expired = () => expiresAt !== null && Date.now() >= expiresAt;
 
+  const ownsSubmission = () => savedLaunch(env.session)?.body.submission_id === launched.body.submission_id;
+
   function stop(message) {
     visit.abort();
     onDone();
     if (message) env.toast(message);
   }
   useLayoutEffect(() => {
-    setWaiting(expiresAt !== null);
+    setWaiting(expiresAt === null ? 'normal' : 'fast');
     const timer = expiresAt === null ? null : setTimeout(
       () => stop('Still waiting for the conversation. Reopen Start agent to check this launch.'),
       expiresAt - Date.now());
@@ -196,6 +229,10 @@ export function LaunchWait({ env, launched, data, onDone, setWaiting, bannerRef 
   }, []);
 
   useLayoutEffect(() => {
+    if (!ownsSubmission()) {
+      stop();
+      return;
+    }
     const rows = data?.session === launched.session ? data.agents.filter((row) =>
       row?.current_session === true && row.session === launched.session && row.pane_id === launched.pane_id) : [];
     const row = rows.length === 1 ? rows[0] : null;
@@ -209,6 +246,10 @@ export function LaunchWait({ env, launched, data, onDone, setWaiting, bannerRef 
       verifying.current = false;
       if (visit.signal.aborted || window.history.state?.yinzIndex !== entry.current
         || expired() || env.api.stale(reply)) return;
+      if (!ownsSubmission()) {
+        stop();
+        return;
+      }
       if (reply.code === 'target_changed') {
         stop(describeError(reply) + ' Reopen Start agent to check the saved launch.');
         return;

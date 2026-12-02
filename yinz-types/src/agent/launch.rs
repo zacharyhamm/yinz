@@ -31,6 +31,20 @@ impl LaunchRequest {
     }
 }
 
+pub fn web_source_digest(
+    id: &str,
+    kind: &str,
+    session_id: &str,
+    fork_provider: Option<&str>,
+) -> Result<String, serde_json::Error> {
+    let operation = if fork_provider.is_some() {
+        "web-fork-v1"
+    } else {
+        "web-dupe-v1"
+    };
+    serde_json::to_vec(&(operation, id, kind, session_id, fork_provider)).map(hash_request)
+}
+
 fn hash_request(bytes: Vec<u8>) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -84,6 +98,8 @@ pub enum LaunchReason {
     HistoryUnavailable,
     RequestConflict,
     InvalidRequest,
+    SourceChanged,
+    SourceLookupFailed,
     TransportUnavailable,
     ProcessExited,
 }

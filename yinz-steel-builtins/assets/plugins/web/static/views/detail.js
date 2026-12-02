@@ -9,7 +9,7 @@ import {
   html, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, useNow,
   ServerHtml, StateBadge, UsageColumn, Banner, paneTitle, responseText, cx,
 } from './ui.js';
-import { MoveSheet, CloseSheet } from './manage.js';
+import { StartSheet, LaunchWait, MoveSheet, CloseSheet } from './manage.js';
 import { Sheet, ConfirmSheet } from './sheets.js';
 import { Composer, StaleSubmissions } from './composer.js';
 import { TermPanel } from './term.js';
@@ -272,6 +272,8 @@ function OverflowSheet({ env, live, target, onClose, onInterrupt, onKeys, onMana
         <span>Interrupt</span><span class="menu-sub">sends Esc after you confirm</span>
       </button>
       ${onManage ? html`<button type="button" class="button menu-item" id="action-move" onClick=${() => onManage('move')}>Move agent</button>
+        <button type="button" class="button menu-item" id="action-dupe" onClick=${() => onManage('dupe')}>Dupe agent</button>
+        <button type="button" class="button menu-item" id="action-fork" onClick=${() => onManage('fork')}>Fork agent…</button>
         <button type="button" class="button menu-item" id="action-close" onClick=${() => onManage('close')}>Close agent</button>` : null}
       <button type="button" class="button menu-item" id="action-keys" onClick=${() => { onClose(); onKeys(); }}>Send keys…</button>
     </div>
@@ -283,7 +285,7 @@ function chooseTab(route, live) {
   return live && live.state === 'waiting' ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route, implicit, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId }) {
+export function DetailView({ env, route, implicit, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch }) {
   const peerRejected = peerStatus === 'rejected';
   const pane = useRef(null);
   useLayoutEffect(() => {
@@ -307,6 +309,12 @@ export function DetailView({ env, route, implicit, reportRetarget, storedSource,
   const currentPage = useRef(null);
   currentPage.current = { tab, implicit };
   const [sheet, setSheet] = useState(null);
+  const [pendingLaunch, setPendingLaunch] = useState(null);
+  const entry = window.history.state?.yinzIndex;
+  useLayoutEffect(() => {
+    if (pendingLaunch && pendingLaunch.entry !== entry) setPendingLaunch(null);
+    if (sheet && Object.hasOwn(sheet, 'entry') && sheet.entry !== entry) setSheet(null);
+  }, [entry]);
   const [informationOpen, setInformationOpen] = useState(false);
   const beforeResize = useRef(null);
   const [retargetNotice, setRetargetNotice] = useState(false);
@@ -689,6 +697,8 @@ export function DetailView({ env, route, implicit, reportRetarget, storedSource,
       </div>
     </header>
     <div class="banners">
+      ${pendingLaunch && pendingLaunch.entry === entry ? html`<${LaunchWait} key=${pendingLaunch.launch.body.submission_id} env=${env} launched=${pendingLaunch.launch} data=${list?.data}
+      setWaiting=${setWaitingForLaunch} onDone=${() => setPendingLaunch(null)} />` : null}
       ${!route.bind ? html`<${Banner} id="banner-stored" tone="info">Viewing a stored run, not the live agent.<//>` : null}
       ${route.bind && meta.agent_gone ? html`<${Banner} id="banner-agent-gone" tone="warn">${store
         ? 'This agent is gone. Its history stays readable and actions are disabled. Checking for its return…'
@@ -727,8 +737,11 @@ export function DetailView({ env, route, implicit, reportRetarget, storedSource,
     ${((route.bind && !scoped && !live) || scopedRecovery) ? html`<${StaleSubmissions} env=${env}
       agentId=${route.id} scoped=${recoverScoped} dock=${true} />` : null}
     ${actions && sheet?.type === 'overflow' ? html`<${OverflowSheet} env=${env} live=${live} target=${currentRef} onClose=${() => setSheet(null)}
-      onManage=${manage ? (type) => setSheet({ type, agent: currentRef }) : null}
+      onManage=${manage ? (type) => setSheet({ type, agent: currentRef, entry }) : null}
       onInterrupt=${() => setSheet({ type: 'interrupt' })} onKeys=${() => setSheet({ type: 'keys' })} onTargetGone=${onTargetGone} />` : null}
+    ${manage && ['dupe', 'fork'].includes(sheet?.type) && sheet.entry === entry && sameTarget(sheet.agent, currentRef) ? html`<${StartSheet}
+      env=${env} operation=${sheet.type} agent=${sheet.agent} onClose=${() => setSheet(null)}
+      onLaunched=${(launch) => { setPendingLaunch({ launch, entry: sheet.entry }); setSheet(null); refreshAgents(); }} />` : null}
     ${manage && sheet?.type === 'move' && sameTarget(sheet.agent, currentRef) ? html`<${MoveSheet} env=${env} live=${live} agent=${sheet.agent}
       onClose=${() => setSheet(null)} onMove=${onMove} />` : null}
     ${manage && sheet?.type === 'close' && sameTarget(sheet.agent, currentRef) ? html`<${CloseSheet} env=${env} live=${live} agent=${sheet.agent}
