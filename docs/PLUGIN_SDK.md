@@ -1292,9 +1292,9 @@ because a Scheme hash would keep only the last value.
 | Wrong media type or malformed JSON | `400 bad_json` (from `yinz-web-body-json`) |
 | Native `invalid`, `not_found`, `target_changed` | `400`, `404`, `409` with the native message |
 | Native `paused` or `unavailable` | `503` with `Retry-After: 5` |
-| Native `destination_closed` (launch destination closed) or `launch_conflict` (ID reused with different choices) | `409` with the native message |
+| Native `destination_closed` (requested group had no open tab at reservation) or `launch_conflict` (ID reused with different choices) | `409` with the native message |
 | Native `launch_unknown` (uncertain launch; resend the same body) | `503` with the native message |
-| Native `failed` or unknown codes | `502` |
+| Native `launch_failed` (including a reserved tab closing during preparation), `failed` or unknown codes | `502` |
 | Focus with no attached terminal (native `unavailable`) | `409` with the native message |
 | SDK agent-view timeout or cancellation (`unavailable`) | `503` with `Retry-After: 5`, for focus too, and a fixed message |
 | Other SDK agent-view failures, such as a malformed reply (`failed`) | `502` with a fixed message |

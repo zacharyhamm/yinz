@@ -188,7 +188,7 @@ function AgentCard({ row, session, href, identity, current, env, onKeys, onNext,
   </li>`;
 }
 
-export function ListView({ env, state, refresh, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, peerStatus, rejectPeer, reopenPeer }) {
+export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, peerStatus, rejectPeer, reopenPeer }) {
   const { groupKey, navigation } = route;
   const detail = route.view === 'detail' ? route : null;
   const now = useNow(1000);
@@ -423,7 +423,11 @@ export function ListView({ env, state, refresh, setWaitingForLaunch, agents, gro
     ${launcher && launcher.entry === entry && !launch ? html`<${StartSheet} key=${launcher.activeGroup} env=${env} groupKey=${launcher.groupKey} onClose=${() => setLauncher(null)}
       onUseActiveGroup=${(closedGroup) => {
         setLauncher({ entry, activeGroup: true });
-        if (groupKey === JSON.stringify([data?.session, closedGroup])) env.replaceHash('#/');
+        if (groupKey === JSON.stringify([data?.session, closedGroup])) {
+          const beforeRefresh = agentsRequestId();
+          refresh({ afterInflight: true });
+          env.replaceHash('#/', beforeRefresh);
+        }
       }}
       onLaunched=${(launch) => { setLauncher({ entry, launch }); refresh(); }} />` : null}
     ${picker ? html`<${Sheet} id="sheet-groups" title="Switch group" onClose=${() => setPicker(false)} fallbackFocusRef=${main}>

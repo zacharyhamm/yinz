@@ -959,10 +959,14 @@ handler that survives terminal detach. Operations reject unknown fields. No nati
 Launch accepts `{type:"existing",path}` or `{type:"new",branch}`. Use the advertised
 `server_instance`, a period, and a fresh random nonce as the submission ID. After
 an uncertain response, repeat the same body to retrieve its launch receipt.
-Reusing the ID with different choices returns `launch_conflict`. If the requested
-group closed, `destination_closed` permits a fresh submission with a new ID
-and an omitted group to use the active group. Poll `list`
-for a complete local `AgentRef` whose row matches the receipt's `session`,
+Reusing the ID with different choices, across CLI and web, or for a web retry
+against an untagged historical receipt returns `launch_conflict`. Historical receipts
+remain available by ID through CLI `launch-status`. If the requested group has
+no open tabs at reservation, `destination_closed` permits a fresh submission
+with a new ID and an omitted group to use the active group. If the reserved tab
+closes during preparation, the browser keeps the failed submission for inspection.
+
+After a successful launch, poll `list` for a complete local `AgentRef` whose row matches the receipt's `session`,
 `pane_id` and provider (`kind`). Send `{submission_id, agent}` to `launch_status`
 using the original submission ID. Open the conversation only after verification
 returns the expected `{session, pane_id, agent}`. A stale receipt or changed

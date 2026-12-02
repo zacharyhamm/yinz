@@ -143,9 +143,9 @@ function AgentPages({ route, env, entry }) {
       return r.ok && !Array.isArray(r.data?.agents) ? { ok: false, kind: 'malformed' } : r;
     },
   });
-  // A Close redirect may arrive before an older list request or while reads back off.
-  const waitingForCloseRead = route.homeAfter !== undefined && !(state?.dataRequestId > route.homeAfter);
-  const listState = waitingForCloseRead && state ? { ...state, data: undefined } : state;
+  // Redirecting home after a closure needs a list read started after that closure.
+  const waitingForHomeRead = route.homeAfter !== undefined && !(state?.dataRequestId > route.homeAfter);
+  const listState = waitingForHomeRead && state ? { ...state, data: undefined } : state;
   const data = listState?.data;
   const agents = useMemo(() => data ? data.agents.filter((a) => a && typeof a.id === 'string') : [], [data]);
   const groups = useMemo(() => groupAgents(agents), [agents]);
@@ -201,7 +201,7 @@ function AgentPages({ route, env, entry }) {
   const storedSource = storedRow && peerRow(storedRow, session) && detail.id === storedRow.id
     ? { id: storedRow.id, run: storedRow.run, storedPeer: true } : null;
   return html`<div class=${wide ? 'split-view' : null}>
-    ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} setWaitingForLaunch=${setWaitingForLaunch}
+    ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} agentsRequestId=${agentsRequestId} setWaitingForLaunch=${setWaitingForLaunch}
       agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
       peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer} />`}
     ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit}

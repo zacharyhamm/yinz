@@ -319,7 +319,7 @@ impl Screen {
                         self.core.tab_group_ids.get(tab) == Some(group)
                             && !self.core.deferred_tab_closes.contains(tab)
                     });
-                    return (!open).then_some(LaunchReason::DestinationClosed);
+                    return (!open).then_some(LaunchReason::RequestedGroupClosed);
                 },
                 AgentPlacement::ControllerStack(pane) => match self.tab_id_containing_pane(*pane) {
                     Some(tab) => Some(tab),

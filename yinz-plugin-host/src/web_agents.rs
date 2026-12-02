@@ -799,7 +799,7 @@ fn launch(
 ) -> Result<Value> {
     use super::{
         agent_launch::{prepare_agent_with_plan, OpeningPromptPolicy},
-        launch_transaction::LaunchPreflight,
+        launch_transaction::{LaunchPreflight, LaunchSource},
     };
     use yinz_agent_runtime::launch::OfferedProvider;
     use yinz_types::agent::{
@@ -822,8 +822,7 @@ fn launch(
     // Hash only the submitted intent. Project settings and available branches
     // can change while a browser is recovering the original receipt.
     let request = LaunchRequest {
-        // Preserve the original submitted placement for legacy receipt recovery.
-        placement: group.map_or(AgentPlacement::Automatic, AgentPlacement::NewTabInGroup),
+        placement: group.map_or(AgentPlacement::NewTab(None), AgentPlacement::NewTabInGroup),
         spec: AgentSpawnSpec {
             kind: Some(kind.clone()),
             branch: branch.clone(),
@@ -846,7 +845,7 @@ fn launch(
         OpeningPromptPolicy::Reject,
         None,
         Some(kind.clone()),
-        AgentPlacement::NewTab(None),
+        LaunchSource::Web,
         |spec| {
             let provider = OfferedProvider::resolve(&kind).ok_or("Choose an offered provider")?;
             let (placeholder, _) = provider.plan(spec)?;
@@ -905,7 +904,7 @@ fn launch(
         )),
         LaunchOutcome::Rejected | LaunchOutcome::Cancelled
             if receipt.reason
-                == Some(yinz_types::agent::launch::LaunchReason::DestinationClosed) =>
+                == Some(yinz_types::agent::launch::LaunchReason::RequestedGroupClosed) =>
         {
             Err(error(
                 "destination_closed",

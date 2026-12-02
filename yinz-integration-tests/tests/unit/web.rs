@@ -1578,6 +1578,107 @@ fn web_builtin_siri_pair_search_and_launch_once() {
     records.empty();
 }
 
+fn launch_receipt(
+    session: &yinz_integration_tests::TestSession,
+    id: &str,
+) -> yinz_types::agent::launch::LaunchReceipt {
+    use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
+    use yinz_types::agent::control::AgentRequest;
+
+    let path = yinz_integration_tests::test_env::paths()
+        .socket_dir()
+        .join(session.session_name());
+    let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(
+        yinz_ipc::consts::ipc_connect(&path).unwrap(),
+    );
+    let mut receiver = sender.get_receiver::<ServerToClientMsg>().unwrap();
+    receiver.set_recv_timeout(Some(default_timeout())).unwrap();
+    sender
+        .send_client_msg(ClientToServerMsg::AgentControl(
+            AgentRequest::LaunchStatus {
+                launch_id: id.to_owned(),
+            },
+        ))
+        .unwrap();
+    loop {
+        match receiver.recv_server_msg() {
+            IpcRecv::Msg(ServerToClientMsg::AgentControl(response), _) => {
+                return response.launch.unwrap()
+            },
+            IpcRecv::Msg(_, _) => continue,
+            _ => panic!("launch-status reply missing for {id}"),
+        }
+    }
+}
+
+// Pause Git after admission so the tab closes while preparation owns a real checkout.
+fn close_reserved_web_tab_during_checkout(
+    session: &yinz_integration_tests::TestSession,
+    addr: SocketAddr,
+    token: &str,
+    root: &Path,
+    id: &str,
+    group: u32,
+) {
+    use yinz_types::agent::launch::{LaunchOutcome, LaunchPhase, LaunchReason};
+
+    let hooks = root.join(".git/hooks");
+    let release = hooks.join("release-checkout");
+    nix::unistd::mkfifo(&release, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    yinz_test_support::write_warm_script(
+        &hooks.join("post-checkout"),
+        r#"cd "$(dirname "$0")" || exit 1
+[ -e checkout-entered ] && exit 0
+: > checkout-entered
+IFS= read -r line < release-checkout"#,
+    );
+    let body = serde_json::json!({"submission_id":id, "kind":"codex", "group":group,
+        "project":"web-project", "checkout":{"type":"new","branch":"interrupted"}})
+    .to_string();
+    let launch = || call(addr, "POST", "/api/agent/launch", Some(token), &body);
+    let response = std::thread::scope(|scope| {
+        // Release Git even if an assertion fails before the HTTP worker joins.
+        struct Release(std::fs::File);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let _ = self.0.write_all(b"continue\n");
+            }
+        }
+        let gate = Release(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(release)
+                .unwrap(),
+        );
+        let worker = scope.spawn(launch);
+        wait_http("Git checkout hook entered", || {
+            hooks.join("checkout-entered").exists()
+        });
+        let pending = launch_receipt(session, id);
+        assert_eq!(pending.phase, LaunchPhase::Prepares);
+        let tab = pending.resources.slot.unwrap().tab_id;
+        assert_eq!(
+            session
+                .run_actions_reporting(vec![Action::CloseTabById { id: tab }])
+                .0,
+            0
+        );
+        drop(gate);
+        worker.join().unwrap()
+    });
+    assert_eq!(response.error_code(502), "launch_failed");
+    let cancelled = launch_receipt(session, id);
+    assert_eq!(cancelled.outcome, LaunchOutcome::Cancelled);
+    assert_eq!(cancelled.reason, Some(LaunchReason::DestinationClosed));
+    assert_eq!(
+        cancelled.resources.checkout.unwrap().cwd,
+        Some(root.join("branches/interrupted"))
+    );
+    assert_eq!(launch().error_code(502), "launch_failed");
+    assert!(!root.join("branches/interrupted-2").exists());
+}
+
 #[test]
 fn web_builtin_manage_agent_routes() {
     use agent_proto::{projects, store};
@@ -1651,6 +1752,10 @@ fn web_builtin_manage_agent_routes() {
             "destination_closed"
         );
     }
+    assert_eq!(
+        launch_receipt(&session, &format!("{instance}.closed")).reason,
+        Some(yinz_types::agent::launch::LaunchReason::RequestedGroupClosed)
+    );
     let body = launch("first", json!({"type":"existing","path":detached}));
     assert_eq!(
         call(addr, "POST", "/api/agent/launch", None, &body).error_code(401),
@@ -1835,6 +1940,15 @@ fn web_builtin_manage_agent_routes() {
             "launch_conflict"
         );
     }
+
+    close_reserved_web_tab_during_checkout(
+        &session,
+        addr,
+        &token,
+        &root,
+        &format!("{instance}.closed-tab"),
+        serde_json::from_value(group.clone()).unwrap(),
+    );
 
     call_ok(addr, "POST", "/api/agent/close", &token, &target);
     assert!(list()["agents"]

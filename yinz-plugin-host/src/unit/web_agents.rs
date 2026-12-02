@@ -151,7 +151,7 @@ fn web_agents_launch_rejects_unknown_kinds_before_reserving_and_starts_builtins(
 }
 
 #[test]
-fn web_agents_launch_conflicts_with_automatic_cli_placement_in_either_order() {
+fn web_agents_launch_conflicts_with_cli_in_either_order_and_recovers_its_own_receipt() {
     use crate::yinz_exports::launch_transaction::{launch, tests::Host};
     use yinz_types::agent::{
         control::AgentPlacement,
@@ -159,43 +159,51 @@ fn web_agents_launch_conflicts_with_automatic_cli_placement_in_either_order() {
         AgentSpawnSpec,
     };
 
-    for web_first in [false, true] {
-        let (_root, data) = registered_launch_project();
-        let host = Host::new(false, true, false);
-        let client = ClientId::new(1);
-        let request = launch_request("codex");
-        let web = || handle(&request, client, &host.senders, &data);
-        let cli = || {
-            launch(
-                format!("{}.web-launch", yinz_bus::agent_launch::server_instance()),
-                LaunchRequest {
-                    placement: AgentPlacement::Automatic,
-                    spec: AgentSpawnSpec {
-                        kind: Some("codex".into()),
-                        branch: Some("agent-work".into()),
-                        ..Default::default()
+    for placement in [AgentPlacement::Automatic, AgentPlacement::NewTab(None)] {
+        for web_first in [false, true] {
+            let (root, data) = registered_launch_project();
+            let host = Host::new(false, true, false);
+            let client = ClientId::new(1);
+            let request = launch_request("codex");
+            let web = || handle(&request, client, &host.senders, &data);
+            let cli = || {
+                launch(
+                    format!("{}.web-launch", yinz_bus::agent_launch::server_instance()),
+                    LaunchRequest {
+                        placement: placement.clone(),
+                        spec: AgentSpawnSpec {
+                            kind: Some("codex".into()),
+                            branch: Some("agent-work".into()),
+                            ..Default::default()
+                        },
+                        project: Some("launch-project".into()),
+                        cwd: None,
+                        remote_host: None,
+                        new_project: None,
                     },
-                    project: Some("launch-project".into()),
-                    cwd: None,
-                    remote_host: None,
-                    new_project: None,
-                },
-                client,
-                &host.senders,
-                &data,
-            )
-            .launch
-            .unwrap()
-            .outcome
-        };
-        if web_first {
-            assert_eq!(web()["ok"]["pane_id"], "terminal_0");
-            assert_eq!(cli(), LaunchOutcome::Conflict);
-        } else {
-            assert_eq!(cli(), LaunchOutcome::Started);
-            assert_eq!(web()["error"]["code"], "launch_conflict");
+                    client,
+                    &host.senders,
+                    &data,
+                )
+                .launch
+                .unwrap()
+            };
+            if web_first {
+                let original = web();
+                assert_eq!(original["ok"]["pane_id"], "terminal_0");
+                assert_eq!(cli().outcome, LaunchOutcome::Conflict);
+                assert_eq!(web(), original);
+            } else {
+                let original = cli();
+                assert_eq!(original.outcome, LaunchOutcome::Started);
+                assert_eq!(web()["error"]["code"], "launch_conflict");
+                assert_eq!(cli(), original);
+            }
+            assert_eq!(host.commands.lock().len(), 1);
+            assert_eq!(host.senders.launches.gates.lock().unwrap().len(), 1);
+            assert!(root.path().join(".worktrees/agent-work/.git").is_file());
+            assert!(!root.path().join(".worktrees/agent-work-2").exists());
         }
-        assert_eq!(host.commands.lock().len(), 1);
     }
 }
 

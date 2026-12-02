@@ -967,7 +967,7 @@ fn web_agent_tabs_use_the_requested_group_or_the_acting_clients_group() {
         .is_err());
     assert_eq!(
         gate.snapshot().revoked,
-        Some(LaunchReason::DestinationClosed)
+        Some(LaunchReason::RequestedGroupClosed)
     );
     assert_eq!(new_tabs_asked_for(&plugins).len(), 3);
     assert_eq!(screen.core.tabs.len(), 5);
@@ -1048,7 +1048,7 @@ fn web_agent_launch_requires_a_group_member_that_is_not_closing() {
         .is_err());
     assert_eq!(
         gate.snapshot().revoked,
-        Some(LaunchReason::DestinationClosed)
+        Some(LaunchReason::RequestedGroupClosed)
     );
     assert!(new_tabs_asked_for(&plugins).is_empty());
 

@@ -54,7 +54,7 @@ fn launch_transaction_restart_and_conflict_never_replay_preparation() {
     };
     let journal = Journal::new(&data, &senders, "old.intent").unwrap();
     journal.ensure().unwrap();
-    let mut original = fresh("old.intent", request.legacy_digest().unwrap());
+    let mut original = fresh("old.intent", request.digest().unwrap());
     original.server_instance = "retired".into();
     original.phase = LaunchPhase::Starts;
     let mut revision = REV_ABSENT;
@@ -69,19 +69,28 @@ fn launch_transaction_restart_and_conflict_never_replay_preparation() {
     .launch
     .unwrap();
     assert_eq!(observed.outcome, LaunchOutcome::Unknown);
-    let recovered_web = launch_with_preflight(
+    assert_eq!(
+        status("old.intent", &senders, &data).launch.unwrap(),
+        observed
+    );
+    let mut web_request = request.clone();
+    web_request.placement = AgentPlacement::NewTab(None);
+    let conflicting_web = launch_with_preflight(
         "old.intent".into(),
-        request.clone(),
+        web_request,
         crate::ClientId::new(1),
         &senders,
         &data,
         OpeningPromptPolicy::Reject,
         None,
         None,
-        AgentPlacement::NewTab(None),
+        LaunchSource::Web,
         |_| panic!("legacy recovery must not run preflight"),
     );
-    assert_eq!(recovered_web.launch.unwrap(), observed);
+    assert_eq!(
+        conflicting_web.launch.unwrap().outcome,
+        LaunchOutcome::Conflict
+    );
     let mut different = request;
     different.cwd = Some("/different".into());
     let conflict = launch(

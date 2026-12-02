@@ -3229,11 +3229,16 @@ async function releaseResponse(page) {
   await nextFrame(page);
 }
 
-async function manageClosedLaunchGroup(open) {
+async function manageClosedLaunchGroup(open, reopen) {
   const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
-  fx.rows = [];
+  await useSlowPolling(page);
+  const deleted = row(fx, AGENT_ID, 'idle', { tab_group: { id: 17, name: 'Old group' } });
+  fx.rows = [deleted];
   await openApp(page, groupRoute('browser-check', 17));
-  await textUntil(page, '#list-empty', 'No agents in this group', 'deleted group remains displayed');
+  await page.locator(cardSelector(deleted.id)).waitFor();
+  await holdResponse(page, '/api/agents');
+  await page.click('#list-refresh');
+  await waitForHeldResponse(page);
   await page.click('#start-agent');
   const sheet = page.locator('#sheet-start');
   const start = sheet.getByRole('button', { name: 'Start agent', exact: true });
@@ -3253,14 +3258,36 @@ async function manageClosedLaunchGroup(open) {
   fx.fail.set('/api/agent/launch', { mode: 'reply', times: 1, status: 409,
     body: { error: { code: 'destination_closed', message: 'The launch destination has closed.' } } });
   await sheet.getByRole('button', { name: 'Check launch' }).click();
+  const current = row(fx, 'live:dev:8', 'idle', { tab_group: { id: 4, name: 'Current group' } });
+  fx.rows = [current];
+  fx.fail.set('/api/agents', { mode: 'hold', times: 1 });
   await useActive.click();
   check(JSON.stringify(fx.bodies('/api/agent/launch')[1]) === JSON.stringify(original), 'retry changed submission');
-  check(hashOf(page) === '#/', 'deleted group still in URL');
+  await releaseResponse(page);
+  await until('fresh Agents read after the older response', () => fx.held.length === 1);
+  check(hashOf(page) === '#/' && !await exists(page, cardSelector(deleted.id)), 'home selected the stale group');
+  await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
+  await until('home resolves to the fresh group', () => hashOf(page) === groupRoute('browser-check', 4));
+  if (reopen) {
+    await sheet.getByRole('button', { name: 'Cancel' }).click();
+    await page.click('#start-agent');
+    fx.fail.set('/api/agent/launch', { mode: 'reply', times: 1, status: 502,
+      body: { error: { code: 'launch_failed', message: 'The reserved tab closed.' } } });
+  }
   await fill();
   await start.click();
-  await until('new active-group launch submitted', () => fx.bodies('/api/agent/launch').length === 3);
+  await until('fresh launch submitted', () => fx.bodies('/api/agent/launch').length === 3);
   const fresh = fx.bodies('/api/agent/launch')[2];
-  check(fresh.submission_id !== original.submission_id && !Object.hasOwn(fresh, 'group'), 'fresh launch retained stale destination or ID');
+  check(fresh.submission_id !== original.submission_id, 'fresh launch reused the original ID');
+  if (reopen) {
+    check(fresh.group === 4, 'reopened sheet did not target the fresh group');
+    await textUntil(page, '#sheet-start [role=alert]', 'The reserved tab closed.', 'reserved tab failure shown');
+    check(!await useActive.isVisible(), 'reserved tab failure offered another destination');
+    check(await page.evaluate(() => sessionStorage.getItem('yinz.web.v1.pending-launch')) === JSON.stringify(fresh),
+      'reserved tab failure lost the saved submission');
+  } else {
+    check(!Object.hasOwn(fresh, 'group'), 'active-group launch retained a destination');
+  }
 }
 
 async function manageLateLaunch(open, returnToOrigin) {
@@ -4704,7 +4731,8 @@ async function main() {
   await scenario('Agents peer focus across republication: quick key', (open) => peerFocusAcrossRepublication(open, '.quick-key[data-key="1"]'));
   await scenario('Agents peer Detail routing and draft isolation', scopedPeerDetails);
   await scenario('Agents start, move and close on a phone', manageAgent);
-  await scenario('Agents start, move and close on a phone: deleted launch group', manageClosedLaunchGroup);
+  await scenario('Agents start, move and close on a phone: deleted launch group', (open) => manageClosedLaunchGroup(open, false));
+  await scenario('Agents start, move and close on a phone: reopen after deleted launch group', (open) => manageClosedLaunchGroup(open, true));
   await scenario('Agents start, move and close on a phone: late launch with new sheet', (open) => manageLateLaunch(open, false));
   await scenario('Agents start, move and close on a phone: late launch after Forward', (open) => manageLateLaunch(open, true));
   for (const mode of ['restart', 'dismiss', 'expiry', 'leave', 'candidate']) {

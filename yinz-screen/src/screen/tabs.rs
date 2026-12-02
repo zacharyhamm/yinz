@@ -1476,6 +1476,16 @@ impl Screen {
             self.retain_closed_agent(pane, std::time::Instant::now());
         }
         let mut tab_to_close = self.core.tabs.remove(&tab_id).with_context(err_context)?;
+        // Revoke tab-bound reservations before PTY cleanup can record a generic pane closure.
+        // Controller stacks are revalidated against the controller after pane relocation.
+        for (terminal, target) in &self.core.managed_reservations {
+            if target.tab_id == tab_id
+                && target.stack_controller.is_none()
+                && let Some(gate) = self.core.bus.senders.launches.gate(*terminal)
+            {
+                gate.revoke(yinz_types::agent::launch::LaunchReason::DestinationClosed);
+            }
+        }
         self.core.tabs_needing_reflow.remove(&tab_id);
         if self.core.departed_followed_tab_id == Some(tab_id) {
             self.core.departed_followed_tab_id = self.core.tabs.keys().next().copied();

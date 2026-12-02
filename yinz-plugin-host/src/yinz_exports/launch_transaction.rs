@@ -328,7 +328,7 @@ pub(super) fn launch_with_prepare(
         opening_prompt,
         origin,
         title,
-        AgentPlacement::Automatic,
+        LaunchSource::Cli,
         |_| {
             Ok(LaunchPreflight {
                 prepare,
@@ -338,30 +338,32 @@ pub(super) fn launch_with_prepare(
     )
 }
 
+pub(super) enum LaunchSource {
+    Cli,
+    Web,
+}
+
 /// Only a newly recorded intent runs preflight. Its preparation callback can
 /// carry the validated project identity and provider across the wait for pane placement.
 pub(super) fn launch_with_preflight<'a>(
     id: String,
-    mut request: LaunchRequest,
+    request: LaunchRequest,
     client: crate::ClientId,
     senders: &ThreadSenders,
     data: &DataAccess,
     opening_prompt: OpeningPromptPolicy,
     origin: Option<yinz_types::data::OriginatingPlugin>,
     title: Option<String>,
-    default_placement: AgentPlacement,
+    source: LaunchSource,
     preflight: impl FnOnce(
         &yinz_types::agent::AgentSpawnSpec,
     ) -> Result<LaunchPreflight<'a>, AgentSpawnError>,
 ) -> AgentResponse {
-    let legacy_digest = match request.legacy_digest() {
-        Ok(digest) => digest,
-        Err(e) => return unavailable(&id, String::new(), e.to_string()),
+    let digest = match source {
+        LaunchSource::Cli => request.digest(),
+        LaunchSource::Web => request.web_digest(),
     };
-    if request.placement == AgentPlacement::Automatic {
-        request.placement = default_placement;
-    }
-    let digest = match request.digest() {
+    let digest = match digest {
         Ok(digest) => digest,
         Err(e) => return unavailable(&id, String::new(), e.to_string()),
     };
@@ -401,7 +403,7 @@ pub(super) fn launch_with_preflight<'a>(
             },
         };
         if let Some(mut original) = original {
-            if original.request_digest != digest && original.request_digest != legacy_digest {
+            if original.request_digest != digest {
                 original.outcome = LaunchOutcome::Conflict;
                 original.reason = Some(LaunchReason::RequestConflict);
                 return answer(

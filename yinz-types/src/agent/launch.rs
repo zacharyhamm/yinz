@@ -22,13 +22,12 @@ impl LaunchRequest {
     /// Struct fields and environment maps have deterministic serialization order. Never store
     /// the serialized request: environment values can contain credentials.
     pub fn digest(&self) -> Result<String, serde_json::Error> {
-        // Keep new automatic CLI receipts distinct from the legacy group-less web digest.
-        serde_json::to_vec(&("effective-placement-v1", self)).map(hash_request)
+        serde_json::to_vec(self).map(hash_request)
     }
 
-    /// Older receipts hashed the submitted request before resolving automatic placement.
-    pub fn legacy_digest(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_vec(self).map(hash_request)
+    /// Web checkout preparation differs from the CLI even for the same effective placement.
+    pub fn web_digest(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_vec(&("web-launch-v1", self)).map(hash_request)
     }
 }
 
@@ -77,6 +76,7 @@ pub enum LaunchReason {
     ControllerMoved,
     ControllerClosed,
     DestinationClosed,
+    RequestedGroupClosed,
     PlacementRevoked,
     PrepareFailed,
     ExecFailed,
