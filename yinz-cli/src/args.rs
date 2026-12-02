@@ -2079,6 +2079,9 @@ pub enum CliAction {
     },
     /// Close the focused pane.
     ClosePane {
+        /// Close the terminal identified by its full YINZ_PANE_REF.
+        #[clap(long, conflicts_with = "pane_id")]
+        pane_ref: Option<String>,
         /// Target a specific pane by ID (eg. terminal_1, plugin_2, or 3)
         #[clap(short, long, value_parser)]
         pane_id: Option<String>,

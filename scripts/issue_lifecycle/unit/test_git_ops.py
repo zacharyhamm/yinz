@@ -315,13 +315,20 @@ raise SystemExit(result.returncode)
                     self.assertEqual(self.run_request({**request, "action": "closeout-receipt"})["status"], "merged")
 
     def test_closeout_busy_preserves_partial_receipt_and_reserved_operation(self):
-        worktree, request, _ = self.closeout_fixture()
+        worktree, request, merged = self.closeout_fixture()
         self.closeout_fault("before-branch")
         partial = self.run_request(request, success=False)["closeout"]
         self.assertEqual((partial["worktree"], partial["branch"]), ("removed", "deleting"))
         self.assertFalse(worktree.exists())
         busy = self.assert_closeout_busy(request, "worktree-ownership", "Git cleanup", "worktree ownership")
         self.assertEqual(busy["closeout"], partial)
+        # A precondition can also fail on resume, after the worktree was removed.
+        self.git(self.repo, "reset", "--hard", merged["baseCommit"])
+        retry = self.run_request(request, success=False)
+        self.assertIn("no longer contained", retry["error"])
+        self.assertNotEqual(retry.get("code"), "closeout_not_started")
+        self.assertEqual(retry["closeout"], partial)
+        self.git(self.repo, "merge", "--ff-only", merged["mergedCommit"])
         owners = json.loads((self.repo / ".git/yinz-lifecycle/worktree-owners.json").read_text())["owners"]
         self.assertEqual(owners, [{**request["target"]["owner"], "cleanupId": request["cleanupId"]}])
         # Resuming the original identity succeeds with the directory absent;
@@ -406,7 +413,12 @@ raise SystemExit(result.returncode)
         request = self.request(worktree)
         request.update(action="closeout-cleanup", cleanupId=str(uuid.uuid4()), implementation={
             "worktree": str(worktree), "branch": "manual", "head": request["expectedHead"]})
-        self.assertIn("not merged", self.run_request(request, success=False)["error"])
+        rejection = self.run_request(request, success=False)
+        self.assertIn("not merged", rejection["error"])
+        self.assertEqual((rejection["code"], rejection["cleanupId"]), ("closeout_not_started", request["cleanupId"]))
+        prepared = self.run_request({"action": "prepare", "repoPath": str(self.repo), "issueKey": request["issueKey"],
+                                     "worktree": str(worktree), "branch": "manual"})
+        self.assertEqual(prepared["head"], request["expectedHead"])
         self.git(self.repo, "merge", "--ff-only", "manual")
         self.assertEqual(self.run_request(request)["worktree"], "removed")
 

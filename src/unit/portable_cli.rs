@@ -423,6 +423,51 @@ impl Drop for Session {
 }
 
 #[test]
+fn close_pane_by_ref_targets_only_the_named_supervisor() {
+    let session = Session::start(
+        |dir| {
+            let config = dir.join("config.kdl");
+            std::fs::write(
+                &config,
+                std::fs::read_to_string(&config)
+                    .unwrap()
+                    .replace("detachable_panes false", "detachable_panes true"),
+            )
+            .unwrap();
+        },
+        false,
+    );
+    let before = success(
+        command(session.0.path())
+            .args(["pty-host", "list", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let panes = before.as_array().unwrap();
+    assert_eq!(panes.len(), 2, "{before}");
+    let target = panes[0]["host_id"].as_str().unwrap();
+    let caller = panes[1]["host_id"].as_str().unwrap();
+    let args = ["action", "close-pane", "--pane-ref", target];
+    let closed = command(session.0.path())
+        .env("YINZ_PANE_REF", caller)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(closed.status.success(), "{closed:?}");
+    // Sending the same ref directly to the server after closure must fail,
+    // even with another pane in the session available for focus.
+    failure(session.run(&args, None), target);
+    let context = success(
+        command(session.0.path())
+            .env("YINZ_PANE_REF", caller)
+            .args(["action", "context"])
+            .output()
+            .unwrap(),
+    );
+    assert!(context["pane"].is_object(), "{context}");
+}
+
+#[test]
 fn repl_connects_automatically_and_preserves_input_and_output_behavior() {
     let session = Session::with_setup(|dir| {
         let config = dir.join("config.kdl");

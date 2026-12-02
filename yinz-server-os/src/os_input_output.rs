@@ -1521,6 +1521,12 @@ impl TerminalProcesses for ServerOsInputOutput {
 }
 
 impl TerminalSupervision for ServerOsInputOutput {
+    fn terminal_for_pane_ref(
+        &self,
+        reference: &yinz_types::internal_ids::SupervisorId,
+    ) -> Result<Option<TerminalId>> {
+        self.pty_backend.terminal_for_pane_ref(reference)
+    }
     fn set_session_state(&mut self, state: yinz_runtime::envs::SessionState) {
         self.pty_backend.set_session_state(state);
     }

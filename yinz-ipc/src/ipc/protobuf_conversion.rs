@@ -3166,6 +3166,7 @@ impl TryFrom<yinz_types::input::actions::Action>
                     },
                 )
             },
+            yinz_types::input::actions::Action::ClosePaneByRef { pane_ref } => ActionType::ClosePaneByRef(pane_ref.into_string()),
             yinz_types::input::actions::Action::CloseFocusByPaneId { pane_id } => {
                 ActionType::CloseFocusByPaneId(CloseFocusByPaneIdAction {
                     pane_id: Some(pane_id.into()),
@@ -4365,6 +4366,11 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
                         .try_into()?,
                 },
             ),
+            ActionType::ClosePaneByRef(reference) => {
+                Ok(yinz_types::input::actions::Action::ClosePaneByRef {
+                    pane_ref: reference.into(),
+                })
+            },
             ActionType::CloseFocusByPaneId(a) => {
                 Ok(yinz_types::input::actions::Action::CloseFocusByPaneId {
                     pane_id: a

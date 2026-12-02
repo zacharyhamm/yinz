@@ -1157,6 +1157,7 @@ fn spell(value: &Action) -> Result<KdlNode, NotWritable> {
         | Action::ToggleFocusFullscreenByPaneId { .. }
         | Action::ToggleFocusNoUiFullscreenByPaneId { .. }
         | Action::TogglePaneEmbedOrFloatingByPaneId { .. }
+        | Action::ClosePaneByRef { .. }
         | Action::CloseFocusByPaneId { .. }
         | Action::RenamePaneByPaneId { .. }
         | Action::UndoRenamePaneByPaneId { .. }

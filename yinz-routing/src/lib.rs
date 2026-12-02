@@ -2131,6 +2131,14 @@ pub fn route_action(
                 ))
                 .with_context(err_context)?;
         },
+        Action::ClosePaneByRef { pane_ref } => {
+            senders
+                .send_to_screen(ScreenInstruction::ClosePaneByRef(
+                    pane_ref,
+                    Some(NotificationEnd::new(completion_tx)),
+                ))
+                .with_context(err_context)?;
+        },
         Action::CloseFocusByPaneId { pane_id } => {
             senders
                 .send_to_screen(ScreenInstruction::CloseFocusWithPaneId(

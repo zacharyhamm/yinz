@@ -187,6 +187,13 @@ pub trait TerminalProcesses: Send + Sync {
 
 /// Supervised terminal lifecycle, callbacks, and ownership transfers.
 pub trait TerminalSupervision: Send + Sync {
+    /// The terminal this server currently owns for an exact local pane reference.
+    fn terminal_for_pane_ref(
+        &self,
+        _reference: &yinz_types::internal_ids::SupervisorId,
+    ) -> Result<Option<TerminalId>> {
+        Ok(None)
+    }
     /// Register the callback told whenever a pane's root process stops or
     /// resumes.
     ///

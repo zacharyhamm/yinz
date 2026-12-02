@@ -384,6 +384,7 @@ pub enum ScreenContext {
     ToggleFullscreenWithPaneId,
     ToggleNoUiFullscreenWithPaneId,
     TogglePaneEmbedOrFloatingWithPaneId,
+    ClosePaneByRef,
     CloseFocusWithPaneId,
     RenamePaneWithPaneId,
     UndoRenamePaneWithPaneId,

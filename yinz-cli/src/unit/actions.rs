@@ -2245,7 +2245,10 @@ mod props {
             18 => CliAction::ToggleFullscreen { pane_id },
             19 => CliAction::ToggleNoUiFullscreen { pane_id },
             20 => CliAction::TogglePaneEmbedOrFloating { pane_id },
-            21 => CliAction::ClosePane { pane_id },
+            21 => CliAction::ClosePane {
+                pane_id,
+                pane_ref: None,
+            },
             22 => CliAction::RenamePane {
                 name: "new-name".to_owned(),
                 pane_id,

@@ -971,6 +971,35 @@ pub(super) fn edit_scrollback_with_pane_id(
     Ok(())
 }
 
+pub(super) fn close_pane_by_ref(
+    screen: &mut Screen,
+    reference: yinz_types::internal_ids::SupervisorId,
+    mut completion_tx: Option<NotificationEnd>,
+) -> Result<()> {
+    let target = screen
+        .core
+        .bus
+        .os_input
+        .as_ref()
+        .context("missing server OS API")
+        .and_then(|os| os.terminal_for_pane_ref(&reference))
+        .and_then(|id| {
+            id.map(PaneId::Terminal)
+                .filter(|id| screen.tab_containing_pane(*id).is_some())
+                .with_context(|| format!("Session does not own pane {reference}"))
+        });
+    match target {
+        Ok(pane) => close_focus_with_pane_id(screen, pane, completion_tx),
+        Err(error) => {
+            if let Some(completion) = completion_tx.as_mut() {
+                completion.set_exit_status(1);
+                completion.set_error_message(format!("{error:#}"));
+            }
+            Ok(())
+        },
+    }
+}
+
 pub(super) fn close_focus_with_pane_id(
     screen: &mut Screen,
     pane_id: PaneId,

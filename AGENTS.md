@@ -194,6 +194,9 @@ first attempt.
 
 ## Conventions
 
+- Use the full Yinz pane ref (`YINZ_PANE_REF`) wherever a command or workflow
+  needs to identify a terminal pane. Carry that ref through retries and resolve
+  it in the owning server when acting on the pane.
 - Return `Result` instead of unwrapping. Import
   `yinz_runtime::errors::prelude::*` (or `yinz_errors::prelude::*` in crates
   that must not depend on `yinz-runtime`), add `.context(...)` to every `Result`,

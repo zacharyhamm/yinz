@@ -1230,6 +1230,9 @@ pub fn action_of_kind(tc: &hegel::TestCase, kind: ActionKind) -> Action {
                 pane_id: pane_id(tc),
             }
         },
+        ActionKind::ClosePaneByRef => Action::ClosePaneByRef {
+            pane_ref: strings(tc).into(),
+        },
         ActionKind::CloseFocusByPaneId => Action::CloseFocusByPaneId {
             pane_id: pane_id(tc),
         },

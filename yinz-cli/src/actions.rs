@@ -492,7 +492,16 @@ pub fn actions_from_cli(
         CliAction::AreFloatingPanesVisible { tab_id } => {
             Ok(vec![Action::AreFloatingPanesVisible { tab_id }])
         },
-        CliAction::ClosePane { pane_id } => match pane_id {
+        CliAction::ClosePane {
+            pane_ref: Some(reference),
+            ..
+        } => Ok(vec![Action::ClosePaneByRef {
+            pane_ref: reference.into(),
+        }]),
+        CliAction::ClosePane {
+            pane_id,
+            pane_ref: None,
+        } => match pane_id {
             Some(pane_id_str) => {
                 let pane_id = parse_pane_id(&pane_id_str)?;
                 Ok(vec![Action::CloseFocusByPaneId { pane_id }])

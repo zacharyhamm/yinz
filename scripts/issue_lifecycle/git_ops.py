@@ -40,6 +40,14 @@ class Cancelled(LifecycleError):
     """The caller cancelled the active operation."""
 
 
+class CloseoutRejected(LifecycleError):
+    """A fresh cleanup failed validation before reserving or removing anything."""
+
+    def __init__(self, cleanup_id, message):
+        super().__init__(message)
+        self.cleanup_id = cleanup_id
+
+
 class LockBusy(LifecycleError):
     """Optional closeout defers instead of queuing behind another Git operation."""
 
@@ -1541,6 +1549,21 @@ def closeout_preview(request):
         return closeout_target(request, repo, common, directory, receipt)
 
 
+def closeout_cleanup_source(request, repo, directory):
+    if "implementation" not in request:
+        return closeout_merge(request, repo, directory)
+    implementation = request["implementation"]
+    head = text_field(implementation, "head")
+    if not re.fullmatch(r"[0-9a-f]{40,64}", head) or git(
+            repo, "merge-base", "--is-ancestor", head, "refs/heads/main", check=False)[0]:
+        raise LifecycleError(f"Issue commit {head} is not merged into local main")
+    branch = text_field(implementation, "branch")
+    branch_name(repo, branch)
+    return {"issueKey": text_field(request, "issueKey"),
+            "worktree": text_field(implementation, "worktree"),
+            "branch": branch}
+
+
 def closeout_cleanup(request):
     busy_stage = optional_lock_stage(request)
     repo, common = canonical_repo(text_field(request, "repoPath"))
@@ -1548,34 +1571,30 @@ def closeout_cleanup(request):
     if str(uuid.UUID(cleanup_id)) != cleanup_id:
         raise LifecycleError("cleanupId must be a canonical UUID")
     with merge_lock(common, 60, name="worktree-ownership", label="worktree ownership", busy_stage=busy_stage) as directory:
-        if "implementation" in request:
-            implementation = request["implementation"]
-            head = text_field(implementation, "head")
-            if not re.fullmatch(r"[0-9a-f]{40,64}", head) or git(
-                    repo, "merge-base", "--is-ancestor", head, "refs/heads/main", check=False)[0]:
-                raise LifecycleError(f"Issue commit {head} is not merged into local main")
-            branch = text_field(implementation, "branch")
-            branch_name(repo, branch)
-            merge = {"issueKey": text_field(request, "issueKey"),
-                     "worktree": text_field(implementation, "worktree"),
-                     "branch": branch}
-        else:
-            merge = closeout_merge(request, repo, directory)
-        receipts = directory / "closeouts"
-        receipts.mkdir(exist_ok=True)
-        path = receipts / f"{cleanup_id}.json"
+        path = directory / "closeouts" / f"{cleanup_id}.json"
         target = request.get("target")
         binding = {key: request.get(key) for key in ("issueKey", "issueDigest", "attemptId", "cleanupId")}
-        if path.exists():
-            saved = json.loads(path.read_text())
+        try:
+            contents = path.read_text()
+        except FileNotFoundError:
+            # Only a fresh authorization can establish that no earlier removal started.
+            try:
+                merge = closeout_cleanup_source(request, repo, directory)
+                current = closeout_target(request, repo, common, directory, merge)
+                if target is not None and current != target:
+                    raise LifecycleError("Closeout offer is stale; worktree identity changed")
+            except Cancelled:
+                raise
+            except LifecycleError as error:
+                raise CloseoutRejected(cleanup_id, str(error)) from error
+            saved = {**binding, "target": current, "worktree": "pending", "branch": "pending"}
+            path.parent.mkdir(exist_ok=True)
+            save_receipt(path, saved)
+        else:
+            merge = closeout_cleanup_source(request, repo, directory)
+            saved = json.loads(contents)
             if any(saved.get(key) != value for key, value in binding.items()) or (target is not None and saved["target"] != target):
                 raise LifecycleError("Closeout receipt belongs to another authorization or target")
-        else:
-            current = closeout_target(request, repo, common, directory, merge)
-            if target is not None and current != target:
-                raise LifecycleError("Closeout offer is stale; worktree identity changed")
-            saved = {**binding, "target": current, "worktree": "pending", "branch": "pending"}
-            save_receipt(path, saved)
         target = saved["target"]
         if target["worktree"] != merge["worktree"] or target["branch"] != merge["branch"]:
             raise LifecycleError("Closeout targets differ from the merged receipt")
@@ -1676,7 +1695,9 @@ def main():
         result = {"error": str(error)}
         if isinstance(error, LockBusy):
             result.update(code="lock_busy", stage=error.stage, lock=error.label)
-        if isinstance(request, dict) and request.get("action") == "closeout-cleanup":
+        if isinstance(error, CloseoutRejected):
+            result.update(code="closeout_not_started", cleanupId=error.cleanup_id)
+        elif isinstance(request, dict) and request.get("action") == "closeout-cleanup":
             try:
                 progress = closeout_failure_receipt(request)
                 if progress is not None:

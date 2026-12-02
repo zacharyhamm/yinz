@@ -2053,6 +2053,9 @@ pub(super) fn dispatch(
         ScreenInstruction::TogglePaneEmbedOrFloatingWithPaneId(pane_id, completion_tx) => {
             panes::toggle_pane_embed_or_floating_with_pane_id(screen, pane_id, completion_tx)?
         },
+        ScreenInstruction::ClosePaneByRef(reference, completion_tx) => {
+            input::close_pane_by_ref(screen, reference, completion_tx)?
+        },
         ScreenInstruction::CloseFocusWithPaneId(pane_id, completion_tx) => {
             input::close_focus_with_pane_id(screen, pane_id, completion_tx)?
         },

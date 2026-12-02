@@ -799,6 +799,9 @@ pub enum Action {
     TogglePaneEmbedOrFloatingByPaneId {
         pane_id: PaneId,
     },
+    ClosePaneByRef {
+        pane_ref: crate::internal_ids::SupervisorId,
+    },
     CloseFocusByPaneId {
         pane_id: PaneId,
     },

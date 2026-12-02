@@ -439,6 +439,24 @@ pub(crate) fn send_action_to_session(
     requested_session_name: Option<String>,
     config: Option<Config>,
 ) {
+    // A pane ref follows its supervisor across sessions. Send the ref itself so
+    // the owning server checks it again when processing the close.
+    if let yinz_cli::args::CliAction::ClosePane {
+        pane_ref: Some(reference),
+        ..
+    } = &cli_action
+        && requested_session_name.is_none()
+        && crate::remote_commands::selected().is_none()
+    {
+        let (session, _) =
+            yinz_process::pane_context::resolve_pane_ref(reference, paths.socket_dir())
+                .unwrap_or_else(|error| {
+                    eprintln!("{error:#}");
+                    crate::remote_commands::exit(1);
+                });
+        wait_for_command_session(paths, &session);
+        return attach_with_cli_client(paths, cli_action, &session, config, None);
+    }
     let named_store_action = matches!(
         cli_action,
         yinz_cli::args::CliAction::Projects(_)

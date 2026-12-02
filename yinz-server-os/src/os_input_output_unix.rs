@@ -1282,6 +1282,20 @@ impl UnixPtyBackend {
         Ok(())
     }
 
+    pub fn terminal_for_pane_ref(
+        &self,
+        reference: &yinz_types::internal_ids::SupervisorId,
+    ) -> Result<Option<TerminalId>> {
+        let hosts = self
+            .terminal_id_to_host
+            .lock()
+            .to_anyhow()
+            .context("lock local pane supervisors")?;
+        Ok(hosts
+            .iter()
+            .find_map(|(id, host)| (&host.host_id == reference).then_some(*id)))
+    }
+
     pub fn terminal_migration_address(&self, terminal_id: TerminalId) -> Result<ReleasedPane> {
         self.check_terminal_can_be_warped(terminal_id)
             .context("preflight migration address")?;

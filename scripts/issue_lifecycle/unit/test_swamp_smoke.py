@@ -93,11 +93,7 @@ print(">> ci phase test: passed")
             self.stub(program, 'import sys\nraise SystemExit("A coding CLI must be launched through Yinz, never headlessly, in this smoke test")\n')
         self.stub("yinz", '''import json, os, pathlib, subprocess, sys
 args = sys.argv[1:]
-if args == ["action", "context"]:
-    assert os.environ["YINZ_PANE_REF"] == "abcdef012345"
-    print(json.dumps({"session":"smoke", "pane":{"pane_id":42}}))
-    sys.exit(0)
-if args == ["--session", "smoke", "action", "close-pane", "--pane-id", "terminal_42"]:
+if args == ["action", "close-pane", "--pane-ref", "abcdef012345"]:
     with pathlib.Path(os.environ["YINZ_SMOKE_CLOSEOUT_EVENTS"]).open("a") as log:
         log.write(json.dumps({"effect":"pane"}) + "\\n")
     sys.exit(0)

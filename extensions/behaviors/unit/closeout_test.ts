@@ -1,6 +1,6 @@
 import { closeout } from "../_lib/issue_closeout.ts";
 import { type LifecycleState, StateSchema } from "../_lib/lifecycle.ts";
-import { type Context } from "../_lib/runtime.ts";
+import { type Context, GitOperationError } from "../_lib/runtime.ts";
 
 function assert(value: unknown, message = "Assertion failed"): asserts value {
   if (!value) throw new Error(message);
@@ -149,6 +149,40 @@ Deno.test("missing pane reference leaves only pane closure pending", async () =>
   await closeout(h.context, { paneRef: "new-request" }, false, h.deps);
   equal(h.events.filter((e) => e === "git").length, 1);
   assert(h.events.includes("new-request"));
+});
+
+Deno.test("partial and unconfirmed Git failures keep cleanup authorized for resume", async () => {
+  for (const partial of [false, true]) {
+    const h = fixture();
+    await rejects(
+      () =>
+        closeout(h.context, { paneRef: "requesting-pane" }, false, {
+          ...h.deps,
+          git: async (context, args) => {
+            const result = await h.deps.git(context, args);
+            throw new GitOperationError(
+              "removal interrupted",
+              partial
+                ? {
+                  closeout: {
+                    ...result,
+                    worktree: "removing",
+                    branch: "pending",
+                  },
+                }
+                : {},
+            );
+          },
+        }),
+      "removal interrupted",
+    );
+    const cleanup = h.state().closeout!;
+    assert(cleanup.authorizedRequest);
+    equal(cleanup.gitResult?.worktree, partial ? "removing" : undefined);
+    assert(!h.events.includes("requesting-pane"));
+    await closeout(h.context, {}, true, h.deps);
+    equal(h.state().closeout?.pane, "closed");
+  }
 });
 
 Deno.test("legacy Git progress survives a new requesting pane", async () => {

@@ -1149,6 +1149,10 @@ pub enum ScreenInstruction {
     ToggleFullscreenWithPaneId(PaneId, Option<NotificationEnd>),
     ToggleNoUiFullscreenWithPaneId(PaneId, Option<NotificationEnd>),
     TogglePaneEmbedOrFloatingWithPaneId(PaneId, Option<NotificationEnd>),
+    ClosePaneByRef(
+        yinz_types::internal_ids::SupervisorId,
+        Option<NotificationEnd>,
+    ),
     CloseFocusWithPaneId(PaneId, Option<NotificationEnd>),
     RenamePaneWithPaneId(PaneId, Vec<u8>, Option<NotificationEnd>),
     UndoRenamePaneWithPaneId(PaneId, Option<NotificationEnd>),

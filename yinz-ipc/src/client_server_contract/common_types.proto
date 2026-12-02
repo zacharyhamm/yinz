@@ -353,6 +353,7 @@ message Action {
     bool list_tab_groups = 187;
     bool current_tab_group_info = 188;
     ReturnFromNotificationAction return_from_notification = 190;
+    string close_pane_by_ref = 191;
   }
 }
 

@@ -30,6 +30,7 @@ import {
   HandoffSchema,
 } from "../_lib/issue_driver.ts";
 import { nextStep } from "../_lib/handoff_next.ts";
+import { closeout } from "../_lib/issue_closeout.ts";
 import { resolveDecisionArgs } from "../_lib/decisions.ts";
 import { RECOVERY_DEADLINE_MS } from "../_lib/worker_recovery.ts";
 import {
@@ -5125,6 +5126,41 @@ function closedOutApproval(): LifecycleState {
   };
   return state;
 }
+
+Deno.test("a rejected closeout permits implementation and workers in the original worktree", async () => {
+  const state = implementing();
+  state.implementation!.head = head;
+  const h = harness(state);
+  const deps = {
+    git: (_context: unknown, args: Record<string, unknown>) => {
+      throw new GitOperationError("not merged into local main", {
+        code: "closeout_not_started",
+        cleanupId: args.cleanupId,
+      });
+    },
+    closePane: () => {
+      throw new Error("Unexpected pane close");
+    },
+  };
+  await rejects(
+    () => closeout(h.context, { paneRef: "request" }, false, deps),
+    "not merged into local main",
+  );
+  const rejected = await loadState(h.context);
+  equal(rejected.closeout?.decision, "invalidated");
+  equal((await closeout(h.context, {}, true, deps)).dataHandles, []);
+  const { branch, worktree } = state.implementation!;
+  equal(
+    transition(rejected, "implement", { branch, worktree }).phase,
+    "implementing",
+  );
+  h.controls.evidenceForRole = driverEvidence;
+  await h.methods.run_agent.execute(
+    { ...options, role: "review_code" },
+    h.context,
+  );
+  equal(taskView(h.resources).config.cwd, worktree);
+});
 
 Deno.test("driver keeps prepare_worktree when closeout may have removed the recorded worktree", async () => {
   const h = harness(closedOutApproval());

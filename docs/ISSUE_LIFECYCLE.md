@@ -1103,8 +1103,9 @@ The command verifies the recorded issue commit and current issue branch tip are
 in local `main`. Staged changes, unstaged edits, and non-ignored untracked files
 keep the worktree and pane open. Once merged and clean, Git removes the issue
 worktree (including ignored build outputs) and deletes its local branch. The
-launcher captures `YINZ_PANE_REF` and cleanup uses that reference to close the
-requesting pane last, even if another pane started the issue or has focus.
+launcher captures `YINZ_PANE_REF` and passes it to `yinz action close-pane
+--pane-ref <ref>` after Git cleanup. The server checks that it still owns the
+referenced pane, even if another pane started the issue or has focus.
 
 Git progress and the pane reference are saved for `resume-closeout`. If the
 request lacked a pane reference, run `closeout` from the intended pane to finish.

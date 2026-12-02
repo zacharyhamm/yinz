@@ -25,32 +25,10 @@ export function closeoutPresentation(state: LifecycleState) {
 }
 
 async function closePane(ref: string, signal: AbortSignal | undefined) {
-  const env = { YINZ_PANE_REF: ref };
-  const context = await yinzCommand(
-    ["action", "context"],
-    undefined,
-    signal,
-    env,
-  );
-  if (context.code) {
-    throw new Error(context.stderr || "Cannot resolve requesting pane");
-  }
-  const caller = z.object({
-    session: z.string().min(1),
-    pane: z.object({ pane_id: z.number().int().nonnegative() }),
-  }).parse(JSON.parse(context.stdout));
   const result = await yinzCommand(
-    [
-      "--session",
-      caller.session,
-      "action",
-      "close-pane",
-      "--pane-id",
-      `terminal_${caller.pane.pane_id}`,
-    ],
+    ["action", "close-pane", "--pane-ref", ref],
     undefined,
     signal,
-    env,
   );
   if (result.code) {
     throw new Error(result.stderr || "Cannot close requesting pane");
@@ -161,6 +139,15 @@ export async function closeout(
         .safeParse(error.result);
       if (progress.success && progress.data.closeout.cleanupId === cleanup.id) {
         cleanup.gitResult = progress.data.closeout;
+      } else if (
+        cleanup.git === "pending" && !cleanup.gitResult &&
+        z.object({
+          code: z.literal("closeout_not_started"),
+          cleanupId: z.literal(cleanup.id),
+        }).safeParse(error.result).success
+      ) {
+        delete cleanup.authorizedRequest;
+        cleanup.decision = "invalidated";
       }
     }
     const stage = cleanup.git === "complete" ? "pane" : "git";
