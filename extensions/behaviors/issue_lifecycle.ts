@@ -596,7 +596,7 @@ export const behavior = {
             }
             return await reconcileOrIntegrate(context, state, attempt);
           } catch (error) {
-            await reportAgendaStatus(context, "waiting");
+            await reportAgendaStatus(context, "waiting", "merge-failure");
             throw error;
           }
         }),

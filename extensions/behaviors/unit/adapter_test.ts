@@ -758,7 +758,9 @@ Deno.test("Agenda projection stops a stalled subprocess on deadline or cancellat
       await Deno.writeTextFile(
         agenda,
         `#!/usr/bin/env python3
-import os, pathlib, signal, time
+import os, pathlib, signal, sys, time
+if sys.argv[1:] == ["--warmup"]:
+    sys.exit(0)
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 pid_file = pathlib.Path(${JSON.stringify(pidFile)})
 temp = pid_file.with_suffix(".tmp")
@@ -775,6 +777,10 @@ pid_file.write_text("exited naturally")
 `,
       );
       await Deno.chmod(agenda, 0o755);
+      assert(
+        (await new Deno.Command(agenda, { args: ["--warmup"] }).output())
+          .success,
+      );
       const fixture = fakeContext(repo, createState(issue));
       const logs: string[] = [];
       fixture.context.logger.info = (_message, values) =>
@@ -1202,6 +1208,47 @@ Deno.test("start with newWorktree records the created canonical worktree; repeat
   }
 });
 
+Deno.test("direct worker leaves the Agenda item pending without a matching lifecycle", async () => {
+  const repo = await tempRepo();
+  const previousPath = Deno.env.get("PATH");
+  try {
+    const bin = await stubAgenda(repo);
+    Deno.env.set("PATH", `${bin}:${previousPath ?? ""}`);
+    const fixture = fakeContext(repo);
+    await rejects(
+      () => behavior.methods.start.execute({}, fixture.context),
+      "Supply exactly one",
+    );
+    const run = () =>
+      behavior.methods.run_agent.execute({
+        role: "triage",
+        session: "development",
+        control: { session: "development", paneId: "terminal_1" },
+        kind: "claude",
+        startupTimeoutSeconds: 120,
+        timeoutSeconds: 600,
+      }, {
+        ...fixture.context,
+        runModel() {
+          throw new Error("unexpected worker launch");
+        },
+        dataRepository: { getContent: () => Promise.resolve(null) },
+      });
+    const status = async () =>
+      JSON.parse(await Deno.readTextFile(join(bin, "item.json"))).item.status;
+    await rejects(run, "expected object");
+    equal(await status(), "pending");
+    fixture.resources.set("state", createState({ ...issue, itemId: 86 }));
+    await rejects(run, "does not match");
+    equal(await status(), "pending");
+    assert(!fixture.resources.has("agent-task"));
+  } finally {
+    if (previousPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", previousPath);
+    await Deno.remove(repo, { recursive: true });
+  }
+});
+
 Deno.test("direct worker preparation marks a newly blocked claimed issue waiting", async () => {
   const repo = await tempRepo();
   const previousPath = Deno.env.get("PATH");
@@ -1235,6 +1282,16 @@ Deno.test("direct worker preparation marks a newly blocked claimed issue waiting
       }), "blocked by unfinished prerequisites");
     equal(JSON.parse(await Deno.readTextFile(store)).item.status, "waiting");
     assert(!fixture.resources.has("agent-task"));
+    await behavior.methods.start.execute({}, fixture.context);
+    equal(JSON.parse(await Deno.readTextFile(store)).item.status, "waiting");
+    const unblocked = JSON.parse(await Deno.readTextFile(store));
+    unblocked.item.blocked = false;
+    await Deno.writeTextFile(store, JSON.stringify(unblocked));
+    await behavior.methods.start.execute({}, fixture.context);
+    equal(
+      JSON.parse(await Deno.readTextFile(store)).item.status,
+      "in-progress",
+    );
   } finally {
     if (previousPath === undefined) Deno.env.delete("PATH");
     else Deno.env.set("PATH", previousPath);
@@ -1811,8 +1868,13 @@ Deno.test("plan finding deferral records through the behavior but never override
   }
 });
 
-Deno.test("a failed merge gate is recorded with its log, survives repair and appears in the next receipt", async () => {
-  const repo = await tempRepo();
+Deno.test("a failed merge gate is recorded with its log, survives repair and appears in the next receipt", () =>
+  exerciseMergeGate(false));
+Deno.test("cancelling a running merge gate returns the Agenda issue to waiting", () =>
+  exerciseMergeGate(true));
+
+async function exerciseMergeGate(cancelDuringCi: boolean) {
+  const repo = await Deno.realPath(await tempRepo());
   const saved = Object.fromEntries(
     ["PATH", "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"].map(
       (name) => [name, Deno.env.get(name)],
@@ -1862,6 +1924,9 @@ assert sys.argv[1:] == ["x", "ci", "check"]
 counter = pathlib.Path(${JSON.stringify(counter)})
 calls = int(counter.read_text()) if counter.exists() else 0
 counter.write_text(str(calls + 1))
+if ${cancelDuringCi ? "True" : "False"}:
+    import time
+    time.sleep(15)
 print(">> ci phase lint: passed")
 if calls == 0:
     print("        FAIL [   0.019s] (1/4) demo tests::flaky")
@@ -1920,6 +1985,32 @@ print("\\n>> All checks passed")
     };
     await commit(worktree, "First attempt");
     await authorize();
+    if (cancelDuringCi) {
+      using watcher = Deno.watchFs(join(repo, "cargo-home"));
+      const cancelled = rejects(
+        () =>
+          behavior.methods.integrate.execute(
+            { skipCiRequest: "" },
+            fixture.context,
+          ),
+        "cancelled",
+      );
+      const cancelOnCi = async () => {
+        for await (const event of watcher) {
+          if (event.paths.includes(counter)) {
+            fixture.controller.abort(new Error("operator cancelled"));
+            return;
+          }
+        }
+      };
+      await Promise.race([cancelOnCi(), cancelled]);
+      await cancelled;
+      equal(
+        JSON.parse(await Deno.readTextFile(join(bin, "item.json"))).item.status,
+        "waiting",
+      );
+      return;
+    }
     await rejects(
       () =>
         behavior.methods.integrate.execute(
@@ -1995,7 +2086,7 @@ print("\\n>> All checks passed")
     }
     await Deno.remove(repo, { recursive: true });
   }
-});
+}
 
 Deno.test("long Agenda workspace names produce stable bounded behavior names", async () => {
   const workspace = "a".repeat(64);

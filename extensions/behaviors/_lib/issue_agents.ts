@@ -1871,6 +1871,7 @@ async function directWorker<T>(
   dependencies: IssueAgentDependencies,
   work: () => Promise<T>,
 ): Promise<T> {
+  await loadState(context);
   try {
     return await work();
   } catch (error) {
@@ -1895,7 +1896,6 @@ function runDirectTask(
 export async function resumeTask(
   context: IssueAgentContext,
   dependencies: IssueAgentDependencies,
-  run = runTask,
 ) {
   const task = AgentTaskSchema.parse(await context.readResource("agent-task"));
   if (task.discard) return finishDiscard(context, task);
@@ -1904,7 +1904,18 @@ export async function resumeTask(
   ) {
     return applyResult(context, task, dependencies);
   }
-  return run(context, task, dependencies, true);
+  return runTask(context, task, dependencies, true);
+}
+
+function resumeDirectTask(
+  context: IssueAgentContext,
+  dependencies: IssueAgentDependencies,
+) {
+  return directWorker(
+    context,
+    dependencies,
+    () => resumeTask(context, dependencies),
+  );
 }
 
 /**
@@ -1924,7 +1935,7 @@ export async function resumeRollback(
       await context.readResource("agent-task"),
     );
     if (task.id === recovery.replacement.id) {
-      return resumeTask(context, dependencies, runDirectTask);
+      return resumeDirectTask(context, dependencies);
     }
   }
   return result;
@@ -2123,7 +2134,7 @@ export function createAgentMethods(
               args,
             );
           }
-          return resumeTask(context, dependencies, runDirectTask);
+          return resumeDirectTask(context, dependencies);
         }),
     },
     run_agent: {
@@ -2154,7 +2165,7 @@ export function createAgentMethods(
       execute: (_args: Record<string, never>, context: IssueAgentContext) =>
         dependencies.withIssue(context, async () => {
           await assertNoPendingRecovery(context);
-          return resumeTask(context, dependencies, runDirectTask);
+          return resumeDirectTask(context, dependencies);
         }),
     },
     discard_agent: {

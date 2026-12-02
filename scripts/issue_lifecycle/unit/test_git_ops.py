@@ -667,18 +667,21 @@ raise SystemExit(subprocess.run([{real_git!r}, *args]).returncode)
         }
         blocked = (0, json.dumps({"item": {**self.item, "blocked": True}}), "")
         details = (0, json.dumps({"items": [self.item]}), "")
-        for first_lookup_stalls in (True, False):
-            replies = [blocked] if first_lookup_stalls else [blocked, details]
-            with self.subTest(first_lookup_stalls=first_lookup_stalls), \
+        generic = "unfinished prerequisites or open child tasks"
+        known = f"prerequisites: #{self.item['id']} {self.item['text']}"
+        timeout = subprocess.TimeoutExpired("agenda", 2)
+        for replies, second_lookup_at, expected, budgets in (
+            ([timeout], 11.5, generic, [2]),
+            ([details, timeout], 11.5, known, [2, 0.5]),
+            ([details], 12, known, [2]),
+        ):
+            with self.subTest(expected=expected, budgets=budgets), \
                     mock.patch.object(git_ops, "agenda_workspace", return_value="default"), \
-                    mock.patch.object(git_ops.time, "monotonic", side_effect=[10, 10, 11.5]), \
-                    mock.patch.object(git_ops, "command", side_effect=[
-                        *replies, subprocess.TimeoutExpired("agenda", 2),
-                    ]) as command:
-                with self.assertRaisesRegex(git_ops.LifecycleError, "unfinished prerequisites or open child tasks"):
+                    mock.patch.object(git_ops.time, "monotonic", side_effect=[10, 10, second_lookup_at]), \
+                    mock.patch.object(git_ops, "command", side_effect=[blocked, *replies]) as command:
+                with self.assertRaisesRegex(git_ops.LifecycleError, expected):
                     git_ops.check_issue(request, self.repo)
-                budgets = [call.kwargs["timeout"] for call in command.call_args_list[1:]]
-                self.assertEqual(budgets, [2] if first_lookup_stalls else [2, 0.5])
+                self.assertEqual([call.kwargs["timeout"] for call in command.call_args_list[1:]], budgets)
 
     def test_recurring_or_malformed_live_agenda_item_is_rejected(self):
         worktree = self.branch("issue-a")

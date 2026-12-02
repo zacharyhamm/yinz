@@ -2721,10 +2721,12 @@ export type AgendaWorkStatus = "in-progress" | "waiting";
 export async function setAgendaWorkStatus(
   workspace: string,
   itemId: number,
-  status: AgendaWorkStatus,
+  requested: AgendaWorkStatus,
   command: AgendaCommand = agendaCommand,
+  { respectBlockers = false } = {},
 ) {
   const item = await agendaRecord(workspace, itemId, command);
+  const status = respectBlockers && item.blocked ? "waiting" : requested;
   if (
     item.kind !== "task" || item.discarded_at !== null || item.completed ||
     item.status === "cancelled" || item.status === status

@@ -1506,10 +1506,12 @@ Deno.test("changed requirements still block unapplied transitions and unchanged-
       equal(h.resources.get("state"), initial);
       const writes = h.writes.length;
       h.controls.agenda = { ...issue, digest: "e".repeat(64) };
+      h.controls.workStatuses.length = 0;
       await rejects(
         () => h.methods.resume_agent.execute({}, h.context),
         "requirements changed",
       );
+      equal(h.controls.workStatuses, ["waiting"]);
       equal(h.writes.length, writes);
       equal(h.calls.length, 1);
       equal(
@@ -5591,10 +5593,16 @@ Deno.test("accepted evidence survives failed cleanup and resume closes without r
   equal(task.status, "completed");
   equal(task.cleanup, "pending");
   const state = structuredClone(h.resources.get("state"));
+  h.controls.workStatuses.length = 0;
+  await rejects(
+    () => h.methods.resume_agent.execute({}, h.context),
+    "cleanup blocked",
+  );
+  equal(h.controls.workStatuses, ["waiting"]);
   h.controls.cleanupError = false;
   await h.methods.resume_agent.execute({}, h.context);
   equal(h.calls.length, 1);
-  equal(h.controls.cleanupCalls, 2);
+  equal(h.controls.cleanupCalls, 3);
   equal(h.resources.get("state"), state);
   equal(AgentTaskSchema.parse(h.resources.get("agent-task")).cleanup, "done");
 });

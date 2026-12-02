@@ -418,14 +418,19 @@ export async function withIssue<T>(
 export async function reportAgendaStatus(
   context: Context,
   status: AgendaWorkStatus,
+  mode: "work" | "reconcile" | "merge-failure" = "work",
 ) {
   try {
-    const signal = AbortSignal.any([context.signal, AbortSignal.timeout(2000)]);
+    const deadline = AbortSignal.timeout(2000);
+    const signal = mode === "merge-failure" && context.signal.aborted
+      ? deadline
+      : AbortSignal.any([context.signal, deadline]);
     await setAgendaWorkStatus(
       context.globalArgs.workspace,
       context.globalArgs.itemId,
       status,
       (args) => agendaCommand(args, signal),
+      { respectBlockers: mode === "reconcile" },
     );
   } catch (error) {
     context.logger.info(
@@ -482,7 +487,7 @@ export async function reconcileAgendaStatus(
         (state.phase === "implementing" &&
           state.verification?.status === "failed") ||
         await unresolvedWorkerFailure(context);
-  await report(context, waiting ? "waiting" : "in-progress");
+  await report(context, waiting ? "waiting" : "in-progress", "reconcile");
 }
 
 export async function loadState(context: Context): Promise<LifecycleState> {

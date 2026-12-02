@@ -827,14 +827,14 @@ def agenda_blocker_message(repo, workspace, item_id):
     for relation in ("prerequisites", "children"):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return generic
+            break
         try:
             code, output, _ = command(
                 ["agenda", "--workspace", workspace, "--json", "item", "list", "--kind", "task",
                  "--related", f"{relation}:{item_id}"], repo, check=False, timeout=remaining,
             )
         except subprocess.TimeoutExpired:
-            return generic
+            break
         if code:
             continue
         try:
