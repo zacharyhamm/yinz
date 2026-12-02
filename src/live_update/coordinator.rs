@@ -855,8 +855,7 @@ pub(super) fn execute_release(
             client.id
         );
     }
-    store.journal.release = Some(serde_json::to_value(&release).context("record pinned release")?);
-    store.phase(Phase::Prepare)?;
+    store.begin_preparation(&release)?;
     let prepared = (|| {
         let migration = wait_for_update_preparation(store, source)?;
         store.journal.migration = Some(migration);

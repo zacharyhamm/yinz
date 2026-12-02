@@ -290,6 +290,12 @@ impl Store {
     pub fn save(&self) -> Result<()> {
         atomic_json(&self.directory.join("journal.json"), &self.journal)
     }
+    pub(super) fn begin_preparation(&mut self, release: &update::Release) -> Result<()> {
+        self.journal.release =
+            Some(serde_json::to_value(release).context("record pinned release")?);
+        self.phase(Phase::Prepare)
+            .with_context(|| format!("{PREPARATION_FAILED}could not record the Prepare phase"))
+    }
     pub fn phase(&mut self, phase: Phase) -> Result<()> {
         self.journal.phase = phase;
         self.save()?;

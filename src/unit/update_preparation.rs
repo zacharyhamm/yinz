@@ -212,6 +212,45 @@ fn stalled_update_preparation_reports_pending_work_and_runs_failure_cleanup() {
     }
 }
 
+#[test]
+fn restored_update_reports_prepare_phase_write_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("session");
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut store = Store::open(&socket, root.path(), &operation).unwrap();
+    let inventory = source_inventory(root.path().join("yinz"));
+    store.journal.source = Some(inventory.clone());
+    store.save().unwrap();
+
+    // Make only the phase-entry write fail. The coordinator can then persist
+    // the returned diagnostic with its in-memory phase before a recovery retry.
+    let moved = root.path().join("moved-journal");
+    std::fs::rename(&store.directory, &moved).unwrap();
+    let release = update::Release {
+        channel: ReleaseChannel::Stable,
+        tag_name: "2.0.0".into(),
+        assets: vec![],
+        source: None,
+    };
+    let error = store.begin_preparation(&release).unwrap_err();
+    std::fs::rename(moved, &store.directory).unwrap();
+    let cause = format!("{error:#}");
+    assert!(cause.contains("stage update journal"), "{cause}");
+    assert_eq!(store.journal.phase, Phase::Prepare);
+    store.journal.errors.push(cause.clone());
+    store.save().unwrap();
+    drop(store);
+
+    let _server = Server::new(socket.clone(), inventory, false);
+    let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
+    let store = Store::open_active(&socket, root.path()).unwrap();
+    run_store(&paths, store).unwrap();
+    let restored = Store::open_active(&socket, root.path()).unwrap().journal;
+    assert_eq!(restored.phase, Phase::Failed);
+    assert!(restored.source_restored);
+    assert_eq!(restored.failed_update_reason(), Some(cause.as_str()));
+}
+
 /// An installation that another, unfinished update has already prepared, as when a remote
 /// session's update publishes a client host's installation before that host's own session
 /// starts updating.
@@ -419,7 +458,14 @@ fn recovery_commit_reports_installation_failure_in_returned_and_latest_error() {
         },
     );
     let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
-    let error = format!("{:#}", run_store(&paths, store).unwrap_err());
+    let failure = run_store(&paths, store).unwrap_err();
+    let displayed = crate::format_update_error(&failure);
+    assert!(
+        displayed.contains(r"/client/yinz on client\thost"),
+        "{displayed:?}"
+    );
+    assert!(!displayed.contains('\t'), "{displayed:?}");
+    let error = format!("{failure:#}");
     for expected in [
         "replacement session is active",
         "/client/yinz on client\thost",

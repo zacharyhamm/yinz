@@ -36,6 +36,10 @@ fn release_channel(prerelease: bool) -> yinz_types::session_update::ReleaseChann
     }
 }
 
+fn format_update_error(error: &anyhow::Error) -> String {
+    format!("{error:#}").escape_debug().to_string()
+}
+
 fn main() {
     let process_started = std::time::Instant::now();
     if std::env::args().nth(1).as_deref() == Some(yinz_types::session_update::COORDINATOR_ARG) {
@@ -238,11 +242,10 @@ fn main() {
         let result = if *recover {
             match (opts.session.as_deref(), session.as_deref()) {
                 (Some(before), Some(after)) if before != after => Err(anyhow::anyhow!(
-                    "conflicting --session values {before:?} and {after:?}; specify one session to recover"
+                    "conflicting --session values {before} and {after}; specify one session to recover"
                 )),
                 (Some(name), _) | (_, Some(name)) => {
                     live_update::recover_session(paths, name, opts.data_dir.as_deref())
-                        .map_err(|error| anyhow::anyhow!("{}", format!("{error:#}").escape_debug()))
                 },
                 (None, None) => update::recover(paths, opts.data_dir.as_deref()),
             }
@@ -268,7 +271,7 @@ fn main() {
             }
         };
         if let Err(error) = result {
-            eprintln!("Error: {error:#}");
+            eprintln!("Error: {}", format_update_error(&error));
             remote_commands::exit(1);
         }
         return;
