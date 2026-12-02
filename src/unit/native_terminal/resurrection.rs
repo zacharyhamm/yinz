@@ -413,6 +413,7 @@ fn occupied_final_bind_preserves_the_original_recovery_offer() {
         config: NamedConfig {
             main: Some(f.config.clone()),
             layers: Some(f.config_dir.clone()),
+            bootstrap_dir: None,
             required: true,
             candidates: vec![],
         },

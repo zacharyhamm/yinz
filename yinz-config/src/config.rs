@@ -657,15 +657,21 @@ impl Config {
             // An explicit file with no layer directory resolves repositories beside the file.
             layer_dir
         };
-        let main = selected.or(bootstrap_dir
-            .as_deref()
-            .map(absolute)
-            .transpose()?
-            .map(|dir| dir.join(DEFAULT_CONFIG_FILE_NAME)));
+        let bootstrap_dir = if required {
+            None
+        } else {
+            bootstrap_dir.as_deref().map(absolute).transpose()?
+        };
+        let main = selected.or_else(|| {
+            bootstrap_dir
+                .as_ref()
+                .map(|dir| dir.join(DEFAULT_CONFIG_FILE_NAME))
+        });
         let mut choice = yinz_runtime::session_checkpoint::NamedConfig {
             candidates: dirs,
             main,
             layers,
+            bootstrap_dir,
             required,
         };
         let (config, absent) = Self::load_named_config(&choice)?;
@@ -694,7 +700,7 @@ impl Config {
         let mode = ConfigRead::Checked;
         let config = Self::read_selected_layers(
             choice.main.as_deref().filter(|_| present),
-            choice.layer_destination(),
+            choice.opening_dir(),
             mode,
             mode.reader(),
             None,
@@ -1732,7 +1738,7 @@ impl ConfigWatchDirs {
     fn repository_dir<'a>(&'a self, layers: Option<&'a Path>) -> Option<&'a Path> {
         match self {
             Self::Session { .. } => layers,
-            Self::Named(choice) => choice.layers.as_deref(),
+            Self::Named(choice) => choice.session_layers(),
         }
     }
 

@@ -144,7 +144,10 @@ pub fn load_named_startup(
     crate::config::apply_themes_with(
         &mut config,
         assets.configuration_options.clone(),
-        assets.config_dir.clone(),
+        selection
+            .config
+            .opening_dir()
+            .map(std::path::Path::to_owned),
         crate::config::ConfigRead::Checked,
     )
     .map_err(|error| anyhow!("{}", error.diagnostic_message()))?;

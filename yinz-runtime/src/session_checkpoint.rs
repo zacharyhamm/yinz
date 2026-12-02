@@ -29,16 +29,30 @@ pub struct NamedConfig {
     /// Layer directory selected on the client. With an explicit main and no layer directory,
     /// relative repositories use the parent of the main file.
     pub layers: Option<PathBuf>,
+    /// Per-user directory for an implicit first run, which can open with system drop-ins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_dir: Option<PathBuf>,
     pub required: bool,
     /// Client search order, including the prospective directory for future managed writes.
     pub candidates: Vec<PathBuf>,
 }
 
 impl NamedConfig {
-    /// Destination for the watcher and managed writes, even before a config directory exists.
-    pub fn layer_destination(&self) -> Option<&Path> {
+    /// Inputs for the checked opening, before the bootstrap directory is created.
+    pub fn opening_dir(&self) -> Option<&Path> {
         self.layers
             .as_deref()
+            .or_else(|| self.candidates.first().map(PathBuf::as_path))
+    }
+
+    /// Base for relative repositories on reload. An explicit main can supply its own base.
+    pub fn session_layers(&self) -> Option<&Path> {
+        self.bootstrap_dir.as_deref().or(self.layers.as_deref())
+    }
+
+    /// Destination for the watcher and managed writes, even before a config directory exists.
+    pub fn layer_destination(&self) -> Option<&Path> {
+        self.session_layers()
             .or_else(|| self.candidates.first().map(PathBuf::as_path))
     }
 }

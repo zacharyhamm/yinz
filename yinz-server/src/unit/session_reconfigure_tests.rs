@@ -1323,6 +1323,110 @@ mod rebind_saves {
     }
 
     #[test]
+    fn named_first_run_with_only_system_layers_saves_the_wizard_preset_per_user() {
+        use std::fs;
+        use yinz_runtime::session_checkpoint::NamedStartup;
+        use yinz_types::data::LayoutInfo;
+
+        let fixture = Fixture::new(&[CLIENT]);
+        let root = fixture.dir.path();
+        let home = root.join("home");
+        let system = root.join("etc/yinz");
+        let search = yinz_runtime::ConfigSearch::new(
+            Some(home.clone()),
+            root.join("platform"),
+            system.clone(),
+        );
+        let site = system.join("config.d/site.kdl");
+        fs::create_dir_all(site.parent().unwrap()).unwrap();
+        fs::write(&site, "mouse_mode false").unwrap();
+
+        let open = || {
+            let (config, choice) = Config::select_named_config(None, None, &search).unwrap();
+            let message = yinz_client::native_first_message(
+                crate::test_context().paths(),
+                &Default::default(),
+                &config.options,
+                &config.env,
+                Some(LayoutInfo::BuiltIn("default".into())),
+                None,
+                Some(&choice),
+                Default::default(),
+                true,
+                false,
+                None,
+            );
+            let yinz_ipc::ipc::ClientToServerMsg::FirstClientConnected { cli_assets: assets } =
+                message
+            else {
+                panic!("expected named opening");
+            };
+            let selection = NamedStartup {
+                config: choice,
+                name: "wizard".into(),
+                session_info_dir: root.join("sessions"),
+                checkpoint: None,
+                force: false,
+            };
+            let (config, _, eligible) =
+                yinz_config::cli_assets::load_named_startup(&assets, &selection).unwrap();
+            (assets, config, eligible)
+        };
+        let (assets, config, eligible) = open();
+        let main = home.join("config.kdl");
+        assert!(eligible);
+        assert!(!home.exists());
+        assert_eq!(config.options.mouse_mode, Some(false));
+        assert_eq!(assets.config_file_path.as_ref(), Some(&main));
+        fs::create_dir(&home).unwrap();
+        assert!(write_first_run_config(&assets));
+
+        fixture.with(|session| {
+            session.config_file_path = assets.config_file_path;
+            session.config_dir = assets.config_dir;
+            session
+                .session_configuration
+                .set_saved_configuration(config.clone());
+            session
+                .session_configuration
+                .set_client_runtime_configuration(CLIENT, config);
+        });
+        // Exercise the wizard's saved Reconfigure with the unlock-first mode and binding.
+        let preset = r#"default_mode "locked"
+keybinds clear-defaults=true { locked { bind "Ctrl g" { SwitchToMode "Normal"; }; }; }"#;
+        reconfigure_client(
+            CLIENT,
+            preset.into(),
+            true,
+            &fixture.state,
+            &fixture.session,
+        )
+        .unwrap();
+
+        assert!(home
+            .join("config.d")
+            .join(MANAGED_CONFIG_FILE_NAME)
+            .is_file());
+        assert!(!system
+            .join("config.d")
+            .join(MANAGED_CONFIG_FILE_NAME)
+            .exists());
+        assert_eq!(fs::read_to_string(&site).unwrap(), "mouse_mode false");
+        assert!(!system.join("config.kdl").exists());
+        assert_eq!(fs::read_to_string(&main).unwrap(), FIRST_RUN_CONFIG);
+
+        let (_, restarted, eligible) = open();
+        assert!(!eligible);
+        assert_eq!(restarted.options.default_mode, Some(InputMode::Locked));
+        assert_eq!(
+            bound(&restarted.keybinds, InputMode::Locked, "Ctrl g"),
+            Some(vec![Action::SwitchToMode {
+                input_mode: InputMode::Normal
+            }])
+        );
+    }
+
+    #[test]
     fn a_saved_rebind_writes_only_binding_edits_and_reaches_the_client() {
         let client = ClientId::new(1);
         let fixture = Fixture::new(&[client]);
