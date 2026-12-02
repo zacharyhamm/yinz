@@ -1871,10 +1871,9 @@ impl Themes {
         read: fn(&Path) -> std::io::Result<String>,
     ) -> Result<Self, ConfigError> {
         let mut themes = Themes::default();
-        for entry in std::fs::read_dir(&path_to_theme_dir)
-            .map_err(|e| ConfigError::IoPath(e, path_to_theme_dir.clone()))?
-        {
-            let entry = entry.map_err(|e| ConfigError::IoPath(e, path_to_theme_dir.clone()))?;
+        let directory_error = |error| ConfigError::ThemeDirectory(error, path_to_theme_dir.clone());
+        for entry in std::fs::read_dir(&path_to_theme_dir).map_err(directory_error)? {
+            let entry = entry.map_err(directory_error)?;
             let path = entry.path();
             if let Some(extension) = path.extension()
                 && extension == "kdl"

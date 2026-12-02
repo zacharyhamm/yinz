@@ -1103,6 +1103,16 @@ fn underline_metrics_saved_comparison_rejects_indeterminate_theme_preload() {
             if path == &theme && cause.to_string().contains("not a regular file")),
         "{error}"
     );
+
+    std::fs::remove_file(&theme).unwrap();
+    std::fs::remove_dir(&themes).unwrap();
+    std::fs::write(&themes, "").unwrap();
+    let error = Config::load_saved(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty())
+        .unwrap_err();
+    assert!(
+        matches!(&error, ConfigError::ThemeDirectory(_, path) if path == &themes),
+        "{error}"
+    );
 }
 
 #[test]

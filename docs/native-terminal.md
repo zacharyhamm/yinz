@@ -85,18 +85,23 @@ shell with stdin closed and output redirected can create and attach sessions.
 Creating a session from a shell leaves that shell's terminal settings as they
 were.
 
-Every startup failure exits with status 1. The error is always written to the
-client log (`$TMPDIR/yinz-<UID>/yinz-log/yinz.log`) and to stderr. When stderr is
-not a terminal, as from a desktop launcher, a graphical window also shows the
-error in a small window titled "Yinz: startup failed". Press Esc or close the
-window to exit. Headless runs (`--headless`) and bounded captures
-(`--duration-secs`) never show this window and print to stderr only. Scripts
+If the CLI rejects an argument, such as `--pane-frames flase`, it exits with
+status 2 and prints the correction to stderr before native startup or logging.
+Run the launcher command in a terminal to read the diagnostic.
+
+After argument parsing, a native startup failure exits with status 1 and writes
+the error to the client log (`$TMPDIR/yinz-<UID>/yinz-log/yinz.log`) and to
+stderr. When stderr is redirected, as from a desktop launcher, a graphical
+launch also shows the error in a small window titled "Yinz: startup failed".
+Press Esc or close the window to exit. Headless runs (`--headless`) and bounded captures
+(`--duration-secs`) report the error without opening this window. Scripts
 that start a graphical client unattended should use one of them.
 
-The window covers invalid local session overrides, configuration and
-recording-destination errors, session preparation and connection, handshake
-timeouts, and a session that exits or
-reports an error before its first repaint. After the first repaint, an unbounded
+The window covers local session overrides accepted by the CLI that fail native
+validation, such as `--scroll-buffer-size 4294967296` on a 64-bit system. It
+also covers configuration and recording-destination errors, session preparation
+and connection, handshake timeouts, and a session that exits or reports an
+error before its first repaint. After the first repaint, an unbounded
 `yinz terminal --remote` window that loses its SSH connection shows a reconnecting
 overlay, marks the retained screen stale, and retries the same session. After the
 overlay has been visible for a second, Ctrl+Shift+R skips a pending retry delay

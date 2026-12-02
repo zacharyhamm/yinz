@@ -499,6 +499,40 @@ fn initial_launch_uses_the_only_session_generates_when_empty_and_rejects_ambigui
 }
 
 #[test]
+fn native_session_options_ambiguous_retry_keeps_overrides() {
+    use std::ffi::OsStr;
+    let ranked = sessions(&["options", "another"]);
+    let invocation = ["terminal", "options", "--default-mode", "locked"];
+    for selector in [None, Some("--session=options")] {
+        let argv: Vec<_> = ["yinz"]
+            .into_iter()
+            .chain(selector)
+            .chain(invocation)
+            .map(OsStr::new)
+            .collect();
+        let opts = parse_native(&argv);
+        let Some(yinz_cli::args::Command::Terminal(args)) = &opts.command else {
+            panic!("expected terminal")
+        };
+        assert_eq!(
+            args.session_options().unwrap().default_mode,
+            Some(yinz_types::data::InputMode::Locked)
+        );
+        let selection = select_session_name(args, &opts, &ranked, None);
+        if selector.is_some() {
+            assert_eq!(selection.unwrap(), "options");
+        } else {
+            let message = selection.unwrap_err().to_string();
+            assert!(message.contains("another, options"), "{message}");
+            assert!(
+                message.contains("Add --session=NAME before `terminal` in your original command"),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[test]
 fn missing_session_names_create_and_the_running_sessions() {
     assert_eq!(
         missing_session_message("team demo", &[], &TerminalArgs::default()),

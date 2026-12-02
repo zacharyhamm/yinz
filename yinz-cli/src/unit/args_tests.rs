@@ -73,6 +73,94 @@ fn native_session_options_literal_parent_diagnostics() {
 }
 
 #[test]
+fn native_session_options_misplaced_flags_keep_their_meaning() {
+    for (flag, value, hint, misleading) in [
+        (
+            "--layout",
+            "compact",
+            "move --layout and its value before `terminal`",
+            "--layout-dir",
+        ),
+        (
+            "--startup-mode",
+            "maximized",
+            "move --startup-mode and its value before `options`",
+            "--default-mode",
+        ),
+    ] {
+        let error = try_parse_cli([
+            "yinz",
+            "terminal",
+            "--create",
+            "demo",
+            "options",
+            "--pane-frames",
+            "false",
+            flag,
+            value,
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        let text = error.to_string();
+        assert!(text.contains(hint) && !text.contains(misleading), "{text}");
+    }
+    let cli = try_parse_cli([
+        "yinz",
+        "--layout",
+        "compact",
+        "terminal",
+        "--create",
+        "demo",
+        "--startup-mode",
+        "maximized",
+        "options",
+        "--pane-frames",
+        "false",
+    ])
+    .unwrap();
+    assert_eq!(cli.layout.as_deref(), Some(std::path::Path::new("compact")));
+    let Some(Command::Terminal(args)) = cli.command else {
+        panic!("expected terminal")
+    };
+    assert_eq!(
+        args.startup_mode,
+        Some(yinz_types::input::native_terminal::StartupMode::Maximized)
+    );
+    assert_eq!(args.session_options().unwrap().pane_frames, Some(false));
+}
+
+#[test]
+fn native_session_options_misplaced_create_respects_destination() {
+    for (prefix, hint) in [
+        (&["terminal", "--index", "0"][..], "remove --create to attach by index, or replace --index and its value with --create NAME"),
+        (&["terminal", "--remote", "box", "demo"], "configure the session on the remote host"),
+        (&["--remote=box", "terminal", "demo"], "configure the session on the remote host"),
+    ] {
+        let error = try_parse_cli(["yinz"].into_iter().chain(prefix.iter().copied())
+            .chain(["options", "--pane-frames", "false", "--create"])).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains(hint), "{text}");
+        assert!(!text.contains(TERMINAL_CREATE_EXAMPLE), "{text}");
+    }
+    let trailing_remote = try_parse_cli([
+        "yinz",
+        "terminal",
+        "demo",
+        "options",
+        "--pane-frames",
+        "false",
+        "--create",
+        "--remote=box",
+    ])
+    .unwrap_err()
+    .to_string();
+    assert!(
+        trailing_remote.contains("configure the session on the remote host"),
+        "{trailing_remote}"
+    );
+}
+
+#[test]
 fn native_session_options_parse_explicit_overrides_and_selectors() {
     for (prefix, session, name, index, create) in [
         (

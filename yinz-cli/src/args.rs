@@ -180,33 +180,43 @@ impl CliArgs {
                     && argv.iter().any(|arg| arg == "terminal")
                     && argv.iter().any(|arg| arg == "options") =>
             {
-                // Inspect what Clap consumed before rejecting the flag. A name
-                // or a parsed override already identifies the child grammar.
-                let partial = Self::command()
+                // Allow the misplaced flag in this diagnostic parse so Clap can
+                // still see a global --remote that follows it. The original
+                // parse determines whether the invocation is valid.
+                let diagnostic = Self::command();
+                let layout = diagnostic
+                    .get_arguments()
+                    .find(|arg| arg.get_id() == "layout")
+                    .cloned();
+                let partial = diagnostic
+                    .mut_subcommand("terminal", |terminal| {
+                        let create = terminal
+                            .get_arguments()
+                            .find(|arg| arg.get_id() == "create")
+                            .cloned();
+                        // Leave help to the real parser for the selected grammar.
+                        terminal.mut_subcommand("options", |options| {
+                            options.disable_help_flag(true).args(layout).args(create)
+                        })
+                    })
                     .ignore_errors(true)
                     .try_get_matches_from(&argv)
                     .and_then(|mut matches| Self::from_arg_matches_mut(&mut matches));
-                match partial {
-                    Ok(ref args) if ambiguous_child(args) => {},
-                    Ok(Self {
-                        command: Some(Command::Terminal(terminal)),
-                        ..
-                    }) if terminal.session_options().is_some()
-                        && matches!(error.get(ContextKind::InvalidArg),
-                                Some(ContextValue::String(flag)) if flag == "--create") =>
-                    {
-                        error.remove(ContextKind::SuggestedArg);
-                        error.remove(ContextKind::Usage);
-                        error.insert(
-                            ContextKind::Suggested,
-                            ContextValue::StyledStrs(vec![format!(
-                                "put --create before options, as in `{TERMINAL_CREATE_EXAMPLE}`"
-                            )
-                            .into()]),
-                        );
-                        return parsed;
-                    },
-                    _ => return parsed,
+                let Ok(args) = partial else { return parsed };
+                if let Some(Command::Terminal(terminal)) = &args.command
+                    && terminal.session_options().is_some()
+                    && let Some(ContextValue::String(flag)) = error.get(ContextKind::InvalidArg)
+                    && let Some(hint) = terminal.misplaced_option_hint(flag, args.remote.is_some())
+                {
+                    error.remove(ContextKind::SuggestedArg);
+                    error.remove(ContextKind::Usage);
+                    error.insert(
+                        ContextKind::Suggested,
+                        ContextValue::StyledStrs(vec![hint.into()]),
+                    );
+                }
+                if !ambiguous_child(&args) {
+                    return parsed;
                 }
             },
             _ => return parsed,
@@ -2881,6 +2891,19 @@ pub struct TerminalArgs {
 }
 
 impl TerminalArgs {
+    fn misplaced_option_hint(&self, flag: &str, remote: bool) -> Option<String> {
+        let hint = match flag {
+            "--layout" | "-l" if remote => "configure the session layout on the remote host",
+            "--layout" | "-l" => "move --layout and its value before `terminal` in your original command",
+            "--startup-mode" => "move --startup-mode and its value before `options` in your original command",
+            "--create" | "-c" if remote => "to create a remote session, use `yinz terminal --remote HOST --create NAME` and configure the session on the remote host",
+            "--create" | "-c" if self.index.is_some() => "remove --create to attach by index, or replace --index and its value with --create NAME before `options` to create a named session",
+            "--create" | "-c" => return Some(format!("put --create before options, as in `{TERMINAL_CREATE_EXAMPLE}`")),
+            _ => return None,
+        };
+        Some(hint.to_owned())
+    }
+
     pub fn session_options(&self) -> Option<&CliOptions> {
         let SessionCommand::Options(options) = self.options.as_deref()?;
         Some(options)

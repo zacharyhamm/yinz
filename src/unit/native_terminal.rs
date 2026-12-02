@@ -416,6 +416,74 @@ fn native_missing_session_retry_keeps_explicit_options() {
 }
 
 #[test]
+fn native_theme_directory_recovery_distinguishes_files() {
+    use std::os::unix::fs::symlink;
+    let fixture = NativeFixture::new();
+    let themes = fixture.fixture.path().join("custom-themes");
+    let launch = |flags: &[&str]| {
+        let mut command = fixture.command();
+        command
+            .arg("terminal")
+            .args(flags)
+            .arg("--working-directory")
+            .arg(fixture.fixture.path().join("absent-cwd"))
+            .args(["--create", "demo", "options", "--theme-dir"])
+            .arg(&themes);
+        let output = GuardedChild::spawn(&mut command)
+            .wait_with_output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        stderr
+    };
+    let assert_remedy = |path: &Path, remedy: &str, wrong: &str| {
+        // A bounded graphical launch checks window settings before opening the display.
+        for flags in [&["--duration-secs", "1"][..], &["--headless"]] {
+            let stderr = launch(flags);
+            assert!(
+                stderr.contains(path.to_str().unwrap()) && stderr.contains(remedy),
+                "{stderr}"
+            );
+            assert!(!stderr.contains(wrong), "{stderr}");
+        }
+    };
+    let directory = "Select or create a readable theme directory";
+    let file = "Restore a readable regular file";
+    assert_remedy(&themes, directory, file);
+    fs::write(&themes, "").unwrap();
+    assert_remedy(&themes, directory, file);
+    fs::remove_file(&themes).unwrap();
+    fs::create_dir(&themes).unwrap();
+    let theme = themes.join("missing.kdl");
+    symlink("absent", &theme).unwrap();
+    assert_remedy(&theme, file, directory);
+    fs::remove_file(&theme).unwrap();
+    assert!(launch(&["--headless"]).contains("resolve native working directory"));
+}
+
+#[test]
+fn native_override_parse_error_is_reported_before_startup() {
+    let fixture = NativeFixture::new();
+    let output = GuardedChild::spawn(fixture.command().args([
+        "terminal",
+        "--create",
+        "demo",
+        "options",
+        "--pane-frames",
+        "flase",
+    ]))
+    .wait_with_output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("--pane-frames") && stderr.contains("false"),
+        "{stderr}"
+    );
+    assert!(!fixture.log.try_exists().unwrap());
+}
+
+#[test]
 fn native_override_error_uses_startup_window_policy() {
     use std::os::unix::ffi::OsStrExt;
 

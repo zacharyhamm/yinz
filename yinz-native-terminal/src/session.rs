@@ -720,9 +720,14 @@ pub(crate) fn missing_session_message(
     message
 }
 
-pub(crate) fn ambiguous_session_message(sessions: &[(SessionName, Duration)]) -> String {
+fn ambiguous_session_message(sessions: &[(SessionName, Duration)], args: &TerminalArgs) -> String {
+    let retry = if args.session_options().is_some() {
+        "Add --session=NAME before `terminal` in your original command to keep your options."
+    } else {
+        "Choose one with `yinz terminal <session>`."
+    };
     format!(
-        "Several local sessions are running: {}. Choose one with `yinz terminal <session>`.",
+        "Several local sessions are running: {}. {retry}",
         running_sessions(sessions)
     )
 }
@@ -765,7 +770,7 @@ fn select_session_name(
         match sessions {
             [(name, _)] => return Ok(name.to_string()),
             [] => {},
-            _ => anyhow::bail!("{}", ambiguous_session_message(sessions)),
+            _ => anyhow::bail!("{}", ambiguous_session_message(sessions, args)),
         }
     }
     loop {

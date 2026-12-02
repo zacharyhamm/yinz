@@ -207,6 +207,8 @@ pub enum ConfigError {
     // Io error with path context
     #[error("IoError: {0}, File: {1}")]
     IoPath(io::Error, PathBuf),
+    #[error("Cannot read theme directory {1}: {0}. Select or create a readable theme directory and retry.")]
+    ThemeDirectory(io::Error, PathBuf),
     // Internal Deserialization Error
     #[error("FromUtf8Error: {0}")]
     FromUtf8(#[from] std::string::FromUtf8Error),
@@ -260,7 +262,7 @@ impl ConfigError {
 
     pub(crate) fn diagnostic_message_for_file(&self, path: &Path) -> String {
         if matches!(self, Self::KdlError(error) if error.src.is_some())
-            || matches!(self, Self::IoPath(..))
+            || matches!(self, Self::IoPath(..) | Self::ThemeDirectory(..))
         {
             self.diagnostic_message()
         } else {
@@ -885,7 +887,12 @@ impl Config {
                     mode,
                 )
             {
-                if mode == ConfigRead::Saved && matches!(error, ConfigError::IoPath(..)) {
+                if mode == ConfigRead::Saved
+                    && matches!(
+                        error,
+                        ConfigError::IoPath(..) | ConfigError::ThemeDirectory(..)
+                    )
+                {
                     return Err(error);
                 }
                 log::error!(
@@ -1656,7 +1663,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
         fn retries_dependency(&self) -> bool {
             matches!(
                 self,
-                Self::Config(ConfigError::IoPath(..))
+                Self::Config(ConfigError::IoPath(..) | ConfigError::ThemeDirectory(..))
                     | Self::SelectedLayout(
                         ConfigError::IoPath(..)
                             | ConfigError::KdlError(..)
