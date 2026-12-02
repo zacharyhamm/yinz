@@ -11653,6 +11653,57 @@ fn native_resurrection_graphical_write_failure_waits_for_the_server_on_its_reade
 }
 
 #[test]
+fn native_resurrection_graphical_initial_palette_respects_first_frame_deadline() {
+    let (_dir, mut app) = startup_error_app(true);
+    let (sender, _unread_peer) = stalled_sender();
+    // A longer socket timeout keeps the test itself bounded if startup loses its deadline.
+    let watchdog = Duration::from_secs(5);
+    sender
+        .0
+        .lock()
+        .unwrap()
+        .set_send_timeout(Some(watchdog))
+        .unwrap();
+    app.sender = Some(sender);
+    app.opening_writes = session::OpeningWrites::named(true);
+    let start = Instant::now();
+    app.connection_geometry.first_frame_deadline = start + Duration::from_millis(100);
+    app.publish_initial_attachment_state(|| panic!("premature exit"));
+    assert!(app.opening_writes.pending());
+    assert!(start.elapsed() < watchdog);
+    let rejection = app
+        .handle_message(
+            ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Error("checkpoint changed".into()),
+            },
+            || panic!("premature exit"),
+        )
+        .unwrap_err();
+    assert!(rejection.to_string().contains("checkpoint changed"));
+}
+
+#[test]
+fn native_resurrection_graphical_first_repaint_restores_the_socket_timeout() {
+    use interprocess::os::unix::uds_local_socket::Stream;
+    let (_dir, mut app) = startup_error_app(true);
+    let (local, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let socket = local.try_clone().unwrap();
+    let sender = yinz_ipc::ipc::IpcSenderWithContext::new(Stream::from(local).into());
+    app.sender = Some(AttachedSender(Arc::new(Mutex::new(sender))));
+    app.opening_writes = session::OpeningWrites::named(true);
+    app.handshake = session::Handshake::Selected(Default::default(), None);
+    app.send(ClientToServerMsg::TerminalResize {
+        new_size: app.connection_geometry.seed,
+    })
+    .unwrap();
+    assert!(socket.write_timeout().unwrap().is_some());
+    app.handle_message(destination_frame(), || panic!("frame ended the attachment"))
+        .unwrap();
+    assert!(app.connection_geometry.received_frame);
+    assert_eq!(socket.write_timeout().unwrap(), None);
+}
+
+#[test]
 fn native_resurrection_staged_switch_prepares_its_own_held_checkpoint() {
     let (_root, mut app) = startup_error_app(true);
     let target = app.args.session_name.clone().unwrap();

@@ -249,7 +249,7 @@ impl Setup {
             Config::load
         };
         let config = startup_stage("cli.config", || load_config_with(cli_args, load, search))?;
-        Self::with_initial_config(cli_args, checked, paths, config)
+        Self::with_initial_config(cli_args, checked, paths, config, search)
     }
 
     pub fn named_connection_config(
@@ -271,7 +271,7 @@ impl Setup {
         selected.config_dir = choice.layers.clone();
         selected.config = choice.main.clone();
         Ok((
-            Self::with_initial_config(&selected, true, paths, config)?,
+            Self::with_initial_config(&selected, true, paths, config, &ConfigSearch::empty())?,
             choice,
         ))
     }
@@ -281,8 +281,8 @@ impl Setup {
         checked: bool,
         paths: &RuntimePaths,
         config: Config,
+        search: &ConfigSearch,
     ) -> Result<ConnectionConfig, ConfigError> {
-        let search = paths.config();
         let load_layout_and_config = if checked {
             yinz_config::config::load_checked_layout_and_config
         } else {

@@ -1210,6 +1210,10 @@ impl OpeningWrites {
         }
     }
 
+    pub fn is_named(&self) -> bool {
+        self.named
+    }
+
     pub fn pending(&self) -> bool {
         self.failure.borrow().is_some()
     }

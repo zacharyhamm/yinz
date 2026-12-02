@@ -1466,3 +1466,55 @@ fn named_opening_carries_the_main_and_layers_from_checked_selection() {
         assert!(!home.exists());
     }
 }
+
+#[test]
+fn named_explicit_config_keeps_relative_repository_base_on_client_and_server() {
+    use yinz_cli::setup::Setup;
+    use yinz_types::input::layout::RunPluginLocation;
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let main = project.join("config.kdl");
+    std::fs::write(&main, r#"plugins { base repo="./tools"; }"#).unwrap();
+    let opts = CliArgs {
+        config: Some(main),
+        layout_string: Some(
+            r#"plugins { panel repo="./panel-tools"; }
+layout { pane; }"#
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let args = TerminalArgs {
+        session_name: Some("named".into()),
+        create: true,
+        ..Default::default()
+    };
+    let prepared = prepare_connection(&paths, &args, &opts, SIZE, None, &[]).unwrap();
+    let ClientToServerMsg::FirstClientConnected { cli_assets } = prepared.opening else {
+        panic!("expected fresh opening");
+    };
+    assert_eq!(cli_assets.config_dir, paths.config().home_config_dir());
+    let ((client, ..), _) = Setup::named_connection_config(&opts, &paths).unwrap();
+    let (checked, ..) = Setup::native_connection_config(&opts, &paths).unwrap();
+    // A layer created after client selection must be re-read without moving the repository base.
+    let overlays = cli_assets.config_dir.as_ref().unwrap().join("config.d");
+    std::fs::create_dir_all(&overlays).unwrap();
+    std::fs::write(overlays.join("latest.kdl"), "mouse_mode false").unwrap();
+    let (server, _, _) =
+        yinz_config::cli_assets::load_named_startup(&cli_assets, &prepared.launch.unwrap())
+            .unwrap();
+    assert_eq!(server.options.mouse_mode, Some(false));
+    for (name, leaf) in [("base", "tools"), ("panel", "panel-tools")] {
+        let location = &checked.plugins.aliases[name].location;
+        let RunPluginLocation::Git(plugin) = location else {
+            panic!("expected Git alias")
+        };
+        assert_eq!(std::path::Path::new(&plugin.repo), project.join(leaf));
+        assert_eq!(&client.plugins.aliases[name].location, location);
+        assert_eq!(&server.plugins.aliases[name].location, location);
+    }
+}

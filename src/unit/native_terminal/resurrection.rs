@@ -195,6 +195,7 @@ fn concurrent_restorers_serialize_until_opening_write() {
             socket.to_str().unwrap(),
             "yinz terminal -- restored",
             "another bootstrap",
+            "Keep any original --config and --config-dir",
         ],
     );
     assert_eq!(calls(&f, "saved"), 0);
@@ -667,16 +668,30 @@ fn explicitly_selected_config_wins_over_conflicting_inherited_selectors() {
     .unwrap();
     let pane = held_pane(&f, "saved", "$SELECTED_SETTING");
     save(&f.cache, &format!("layout {{ {pane} }}"));
-    let capture = f.fixture.path().join("explicit-config");
-    let mut client = GuardedChild::spawn(
-        f.terminal(NAME, false, &capture)
+    let launch = |label: &str, force: bool| {
+        let capture = f.fixture.path().join(label);
+        let mut command = f.terminal(NAME, false, &capture);
+        command
             .env("YINZ_CONFIG_FILE", &fifo)
             .env("YINZ_CONFIG_DIR", f.fixture.path().join("wrong-config-dir"))
-            .args(["--headless", "--force-run-commands"]),
-    );
+            .arg("--headless");
+        if force {
+            command.arg("--force-run-commands");
+        }
+        (GuardedChild::spawn(&mut command), capture)
+    };
+    let (mut client, capture) = launch("explicit-config", true);
     observed(&mut client, &capture, "selected-config-marker");
     counts(&f);
-    let (mut attached, capture) = start(&f, false, false, "reattach");
+    let (live, _) = launch("live-force", true);
+    failure(
+        live,
+        &[
+            "yinz terminal -- restored",
+            "Keep any original --config and --config-dir options before terminal",
+        ],
+    );
+    let (mut attached, capture) = launch("reattach", false);
     observed(&mut attached, &capture, "selected-config-marker");
 }
 
@@ -736,10 +751,90 @@ fn checkpoint_lock_must_be_regular_and_available_even_for_create() {
     }
 }
 
+fn implicit_command(f: &NativeFixture, binary: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = f.isolated_command(binary);
+    command
+        .env("XDG_CONFIG_HOME", f.fixture.path().join("xdg"))
+        .env_remove("YINZ_CONFIG_FILE")
+        .env_remove("YINZ_CONFIG_DIR");
+    command
+}
+
+fn implicit_directories(f: &NativeFixture) -> [PathBuf; 2] {
+    let root = f.fixture.path();
+    let out = root.join("config-search");
+    assert_success(
+        implicit_command(f, std::env::current_exe().unwrap())
+            .env("YINZ_TEST_CAPTURE_CONFIG_SEARCH", &out)
+            .args(["--exact", "resurrection::implicit_main_and_layers_remain_selected_for_watcher_and_managed_writes"])
+            .output()
+            .unwrap(),
+    );
+    let dirs: [PathBuf; 2] = serde_json::from_slice(&fs::read(out).unwrap()).unwrap();
+    let [home, platform] = &dirs;
+    assert!(
+        home.starts_with(root) && platform.starts_with(root) && home != platform && !home.exists()
+    );
+    dirs
+}
+
+#[test]
+fn implicit_bootstrap_preserves_drop_ins_and_managed_settings_for_the_next_launch() {
+    let f = NativeFixture::new();
+    let [home, platform] = implicit_directories(&f);
+    let layers = platform.join("config.d");
+    fs::create_dir_all(&layers).unwrap();
+    fs::write(
+        layers.join("user.kdl"),
+        format!(
+            "{}\nenv {{ LAYER_MARKER \"user-drop-in\"; }}",
+            native_config(NATIVE_PADDING)
+        ),
+    )
+    .unwrap();
+    fs::write(&f.layout, r#"layout { tab { pane command="/bin/sh" { args "-c" "echo $LAYER_MARKER; exec /bin/sh"; }; }; }"#).unwrap();
+    for name in ["first-launch", "second-launch"] {
+        let capture = f.fixture.path().join(name);
+        let mut client = GuardedChild::spawn(
+            implicit_command(&f, env!("CARGO_BIN_EXE_yinz"))
+                .arg("--data-dir")
+                .arg(f.fixture.path().join("data"))
+                .arg("--layout")
+                .arg(&f.layout)
+                .args(["terminal", name, "--create", "--headless", "--record"])
+                .arg(&capture),
+        );
+        observed(&mut client, &capture, "user-drop-in");
+        if name == "first-launch" {
+            assert!(platform.join("config.kdl").is_file());
+            f.action(
+                name,
+                &[
+                    "reconfigure",
+                    "--write",
+                    "--kdl",
+                    "terminal { underline_offset -4; }",
+                ],
+            );
+            assert!(fs::read_to_string(layers.join("yinz-managed.kdl"))
+                .unwrap()
+                .contains("underline_offset -4"));
+        } else {
+            // This saved-only metric accepts a runtime edit only when it already has that value.
+            f.action(
+                name,
+                &["reconfigure", "--kdl", "terminal { underline_offset -4; }"],
+            );
+        }
+        assert!(!home.exists());
+        assert_success(f.command().args(["kill-session", name]).output().unwrap());
+        assert_success(client.wait_with_output().unwrap());
+    }
+}
+
 #[test]
 fn implicit_main_and_layers_remain_selected_for_watcher_and_managed_writes() {
-    const HELPER: &str = "YINZ_TEST_CAPTURE_CONFIG_SEARCH";
-    if let Some(output) = std::env::var_os(HELPER) {
+    if let Some(output) = std::env::var_os("YINZ_TEST_CAPTURE_CONFIG_SEARCH") {
         let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
         fs::write(
             output,
@@ -754,19 +849,7 @@ fn implicit_main_and_layers_remain_selected_for_watcher_and_managed_writes() {
     }
     let f = NativeFixture::new();
     let root = f.fixture.path();
-    let env = |cmd: &mut Command| {
-        cmd.env("XDG_CONFIG_HOME", root.join("xdg"))
-            .env_remove("YINZ_CONFIG_FILE")
-            .env_remove("YINZ_CONFIG_DIR");
-    };
-    let out = root.join("config-search");
-    let mut helper = f.isolated_command(std::env::current_exe().unwrap());
-    env(&mut helper);
-    assert_success(helper.env(HELPER,&out).args(["--exact","resurrection::implicit_main_and_layers_remain_selected_for_watcher_and_managed_writes"]).output().unwrap());
-    let [home, platform]: [PathBuf; 2] = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
-    assert!(
-        home.starts_with(root) && platform.starts_with(root) && home != platform && !home.exists()
-    );
+    let [home, platform] = implicit_directories(&f);
     let layers = platform.join("config.d");
     fs::create_dir_all(&layers).unwrap();
     fs::write(layers.join("theme.kdl"), "pane_frames true").unwrap();
@@ -775,8 +858,7 @@ fn implicit_main_and_layers_remain_selected_for_watcher_and_managed_writes() {
     fs::write(&main, config(-2)).unwrap();
     seed(&f, true);
     let capture = root.join("implicit");
-    let mut command = f.isolated_command(env!("CARGO_BIN_EXE_yinz"));
-    env(&mut command);
+    let mut command = implicit_command(&f, env!("CARGO_BIN_EXE_yinz"));
     let mut child = GuardedChild::spawn(
         command
             .arg("--data-dir")

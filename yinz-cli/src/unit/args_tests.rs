@@ -1184,3 +1184,23 @@ fn terminal_force_is_local_checkpoint_help_and_defaults_off_in_old_options() {
         .to_string()
         .contains("--force-run-commands"));
 }
+
+#[test]
+#[cfg(unix)]
+fn terminal_socket_name_limit_counts_bytes_under_the_selected_directory() {
+    use yinz_runtime::{PathInputs, RuntimePaths};
+    let mut inputs = PathInputs::for_root(std::path::Path::new("/short"));
+    let paths = RuntimePaths::resolve(&inputs).unwrap();
+    let limit = paths.max_session_name_bytes();
+    let fits = "x".repeat(limit - 2) + "é";
+    validate_session_socket(&fits, &paths).unwrap();
+    let error = validate_session_socket(&(fits + "x"), &paths).unwrap_err();
+    assert!(error.contains(&format!("at most {limit} bytes")), "{error}");
+    inputs.socket_dir = Some(std::path::PathBuf::from(
+        "x".repeat(yinz_runtime::consts::YINZ_SOCK_MAX_LENGTH),
+    ));
+    let paths = RuntimePaths::resolve(&inputs).unwrap();
+    assert!(validate_session_socket("a", &paths)
+        .unwrap_err()
+        .contains("shorter YINZ_SOCKET_DIR"));
+}

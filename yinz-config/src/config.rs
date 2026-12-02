@@ -649,12 +649,21 @@ impl Config {
             },
         };
         let required = selected.is_some();
-        let main = selected.or_else(|| dirs.first().map(|dir| dir.join(DEFAULT_CONFIG_FILE_NAME)));
-        // If no layer directory exists yet, keep the client's prospective
-        // conventional directory. A daemon with a different HOME must not select it.
-        let layers = layer_dir.or_else(|| dirs.first().cloned());
+        // Bootstrap beside the drop-ins so creating the main cannot shadow their directory
+        // on the next launch. With no existing directory, prefer the first search candidate.
+        let layers = if main.is_none() {
+            layer_dir.or_else(|| dirs.first().cloned())
+        } else {
+            // An explicit file with no layer directory resolves repositories beside the file.
+            layer_dir
+        };
+        let main = selected.or_else(|| {
+            layers
+                .as_ref()
+                .map(|dir| dir.join(DEFAULT_CONFIG_FILE_NAME))
+        });
         let mut choice = yinz_runtime::session_checkpoint::NamedConfig {
-            candidates: if required { vec![] } else { dirs },
+            candidates: dirs,
             main,
             layers,
             required,
@@ -685,12 +694,12 @@ impl Config {
         let mode = ConfigRead::Checked;
         let config = Self::read_selected_layers(
             choice.main.as_deref().filter(|_| present),
-            choice.main.as_deref(),
-            choice.layers.as_deref(),
+            choice.layer_destination(),
             mode,
             mode.reader(),
             None,
-        )?;
+        )?
+        .resolve_repositories_in(choice.main.as_deref(), choice.layers.as_deref())?;
         Ok((config, !present))
     }
 
@@ -751,12 +760,12 @@ impl Config {
             },
             (None, None) => None,
         };
-        Self::read_selected_layers(main, config_path, config_dir, mode, read_main, managed_file)
+        Self::read_selected_layers(main, config_dir, mode, read_main, managed_file)?
+            .resolve_repositories_in(config_path, config_dir)
     }
 
     fn read_selected_layers(
         main: Option<&Path>,
-        config_path: Option<&Path>,
         config_dir: Option<&Path>,
         mode: ConfigRead,
         read_main: impl FnOnce(&Path) -> io::Result<String>,
@@ -779,7 +788,7 @@ impl Config {
             )?;
         }
         config.load_overlay_dir(overlay_dir.as_deref(), mode, managed_file)?;
-        config.resolve_repositories_in(config_path, config_dir.as_deref())
+        Ok(config)
     }
 }
 

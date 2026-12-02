@@ -2322,13 +2322,20 @@ impl App {
         if self.lost.borrow().is_some() || self.opening_writes.pending() {
             return Ok(());
         }
+        let deadline = if self.opening_writes.is_named() {
+            Some(session::write_deadline(
+                self.connection_geometry.first_frame_deadline,
+                self.write_timeout,
+            ))
+        } else {
+            self.write_timeout.map(|bound| Instant::now() + bound)
+        };
         if let Some(sender) = &self.sender
-            && let Err(error) = session::send(
-                &sender.0,
-                message,
-                self.write_timeout.map(|bound| Instant::now() + bound),
-            )
+            && let Err(error) = session::send(&sender.0, message, deadline)
         {
+            if self.connection_geometry.received_frame {
+                return self.write_failed(error);
+            }
             return self
                 .opening_writes
                 .retain(error, self.session_label())
@@ -3098,7 +3105,6 @@ impl App {
 
     fn handle_frame(&mut self, frame: &[u8], now: impl Fn() -> Instant) -> Result<()> {
         if !self.connection_geometry.received_frame {
-            self.opening_writes = Default::default();
             self.handshake.begin_frames(&mut self.state)?;
             self.cancel_scroll_animations();
         }
@@ -3129,6 +3135,17 @@ impl App {
         if !had_frame {
             self.cursor_trail.reset();
             self.refresh_geometry()?;
+            if self.opening_writes.is_named() {
+                self.sender
+                    .as_ref()
+                    .context("missing active sender")?
+                    .0
+                    .lock()
+                    .map_err(|_| anyhow!("native IPC sender lock poisoned"))?
+                    .set_send_timeout(self.write_timeout)
+                    .context("restore native IPC timeout after first repaint")?;
+                self.opening_writes = Default::default();
+            }
         }
         // Recording and the ACK can block. Start the sweep when the frame is ready.
         self.present_frame(applied, now());
@@ -3435,6 +3452,7 @@ impl App {
         self.endpoint = pending.endpoint();
         self.inventory_source = session_requests::Source::new(self.endpoint.machine());
         self.write_timeout = pending.write_timeout();
+        self.opening_writes = Default::default();
         self.messages = Some(pending.messages);
         self.sender = pending.sender;
         self.handshake = pending.handshake;

@@ -127,7 +127,10 @@ impl<'a> StartupContext<'a> {
         config: Option<&yinz_runtime::session_checkpoint::NamedConfig>,
     ) -> CliAssets {
         let (config_file_path, config_dir) = match config {
-            Some(choice) => (choice.main.clone(), choice.layers.clone()),
+            Some(choice) => (
+                choice.main.clone(),
+                choice.layer_destination().map(Path::to_owned),
+            ),
             None => (
                 Config::config_file_path(
                     self.cli_args.config.as_deref(),

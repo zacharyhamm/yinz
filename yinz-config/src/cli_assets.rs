@@ -103,7 +103,7 @@ pub fn load_named_startup(
 ) -> anyhow::Result<(Config, Layout, bool)> {
     anyhow::ensure!(
         assets.config_file_path == selection.config.main
-            && assets.config_dir == selection.config.layers,
+            && assets.config_dir.as_deref() == selection.config.layer_destination(),
         "named configuration differs from the selected input"
     );
     anyhow::ensure!(
@@ -144,7 +144,7 @@ pub fn load_named_startup(
     crate::config::apply_themes_with(
         &mut config,
         assets.configuration_options.clone(),
-        selection.config.layers.clone(),
+        assets.config_dir.clone(),
         crate::config::ConfigRead::Checked,
     )
     .map_err(|error| anyhow!("{}", error.diagnostic_message()))?;

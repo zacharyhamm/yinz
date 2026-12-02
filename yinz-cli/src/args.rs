@@ -41,15 +41,13 @@ pub fn validate_session_socket(
 
         let socket_path = paths.socket_dir().join(name);
         if socket_path.as_os_str().len() >= YINZ_SOCK_MAX_LENGTH {
-            // socket path must be less than 108 bytes
-            let available_length = YINZ_SOCK_MAX_LENGTH
-                .saturating_sub(socket_path.as_os_str().len())
-                .saturating_sub(1);
-
-            return Err(format!(
-                "session name must be less than {} characters",
-                available_length
-            ));
+            let limit = paths.max_session_name_bytes();
+            let dir = paths.socket_dir().display();
+            return Err(if limit == 0 {
+                format!("Socket directory {dir} leaves no room for a session name. Use a shorter YINZ_SOCKET_DIR.")
+            } else {
+                format!("Session name must be at most {limit} bytes in socket directory {dir}.")
+            });
         };
     };
 

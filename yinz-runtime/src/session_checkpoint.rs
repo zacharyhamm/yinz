@@ -26,10 +26,21 @@ pub struct NamedStartup {
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct NamedConfig {
     pub main: Option<PathBuf>,
+    /// Layer directory selected on the client. With an explicit main and no layer directory,
+    /// relative repositories use the parent of the main file.
     pub layers: Option<PathBuf>,
     pub required: bool,
-    /// Conventional candidates to recheck before bootstrapping a previously absent main.
+    /// Client search order, including the prospective directory for future managed writes.
     pub candidates: Vec<PathBuf>,
+}
+
+impl NamedConfig {
+    /// Destination for the watcher and managed writes, even before a config directory exists.
+    pub fn layer_destination(&self) -> Option<&Path> {
+        self.layers
+            .as_deref()
+            .or_else(|| self.candidates.first().map(PathBuf::as_path))
+    }
 }
 
 impl NamedStartup {
@@ -52,7 +63,7 @@ pub fn shell_argument(value: &str) -> String {
 
 pub fn named_retry(name: &str) -> String {
     format!(
-        "Retry `yinz terminal -- {}` in the same socket directory.",
+        "Retry `yinz terminal -- {}` in the same socket directory. Keep any original --config and --config-dir options before terminal.",
         shell_argument(name)
     )
 }
