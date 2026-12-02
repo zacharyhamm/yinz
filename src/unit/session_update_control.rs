@@ -1,18 +1,13 @@
 use super::*;
 
-fn record_interrupted_update(
-    session: &Session,
-    source: &mut Peer,
-    data: &Path,
-    phase: &str,
-) -> String {
+fn record_interrupted_update(socket: &Path, source: &mut Peer, data: &Path, phase: &str) -> String {
     let operation = uuid::Uuid::new_v4().to_string();
     let directory = data.join("updates").join(&operation);
     fs::create_dir_all(&directory).unwrap();
     let inventory = source
         .request(&operation, UpdateCommand::Inventory)
         .unwrap();
-    let socket = yinz_runtime::session_update::canonical_socket(&session.socket()).unwrap();
+    let socket = yinz_runtime::session_update::canonical_socket(socket).unwrap();
     let journal = serde_json::json!({
         "format":1, "operation":operation, "phase":phase, "source_build":false, "channel":"Stable",
         "source_socket":socket, "replacement_socket":socket.with_file_name(format!(".update-{operation}")),
@@ -56,8 +51,9 @@ fn external_recovery_reopens_input_before_installation_staging() {
     } else {
         "data/yinz"
     });
-    let other = record_interrupted_update(&session, &mut source, &default_data, "Complete");
-    let operation = record_interrupted_update(&session, &mut source, &data, "Prepare");
+    let other =
+        record_interrupted_update(&session.socket(), &mut source, &default_data, "Complete");
+    let operation = record_interrupted_update(&session.socket(), &mut source, &data, "Prepare");
     source.prepare_update(&operation);
     drop(source); // The coordinator disappears with the source still gated.
     let write = [
@@ -90,10 +86,16 @@ fn external_recovery_reopens_input_before_installation_staging() {
         .unwrap();
     assert_eq!(pending["phase"], "Prepare");
     let result = session.success(&recover);
+    let progress = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        progress.contains(NAME) && progress.contains(&operation) && progress.contains("Prepare"),
+        "{progress}"
+    );
     let output = String::from_utf8(result.stdout).unwrap();
     assert!(output.contains(&operation));
     assert!(output.contains("previous installation was restored"));
-    assert!(output.contains("Start a new update"));
+    let reason = output.find("refusing downgrade").unwrap();
+    assert!(reason < output.find("Start a new update").unwrap());
     let repeat = session.success(&[
         "--data-dir",
         data.to_str().unwrap(),
@@ -127,11 +129,77 @@ fn external_recovery_reopens_input_before_installation_staging() {
 }
 
 #[test]
+fn named_recovery_reports_source_build_before_the_server_answers() {
+    use nix::poll::{poll, PollFd, PollFlags};
+    use std::os::{fd::AsFd, unix::net::UnixListener};
+
+    let (session, _) = setup();
+    let data = session.0.path().join("data/yinz");
+    let mut source = Peer::connect(&session.socket());
+    let socket = session.socket().with_file_name("interrupted");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let operation = record_interrupted_update(&socket, &mut source, &data, "Discover");
+    let directory = data.join("updates").join(&operation);
+    let mut journal = yinz_runtime::session_update::read_active(&data, &socket)
+        .unwrap()
+        .unwrap();
+    journal["source_build"] = true.into();
+    fs::write(
+        directory.join("journal.json"),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+    let progress = session.0.path().join("progress");
+    let child = session
+        .command()
+        .arg("--data-dir")
+        .arg(&data)
+        .args(["update", "--recover", "--session", "interrupted"])
+        .stderr(fs::File::create(&progress).unwrap())
+        .spawn()
+        .unwrap();
+    // An incoming connection fences the startup message. Hold the capability
+    // reply until after sampling stderr, regardless of how quickly the CLI starts.
+    let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+    assert_eq!(poll(&mut fds, 30_000u16).unwrap(), 1);
+    let output = fs::read_to_string(&progress).unwrap();
+    drop(listener);
+    assert!(!child.wait_with_output().unwrap().status.success());
+    for expected in [
+        "interrupted",
+        &operation,
+        "Discover",
+        "Yinz source update pane",
+        directory.join("source/build.log").to_str().unwrap(),
+    ] {
+        assert!(output.contains(expected), "{output}");
+    }
+    let repeat = session.success(&[
+        "--data-dir",
+        data.to_str().unwrap(),
+        "update",
+        "--recover",
+        "--session",
+        "interrupted",
+    ]);
+    let output = String::from_utf8(repeat.stdout).unwrap();
+    assert!(
+        output.contains("The update did not take effect"),
+        "{output}"
+    );
+    let reason = output.find("the source server is unavailable").unwrap();
+    assert!(
+        reason < output.find("Start a new update").unwrap(),
+        "{output}"
+    );
+}
+
+#[test]
 fn named_recovery_reports_committed_handoff_on_completion_and_repeat() {
     let (session, _) = setup();
     let data = session.0.path().join("data/yinz");
     let mut source = Peer::connect(&session.socket());
-    let operation = record_interrupted_update(&session, &mut source, &data, "Commit");
+    let operation = record_interrupted_update(&session.socket(), &mut source, &data, "Commit");
     // Both recorded servers have exited. Recovery can finish the committed
     // handoff even if a different server now owns the original socket.
     let mut child = Command::new("/usr/bin/true").spawn().unwrap();
@@ -174,7 +242,7 @@ fn active_stable_update_rejects_prerelease_and_source_starts_even_during_launch(
     let (session, pids) = setup();
     let mut source = Peer::connect(&session.socket());
     let data = session.0.path().join("data/yinz");
-    let operation = record_interrupted_update(&session, &mut source, &data, "Discover");
+    let operation = record_interrupted_update(&session.socket(), &mut source, &data, "Discover");
     let record = yinz_runtime::session_update::record(&data, &session.socket()).unwrap();
     // Both fast paths must enforce the same choice: launch in progress and an
     // already running coordinator, as well as an idle interrupted operation.

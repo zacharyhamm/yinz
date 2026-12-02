@@ -17,14 +17,17 @@ struct Server {
 
 impl Server {
     fn new(socket: PathBuf, inventory: Inventory, stall_reply: bool) -> Self {
-        Self::with_clients(socket, inventory, stall_reply, |_, request| {
-            panic!("unexpected client request: {request:?}")
-        })
+        Self::with_clients(
+            socket,
+            move || inventory.clone(),
+            stall_reply,
+            |_, request| panic!("unexpected client request: {request:?}"),
+        )
     }
 
     fn with_clients(
         socket: PathBuf,
-        inventory: Inventory,
+        inventory: impl Fn() -> Inventory + Send + Sync + 'static,
         stall_reply: bool,
         client_reply: impl Fn(ClientId, ClientRequest) -> Result<ClientReply, String>
             + Send
@@ -90,19 +93,19 @@ impl Server {
                                             .unwrap())
                                         },
                                         Command::Identity => {
-                                            Ok(serde_json::to_value(server_identity(inventory))
+                                            Ok(serde_json::to_value(server_identity(&inventory()))
                                                 .unwrap())
                                         },
                                         Command::Inventory => {
-                                            Ok(serde_json::to_value(inventory).unwrap())
+                                            Ok(serde_json::to_value(inventory()).unwrap())
                                         },
                                         Command::Client { client, request } => {
                                             client_reply(client, request.request)
                                                 .map(|reply| serde_json::to_value(reply).unwrap())
                                         },
-                                        Command::Notify { .. } | Command::AbortMigration => {
-                                            Ok(serde_json::Value::Null)
-                                        },
+                                        Command::Notify { .. }
+                                        | Command::AbortMigration
+                                        | Command::FinishMigration => Ok(serde_json::Value::Null),
                                         command => panic!(
                                             "unexpected preparation/recovery command: {command:?}"
                                         ),
@@ -358,6 +361,84 @@ fn confirmed_preparation_recovery_still_refuses_another_updates_installation() {
 }
 
 #[test]
+fn recovery_commit_reports_installation_failure_in_returned_and_latest_error() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("session");
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut store = Store::open(&socket, root.path(), &operation).unwrap();
+    let mut replacement = source_inventory(root.path().join("server"));
+    let mut source = replacement.clone();
+    let mut exited = Process::new("/usr/bin/true").spawn().unwrap();
+    source.server_pid = exited.id();
+    assert!(exited.wait().unwrap().success());
+    let client = ClientId::new(2);
+    replacement.assets.update_target = Some(operation.clone());
+    replacement
+        .clients
+        .push(yinz_types::session_update::Client {
+            id: client,
+            supports_update: true,
+            supports_source_update: false,
+            resumed: None,
+            configuration: String::new(),
+            themes: None,
+            mode: Default::default(),
+        });
+    let installation = Installation {
+        host: "client-host".into(),
+        executable: "/client/yinz".into(),
+        data_dir: "/client/data".into(),
+        running_version: "1.0.0".into(),
+        installed_version: "2.0.0".into(),
+        target: "target".into(),
+        capabilities: capabilities(),
+    };
+    store.journal.source = Some(source);
+    store.journal.replacement_identity = Some(server_identity(&replacement));
+    store.journal.handoff_committed = true;
+    store.journal.release = Some(serde_json::json!({"tag_name":"v2.0.0", "assets":[]}));
+    store.journal.participants.push(Participant {
+        installation: installation.clone(),
+        route: Route::Client(ClientId::new(1)),
+        state: "published".into(),
+    });
+    store.phase(Phase::Commit).unwrap();
+    let _server = Server::with_clients(
+        socket.clone(),
+        move || replacement.clone(),
+        false,
+        move |id, request| {
+            assert_eq!(id, client);
+            assert!(matches!(
+                request,
+                ClientRequest::Participant(ParticipantRequest::Inventory)
+            ));
+            Ok(ClientReply::Participant(
+                serde_json::to_value(&installation).unwrap(),
+            ))
+        },
+    );
+    let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
+    let error = format!("{:#}", run_store(&paths, store).unwrap_err());
+    for expected in [
+        "replacement session is active",
+        "/client/yinz on client-host",
+        "/client/data",
+        "client 2",
+        "still runs an older release",
+        "backup is retained",
+    ] {
+        assert!(error.contains(expected), "{error}");
+    }
+    let active = yinz_runtime::session_update::read_active(root.path(), &socket)
+        .unwrap()
+        .unwrap();
+    assert_eq!(active["phase"], "RecoveryRequired");
+    assert_eq!(active["participants"][0]["state"], "published");
+    assert_eq!(active["errors"].as_array().unwrap().last().unwrap(), &error);
+}
+
+#[test]
 fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
     #[derive(Clone, Copy)]
     enum ClientState {
@@ -365,12 +446,15 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
         OtherInstallation,
         DisconnectedDuringInventory(&'static str),
         DisconnectedDuringRollback(&'static str),
+        TimedOutDuringInventory { departed: bool },
         InventoryBusy,
         RollbackBusy,
+        RollbackBusyWithDepartedPeer,
     }
     use ClientState::*;
     const INVENTORY_BUSY: &str = "another client update request is still running";
-    const ROLLBACK_BUSY: &str = "participant is busy preparing";
+    const ROLLBACK_BUSY: &str = "participant is busy. Wait for preparation to finish";
+    const TIMEOUT: &str = "client update request timed out; inspect its journal before retrying";
     for state in [
         Absent,
         OtherInstallation,
@@ -378,8 +462,11 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
         DisconnectedDuringInventory("update participant has disconnected"),
         DisconnectedDuringRollback(yinz_types::update_client::DISCONNECTED_CLIENT),
         DisconnectedDuringRollback("update participant has disconnected"),
+        TimedOutDuringInventory { departed: true },
+        TimedOutDuringInventory { departed: false },
         InventoryBusy,
         RollbackBusy,
+        RollbackBusyWithDepartedPeer,
     ] {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("session");
@@ -418,34 +505,67 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
         if matches!(state, OtherInstallation) {
             installation.host = "other-host".into();
         }
-        let server = Server::with_clients(socket.clone(), source, false, move |client, request| {
-            if client != live_client {
-                return Err(yinz_types::update_client::DISCONNECTED_CLIENT.into());
+        let other_client = ClientId::new(3);
+        if matches!(state, RollbackBusyWithDepartedPeer) {
+            source.clients.push(yinz_types::session_update::Client {
+                id: other_client,
+                ..source.clients[0].clone()
+            });
+        }
+        let departed = Arc::new(AtomicBool::new(false));
+        let inventory = {
+            let departed = departed.clone();
+            move || {
+                let mut current = source.clone();
+                if departed.load(Ordering::Acquire) {
+                    current.clients.retain(|c| c.id != live_client);
+                }
+                current
             }
-            match request {
-                ClientRequest::Participant(ParticipantRequest::Inventory)
-                    if matches!(state, InventoryBusy) =>
-                {
-                    Err(INVENTORY_BUSY.into())
-                },
-                ClientRequest::Participant(ParticipantRequest::Inventory) => match state {
-                    DisconnectedDuringInventory(reason) => Err(reason.into()),
-                    _ => Ok(ClientReply::Participant(
-                        serde_json::to_value(&installation).unwrap(),
-                    )),
-                },
-                ClientRequest::Participant(ParticipantRequest::Rollback { .. }) => match state {
-                    DisconnectedDuringRollback(reason) => Err(reason.into()),
-                    RollbackBusy => Err(ROLLBACK_BUSY.into()),
-                    _ => panic!("unexpected rollback"),
-                },
-                request => panic!("unexpected client request: {request:?}"),
-            }
-        });
+        };
+        let server =
+            Server::with_clients(socket.clone(), inventory, false, move |client, request| {
+                if client == other_client {
+                    assert!(matches!(
+                        request,
+                        ClientRequest::Participant(ParticipantRequest::Inventory)
+                    ));
+                    return Err(yinz_types::update_client::DISCONNECTED_CLIENT.into());
+                }
+                match request {
+                    ClientRequest::Participant(ParticipantRequest::Inventory)
+                        if matches!(state, InventoryBusy) =>
+                    {
+                        Err(INVENTORY_BUSY.into())
+                    },
+                    ClientRequest::Participant(ParticipantRequest::Inventory) => match state {
+                        DisconnectedDuringInventory(reason) => Err(reason.into()),
+                        TimedOutDuringInventory { departed: left } => {
+                            departed.store(left, Ordering::Release);
+                            Err(TIMEOUT.into())
+                        },
+                        _ => Ok(ClientReply::Participant(
+                            serde_json::to_value(&installation).unwrap(),
+                        )),
+                    },
+                    ClientRequest::Participant(ParticipantRequest::Rollback { .. }) => {
+                        match state {
+                            DisconnectedDuringRollback(reason) => Err(reason.into()),
+                            RollbackBusy | RollbackBusyWithDepartedPeer => {
+                                Err(ROLLBACK_BUSY.into())
+                            },
+                            _ => panic!("unexpected rollback"),
+                        }
+                    },
+                    request => panic!("unexpected client request: {request:?}"),
+                }
+            });
         let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
         let error = format!("{:#}", run_store(&paths, store).unwrap_err());
         for command in server.commands.lock().iter() {
-            if let Command::Client { client, request } = command {
+            if let Command::Client { client, request } = command
+                && !(matches!(state, RollbackBusyWithDepartedPeer) && *client == other_client)
+            {
                 assert_eq!(*client, live_client, "destination for {request:?}");
             }
         }
@@ -474,6 +594,24 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
                 );
                 assert!(!error.contains("wait for it to finish"), "{error}");
             },
+            TimedOutDuringInventory { departed } => {
+                assert!(error.contains(TIMEOUT), "{error}");
+                assert_eq!(
+                    error.contains("wait for it to finish"),
+                    !departed,
+                    "{error}"
+                );
+            },
+            RollbackBusyWithDepartedPeer => {
+                assert!(
+                    error.contains(&format!("client {other_client}:")),
+                    "{error}"
+                );
+                assert!(
+                    error.contains(&format!("client {live_client}: {ROLLBACK_BUSY}")),
+                    "{error}"
+                );
+            },
             RollbackBusy => assert!(error.contains(ROLLBACK_BUSY), "{error}"),
             Absent | OtherInstallation => assert!(error.contains("no reachable client"), "{error}"),
         }
@@ -483,6 +621,7 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
                 state,
                 Absent
                     | OtherInstallation
+                    | TimedOutDuringInventory { departed: true }
                     | DisconnectedDuringInventory(_)
                     | DisconnectedDuringRollback(_)
             ),

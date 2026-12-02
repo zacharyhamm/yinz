@@ -1276,8 +1276,12 @@ fn rollback_participant(
     let current: Inventory =
         serde_json::from_value(source.request(&store.journal.operation, Command::Inventory)?)
             .context("locate connected rollback participants")?;
-    let mut inventory_errors = Vec::new();
-    let mut rollback_errors = Vec::new();
+    enum FailedRequest {
+        Inventory,
+        Rollback,
+        Disconnected,
+    }
+    let mut failed_probes = Vec::new();
     for client in current
         .clients
         .iter()
@@ -1293,7 +1297,7 @@ fn rollback_participant(
             serde_json::from_value::<Installation>(value)
                 .context("decode rollback participant identity")
         });
-        let (error, identifying) = match identity {
+        let (error, request_kind) = match identity {
             Ok(identity) if same_installation(&identity, &participant.installation) => {
                 match client_participant(
                     source,
@@ -1302,41 +1306,91 @@ fn rollback_participant(
                     request.clone(),
                 ) {
                     Ok(value) => return Ok(value),
-                    Err(error) => (error, false),
+                    Err(error) => (error, FailedRequest::Rollback),
                 }
             },
             Ok(_) => continue,
-            Err(error) => (error, true),
+            Err(error) => (error, FailedRequest::Inventory),
         };
-        let detail = format!("client {}: {error:#}", client.id);
-        // Either RPC can lose the attachment. Older servers used a second
-        // diagnostic when the client had already gone at ID resolution.
-        if matches!(
+        let failure = if matches!(
             error.to_string().as_str(),
             yinz_types::update_client::DISCONNECTED_CLIENT | "update participant has disconnected"
         ) {
-            rollback_errors.push(format!("{detail}. Reconnect its client and retry recovery"));
-        } else if identifying {
-            inventory_errors.push(detail);
+            FailedRequest::Disconnected
         } else {
-            rollback_errors.push(detail);
-        }
-    }
-    if !inventory_errors.is_empty() {
-        rollback_errors.push(format!(
-            "could not identify the installation for {}. If a client update is still running, wait for it to finish and retry recovery",
-            inventory_errors.join("; ")
-        ));
+            request_kind
+        };
+        failed_probes.push((client.id, failure, error));
     }
     anyhow::ensure!(
-        rollback_errors.is_empty(),
-        "rollback failed for {}: {}",
-        participant.installation.executable.display(),
-        rollback_errors.join("; ")
-    );
-    bail!(
+        !failed_probes.is_empty(),
         "no reachable client for installation {}. Reconnect its client and retry recovery",
         participant.installation.executable.display()
+    );
+
+    // A client can leave after its request was queued. Some servers return a
+    // timeout in that case. Check presence once before choosing retry advice.
+    let mut details = Vec::new();
+    let latest = if failed_probes
+        .iter()
+        .any(|(_, failure, _)| !matches!(failure, FailedRequest::Disconnected))
+    {
+        match source
+            .request(&store.journal.operation, Command::Inventory)
+            .and_then(|value| {
+                serde_json::from_value::<Inventory>(value).context("decode current attachments")
+            }) {
+            Ok(inventory) => Some(inventory),
+            Err(error) => {
+                details.push(format!("could not recheck attached clients: {error:#}"));
+                None
+            },
+        }
+    } else {
+        None
+    };
+    let mut matching_client_replied = false;
+    let mut unidentified = false;
+    let mut departed = false;
+    for (id, mut failure, error) in failed_probes {
+        if latest
+            .as_ref()
+            .is_some_and(|inventory| !inventory.clients.iter().any(|client| client.id == id))
+        {
+            failure = FailedRequest::Disconnected;
+        }
+        match failure {
+            FailedRequest::Disconnected => {
+                departed = true;
+                details.push(format!("client {id}: {error:#} (no longer attached)"));
+            },
+            FailedRequest::Inventory => {
+                unidentified = true;
+                details.push(format!(
+                    "could not identify the installation for client {id}: {error:#}"
+                ));
+            },
+            FailedRequest::Rollback => {
+                matching_client_replied = true;
+                details.push(format!("client {id}: {error:#}"));
+            },
+        }
+    }
+    if !matching_client_replied {
+        if unidentified {
+            details.push(
+                "If a client update is still running, wait for it to finish and retry recovery"
+                    .into(),
+            );
+        }
+        if departed {
+            details.push("Reconnect its client and retry recovery".into());
+        }
+    }
+    bail!(
+        "rollback failed for {}: {}",
+        participant.installation.executable.display(),
+        details.join("; ")
     )
 }
 
@@ -2098,8 +2152,11 @@ pub(super) fn manual_commit_candidates(
     let mut candidates = Vec::new();
     // Validate every matching attachment before issuing any cleanup request.
     for client in clients.iter().filter(|client| client.supports_update) {
-        let identity = inspect(client.id)?;
-        if manual_commit_matches(release, expected, &identity, client.supports_source_update)? {
+        let identity =
+            inspect(client.id).with_context(|| format!("inspect client {}", client.id))?;
+        if manual_commit_matches(release, expected, &identity, client.supports_source_update)
+            .with_context(|| format!("verify client {}", client.id))?
+        {
             candidates.push(client.id);
         }
     }
@@ -2326,14 +2383,26 @@ fn commit(
         }
         match commit_participant(paths, store, index, source.as_deref_mut(), replacement) {
             Ok(_) => set_installation_state(&mut store.journal, index, "committed"),
-            Err(error) => failures.push(format!("{error:#}")),
+            Err(error) => {
+                let installation = &store.journal.participants[index].installation;
+                failures.push(format!(
+                    "{} on {} (data directory {}): {error:#}",
+                    installation.executable.display(),
+                    installation.host,
+                    installation.data_dir.display()
+                ));
+            },
         }
         store.save()?;
     }
     if !failures.is_empty() {
+        let message = format!(
+            "the replacement session is active; some installations still require commitment (backups retained): {}",
+            failures.join("; ")
+        );
         store.journal.errors.extend(failures);
         store.phase(Phase::RecoveryRequired)?;
-        bail!("the replacement session is active; some installations still require commitment (backups retained)");
+        bail!("{message}");
     }
     if let Some(source) = source {
         verify_identity(source, &operation, &source_identity(store)?)?;

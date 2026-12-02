@@ -71,27 +71,52 @@ pub(crate) fn recover_session(
         journal::Phase::Discover if store.journal.source.is_none() => {
             // Discovery saves the source inventory before starting any update work.
             // A different server may already own the original socket name.
-            let reason = format!("Update {operation} ended before recording the identity of session {session}. Start a new update in the intended session.");
+            let reason = format!(
+                "Update {operation} ended before recording the identity of session {session}."
+            );
             store.journal.errors.push(reason.clone());
             store.phase(journal::Phase::Failed)?;
-            bail!("{reason}");
+            bail!("{reason} Start a new update in the intended session.");
         },
         _ => {
             anyhow::ensure!(
                 store.journal.source.is_some(),
                 "update {operation} has no recorded source identity for session {session}"
             );
+            eprintln!(
+                "Recovering session {session}, update {operation} (recorded phase {:?}).",
+                store.journal.phase
+            );
+            if store.journal.source_build && store.journal.phase == journal::Phase::Discover {
+                eprintln!(
+                    "Follow compilation in the Yinz source update pane or its log at {}.",
+                    store.directory.join("source/build.log").display()
+                );
+            }
             coordinator::run_store(paths, store)?
         },
     };
     let outcome = match journal.phase {
-        journal::Phase::Complete if journal.handoff_committed => "The updated installation was kept.",
+        journal::Phase::Complete if journal.handoff_committed => {
+            "The updated installation was kept."
+        },
         journal::Phase::Complete => "The installation was already up to date.",
-        journal::Phase::Failed if journal.source_restored => "The previous installation was restored. Start a new update in the intended session to try again.",
-        journal::Phase::Failed => "The update did not take effect. Start a new update in the intended session to try again.",
-        phase => bail!("Update {} for session {session} still requires recovery (phase {phase:?}).", journal.operation),
+        journal::Phase::Failed if journal.source_restored => {
+            "The previous installation was restored."
+        },
+        journal::Phase::Failed => "The update did not take effect.",
+        phase => bail!(
+            "Update {} for session {session} still requires recovery (phase {phase:?}).",
+            journal.operation
+        ),
     };
     println!("Session {session}, update {}: {outcome}", journal.operation);
+    if journal.phase == journal::Phase::Failed {
+        if let Some(reason) = journal.errors.last() {
+            println!("Last recorded error: {reason}");
+        }
+        println!("Start a new update in the intended session to try again.");
+    }
     Ok(())
 }
 
