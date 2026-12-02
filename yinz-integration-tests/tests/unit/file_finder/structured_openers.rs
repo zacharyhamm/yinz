@@ -201,6 +201,7 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
             && p.pane_info.is_focused));
     assert_eq!(
         yinz.run_cli_action(CliAction::ClosePane {
+            pane_ref: None,
             pane_id: Some(reader.pane_info.id.to_string())
         }),
         0

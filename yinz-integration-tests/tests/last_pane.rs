@@ -35,6 +35,7 @@ fn closing_the_only_pane_from_the_cli_ends_the_session() {
 
     assert_eq!(
         yinz.run_cli_action(CliAction::ClosePane {
+            pane_ref: None,
             pane_id: Some(format!("terminal_{}", terminal.terminal_id())),
         }),
         0

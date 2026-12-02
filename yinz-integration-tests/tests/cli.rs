@@ -339,6 +339,7 @@ fn a_plain_blocking_command_outlives_an_unrelated_pane_closing() {
     });
 
     yinz.run_cli_action(CliAction::ClosePane {
+        pane_ref: None,
         pane_id: Some(format!("terminal_{}", unrelated.terminal_id())),
     });
     yinz.wait_until("unrelated pane closed", |grid_snapshot| {

@@ -1638,6 +1638,7 @@ fn cli_and_ctrl_c_closes_destroy_replacement_chains_and_preserve_input() {
             send_cli_action_to_server(
                 &session_metadata,
                 CliAction::ClosePane {
+                    pane_ref: None,
                     pane_id: Some(route.to_owned()),
                 },
                 ClientId::new(10),

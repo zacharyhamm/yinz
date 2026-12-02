@@ -124,6 +124,7 @@ fn ordinary_checkout_panes_follow_program_osc_and_manual_titles() {
     });
     assert_eq!(
         yinz.run_cli_action(CliAction::ClosePane {
+            pane_ref: None,
             pane_id: Some(second.terminal_id().to_string()),
         }),
         0
@@ -456,6 +457,7 @@ fn tab_projects_follow_cwd_changes_and_pane_closure_without_agent() {
     wait_for_tab(&yinz, "project-alpha:main + project-beta:main", &[]);
     assert_eq!(
         yinz.run_cli_action(CliAction::ClosePane {
+            pane_ref: None,
             pane_id: Some(first.terminal_id().to_string()),
         }),
         0

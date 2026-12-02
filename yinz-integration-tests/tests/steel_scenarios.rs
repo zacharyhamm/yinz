@@ -929,7 +929,10 @@ fn steel_palette_shared_clients_reload_and_unload_keep_separate_views() {
     });
     // Closing the focused plugin leaves the terminal and both clients' palettes alive.
     assert_eq!(
-        yinz.run_cli_action(CliAction::ClosePane { pane_id: None }),
+        yinz.run_cli_action(CliAction::ClosePane {
+            pane_ref: None,
+            pane_id: None
+        }),
         0
     );
     yinz.wait_until("unload removes first client's provider entries", |grid| {
@@ -1006,8 +1009,10 @@ fn steel_unload_awaits_commands_on_reload_close_self_pane_close_and_shutdown() {
                 });
             },
             "pane" => {
-                let (code, output) =
-                    yinz.run_cli_action_reporting(CliAction::ClosePane { pane_id: None });
+                let (code, output) = yinz.run_cli_action_reporting(CliAction::ClosePane {
+                    pane_ref: None,
+                    pane_id: None,
+                });
                 assert_eq!(code, 0, "{output}");
                 yinz.wait_until("close removes the pane", |grid| {
                     !grid.contains("replacement fixture ready")

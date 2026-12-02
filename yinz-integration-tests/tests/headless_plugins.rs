@@ -333,6 +333,7 @@ fn closing_a_headless_plugin_by_id_unloads_it_and_returns() {
     );
     // Before this was answered, a close of a headless id waited forever for a pane to close.
     let (status, output) = yinz.run_cli_action_reporting(CliAction::ClosePane {
+        pane_ref: None,
         pane_id: Some(format!("plugin_{id}")),
     });
     assert_eq!(status, 0, "{output}");

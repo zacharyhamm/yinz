@@ -439,6 +439,7 @@ pub fn send_cli_close_pane_with_pane_id() {
     );
     std::thread::sleep(std::time::Duration::from_millis(100));
     let cli_action = CliAction::ClosePane {
+        pane_ref: None,
         pane_id: Some("terminal_0".to_string()),
     };
     send_cli_action_to_server(&session_metadata, cli_action, client_id);
