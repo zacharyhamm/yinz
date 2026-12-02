@@ -184,10 +184,11 @@ impl CliArgs {
                 // still see a global --remote that follows it. The original
                 // parse determines whether the invocation is valid.
                 let diagnostic = Self::command();
-                let layout = diagnostic
+                let root_flags: Vec<_> = diagnostic
                     .get_arguments()
-                    .find(|arg| arg.get_id() == "layout")
-                    .cloned();
+                    .filter(|arg| matches!(arg.get_id().as_str(), "layout" | "session"))
+                    .cloned()
+                    .collect();
                 let partial = diagnostic
                     .mut_subcommand("terminal", |terminal| {
                         let create = terminal
@@ -196,7 +197,10 @@ impl CliArgs {
                             .cloned();
                         // Leave help to the real parser for the selected grammar.
                         terminal.mut_subcommand("options", |options| {
-                            options.disable_help_flag(true).args(layout).args(create)
+                            options
+                                .disable_help_flag(true)
+                                .args(root_flags)
+                                .args(create)
                         })
                     })
                     .ignore_errors(true)
@@ -2893,6 +2897,9 @@ pub struct TerminalArgs {
 impl TerminalArgs {
     fn misplaced_option_hint(&self, flag: &str, remote: bool) -> Option<String> {
         let hint = match flag {
+            "--session" | "-s" if remote => "use the session name after `terminal --remote HOST` and configure the session on the remote host",
+            "--session" | "-s" if self.session_name.is_none() && self.session_options() == Some(&CliOptions::default()) => "to select that session, move --session and its value before `terminal` and remove the lone `options` session name from your original command",
+            "--session" | "-s" => "move --session and its value before `terminal` in your original command. Use it as the only destination selector",
             "--layout" | "-l" if remote => "configure the session layout on the remote host",
             "--layout" | "-l" => "move --layout and its value before `terminal` in your original command",
             "--startup-mode" => "move --startup-mode and its value before `options` in your original command",

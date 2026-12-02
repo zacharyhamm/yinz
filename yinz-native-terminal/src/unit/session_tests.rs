@@ -499,6 +499,32 @@ fn initial_launch_uses_the_only_session_generates_when_empty_and_rejects_ambigui
 }
 
 #[test]
+fn native_session_options_retry_with_root_session_keeps_destination_and_overrides() {
+    let opts = parse_native(
+        &[
+            "yinz",
+            "--session",
+            "production",
+            "terminal",
+            "--create",
+            "options",
+            "--pane-frames",
+            "false",
+        ]
+        .map(std::ffi::OsStr::new),
+    );
+    let Some(yinz_cli::args::Command::Terminal(args)) = &opts.command else {
+        panic!("expected terminal")
+    };
+    assert!(args.create);
+    assert_eq!(args.session_options().unwrap().pane_frames, Some(false));
+    assert_eq!(
+        select_session_name(args, &opts, &sessions(&["unrelated"]), None).unwrap(),
+        "production"
+    );
+}
+
+#[test]
 fn native_session_options_ambiguous_retry_keeps_overrides() {
     use std::ffi::OsStr;
     let ranked = sessions(&["options", "another"]);

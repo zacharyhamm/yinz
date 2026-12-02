@@ -124,8 +124,8 @@ Each cause has its own message and suggested action:
 
 | Cause | Message and action |
 |---|---|
-| Several sessions, none named | Lists the running sessions; choose one with `yinz terminal <session>` |
-| Named session missing | Names `yinz terminal --create <session>` and the running sessions |
+| Several sessions, none named | Choose a listed name. If you supplied session options, add `--session=NAME` before `terminal` in your original command. Otherwise, run `yinz terminal <session>`. |
+| Named session missing | To create it with your session options, add `--create` immediately after `terminal` in your original command. Otherwise, run `yinz terminal --create <session>`. |
 | Named session unresponsive | Its server holds the socket but does not answer; use `yinz kill-session` or `yinz delete-session --force`. `--create` does not replace it |
 | Named session not reachable | The socket is denied, for example by a sandbox, with the remedy |
 | Invalid configuration or layout | The file, line and setting, or the layout's room hint (`--rows`/`--cols`) |

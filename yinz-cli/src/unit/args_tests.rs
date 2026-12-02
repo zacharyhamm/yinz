@@ -130,6 +130,54 @@ fn native_session_options_misplaced_flags_keep_their_meaning() {
 }
 
 #[test]
+fn native_session_options_misplaced_session_selector() {
+    use clap::error::ErrorKind;
+
+    let argv = [
+        "yinz",
+        "terminal",
+        "--create",
+        "options",
+        "--pane-frames",
+        "false",
+        "--session",
+        "production",
+    ];
+    let error = try_parse_cli(argv).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+    let text = error.to_string();
+    assert!(
+        text.contains("move --session and its value before `terminal` in your original command"),
+        "{text}"
+    );
+    assert!(!text.contains("--session-name"), "{text}");
+
+    let literal = try_parse_cli([
+        "yinz",
+        "terminal",
+        "--create",
+        "options",
+        "--session",
+        "production",
+    ])
+    .unwrap_err()
+    .to_string();
+    assert!(
+        literal.contains("remove the lone `options` session name"),
+        "{literal}"
+    );
+
+    let remote = try_parse_cli(argv.into_iter().chain(["--remote=box"]))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        remote.contains("configure the session on the remote host"),
+        "{remote}"
+    );
+    assert!(!remote.contains("--session-name"), "{remote}");
+}
+
+#[test]
 fn native_session_options_misplaced_create_index_retries_keep_overrides() {
     let mut argv = vec![
         "yinz",
