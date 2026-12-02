@@ -148,3 +148,32 @@ fn named_bootstrap_eligibility_uses_the_checked_client_selection() {
     fs::remove_file(&file).unwrap();
     assert!(Config::load_named_config(&next).is_err());
 }
+
+#[test]
+fn named_first_run_with_only_system_layers_bootstraps_the_user() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let system = root.path().join("etc/yinz");
+    let search = yinz_runtime::ConfigSearch::new(
+        Some(home.clone()),
+        root.path().join("platform"),
+        system.clone(),
+    );
+    fs::create_dir_all(system.join("config.d")).unwrap();
+    fs::write(system.join("config.d/site.kdl"), "mouse_mode false").unwrap();
+    let (_, choice) = Config::select_named_config(None, None, &search).unwrap();
+    assert_eq!(choice.main, Some(home.join("config.kdl")));
+    assert_eq!(choice.layer_destination(), Some(system.as_path()));
+    let (config, allowed) = Config::load_named_config(&choice).unwrap();
+    assert_eq!(config.options.mouse_mode, Some(false));
+    assert!(allowed);
+    assert!(!home.exists());
+    let file = choice.main.unwrap();
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    assert!(write_first_run_config(&assets(&file)));
+    assert_eq!(fs::read_to_string(&file).unwrap(), FIRST_RUN_CONFIG);
+    assert!(!system.join("config.kdl").exists());
+    let (_, restart) = Config::select_named_config(None, None, &search).unwrap();
+    assert_eq!(restart.main, Some(file));
+    assert!(!Config::load_named_config(&restart).unwrap().1);
+}

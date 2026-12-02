@@ -633,11 +633,13 @@ impl Config {
                 .map(|dir| absolute(&dir))
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let layer_dir = if directory.is_some() {
-            dirs.first().cloned()
-        } else {
-            dirs.iter().find(|dir| dir.exists()).cloned()
-        };
+        let layer_dir = directory
+            .map(Path::to_path_buf)
+            .or_else(|| search.find_default_config_dir());
+        let bootstrap_dir = directory
+            .map(Path::to_path_buf)
+            .or_else(|| search.user_bootstrap_dir(layer_dir.as_deref()));
+        let layer_dir = layer_dir.as_deref().map(absolute).transpose()?;
         let implicit = layer_dir
             .as_ref()
             .map(|dir| dir.join(DEFAULT_CONFIG_FILE_NAME));
@@ -649,19 +651,17 @@ impl Config {
             },
         };
         let required = selected.is_some();
-        // Bootstrap beside the drop-ins so creating the main cannot shadow their directory
-        // on the next launch. With no existing directory, prefer the first search candidate.
         let layers = if main.is_none() {
             layer_dir.or_else(|| dirs.first().cloned())
         } else {
             // An explicit file with no layer directory resolves repositories beside the file.
             layer_dir
         };
-        let main = selected.or_else(|| {
-            layers
-                .as_ref()
-                .map(|dir| dir.join(DEFAULT_CONFIG_FILE_NAME))
-        });
+        let main = selected.or(bootstrap_dir
+            .as_deref()
+            .map(absolute)
+            .transpose()?
+            .map(|dir| dir.join(DEFAULT_CONFIG_FILE_NAME)));
         let mut choice = yinz_runtime::session_checkpoint::NamedConfig {
             candidates: dirs,
             main,
@@ -1709,6 +1709,50 @@ impl DiskConfigHistory {
     }
 }
 
+pub enum ConfigWatchDirs {
+    /// Without an explicit directory, discover conventional layers on each reload.
+    Session {
+        config_dir: Option<PathBuf>,
+        search: ConfigSearch,
+    },
+    /// Keep the client's selection even when a directory for future drop-ins appears later.
+    Named(yinz_runtime::session_checkpoint::NamedConfig),
+}
+
+impl ConfigWatchDirs {
+    fn layers(&self) -> Option<PathBuf> {
+        match self {
+            Self::Session { config_dir, search } => {
+                resolve_config_dir(config_dir.as_deref(), search)
+            },
+            Self::Named(choice) => choice.layer_destination().map(Path::to_path_buf),
+        }
+    }
+
+    fn repository_dir<'a>(&'a self, layers: Option<&'a Path>) -> Option<&'a Path> {
+        match self {
+            Self::Session { .. } => layers,
+            Self::Named(choice) => choice.layers.as_deref(),
+        }
+    }
+
+    pub async fn watch<F, Fut>(self, config_file_path: PathBuf, on_config_change: F)
+    where
+        F: Fn(DiskConfigChange) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        watch_config_file_changes_inner(
+            config_file_path,
+            self,
+            on_config_change,
+            || {},
+            || {},
+            |_| {},
+        )
+        .await;
+    }
+}
+
 /// Watch the config file and its drop-ins. Without `config_dir`, each reload asks `search` for
 /// the first existing conventional config dir, so one created after startup is found.
 pub async fn watch_config_file_changes<F, Fut>(
@@ -1720,23 +1764,18 @@ pub async fn watch_config_file_changes<F, Fut>(
     F: Fn(DiskConfigChange) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
 {
-    watch_config_file_changes_inner(
-        config_file_path,
-        config_dir,
+    ConfigWatchDirs::Session {
+        config_dir: config_dir.map(Path::to_path_buf),
         search,
-        on_config_change,
-        || {},
-        || {},
-        |_| {},
-    )
+    }
+    .watch(config_file_path, on_config_change)
     .await;
 }
 
 // Tests can observe registration, main-file loss and reads through the production loop.
 async fn watch_config_file_changes_inner<F, Fut>(
     config_file_path: PathBuf,
-    config_dir: Option<&Path>,
-    search: ConfigSearch,
+    dirs: ConfigWatchDirs,
     on_config_change: F,
     on_ready: impl FnOnce() + Send,
     on_main_lost: impl Fn() + Send,
@@ -1806,20 +1845,21 @@ async fn watch_config_file_changes_inner<F, Fut>(
 
     fn load_config_and_theme_dir(
         config_file_path: &Path,
-        config_dir: Option<&Path>,
+        dirs: &ConfigWatchDirs,
         main_text: &str,
-        search: &ConfigSearch,
     ) -> Result<(DiskConfigObservation, Option<PathBuf>), ReloadError> {
         let mode = ConfigRead::Checked;
         let mut managed_revision = None;
-        let config_dir = resolve_config_dir(config_dir, search);
-        let config = Config::load_layers(
+        let config_dir = dirs.layers();
+        let repository_dir = dirs.repository_dir(config_dir.as_deref());
+        let config = Config::read_selected_layers(
             Some(config_file_path),
             config_dir.as_deref(),
             mode,
             |_| Ok(main_text.to_owned()),
             Some(&mut managed_revision),
         )
+        .and_then(|config| config.resolve_repositories_in(Some(config_file_path), repository_dir))
         .map_err(ReloadError::Config)?;
         let host_axes = [
             config.terminal.initial_columns,
@@ -1827,7 +1867,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
         ];
         let mut config = merge_default_layout(config, config_dir.clone(), mode)
             .map_err(ReloadError::SelectedLayout)?
-            .resolve_repositories_in(Some(config_file_path), config_dir.as_deref())
+            .resolve_repositories_in(Some(config_file_path), repository_dir)
             .map_err(ReloadError::Config)?;
         let config_options = apply_themes_with(&mut config, None, config_dir.clone(), mode)
             .map_err(ReloadError::Config)?;
@@ -1844,10 +1884,8 @@ async fn watch_config_file_changes_inner<F, Fut>(
         ))
     }
 
-    fn existing_overlay_dir(config_dir: Option<&Path>, search: &ConfigSearch) -> Option<PathBuf> {
-        search
-            .config_overlay_dir_or_default(config_dir.map(Path::to_path_buf))
-            .filter(|dir| dir.is_dir())
+    fn existing_overlay_dir(dirs: &ConfigWatchDirs) -> Option<PathBuf> {
+        home::get_config_overlay_dir(dirs.layers()).filter(|dir| dir.is_dir())
     }
 
     fn event_is_in_theme_dir(event: &Event, theme_dir: Option<&Path>) -> bool {
@@ -1880,7 +1918,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
         // Register the drop-in directory before reading the baseline. The session loaded its
         // configuration before this watcher started, so a drop-in created during the baseline
         // read is already in the baseline: only its discovery after registration publishes it.
-        let mut watched_overlay_dir = existing_overlay_dir(config_dir, &search);
+        let mut watched_overlay_dir = existing_overlay_dir(&dirs);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut watcher = match PollWatcher::new(
             move |res: Result<Event, notify::Error>| {
@@ -1910,7 +1948,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
             on_main_read(&main.text);
         }
         let watched_theme_dir = initial_main.as_ref().ok().and_then(|main| {
-            match load_config_and_theme_dir(&config_file_path, config_dir, &main.text, &search) {
+            match load_config_and_theme_dir(&config_file_path, &dirs, &main.text) {
                 Ok((observation, theme_dir)) => {
                     if disk_history.previous.is_none() {
                         disk_history.previous = Some(observation);
@@ -1988,7 +2026,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
                         }
                     },
                     _ = presence_probe.tick() => {
-                        let overlay_dir = existing_overlay_dir(config_dir, &search);
+                        let overlay_dir = existing_overlay_dir(&dirs);
                         let changed = overlay_dir != watched_overlay_dir || overlay_watch_failed;
                         if changed {
                             overlay_watch_failed = false;
@@ -2044,8 +2082,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
             settle_at = None;
 
             let (config, theme_dir) =
-                match load_config_and_theme_dir(&config_file_path, config_dir, &main.text, &search)
-                {
+                match load_config_and_theme_dir(&config_file_path, &dirs, &main.text) {
                     Ok(loaded) => loaded,
                     Err(error) => {
                         dependency_retry_pending |= error.retries_dependency();

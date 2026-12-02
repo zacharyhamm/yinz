@@ -1862,6 +1862,19 @@ fn run_server(
                         )
                     })
                     .context("initialize session workers")?;
+                    if let Some(config_file_path) = cli_assets.config_file_path.clone() {
+                        startup_stage("server.watch_config", || {
+                            use yinz_config::config::ConfigWatchDirs;
+                            let dirs = match &named {
+                                Some(selection) => ConfigWatchDirs::Named(selection.config.clone()),
+                                None => ConfigWatchDirs::Session {
+                                    config_dir: cli_assets.config_dir.clone(),
+                                    search: paths.config().clone(),
+                                },
+                            };
+                            report_changes_in_config_file(config_file_path, dirs, to_server.clone())
+                        });
+                    }
                     let session = starting_session
                         .as_mut()
                         .context("session workers were initialized")?;
@@ -3836,16 +3849,6 @@ fn init_session(
             )),
             global_async_runtime::get_tokio_runtime().handle(),
         ));
-    }
-    if let Some(config_file_path) = cli_assets.config_file_path.clone() {
-        startup_stage("server.watch_config", || {
-            report_changes_in_config_file(
-                config_file_path,
-                cli_assets.config_dir.as_deref(),
-                context.paths.config().clone(),
-                to_server.clone(),
-            )
-        });
     }
 
     log::info!(

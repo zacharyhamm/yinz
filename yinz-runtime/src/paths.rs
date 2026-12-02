@@ -149,6 +149,16 @@ impl ConfigSearch {
         self.xdg.clone()
     }
 
+    /// Keep a first-run file beside existing per-user layers. System layers may be
+    /// read at startup, but a per-user bootstrap belongs in the preferred user directory.
+    pub fn user_bootstrap_dir(&self, layers: Option<&Path>) -> Option<PathBuf> {
+        if layers.is_some() && layers == self.xdg.as_deref() {
+            self.xdg.clone()
+        } else {
+            self.home.clone().or_else(|| self.xdg.clone())
+        }
+    }
+
     /// Order in which config directories are checked.
     pub fn default_config_dirs(&self) -> Vec<Option<PathBuf>> {
         vec![self.home.clone(), self.xdg.clone(), self.system.clone()]

@@ -1,6 +1,6 @@
 //! Session configuration, live reconfiguration and persistence.
 use super::*;
-use yinz_config::config::{watch_config_file_changes, ManagedConfigRevision};
+use yinz_config::config::{ConfigWatchDirs, ManagedConfigRevision};
 use yinz_config::screen_config::ApplicationThemeConfig;
 use yinz_types::input::native_terminal::TerminalConfig;
 use yinz_types::keys::KeyWithModifier;
@@ -1217,23 +1217,16 @@ fn save_rebound_keys(
 
 pub(super) fn report_changes_in_config_file(
     config_file_path: PathBuf,
-    config_dir: Option<&Path>,
-    search: yinz_runtime::ConfigSearch,
+    dirs: ConfigWatchDirs,
     to_server: SenderWithContext<ServerInstruction>,
 ) {
-    let config_dir = config_dir.map(Path::to_path_buf);
     global_async_runtime::get_tokio_runtime().spawn(async move {
-        watch_config_file_changes(
-            config_file_path,
-            config_dir.as_deref(),
-            search,
-            move |new_config| {
-                let to_server = to_server.clone();
-                async move {
-                    let _ = to_server.send(ServerInstruction::ConfigWrittenToDisk(new_config));
-                }
-            },
-        )
+        dirs.watch(config_file_path, move |new_config| {
+            let to_server = to_server.clone();
+            async move {
+                let _ = to_server.send(ServerInstruction::ConfigWrittenToDisk(new_config));
+            }
+        })
         .await;
     });
 }

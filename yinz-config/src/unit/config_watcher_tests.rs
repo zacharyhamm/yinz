@@ -28,6 +28,21 @@ impl Watching {
         config_dir: PathBuf,
         on_main_read: impl Fn(&str) + Send + 'static,
     ) -> Self {
+        Self::start_with_dirs(
+            main,
+            ConfigWatchDirs::Session {
+                config_dir: Some(config_dir),
+                search: ConfigSearch::empty(),
+            },
+            on_main_read,
+        )
+    }
+
+    fn start_with_dirs(
+        main: PathBuf,
+        dirs: ConfigWatchDirs,
+        on_main_read: impl Fn(&str) + Send + 'static,
+    ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -42,8 +57,7 @@ impl Watching {
         let task = runtime.spawn(async move {
             watch_config_file_changes_inner(
                 main,
-                Some(&config_dir),
-                yinz_runtime::ConfigSearch::empty(),
+                dirs,
                 move |config| {
                     received.lock().push(Publication {
                         config: config.config,
@@ -104,6 +118,48 @@ impl Watching {
             |changes| format!("{:?}", changes.last().map(|change| &change.config.terminal)),
         );
     }
+}
+
+#[test]
+fn named_main_reload_preserves_repository_base_and_discovers_new_drop_ins() {
+    use yinz_types::input::layout::RunPluginLocation;
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let main = project.join("config.kdl");
+    let text = r#"plugins { local repo="./tools"; }"#;
+    std::fs::write(&main, text).unwrap();
+    let home = root.path().join("home");
+    let search = ConfigSearch::new(
+        Some(home.clone()),
+        root.path().join("platform"),
+        root.path().join("system"),
+    );
+    let (initial, choice) = Config::select_named_config(Some(&main), None, &search).unwrap();
+    let location = &initial.plugins.aliases["local"].location;
+    let RunPluginLocation::Git(plugin) = location else {
+        panic!("expected local repository")
+    };
+    assert_eq!(Path::new(&plugin.repo), project.join("tools"));
+    let watcher = Watching::start_with_dirs(main.clone(), ConfigWatchDirs::Named(choice), |_| {});
+    let expect_mouse_mode = |value| {
+        watcher
+            .changes
+            .wait_until("published mouse mode", WAIT, |changes| {
+                let config = &changes.last()?.config;
+                (config.options.mouse_mode == Some(value)).then(|| {
+                    assert_eq!(&config.plugins.aliases["local"].location, location);
+                })
+            });
+    };
+    std::fs::write(&main, format!("{text}\nmouse_mode false")).unwrap();
+    expect_mouse_mode(false);
+    assert!(!home.exists());
+    watcher.clear();
+    let overlays = home.join("config.d");
+    std::fs::create_dir_all(&overlays).unwrap();
+    std::fs::write(overlays.join("user.kdl"), "mouse_mode true").unwrap();
+    expect_mouse_mode(true);
 }
 
 impl Drop for Watching {
