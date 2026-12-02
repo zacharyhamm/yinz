@@ -17,6 +17,7 @@ function validDestinations(data) {
 function validLaunchChoices(data) {
   const strings = (values) => Array.isArray(values) && values.every((value) => typeof value === 'string');
   return typeof data?.server_instance === 'string' && data.server_instance.trim().length > 0
+    && typeof data.session === 'string' && data.session.length > 0
     && strings(data.providers) && strings(data.projects) && Array.isArray(data.worktrees)
     && data.worktrees.every((tree) => typeof tree?.path === 'string' && tree.path.length > 0
       && (tree.branch === null || typeof tree.branch === 'string'));
@@ -84,10 +85,11 @@ function savedLaunch(storage) {
   return null;
 }
 
-export function StartSheet({ env, onClose, onLaunched }) {
+export function StartSheet({ env, groupKey, onUseActiveGroup, onClose, onLaunched }) {
   const mounted = useRef(true);
   useLayoutEffect(() => () => { mounted.current = false; }, []);
   const [pending, setPending] = useState(() => savedLaunch(env.session));
+  const [destinationClosed, setDestinationClosed] = useState(false);
   const [confirmForget, setConfirmForget] = useState(false);
   const [forgetError, setForgetError] = useState('');
   const [provider, setProvider] = useState('');
@@ -108,8 +110,10 @@ export function StartSheet({ env, onClose, onLaunched }) {
     setForgetError('');
     let body = pending;
     if (!body) {
+      const [session, group] = groupKey ? JSON.parse(groupKey) : [];
       const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
       body = { submission_id: choices.data.server_instance + '.' + nonce, kind: provider, project,
+        ...(group != null && session === choices.data.session ? { group } : {}),
         checkout: create ? { type: 'new', branch: branch.trim() } : { type: 'existing', path: checkout } };
       if (!env.session.set(pendingLaunchKey, JSON.stringify(body)).ok) {
         return { message: 'Allow session storage so this launch can be recovered.' };
@@ -118,6 +122,7 @@ export function StartSheet({ env, onClose, onLaunched }) {
     }
     const r = await env.api.post('/api/agent/launch', body);
     if (!mounted.current) return r;
+    setDestinationClosed(body.group != null && r.code === 'destination_closed');
     if (r.ok && (typeof r.data?.pane_id !== 'string' || typeof r.data.session !== 'string' || r.data.kind !== body.kind)) return { kind: 'malformed' };
     if (r.ok) {
       const expiresAt = body.kind === 'muse' ? null : Date.now() + 60000;
@@ -125,12 +130,17 @@ export function StartSheet({ env, onClose, onLaunched }) {
     }
     return r;
   }
-  function forget() {
+  function forget(useActiveGroup = false) {
     if (!env.session.remove(pendingLaunchKey).ok) {
       setForgetError('Could not remove the saved launch from this browser tab.');
       return;
     }
     setForgetError('');
+    if (useActiveGroup) {
+      onUseActiveGroup(pending.group);
+      return;
+    }
+    setDestinationClosed(false);
     setPending(null);
     retry();
   }
@@ -139,6 +149,7 @@ export function StartSheet({ env, onClose, onLaunched }) {
     confirmLabel="Forget launch" danger onConfirm=${forget} onClose=${() => setConfirmForget(false)} />`;
   if (pending) return html`<${ActionForm} id="sheet-start" title="Start agent" label="Check launch" submit=${launch} onClose=${onClose}>
     <p>${pending.kind} in ${pending.project} · ${pending.checkout.branch ?? pending.checkout.path}</p>
+    ${destinationClosed ? html`<button type="button" class="button" onClick=${() => forget(true)}>Start in active group</button>` : null}
     <button type="button" class="link-button" onClick=${() => setConfirmForget(true)}>Forget launch</button>
     ${forgetError ? html`<p class="error-text" role="alert">${forgetError}</p>` : null}
   <//>`;

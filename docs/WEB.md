@@ -332,8 +332,10 @@ plugin configuration or secrets.
 - The **+** button in the Agents header opens **Start agent**, even when the list is empty. Choose a provider,
   a registered project, and a checkout by branch and path. A detached checkout
   appears as **Detached HEAD**. **Create new worktree** asks for a branch and
-  uses the same directory and base as the command palette. Yinz places the pane
-  in the serving session. The Agents page waits up to 60 seconds for the provider
+  uses the same directory and base as the command palette. Each agent opens in a fresh
+  Yinz tab in the group displayed on the Agents page. When the page shows another
+  session’s group or has no identified group, the new tab opens in the serving
+  session’s active group. The Agents page waits up to 60 seconds for the provider
   to report a conversation. It checks the launch receipt and live agent identity
   before opening the conversation. Choose **Dismiss** or leave the page to stop waiting.
   If the response is lost, the wait expires, or the server or worker changes,
@@ -342,7 +344,9 @@ plugin configuration or secrets.
   If the outcome stays unknown after a restart, check the agent list before
   starting another agent. The original may already be running. **Forget launch**
   asks for confirmation before clearing the saved submission and refreshing
-  the choices. **Cancel** keeps it available.
+  the choices. **Cancel** keeps it available. If Yinz confirms the destination
+  group closed, **Start in active group** opens a fresh submission for the
+  serving session’s active group.
 - In a serving-session agent's **More actions** menu, **Move agent** shows its
   location and lets you choose a group and tab by name and ID. You can also
   create a tab in an existing group, or create a group and move into its first

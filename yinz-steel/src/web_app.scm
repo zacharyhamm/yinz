@@ -312,7 +312,7 @@
   (%web-app-get "/api/agent/launch-choices" "launch_choices" (hash "project" %web-app-identity) %web-app-same %web-app-same)
   (%web-app-post "/api/agent/launch" "launch"
     (hash "kind" %web-app-identity "project" %web-app-identity "checkout" (%web-app-keep hash?)
-      "submission_id" %web-app-launch-id)
+      "group" (%web-app-keep (lambda (id) (%web-app-integer? id 0 4294967295))) "submission_id" %web-app-launch-id)
     (%web-app-require "kind" "project" "checkout" "submission_id") %web-app-same)
   (%web-app-post "/api/agent/launch-status" "launch_status"
     (hash "submission_id" %web-app-launch-id "agent" %web-app-agent-ref)

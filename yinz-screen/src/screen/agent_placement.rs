@@ -314,6 +314,13 @@ impl Screen {
                 return Some(LaunchReason::InvalidRequest);
             }
             let tab_id = match &placement {
+                AgentPlacement::NewTabInGroup(group) => {
+                    let open = self.core.tabs.keys().any(|tab| {
+                        self.core.tab_group_ids.get(tab) == Some(group)
+                            && !self.core.deferred_tab_closes.contains(tab)
+                    });
+                    return (!open).then_some(LaunchReason::DestinationClosed);
+                },
                 AgentPlacement::ControllerStack(pane) => match self.tab_id_containing_pane(*pane) {
                     Some(tab) => Some(tab),
                     None => return Some(LaunchReason::ControllerClosed),
@@ -344,6 +351,32 @@ impl Screen {
             },
         }
         result
+    }
+
+    fn reserve_new_agent_tab(
+        &mut self,
+        invoked_with: Option<Run>,
+        client_id: ClientId,
+        name: Option<String>,
+        group: Option<u32>,
+    ) -> Result<TabId, String> {
+        let id = self
+            .new_tab_for_adopted_pane(invoked_with, client_id, false, true)
+            .map_err(|error| format!("cannot create agent tab: {error:#}"))?;
+        if let Some(group) = group {
+            self.core.tab_group_ids.insert(id, group);
+        }
+        if let Some(tab) = self.core.tabs.get_mut(&id) {
+            tab.background_layout = true;
+            tab.agent_tab_waiting_for_pane = true;
+            // The pane arrives after the tab's layout lands; hold its slot.
+            tab.agent_layout_slot_expected = true;
+            if let Some(name) = name {
+                tab.name = name;
+                tab.set_user_named(true);
+            }
+        }
+        Ok(id)
     }
 
     pub(super) fn resolve_agent_tab(
@@ -379,23 +412,14 @@ impl Screen {
                 }
                 (id, false)
             },
-            AgentPlacement::NewTab(name) => {
-                let id = self
-                    .new_tab_for_adopted_pane(invoked_with, client_id, false, true)
-                    .map_err(|error| format!("cannot create agent tab: {error:#}"))?;
-                if let Some(tab) = self.core.tabs.get_mut(&id) {
-                    tab.agent_tab_waiting_for_pane = true;
-                    // The pane arrives after the tab's layout lands; hold its slot.
-                    tab.agent_layout_slot_expected = true;
-                }
-                if let Some(name) = name
-                    && let Some(tab) = self.core.tabs.get_mut(&id)
-                {
-                    tab.name = name;
-                    tab.set_user_named(true);
-                }
-                (id, true)
-            },
+            AgentPlacement::NewTab(name) => (
+                self.reserve_new_agent_tab(invoked_with, client_id, name, None)?,
+                true,
+            ),
+            AgentPlacement::NewTabInGroup(group) => (
+                self.reserve_new_agent_tab(invoked_with, client_id, None, Some(group))?,
+                true,
+            ),
             AgentPlacement::Automatic => {
                 return Err("automatic placement does not reserve a tab".into())
             },

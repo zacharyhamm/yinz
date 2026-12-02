@@ -22,13 +22,21 @@ impl LaunchRequest {
     /// Struct fields and environment maps have deterministic serialization order. Never store
     /// the serialized request: environment values can contain credentials.
     pub fn digest(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_vec(self).map(|bytes| {
-            Sha256::digest(bytes)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
-        })
+        // Keep new automatic CLI receipts distinct from the legacy group-less web digest.
+        serde_json::to_vec(&("effective-placement-v1", self)).map(hash_request)
     }
+
+    /// Older receipts hashed the submitted request before resolving automatic placement.
+    pub fn legacy_digest(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_vec(self).map(hash_request)
+    }
+}
+
+fn hash_request(bytes: Vec<u8>) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

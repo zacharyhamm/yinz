@@ -1637,10 +1637,20 @@ fn web_builtin_manage_agent_routes() {
         .as_array()
         .unwrap()
         .contains(&json!({"path": detached, "branch": null})));
+    assert_eq!(choices["session"], session.session_name());
     let instance = choices["server_instance"].as_str().unwrap();
     let launch = |id: &str, checkout| {
         json!({"submission_id":format!("{instance}.{id}"),"kind":"codex","project":"web-project","checkout":checkout}).to_string()
     };
+    let closed = json!({"submission_id":format!("{instance}.closed"), "kind":"codex",
+        "project":"web-project", "checkout":{"type":"existing","path":detached}, "group":u32::MAX})
+    .to_string();
+    for _ in 0..2 {
+        assert_eq!(
+            call(addr, "POST", "/api/agent/launch", Some(&token), &closed).error_code(409),
+            "destination_closed"
+        );
+    }
     let body = launch("first", json!({"type":"existing","path":detached}));
     assert_eq!(
         call(addr, "POST", "/api/agent/launch", None, &body).error_code(401),
@@ -1751,6 +1761,11 @@ fn web_builtin_manage_agent_routes() {
     );
     let inventory = call_ok(addr, "POST", "/api/agent/destinations", &token, &target);
     assert_eq!(inventory["current_tab"], row["location"]["tab"]["id"]);
+    assert_eq!(inventory["current_group"], 0);
+    assert_ne!(
+        inventory["current_tab"], 0,
+        "launch reused the initial shell tab"
+    );
     let moved = call_ok(addr, "POST", "/api/agent/move", &token,
         &json!({"agent":reference,"destination":{"type":"new_group","name":"Review","tab_name":"First"}}).to_string());
     assert_eq!(moved["ok"], true);
@@ -1780,6 +1795,46 @@ fn web_builtin_manage_agent_routes() {
                 .any(|tab| tab["id"] == moved_tab["id"] && tab["name"] == moved_tab["name"])
         })
     });
+
+    // The terminal still shows the original group. New launches and retries from
+    // the web group use a fresh tab per submission in the displayed group.
+    let group = &moved["location"]["group"]["id"];
+    let mut tabs = vec![moved_tab["id"].clone()];
+    for id in ["grouped-1", "grouped-2"] {
+        let mut request = json!({"submission_id":format!("{instance}.{id}"),"kind":"codex",
+            "project":"web-project","checkout":{"type":"existing","path":root},"group":group});
+        let body = request.to_string();
+        let started = call_ok(addr, "POST", "/api/agent/launch", &token, &body);
+        assert_eq!(
+            call_ok(addr, "POST", "/api/agent/launch", &token, &body),
+            started
+        );
+        let pane = session.expect_pty_spawn();
+        report_session_start(&session, &pane, "codex", id);
+        let rows = list();
+        let row = rows["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["pane_id"] == started["pane_id"])
+            .unwrap();
+        assert_eq!(&row["location"]["group"]["id"], group);
+        let tab = &row["location"]["tab"]["id"];
+        assert!(!tabs.contains(tab));
+        tabs.push(tab.clone());
+        request["group"] = inventory["current_group"].clone();
+        assert_eq!(
+            call(
+                addr,
+                "POST",
+                "/api/agent/launch",
+                Some(&token),
+                &request.to_string()
+            )
+            .error_code(409),
+            "launch_conflict"
+        );
+    }
 
     call_ok(addr, "POST", "/api/agent/close", &token, &target);
     assert!(list()["agents"]

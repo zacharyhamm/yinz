@@ -14,7 +14,7 @@ use yinz_bus::{
 use yinz_storage::data_access::DataAccess;
 use yinz_types::{
     agent::{
-        control::{validate_submission_id, AgentOutcome, AgentResponse},
+        control::{validate_submission_id, AgentOutcome, AgentPlacement, AgentResponse},
         launch::*,
     },
     command::CommandToRun,
@@ -328,6 +328,7 @@ pub(super) fn launch_with_prepare(
         opening_prompt,
         origin,
         title,
+        AgentPlacement::Automatic,
         |_| {
             Ok(LaunchPreflight {
                 prepare,
@@ -341,17 +342,25 @@ pub(super) fn launch_with_prepare(
 /// carry the validated project identity and provider across the wait for pane placement.
 pub(super) fn launch_with_preflight<'a>(
     id: String,
-    request: LaunchRequest,
+    mut request: LaunchRequest,
     client: crate::ClientId,
     senders: &ThreadSenders,
     data: &DataAccess,
     opening_prompt: OpeningPromptPolicy,
     origin: Option<yinz_types::data::OriginatingPlugin>,
     title: Option<String>,
+    default_placement: AgentPlacement,
     preflight: impl FnOnce(
         &yinz_types::agent::AgentSpawnSpec,
     ) -> Result<LaunchPreflight<'a>, AgentSpawnError>,
 ) -> AgentResponse {
+    let legacy_digest = match request.legacy_digest() {
+        Ok(digest) => digest,
+        Err(e) => return unavailable(&id, String::new(), e.to_string()),
+    };
+    if request.placement == AgentPlacement::Automatic {
+        request.placement = default_placement;
+    }
     let digest = match request.digest() {
         Ok(digest) => digest,
         Err(e) => return unavailable(&id, String::new(), e.to_string()),
@@ -384,8 +393,15 @@ pub(super) fn launch_with_preflight<'a>(
             .unwrap_or_else(|e| e.into_inner())
             .get(&id)
             .cloned();
-        if let Some(mut original) = existing {
-            if original.request_digest != digest {
+        let original = match existing {
+            Some(original) => Some(original),
+            None => match journal.read() {
+                Ok(entry) => entry.map(|(receipt, _)| receipt),
+                Err(error) => return unavailable(&id, digest, error),
+            },
+        };
+        if let Some(mut original) = original {
+            if original.request_digest != digest && original.request_digest != legacy_digest {
                 original.outcome = LaunchOutcome::Conflict;
                 original.reason = Some(LaunchReason::RequestConflict);
                 return answer(
@@ -394,21 +410,6 @@ pub(super) fn launch_with_preflight<'a>(
                 );
             }
             return status(&id, senders, data);
-        }
-        match journal.read() {
-            Ok(Some((mut original, _))) => {
-                if original.request_digest != digest {
-                    original.outcome = LaunchOutcome::Conflict;
-                    original.reason = Some(LaunchReason::RequestConflict);
-                    return answer(
-                        original,
-                        Some("launch ID already belongs to a different request".into()),
-                    );
-                }
-                return status(&id, senders, data);
-            },
-            Err(error) => return unavailable(&id, digest, error),
-            Ok(None) => {},
         }
         // IDs are caller-chosen but incarnation-qualified. Losing the journal or restarting
         // cannot turn an old ID's absence into permission to execute it again.
@@ -425,13 +426,11 @@ pub(super) fn launch_with_preflight<'a>(
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), initial.clone());
     }
+    let placement = request.placement;
     let new_project = request.new_project.is_some();
     let gate = Arc::new(LaunchGate::new(
         id.clone(),
-        matches!(
-            request.placement,
-            yinz_types::agent::control::AgentPlacement::Suppressed(_)
-        ),
+        matches!(placement, AgentPlacement::Suppressed(_)),
     ));
     let progress = RefCell::new((initial, revision));
     let publish = |phase,
@@ -463,7 +462,7 @@ pub(super) fn launch_with_preflight<'a>(
             prepare,
         } = preflight;
         spawn_agent_prepared_with_gate(
-            request.placement,
+            placement,
             request.spec,
             client,
             senders,

@@ -1162,7 +1162,7 @@ cannot be unarmed; later events are harmless.
 ```
 
 `yinz-web-agent-error->status` accepts the decoded hash or encoded error:
-invalid=400, not_found=404, target_changed=409, paused/unavailable/launch_unknown=503,
+invalid=400, not_found=404, target_changed/launch_conflict/destination_closed=409, paused/unavailable/launch_unknown=503,
 failed/unknown=502. Native unavailable for focus=409; SDK timeout for focus=503.
 An uncaught rejection still returns generic 500; explicit catches opt into
 expected-error mapping without exposing arbitrary exception text.
@@ -1222,7 +1222,7 @@ as JSON, with only the listed `*html` fields added.
 | `GET /api/prompts` | none | `prompts` | none |
 | `POST /api/agent/assistant-reply` | `agent`, `run`, `filter` | `assistant_reply` | none |
 | `GET /api/agent/launch-choices` | optional `project` | `launch_choices` | none |
-| `POST /api/agent/launch` | `submission_id`, `kind`, `project`, `checkout` | `launch` | none |
+| `POST /api/agent/launch` | `submission_id`, `kind`, `project`, `checkout`, optional numeric `group` | `launch` | none |
 | `POST /api/agent/launch-status` | `submission_id`, `agent` | `launch_status` | none |
 | `POST /api/agent/destinations` | `agent` | `destinations` | none |
 | `POST /api/agent/move` | `agent`, `destination` | `move` | none |
@@ -1234,6 +1234,11 @@ as JSON, with only the listed `*html` fields added.
 | `POST /api/agent/term` | `agent`, optional `after` cursor | `terminal` | none |
 | `POST /api/agent/term/input` | `agent`, `data` (base64 keyboard bytes, `{"mouse":"<base64>"}` for mouse reports, or a key such as `{"bare_key":"Enter","key_modifiers":["Shift"]}`) | `terminal_input` | none |
 | `POST /api/agent/keys` | `agent`, `keys` (1–8 native key names) | `keys` | none |
+
+`GET /api/agent/launch-choices` returns the serving session name in `session`.
+Supply a `group` ID from that session to open a new tab in that group. Omitting
+`group` opens a new tab in the active group. An explicit group must still exist
+when the server reserves the tab.
 
 After launch, poll `GET /api/agents` for a complete local `AgentRef` whose row
 matches the receipt's `session`, `pane_id` and provider (`kind`). Send
@@ -1287,6 +1292,7 @@ because a Scheme hash would keep only the last value.
 | Wrong media type or malformed JSON | `400 bad_json` (from `yinz-web-body-json`) |
 | Native `invalid`, `not_found`, `target_changed` | `400`, `404`, `409` with the native message |
 | Native `paused` or `unavailable` | `503` with `Retry-After: 5` |
+| Native `destination_closed` (launch destination closed) or `launch_conflict` (ID reused with different choices) | `409` with the native message |
 | Native `launch_unknown` (uncertain launch; resend the same body) | `503` with the native message |
 | Native `failed` or unknown codes | `502` |
 | Focus with no attached terminal (native `unavailable`) | `409` with the native message |

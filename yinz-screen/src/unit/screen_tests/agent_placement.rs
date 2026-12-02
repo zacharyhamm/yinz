@@ -930,6 +930,143 @@ fn explicit_agent_tab_survives_reordering_but_not_close_and_id_reuse() {
 }
 
 #[test]
+fn web_agent_tabs_use_the_requested_group_or_the_acting_clients_group() {
+    use yinz_bus::agent_launch::LaunchGate;
+    use yinz_types::agent::{control::AgentPlacement, launch::LaunchReason};
+
+    let mut screen = screen_with_floor();
+    let plugins = plugin_capture(&mut screen);
+    tab_with_panes(&mut screen, TabId::new(0), 1, 1);
+    tab_with_panes(&mut screen, TabId::new(1), 2, 1);
+    let selected = screen.next_group_id().unwrap();
+    screen.start_tab_group(selected, TabId::new(0), None);
+    let active = screen.group_for_client(Some(CLIENT));
+    assert_ne!(active, selected);
+    let focus = screen.core.active_tab_ids.clone();
+    for (placement, group) in [
+        (AgentPlacement::NewTabInGroup(selected), selected),
+        (AgentPlacement::NewTabInGroup(selected), selected),
+        (AgentPlacement::NewTab(None), active),
+    ] {
+        let gate = LaunchGate::new("test.web".into(), false);
+        let destination = screen
+            .resolve_launch_tab(placement, None, CLIENT, None, &gate)
+            .unwrap();
+        assert!(destination.created);
+        assert_eq!(screen.core.tab_group_ids[&destination.tab_id], group);
+    }
+    let gate = LaunchGate::new("test.stale".into(), false);
+    assert!(screen
+        .resolve_launch_tab(
+            AgentPlacement::NewTabInGroup(selected + 1),
+            None,
+            CLIENT,
+            None,
+            &gate
+        )
+        .is_err());
+    assert_eq!(
+        gate.snapshot().revoked,
+        Some(LaunchReason::DestinationClosed)
+    );
+    assert_eq!(new_tabs_asked_for(&plugins).len(), 3);
+    assert_eq!(screen.core.tabs.len(), 5);
+    assert_eq!(screen.core.active_tab_ids, focus);
+}
+
+#[test]
+fn web_agent_layout_does_not_register_client_before_initial_layout_lands() {
+    use yinz_bus::agent_launch::LaunchGate;
+    use yinz_types::agent::control::AgentPlacement;
+
+    let mut screen = screen_with_floor();
+    let _plugins = plugin_capture(&mut screen);
+    screen.core.bus.senders.session.register_attachment(CLIENT);
+    let initial = TabId::new(0);
+    screen
+        .new_tab(initial, (vec![], vec![]), None, Some(CLIENT))
+        .unwrap();
+    let group = screen.core.tab_group_ids[&initial];
+    for placement in [
+        AgentPlacement::NewTab(None),
+        AgentPlacement::NewTabInGroup(group),
+    ] {
+        let gate = LaunchGate::new("test.web".into(), false);
+        let target = screen
+            .resolve_launch_tab(placement, None, CLIENT, None, &gate)
+            .unwrap();
+        screen
+            .land_layout(
+                TiledPaneLayout::default(),
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                HashMap::new(),
+                target.tab_id,
+                false,
+                CLIENT,
+                Some(NotificationEnd::for_agent_layout(target.clone())),
+                None,
+                &mut Default::default(),
+            )
+            .unwrap();
+        assert!(!screen.core.tabs[&target.tab_id].is_pending());
+        assert!(screen.core.tabs[&target.tab_id].has_no_connected_clients());
+        assert!(!screen.core.connected_clients.borrow().contains(&CLIENT));
+        assert!(!screen.core.active_tab_ids.contains_key(&CLIENT));
+    }
+}
+
+#[test]
+fn web_agent_launch_requires_a_group_member_that_is_not_closing() {
+    use yinz_bus::agent_launch::LaunchGate;
+    use yinz_types::agent::{control::AgentPlacement, launch::LaunchReason};
+
+    let mut screen = screen_with_floor();
+    let plugins = plugin_capture(&mut screen);
+    let closing = TabId::new(0);
+    let pending = TabId::new(1);
+    tab_with_panes(&mut screen, closing, 1, 1);
+    screen
+        .new_tab(pending, (vec![], vec![]), None, None)
+        .unwrap();
+    let group = screen.core.tab_group_ids[&closing];
+    let other_group = screen.next_group_id().unwrap();
+    screen.start_tab_group(other_group, pending, None);
+    screen.close_tab_by_id(closing).unwrap();
+    assert!(screen.core.deferred_tab_closes.contains(&closing));
+    let gate = LaunchGate::new("test.closing".into(), false);
+    assert!(screen
+        .resolve_launch_tab(
+            AgentPlacement::NewTabInGroup(group),
+            None,
+            CLIENT,
+            None,
+            &gate
+        )
+        .is_err());
+    assert_eq!(
+        gate.snapshot().revoked,
+        Some(LaunchReason::DestinationClosed)
+    );
+    assert!(new_tabs_asked_for(&plugins).is_empty());
+
+    // A pending member in the same group is a valid destination.
+    screen.core.tab_group_ids.insert(pending, group);
+    let gate = LaunchGate::new("test.surviving".into(), false);
+    assert!(screen
+        .resolve_launch_tab(
+            AgentPlacement::NewTabInGroup(group),
+            None,
+            CLIENT,
+            None,
+            &gate
+        )
+        .is_ok());
+}
+
+#[test]
 fn new_agent_tab_completion_waits_for_layout_and_does_not_change_focus() {
     use yinz_types::agent::control::AgentPlacement;
     let mut screen = screen_with_floor();

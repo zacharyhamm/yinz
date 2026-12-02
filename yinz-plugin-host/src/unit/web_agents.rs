@@ -151,6 +151,55 @@ fn web_agents_launch_rejects_unknown_kinds_before_reserving_and_starts_builtins(
 }
 
 #[test]
+fn web_agents_launch_conflicts_with_automatic_cli_placement_in_either_order() {
+    use crate::yinz_exports::launch_transaction::{launch, tests::Host};
+    use yinz_types::agent::{
+        control::AgentPlacement,
+        launch::{LaunchOutcome, LaunchRequest},
+        AgentSpawnSpec,
+    };
+
+    for web_first in [false, true] {
+        let (_root, data) = registered_launch_project();
+        let host = Host::new(false, true, false);
+        let client = ClientId::new(1);
+        let request = launch_request("codex");
+        let web = || handle(&request, client, &host.senders, &data);
+        let cli = || {
+            launch(
+                format!("{}.web-launch", yinz_bus::agent_launch::server_instance()),
+                LaunchRequest {
+                    placement: AgentPlacement::Automatic,
+                    spec: AgentSpawnSpec {
+                        kind: Some("codex".into()),
+                        branch: Some("agent-work".into()),
+                        ..Default::default()
+                    },
+                    project: Some("launch-project".into()),
+                    cwd: None,
+                    remote_host: None,
+                    new_project: None,
+                },
+                client,
+                &host.senders,
+                &data,
+            )
+            .launch
+            .unwrap()
+            .outcome
+        };
+        if web_first {
+            assert_eq!(web()["ok"]["pane_id"], "terminal_0");
+            assert_eq!(cli(), LaunchOutcome::Conflict);
+        } else {
+            assert_eq!(cli(), LaunchOutcome::Started);
+            assert_eq!(web()["error"]["code"], "launch_conflict");
+        }
+        assert_eq!(host.commands.lock().len(), 1);
+    }
+}
+
+#[test]
 fn web_agents_launch_status_rejects_reused_pane_with_same_conversation() {
     use crate::yinz_exports::launch_transaction::{status, tests::Host};
     use yinz_bus::agent_launch::{server_instance, LaunchGate};

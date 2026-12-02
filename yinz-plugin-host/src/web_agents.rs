@@ -29,18 +29,23 @@ use yinz_types::{
 };
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebLaunch {
+    submission_id: String,
+    kind: String,
+    project: String,
+    checkout: Checkout,
+    group: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
     List {},
     LaunchChoices {
         project: Option<String>,
     },
-    Launch {
-        submission_id: String,
-        kind: String,
-        project: String,
-        checkout: Checkout,
-    },
+    Launch(WebLaunch),
     LaunchStatus {
         submission_id: String,
         agent: WebAgentRef,
@@ -301,12 +306,13 @@ impl Operation {
                     identifier(project)?;
                 }
             },
-            Self::Launch {
+            Self::Launch(WebLaunch {
                 submission_id,
                 kind,
                 project,
                 checkout,
-            } => {
+                ..
+            }) => {
                 yinz_types::agent::control::validate_submission_id(submission_id)
                     .map_err(invalid)?;
                 identifier(project)?;
@@ -786,10 +792,7 @@ fn manage(
 }
 
 fn launch(
-    id: String,
-    kind: String,
-    project: String,
-    checkout: Checkout,
+    launch: WebLaunch,
     client: ClientId,
     senders: &ThreadSenders,
     data: &DataAccess,
@@ -805,6 +808,13 @@ fn launch(
         AgentSpawnSpec,
     };
 
+    let WebLaunch {
+        submission_id: id,
+        kind,
+        project,
+        checkout,
+        group,
+    } = launch;
     let (path, branch) = match checkout {
         Checkout::Existing { path } => (Some(path), None),
         Checkout::New { branch } => (None, Some(branch)),
@@ -812,7 +822,8 @@ fn launch(
     // Hash only the submitted intent. Project settings and available branches
     // can change while a browser is recovering the original receipt.
     let request = LaunchRequest {
-        placement: AgentPlacement::Automatic,
+        // Preserve the original submitted placement for legacy receipt recovery.
+        placement: group.map_or(AgentPlacement::Automatic, AgentPlacement::NewTabInGroup),
         spec: AgentSpawnSpec {
             kind: Some(kind.clone()),
             branch: branch.clone(),
@@ -835,6 +846,7 @@ fn launch(
         OpeningPromptPolicy::Reject,
         None,
         Some(kind.clone()),
+        AgentPlacement::NewTab(None),
         |spec| {
             let provider = OfferedProvider::resolve(&kind).ok_or("Choose an offered provider")?;
             let (placeholder, _) = provider.plan(spec)?;
@@ -891,6 +903,15 @@ fn launch(
                 .message
                 .unwrap_or_else(|| "Launch outcome is pending. Check this launch again.".into()),
         )),
+        LaunchOutcome::Rejected | LaunchOutcome::Cancelled
+            if receipt.reason
+                == Some(yinz_types::agent::launch::LaunchReason::DestinationClosed) =>
+        {
+            Err(error(
+                "destination_closed",
+                "The launch destination has closed.",
+            ))
+        },
         outcome => {
             let code = match outcome {
                 LaunchOutcome::Rejected => "invalid",
@@ -1021,23 +1042,10 @@ fn execute(
                 Vec::new()
             };
             Ok(
-                json!({"server_instance":yinz_bus::agent_launch::server_instance(),"providers":yinz_agent_runtime::launch::offered(), "projects":registry.keys().collect::<Vec<_>>(), "worktrees":checkouts}),
+                json!({"server_instance":yinz_bus::agent_launch::server_instance(),"session":senders.session.current(),"providers":yinz_agent_runtime::launch::offered(), "projects":registry.keys().collect::<Vec<_>>(), "worktrees":checkouts}),
             )
         },
-        Operation::Launch {
-            submission_id,
-            kind,
-            project,
-            checkout,
-        } => launch(
-            submission_id,
-            kind,
-            project,
-            checkout,
-            client,
-            senders,
-            data,
-        ),
+        Operation::Launch(request) => launch(request, client, senders, data),
         Operation::LaunchStatus {
             submission_id,
             agent,

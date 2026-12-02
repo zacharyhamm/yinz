@@ -396,7 +396,7 @@ export function ListView({ env, state, refresh, setWaitingForLaunch, agents, gro
           title="Next waiting agent" aria-label=${`${waiting} need you. Next waiting agent`} onClick=${() => nextWaiting()}>${waiting} need you</button>`
           : waiting > 0 ? html`<span class="need-count">${waiting} need you</span>` : null}
         ${!launch ? html`<button type="button" class="icon-button" id="start-agent" aria-label="Start agent"
-          title="Start agent" aria-haspopup="dialog" onClick=${() => setLauncher({ entry })}>+</button>` : null}
+          title="Start agent" aria-haspopup="dialog" onClick=${() => setLauncher({ entry, groupKey: pageKey })}>+</button>` : null}
         ${groups.length > (selected ? 1 : 0) ? html`<button type="button" class="icon-button" id="switch-group"
           aria-label="Switch group" title="Switch group" aria-haspopup="dialog" onClick=${() => setPicker(true)}>
           <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">
@@ -420,7 +420,11 @@ export function ListView({ env, state, refresh, setWaitingForLaunch, agents, gro
         setWaiting=${setWaitingForLaunch} onDone=${() => setLauncher(null)} />` : null}
       ${selected ? renderGroup(selected) : null}
     </main>
-    ${launcher && launcher.entry === entry && !launch ? html`<${StartSheet} env=${env} onClose=${() => setLauncher(null)}
+    ${launcher && launcher.entry === entry && !launch ? html`<${StartSheet} key=${launcher.activeGroup} env=${env} groupKey=${launcher.groupKey} onClose=${() => setLauncher(null)}
+      onUseActiveGroup=${(closedGroup) => {
+        setLauncher({ entry, activeGroup: true });
+        if (groupKey === JSON.stringify([data?.session, closedGroup])) env.replaceHash('#/');
+      }}
       onLaunched=${(launch) => { setLauncher({ entry, launch }); refresh(); }} />` : null}
     ${picker ? html`<${Sheet} id="sheet-groups" title="Switch group" onClose=${() => setPicker(false)} fallbackFocusRef=${main}>
       <nav class="group-links" aria-label="Tab groups">

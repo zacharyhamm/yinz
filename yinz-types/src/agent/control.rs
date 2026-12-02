@@ -39,6 +39,7 @@ pub enum AgentPlacement {
     NewTab(Option<String>),
     Suppressed(Option<crate::internal_ids::TabId>),
     ControllerStack(PaneId),
+    NewTabInGroup(u32),
 }
 
 impl AgentPlacement {

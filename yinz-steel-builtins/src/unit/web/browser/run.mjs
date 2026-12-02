@@ -328,7 +328,7 @@ function agentRoute(fx, entry) {
     return [400, { error: { code: 'invalid', message: 'Invalid request body' } }];
   };
   if (p === '/api/agent/launch-choices' && entry.method === 'GET') {
-    return [200, { server_instance: fx.launchInstance, providers: [...launchPanes.keys()], projects: ['Review'], worktrees: entry.query.has('project')
+    return [200, { server_instance: fx.launchInstance, session: 'browser-check', providers: [...launchPanes.keys()], projects: ['Review'], worktrees: entry.query.has('project')
       ? [{ path: '/review', branch: null }] : [] }];
   }
   if (entry.method !== 'POST') return [405, { error: { code: 'method_not_allowed' } }];
@@ -3097,7 +3097,7 @@ async function manageAgent(open) {
   const submitStart = start.getByRole('button', { name: 'Start agent', exact: true });
   await retryMalformed(start, submitStart);
   await start.getByLabel('Provider').selectOption('codex');
-  malformed('/api/agent/launch-choices', { server_instance: 'browser-instance', providers: ['bad provider'],
+  malformed('/api/agent/launch-choices', { server_instance: 'browser-instance', session: 'browser-check', providers: ['bad provider'],
     projects: ['Review'], worktrees: [{ path: '/review', branch: 7 }] });
   await start.getByLabel('Project').selectOption('Review');
   await retryMalformed(start, submitStart);
@@ -3109,6 +3109,7 @@ async function manageAgent(open) {
   const key = 'yinz.web.v1.pending-launch';
   const savedLaunch = () => page.evaluate((k) => JSON.parse(sessionStorage.getItem(k)), key);
   const saved = await savedLaunch();
+  check(!Object.hasOwn(saved, 'group'), 'empty list supplied a launch group');
   fx.launchInstance = 'browser-instance-new';
   await page.reload();
   await page.click('#start-agent');
@@ -3228,14 +3229,49 @@ async function releaseResponse(page) {
   await nextFrame(page);
 }
 
+async function manageClosedLaunchGroup(open) {
+  const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
+  fx.rows = [];
+  await openApp(page, groupRoute('browser-check', 17));
+  await textUntil(page, '#list-empty', 'No agents in this group', 'deleted group remains displayed');
+  await page.click('#start-agent');
+  const sheet = page.locator('#sheet-start');
+  const start = sheet.getByRole('button', { name: 'Start agent', exact: true });
+  const useActive = sheet.getByRole('button', { name: 'Start in active group' });
+  const fill = async () => {
+    await sheet.getByLabel('Provider').selectOption('codex');
+    await sheet.getByLabel('Project').selectOption('Review');
+    await sheet.getByLabel('Worktree').selectOption('/review');
+  };
+  await fill();
+  fx.fail.set('/api/agent/launch', { mode: 'abort', times: 1 });
+  await start.click();
+  await textUntil(page, '#sheet-start [role=alert]', 'Cannot reach', 'uncertain launch');
+  check(!await useActive.isVisible(), 'uncertain launch offered another destination');
+  const [original] = fx.bodies('/api/agent/launch');
+  check(original.group === 17, 'launch lost displayed group');
+  fx.fail.set('/api/agent/launch', { mode: 'reply', times: 1, status: 409,
+    body: { error: { code: 'destination_closed', message: 'The launch destination has closed.' } } });
+  await sheet.getByRole('button', { name: 'Check launch' }).click();
+  await useActive.click();
+  check(JSON.stringify(fx.bodies('/api/agent/launch')[1]) === JSON.stringify(original), 'retry changed submission');
+  check(hashOf(page) === '#/', 'deleted group still in URL');
+  await fill();
+  await start.click();
+  await until('new active-group launch submitted', () => fx.bodies('/api/agent/launch').length === 3);
+  const fresh = fx.bodies('/api/agent/launch')[2];
+  check(fresh.submission_id !== original.submission_id && !Object.hasOwn(fresh, 'group'), 'fresh launch retained stale destination or ID');
+}
+
 async function manageLateLaunch(open, returnToOrigin) {
   const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
   await useSlowPolling(page);
   const first = row(fx, 'live:dev:8', 'idle');
-  const second = row(fx, 'live:dev:9', 'idle', { tab_group: { id: 1, name: 'Review' } });
+  const session = returnToOrigin ? 'peer' : 'browser-check';
+  const second = row(fx, 'live:dev:9', 'idle', { session, current_session: !returnToOrigin, tab_group: { id: 1, name: 'Review' } });
   fx.rows = [first, second];
   await openList(page);
-  await switchGroup(page, 'browser-check', 1);
+  await switchGroup(page, session, 1);
   await page.click('#start-agent');
   const sheet = page.locator('#sheet-start');
   await sheet.getByLabel('Provider').selectOption('codex');
@@ -3262,15 +3298,21 @@ async function manageLateLaunch(open, returnToOrigin) {
   if (returnToOrigin) await page.click('#start-agent');
   await checkLaunch.waitFor();
   const [submitted] = fx.bodies('/api/agent/launch');
+  check(returnToOrigin ? !Object.hasOwn(submitted, 'group') : submitted.group === 1,
+    'launch did not use the displayed session and group');
   check(await page.evaluate(() => sessionStorage.getItem('yinz.web.v1.pending-launch')) === JSON.stringify(submitted),
     'abandoned launch lost the original submission');
+  await checkLaunch.click();
+  await until('retry uses original launch destination', () => fx.bodies('/api/agent/launch').length === 2);
+  check(JSON.stringify(fx.bodies('/api/agent/launch')[1]) === JSON.stringify(submitted),
+    'retry changed the launch after group navigation');
 }
 
 async function manageLaunchWait(open, mode) {
   const { page, fx, context } = await open({ viewport: { width: 320, height: 640 }, clock: mode === 'expiry' });
   if (mode === 'expiry') await useSlowPolling(page);
   fx.rows = [];
-  await openApp(page, '#/');
+  await openApp(page, mode === 'dismiss' ? groupRoute('browser-check', 0) : '#/');
   await page.click('#start-agent');
   const sheet = page.locator('#sheet-start');
   await sheet.getByLabel('Provider').selectOption('codex');
@@ -3280,6 +3322,7 @@ async function manageLaunchWait(open, mode) {
   await textUntil(page, '.banner', 'Waiting for codex', 'waiting for conversation');
   const key = 'yinz.web.v1.pending-launch';
   const saved = await page.evaluate((key) => sessionStorage.getItem(key), key);
+  if (mode === 'dismiss') check(JSON.parse(saved).group === 0, 'empty local group page lost group zero');
   const verification = '/api/agent/launch-status';
   if (mode === 'expiry') {
     await context.clock.fastForward(60001);
@@ -4661,6 +4704,7 @@ async function main() {
   await scenario('Agents peer focus across republication: quick key', (open) => peerFocusAcrossRepublication(open, '.quick-key[data-key="1"]'));
   await scenario('Agents peer Detail routing and draft isolation', scopedPeerDetails);
   await scenario('Agents start, move and close on a phone', manageAgent);
+  await scenario('Agents start, move and close on a phone: deleted launch group', manageClosedLaunchGroup);
   await scenario('Agents start, move and close on a phone: late launch with new sheet', (open) => manageLateLaunch(open, false));
   await scenario('Agents start, move and close on a phone: late launch after Forward', (open) => manageLateLaunch(open, true));
   for (const mode of ['restart', 'dismiss', 'expiry', 'leave', 'candidate']) {
