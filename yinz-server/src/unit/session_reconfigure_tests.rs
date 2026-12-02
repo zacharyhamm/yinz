@@ -530,7 +530,12 @@ fn reconfigure_resolves_layout_overrides_and_resets_from_the_active_config_direc
     ] {
         let mut config = Config::default();
         config.options.layout_dir = configured.map(PathBuf::from);
-        senders.reconfigure_threads(vec![(CLIENT, config)], Some(Path::new(config_dir)), false);
+        senders.reconfigure_threads(
+            vec![(CLIENT, config)],
+            Some(Path::new(config_dir)),
+            None,
+            false,
+        );
         let screen_layout_dir = screen_rx.try_iter().find_map(|(message, _)| match message {
             ScreenInstruction::Reconfigure { config, .. } => Some(config.layout_dir),
             _ => None,
@@ -631,7 +636,7 @@ fn stale_client_rebinding_preserves_session_background_reconciliation() {
         assert!(changed);
         let rebound = rebound.unwrap();
         assert_eq!(rebound.background_plugins, current);
-        senders.reconfigure_threads(vec![(other, rebound)], None, false);
+        senders.reconfigure_threads(vec![(other, rebound)], None, None, false);
         let reconciliations: Vec<_> = plugin_rx
             .try_iter()
             .filter_map(|(instruction, _)| match instruction {

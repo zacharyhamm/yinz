@@ -562,6 +562,7 @@ impl MockSession {
         self.senders.reconfigure_threads(
             config_changes,
             self.config_dir.as_deref(),
+            None,
             config_was_written_to_disk,
         );
     }

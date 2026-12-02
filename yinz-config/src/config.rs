@@ -706,6 +706,7 @@ impl Config {
             mode.reader(),
             None,
         )?
+        .0
         .resolve_repositories_in(choice.main.as_deref(), choice.layers.as_deref())?;
         Ok((config, !present))
     }
@@ -768,42 +769,51 @@ impl Config {
             (None, None) => None,
         };
         Self::read_selected_layers(main, config_dir, None, mode, read_main, managed_file)?
+            .0
             .resolve_repositories_in(config_path, config_dir)
     }
 
-    fn read_selected_layers(
+    fn read_selected_layers<'a>(
         main: Option<&Path>,
-        config_dir: Option<&Path>,
-        site_dir: Option<&Path>,
+        config_dir: Option<&'a Path>,
+        site_dir: Option<&'a Path>,
         mode: ConfigRead,
         read_main: impl FnOnce(&Path) -> io::Result<String>,
         managed_file: Option<&mut Option<ManagedConfigRevision>>,
-    ) -> ConfigResult {
+    ) -> Result<(Config, Option<&'a Path>), ConfigError> {
         // The config *directory*, whichever file is read: the drop-ins hang off it, so a
         // one-off `--config /somewhere/else.kdl` still gets the user's `config.d`, and never
         // `/somewhere/config.d`.
-        let config_dir = config_dir.map(Path::to_path_buf);
-        let overlay_dir = home::get_config_overlay_dir(config_dir.clone());
+        let overlay_dir = home::get_config_overlay_dir(config_dir.map(Path::to_path_buf));
 
         let mut config = Config::from_default_assets()?;
+        let mut layout_base = site_dir.or(config_dir);
         if let Some(path) = main {
-            config = Config::from_path_with(
+            let (layered, selects_layout) = Config::read_config_layer(
                 path,
                 Some(config),
                 mode,
                 read_main,
-                home::get_layout_dir(config_dir.clone()).as_deref(),
+                home::get_layout_dir(config_dir.map(Path::to_path_buf)).as_deref(),
             )?;
+            config = layered;
+            if selects_layout {
+                layout_base = config_dir;
+            }
         }
         if let Some(site) = site_dir {
             // Keep relative repositories anchored to the layer that supplied them.
-            config = config.resolve_repositories_in(main, config_dir.as_deref())?;
+            config = config.resolve_repositories_in(main, config_dir)?;
             let site_overlay = home::get_config_overlay_dir(Some(site.to_owned()));
-            config.load_overlay_dir(site_overlay.as_deref(), mode, None)?;
+            if config.load_overlay_dir(site_overlay.as_deref(), mode, None)? {
+                layout_base = Some(site);
+            }
             config = config.resolve_repositories_in(main, Some(site))?;
         }
-        config.load_overlay_dir(overlay_dir.as_deref(), mode, managed_file)?;
-        Ok(config)
+        if config.load_overlay_dir(overlay_dir.as_deref(), mode, managed_file)? {
+            layout_base = config_dir;
+        }
+        Ok((config, layout_base))
     }
 }
 
@@ -962,16 +972,16 @@ impl Config {
         overlay_dir: Option<&Path>,
         mode: ConfigRead,
         mut managed_file: Option<&mut Option<ManagedConfigRevision>>,
-    ) -> Result<(), ConfigError> {
+    ) -> Result<bool, ConfigError> {
         let Some(overlay_dir) = overlay_dir else {
-            return Ok(());
+            return Ok(false);
         };
         let entries = match std::fs::read_dir(overlay_dir) {
             Ok(entries) => entries,
             Err(error) if mode == ConfigRead::Saved && error.kind() != io::ErrorKind::NotFound => {
                 return Err(ConfigError::IoPath(error, overlay_dir.into()));
             },
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(false),
         };
         let mut paths = Vec::new();
         for entry in entries {
@@ -995,6 +1005,7 @@ impl Config {
         }
         paths.sort();
         let read = mode.reader();
+        let mut selects_layout = false;
         for path in paths {
             let text = match read(&path) {
                 Ok(text) => text,
@@ -1037,9 +1048,10 @@ impl Config {
                     .is_some_and(|name| name == MANAGED_CONFIG_FILE_NAME))
             .then(|| ManagedConfigRevision(std::sync::Arc::new(text.clone())));
             let layout_dir = home::get_layout_dir(overlay_dir.parent().map(Path::to_path_buf));
-            match Config::from_file_text(&path, text, Some(base), mode, layout_dir.as_deref()) {
-                Ok(layered) => {
+            match Config::parse_layer_text(&path, text, Some(base), mode, layout_dir.as_deref()) {
+                Ok((layered, layer_selects_layout)) => {
                     *self = layered;
+                    selects_layout |= layer_selects_layout;
                     if let Some(revision) = revision
                         && let Some(observed) = &mut managed_file
                     {
@@ -1055,7 +1067,7 @@ impl Config {
                 ),
             }
         }
-        Ok(())
+        Ok(selects_layout)
     }
 
     /// Inspect explicit startup axes in a reconfigure fragment, without inherited values.
@@ -1257,23 +1269,24 @@ impl Config {
         layout_dir: Option<&Path>,
     ) -> ConfigResult {
         let mode = ConfigRead::Ordinary;
-        Self::from_path_with(path, default_config, mode, mode.reader(), layout_dir)
+        Self::read_config_layer(path, default_config, mode, mode.reader(), layout_dir)
+            .map(|(config, _)| config)
     }
 
-    fn from_path_with(
+    fn read_config_layer(
         path: &Path,
         default_config: Option<Config>,
         mode: ConfigRead,
         read: impl FnOnce(&Path) -> io::Result<String>,
         layout_dir: Option<&Path>,
-    ) -> ConfigResult {
+    ) -> Result<(Config, bool), ConfigError> {
         if path.extension().and_then(|extension| extension.to_str()) == Some("lua") {
             return Err(ConfigError::UnsupportedFormat(
                 "Lua configuration is no longer supported".into(),
             ));
         }
         let kdl_config = read(path).map_err(|error| ConfigError::IoPath(error, path.into()))?;
-        Self::from_file_text(path, kdl_config, default_config, mode, layout_dir)
+        Self::parse_layer_text(path, kdl_config, default_config, mode, layout_dir)
     }
 
     pub(crate) fn from_file_text(
@@ -1283,8 +1296,19 @@ impl Config {
         mode: ConfigRead,
         layout_dir: Option<&Path>,
     ) -> ConfigResult {
-        match Config::from_kdl_with(&kdl_config, default_config, mode, layout_dir) {
-            Ok(config) => Ok(config),
+        Self::parse_layer_text(path, kdl_config, default_config, mode, layout_dir)
+            .map(|(config, _)| config)
+    }
+
+    fn parse_layer_text(
+        path: &Path,
+        kdl_config: String,
+        default_config: Option<Config>,
+        mode: ConfigRead,
+        layout_dir: Option<&Path>,
+    ) -> Result<(Config, bool), ConfigError> {
+        match Config::parse_config_layer(&kdl_config, default_config, mode, layout_dir) {
+            Ok(layer) => Ok(layer),
             Err(ConfigError::KdlDeserializationError(kdl_error)) => {
                 let error_message = match kdl_error.kind {
                     kdl::KdlErrorKind::Context("valid node terminator") => {
@@ -1882,7 +1906,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
         let mut managed_revision = None;
         let config_dir = dirs.layers();
         let repository_dir = dirs.repository_dir(config_dir.as_deref());
-        let config = Config::read_selected_layers(
+        let (config, layout_base) = Config::read_selected_layers(
             Some(config_file_path),
             config_dir.as_deref(),
             dirs.site_dir(),
@@ -1890,15 +1914,22 @@ async fn watch_config_file_changes_inner<F, Fut>(
             |_| Ok(main_text.to_owned()),
             Some(&mut managed_revision),
         )
-        .and_then(|config| config.resolve_repositories_in(Some(config_file_path), repository_dir))
         .map_err(ReloadError::Config)?;
+        let config = config
+            .resolve_repositories_in(Some(config_file_path), repository_dir)
+            .map_err(ReloadError::Config)?;
         let host_axes = [
             config.terminal.initial_columns,
             config.terminal.initial_rows,
         ];
-        let mut config = merge_default_layout(config, config_dir.clone(), mode)
+        let layout_repository_dir = if dirs.site_dir().is_some() {
+            layout_base
+        } else {
+            repository_dir
+        };
+        let mut config = merge_default_layout(config, layout_base.map(Path::to_path_buf), mode)
             .map_err(ReloadError::SelectedLayout)?
-            .resolve_repositories_in(Some(config_file_path), repository_dir)
+            .resolve_repositories_in(Some(config_file_path), layout_repository_dir)
             .map_err(ReloadError::Config)?;
         let config_options = apply_themes_with(&mut config, None, config_dir.clone(), mode)
             .map_err(ReloadError::Config)?;

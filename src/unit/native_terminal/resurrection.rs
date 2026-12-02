@@ -846,11 +846,24 @@ load_plugins clear-defaults=true { "file:site.scm"; }"#,
             .unwrap(),
     );
     let deadline = Instant::now() + yinz_test_support::default_timeout();
-    while !socket.exists() {
-        assert!(Instant::now() < deadline, "{}", f.log_text());
-        std::thread::park_timeout(Duration::from_millis(10));
-    }
-    let stream = yinz_ipc::consts::ipc_connect(&socket).unwrap();
+    // The path appears at bind(), before the daemon can accept a connection.
+    let stream = loop {
+        match yinz_ipc::consts::ipc_connect(&socket) {
+            Ok(stream) => break stream,
+            Err(error) => {
+                assert!(
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) && Instant::now() < deadline,
+                    "failed to connect to {}: {error}\n{}",
+                    socket.display(),
+                    f.log_text()
+                );
+                std::thread::park_timeout(Duration::from_millis(10));
+            },
+        }
+    };
     let mut sender =
         yinz_ipc::ipc::IpcSenderWithContext::<yinz_ipc::ipc::ClientToServerMsg>::new(stream);
     sender.send_client_msg_until(message, deadline).unwrap();
@@ -874,6 +887,13 @@ load_plugins clear-defaults=true { "file:site.scm"; }"#,
         r#"(define (load config) (yinz-log "SECOND_SITE_WORKER_READY"))"#,
     )
     .unwrap();
+    let user_plugins = main.parent().unwrap().join("plugins");
+    fs::create_dir(&user_plugins).unwrap();
+    fs::write(
+        user_plugins.join("mine.scm"),
+        r#"(define (load config) (yinz-log "USER_WORKER_READY"))"#,
+    )
+    .unwrap();
     f.action(
         NAME,
         &[
@@ -881,10 +901,11 @@ load_plugins clear-defaults=true { "file:site.scm"; }"#,
             "--write",
             "--kdl",
             r#"default_mode "locked"
-load_plugins { "file:second.scm"; }"#,
+load_plugins { "file:second.scm"; "file:mine.scm"; }"#,
         ],
     );
     wait_for_plugin("SECOND_SITE_WORKER_READY");
+    wait_for_plugin("USER_WORKER_READY");
     assert!(main
         .parent()
         .unwrap()

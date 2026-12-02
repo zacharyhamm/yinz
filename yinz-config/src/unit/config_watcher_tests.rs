@@ -166,6 +166,7 @@ fn named_main_reload_preserves_repository_base_and_discovers_new_drop_ins() {
 fn named_first_run_watcher_publishes_site_and_user_layers_together() {
     use std::fs;
     use yinz_types::data::InputMode;
+    use yinz_types::input::layout::RunPluginLocation;
 
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -177,8 +178,18 @@ fn named_first_run_watcher_publishes_site_and_user_layers_together() {
     );
     let site_overlays = site.join("config.d");
     fs::create_dir_all(&site_overlays).unwrap();
+    fs::create_dir(site.join("layouts")).unwrap();
+    let layout = |padding| {
+        format!(
+            "layout {{ pane; }}\nterminal {{ padding {padding}; }}\nplugins {{ layout_local repo=\"./tools\"; }}"
+        )
+    };
+    fs::write(site.join("layouts/siteboard.kdl"), layout(2)).unwrap();
     let site_file = site_overlays.join("site.kdl");
-    fs::write(&site_file, "mouse_mode false\ndefault_mode \"normal\"").unwrap();
+    let site_settings = |mouse| {
+        format!("mouse_mode {mouse}\ndefault_mode \"normal\"\ndefault_layout \"siteboard\"")
+    };
+    fs::write(&site_file, site_settings(false)).unwrap();
     let (initial, choice) = Config::select_named_config(None, None, &search).unwrap();
     assert_eq!(initial.options.mouse_mode, Some(false));
     fs::create_dir(&home).unwrap();
@@ -187,23 +198,37 @@ fn named_first_run_watcher_publishes_site_and_user_layers_together() {
     let watcher = Watching::start_with_dirs(main, ConfigWatchDirs::Named(choice), |_| {});
 
     Config::write_managed_fragment(&home.join("config.d"), r#"default_mode "locked""#).unwrap();
-    let expect_publication = |mouse| {
+    let expect_publication = |mouse, padding, base: &Path| {
         watcher.changes.wait_until(
-            "site mouse mode and per-user preset published",
+            "site settings, per-user preset, and selected layout published",
             WAIT,
             |changes| {
                 let change = changes.last()?;
                 (change.requires_live_reload
                     && change.config.options.mouse_mode == Some(mouse)
-                    && change.config.options.default_mode == Some(InputMode::Locked))
-                .then_some(())
+                    && change.config.options.default_mode == Some(InputMode::Locked)
+                    && change.config.terminal.padding == Some(padding))
+                .then(|| {
+                    let location = &change.config.plugins.aliases["layout_local"].location;
+                    let RunPluginLocation::Git(plugin) = location else {
+                        panic!("expected local repository")
+                    };
+                    assert_eq!(Path::new(&plugin.repo), base.join("tools"));
+                })
             },
         );
     };
-    expect_publication(false);
+    expect_publication(false, 2.0, &site);
     watcher.clear();
-    fs::write(&site_file, "mouse_mode true\ndefault_mode \"normal\"").unwrap();
-    expect_publication(true);
+    fs::write(&site_file, site_settings(true)).unwrap();
+    expect_publication(true, 2.0, &site);
+
+    fs::create_dir(home.join("layouts")).unwrap();
+    fs::write(home.join("layouts/siteboard.kdl"), layout(4)).unwrap();
+    // An explicit user selection of the same name changes which directory it resolves in.
+    Config::write_managed_fragment(&home.join("config.d"), r#"default_layout "siteboard""#)
+        .unwrap();
+    expect_publication(true, 4.0, &home);
 }
 
 impl Drop for Watching {

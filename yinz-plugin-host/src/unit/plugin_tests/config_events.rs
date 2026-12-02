@@ -555,6 +555,7 @@ pub fn a_reload_replaces_the_hooks_and_the_configured_context_menu() {
         default_shell: None,
         layout_dir: None,
         user_plugin_dir: None,
+        site_plugin_dir: None,
         // No hook bound, so the answer comes straight out of the configuration below. That is also
         // what proves the hooks were replaced: the default binds the shipped hook to this point.
         hooks: Hooks::from_data(Default::default()),
@@ -627,6 +628,7 @@ pub fn a_second_clients_context_menu_request_loads_its_own_hook_instance() {
         default_shell: None,
         layout_dir: None,
         user_plugin_dir: None,
+        site_plugin_dir: None,
         hooks: Hooks::from_data(BTreeMap::from([(HookPoint::ContextMenu, hook_plugin)])),
         context_menu: Default::default(),
         was_written_to_disk: false,
@@ -736,6 +738,7 @@ pub fn a_shared_context_menu_hook_is_loaded_on_the_first_request() {
         default_shell: None,
         layout_dir: None,
         user_plugin_dir: None,
+        site_plugin_dir: None,
         hooks: Hooks::from_data(BTreeMap::from([(HookPoint::ContextMenu, hook_plugin)])),
         context_menu: Default::default(),
         was_written_to_disk: false,

@@ -382,6 +382,7 @@ pub enum PluginInstruction {
         default_shell: Option<TerminalAction>,
         layout_dir: Option<PathBuf>,
         user_plugin_dir: Option<PathBuf>,
+        site_plugin_dir: Option<PathBuf>,
         /// The hook bindings the new configuration declares. Held by this thread rather than
         /// re-read per hook, so a reload has to hand them over or every hook point keeps whatever
         /// the session started with.

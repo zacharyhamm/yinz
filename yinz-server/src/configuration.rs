@@ -756,11 +756,7 @@ impl SessionMetaData {
         let mut effective_changes = Vec::with_capacity(config_changes.len());
         for (client_id, new_config) in config_changes {
             self.locked_escapes.remove(&client_id);
-            let mut new_config = self.session_configuration.with_plugin_defaults(new_config);
-            if new_config.options.user_plugin_dir.is_none() {
-                new_config.options.user_plugin_dir =
-                    self.session_configuration.site_plugin_dir.clone();
-            }
+            let new_config = self.session_configuration.with_plugin_defaults(new_config);
             if client_id != ClientId::NONE {
                 self.pending_mouse_updates
                     .push((client_id, new_config.options.mouse_mode.unwrap_or(true)));
@@ -774,6 +770,7 @@ impl SessionMetaData {
         self.senders.reconfigure_threads(
             effective_changes,
             self.config_dir.as_deref(),
+            self.session_configuration.site_plugin_dir.as_deref(),
             config_was_written_to_disk,
         );
     }

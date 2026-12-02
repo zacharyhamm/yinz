@@ -5915,17 +5915,26 @@ fn background_identity_resolves_script_paths_without_validating_source() {
     let mut test = TestBridge::new();
     let cwd = test._dirs[0].path().join("cwd");
     let plugins = test._dirs[0].path().join("plugins");
+    let site = test._dirs[0].path().join("site");
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::create_dir_all(&site).unwrap();
     test.bridge.user_plugin_dir = Some(plugins.clone());
+    test.bridge.site_plugin_dir = Some(site.clone());
     let path = cwd.join("source.scm");
     let fallback = plugins.join("source.scm");
-    std::fs::write(&fallback, [0xff]).unwrap();
+    let site_source = site.join("source.scm");
+    std::fs::write(&site_source, [0xff]).unwrap();
     let run = RunPlugin {
         location: RunPluginLocation::File(path.clone()),
         relative_path: Some("source.scm".into()),
         ..Default::default()
     };
+    assert_eq!(
+        test.bridge.normalize_plugin(run.clone()).location,
+        RunPluginLocation::File(site_source.canonicalize().unwrap())
+    );
+    std::fs::write(&fallback, [0xff]).unwrap();
     assert_eq!(
         test.bridge.normalize_plugin(run.clone()).location,
         RunPluginLocation::File(fallback.canonicalize().unwrap())
@@ -5939,8 +5948,15 @@ fn background_identity_resolves_script_paths_without_validating_source() {
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     assert_eq!(
-        test.bridge.normalize_plugin(run).location,
+        test.bridge.normalize_plugin(run.clone()).location,
         RunPluginLocation::File(path.canonicalize().unwrap())
+    );
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::remove_file(&fallback).unwrap();
+    std::fs::create_dir(&fallback).unwrap();
+    assert_eq!(
+        test.bridge.normalize_plugin(run).location,
+        RunPluginLocation::File(cwd.canonicalize().unwrap().join("source.scm"))
     );
 }
 

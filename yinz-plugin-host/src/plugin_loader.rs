@@ -47,9 +47,9 @@ pub(crate) fn source_generation_guard(
     Ok(guard.map(Arc::new))
 }
 
-pub(crate) fn script_source(
-    plugin_config: &PluginConfig,
-    user_plugin_dir: Option<&Path>,
+pub(crate) fn script_source<'a>(
+    plugin_config: &'a PluginConfig,
+    directories: impl IntoIterator<Item = &'a Path>,
     data_dir: &Path,
 ) -> Result<(Option<PathBuf>, String)> {
     match &plugin_config.location {
@@ -68,7 +68,7 @@ pub(crate) fn script_source(
                     return Ok((Some(retained), source));
                 }
             }
-            let (path, source) = plugin_config.resolve_source(user_plugin_dir)?;
+            let (path, source) = plugin_config.resolve_source_in(directories)?;
             let retained = yinz_steel_builtins::source_path(&path)?;
             if retained != path {
                 let source =
@@ -141,6 +141,7 @@ pub struct PluginLoader {
     default_shell: Option<TerminalAction>,
     layout_dir: Option<PathBuf>,
     user_plugin_dir: Option<PathBuf>,
+    site_plugin_dir: Option<PathBuf>,
     yinz_data_dir: PathBuf,
     default_mode: InputMode,
     keybinds: Keybinds,
@@ -202,6 +203,7 @@ impl PluginLoader {
             default_shell: loading_context.default_shell,
             layout_dir: loading_context.layout_dir,
             user_plugin_dir: loading_context.user_plugin_dir,
+            site_plugin_dir: loading_context.site_plugin_dir,
             default_mode: loading_context.default_mode,
             keybinds: loading_context.keybinds,
             configuration_version: loading_context.configuration_version,
@@ -302,7 +304,12 @@ impl PluginLoader {
             None => {
                 let (path, source) = script_source(
                     &self.plugin_config,
-                    self.user_plugin_dir.as_deref(),
+                    [
+                        self.user_plugin_dir.as_deref(),
+                        self.site_plugin_dir.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten(),
                     &self.yinz_data_dir,
                 )
                 .with_context(err_context)?;

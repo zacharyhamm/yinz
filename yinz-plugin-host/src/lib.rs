@@ -95,6 +95,7 @@ pub fn plugin_thread_main(
     mut layout: Box<Layout>,
     layout_dir: Option<PathBuf>,
     user_plugin_dir: Option<PathBuf>,
+    site_plugin_dir: Option<PathBuf>,
     available_layouts: Vec<LayoutInfo>,
     available_layout_errors: Vec<LayoutWithError>,
     path_to_default_shell: PathBuf,
@@ -162,6 +163,7 @@ pub fn plugin_thread_main(
         plugin_aliases.clone(),
         server_session.clone(),
     )?;
+    plugin_bridge.site_plugin_dir = site_plugin_dir;
     // The background plugins below and the first layout's plugins are loaded for the first
     // client before its `AddClient`, and must share its attachment token.
     plugin_bridge.reserve_client(initiating_client_id);
@@ -1643,6 +1645,7 @@ pub fn plugin_thread_main(
                 default_shell,
                 layout_dir,
                 user_plugin_dir,
+                site_plugin_dir,
                 hooks: new_hooks,
                 context_menu: new_context_menu,
                 was_written_to_disk,
@@ -1677,6 +1680,7 @@ pub fn plugin_thread_main(
                 }
                 hooks = new_hooks;
                 context_menu = new_context_menu;
+                plugin_bridge.site_plugin_dir = site_plugin_dir;
                 plugin_bridge
                     .reconfigure(
                         client_id,

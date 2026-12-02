@@ -173,6 +173,25 @@ impl PluginConfig {
     /// when a relative declaration is missing. Explicit absolute paths never fall back.
     /// Return the selected path so reload and diagnostics retain the same source identity.
     pub fn resolve_source(&self, user_plugin_dir: Option<&Path>) -> Result<(PathBuf, String)> {
+        self.resolve_source_in(user_plugin_dir)
+    }
+
+    /// Candidate paths after the declared path, in the caller's search order.
+    pub fn fallback_paths<'a>(
+        &'a self,
+        directories: impl IntoIterator<Item = &'a Path>,
+    ) -> impl Iterator<Item = PathBuf> {
+        let relative = self.relative_path.as_deref().unwrap_or(&self.path);
+        directories
+            .into_iter()
+            .map(move |dir| dir.join(relative))
+            .filter(|path| *path != self.path)
+    }
+
+    pub fn resolve_source_in<'a>(
+        &'a self,
+        directories: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<(PathBuf, String)> {
         if matches!(self.location, RunPluginLocation::Git(_)) {
             let root = self
                 .repository_root
@@ -202,16 +221,11 @@ impl PluginConfig {
             return Ok((self.path.clone(), source));
         }
 
-        if let Some(dir) = user_plugin_dir {
-            // `join` on an absolute path yields the absolute path, so this is a no-op for one
-            // that was already tried above rather than a second read of the same file.
-            let in_dir = dir.join(self.relative_path.as_ref().unwrap_or(&self.path));
-            if in_dir != self.path {
-                tried.push(in_dir.clone());
-                if let Some(source) = read_source_file(&in_dir)? {
-                    return Ok((in_dir, source));
-                }
+        for path in self.fallback_paths(directories) {
+            if let Some(source) = read_source_file(&path)? {
+                return Ok((path, source));
             }
+            tried.push(path);
         }
 
         let tried = tried

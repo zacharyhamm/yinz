@@ -266,6 +266,7 @@ fn steel_git_plugin_aliases_refresh_on_config_reload_for_new_launches() {
             default_shell: None,
             layout_dir: None,
             user_plugin_dir: None,
+            site_plugin_dir: None,
             hooks: Default::default(),
             context_menu: Default::default(),
             was_written_to_disk: false,

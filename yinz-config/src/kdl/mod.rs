@@ -1152,10 +1152,22 @@ impl Config {
         mode: ConfigRead,
         layout_dir: Option<&Path>,
     ) -> Result<Config, ConfigError> {
+        Self::parse_config_layer(kdl_config, base_config, mode, layout_dir)
+            .map(|(config, _)| config)
+    }
+
+    /// Return whether this layer selected a default layout, even if the name is unchanged.
+    pub(crate) fn parse_config_layer(
+        kdl_config: &str,
+        base_config: Option<Config>,
+        mode: ConfigRead,
+        layout_dir: Option<&Path>,
+    ) -> Result<(Config, bool), ConfigError> {
         let mut config = base_config.unwrap_or_default();
         let kdl_config: KdlDocument = kdl_config.parse()?;
 
         let config_options = crate::kdl::options::from_kdl(&kdl_config)?;
+        let mut selects_layout = config_options.default_layout.is_some();
         config.options = config.options.merge(config_options);
         // Actions resolve a named layout while they parse. Without a configured layout dir they
         // use the session's, which only the loader knows; the stored options keep `None`.
@@ -1230,6 +1242,7 @@ impl Config {
         }
         if let Some(edits) = single_top_level_block(&kdl_config, crate::editor::EDITS_BLOCK)? {
             let patches = crate::editor::patches_from_kdl(edits)?;
+            selects_layout |= patches.iter().any(|patch| patch.path == ["default_layout"]);
             config = crate::editor::apply_with(&config, &patches, mode, |error| {
                 ConfigError::new_kdl_error(error, edits.span().offset(), edits.span().len())
             })?;
@@ -1241,7 +1254,7 @@ impl Config {
                 .unwrap_or_else(|| kdl_config.span());
             ConfigError::new_kdl_error(error, span.offset(), span.len())
         })?;
-        Ok(config)
+        Ok((config, selects_layout))
     }
     /// The whole configuration as KDL text. `Err` when a keybinding or context menu item holds
     /// an action with no config spelling: the text is refused rather than written without it.

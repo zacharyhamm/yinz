@@ -3736,11 +3736,13 @@ fn init_session(
         // The session's *active* config dir, not whichever conventional one happens to exist:
         // a session started with `--config-dir` must load plugins from the folder
         // `yinz setup --check` names for it.
+        let site_plugin_dir = session
+            .session_configuration
+            .site_plugin_dir
+            .clone()
+            .filter(|_| config_options.user_plugin_dir.is_none());
         let user_plugin_dir = context.paths.config().user_plugin_dir_or_default(
-            config_options
-                .user_plugin_dir
-                .clone()
-                .or_else(|| session.session_configuration.site_plugin_dir.clone()),
+            config_options.user_plugin_dir.clone(),
             cli_assets.config_dir.clone(),
         );
         let plugin_aliases = config.plugins.clone();
@@ -3772,6 +3774,7 @@ fn init_session(
                 layout,
                 layout_dir,
                 user_plugin_dir,
+                site_plugin_dir,
                 available_layouts,
                 available_layout_errors,
                 path_to_default_shell,

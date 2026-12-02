@@ -299,6 +299,7 @@ impl ThreadSenders {
         &self,
         config_changes: Vec<(ClientId, Config)>,
         config_dir: Option<&Path>,
+        site_plugin_dir: Option<&Path>,
         was_written_to_disk: bool,
     ) {
         let background = config_changes
@@ -339,6 +340,9 @@ impl ThreadSenders {
                 // this verbatim, so a config that does not name the option explicitly would
                 // otherwise wipe the folder derived at session start. The server's cwd has
                 // not moved since then, so a relative folder resolves to the same place.
+                site_plugin_dir: site_plugin_dir
+                    .filter(|_| new_config.options.user_plugin_dir.is_none())
+                    .map(Path::to_path_buf),
                 user_plugin_dir: search.user_plugin_dir_or_default(
                     new_config.options.user_plugin_dir,
                     config_dir.map(Path::to_path_buf),

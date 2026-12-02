@@ -11,17 +11,20 @@ impl PluginBridge {
         if let RunPluginLocation::File(path) = &run.location {
             // Identity lookup must not read source bytes on the plugin thread.
             let resolved = PluginConfig::from_run_plugin(&run).and_then(|config| {
-                match std::fs::metadata(&config.path) {
-                    Ok(metadata) => metadata.is_file().then_some(config.path),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        self.user_plugin_dir.as_ref().and_then(|dir| {
-                            let path =
-                                dir.join(config.relative_path.as_ref().unwrap_or(&config.path));
-                            path.is_file().then_some(path)
-                        })
-                    },
-                    Err(_) => None,
+                let directories = [
+                    self.user_plugin_dir.as_deref(),
+                    self.site_plugin_dir.as_deref(),
+                ];
+                let paths = std::iter::once(config.path.clone())
+                    .chain(config.fallback_paths(directories.into_iter().flatten()));
+                for path in paths {
+                    match std::fs::metadata(&path) {
+                        Ok(metadata) => return metadata.is_file().then_some(path),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                        Err(_) => return None,
+                    }
                 }
+                None
             });
             run.location = RunPluginLocation::File(yinz_runtime::common_path::source_path(
                 resolved.as_deref().unwrap_or(path),

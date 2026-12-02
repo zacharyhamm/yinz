@@ -39,6 +39,7 @@ pub struct LoadingContext {
     pub default_shell: Option<TerminalAction>,
     pub layout_dir: Option<PathBuf>,
     pub user_plugin_dir: Option<PathBuf>,
+    pub(crate) site_plugin_dir: Option<PathBuf>,
     pub default_mode: InputMode,
     pub keybinds: Keybinds,
     pub(crate) configuration_version: u64,
@@ -237,7 +238,12 @@ impl LoadingContext {
         )?;
         let scanned = script_source(
             &self.plugin_config,
-            self.user_plugin_dir.as_deref(),
+            [
+                self.user_plugin_dir.as_deref(),
+                self.site_plugin_dir.as_deref(),
+            ]
+            .into_iter()
+            .flatten(),
             &self.yinz_data_dir,
         )
         .and_then(|(path, source)| {
@@ -377,6 +383,7 @@ impl LoadingContext {
             default_shell: configuration.default_shell,
             layout_dir: configuration.layout_dir,
             user_plugin_dir: configuration.user_plugin_dir,
+            site_plugin_dir: plugin_bridge.site_plugin_dir.clone(),
             keybinds: configuration.keybinds,
             default_mode: configuration.default_mode,
             configuration_version,

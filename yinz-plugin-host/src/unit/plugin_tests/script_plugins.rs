@@ -1569,6 +1569,7 @@ pub(super) fn bind_hook(
         default_shell: None,
         layout_dir: None,
         user_plugin_dir: None,
+        site_plugin_dir: None,
         hooks: yinz_types::input::hooks::Hooks::from_data(BTreeMap::from([(point, plugin)])),
         context_menu: Default::default(),
         was_written_to_disk: false,
