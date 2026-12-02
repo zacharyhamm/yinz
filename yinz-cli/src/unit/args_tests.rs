@@ -167,6 +167,31 @@ fn native_session_options_misplaced_session_selector() {
         "{literal}"
     );
 
+    for selector in ["-s", "--session"] {
+        let error = try_parse_cli([
+            "yinz",
+            "terminal",
+            "--headless",
+            "old",
+            "options",
+            selector,
+            "production",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        let text = error.to_string();
+        assert!(
+            text.contains("move the session selector and its value before `terminal`"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "remove both the positional session name and the empty `options` command"
+            ),
+            "{text}"
+        );
+    }
+
     let remote = try_parse_cli(argv.into_iter().chain(["--remote=box"]))
         .unwrap_err()
         .to_string();

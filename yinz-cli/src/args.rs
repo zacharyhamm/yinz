@@ -2898,7 +2898,13 @@ impl TerminalArgs {
     fn misplaced_option_hint(&self, flag: &str, remote: bool) -> Option<String> {
         let hint = match flag {
             "--session" | "-s" if remote => "use the session name after `terminal --remote HOST` and configure the session on the remote host",
-            "--session" | "-s" if self.session_name.is_none() && self.session_options() == Some(&CliOptions::default()) => "to select that session, move --session and its value before `terminal` and remove the lone `options` session name from your original command",
+            "--session" | "-s" if self.session_options() == Some(&CliOptions::default()) => {
+                if self.session_name.is_some() {
+                    "move the session selector and its value before `terminal` and remove both the positional session name and the empty `options` command"
+                } else {
+                    "to select that session, move --session and its value before `terminal` and remove the lone `options` session name from your original command"
+                }
+            },
             "--session" | "-s" => "move --session and its value before `terminal` in your original command. Use it as the only destination selector",
             "--layout" | "-l" if remote => "configure the session layout on the remote host",
             "--layout" | "-l" => "move --layout and its value before `terminal` in your original command",

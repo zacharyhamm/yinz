@@ -525,6 +525,21 @@ fn native_session_options_retry_with_root_session_keeps_destination_and_override
 }
 
 #[test]
+fn native_session_options_named_empty_child_retry_selects_requested_session() {
+    let opts = parse_native(
+        &["yinz", "-s", "production", "terminal", "--headless"].map(std::ffi::OsStr::new),
+    );
+    let Some(yinz_cli::args::Command::Terminal(args)) = &opts.command else {
+        panic!("expected terminal")
+    };
+    assert!(args.headless);
+    assert_eq!(
+        select_session_name(args, &opts, &sessions(&["options"]), None).unwrap(),
+        "production"
+    );
+}
+
+#[test]
 fn native_session_options_ambiguous_retry_keeps_overrides() {
     use std::ffi::OsStr;
     let ranked = sessions(&["options", "another"]);
