@@ -13,6 +13,50 @@ const CURRENT: &str = "current";
 const LOCK: &str = ".checkpoint.lock";
 const PREFIX: &str = ".checkpoint-";
 
+/// Frozen inputs for a named native daemon. Only its launching process supplies these.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct NamedStartup {
+    pub name: String,
+    pub session_info_dir: PathBuf,
+    pub checkpoint: Option<PathBuf>,
+    pub config: NamedConfig,
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct NamedConfig {
+    pub main: Option<PathBuf>,
+    pub layers: Option<PathBuf>,
+    pub required: bool,
+    /// Conventional candidates to recheck before bootstrapping a previously absent main.
+    pub candidates: Vec<PathBuf>,
+}
+
+impl NamedStartup {
+    pub fn session_dir(&self) -> PathBuf {
+        self.session_info_dir.join(&self.name)
+    }
+}
+
+pub fn shell_argument(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.:@".contains(&b))
+    {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+pub fn named_retry(name: &str) -> String {
+    format!(
+        "Retry `yinz terminal -- {}` in the same socket directory.",
+        shell_argument(name)
+    )
+}
+
 pub struct SessionCheckpoint {
     directory: PathBuf,
     _lock: Option<File>,
@@ -44,6 +88,57 @@ impl SessionCheckpoint {
             directory,
             _lock: lock,
         })
+    }
+
+    /// Named startup may report a busy publisher and retry. Never block the opener
+    /// on a special file or create a lock in a read-only legacy backup.
+    pub fn read_named(session_dir: &Path) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = session_dir.join(LOCK);
+        let lock = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => {
+                anyhow::ensure!(
+                    file.metadata()
+                        .context("inspect checkpoint lock")?
+                        .is_file(),
+                    "checkpoint lock {path:?} must be a regular file"
+                );
+                file.try_lock_shared()
+                    .with_context(|| format!("checkpoint lock {path:?} is busy or unavailable"))?;
+                Some(file)
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match fs::symlink_metadata(session_dir.join(CURRENT)) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+                    Ok(_) => bail!("session checkpoint has a current pointer but no lock file"),
+                    Err(error) => return Err(error).context("inspect checkpoint pointer"),
+                }
+                return Ok(Self {
+                    directory: session_dir.to_owned(),
+                    _lock: None,
+                });
+            },
+            Err(error) => {
+                return Err(error).with_context(|| format!("open checkpoint lock {path:?}"))
+            },
+        };
+        Ok(Self {
+            directory: current_directory(session_dir)?.unwrap_or_else(|| session_dir.to_owned()),
+            _lock: lock,
+        })
+    }
+
+    pub fn existing_layout_path(&self) -> Result<Option<PathBuf>> {
+        let path = self.layout_path();
+        match path.symlink_metadata() {
+            Ok(_) => Ok(Some(path)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("inspect checkpoint {path:?}")),
+        }
     }
 
     pub fn layout_path(&self) -> PathBuf {

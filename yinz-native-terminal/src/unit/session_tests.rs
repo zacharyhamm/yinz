@@ -1280,6 +1280,7 @@ fn native_update_advertisement_stays_disabled_for_all_graphical_openings() {
             &Default::default(),
             None,
             None,
+            None,
             args.opening_size(),
             new,
             true,
@@ -1291,5 +1292,177 @@ fn native_update_advertisement_stays_disabled_for_all_graphical_openings() {
             _ => panic!("unexpected native opening"),
         };
         assert!(!assets.supports_in_place_update && !assets.supports_source_update);
+    }
+}
+
+#[test]
+fn native_resurrection_locked_recheck_decides_from_the_current_endpoint() {
+    use interprocess::os::unix::uds_local_socket::Stream;
+    use std::{
+        io::{Read, Write},
+        os::unix::{fs::MetadataExt, net::UnixListener},
+    };
+    // Fragment a valid Connected after its length prefix or in the prefix itself.
+    let pair = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut writer = IpcSenderWithContext::<ServerToClientMsg>::new(Stream::from(pair.0).into());
+    writer
+        .send_server_msg(ServerToClientMsg::Connected {
+            native_render_revision: Some(caps::REVISION),
+            server_version: "test".repeat(40),
+            warp_companions: false,
+            warp_held_terminals: false,
+            warp_agent_tracking: false,
+            warp_pane_metadata: false,
+            warp_terminal_state: 0,
+            signal_quit: false,
+            update_protocol: 0,
+            server_host: String::new(),
+        })
+        .unwrap();
+    drop(writer);
+    let mut packet = vec![];
+    let mut peer = pair.1;
+    peer.read_to_end(&mut packet).unwrap();
+    for (split, timely) in [(1, true), (1, false), (6, false)] {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+                .unwrap();
+        let name = "locked";
+        let path = paths.socket_dir().join(name);
+        std::fs::create_dir_all(paths.socket_dir()).unwrap();
+        let before = probe_named(&paths, name, None).unwrap();
+        assert!(before == NamedEndpoint::Missing);
+        let listener = UnixListener::bind(&path).unwrap();
+        let inode = path.metadata().unwrap().ino();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut probe = IpcReceiverWithContext::<ClientToServerMsg>::new(
+                    Stream::from(stream.try_clone().unwrap()).into(),
+                );
+                assert!(matches!(
+                    probe.recv_client_msg().msg(),
+                    Some((ClientToServerMsg::ConnStatus, _))
+                ));
+                stream.write_all(&packet[..split]).unwrap();
+                if timely {
+                    stream.write_all(&packet[split..]).unwrap();
+                } else {
+                    // Timing is the contract under test. Progress arrives within each per-read
+                    // timeout but a complete frame would take longer than the probe budget.
+                    for byte in &packet[split..] {
+                        std::thread::park_timeout(Duration::from_millis(25));
+                        if stream.write_all(&[*byte]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            let args = TerminalArgs {
+                session_name: Some(name.into()),
+                force_run_commands: true,
+                create: true,
+                ..Default::default()
+            };
+            let error = connect_named(&paths, &args, &CliArgs::default(), SIZE, name, None, before)
+                .err()
+                .unwrap();
+            let detail = format!("{error:#}");
+            assert!(
+                detail.contains(if timely {
+                    "already responding"
+                } else {
+                    "not responding yet"
+                }),
+                "{detail}"
+            );
+            assert!(detail.contains("yinz terminal -- locked"), "{detail}");
+            assert!(yinz_ipc::session_ownership::lock_creation(&path, Instant::now()).is_ok());
+            assert_eq!(path.metadata().unwrap().ino(), inode);
+        });
+    }
+}
+
+#[test]
+fn native_resurrection_force_never_follows_a_switch_even_to_the_launch_name() {
+    let (_root, mut args, opts) = checkpoint_fixture(Some(SAVED_LAYOUT));
+    let target = SessionConnection {
+        name: args.session_name.clone().map(Into::into),
+        ..Default::default()
+    };
+    args.force_run_commands = true;
+    for same in [true, false] {
+        if !same {
+            args.session_name = Some("other-source".into());
+        }
+        let result = prepare_connection(
+            &crate::testing::paths(),
+            &args,
+            &opts,
+            SIZE,
+            Some(&target),
+            &[],
+        )
+        .unwrap();
+        let ClientToServerMsg::FirstClientConnected { cli_assets } = result.opening else {
+            panic!("expected checkpoint opening")
+        };
+        assert!(!cli_assets.force_run_layout_commands && !cli_assets.checked_native_layout);
+        assert!(
+            matches!(cli_assets.layout,Some(LayoutInfo::File(path,_)) if path.ends_with(&format!("{}/session-layout.kdl",target.name.as_ref().unwrap())))
+        );
+        assert!(result.launch.is_none());
+    }
+}
+
+#[test]
+fn native_resurrection_rejects_unrepresentable_checkpoint_path() {
+    use std::os::unix::ffi::OsStringExt;
+    let root = tempfile::tempdir().unwrap();
+    let mut inputs = yinz_runtime::PathInputs::for_root(root.path());
+    inputs.test_cache_dir = Some(
+        root.path()
+            .join(std::ffi::OsString::from_vec(b"cache-\xff".to_vec())),
+    );
+    let paths = yinz_runtime::RuntimePaths::resolve(&inputs).unwrap();
+    let error = selected_checkpoint(&paths, "target", Default::default()).unwrap_err();
+    assert!(format!("{error:#}").contains("UTF-8 representable cache/checkpoint path"));
+}
+
+#[test]
+fn named_opening_carries_the_main_and_layers_from_checked_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let inputs = yinz_runtime::PathInputs::for_root(root.path());
+    let paths = yinz_runtime::RuntimePaths::resolve(&inputs).unwrap();
+    let args = TerminalArgs {
+        session_name: Some("bound".into()),
+        create: true,
+        ..Default::default()
+    };
+    for present in [false, true] {
+        let home = paths.config().home_config_dir().unwrap();
+        let platform = &inputs.project_config_dir;
+        if present {
+            std::fs::create_dir_all(platform.join("config.d")).unwrap();
+            std::fs::write(platform.join("config.kdl"), "mouse_mode false").unwrap();
+        }
+        let prepared =
+            prepare_connection(&paths, &args, &CliArgs::default(), SIZE, None, &[]).unwrap();
+        let selection = prepared.launch.unwrap();
+        let dir = if present { platform } else { &home };
+        assert_eq!(selection.config.main, Some(dir.join("config.kdl")));
+        assert_eq!(selection.config.layers.as_ref(), Some(dir));
+        assert_eq!(selection.config.required, present);
+        let ClientToServerMsg::FirstClientConnected { cli_assets } = prepared.opening else {
+            panic!("expected fresh opening");
+        };
+        assert_eq!(cli_assets.config_file_path, selection.config.main);
+        assert_eq!(cli_assets.config_dir, selection.config.layers);
+        assert!(!cli_assets.force_run_layout_commands);
+        assert!(!home.exists());
     }
 }

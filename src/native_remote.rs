@@ -16,6 +16,10 @@ const LOCAL_OVERRIDES: &str = "yinz terminal --remote does not support local ses
 /// Refuse what only a local session could use, before any window or SSH.
 fn validate(args: &TerminalArgs, opts: &CliArgs, host: &str) -> Result<()> {
     anyhow::ensure!(
+        !args.force_run_commands,
+        "--force-run-commands requires an explicitly named local checkpoint"
+    );
+    anyhow::ensure!(
         args.index.is_none(),
         "yinz terminal --index selects local sessions and cannot be used with --remote"
     );

@@ -89,6 +89,10 @@ pub struct CliArgs {
     #[clap(long, hide = true, requires = "server")]
     pub server_termios: Option<String>,
 
+    /// Private selection made by the explicitly named local native opener.
+    #[clap(long, hide = true, requires = "server", value_parser = parse_named_startup)]
+    pub named_native_startup: Option<yinz_runtime::session_checkpoint::NamedStartup>,
+
     /// Internal: run as a pane's pty supervisor, reading its control channel from
     /// fd 3. Spawned by the server, never by a user. The value is a
     /// `<session>/<pane>` label that only exists to make `ps` readable.
@@ -2876,6 +2880,10 @@ pub struct TerminalArgs {
     /// Create the named session if it does not exist (on the --remote host with --remote).
     #[clap(short, long)]
     pub create: bool,
+    /// Run held startup commands when restoring an explicitly named local checkpoint.
+    #[clap(long, conflicts_with = "index")]
+    #[serde(default)]
+    pub force_run_commands: bool,
     /// Start a new local session in this directory (not with --remote).
     #[clap(long)]
     pub working_directory: Option<std::path::PathBuf>,
@@ -2930,6 +2938,12 @@ impl TerminalArgs {
             cols: usize::from(self.cols.unwrap_or(120)),
         }
     }
+}
+
+fn parse_named_startup(
+    value: &str,
+) -> Result<yinz_runtime::session_checkpoint::NamedStartup, String> {
+    serde_json::from_str(value).map_err(|error| error.to_string())
 }
 
 fn parse_native_startup_mode(

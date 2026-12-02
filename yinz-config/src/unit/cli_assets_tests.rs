@@ -259,3 +259,75 @@ fn checked_native_first_client_refuses_replaced_layout() {
     assert_eq!(tab.0.as_deref(), Some("Symlink"));
     assert!(format!("{:?}", tab.1).contains("beside the symlink"));
 }
+
+#[test]
+fn named_loader_revalidates_selected_main_layers_themes_and_first_run() {
+    use std::fs;
+    let root = tempfile::tempdir().unwrap();
+    let layers = root.path().join("layers");
+    let selected = root.path().join("selected.kdl");
+    fs::create_dir_all(layers.join("config.d")).unwrap();
+    fs::write(layers.join("config.d/layer.kdl"), "mouse_mode false").unwrap();
+    fs::write(&selected, "pane_frames false").unwrap();
+    let (initial, choice) =
+        Config::select_named_config(Some(&selected), Some(&layers), &ConfigSearch::empty())
+            .unwrap();
+    assert_eq!(initial.options.mouse_mode, Some(false));
+    assert_eq!(initial.options.pane_frames, Some(false));
+    let selection = yinz_runtime::session_checkpoint::NamedStartup {
+        config: choice.clone(),
+        name: "name".into(),
+        session_info_dir: root.path().join("checkpoints"),
+        checkpoint: None,
+        force: false,
+    };
+    let assets = CliAssets {
+        config_file_path: choice.main.clone(),
+        config_dir: choice.layers.clone(),
+        checked_native_layout: true,
+        layout: Some(LayoutInfo::BuiltIn("default".into())),
+        ..Default::default()
+    };
+    let (loaded, _, first_run) = load_named_startup(&assets, &selection).unwrap();
+    assert!(!first_run);
+    assert_eq!(loaded.options.mouse_mode, Some(false));
+    fs::remove_file(&selected).unwrap();
+    assert!(
+        format!("{:#}", load_named_startup(&assets, &selection).unwrap_err())
+            .contains(selected.to_str().unwrap())
+    );
+    fs::write(
+        &selected,
+        format!("theme_dir {:?}", root.path().join("missing-themes")),
+    )
+    .unwrap();
+    assert!(load_named_startup(&assets, &selection).is_err());
+    let (_, implicit) =
+        Config::select_named_config(None, Some(&layers), &ConfigSearch::empty()).unwrap();
+    assert!(!implicit.required);
+    let (config, first_run) = Config::load_named_config(&implicit).unwrap();
+    assert!(first_run);
+    assert_eq!(config.options.mouse_mode, Some(false));
+}
+
+#[test]
+fn named_loader_rejects_changed_conventional_selection_before_bootstrap() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let platform = root.path().join("platform");
+    let search = ConfigSearch::new(
+        Some(home.clone()),
+        platform.clone(),
+        root.path().join("system"),
+    );
+    let (_, choice) = Config::select_named_config(None, None, &search).unwrap();
+    assert_eq!(choice.main, Some(home.join("config.kdl")));
+    assert!(!choice.required);
+    std::fs::create_dir(&platform).unwrap();
+    std::fs::write(platform.join("config.kdl"), "mouse_mode false").unwrap();
+    assert!(Config::load_named_config(&choice)
+        .unwrap_err()
+        .diagnostic_message()
+        .contains("selection changed"));
+    assert!(!home.exists());
+}

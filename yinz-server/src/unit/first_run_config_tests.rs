@@ -125,3 +125,26 @@ fn an_unwritable_config_directory_is_not_a_first_start() {
     }
     fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+#[test]
+fn named_bootstrap_eligibility_uses_the_checked_client_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("home");
+    let search = yinz_runtime::ConfigSearch::new(
+        Some(dir.clone()),
+        root.path().join("platform"),
+        root.path().join("system"),
+    );
+    let (_, choice) = Config::select_named_config(None, None, &search).unwrap();
+    let file = dir.join("config.kdl");
+    assert_eq!(choice.main, Some(file.clone()));
+    let (_, allowed) = Config::load_named_config(&choice).unwrap();
+    assert!(allowed);
+    fs::create_dir(&dir).unwrap();
+    assert!(write_first_run_config(&assets(&file)));
+    assert!(!Config::load_named_config(&choice).unwrap().1);
+    let (_, next) = Config::select_named_config(None, None, &search).unwrap();
+    assert!(next.required);
+    fs::remove_file(&file).unwrap();
+    assert!(Config::load_named_config(&next).is_err());
+}

@@ -402,3 +402,33 @@ fn native_inventory_cli_signal_route_uses_the_graphical_launcher_only_for_window
         assert_eq!(route(&args, &opts), Launch::Managed("managed"));
     }
 }
+
+#[test]
+fn force_local_overrides_are_refused_before_any_ssh() {
+    with_stack(|| {
+        for argv in [
+            [
+                "yinz",
+                "--remote",
+                "box",
+                "terminal",
+                "demo",
+                "--force-run-commands",
+            ],
+            [
+                "yinz",
+                "terminal",
+                "--force-run-commands",
+                "--remote",
+                "box",
+                "demo",
+            ],
+        ] {
+            let (args, opts) = terminal(&argv);
+            assert!(validate(&args, &opts, "box")
+                .unwrap_err()
+                .to_string()
+                .contains("explicitly named local checkpoint"));
+        }
+    });
+}

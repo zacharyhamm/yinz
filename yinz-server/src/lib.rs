@@ -1266,6 +1266,16 @@ pub fn start_server(
     os_input: Box<dyn ServerOsApi>,
     socket_path: PathBuf,
 ) -> Result<()> {
+    start_server_with_selection(paths, observer, os_input, socket_path, None)
+}
+
+pub fn start_server_with_selection(
+    paths: Arc<RuntimePaths>,
+    observer: Option<RestoredAgentObserver>,
+    os_input: Box<dyn ServerOsApi>,
+    socket_path: PathBuf,
+    named: Option<yinz_runtime::session_checkpoint::NamedStartup>,
+) -> Result<()> {
     use nix::sys::stat::{umask, Mode};
     let working_directory = std::env::current_dir().context("read server startup directory")?;
     // preserve the current umask: read current value by setting to another mode, and then restoring it
@@ -1279,7 +1289,7 @@ pub fn start_server(
     })
     .context("daemonize the server process")?;
 
-    start_server_impl(paths, observer, os_input, socket_path, true);
+    run_server(paths, observer, os_input, socket_path, true, named);
     Ok(())
 }
 
@@ -1288,9 +1298,27 @@ pub fn start_server(
 pub fn start_server_impl(
     paths: Arc<RuntimePaths>,
     observer: Option<RestoredAgentObserver>,
+    os_input: Box<dyn ServerOsApi>,
+    socket_path: PathBuf,
+    install_panic_hook: bool,
+) {
+    run_server(
+        paths,
+        observer,
+        os_input,
+        socket_path,
+        install_panic_hook,
+        None,
+    );
+}
+
+fn run_server(
+    paths: Arc<RuntimePaths>,
+    observer: Option<RestoredAgentObserver>,
     mut os_input: Box<dyn ServerOsApi>,
     socket_path: PathBuf,
     install_panic_hook: bool,
+    named: Option<yinz_runtime::session_checkpoint::NamedStartup>,
 ) {
     use yinz_runtime::logging::startup_stage;
     let session_identity = envs::SessionState::new(
@@ -1334,12 +1362,17 @@ pub fn start_server_impl(
     let session_checkpoint = Arc::new(background_jobs::SessionCheckpointWriter::new(
         paths.session_info_dir().to_path_buf(),
     ));
-    let recovery_run = yinz_runtime::session_recovery::begin(
-        &paths.session_info_folder(&session_identity.current()),
-    )
-    .to_log()
-    .ok();
-    let listener = match startup_stage("server.bind_socket", || ownership.bind()) {
+    let begin_run = || {
+        yinz_runtime::session_recovery::begin(
+            &paths.session_info_folder(&session_identity.current()),
+        )
+        .to_log()
+        .ok()
+    };
+    let mut recovery_run = if named.is_none() { begin_run() } else { None };
+    let listener = match startup_stage("server.bind_socket", || {
+        ownership.bind_for_startup(named.is_some())
+    }) {
         Ok(listener) => listener,
         Err(error) => {
             Err::<(), _>(error)
@@ -1697,56 +1730,90 @@ pub fn start_server_impl(
                     let host_terminal_env = cli_assets.host_terminal_env.clone();
                     let timezone = cli_assets.timezone.clone();
                     let supports_session_requests = cli_assets.supports_session_requests;
-                    let (config, layout) = match startup_stage("server.config_and_layout", || {
-                        if cli_assets.update_target.is_some() {
-                            let text = cli_assets.update_configuration.as_ref().context(
-                                "replacement server is missing its effective configuration",
-                            )?;
-                            // The source parsed this text against its session's layout dir;
-                            // layouts its actions name must resolve there again.
-                            let layout_dir = yinz_config::config::session_layout_dir(
-                                cli_assets.config_dir.as_deref(),
-                                paths.config(),
-                            );
-                            let mut config = Config::from_kdl_in(text, None, layout_dir.as_deref())
-                                .map_err(|error| anyhow!("{error}"))
-                                .context("restore replacement configuration")?;
-                            yinz_config::cli_assets::restore_themes(
-                                &mut config,
-                                cli_assets.update_themes.as_deref(),
+                    let (config, layout, allow_bootstrap) =
+                        match startup_stage("server.config_and_layout", || {
+                            if let Some(selection) = &named {
+                                return yinz_config::cli_assets::load_named_startup(
+                                    &cli_assets,
+                                    selection,
+                                )
+                                .with_context(|| {
+                                    format!(
+                                        "Correct the selected input and retry session {:?}. {}",
+                                        selection.name,
+                                        yinz_runtime::session_checkpoint::named_retry(
+                                            &selection.name
+                                        )
+                                    )
+                                });
+                            }
+                            if cli_assets.update_target.is_some() {
+                                let text = cli_assets.update_configuration.as_ref().context(
+                                    "replacement server is missing its effective configuration",
+                                )?;
+                                // The source parsed this text against its session's layout dir;
+                                // layouts its actions name must resolve there again.
+                                let layout_dir = yinz_config::config::session_layout_dir(
+                                    cli_assets.config_dir.as_deref(),
+                                    paths.config(),
+                                );
+                                let mut config =
+                                    Config::from_kdl_in(text, None, layout_dir.as_deref())
+                                        .map_err(|error| anyhow!("{error}"))
+                                        .context("restore replacement configuration")?;
+                                yinz_config::cli_assets::restore_themes(
+                                    &mut config,
+                                    cli_assets.update_themes.as_deref(),
+                                    &cli_assets,
+                                    paths.config(),
+                                )
+                                .context("restore replacement themes")?;
+                                let layout = update::replacement_layout(&cli_assets)?;
+                                return Ok((config, layout, true));
+                            }
+                            yinz_config::cli_assets::load_config_and_layout(
                                 &cli_assets,
                                 paths.config(),
                             )
-                            .context("restore replacement themes")?;
-                            let layout = update::replacement_layout(&cli_assets)?;
-                            return Ok((config, layout));
-                        }
-                        yinz_config::cli_assets::load_config_and_layout(&cli_assets, paths.config())
-                    }) {
-                        Ok(config_and_layout) => config_and_layout,
-                        Err(error) => {
-                            let failure = if cli_assets.checked_native_layout {
-                                "failed to load native session configuration and layout"
-                            } else {
-                                "failed to load session checkpoint"
-                            };
-                            let _ = os_input.send_to_client(
-                                client_id,
-                                ServerToClientMsg::Exit {
-                                    exit_reason: ExitReason::Error(format!("{failure}: {error:#}")),
-                                },
-                            );
-                            Err::<(), _>(error).context(failure).non_fatal();
-                            remove_client!(client_id, os_input, session_state, session_data);
-                            exit_reason = failure;
-                            break;
-                        },
-                    };
+                            .map(|(config, layout)| (config, layout, true))
+                        }) {
+                            Ok(config_and_layout) => config_and_layout,
+                            Err(error) => {
+                                let failure = if cli_assets.checked_native_layout {
+                                    "failed to load native session configuration and layout"
+                                } else {
+                                    "failed to load session checkpoint"
+                                };
+                                let _ = os_input.send_to_client(
+                                    client_id,
+                                    ServerToClientMsg::Exit {
+                                        exit_reason: ExitReason::Error(format!(
+                                            "{failure}: {error:#}"
+                                        )),
+                                    },
+                                );
+                                Err::<(), _>(error).context(failure).non_fatal();
+                                remove_client!(client_id, os_input, session_state, session_data);
+                                exit_reason = failure;
+                                break;
+                            },
+                        };
                     // Creating the bootstrap config means it did not exist and its directory is
                     // writable: this is a first start, and only then does the wizard launch.
                     let should_launch_setup_wizard =
                         startup_stage("server.write_initial_config", || {
-                            write_first_run_config(&cli_assets)
+                            if named.is_some()
+                                && allow_bootstrap
+                                && let Some(directory) = cli_assets
+                                    .config_file_path
+                                    .as_deref()
+                                    .and_then(std::path::Path::parent)
+                            {
+                                std::fs::create_dir_all(directory)
+                                    .context("create selected bootstrap config directory")
+                                    .non_fatal();
+                            }
+                            allow_bootstrap && write_first_run_config(&cli_assets)
                         });
 
                     let runtime_config_options = match &cli_assets.configuration_options {
@@ -1823,6 +1890,9 @@ pub fn start_server_impl(
                         client_id,
                         supports_session_requests,
                     )?;
+                    if named.is_some() {
+                        recovery_run = begin_run();
+                    }
                     with_session(&session_data, |session| {
                         session
                             .senders
@@ -1849,36 +1919,12 @@ pub fn start_server_impl(
                             .context("invalid update target operation")?;
                     } else {
                         first_opening_client = Some((client_id, cli_assets.terminal_window_size));
-                        use yinz_bus::screen::InitialTab;
                         let focused = layout.focused_tab_index().unwrap_or(TabPosition::new(0));
-                        let tabs = if layout.has_tabs() {
-                            layout
-                                .tabs()
-                                .into_iter()
-                                .map(|(name, tiled, floating)| InitialTab {
-                                    completion: None,
-                                    name,
-                                    tiled: Some(tiled.clone()),
-                                    floating: floating.clone(),
-                                })
-                                .collect()
-                        } else {
-                            let mut floating = layout
-                                .template
-                                .as_ref()
-                                .map(|(_, floating)| floating.clone())
-                                .unwrap_or_default();
-                            if should_launch_setup_wizard {
-                                // The wizard is only added for the first client.
-                                floating.push(setup_wizard_floating_pane());
-                            }
-                            vec![InitialTab {
-                                completion: None,
-                                name: None,
-                                tiled: None,
-                                floating,
-                            }]
-                        };
+                        let tabs = native_startup_tabs(
+                            &layout,
+                            named.as_ref().is_some_and(|selection| selection.force),
+                            should_launch_setup_wizard,
+                        );
                         with_session(&session_data, |session| {
                             session
                                 .senders
@@ -1940,18 +1986,19 @@ pub fn start_server_impl(
                     attach_started_at.elapsed()
                 );
                     let Some(session_data) = rlock.as_mut() else {
-                        // No first client ever initialised this session — the one
-                        // that spawned the server gave up before its first message
-                        // arrived. There is nothing to attach to; tell the client
-                        // rather than unwrap and take the whole server down.
+                        // The listener can answer before the creator's opening reaches
+                        // this loop. Leave it available for the pending initializer.
                         drop(rlock);
                         let _ = os_input.send_to_client(
                             client_id,
                             ServerToClientMsg::Exit {
-                                exit_reason: ExitReason::Error(
-                                    "the session was never initialised, nothing to attach to"
-                                        .to_owned(),
-                                ),
+                                exit_reason: ExitReason::Error(format!(
+                                    "Session {:?} is still starting. {}",
+                                    session_identity.current().as_str(),
+                                    yinz_runtime::session_checkpoint::named_retry(
+                                        session_identity.current().as_str()
+                                    )
+                                )),
                             },
                         );
                         remove_client!(client_id, os_input, session_state, session_data);
@@ -3830,6 +3877,52 @@ fn write_first_run_config(cli_assets: &CliAssets) -> bool {
     )
 }
 
+fn native_startup_tabs(
+    layout: &Layout,
+    force: bool,
+    wizard: bool,
+) -> Vec<yinz_bus::screen::InitialTab> {
+    use yinz_bus::screen::InitialTab;
+    let mut tabs: Vec<_> = layout
+        .tabs()
+        .into_iter()
+        .map(|(name, tiled, floating)| InitialTab {
+            completion: None,
+            name,
+            tiled: Some(tiled),
+            floating,
+        })
+        .collect();
+    if tabs.is_empty() {
+        let (tiled, floating) = layout.new_tab();
+        tabs.push(InitialTab {
+            completion: None,
+            name: None,
+            tiled: force.then_some(tiled),
+            floating,
+        });
+    }
+    if force {
+        for tab in &mut tabs {
+            if let Some(tiled) = &mut tab.tiled {
+                tiled.recursively_add_start_suspended(Some(false));
+            }
+            if tab.floating.is_empty()
+                && let Some((_, floating)) = &layout.template
+            {
+                tab.floating.clone_from(floating);
+            }
+            for pane in &mut tab.floating {
+                pane.add_start_suspended(Some(false));
+            }
+        }
+    }
+    if wizard && !layout.has_tabs() {
+        tabs[0].floating.push(setup_wizard_floating_pane());
+    }
+    tabs
+}
+
 fn setup_wizard_floating_pane() -> FloatingPaneLayout {
     let mut setup_wizard_pane = FloatingPaneLayout::new();
     let configuration = BTreeMap::from_iter([("is_setup_wizard".to_owned(), "true".to_owned())]);
@@ -3901,3 +3994,7 @@ pub(crate) fn test_context() -> Arc<RuntimeContext> {
         yinz_types::internal_ids::HostId::new("test-host"),
     ))
 }
+
+#[cfg(test)]
+#[path = "unit/native_startup_tabs_tests.rs"]
+mod native_startup_tabs_tests;

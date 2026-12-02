@@ -1381,3 +1381,37 @@ fn spawn_server_failure_message_has_no_error_prefix() {
     assert!(message.contains("YINZ_SOCKET_DIR"), "{message}");
     assert!(!message.contains("Error:"), "{message}");
 }
+
+#[test]
+fn named_native_launcher_reaps_only_its_timed_out_child() {
+    use std::process::Command;
+    let file = tempfile::tempfile().unwrap();
+    let mut guard = Some(file);
+    let mut independent = Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let child = Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(80);
+    let error = crate::wait_named_launcher(child, end, &mut guard).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(guard.is_none());
+    assert_eq!(
+        nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG)),
+        Err(nix::errno::Errno::ECHILD)
+    );
+    assert!(independent.try_wait().unwrap().is_none());
+    drop(independent.stdin.take());
+    assert!(independent.wait().unwrap().success());
+    let child = Command::new("/usr/bin/true").spawn().unwrap();
+    crate::wait_named_launcher(
+        child,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+        &mut guard,
+    )
+    .unwrap();
+}

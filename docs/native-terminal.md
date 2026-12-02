@@ -126,7 +126,9 @@ Each cause has its own message and suggested action:
 |---|---|
 | Several sessions, none named | Choose a listed name. If you supplied session options, add `--session=NAME` before `terminal` in your original command. Otherwise, run `yinz terminal <session>`. |
 | Named session missing | To create it with your session options, add `--create` immediately after `terminal` in your original command. Otherwise, run `yinz terminal --create <session>`. |
-| Named session unresponsive | Its server holds the socket but does not answer; use `yinz kill-session` or `yinz delete-session --force`. `--create` does not replace it |
+| Named session starting or unresponsive | The server can accept connections while it initializes. Retry `yinz terminal -- NAME` in the same socket directory. |
+| Connection refused | Check the original socket path and retry the same name. On macOS a full listener can refuse connections. Yinz leaves it in place. On Linux the server can reclaim a stale socket under its ownership lock when restoring or explicitly creating that session. |
+| Checkpoint or selected config changed, unreadable or invalid | Check the path and cause in the diagnostic, correct the file or wait for the checkpoint writer, then retry. Use a UTF-8 cache path for a named checkpoint. |
 | Named session not reachable | The socket is denied, for example by a sandbox, with the remedy |
 | Invalid configuration or layout | The file, line and setting, or the layout's room hint (`--rows`/`--cols`) |
 | Incompatible server | It did not advertise native negotiation; update the server or use `yinz attach -- <session>` |
@@ -135,8 +137,24 @@ Each cause has its own message and suggested action:
 | New session's server never accepts connections | Names the session, the socket and how long the client waited; check the client log, then retry |
 | Connection or handshake timeout with a running session | Names the session; its server may be busy or wedged; retry, check `yinz list-sessions`, or use `yinz attach -- <session>` |
 
-A named session that has exited but left a checkpoint is resurrected, as with
-`yinz attach`.
+### Restoring an exited session
+
+`yinz terminal NAME` restores a saved checkpoint with its command holds.
+Press Enter in a held pane to start its command. To run the initial panes
+immediately, use either name form.
+
+```sh
+yinz terminal NAME --force-run-commands
+yinz --session NAME terminal --force-run-commands
+```
+
+Force applies only to this local restoration. Later tabs and window switches
+use their normal startup behavior. If the name is live or another window is
+starting it, attach with `yinz terminal -- NAME` in the same socket directory.
+Keep any original `--config` and `--config-dir` options before `terminal` when retrying.
+If there is no checkpoint and you want a fresh session, use
+`yinz terminal --create -- NAME`. After correcting a checkpoint or its config,
+include force again only if you want its saved commands to run immediately.
 
 ## Configuration and input
 

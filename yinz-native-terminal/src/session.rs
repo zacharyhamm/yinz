@@ -17,6 +17,7 @@ use yinz_ipc::ipc::{
 };
 use yinz_runtime::errors::prelude::*;
 use yinz_runtime::native_media::{self, MediaRoot, Probe};
+use yinz_runtime::session_checkpoint::{named_retry, shell_argument};
 use yinz_types::data::LayoutInfo;
 use yinz_types::envs::EnvironmentVariables;
 use yinz_types::internal_ids::SessionName;
@@ -33,6 +34,7 @@ pub struct Connection {
     /// that recovers a lost forward bounds its writes, so a stalled tunnel becomes a loss.
     pub write_timeout: Option<Duration>,
     pub(crate) indexed: bool,
+    pub(crate) named_startup: bool,
 }
 
 /// How a forwarded attachment's writes and opening are bounded.
@@ -90,6 +92,15 @@ impl std::fmt::Display for SendFailed {
 
 impl std::error::Error for SendFailed {}
 
+#[derive(Debug)]
+struct OfferWrite;
+
+impl std::fmt::Display for OfferWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("offer native rendering")
+    }
+}
+
 /// Mark a send failure as a lost connection only when it is an I/O failure, the condition under
 /// which the IPC sender closes. Encoding and frame-size refusals happen before any byte is
 /// written and leave the connection usable, so they keep the plain context.
@@ -122,6 +133,12 @@ pub fn connect_to(
         !indexed || original_opts.session.is_none(),
         "yinz terminal --index cannot be used with --session"
     );
+    if target.is_none()
+        && let Some(name) = local_startup_name(paths, args, original_opts)?
+    {
+        let status = probe_named(paths, name, deadline)?;
+        return connect_named(paths, args, original_opts, size, name, deadline, status);
+    }
     let sessions = if indexed {
         get_responding_sessions_in_index_order(paths)
     } else {
@@ -138,6 +155,7 @@ pub fn connect_to(
         new,
         env,
         opening,
+        ..
     } = prepare_connection(paths, args, original_opts, size, target, &sessions)?;
     let attach = || {
         ensure!(
@@ -184,6 +202,210 @@ pub fn connect_to(
         Ok(connection)
     } else {
         attach()
+    }
+}
+
+pub(crate) fn local_startup_name<'a>(
+    paths: &yinz_runtime::RuntimePaths,
+    args: &'a TerminalArgs,
+    opts: &'a CliArgs,
+) -> Result<Option<&'a str>> {
+    let explicit = args.session_name.as_deref().or(opts.session.as_deref());
+    ensure!(
+        !args.force_run_commands || (explicit.is_some() && args.index.is_none()),
+        "--force-run-commands requires an explicitly named local checkpoint"
+    );
+    if let Some(name) = explicit.filter(|_| args.index.is_none()) {
+        yinz_session::sessions::validate_session_name(name).map_err(anyhow::Error::msg)?;
+        yinz_cli::args::validate_session_socket(name, paths).map_err(anyhow::Error::msg)?;
+        return Ok(Some(name));
+    }
+    Ok(None)
+}
+
+fn refused_endpoint(name: &str, path: &Path) -> anyhow::Error {
+    anyhow!(
+        "Session {name:?} refused the connection at {path:?}. Check the original endpoint. {}",
+        named_retry(name)
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum NamedEndpoint {
+    Live,
+    Missing,
+    Refused,
+}
+
+fn probe_named(
+    paths: &yinz_runtime::RuntimePaths,
+    name: &str,
+    deadline: Option<Instant>,
+) -> Result<NamedEndpoint> {
+    use yinz_ipc::probe::SessionProbe;
+    let path = paths.socket_dir().join(name);
+    match yinz_session::sessions::named_socket_status(paths, &name.into(), deadline) {
+        Ok(SessionProbe::Alive) => Ok(NamedEndpoint::Live),
+        Ok(SessionProbe::Absent) => Ok(NamedEndpoint::Missing),
+        Ok(SessionProbe::Unresponsive) => bail!(
+            "Session {name:?} at {path:?} is not responding yet. {}",
+            named_retry(name)
+        ),
+        Ok(SessionProbe::Denied) | Err(std::io::ErrorKind::PermissionDenied) => {
+            bail!("{}", yinz_cli::sessions::denied_session_message(name))
+        },
+        Err(std::io::ErrorKind::ConnectionRefused) if cfg!(target_os = "linux") => {
+            Ok(NamedEndpoint::Refused)
+        },
+        Err(std::io::ErrorKind::ConnectionRefused) => Err(refused_endpoint(name, &path)),
+        Err(std::io::ErrorKind::AlreadyExists) => bail!(
+            "Session {name:?} has a non-socket entry at {path:?}. Check the original endpoint."
+        ),
+        Err(kind) => bail!(
+            "could not inspect session {name:?} at {path:?}: {}",
+            std::io::Error::from(kind)
+        ),
+    }
+}
+
+fn connect_named(
+    paths: &yinz_runtime::RuntimePaths,
+    args: &TerminalArgs,
+    opts: &CliArgs,
+    size: Size,
+    name: &str,
+    deadline: Option<Instant>,
+    mut status: NamedEndpoint,
+) -> Result<Connection> {
+    let path = paths.socket_dir().join(name);
+    let mut guard = None;
+    let mut limit = deadline;
+    if status != NamedEndpoint::Live {
+        // A typo should not leave a permanent creation-lock inode. Inspect before locking,
+        // then repeat the full decision under the lock for every possible creator.
+        if !args.create
+            && yinz_runtime::session_checkpoint::SessionCheckpoint::read_named(
+                &paths.session_info_folder(&name.into()),
+            )
+            .and_then(|guard| guard.existing_layout_path())
+            .with_context(|| format!("inspect checkpoint for {name:?}. {}", named_retry(name)))?
+            .is_none()
+        {
+            if status == NamedEndpoint::Refused {
+                let refusal = refused_endpoint(name, &path);
+                bail!("{refusal} If this session has exited and you intend to start fresh, use `yinz terminal --create -- {}`.",shell_argument(name));
+            }
+            let sessions = yinz_session::sessions::get_sessions(paths).map_err(|kind| {
+                anyhow!(
+                    "{}",
+                    yinz_cli::sessions::session_listing_error_message(paths, kind)
+                )
+            })?;
+            bail!(
+                "{}",
+                missing_named(name, args.force_run_commands, &sessions, args)
+            );
+        }
+        std::fs::create_dir_all(paths.socket_dir()).context("create session socket directory")?;
+        guard = Some(
+            yinz_ipc::session_ownership::lock_creation(&path, Instant::now()).with_context(
+                || {
+                    format!(
+                        "Session {name:?} at {path:?} may be starting. {}",
+                        named_retry(name)
+                    )
+                },
+            )?,
+        );
+        let end = Instant::now() + CONNECT_TO_SERVER_TIMEOUT;
+        limit = Some(deadline.map_or(end, |d| d.min(end)));
+        status = probe_named(paths, name, limit)?;
+    }
+    let new = status != NamedEndpoint::Live;
+    let prepared = prepare_selected(paths, args, opts, size, None, &[], Some(new))?;
+    let stream = if new {
+        let end = limit.context("missing native startup deadline")?;
+        ensure!(
+            Instant::now() < end,
+            "Timed out preparing session {name:?} at {path:?}. {}",
+            named_retry(name)
+        );
+        let selection = prepared
+            .launch
+            .context("missing named native launch selection")?;
+        yinz_client::spawn_named_server(
+            &path,
+            opts.debug,
+            &selection,
+            &prepared.env,
+            end,
+            &mut guard,
+        )
+        .with_context(|| {
+            format!(
+                "could not start session {name:?} at {path:?}. {}",
+                named_retry(name)
+            )
+        })?;
+        connect_with_deadline(
+            &path,
+            end.saturating_duration_since(Instant::now()),
+            CONNECT_TO_SERVER_RETRY_INTERVAL,
+        )
+        .map_err(|error| spawned_server_connect_error(name, &path, &error, paths.log_file()))
+        .with_context(|| {
+            format!(
+                "Opening session {name:?} at {path:?}. {}",
+                named_retry(name)
+            )
+        })?
+    } else {
+        yinz_ipc::consts::ipc_connect(&path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::ConnectionRefused => refused_endpoint(name, &path),
+            _ => connect_error(name, &path, &error),
+        })?
+    };
+    let mut connection = open(
+        stream,
+        name.into(),
+        Endpoint::Local,
+        prepared.opening,
+        limit,
+        None,
+    )?;
+    connection.named_startup = true;
+    Ok(connection)
+}
+
+fn selected_checkpoint(
+    paths: &yinz_runtime::RuntimePaths,
+    name: &str,
+    config: yinz_config::config::Config,
+) -> Result<Option<PathBuf>> {
+    let directory = std::path::absolute(paths.session_info_folder(&name.into()))
+        .context("resolve session checkpoint path")?;
+    directory
+        .to_str()
+        .context("use a UTF-8 representable cache/checkpoint path")?;
+    yinz_config::cli_assets::checked_checkpoint_path(&directory, config).with_context(|| {
+        format!(
+            "load native session checkpoint at {directory:?}. Check the saved files. {}",
+            named_retry(name)
+        )
+    })
+}
+
+fn missing_named(
+    name: &str,
+    force: bool,
+    sessions: &[(SessionName, Duration)],
+    args: &TerminalArgs,
+) -> String {
+    let missing = missing_session_message(name, sessions, args);
+    if force {
+        format!("--force-run-commands requires a saved checkpoint for {name:?}. {missing}")
+    } else {
+        missing
     }
 }
 
@@ -337,18 +559,6 @@ fn shell_path(path: &Path) -> String {
     argument
 }
 
-fn shell_argument(value: &str) -> String {
-    if !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.:@".contains(&b))
-    {
-        value.to_owned()
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
-}
-
 pub(crate) fn forwarded(
     stream: Stream,
     host: Option<String>,
@@ -414,6 +624,7 @@ fn open(
         endpoint,
         write_timeout,
         indexed: false,
+        named_startup: false,
     })
 }
 
@@ -486,7 +697,7 @@ impl Handshake {
                     ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer.clone())),
                     write_deadline(deadline, write_timeout),
                 )
-                .context("offer native rendering")?;
+                .context(OfferWrite)?;
                 tx.set_send_timeout(write_timeout)
                     .context("restore native IPC timeout")?;
                 *self = Self::Offered(offer, probe);
@@ -550,6 +761,7 @@ fn refused(diagnostic: anyhow::Error) -> anyhow::Error {
 pub(crate) struct PreparedConnection {
     name: String,
     new: bool,
+    launch: Option<yinz_runtime::session_checkpoint::NamedStartup>,
     env: EnvironmentVariables,
     pub(crate) opening: ClientToServerMsg,
 }
@@ -562,6 +774,18 @@ pub(crate) fn prepare_connection(
     size: Size,
     target: Option<&yinz_types::data::SessionConnection>,
     sessions: &[(SessionName, Duration)],
+) -> Result<PreparedConnection> {
+    prepare_selected(paths, args, original_opts, size, target, sessions, None)
+}
+
+fn prepare_selected(
+    paths: &yinz_runtime::RuntimePaths,
+    args: &TerminalArgs,
+    original_opts: &CliArgs,
+    size: Size,
+    target: Option<&yinz_types::data::SessionConnection>,
+    sessions: &[(SessionName, Duration)],
+    observed_new: Option<bool>,
 ) -> Result<PreparedConnection> {
     let mut opts = original_opts.clone();
     if let Some(target) = target {
@@ -584,47 +808,70 @@ pub(crate) fn prepare_connection(
         |target| target.name.is_some(),
     );
     let indexed = startup_index(args, target).is_some();
-    let new = !indexed
-        && !sessions.iter().any(|(session, _)| session.as_str() == name)
-        && !(named && exists_without_answering(paths, &name)?);
-    let resurrection = if new && named {
-        let session_name = SessionName::new(&name);
-        yinz_session::sessions::resurrection_layout(paths, &session_name)
+    let initial_named = named && target.is_none() && !indexed;
+    let force = args.force_run_commands && target.is_none();
+    ensure!(
+        !force || initial_named,
+        "--force-run-commands requires an explicitly named local checkpoint"
+    );
+    let new = match observed_new {
+        Some(value) => value,
+        None => {
+            !indexed
+                && !sessions.iter().any(|(session, _)| session.as_str() == name)
+                && !(named && exists_without_answering(paths, &name)?)
+        },
+    };
+    ensure!(!force || new, "Session {name:?} is already responding. Attach without --force-run-commands when ready. {}", named_retry(&name));
+    let ((config, layout, options, config_without_layout, _), choice) = if initial_named {
+        yinz_cli::setup::Setup::named_connection_config(opts, paths)
+            .map(|(config, choice)| (config, Some(choice)))
+    } else {
+        yinz_cli::setup::Setup::native_connection_config(opts, paths).map(|config| (config, None))
+    }
+    .map_err(|error| {
+        let detail = error.diagnostic_message();
+        if matches!(error, ConfigError::IoPath(..)) {
+            anyhow!("{detail}. Restore a readable regular file at the reported path and retry.")
+        } else {
+            anyhow!("{detail}")
+        }
+    })
+    .context("load native client configuration")?;
+    let checkpoint = if new && initial_named {
+        selected_checkpoint(paths, &name, config_without_layout)?
+    } else if new && named {
+        let session = SessionName::new(&name);
+        yinz_session::sessions::resurrection_layout(paths, &session)
             .map_err(anyhow::Error::msg)
             .context("load native session checkpoint")?
-            .map(|_| {
-                LayoutInfo::File(
-                    paths
-                        .session_layout_cache_file(&session_name)
-                        .display()
-                        .to_string(),
-                    Default::default(),
-                )
-            })
+            .map(|_| paths.session_layout_cache_file(&session))
     } else {
         None
     };
-    anyhow::ensure!(
-        !new || resurrection.is_some()
-            || target.is_some()
-            || args.create
-            || args.session_name.is_none(),
+    ensure!(
+        !new || checkpoint.is_some() || !initial_named || (args.create && !force),
         "{}",
-        missing_session_message(&name, sessions, args)
+        missing_named(&name, force, sessions, args)
     );
-    let (config, layout, options, _, _) =
-        yinz_cli::setup::Setup::native_connection_config(opts, paths)
-            .map_err(|error| {
-                let detail = error.diagnostic_message();
-                if matches!(error, ConfigError::IoPath(..)) {
-                    anyhow!(
-                        "{detail}. Restore a readable regular file at the reported path and retry."
-                    )
-                } else {
-                    anyhow!("{detail}")
-                }
-            })
-            .context("load native client configuration")?;
+    let resurrection = checkpoint
+        .as_ref()
+        .map(|_| -> Result<_> {
+            let logical =
+                std::path::absolute(paths.session_layout_cache_file(&SessionName::new(&name)))
+                    .context("resolve checkpoint layout path")?;
+            Ok((
+                LayoutInfo::File(
+                    logical
+                        .to_str()
+                        .context("use a UTF-8 representable cache/checkpoint path")?
+                        .to_owned(),
+                    Default::default(),
+                ),
+                force,
+            ))
+        })
+        .transpose()?;
     // A switch uses the launch directory only as a fallback when it creates the destination.
     let cwd = target.and_then(|target| target.cwd.clone());
     let cwd = if cwd.is_none() && !indexed && (target.is_none() || new) {
@@ -642,6 +889,7 @@ pub(crate) fn prepare_connection(
         &config.env,
         layout,
         resurrection,
+        choice.as_ref(),
         size,
         new,
         !args.headless,
@@ -659,7 +907,30 @@ pub(crate) fn prepare_connection(
         *tab_number_to_focus = target.tab_position;
         *pane_to_focus = target.pane_id;
     }
+    let launch = if new && let Some(config) = choice {
+        if checkpoint.is_some() {
+            log::info!(
+                "Restoring session {name:?} with {}",
+                if force {
+                    "immediate startup commands"
+                } else {
+                    "saved command holds"
+                }
+            );
+        }
+        Some(yinz_runtime::session_checkpoint::NamedStartup {
+            name: name.clone(),
+            session_info_dir: std::path::absolute(paths.session_info_dir())
+                .context("resolve checkpoint namespace")?,
+            config,
+            checkpoint,
+            force,
+        })
+    } else {
+        None
+    };
     Ok(PreparedConnection {
+        launch,
         name,
         new,
         env: config.env,
@@ -706,10 +977,13 @@ pub(crate) fn missing_session_message(
     if args.session_options().is_some() {
         message.push_str("To create it with your options, add --create immediately after `terminal` in your original command.");
     } else {
-        message.push_str(&format!(
-            "Create it with `yinz terminal --create {}`.",
-            shell_argument(name)
-        ));
+        let argument = shell_argument(name);
+        let argument = if name.starts_with('-') {
+            format!("-- {argument}")
+        } else {
+            argument
+        };
+        message.push_str(&format!("Create it with `yinz terminal --create {argument}`."));
     }
     if !sessions.is_empty() {
         message.push_str(&format!(
@@ -920,6 +1194,59 @@ pub fn headless_since(
     }
 }
 
+/// A rejected opening can race the client's first write. Keep its read half alive
+/// until the server explains the rejection or the original deadline expires.
+#[derive(Default)]
+pub(crate) struct OpeningWrites {
+    named: bool,
+    failure: std::cell::RefCell<Option<anyhow::Error>>,
+}
+
+impl OpeningWrites {
+    pub fn named(named: bool) -> Self {
+        Self {
+            named,
+            ..Default::default()
+        }
+    }
+
+    pub fn pending(&self) -> bool {
+        self.failure.borrow().is_some()
+    }
+
+    pub fn retain(&self, error: anyhow::Error, name: &str) -> Result<()> {
+        let transport =
+            error.is::<SendFailed>() || (error.is::<OfferWrite>() && error.is::<std::io::Error>());
+        if !self.named || !transport {
+            return Err(error);
+        }
+        self.failure.borrow_mut().get_or_insert_with(|| {
+            error.context(format!(
+                "Session {name:?} stopped accepting startup messages. {}",
+                named_retry(name)
+            ))
+        });
+        Ok(())
+    }
+
+    pub fn take(&self) -> Option<anyhow::Error> {
+        self.failure.borrow_mut().take()
+    }
+
+    pub fn terminal(&self, message: &ServerToClientMsg) -> Result<()> {
+        if let ServerToClientMsg::Exit { exit_reason } = message {
+            let failure = self.take();
+            if let ExitReason::Error(reason) = exit_reason {
+                return Err(exit_error(reason.clone()));
+            }
+            if let Some(error) = failure {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn capture_headless(
     connection: &mut Connection,
     args: &TerminalArgs,
@@ -932,6 +1259,7 @@ fn capture_headless(
         .duration_secs
         .map(|seconds| started + Duration::from_secs(seconds));
     let mut last_frame = None;
+    let mut writes = OpeningWrites::named(connection.named_startup);
     let mut handshake = Handshake::default();
     let opening_deadline = started + OPENING_TIMEOUT;
     loop {
@@ -941,6 +1269,9 @@ fn capture_headless(
             finish.map_or(opening_deadline, |end| end.min(opening_deadline))
         };
         if Instant::now() >= deadline {
+            if let Some(error) = writes.take() {
+                return Err(error);
+            }
             if last_frame.is_none() {
                 if finish == Some(deadline) {
                     return Err(recorder.before_first_repaint("Capture duration elapsed"));
@@ -957,25 +1288,39 @@ fn capture_headless(
                 "invalid IPC message from native session {:?}",
                 connection.name
             ),
-            IpcRecv::Eof => bail!(
-                "native session {:?} closed the IPC stream before Exit",
-                connection.name
-            ),
+            IpcRecv::Eof => {
+                return Err(writes.take().unwrap_or_else(|| {
+                    anyhow!(
+                        "native session {:?} closed the IPC stream before Exit",
+                        connection.name
+                    )
+                }))
+            },
         };
         {
-            if handshake.control(
+            if writes.pending() {
+                writes.terminal(&message)?;
+                continue;
+            }
+            match handshake.control(
                 &message,
                 &connection.endpoint,
                 &connection.name,
                 &connection.sender,
                 deadline,
                 connection.write_timeout,
-            )? {
-                continue;
+            ) {
+                Ok(true) => continue,
+                Ok(false) => {},
+                Err(error) => {
+                    writes.retain(error, &connection.name)?;
+                    continue;
+                },
             }
             match message {
                 ServerToClientMsg::RenderFrame { frame } => {
                     if last_frame.is_none() {
+                        writes = Default::default();
                         handshake.begin_frames(&mut state)?;
                     }
                     let applied = state

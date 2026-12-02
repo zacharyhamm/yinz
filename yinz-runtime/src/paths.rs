@@ -339,6 +339,11 @@ impl RuntimePaths {
     }
 
     /// `<cache>/cv<N>/session_info`.
+    pub fn with_session_info_dir(mut self, directory: PathBuf) -> Self {
+        self.session_info_dir = directory;
+        self
+    }
+
     pub fn session_info_dir(&self) -> &Path {
         &self.session_info_dir
     }

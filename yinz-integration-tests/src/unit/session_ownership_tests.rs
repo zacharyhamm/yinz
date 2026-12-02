@@ -152,3 +152,64 @@ fn concurrent_creators_attach_without_reinitializing_panes() {
     assert!(SessionOwnership::acquire(&socket).unwrap().is_some());
     test_env::assert_no_background_panics();
 }
+
+#[test]
+fn ansi_force_template_preserves_saved_holds() {
+    test_env::init();
+    let _slot = test_env::acquire_concurrency_slot();
+    let name = test_env::unique_session_name();
+    let paths = test_env::paths();
+    let logical = paths.session_layout_cache_file(&name.clone().into());
+    yinz_runtime::session_checkpoint::write_checkpoint(
+        logical.parent().unwrap(),
+        "",
+        &(
+            "layout { pane command=\"/usr/bin/true\" start_suspended=true; }".into(),
+            Default::default(),
+        ),
+    )
+    .unwrap();
+    let cli = CliArgs {
+        config: Some(test_env::write_config(
+            &name,
+            "load_plugins clear-defaults=true",
+        )),
+        data_dir: Some(test_env::init().join("data")),
+        ..Default::default()
+    };
+    let (config, _, options, _, _) = Setup::from_cli_args(&cli, &paths).unwrap();
+    let os = FakeServerOsApi::default();
+    let server = Arc::new(Mutex::new(None));
+    let spawner = in_process_server_spawner(os.clone(), &server, None);
+    let (client_os, handle) = FakeClientOsApi::new(TERMINAL_SIZE, Some(spawner));
+    let thread = spawn_client_thread(
+        client_os,
+        cli,
+        config,
+        options,
+        ClientInfo::Resurrect(name.into(), logical, true, None),
+        None,
+    );
+    let mut client = TestClient {
+        fake_client_handle: handle,
+        thread: Some(thread),
+    };
+    client.wait_until("saved held pane", |grid| grid.contains("Waiting to run"));
+    assert!(os.shared_ptys.read(|ptys| ptys.spawn_queue.is_empty()));
+    client.send_stdin(b"\r");
+    let id = os
+        .shared_ptys
+        .wait_for("released held pane", |ptys| ptys.spawn_queue.pop_front());
+    let terminal = FakePtyHandle {
+        terminal_id: id,
+        shared_ptys: os.shared_ptys.clone(),
+    };
+    terminal.output(b"released-marker\r\n");
+    client.wait_until("released command output", |grid| {
+        grid.contains("released-marker")
+    });
+    assert!(os.shared_ptys.read(|ptys| ptys.spawn_queue.is_empty()));
+    client.fake_client_handle.kill_session();
+    client.join();
+    join_server_thread_with_timeout(server.lock().unwrap().take().unwrap());
+}

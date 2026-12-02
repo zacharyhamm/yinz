@@ -335,74 +335,69 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 /// "Alive" here means *answering*, which is the property callers actually need —
 /// a server that cannot reply to `ConnStatus` cannot accept a client either.
 #[cfg(unix)]
-fn assert_socket(paths: &RuntimePaths, name: &SessionName) -> Result<SessionProbe, io::ErrorKind> {
-    use interprocess::local_socket::prelude::*;
-    use yinz_ipc::consts::ipc_connect;
-    let path = &paths.socket_dir().join(name);
-    let started_at = Instant::now();
-    log::info!("attach trace: probe {name:?} connect begin");
-    match ipc_connect(path) {
-        Ok(stream) => {
-            log::info!(
-                "attach trace: probe {name:?} connected after {:?}; sending ConnStatus",
-                started_at.elapsed()
-            );
-            // Best effort: a platform that will not take a timeout still gets
-            // probed, it just gets the old unbounded behaviour.
-            let _ = stream.set_recv_timeout(Some(PROBE_TIMEOUT));
-            let _ = stream.set_send_timeout(Some(PROBE_TIMEOUT));
-            let mut sender: IpcSenderWithContext<ClientToServerMsg> =
-                IpcSenderWithContext::new(stream);
-            let send_result = sender.send_client_msg(ClientToServerMsg::ConnStatus);
-            log::info!(
-                "attach trace: probe {name:?} ConnStatus send finished after {:?} ({}); waiting for reply",
-                started_at.elapsed(),
-                if send_result.is_ok() { "ok" } else { "error" }
-            );
-            let mut receiver: IpcReceiverWithContext<ServerToClientMsg> =
-                sender.get_receiver().map_err(|error| error.kind())?;
-            let status = classify_probe_reply(receiver.recv_server_msg());
-            log::info!(
-                "attach trace: probe {name:?} reply {status:?} after {:?}",
-                started_at.elapsed()
-            );
-            Ok(status)
-        },
-        Err(e) => {
-            let kind = e.kind();
-            log::info!(
-                "attach trace: probe {name:?} connect failed after {:?}: {e}",
-                started_at.elapsed(),
-            );
-            classify_probe_connect_error(kind)
-        },
-    }
-}
-
-#[cfg(not(unix))]
-fn assert_socket(
-    _paths: &RuntimePaths,
-    _name: &SessionName,
+pub fn named_socket_status(
+    paths: &RuntimePaths,
+    name: &SessionName,
+    deadline: Option<Instant>,
 ) -> Result<SessionProbe, io::ErrorKind> {
-    Ok(SessionProbe::Alive)
+    let path = paths.socket_dir().join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if !is_ipc_socket(&metadata.file_type()) => {
+            return Err(io::ErrorKind::AlreadyExists)
+        },
+        Ok(_) => {},
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SessionProbe::Absent),
+        Err(error) => return Err(error.kind()),
+    }
+    probe_socket(&path, deadline)
 }
 
-/// Probe one named session directly, without sweeping the socket directory.
-///
-/// This is the check every create and attach path should make, because it is
-/// the only one that can say `Unresponsive`: `get_sessions` and everything
-/// built on it list answering servers only, so through them a wedged session
-/// is indistinguishable from no session at all.
+#[cfg(unix)]
+fn probe_socket(
+    path: &std::path::Path,
+    deadline: Option<Instant>,
+) -> Result<SessionProbe, io::ErrorKind> {
+    let stream = match yinz_ipc::consts::ipc_connect(path) {
+        Ok(stream) => stream,
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => return Err(error.kind()),
+        Err(error) => return classify_probe_connect_error(error.kind()),
+    };
+    let end = Instant::now() + PROBE_TIMEOUT;
+    let end = deadline.map_or(end, |limit| limit.min(end));
+    let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(stream);
+    if sender
+        .send_client_msg_until(ClientToServerMsg::ConnStatus, end)
+        .is_err()
+    {
+        return Ok(SessionProbe::Unresponsive);
+    }
+    let mut receiver: IpcReceiverWithContext<ServerToClientMsg> =
+        sender.get_receiver().map_err(|error| error.kind())?;
+    let reply = receiver.recv_server_msg_until(end);
+    Ok(if Instant::now() > end {
+        SessionProbe::Unresponsive
+    } else {
+        classify_probe_reply(reply)
+    })
+}
+
+/// Compatibility view for inventory and ordinary session selection.
 pub fn session_status(
     paths: &RuntimePaths,
     name: &SessionName,
 ) -> Result<SessionProbe, io::ErrorKind> {
     let path = paths.socket_dir().join(name);
     match fs::metadata(&path) {
-        Ok(metadata) if is_ipc_socket(&metadata.file_type()) => assert_socket(paths, name),
+        #[cfg(unix)]
+        Ok(metadata) if is_ipc_socket(&metadata.file_type()) => match probe_socket(&path, None) {
+            Err(io::ErrorKind::ConnectionRefused) => Ok(SessionProbe::Absent),
+            status => status,
+        },
+        #[cfg(not(unix))]
+        Ok(metadata) if is_ipc_socket(&metadata.file_type()) => Ok(SessionProbe::Alive),
         Ok(_) => Ok(SessionProbe::Absent),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SessionProbe::Absent),
-        Err(e) => Err(e.kind()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SessionProbe::Absent),
+        Err(error) => Err(error.kind()),
     }
 }
 

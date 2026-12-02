@@ -2608,6 +2608,7 @@ fn native_startup_dimensions_seed_budget() {
             &Default::default(),
             None,
             None,
+            None,
             seed,
             new_session,
             true,
@@ -3217,6 +3218,7 @@ fn native_startup_switch_uses_measured_geometry() {
         &CliArgs::default(),
         &Default::default(),
         &Default::default(),
+        None,
         None,
         None,
         grid,
@@ -11579,3 +11581,113 @@ fn remote_recovery_retries_when_the_opener_has_yet_to_publish_at_expiry() {
 mod session_inventory;
 #[path = "window_tests/updates.rs"]
 mod updates;
+
+#[test]
+fn native_resurrection_graphical_write_failure_waits_for_the_server_on_its_reader() {
+    use interprocess::os::unix::uds_local_socket::Stream;
+    use yinz_ipc::ipc::IpcSenderWithContext;
+    use yinz_types::render_negotiation as caps;
+    for (palette, ending) in [
+        (false, "queued"),
+        (false, "delayed"),
+        (true, "delayed"),
+        (true, "eof"),
+        (true, "close"),
+    ] {
+        let (_dir, mut app) = startup_error_app(true);
+        let (local, remote) = std::os::unix::net::UnixStream::pair().unwrap();
+        remote.shutdown(std::net::Shutdown::Read).unwrap();
+        let mut peer = IpcSenderWithContext::<ServerToClientMsg>::new(Stream::from(remote).into());
+        let tx = IpcSenderWithContext::<ClientToServerMsg>::new(Stream::from(local).into());
+        let (wake, ready) = mpsc::channel();
+        app.wake_reader = Arc::new(move |id| wake.send(id).is_ok());
+        app.open_connection(Some(session::Connection {
+            receiver: tx.get_receiver().unwrap(),
+            sender: Arc::new(Mutex::new(tx)),
+            endpoint: session::Endpoint::Local,
+            name: "restored".into(),
+            indexed: false,
+            named_startup: true,
+            write_timeout: None,
+        }))
+        .unwrap();
+        let dispatch = |app: &mut App| {
+            let id = ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            app.dispatch_user_event(id, || panic!("desktop error closed the window"));
+        };
+        let rejection = || ServerToClientMsg::Exit {
+            exit_reason: ExitReason::Error("checkpoint publication changed".into()),
+        };
+        if palette {
+            app.publish_initial_attachment_state(|| panic!("premature palette failure"));
+        } else {
+            peer.send_server_msg(advertisement(Some(caps::REVISION)))
+                .unwrap();
+            if ending == "queued" {
+                peer.send_server_msg(rejection()).unwrap();
+            }
+            dispatch(&mut app);
+        }
+        assert!(app.opening_writes.pending());
+        assert!(app.error.is_none() && app.sender.is_some());
+        if ending == "close" {
+            let mut exited = false;
+            app.event(WindowEvent::CloseRequested, || exited = true)
+                .unwrap();
+            assert!(exited);
+            continue;
+        }
+        if ending == "delayed" {
+            peer.send_server_msg(rejection()).unwrap();
+        }
+        drop(peer);
+        dispatch(&mut app);
+        let message = app.startup_error.as_deref().unwrap();
+        let expected = if ending == "eof" {
+            "yinz terminal -- restored"
+        } else {
+            "checkpoint publication changed"
+        };
+        assert!(message.contains(expected), "{message}");
+    }
+}
+
+#[test]
+fn native_resurrection_staged_switch_prepares_its_own_held_checkpoint() {
+    let (_root, mut app) = startup_error_app(true);
+    let target = app.args.session_name.clone().unwrap();
+    let directory = app.paths.session_info_folder(&target.clone().into());
+    yinz_runtime::session_checkpoint::write_checkpoint(
+        &directory,
+        "",
+        &(
+            "layout { pane command=\"/usr/bin/true\" start_suspended=true; }".into(),
+            Default::default(),
+        ),
+    )
+    .unwrap();
+    app.args.force_run_commands = true;
+    let (source, _peer) = switch_peer();
+    app.sender = Some(source);
+    for launch in [&target, &"another-source".to_string()] {
+        app.args.session_name = Some(launch.clone());
+        let connection = SessionConnection {
+            name: Some(target.clone().into()),
+            ..Default::default()
+        };
+        app.begin_switch(connection, |app,_id,target,_| {
+            let prepared=session::prepare_connection(&app.paths,&app.args,&app.opts,app.connection_geometry.seed,Some(&target),&[])?;
+            let ClientToServerMsg::FirstClientConnected {cli_assets}=prepared.opening else {panic!("expected restore");};
+            assert!(!cli_assets.force_run_layout_commands);
+            assert!(matches!(cli_assets.layout, Some(yinz_types::data::LayoutInfo::File(path,_)) if std::path::Path::new(&path)==directory.join("session-layout.kdl")));
+            Err(anyhow!("destination preparation interrupted"))
+        });
+        assert!(app
+            .switch_notice
+            .as_deref()
+            .unwrap()
+            .contains("destination preparation interrupted"));
+        assert!(app.sender.is_some());
+        assert_eq!(app.args.session_name.as_ref(), Some(launch));
+    }
+}

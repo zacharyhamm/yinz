@@ -115,13 +115,31 @@ impl<'a> StartupContext<'a> {
         force_run_layout_commands: bool,
         cwd: Option<PathBuf>,
     ) -> CliAssets {
-        CliAssets {
-            config_file_path: Config::config_file_path(
-                self.cli_args.config.as_deref(),
-                self.cli_args.config_dir.as_deref(),
-                self.paths.config(),
+        self.build_cli_assets_with_config(options, layout, force_run_layout_commands, cwd, None)
+    }
+
+    fn build_cli_assets_with_config(
+        &self,
+        options: &Options,
+        layout: Option<LayoutInfo>,
+        force_run_layout_commands: bool,
+        cwd: Option<PathBuf>,
+        config: Option<&yinz_runtime::session_checkpoint::NamedConfig>,
+    ) -> CliAssets {
+        let (config_file_path, config_dir) = match config {
+            Some(choice) => (choice.main.clone(), choice.layers.clone()),
+            None => (
+                Config::config_file_path(
+                    self.cli_args.config.as_deref(),
+                    self.cli_args.config_dir.as_deref(),
+                    self.paths.config(),
+                ),
+                self.cli_args.config_dir.clone(),
             ),
-            config_dir: self.cli_args.config_dir.clone(),
+        };
+        CliAssets {
+            config_file_path,
+            config_dir,
             should_ignore_config: self.cli_args.is_setup_clean(),
             configuration_options: Some(options.clone()),
             layout,
@@ -309,7 +327,8 @@ pub fn native_first_message(
     options: &Options,
     env: &EnvironmentVariables,
     layout: Option<LayoutInfo>,
-    resurrection: Option<LayoutInfo>,
+    resurrection: Option<(LayoutInfo, bool)>,
+    named_config: Option<&yinz_runtime::session_checkpoint::NamedConfig>,
     size: Size,
     new_session: bool,
     graphical: bool,
@@ -318,7 +337,14 @@ pub fn native_first_message(
     let mut context = StartupContext::detached(paths, args, options, env);
     context.terminal_window_size = size;
     let checked_native_layout = new_session && resurrection.is_none();
-    let mut cli_assets = context.build_cli_assets(options, resurrection.or(layout), false, cwd);
+    let force = new_session && resurrection.as_ref().is_some_and(|(_, force)| *force);
+    let mut cli_assets = context.build_cli_assets_with_config(
+        options,
+        resurrection.map(|(layout, _)| layout).or(layout),
+        force,
+        cwd,
+        named_config,
+    );
     // Native windows do not participate in replacement of a terminal-attached process.
     cli_assets.supports_in_place_update = false;
     cli_assets.supports_source_update = false;

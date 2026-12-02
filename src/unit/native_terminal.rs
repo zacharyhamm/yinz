@@ -68,8 +68,18 @@ impl NativeFixture {
 
     /// A fixture client without `--data-dir`, which `--remote` refuses.
     fn command_without_data_dir(&self) -> Command {
+        let mut command = self.isolated_command(env!("CARGO_BIN_EXE_yinz"));
+        command
+            .arg("--config")
+            .arg(&self.config)
+            .arg("--config-dir")
+            .arg(&self.config_dir);
+        command
+    }
+
+    fn isolated_command(&self, binary: impl AsRef<std::ffi::OsStr>) -> Command {
         let path = self.fixture.path();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_yinz"));
+        let mut command = Command::new(binary);
         self.fixture.inherit(&mut command);
         for key in ["YINZ", "YINZ_SESSION_NAME", "YINZ_PANE_ID", "YINZ_PANE_REF"] {
             command.env_remove(key);
@@ -80,10 +90,6 @@ impl NativeFixture {
             .env("HOME", path.join("home"))
             .env("YINZ_TEST_CACHE_DIR", &self.cache)
             .env("SHELL", "/bin/sh")
-            .arg("--config")
-            .arg(&self.config)
-            .arg("--config-dir")
-            .arg(&self.config_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -354,6 +360,7 @@ fn native_headless_creates_and_reattaches_with_structured_content() {
                         &options,
                         &config.env,
                         layout,
+                        None,
                         None,
                         yinz_types::pane_size::Size {
                             rows: 40,
@@ -1799,7 +1806,7 @@ fn native_startup_without_tty_reports_each_failure_class() {
     ] {
         let unresponsive = fixture.failure_without_tty(args, label);
         assert!(
-            unresponsive.contains(&yinz_cli::sessions::unresponsive_session_message("wedged")),
+            unresponsive.contains("is not responding yet. Retry `yinz terminal -- wedged` in the same socket directory.") && unresponsive.contains(socket.to_str().unwrap()),
             "{unresponsive}"
         );
         assert!(!unresponsive.contains("does not exist"), "{unresponsive}");
@@ -1928,6 +1935,8 @@ mod index;
 mod negotiation;
 #[path = "native_terminal/remote.rs"]
 mod remote;
+#[path = "native_terminal/resurrection.rs"]
+mod resurrection;
 #[path = "native_terminal/scene.rs"]
 mod scene;
 

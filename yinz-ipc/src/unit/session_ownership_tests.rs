@@ -406,3 +406,24 @@ fn a_full_live_backlog_is_not_reclaimed() {
     assert!(crate::consts::ipc_connect(&source).is_ok());
     assert!(path.exists());
 }
+
+#[test]
+fn native_resurrection_final_bind_rechecks_an_occupied_endpoint() {
+    use std::os::unix::{fs::MetadataExt, net::UnixListener};
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("named");
+    let owner = SessionOwnership::acquire(&socket).unwrap().unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let inode = socket.metadata().unwrap().ino();
+    assert!(owner.bind_for_startup(true).is_err());
+    assert_eq!(socket.metadata().unwrap().ino(), inode);
+    drop(listener);
+    let result = owner.bind_for_startup(true);
+    if cfg!(target_os = "linux") {
+        assert!(result.is_ok());
+        owner.shutdown().unwrap();
+    } else {
+        assert!(result.is_err());
+        assert_eq!(socket.metadata().unwrap().ino(), inode);
+    }
+}

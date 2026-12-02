@@ -63,6 +63,100 @@ pub fn restore_themes(
     Ok(())
 }
 
+/// Read the selected publication and all its referenced layout files under one reader guard.
+pub fn checked_checkpoint_path(
+    directory: &std::path::Path,
+    config: Config,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    use yinz_runtime::session_checkpoint::SessionCheckpoint;
+    let guard = SessionCheckpoint::read_named(directory)?;
+    let Some(path) = guard.existing_layout_path()? else {
+        return Ok(None);
+    };
+    read_named_layout(&guard, config)?;
+    Ok(Some(path))
+}
+
+fn read_named_layout(
+    guard: &yinz_runtime::session_checkpoint::SessionCheckpoint,
+    config: Config,
+) -> anyhow::Result<(Layout, Config)> {
+    let path = guard.layout_path();
+    let exact = path
+        .to_str()
+        .context("use a UTF-8 representable cache/checkpoint path")?;
+    crate::layout::reopen_checked_native_layout(
+        &LayoutInfo::File(exact.into(), Default::default()),
+        config,
+    )
+    .map_err(|error| {
+        anyhow!(
+            "Failed to parse resurrection layout {path:?}: {}",
+            error.diagnostic_message()
+        )
+    })
+}
+
+pub fn load_named_startup(
+    assets: &CliAssets,
+    selection: &yinz_runtime::session_checkpoint::NamedStartup,
+) -> anyhow::Result<(Config, Layout, bool)> {
+    anyhow::ensure!(
+        assets.config_file_path == selection.config.main
+            && assets.config_dir == selection.config.layers,
+        "named configuration differs from the selected input"
+    );
+    anyhow::ensure!(
+        assets.force_run_layout_commands == selection.force
+            && (!selection.force || selection.checkpoint.is_some()),
+        "opening does not match the selected startup command policy"
+    );
+    let (config, first_run) = Config::load_named_config(&selection.config)
+        .map_err(|error| anyhow!("{}", error.diagnostic_message()))?;
+    let directory = selection.session_dir();
+    let guard = yinz_runtime::session_checkpoint::SessionCheckpoint::read_named(&directory)?;
+    let checkpoint = guard.existing_layout_path()?;
+    anyhow::ensure!(
+        checkpoint == selection.checkpoint,
+        "checkpoint publication changed at {directory:?}"
+    );
+    let (layout, mut config) = if checkpoint.is_some() {
+        let logical = directory.join(yinz_runtime::session_checkpoint::LAYOUT);
+        anyhow::ensure!(
+            !assets.checked_native_layout
+                && matches!(&assets.layout,
+            Some(LayoutInfo::File(path, _)) if std::path::Path::new(path) == logical),
+            "expected checkpoint {logical:?}"
+        );
+        read_named_layout(&guard, config)?
+    } else {
+        anyhow::ensure!(
+            assets.checked_native_layout,
+            "expected fresh checked native opening"
+        );
+        crate::layout::reopen_checked_native_layout(
+            assets.layout.as_ref().context("missing native layout")?,
+            config,
+        )
+        .map_err(|error| anyhow!("{}", error.diagnostic_message()))?
+    };
+    drop(guard);
+    crate::config::apply_themes_with(
+        &mut config,
+        assets.configuration_options.clone(),
+        selection.config.layers.clone(),
+        crate::config::ConfigRead::Checked,
+    )
+    .map_err(|error| anyhow!("{}", error.diagnostic_message()))?;
+    let config = config
+        .resolve_repositories_in(
+            selection.config.main.as_deref(),
+            selection.config.layers.as_deref(),
+        )
+        .map_err(|error| anyhow!("{}", error.diagnostic_message()))?;
+    Ok((config, layout, first_run))
+}
+
 /// The configuration and layout a client's assets select. Without an explicit config dir in the
 /// assets, `search` finds the first existing conventional one.
 pub fn load_config_and_layout(

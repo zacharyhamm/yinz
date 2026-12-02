@@ -545,6 +545,14 @@ pub(crate) enum ConfigRead {
     Saved,
 }
 
+fn named_input_exists(path: &Path) -> Result<bool, ConfigError> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(ConfigError::IoPath(error, path.into())),
+    }
+}
+
 impl ConfigRead {
     pub(crate) fn reader(self) -> fn(&Path) -> io::Result<String> {
         match self {
@@ -600,6 +608,92 @@ impl Config {
         Self::load_with(config_path, config_dir, clean, ConfigRead::Checked, search)
     }
 
+    /// Resolve paths once while reading the main file selected for named native startup.
+    pub fn select_named_config(
+        main: Option<&Path>,
+        directory: Option<&Path>,
+        search: &ConfigSearch,
+    ) -> Result<(Config, yinz_runtime::session_checkpoint::NamedConfig), ConfigError> {
+        let absolute = |path: &Path| {
+            if path.to_str().is_none() {
+                return Err(ConfigError::IoPath(
+                    io::Error::other("use a UTF-8 representable configuration path and retry"),
+                    path.into(),
+                ));
+            }
+            std::path::absolute(path).map_err(|e| ConfigError::IoPath(e, path.into()))
+        };
+        let dirs = if let Some(directory) = directory {
+            vec![absolute(directory)?]
+        } else {
+            search
+                .default_config_dirs()
+                .into_iter()
+                .flatten()
+                .map(|dir| absolute(&dir))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let layer_dir = if directory.is_some() {
+            dirs.first().cloned()
+        } else {
+            dirs.iter().find(|dir| dir.exists()).cloned()
+        };
+        let implicit = layer_dir
+            .as_ref()
+            .map(|dir| dir.join(DEFAULT_CONFIG_FILE_NAME));
+        let selected = match main {
+            Some(main) => Some(absolute(main)?),
+            None => match implicit.as_ref() {
+                Some(file) if named_input_exists(file)? => Some(file.clone()),
+                _ => None,
+            },
+        };
+        let required = selected.is_some();
+        let main = selected.or_else(|| dirs.first().map(|dir| dir.join(DEFAULT_CONFIG_FILE_NAME)));
+        // If no layer directory exists yet, keep the client's prospective
+        // conventional directory. A daemon with a different HOME must not select it.
+        let layers = layer_dir.or_else(|| dirs.first().cloned());
+        let mut choice = yinz_runtime::session_checkpoint::NamedConfig {
+            candidates: if required { vec![] } else { dirs },
+            main,
+            layers,
+            required,
+        };
+        let (config, absent) = Self::load_named_config(&choice)?;
+        choice.required = !absent;
+        Ok((config, choice))
+    }
+
+    pub fn load_named_config(
+        choice: &yinz_runtime::session_checkpoint::NamedConfig,
+    ) -> Result<(Config, bool), ConfigError> {
+        let mut present = choice.required;
+        if !present {
+            if let Some(dir) = choice.candidates.iter().find(|dir| dir.exists()) {
+                let candidate = dir.join(DEFAULT_CONFIG_FILE_NAME);
+                if Some(&candidate) != choice.main.as_ref() && named_input_exists(&candidate)? {
+                    return Err(ConfigError::IoPath(
+                        io::Error::other("configuration selection changed during startup; retry"),
+                        candidate,
+                    ));
+                }
+            }
+            if let Some(main) = &choice.main {
+                present = named_input_exists(main)?;
+            }
+        }
+        let mode = ConfigRead::Checked;
+        let config = Self::read_selected_layers(
+            choice.main.as_deref().filter(|_| present),
+            choice.main.as_deref(),
+            choice.layers.as_deref(),
+            mode,
+            mode.reader(),
+            None,
+        )?;
+        Ok((config, !present))
+    }
+
     pub(crate) fn load_with(
         config_path: Option<&Path>,
         config_dir: Option<&Path>,
@@ -647,15 +741,8 @@ impl Config {
         read_main: impl FnOnce(&Path) -> io::Result<String>,
         managed_file: Option<&mut Option<ManagedConfigRevision>>,
     ) -> ConfigResult {
-        // The config *directory*, whichever file is read: the drop-ins hang off it, so a
-        // one-off `--config /somewhere/else.kdl` still gets the user's `config.d`, and never
-        // `/somewhere/config.d`.
-        let config_dir = config_dir.map(Path::to_path_buf);
-        let overlay_dir = home::get_config_overlay_dir(config_dir.clone());
-
-        let mut config = Config::from_default_assets()?;
         let default_path;
-        let main = match (config_path, config_dir.as_deref()) {
+        let main = match (config_path, config_dir) {
             (Some(path), _) => Some(path),
             (None, Some(dir)) => {
                 default_path = dir.join(DEFAULT_CONFIG_FILE_NAME);
@@ -664,6 +751,24 @@ impl Config {
             },
             (None, None) => None,
         };
+        Self::read_selected_layers(main, config_path, config_dir, mode, read_main, managed_file)
+    }
+
+    fn read_selected_layers(
+        main: Option<&Path>,
+        config_path: Option<&Path>,
+        config_dir: Option<&Path>,
+        mode: ConfigRead,
+        read_main: impl FnOnce(&Path) -> io::Result<String>,
+        managed_file: Option<&mut Option<ManagedConfigRevision>>,
+    ) -> ConfigResult {
+        // The config *directory*, whichever file is read: the drop-ins hang off it, so a
+        // one-off `--config /somewhere/else.kdl` still gets the user's `config.d`, and never
+        // `/somewhere/config.d`.
+        let config_dir = config_dir.map(Path::to_path_buf);
+        let overlay_dir = home::get_config_overlay_dir(config_dir.clone());
+
+        let mut config = Config::from_default_assets()?;
         if let Some(path) = main {
             config = Config::from_path_with(
                 path,

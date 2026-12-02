@@ -221,7 +221,19 @@ fn main() {
     let mut opts =
         CliArgs::try_parse_invocation(std::env::args_os()).unwrap_or_else(|error| error.exit());
     // Resolved once, after argument parsing, so `--help` and `--version` need no paths.
-    let paths = &process_paths();
+    let mut resolved = process_paths();
+    if let Some(selection) = &opts.named_native_startup {
+        if opts.server.as_deref().and_then(std::path::Path::file_name)
+            != Some(std::ffi::OsStr::new(&selection.name))
+            || !selection.session_info_dir.is_absolute()
+            || yinz_session::sessions::validate_session_name(&selection.name).is_err()
+        {
+            eprintln!("Invalid named native startup target");
+            std::process::exit(2);
+        }
+        resolved = resolved.with_session_info_dir(selection.session_info_dir.clone());
+    }
+    let paths = &resolved;
     for session in [opts.session.as_deref(), update_session(&opts)]
         .into_iter()
         .flatten()
@@ -444,6 +456,19 @@ fn main() {
         });
     } else {
         paths.create_config_and_cache_folders();
+    }
+
+    if let (Some(selection), Some(socket)) =
+        (opts.named_native_startup.take(), opts.server.as_ref())
+    {
+        commands::start_server(
+            paths,
+            socket.clone(),
+            opts.debug,
+            opts.server_termios,
+            Some(selection),
+        );
+        return;
     }
 
     if let Some(Command::Agent(command)) = opts.command.clone() {
@@ -831,7 +856,7 @@ fn main() {
     {
         commands::delete_session(paths, target_session, force);
     } else if let Some(path) = opts.server {
-        commands::start_server(paths, path, opts.debug, opts.server_termios);
+        commands::start_server(paths, path, opts.debug, opts.server_termios, None);
     } else if opts.pty_host.is_some() {
         // Only reachable when `--pty-host` was not the first argument, so the
         // fast path in `main()` did not catch it. There is no control channel on

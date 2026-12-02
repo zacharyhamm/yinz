@@ -411,6 +411,66 @@ pub fn spawn_server_with_termios(
     }
 }
 
+/// Wait only for our direct launcher. The daemon owns its own socket and lifetime.
+pub fn spawn_named_server(
+    socket: &Path,
+    debug: bool,
+    selection: &yinz_runtime::session_checkpoint::NamedStartup,
+    env: &EnvironmentVariables,
+    deadline: std::time::Instant,
+    guard: &mut Option<std::fs::File>,
+) -> io::Result<()> {
+    let mut command = server_command(
+        socket,
+        debug,
+        &selection.name.clone().into(),
+        env,
+        Some(&None),
+    )?;
+    command
+        .arg("--named-native-startup")
+        .arg(serde_json::to_string(selection).map_err(io::Error::other)?);
+    let _output_processing = OutputProcessingRestored::around_a_child();
+    let child = command.spawn()?;
+    log::info!(
+        "startup trace: server launcher_pid={} socket={socket:?}",
+        child.id()
+    );
+    wait_named_launcher(child, deadline, guard)
+}
+
+fn wait_named_launcher(
+    mut child: std::process::Child,
+    deadline: std::time::Instant,
+    guard: &mut Option<std::fs::File>,
+) -> io::Result<()> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(io::Error::other(format!(
+                    "server launcher exited with {status}"
+                )))
+            },
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(10)),
+            ),
+            result => {
+                drop(guard.take());
+                let _ = child.kill();
+                child.wait()?;
+                result?;
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for server launcher",
+                ));
+            },
+        }
+    }
+}
+
 fn server_command(
     socket_path: &Path,
     debug: bool,

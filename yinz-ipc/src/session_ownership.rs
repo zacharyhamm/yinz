@@ -144,13 +144,24 @@ impl SessionOwnership {
     }
 
     pub fn bind(&self) -> Result<interprocess::local_socket::Listener> {
+        self.bind_for_startup(false)
+    }
+
+    pub fn bind_for_startup(
+        &self,
+        named_native: bool,
+    ) -> Result<interprocess::local_socket::Listener> {
         use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions};
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         anyhow::ensure!(
             !state.bound && !state.shutting_down,
             "session already bound or shutting down"
         );
-        remove_stale_socket(&state.path)?;
+        // BSD can refuse a live listener with a full backlog. Binding directly
+        // preserves an occupied name, including one installed after discovery.
+        if !named_native || cfg!(target_os = "linux") {
+            remove_stale_socket(&state.path)?;
+        }
         let listener = ListenerOptions::new()
             .name(
                 state

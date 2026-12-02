@@ -202,3 +202,17 @@ fn the_config_search_comes_from_home_xdg_and_system_inputs() {
         ]
     );
 }
+
+#[test]
+fn named_native_session_info_root_is_independent_of_generic_cache() {
+    let paths = RuntimePaths::resolve(&inputs(Path::new("/daemon"))).unwrap();
+    let selected = Path::new("/client/session-info");
+    let bound = paths.clone().with_session_info_dir(selected.into());
+    assert_eq!(
+        bound.session_info_folder(&"restored".into()),
+        selected.join("restored")
+    );
+    assert_eq!(bound.cache_dir(), paths.cache_dir());
+    assert_eq!(bound.permissions_cache(), paths.permissions_cache());
+    assert_eq!(bound.socket_dir(), paths.socket_dir());
+}

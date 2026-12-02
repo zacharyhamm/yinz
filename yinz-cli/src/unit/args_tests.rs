@@ -1153,3 +1153,34 @@ fn reconfigure_help_explains_saved_native_settings_and_atomic_refusal() {
         assert!(help.contains(guidance), "missing {guidance}: {help}");
     }
 }
+
+#[test]
+fn terminal_force_is_local_checkpoint_help_and_defaults_off_in_old_options() {
+    for args in [
+        vec!["yinz", "terminal", "--force-run-commands", "--", "-demo"],
+        vec![
+            "yinz",
+            "--session",
+            "demo",
+            "terminal",
+            "--force-run-commands",
+        ],
+    ] {
+        let Some(Command::Terminal(terminal)) = try_parse_cli(args).unwrap().command else {
+            panic!("expected terminal");
+        };
+        assert!(terminal.force_run_commands);
+        let mut old = serde_json::to_value(&terminal).unwrap();
+        old.as_object_mut().unwrap().remove("force_run_commands");
+        assert!(
+            !serde_json::from_value::<TerminalArgs>(old)
+                .unwrap()
+                .force_run_commands
+        );
+    }
+    assert!(try_parse_cli(["yinz", "terminal", "--index", "0", "--force-run-commands"]).is_err());
+    assert!(try_parse_cli(["yinz", "terminal", "--help"])
+        .unwrap_err()
+        .to_string()
+        .contains("--force-run-commands"));
+}

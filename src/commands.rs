@@ -31,7 +31,7 @@ use {
 };
 
 use miette::{Report, Result};
-use yinz_server::start_server as start_server_impl;
+use yinz_server::start_server_with_selection;
 use yinz_server_os::get_server_os_input_from_termios_arg;
 use {
     yinz_cli::args::CliArgs, yinz_cli::args::Command, yinz_cli::args::SessionCommand,
@@ -385,6 +385,7 @@ pub(crate) fn start_server(
     path: PathBuf,
     debug: bool,
     termios: Option<String>,
+    named: Option<yinz_runtime::session_checkpoint::NamedStartup>,
 ) {
     // Set instance-wide debug mode
     if let Err(error) = yinz_runtime::errors::set_debug_mode(debug) {
@@ -394,11 +395,12 @@ pub(crate) fn start_server(
     let os_input = startup_stage("server.os_backend", || {
         get_os_input(|| get_server_os_input_from_termios_arg(termios.as_deref()))
     });
-    if let Err(error) = start_server_impl(
+    if let Err(error) = start_server_with_selection(
         std::sync::Arc::new(paths.clone()),
         Some(restored_agent_observer(&os_input)),
         Box::new(os_input),
         path,
+        named,
     ) {
         eprintln!("Could not start server: {error:#}");
         crate::remote_commands::exit(1);

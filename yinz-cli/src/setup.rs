@@ -173,6 +173,8 @@ fn theme_loader(
     }
 }
 
+type ConnectionConfig = (Config, Option<LayoutInfo>, Options, Config, Options);
+
 impl Setup {
     /// Load terminal configuration and CLI overrides without reading a session layout.
     pub fn config_without_layout(
@@ -221,7 +223,7 @@ impl Setup {
     pub fn from_cli_args(
         cli_args: &CliArgs,
         paths: &RuntimePaths,
-    ) -> Result<(Config, Option<LayoutInfo>, Options, Config, Options), ConfigError> {
+    ) -> Result<ConnectionConfig, ConfigError> {
         // note that this can potentially exit the process
         Setup::handle_setup_commands(cli_args, paths);
         Self::from_cli_args_with(cli_args, false, paths)
@@ -231,7 +233,7 @@ impl Setup {
     pub fn native_connection_config(
         cli_args: &CliArgs,
         paths: &RuntimePaths,
-    ) -> Result<(Config, Option<LayoutInfo>, Options, Config, Options), ConfigError> {
+    ) -> Result<ConnectionConfig, ConfigError> {
         Self::from_cli_args_with(cli_args, true, paths)
     }
 
@@ -239,20 +241,54 @@ impl Setup {
         cli_args: &CliArgs,
         checked: bool,
         paths: &RuntimePaths,
-    ) -> Result<(Config, Option<LayoutInfo>, Options, Config, Options), ConfigError> {
+    ) -> Result<ConnectionConfig, ConfigError> {
         let search = paths.config();
         let load = if checked {
             Config::load_checked
         } else {
             Config::load
         };
+        let config = startup_stage("cli.config", || load_config_with(cli_args, load, search))?;
+        Self::with_initial_config(cli_args, checked, paths, config)
+    }
+
+    pub fn named_connection_config(
+        cli_args: &CliArgs,
+        paths: &RuntimePaths,
+    ) -> Result<
+        (
+            ConnectionConfig,
+            yinz_runtime::session_checkpoint::NamedConfig,
+        ),
+        ConfigError,
+    > {
+        let (config, choice) = Config::select_named_config(
+            cli_args.config.as_deref(),
+            cli_args.config_dir.as_deref(),
+            paths.config(),
+        )?;
+        let mut selected = cli_args.clone();
+        selected.config_dir = choice.layers.clone();
+        selected.config = choice.main.clone();
+        Ok((
+            Self::with_initial_config(&selected, true, paths, config)?,
+            choice,
+        ))
+    }
+
+    fn with_initial_config(
+        cli_args: &CliArgs,
+        checked: bool,
+        paths: &RuntimePaths,
+        config: Config,
+    ) -> Result<ConnectionConfig, ConfigError> {
+        let search = paths.config();
         let load_layout_and_config = if checked {
             yinz_config::config::load_checked_layout_and_config
         } else {
             yinz_config::config::load_layout_and_config
         };
         let apply_themes = theme_loader(checked);
-        let config = startup_stage("cli.config", || load_config_with(cli_args, load, search))?;
         let cli_config_options = cli_args.options();
 
         let mut config_without_layout = config.clone();

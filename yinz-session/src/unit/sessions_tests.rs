@@ -520,3 +520,30 @@ fn probe_sweep_partial_start_propagates_through_list_index_and_recovery() {
         io::ErrorKind::ResourceBusy
     );
 }
+
+#[test]
+fn named_socket_preserves_original_connect_failure_and_occupied_entries() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path())).unwrap();
+    let name = "exact".into();
+    let socket = paths.socket_dir().join(&name);
+    fs::create_dir_all(paths.socket_dir()).unwrap();
+    assert_eq!(
+        named_socket_status(&paths, &name, None),
+        Ok(SessionProbe::Absent)
+    );
+    fs::write(&socket, "occupied").unwrap();
+    assert_eq!(
+        named_socket_status(&paths, &name, None),
+        Err(io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(session_status(&paths, &name), Ok(SessionProbe::Absent));
+    fs::remove_file(&socket).unwrap();
+    drop(UnixListener::bind(&socket).unwrap());
+    assert_eq!(
+        named_socket_status(&paths, &name, None),
+        Err(io::ErrorKind::ConnectionRefused)
+    );
+    assert_eq!(session_status(&paths, &name), Ok(SessionProbe::Absent));
+    assert!(socket.exists());
+}

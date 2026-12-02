@@ -185,6 +185,7 @@ struct App {
     startup_error: Option<String>,
     /// The name selected by index, kept through the initial attachment's first repaint.
     indexed_startup: Option<String>,
+    opening_writes: session::OpeningWrites,
     /// The title shown with a startup failure, lost connection or stopped recovery.
     error_title: String,
     /// Which Esc presses may dismiss the current error screen.
@@ -685,6 +686,12 @@ impl Startup {
         validation: Result<()>,
     ) -> Result<Self> {
         let loaded = validation
+            .and_then(|()| {
+                if forwarded.is_none() && opts.remote.is_none() {
+                    session::local_startup_name(paths, args, opts)?;
+                }
+                Ok(())
+            })
             .and_then(|()| load_native_config(opts, paths).context("load native settings"))
             .and_then(|config| {
                 if forwarded.is_none()
@@ -1971,6 +1978,7 @@ impl App {
             show_errors: false,
             startup_error: None,
             indexed_startup: None,
+            opening_writes: Default::default(),
             error_title: STARTUP_FAILED_TITLE.to_owned(),
             error_screen: ErrorScreen::Startup,
             transparency_available: true,
@@ -2267,6 +2275,7 @@ impl App {
                 self.connection_geometry.seed,
             )?,
         };
+        self.opening_writes = session::OpeningWrites::named(connection.named_startup);
         self.endpoint = connection.endpoint;
         self.write_timeout = connection.write_timeout;
         self.updates = match (host, &self.endpoint) {
@@ -2310,7 +2319,7 @@ impl App {
     /// dropped; it is never queued or resent. A failed write on a recoverable attachment is a
     /// loss, not an error, and nothing more is written until the loop acts on it.
     fn send(&self, message: ClientToServerMsg) -> Result<()> {
-        if self.lost.borrow().is_some() {
+        if self.lost.borrow().is_some() || self.opening_writes.pending() {
             return Ok(());
         }
         if let Some(sender) = &self.sender
@@ -2320,7 +2329,10 @@ impl App {
                 self.write_timeout.map(|bound| Instant::now() + bound),
             )
         {
-            return self.write_failed(error);
+            return self
+                .opening_writes
+                .retain(error, self.session_label())
+                .or_else(|error| self.write_failed(error));
         }
         Ok(())
     }
@@ -2977,15 +2989,20 @@ impl App {
     }
 
     fn handle_message(&mut self, message: ServerToClientMsg, exit: impl FnOnce()) -> Result<()> {
-        if self.handshake.control(
+        if self.opening_writes.pending() {
+            return self.opening_writes.terminal(&message);
+        }
+        match self.handshake.control(
             &message,
             &self.endpoint,
             self.args.session_name.as_deref().unwrap_or("session"),
             &self.sender.as_ref().context("missing active sender")?.0,
             self.connection_geometry.first_frame_deadline,
             self.write_timeout,
-        )? {
-            return Ok(());
+        ) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {},
+            Err(error) => return self.opening_writes.retain(error, self.session_label()),
         }
         match message {
             ServerToClientMsg::SessionRequest(request) => {
@@ -3081,6 +3098,7 @@ impl App {
 
     fn handle_frame(&mut self, frame: &[u8], now: impl Fn() -> Instant) -> Result<()> {
         if !self.connection_geometry.received_frame {
+            self.opening_writes = Default::default();
             self.handshake.begin_frames(&mut self.state)?;
             self.cancel_scroll_animations();
         }
@@ -4220,6 +4238,9 @@ impl App {
     fn duration_elapsed(&self, now: Instant) -> Result<bool> {
         let duration_elapsed = self.capture_deadline().is_some_and(|end| now >= end);
         if duration_elapsed {
+            if let Some(error) = self.opening_writes.take() {
+                return Err(error);
+            }
             if self.indexed_startup.is_some() {
                 return Err(self
                     .recorder
@@ -4239,6 +4260,7 @@ impl App {
                 return;
             },
             Ok(Some(message)) => self.handle_message(message, &mut exit),
+            Err(error) if error.is::<Lost>() => Err(self.opening_writes.take().unwrap_or(error)),
             Err(error) => Err(error),
             Ok(None) => return,
         };
@@ -4351,10 +4373,12 @@ impl ApplicationHandler<u64> for App {
         self.record_window_observation();
         if self.first_frame_overdue(now) {
             self.fail(
-                self.handshake.timeout(
-                    &self.endpoint,
-                    self.args.session_name.as_deref().unwrap_or("session"),
-                ),
+                self.opening_writes.take().unwrap_or_else(|| {
+                    self.handshake.timeout(
+                        &self.endpoint,
+                        self.args.session_name.as_deref().unwrap_or("session"),
+                    )
+                }),
                 event_loop,
             );
             return;
