@@ -20,6 +20,7 @@ fn pane_tabs_metadata_roundtrip_omits_terminal_backed_wrappers() {
                         .enumerate()
                         .map(|(index, label)| PaneTabInfo {
                             descriptor: PaneTabDescriptor {
+                                metadata: Default::default(),
                                 label: label.into(),
                                 location: "yinz:configuration".into(),
                                 configuration: BTreeMap::from([("custom".into(), "value".into())]),
@@ -71,7 +72,9 @@ fn pane_tabs_metadata_roundtrip_omits_terminal_backed_wrappers() {
                     None,
                     None,
                 )
-                .with_pane_tabs(Some(&tabs));
+                .with_pane_state(&Default::default(), Some(&tabs), None, |id| {
+                    Some([("yinz.issue".into(), serde_json::json!(id.to_string()))].into())
+                });
                 let mut metadata = SessionLayoutMetadata::default();
                 let (tiled, floats) = if floating {
                     (vec![], vec![pane])
@@ -98,7 +101,19 @@ fn pane_tabs_metadata_roundtrip_omits_terminal_backed_wrappers() {
                         restored_tabs,
                         &Some(PaneTabsLayout {
                             active,
-                            tabs: tabs.tabs.into_iter().map(|slot| slot.descriptor).collect(),
+                            tabs: tabs
+                                .tabs
+                                .into_iter()
+                                .map(|slot| {
+                                    let id = slot.pane_id().unwrap();
+                                    let mut descriptor = slot.descriptor;
+                                    descriptor.metadata.insert(
+                                        "yinz.issue".into(),
+                                        serde_json::json!(id.to_string()),
+                                    );
+                                    descriptor
+                                })
+                                .collect(),
                         }),
                         "{source}"
                     );

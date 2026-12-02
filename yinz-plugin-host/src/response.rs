@@ -98,6 +98,8 @@ pub(crate) fn denied(
         PaneTabs
         | CreateMultipane
         | UpdateMultipane
+        | SetPaneMetadata
+        | RemovePaneMetadata
         | ReplaceMultipaneChild
         | RestartAgentPane
         | RegisterAgentProvider

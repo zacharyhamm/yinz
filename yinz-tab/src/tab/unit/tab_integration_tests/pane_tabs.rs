@@ -12,6 +12,7 @@ fn layout() -> PaneTabsLayout {
         active: 0,
         tabs: ["First", "Second"]
             .map(|label| PaneTabDescriptor {
+                metadata: Default::default(),
                 label: label.into(),
                 location: "yinz:fixture-plugin-for-tests".into(),
                 initial_cwd: (label == "Second").then(|| std::path::PathBuf::from("/tmp/second")),
@@ -155,7 +156,14 @@ fn pane_tabs_retain_children_share_selection_and_isolate_input() {
         .unwrap();
         let before = tab.get_pane_with_id(first).unwrap().get_content_rows();
         let borderless = tab.get_pane_with_id(first).unwrap().borderless();
-        let info = tab.mount_pane_tabs(first, layout(), 0, client).unwrap();
+        let mut group = layout();
+        group.tabs[0].metadata.insert("issue".into(), 1.into());
+        group.tabs[1].metadata.insert("issue".into(), 2.into());
+        let mut dormant = group.tabs[1].clone();
+        dormant.label = "Third".into();
+        dormant.metadata.insert("issue".into(), 3.into());
+        group.tabs.push(dormant);
+        let info = tab.mount_pane_tabs(first, group, 0, client).unwrap();
         assert_eq!(
             tab.get_pane_with_id(first).unwrap().get_content_rows(),
             before - 1
@@ -244,7 +252,28 @@ fn pane_tabs_retain_children_share_selection_and_isolate_input() {
             AcceptedPane::Accepted
         ));
         destination.select_pane_tab(info.id, 1, client).unwrap();
-        assert!(destination.get_pane_info(first).unwrap().is_suppressed);
+        assert_eq!(
+            destination.get_pane_info(first).unwrap().metadata["issue"],
+            1
+        );
+        assert_eq!(
+            destination
+                .get_pane_info(PaneId::Plugin(second))
+                .unwrap()
+                .metadata["issue"],
+            2
+        );
+        let sibling = destination.get_pane_info(first).unwrap();
+        assert!(sibling.is_suppressed);
+        assert!(sibling.pane_tabs.unwrap().tabs[2]
+            .descriptor
+            .metadata
+            .is_empty());
+        let displayed = destination.get_pane_info(PaneId::Plugin(second)).unwrap();
+        assert_eq!(
+            displayed.pane_tabs.unwrap().tabs[2].descriptor.metadata["issue"],
+            3
+        );
         assert_eq!(
             destination
                 .get_pane_with_id(first)

@@ -1,3 +1,8 @@
+(define (yinz-set-pane-metadata! pane key value)
+  (yinz-command (hash "SetPaneMetadata" (list pane key value))))
+(define (yinz-remove-pane-metadata! pane key)
+  (yinz-command (hash "RemovePaneMetadata" (list pane key))))
+
 ;; Pane operations observe startup and exit before dispatching a command.
 (define (%pane-id pane)
   (define id (if (and (hash? pane) (= (length (hash-keys->list pane)) 1))

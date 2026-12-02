@@ -433,6 +433,35 @@ There is no default deadline.
 their report. Cancellation sends a host cancellation request. See
 [plugin testing](PLUGIN_TESTING.md) for options and report fields.
 
+## Pane metadata
+
+Terminal and plugin panes each carry a shared string-keyed hash of JSON values.
+Read the `"metadata"` field of a pane from `GetPaneInfo` or `PaneUpdate` with
+`ReadApplicationState`. A newly created pane has an empty hash. Its entries
+follow it across moves and session restore.
+
+Plugins with `ChangeApplicationState` can set or remove any entry. Choose a
+qualified key so multiple plugins can annotate the same pane independently.
+A pane can retain 64 KiB of compact JSON, with values nested up to 32 levels
+from the metadata map. A session can retain 4 MiB across its panes. A write
+that exceeds a limit returns an error and preserves the previous entries.
+For a pane-tab group, the displayed pane carries the saved descriptors for
+unloaded slots. A `PaneTabs` command reply includes descriptor metadata only
+when the calling plugin has `ReadApplicationState`. Each loaded member exposes
+its own entries in `metadata`.
+
+```scheme
+(define pane (hash "Terminal" 7))
+(yinz-set-pane-metadata! pane "swamp.issue" (hash "id" "SW-42" "project" "infra"))
+(define info (yinz-command (hash "GetPaneInfo" pane)))
+(hash-ref (hash-ref info "metadata") "swamp.issue")
+(yinz-remove-pane-metadata! pane "swamp.issue")
+```
+
+Both operations return `#t` when the entry changes and `#f` when it already
+has the requested value or the removed key was absent. A missing pane raises
+an error. Setting `json-null` keeps the key with a null value.
+
 ## Panes and agents
 
 `(yinz-wait-for-pane-exit pane)` observes a terminal pane and returns a deferred

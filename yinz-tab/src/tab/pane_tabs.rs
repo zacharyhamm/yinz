@@ -15,6 +15,18 @@ pub(super) struct PaneTabs {
     blank_slot: Option<usize>,
 }
 
+impl PaneTabs {
+    pub(super) fn has_surviving_member(&self, survives: impl Fn(PaneId) -> bool) -> bool {
+        survives(self.info.pane_id)
+            || self
+                .info
+                .tabs
+                .iter()
+                .filter_map(PaneTabInfo::pane_id)
+                .any(survives)
+    }
+}
+
 /// What `extract_pane` leaves on a pane with pane tabs, inside the pane layer's opaque
 /// [`PaneTabsTransfer`].
 pub(super) struct PaneTabsCarry {
@@ -105,6 +117,30 @@ impl Tab {
         self.pane_tabs.get(&id).map(|tabs| tabs.info.clone())
     }
 
+    pub fn pane_tabs_layout_for_warp(&self, pane: &dyn Pane) -> Option<PaneTabsLayout> {
+        let Some(view) = pane.pane_tabs() else {
+            return pane.pending_pane_tabs_layout().cloned();
+        };
+        let mounted = self.pane_tabs.get(&view.id);
+        let info = mounted.map_or(view, |tabs| &tabs.info);
+        let mut layout = info.layout_with_metadata(|id| {
+            self.get_pane_with_id(id)
+                .map(|member| member.metadata().clone())
+        })?;
+        // The destination starts the transferred pane's plugin, even while a sibling is loading.
+        let displayed = info
+            .tabs
+            .iter()
+            .position(|slot| slot.pane_id() == Some(pane.pid()))
+            .or_else(|| mounted.and_then(|tabs| tabs.blank_slot));
+        if let Some(index) = displayed {
+            layout.active = index;
+            // This member's live map already travels on the outer pane.
+            layout.tabs[index].metadata.clear();
+        }
+        Some(layout)
+    }
+
     /// The pane occupying the container's slot when a move names any pane-tab member.
     pub fn pane_owner_for_extraction(&self, pane: PaneId) -> PaneId {
         self.pane_tabs_of(pane)
@@ -127,7 +163,7 @@ impl Tab {
     pub fn mount_pane_tabs(
         &mut self,
         pane: PaneId,
-        layout: PaneTabsLayout,
+        mut layout: PaneTabsLayout,
         existing: usize,
         client: ClientId,
     ) -> Result<PaneTabsInfo> {
@@ -147,8 +183,6 @@ impl Tab {
         {
             return Err(anyhow!("invalid existing pane tab slot"));
         }
-        self.get_pane_with_id(pane)
-            .context("pane tabs mount pane not found")?;
         for descriptor in &layout.tabs {
             yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
                 &descriptor.location,
@@ -157,6 +191,16 @@ impl Tab {
                 descriptor.initial_cwd.clone(),
             )
             .map_err(|error| anyhow!(error))?;
+        }
+        let existing_metadata = std::mem::take(&mut layout.tabs[existing].metadata);
+        let owner = self
+            .get_pane_with_id_mut(pane)
+            .context("pane tabs mount pane not found")?;
+        if !existing_metadata.is_empty() {
+            let mut merged = owner.metadata().clone();
+            merged.extend(existing_metadata);
+            yinz_types::data::pane_metadata_bytes(&merged).map_err(|e| anyhow!(e))?;
+            *owner.metadata_mut() = merged;
         }
         let id = Self::reserve_pane_tabs_id();
         let info = PaneTabsInfo {
@@ -310,19 +354,22 @@ impl Tab {
         }
         match result {
             Ok((plugin_id, run)) => {
-                let pane = self.build_pane(
+                let mut pane = self.build_pane(
                     PaneId::Plugin(plugin_id),
                     None,
                     Some(Run::Plugin(run)),
                     None,
                 )?;
-                self.park_pane(pane);
                 let tabs = self
                     .pane_tabs
                     .get_mut(&id)
                     .context("pane tabs disappeared")?;
-                tabs.info.tabs[index].plugin_id = Some(plugin_id);
-                if tabs.info.active == index || tabs.blank_slot == Some(index) {
+                let slot = &mut tabs.info.tabs[index];
+                *pane.metadata_mut() = std::mem::take(&mut slot.descriptor.metadata);
+                slot.plugin_id = Some(plugin_id);
+                let reveal = tabs.info.active == index || tabs.blank_slot == Some(index);
+                self.park_pane(pane);
+                if reveal {
                     self.reveal_pane_tab(id, PaneId::Plugin(plugin_id))?;
                 }
             },
@@ -508,6 +555,42 @@ impl Tab {
         Ok(())
     }
 
+    pub fn retained_metadata_bytes(&self) -> Result<usize, &'static str> {
+        self.retained_metadata_bytes_except(&HashSet::new())
+    }
+
+    pub(super) fn retained_metadata_bytes_except(
+        &self,
+        closed: &HashSet<PaneId>,
+    ) -> Result<usize, &'static str> {
+        use yinz_types::data::pane_metadata_bytes;
+        let mut bytes = self.pending_metadata_bytes;
+        for pane in self
+            .rendered_panes()
+            .map(|(_, pane)| pane)
+            .chain(self.suppressed_panes.values().map(|entry| &entry.pane))
+        {
+            if closed.contains(&pane.pid()) {
+                continue;
+            }
+            bytes += pane_metadata_bytes(pane.metadata())?;
+            if let Some(layout) = pane.pending_pane_tabs_layout() {
+                for slot in &layout.tabs {
+                    bytes += pane_metadata_bytes(&slot.metadata)?;
+                }
+            }
+        }
+        for tabs in self.pane_tabs.values() {
+            if !tabs.has_surviving_member(|id| !closed.contains(&id)) {
+                continue;
+            }
+            for slot in &tabs.info.tabs {
+                bytes += pane_metadata_bytes(&slot.descriptor.metadata)?;
+            }
+        }
+        Ok(bytes)
+    }
+
     pub fn pane_tabs_infos(&self) -> impl Iterator<Item = PaneTabsInfo> + '_ {
         self.pane_tabs.values().map(|tabs| tabs.info.clone())
     }
@@ -586,6 +669,19 @@ impl Tab {
             .context("pane tabs disappeared")?
             .last_geometry = Some((geom, offset, visible));
         let views = self.pane_tabs[&id].views.clone();
+        // PaneUpdate includes each member's pane-tabs view. Publish dormant annotations
+        // once on the owner, so adding live siblings cannot multiply the metadata budget.
+        let sibling_info = info
+            .tabs
+            .iter()
+            .any(|slot| !slot.descriptor.metadata.is_empty())
+            .then(|| {
+                let mut view = info.clone();
+                for slot in &mut view.tabs {
+                    slot.descriptor.metadata.clear();
+                }
+                view
+            });
         for member in members {
             if let Some(pane) = self.get_pane_with_id_mut(member) {
                 if pane.current_geom() != geom {
@@ -594,7 +690,12 @@ impl Tab {
                 if pane.get_content_offset() != offset {
                     pane.set_content_offset(offset);
                 }
-                pane.set_pane_tabs(Some(info.clone()));
+                let view = if member == info.pane_id {
+                    &info
+                } else {
+                    sibling_info.as_ref().unwrap_or(&info)
+                };
+                pane.set_pane_tabs(Some(view.clone()));
                 pane.set_pane_tabs_views(views.clone());
             }
             if let Some(pane) = self.get_pane_with_id(member) {

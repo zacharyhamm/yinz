@@ -124,6 +124,11 @@ pub trait TerminalPaneIo {
 
 /// Plugin input delivery, per-client output, and loading state.
 pub trait PluginPaneControl {
+    fn restore_layout_metadata(
+        &mut self,
+        metadata: &yinz_types::data::PaneMetadataMap,
+        pane_tabs: Option<yinz_types::pane_tabs::PaneTabsLayout>,
+    ) -> Result<()>;
     fn update_plugin_location(&mut self, location: RunPluginLocation);
     fn update_loading_indication(&mut self, loading_indication: LoadingIndication);
     fn start_loading_indication(&mut self, loading_indication: LoadingIndication);
@@ -483,6 +488,8 @@ pub trait TerminalPaneOps: TerminalPaneIo {
 }
 
 pub trait Pane: TiledGridPane {
+    fn metadata(&self) -> &yinz_types::data::PaneMetadataMap;
+    fn metadata_mut(&mut self) -> &mut yinz_types::data::PaneMetadataMap;
     fn terminal(&self) -> Option<&dyn TerminalPaneOps> {
         None
     }
@@ -765,6 +772,9 @@ pub trait Pane: TiledGridPane {
     fn set_subtitle(&mut self, subtitle: Option<String>);
     fn take_pane_tabs_transfer(&mut self) -> Option<PaneTabsTransfer>;
     fn set_pane_tabs_transfer(&mut self, transfer: PaneTabsTransfer);
+    fn pending_pane_tabs_layout(&self) -> Option<&yinz_types::pane_tabs::PaneTabsLayout> {
+        None
+    }
     fn take_pane_tabs_layout(&mut self) -> Option<yinz_types::pane_tabs::PaneTabsLayout> {
         None
     }
@@ -925,6 +935,7 @@ pub fn pane_info_for_pane(
         })
         .collect();
     let mut pane_info = PaneInfo {
+        metadata: pane.metadata().clone(),
         pane_tabs: pane.pane_tabs().cloned(),
         pane_x: yinz_types::position::Column::new(pane.render_geom().x),
         pane_content_x: yinz_types::position::Column::new(pane.get_content_x()),

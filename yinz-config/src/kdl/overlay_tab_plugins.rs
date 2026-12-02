@@ -40,6 +40,7 @@ pub(super) fn from_kdl(block: &KdlNode) -> Result<Vec<PaneTabDescriptor>, Config
                 ));
             }
             Ok(PaneTabDescriptor {
+                metadata: Default::default(),
                 location,
                 label,
                 configuration: BTreeMap::new(),

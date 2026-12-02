@@ -16,6 +16,7 @@ fn pane_tabs_agent_titles_preserve_markers_colors_geometry_and_descriptors() {
             .into_iter()
             .map(|label| PaneTabInfo {
                 descriptor: PaneTabDescriptor {
+                    metadata: Default::default(),
                     label: label.into(),
                     location: String::new(),
                     configuration: Default::default(),

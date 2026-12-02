@@ -58,6 +58,7 @@ pub type AgentEventProjectMemberships = BTreeMap<String, Result<Option<Vec<PaneI
 
 #[derive(Debug, Clone)]
 pub struct InitialTab {
+    pub completion: Option<NotificationEnd>,
     pub name: Option<String>,
     pub tiled: Option<TiledPaneLayout>,
     pub floating: Vec<FloatingPaneLayout>,
@@ -218,6 +219,12 @@ pub enum ScreenInstruction {
         client_id: ClientId,
         response_channel: crossbeam::channel::Sender<GetFocusedPaneInfoResponse>,
     },
+    UpdatePaneMetadata {
+        pane_id: PaneId,
+        key: String,
+        value: Option<serde_json::Value>,
+        response: crossbeam::channel::Sender<Result<bool, String>>,
+    },
     GetPaneInfo {
         pane_id: PaneId,
         response_channel: crossbeam::channel::Sender<Option<PaneInfo>>,
@@ -316,7 +323,7 @@ pub enum ScreenInstruction {
     /// `Pane::set_title_prefix`.
     SetPaneTitlePrefix(PaneId, Option<String>),
     SetPaneSubtitle(PaneId, Option<String>),
-    /// A default caption for a pane, as opposed to a name: see `WarpedPane::caption`.
+    /// Restore the default caption and shared entries carried with a transferred pane.
     SetPaneCaption(PaneId, String),
     UndoRenamePane(ClientId, Option<NotificationEnd>),
     /// Reserve the entire opening before any asynchronous layout can land or fail.
@@ -535,9 +542,9 @@ pub enum ScreenInstruction {
     OverrideLayoutComplete(
         Vec<TabOverrideResult>, // results for each tab
         Vec<TabId>,             // tabs whose terminals could not be spawned
-        Vec<TabId>,             // surplus tabs to close only after successful application
-        bool,                   // retain_existing_terminal_panes
-        bool,                   // retain_existing_plugin_panes
+        OverrideTabCleanup,
+        bool, // retain_existing_terminal_panes
+        bool, // retain_existing_plugin_panes
         ClientId,
         Option<NotificationEnd>,
     ),
@@ -701,6 +708,7 @@ pub enum ScreenInstruction {
         supports_companions: bool,
         supports_held: bool,
         supports_tracking: bool,
+        supports_metadata: bool,
         pane_id: Option<PaneId>,
         to_session: SessionName,
         placement: WarpPlacement,
@@ -710,7 +718,7 @@ pub enum ScreenInstruction {
         deadline: Instant,
     },
     /// The last [`PaneWarpHold`](crate::warp::PaneWarpHold) for a pane warp dropped.
-    PaneWarpFinished,
+    PaneWarpFinished(u64),
     /// Queued behind the instructions that place an adopted pane. Checks that the
     /// pane exists, and releases the warp hold only after placement has run.
     AdoptedPaneFinished(crate::warp::AdoptedPaneFinish),
@@ -749,9 +757,10 @@ pub enum ScreenInstruction {
         supports_companions: bool,
         supports_held: bool,
         supports_tracking: bool,
+        supports_metadata: bool,
         tab_id: Option<TabId>,
         client_id: ClientId,
-        response_channel: crossbeam::channel::Sender<Result<Box<WarpedTab>, String>>,
+        response_channel: crossbeam::channel::Sender<Result<crate::warp::ReleasedTabWarp, String>>,
         /// The moment the caller stops waiting for `response_channel`.
         ///
         /// Passed down to the pty thread rather than kept here, because the
@@ -1237,6 +1246,13 @@ impl From<&ScreenInstruction> for ScreenContext {
 pub type InitialTitle = String;
 
 pub type HoldForCommand = Option<RunCommand>;
+
+/// Tabs owned by an asynchronous layout override's commit and rollback.
+#[derive(Debug, Clone, Default)]
+pub struct OverrideTabCleanup {
+    pub surplus: Vec<TabId>,
+    pub reserved: Vec<TabId>,
+}
 
 /// Result of overriding a single tab's layout
 #[derive(Debug, Clone)]

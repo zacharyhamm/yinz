@@ -96,8 +96,9 @@ impl Tab {
         retain_existing_terminal_panes: bool,
         retain_existing_plugin_panes: bool,
         client_id: ClientId,
-    ) -> Result<()> {
-        self.layout_applier(None)
+    ) -> Result<usize> {
+        let metadata = self
+            .layout_applier(None)
             .validate_override_layout(
                 layout,
                 floating_panes_layout,
@@ -108,7 +109,11 @@ impl Tab {
                 retain_existing_plugin_panes,
                 client_id,
             )
-            .context("invalid replacement tab layout")
+            .context("invalid replacement tab layout")?;
+        Ok(metadata.new_pane_bytes
+            + self
+                .retained_metadata_bytes_except(&metadata.closed_panes)
+                .map_err(|e| anyhow!(e))?)
     }
 
     pub fn apply_layout(
@@ -231,6 +236,13 @@ impl Tab {
                 client_id,
             )
             .context("failed to override tab layout")?;
+        // The applier removes tiled/floating pane objects directly. Release the
+        // dormant descriptors of a mounted strip once its last live pane is gone.
+        if !self.pane_tabs.is_empty() {
+            let survivors: HashSet<_> = self.get_all_pane_ids().into_iter().collect();
+            self.pane_tabs
+                .retain(|_, tabs| tabs.has_surviving_member(|id| survivors.contains(&id)));
+        }
         self.swap_layouts
             .set_swap_tiled_layouts(new_swap_tiled_layouts.unwrap_or_default());
         self.swap_layouts

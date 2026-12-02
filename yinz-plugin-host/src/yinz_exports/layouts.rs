@@ -269,64 +269,74 @@ pub(super) fn new_tabs_with_layout_info(
 }
 
 fn apply_layout(env: &mut PluginEnv, layout: Layout) -> Result<DecodedResponse> {
-    let mut tabs_to_open = vec![];
-    let tabs = layout.tabs();
-    // KDL already embeds layout/tab/pane cwds in the runs. Leave the tab override
-    // unset so panes without a cwd inherit normally, as with new_tab(None, None).
-    let cwd = None;
-    if tabs.is_empty() {
-        let swap_tiled_layouts = Some(layout.swap_tiled_layouts.clone());
-        let swap_floating_layouts = Some(layout.swap_floating_layouts.clone());
-        let action = Action::NewTab {
-            layout_source: None,
-            tiled_layout: layout.template.as_ref().map(|t| t.0.clone()),
-            floating_layouts: layout.template.map(|t| t.1).unwrap_or_default(),
-            swap_tiled_layouts,
-            swap_floating_layouts,
-            tab_name: None,
-            should_change_focus_to_new_tab: true,
-            cwd,
-            initial_panes: None,
-            first_pane_unblock_condition: None,
-        };
-        tabs_to_open.push(action);
-    } else {
-        let focused_tab_index = layout.focused_tab_index().unwrap_or(TabPosition::new(0));
-        for (tab_index, (tab_name, tiled_pane_layout, floating_pane_layout)) in
-            layout.tabs().into_iter().enumerate()
-        {
-            let should_focus_tab = TabPosition::new(tab_index) == focused_tab_index;
-            let swap_tiled_layouts = Some(layout.swap_tiled_layouts.clone());
-            let swap_floating_layouts = Some(layout.swap_floating_layouts.clone());
-            let action = Action::NewTab {
-                layout_source: None,
-                tiled_layout: Some(tiled_pane_layout),
-                floating_layouts: floating_pane_layout,
-                swap_tiled_layouts,
-                swap_floating_layouts,
-                tab_name,
-                should_change_focus_to_new_tab: should_focus_tab,
-                cwd: cwd.clone(),
-                initial_panes: None,
-                first_pane_unblock_condition: None,
-            };
-            tabs_to_open.push(action);
+    // Screen resolves inherited floating panes and reserves the entire import in one turn.
+    if layout.tabs.len() > 1 {
+        let focused = layout.focused_tab_index().unwrap_or(TabPosition::new(0));
+        let mut replies = Vec::new();
+        let tabs = layout
+            .tabs
+            .into_iter()
+            .map(|(name, tiled, floating)| {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                replies.push(rx);
+                yinz_bus::screen::InitialTab {
+                    name,
+                    tiled: Some(tiled),
+                    floating,
+                    completion: Some(yinz_bus::route::NotificationEnd::new(tx)),
+                }
+            })
+            .collect();
+        env.senders
+            .send_to_screen(yinz_bus::screen::ScreenInstruction::OpenInitialTabs {
+                cwd: None,
+                default_shell: env.default_shell.clone(),
+                tabs,
+                swap_tiled: layout.swap_tiled_layouts,
+                swap_floating: layout.swap_floating_layouts,
+                focused,
+                client_id: env.client_id,
+            })
+            .context("request layout tabs")?;
+        let mut ids = Vec::new();
+        for reply in replies {
+            let result = yinz_routing::wait_for_action_completion(reply, "open layout tab", false);
+            if let Some(error) = result.error_message {
+                return Err(anyhow!(error));
+            }
+            ids.extend(result.affected_tab_id);
         }
+        return value(ids);
     }
-    let mut tab_ids = Vec::new();
-
-    for action in tabs_to_open {
-        let error_msg = || "Failed to create layout tab".to_string();
-        let result = apply_action!(action, error_msg, env);
-
-        // Collect tab ID from each action
-        if let Some(tab_id) = result.and_then(|r| r.affected_tab_id) {
-            tab_ids.push(tab_id);
+    let (tab_name, tiled_layout, floating_layouts) = match layout.tabs.into_iter().next() {
+        Some((name, tiled, floating)) => (name, Some(tiled), floating),
+        None => {
+            let (tiled, floating) = layout.template.unzip();
+            (None, tiled, floating.unwrap_or_default())
+        },
+    };
+    let action = Action::NewTab {
+        layout_source: None,
+        tiled_layout,
+        floating_layouts,
+        swap_tiled_layouts: Some(layout.swap_tiled_layouts),
+        swap_floating_layouts: Some(layout.swap_floating_layouts),
+        tab_name,
+        should_change_focus_to_new_tab: true,
+        // KDL has already embedded layout, tab and pane cwds in the runs.
+        cwd: None,
+        initial_panes: None,
+        first_pane_unblock_condition: None,
+    };
+    let mut ids = Vec::new();
+    let error_msg = || "Failed to create layout tab".to_string();
+    if let Some(result) = apply_action!(action, error_msg, env) {
+        if let Some(error) = result.error_message {
+            return Err(anyhow!(error));
         }
+        ids.extend(result.affected_tab_id);
     }
-
-    // Write response
-    value(tab_ids)
+    value(ids)
 }
 
 pub(super) fn new_tab(

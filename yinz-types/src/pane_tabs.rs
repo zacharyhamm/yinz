@@ -15,6 +15,9 @@ pub struct PaneTabsId(pub u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PaneTabDescriptor {
+    /// Saved entries for this slot until its pane is instantiated.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: crate::data::PaneMetadataMap,
     pub label: String,
     pub location: String,
     #[serde(default)]
@@ -84,6 +87,32 @@ pub struct PaneTabsInfo {
     pub tabs: Vec<PaneTabInfo>,
     pub active: usize,
     pub bar_focused: Vec<ClientId>,
+}
+
+impl PaneTabsInfo {
+    /// Only plugin-backed compositions can be rebuilt from layout descriptors.
+    pub fn layout_with_metadata(
+        &self,
+        live_metadata: impl Fn(PaneId) -> Option<crate::data::PaneMetadataMap>,
+    ) -> Option<PaneTabsLayout> {
+        if self.tabs.iter().any(|slot| slot.terminal_id.is_some()) {
+            return None;
+        }
+        Some(PaneTabsLayout {
+            active: self.active,
+            tabs: self
+                .tabs
+                .iter()
+                .map(|slot| {
+                    let mut descriptor = slot.descriptor.clone();
+                    if let Some(map) = slot.pane_id().and_then(&live_metadata) {
+                        descriptor.metadata = map;
+                    }
+                    descriptor
+                })
+                .collect(),
+        })
+    }
 }
 
 /// Persist descriptors and selection, never runtime identities or guest memory.

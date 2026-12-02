@@ -1042,6 +1042,7 @@ message WarpPaneAction {
 // the supervisor over its own socket, so only the terminal's presentation state
 // travels here.
 message AdoptPaneAction {
+  optional string metadata_json = 17;
   optional string terminal_state = 16;
   optional string agent_tracking_json = 15;
   optional string agent_theme_json = 14;
@@ -1076,6 +1077,7 @@ message WarpedAgentInput {
 // pane-sized `AdoptPaneAction`, minus the placement — a pane inside a tab has
 // its place decided by the layout.
 message WarpedPane {
+  optional string metadata_json = 16;
   optional string terminal_state = 15;
   optional string agent_tracking_json = 14;
   optional string agent_theme_json = 13;
@@ -1294,6 +1296,7 @@ message TabGroup {
   string name = 2;
 }
 message TiledPaneLayout {
+  optional string metadata_json = 20;
   TabGroup tab_group = 18;
   bool group_focused = 19;
   optional string pane_tabs_json = 17;
@@ -1317,6 +1320,7 @@ message TiledPaneLayout {
 }
 
 message FloatingPaneLayout {
+  optional string metadata_json = 16;
   optional string pane_tabs_json = 15;
   optional string name = 1;
   optional PercentOrFixed height = 2;

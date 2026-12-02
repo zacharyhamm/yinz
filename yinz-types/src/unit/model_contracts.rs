@@ -222,6 +222,7 @@ fn pane_tabs_cwd_propagation_tolerates_invalid_selection() {
     for tabs in [
         vec![],
         vec![PaneTabDescriptor {
+            metadata: Default::default(),
             label: "First".into(),
             location: "yinz:strider".into(),
             configuration: Default::default(),

@@ -103,23 +103,29 @@ const SLOW_WARP: Duration = Duration::from_secs(1);
 /// when a caller stops waiting. Shared rather than unique only because thread
 /// instructions are `Clone`.
 #[derive(Clone)]
-pub struct PaneWarpHold(
-    #[expect(dead_code, reason = "kept only so its drop sends PaneWarpFinished")]
-    std::sync::Arc<PaneWarpHoldInner>,
-);
+pub struct PaneWarpHold(std::sync::Arc<PaneWarpHoldInner>);
 
-struct PaneWarpHoldInner(ThreadSenders);
+struct PaneWarpHoldInner {
+    senders: ThreadSenders,
+    id: u64,
+}
 
 impl PaneWarpHold {
     pub fn new(senders: ThreadSenders) -> Self {
-        Self(std::sync::Arc::new(PaneWarpHoldInner(senders)))
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(std::sync::Arc::new(PaneWarpHoldInner { senders, id }))
+    }
+
+    pub fn id(&self) -> u64 {
+        self.0.id
     }
 }
 
 impl Drop for PaneWarpHoldInner {
     fn drop(&mut self) {
-        self.0
-            .send_to_screen(ScreenInstruction::PaneWarpFinished)
+        self.senders
+            .send_to_screen(ScreenInstruction::PaneWarpFinished(self.id))
             .context("failed to finish pane warp")
             .non_fatal();
     }
@@ -130,6 +136,9 @@ impl std::fmt::Debug for PaneWarpHold {
         f.write_str("PaneWarpHold")
     }
 }
+
+/// A released tab and its source reservation.
+pub type ReleasedTabWarp = (Box<WarpedTab>, PaneWarpHold);
 
 /// A released pane and the hold that keeps its source session open.
 pub type ReleasedPaneWarp = (Box<WarpedPane>, PaneWarpHold);
@@ -257,7 +266,7 @@ fn warp_capabilities(
     sockets: &Path,
     session: &SessionName,
     timeout: Duration,
-) -> Result<(bool, bool, bool, u32)> {
+) -> Result<(bool, bool, bool, bool, u32)> {
     let mut probe = connect_to_session(sockets, session, timeout)?;
     probe.send_client_msg(ClientToServerMsg::ConnStatus)?;
     let mut receiver: IpcReceiverWithContext<ServerToClientMsg> = probe
@@ -270,6 +279,7 @@ fn warp_capabilities(
                     warp_companions,
                     warp_held_terminals,
                     warp_agent_tracking,
+                    warp_pane_metadata,
                     warp_terminal_state,
                     ..
                 },
@@ -279,6 +289,7 @@ fn warp_capabilities(
                     warp_companions,
                     warp_held_terminals,
                     warp_agent_tracking,
+                    warp_pane_metadata,
                     warp_terminal_state,
                 ))
             },
@@ -432,8 +443,13 @@ pub fn warp_pane_to_session(
 
         // Reachability first, and the connection is kept: everything after this
         // point has released a supervisor.
-        let (supports_companions, supports_held, supports_tracking, terminal_version) =
-            warp_capabilities(&sockets, to_session, timeout).map_err(|e| format!("{e:#}"))?;
+        let (
+            supports_companions,
+            supports_held,
+            supports_tracking,
+            supports_metadata,
+            terminal_version,
+        ) = warp_capabilities(&sockets, to_session, timeout).map_err(|e| format!("{e:#}"))?;
         let mut sender =
             connect_to_session(&sockets, to_session, timeout).map_err(|e| format!("{e:#}"))?;
 
@@ -448,6 +464,7 @@ pub fn warp_pane_to_session(
                 supports_companions,
                 supports_held,
                 supports_tracking,
+                supports_metadata,
                 pane_id,
                 to_session: to_session.to_owned(),
                 placement,
@@ -643,8 +660,13 @@ pub fn warp_tab_to_session(
         .socket_dir()
         .to_path_buf();
 
-    let (supports_companions, supports_held, supports_tracking, terminal_version) =
-        warp_capabilities(&sockets, to_session, timeout).map_err(|e| format!("{e:#}"))?;
+    let (
+        supports_companions,
+        supports_held,
+        supports_tracking,
+        supports_metadata,
+        terminal_version,
+    ) = warp_capabilities(&sockets, to_session, timeout).map_err(|e| format!("{e:#}"))?;
     let mut sender =
         connect_to_session(&sockets, to_session, timeout).map_err(|e| format!("{e:#}"))?;
 
@@ -658,6 +680,7 @@ pub fn warp_tab_to_session(
             supports_companions,
             supports_held,
             supports_tracking,
+            supports_metadata,
             tab_id,
             client_id,
             response_channel: response_sender,
@@ -665,7 +688,7 @@ pub fn warp_tab_to_session(
         })
         .map_err(|e| format!("{e:#}"))?;
 
-    let mut payload = match response_receiver.recv_timeout(timeout) {
+    let (mut payload, hold) = match response_receiver.recv_timeout(timeout) {
         Ok(Ok(payload)) => payload,
         Ok(Err(reason)) => return Err(reason),
         Err(e) => return Err(preparation_failed("tab", e)),
@@ -714,7 +737,7 @@ pub fn warp_tab_to_session(
             {
                 restore_failed_adoption_output(pane, &e);
             }
-            let rollback = adopt_tab_here(senders, client_id, payload, true, timeout);
+            let rollback = adopt_tab_here(senders, client_id, payload, Some(hold), timeout);
             Err(match rollback {
                 Ok(_) => format!(
                     "Could not move the tab to '{to_session}' ({e:#}); it is back in this session{warning}"
@@ -736,10 +759,10 @@ pub fn adopt_tab_here(
     senders: &ThreadSenders,
     client_id: ClientId,
     payload: Box<WarpedTab>,
-    is_rollback: bool,
+    hold: Option<PaneWarpHold>,
     timeout: Duration,
 ) -> std::result::Result<String, String> {
-    adopt_tab_here_with_recovery(senders, client_id, payload, is_rollback, timeout)
+    adopt_tab_here_with_recovery(senders, client_id, payload, hold, timeout)
         .map_err(|e| format!("{e:#}"))
 }
 
@@ -747,7 +770,7 @@ pub fn adopt_tab_here_with_recovery(
     senders: &ThreadSenders,
     client_id: ClientId,
     payload: Box<WarpedTab>,
-    is_rollback: bool,
+    hold: Option<PaneWarpHold>,
     timeout: Duration,
 ) -> Result<String> {
     let started_at = std::time::Instant::now();
@@ -756,7 +779,7 @@ pub fn adopt_tab_here_with_recovery(
         .send_to_pty(PtyInstruction::AdoptTab {
             payload,
             client_id,
-            is_rollback,
+            hold,
             response_channel: response_sender,
         })
         .context("request terminal adoption")?;

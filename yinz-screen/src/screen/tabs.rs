@@ -77,6 +77,22 @@ pub(super) enum TabSwitchPaneFocus {
 }
 
 impl Screen {
+    pub(super) fn new_tab_metadata_bytes(
+        &self,
+        tiled: Option<&TiledPaneLayout>,
+        floating: &[FloatingPaneLayout],
+    ) -> Result<usize> {
+        let default = self.core.default_layout.template.as_ref();
+        let empty = TiledPaneLayout::default();
+        let tiled = tiled.or_else(|| default.map(|t| &t.0)).unwrap_or(&empty);
+        let floating = if floating.is_empty() {
+            default.map(|t| t.1.as_slice()).unwrap_or_default()
+        } else {
+            floating
+        };
+        yinz_types::input::layout::layout_metadata_bytes(tiled, floating).map_err(|e| anyhow!(e))
+    }
+
     /// Switches the client to the tab called `tab_name`, creating it first when `create` is set
     /// and no tab has that name. A client that is not connected falls back to the first one.
     pub(super) fn go_to_or_create_tab_by_name(
@@ -153,8 +169,20 @@ impl Screen {
         block_on_first_terminal: bool,
         should_change_focus_to_new_tab: bool,
         client_id: ClientId,
-        completion_tx: Option<NotificationEnd>,
+        mut completion_tx: Option<NotificationEnd>,
     ) -> Result<()> {
+        let bytes = match self
+            .new_tab_metadata_bytes(layout.as_ref(), &floating_panes_layout)
+            .and_then(|bytes| {
+                self.check_metadata_capacity(bytes)?;
+                Ok(bytes)
+            }) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.report_layout_error(err.to_string(), client_id, &mut completion_tx);
+                return Ok(());
+            },
+        };
         let tab_index = self.get_new_tab_id();
         let client_id_for_new_tab = if should_change_focus_to_new_tab {
             Some(client_id)
@@ -179,6 +207,7 @@ impl Screen {
         }
         let user_named = Screen::tab_name_is_users(tab_name.as_deref(), layout.as_ref());
         if let Some(tab) = self.core.tabs.get_mut(&tab_index) {
+            tab.pending_metadata_bytes = bytes;
             tab.set_user_named(user_named);
         }
         self.core
@@ -245,6 +274,7 @@ impl Screen {
             })
             .collect();
         let mut tabs_to_close: HashSet<TabId> = self.core.tabs.keys().copied().collect();
+        let mut reserved = Vec::new();
         let mut processed_tab_layouts = Vec::new();
         for (tab_id, mut layout) in tab_layouts {
             let tab_id = match tab_id {
@@ -261,6 +291,7 @@ impl Screen {
                         layout.tab_name.clone(),
                         None,
                     )?;
+                    reserved.push(id);
                     self.assign_tab_group(id, Some(client_id));
                     id
                 },
@@ -288,10 +319,13 @@ impl Screen {
             .send_to_plugin(PluginInstruction::OverrideLayout(
                 cwd,
                 default_shell,
-                if apply_only_to_focused_tab {
-                    vec![]
-                } else {
-                    tabs_to_close.into_iter().collect()
+                yinz_bus::screen::OverrideTabCleanup {
+                    reserved,
+                    surplus: if apply_only_to_focused_tab {
+                        vec![]
+                    } else {
+                        tabs_to_close.into_iter().collect()
+                    },
                 },
                 processed_tab_layouts,
                 retain_existing_terminal_panes,

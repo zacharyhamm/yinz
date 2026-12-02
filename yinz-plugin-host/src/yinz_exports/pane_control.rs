@@ -23,6 +23,28 @@ use yinz_types::input::actions::Action;
 use yinz_types::input::command::{RunCommand, TerminalAction};
 use yinz_types::internal_ids::{PluginId, TabId, TabNumber, TabPosition, TerminalId};
 
+pub(super) fn update_pane_metadata(
+    env: &PluginEnv,
+    pane_id: PaneId,
+    key: String,
+    entry: Option<serde_json::Value>,
+) -> Result<DecodedResponse> {
+    let (response, receive) = crossbeam::channel::bounded(1);
+    env.senders
+        .send_to_screen(ScreenInstruction::UpdatePaneMetadata {
+            pane_id,
+            key,
+            value: entry,
+            response,
+        })
+        .context("route pane metadata update")?;
+    let changed = receive
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .context("pane metadata update was not confirmed")?
+        .map_err(|error| anyhow!(error))?;
+    value(changed)
+}
+
 pub(super) fn switch_tab_to(env: &PluginEnv, tab_idx: TabNumber) {
     env.senders
         .send_to_screen(ScreenInstruction::GoToTab(

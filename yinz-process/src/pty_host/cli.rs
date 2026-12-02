@@ -297,6 +297,7 @@ pub fn adopt_payload(sockets: &Path, host_id: &str) -> Result<WarpedPane> {
     }
     Ok(WarpedPane {
         terminal_state: None,
+        metadata: Default::default(),
         terminal_state_warning: None,
         recovery_output: vec![],
         agent_tracking: None,
@@ -465,6 +466,7 @@ fn warped_pane_from_entry(
     })?;
     Ok(WarpedPane {
         terminal_state: None,
+        metadata: Default::default(),
         terminal_state_warning: None,
         recovery_output: vec![],
         agent_tracking: None,

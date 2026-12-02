@@ -389,6 +389,7 @@ fn a_pane_tab_of_an_undeclared_plugin_is_given_up_before_it_is_placed() {
                 index,
                 generation: 1,
                 descriptor: PaneTabDescriptor {
+                    metadata: Default::default(),
                     label: "headless".into(),
                     location: format!("file:{}", path.display()),
                     configuration: BTreeMap::new(),
@@ -1240,6 +1241,7 @@ impl Path {
                 index: 0,
                 generation: 1,
                 descriptor: PaneTabDescriptor {
+                    metadata: Default::default(),
                     label: "path".into(),
                     location: url,
                     configuration: BTreeMap::new(),

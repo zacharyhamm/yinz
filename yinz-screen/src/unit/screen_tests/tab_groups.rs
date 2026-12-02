@@ -409,7 +409,7 @@ fn warped_groups_stay_together_when_project_labels_change() {
                 }
             );
             let payload = source
-                .take_released_tab_for_warp(tab, vec![], prepared)
+                .take_released_tab_for_warp(None, tab, vec![], prepared)
                 .unwrap();
             assert_eq!(
                 payload.source_instance_id,

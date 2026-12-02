@@ -346,6 +346,8 @@ pub enum ServerToClientMsg {
         warp_held_terminals: bool,
         #[serde(default)]
         warp_agent_tracking: bool,
+        #[serde(default)]
+        warp_pane_metadata: bool,
         /// Highest supported semantic terminal snapshot version (zero for legacy peers).
         #[serde(default)]
         warp_terminal_state: u32,

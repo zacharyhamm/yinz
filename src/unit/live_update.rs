@@ -23,6 +23,7 @@ fn reply_to_session_probe(stream: interprocess::local_socket::Stream, protocol: 
             warp_companions: false,
             warp_held_terminals: false,
             warp_agent_tracking: false,
+            warp_pane_metadata: false,
             warp_terminal_state: 0,
             signal_quit: false,
             update_protocol: protocol,

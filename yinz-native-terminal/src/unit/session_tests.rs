@@ -1096,6 +1096,7 @@ fn forwarded_writes_keep_the_bound_their_opener_chose() {
             warp_companions: false,
             warp_held_terminals: false,
             warp_agent_tracking: false,
+            warp_pane_metadata: false,
             warp_terminal_state: 0,
             signal_quit: true,
             update_protocol: 0,

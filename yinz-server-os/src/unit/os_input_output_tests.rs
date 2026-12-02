@@ -1692,6 +1692,7 @@ mod client_writer_flush {
             warp_companions: false,
             warp_held_terminals: false,
             warp_agent_tracking: false,
+            warp_pane_metadata: false,
             warp_terminal_state: 0,
             signal_quit: false,
             update_protocol: 0,

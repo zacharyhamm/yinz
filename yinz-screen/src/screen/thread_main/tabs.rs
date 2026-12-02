@@ -29,12 +29,31 @@ pub(super) fn open_initial_tabs(
     screen: &mut Screen,
     cwd: Option<PathBuf>,
     default_shell: Option<TerminalAction>,
-    tabs: Vec<InitialTab>,
+    mut tabs: Vec<InitialTab>,
     swap_tiled: Vec<SwapTiledLayout>,
     swap_floating: Vec<SwapFloatingLayout>,
     focused: TabPosition,
     client_id: ClientId,
 ) -> Result<()> {
+    // One screen turn reserves the whole batch, including when other layout loads are pending.
+    let capacity = tabs
+        .iter()
+        .try_fold(0, |bytes, tab| {
+            screen
+                .new_tab_metadata_bytes(tab.tiled.as_ref(), &tab.floating)
+                .map(|n| bytes + n)
+        })
+        .and_then(|bytes| screen.check_metadata_capacity(bytes));
+    if let Err(err) = capacity {
+        for tab in &mut tabs {
+            if let Some(completion) = tab.completion.as_mut() {
+                completion.set_exit_status(1);
+                completion.set_error_message(err.to_string());
+            }
+        }
+        screen.report_layout_error(err.to_string(), client_id, &mut None);
+        return Ok(());
+    }
     for (index, tab) in tabs.into_iter().enumerate() {
         screen.open_new_tab(
             cwd.clone(),
@@ -48,7 +67,7 @@ pub(super) fn open_initial_tabs(
             false,
             yinz_types::internal_ids::TabPosition::new(index) == focused,
             client_id,
-            None,
+            tab.completion,
         )?;
     }
     Ok(())

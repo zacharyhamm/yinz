@@ -33,6 +33,7 @@ pub struct PaneLayoutManifest {
     pub title: Option<String>,
     pub is_focused: bool,
     pub pane_contents: Option<String>,
+    pub metadata: crate::data::PaneMetadataMap,
     pub default_fg: Option<String>,
     pub default_bg: Option<String>,
 }

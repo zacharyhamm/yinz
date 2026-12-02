@@ -40,6 +40,7 @@ the next plain `yinz` start loads without a prompt. Besides
 `ChangeApplicationState`.
 
 ```text
+type JsonValue = null | boolean | number | string | JsonValue[] | Record<string, JsonValue>;
 type Permission =
   | "ReadApplicationState" | "ChangeApplicationState" | "OpenFiles" | "RunCommands"
   | "OpenTerminalsOrPlugins" | "WriteToStdin" | "WebAccess" | "ReadCliPipes"
@@ -207,6 +208,7 @@ interface CommandArgs {
   RenameLayout: {old_layout_name: string; new_layout_name: string}; EditLayout: {layout_name: string; context: StringMap};
   GenerateRandomName: undefined; DumpLayout: string; ParseLayout: string; GetLayoutDir: undefined; GetUserPluginDir: undefined;
   GetFocusedPaneInfo: undefined; SaveSession: undefined; CurrentSessionLastSavedTime: undefined;
+  SetPaneMetadata: [PaneId, string, JsonValue]; RemovePaneMetadata: [PaneId, string];
   GetPaneInfo: PaneId; GetTabInfo: number; GetSessionEnvironmentVariables: undefined; GetPluginAliasConfiguration: string;
   OpenCommandPaneInNewTab: [CommandToRun, StringMap]; OpenPluginPaneInNewTab: {plugin_url: string; configuration: StringMap; context: StringMap};
   OpenEditorPaneInNewTab: [FileToOpen, StringMap]; OpenCommandPaneInPlaceOfPaneId: [PaneId, CommandToRun, boolean, StringMap];
@@ -239,6 +241,7 @@ interface CommandReplies {
   CheckPlugin: PluginCheckReport;
   GetPluginIds: PluginIds; GetCellPixelSize: { width: Integer; height: Integer } | null; GetClientTimezone: string | null; GetPluginIdsForUrl: number[]; GetPluginInfo: PluginInfo | null; Pick: { options: PickOptions; cwd: string } | null; GetPluginIdsForUrlWithConfiguration: number[]; GetYinzVersion: string; GetUserPluginDir: string | null; GetLayoutDir: string | null;
   GetLocalUtcOffset: number | null; GetLocalTime: string; GetSessionEnvironmentVariables: StringMap; GetPluginAliasConfiguration: StringMap;
+  SetPaneMetadata: boolean; RemovePaneMetadata: boolean;
   GetFocusedPaneInfo: {tab_id: number; pane_id: PaneId}; GetPaneInfo: PaneInfo | null; GetTabInfo: TabInfo | null;
   GetPaneCwd: string | null; GetPanePid: number | null; GetPaneRunningCommand: string[] | null; GetPaneGitProbe: PaneGitProbe | null;
   GetPaneScrollback: PaneContents; GetDisconnectTargets: number[]; GetSessionList: SessionListSnapshot; CurrentSessionLastSavedTime: Integer | null;
@@ -346,7 +349,7 @@ interface PaneContents {lines_above_viewport: string[]; lines_below_viewport: st
 
 type PaneTabsId = number;
 
-interface PaneTabDescriptor { label: string; location: string; configuration: StringMap; initial_cwd?: string | null; }
+interface PaneTabDescriptor { metadata?: Record<string, JsonValue>; label: string; location: string; configuration: StringMap; initial_cwd?: string | null; }
 
 type PaneTabLoadState = "Unloaded" | "Loading" | "PermissionPending" | "Ready" | { Failed: string };
 
@@ -376,6 +379,7 @@ interface UpdateMultipane { id: MultipaneId; coordinates?: FloatingPaneCoordinat
 interface ReplaceMultipaneChild { id: MultipaneId; slot: 0 | 1; child: MultipaneChild; }
 
 interface PaneInfo {
+  metadata: Record<string, JsonValue>;
   pane_tabs?: PaneTabsInfo | null;
   multipane?: MultipaneInfo | null;
   id: number; is_plugin: boolean; is_focused: boolean; is_fullscreen: boolean; is_floating: boolean; is_suppressed: boolean; is_stack_list_member: boolean;

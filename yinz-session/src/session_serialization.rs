@@ -169,6 +169,7 @@ fn serialize_tiled_pane(
     let has_children = layout.external_children_index.is_some() || !layout.children.is_empty();
 
     let mut tiled_pane_node = KdlNode::new("pane");
+    serialize_pane_metadata(&layout.metadata, &mut tiled_pane_node);
     serialize_pane_title_and_attributes(
         &command,
         &edit,
@@ -230,6 +231,15 @@ fn serialize_tiled_pane(
 }
 
 /// Preserve the Bubblewrap environment when dumping a command pane.
+fn serialize_pane_metadata(metadata: &yinz_types::data::PaneMetadataMap, node: &mut KdlNode) {
+    if !metadata.is_empty() {
+        node.entries_mut().push(KdlEntry::new_prop(
+            "metadata",
+            serde_json::json!(metadata).to_string(),
+        ));
+    }
+}
+
 fn serialize_target_attributes(layout_run: &Option<Run>, kdl_node: &mut KdlNode) {
     let Some(Run::Command(run_command)) = layout_run else {
         return;
@@ -687,6 +697,7 @@ fn serialize_floating_pane(
     pane_contents: &mut BTreeMap<String, String>,
 ) -> KdlNode {
     let mut floating_pane_node = KdlNode::new("pane");
+    serialize_pane_metadata(&layout.metadata, &mut floating_pane_node);
     let mut floating_pane_node_children = KdlDocument::new();
     let (command, args) = extract_command_and_args(&layout.run);
     let (plugin, plugin_config) = extract_plugin_and_config(&layout.run);
@@ -811,6 +822,7 @@ fn tiled_pane_layout_from_manifest(
         })
         .unwrap_or((None, None, false, None, None, None, None, None));
     TiledPaneLayout {
+        metadata: manifest.map(|m| m.metadata.clone()).unwrap_or_default(),
         pane_tabs: manifest.and_then(|m| m.pane_tabs.clone()),
         split_size,
         run,
@@ -1219,6 +1231,7 @@ pub(crate) fn get_floating_panes_layout_from_panegeoms(
                 }
             }
             FloatingPaneLayout {
+                metadata: m.metadata.clone(),
                 pane_tabs: m.pane_tabs.clone(),
                 name: m.title.clone(),
                 height: Some(m.geom.rows.into()),
@@ -1503,6 +1516,7 @@ fn serialize_pane_tabs(tabs: &yinz_types::pane_tabs::PaneTabsLayout, node: &mut 
         .retain(|node| node.name().value() != "plugin");
     for tab in &tabs.tabs {
         let mut child = KdlNode::new("pane");
+        serialize_pane_metadata(&tab.metadata, &mut child);
         child
             .entries_mut()
             .push(KdlEntry::new_prop("name", tab.label.clone()));

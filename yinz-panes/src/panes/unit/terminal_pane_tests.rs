@@ -845,6 +845,22 @@ fn migration_keeps_destination_geometry_and_reflows_into_it() {
 }
 
 #[test]
+fn pane_metadata_survives_migration_and_starts_empty_on_reuse() {
+    let mut source = make_terminal_pane_for_bell();
+    source
+        .metadata_mut()
+        .insert("yinz.issue".into(), serde_json::json!({"id": 17}));
+    let mut target = make_terminal_pane_for_bell();
+    target
+        .restore_migration_state(source.migration_state().unwrap())
+        .unwrap();
+    assert_eq!(target.metadata(), source.metadata());
+    let fresh = make_terminal_pane_for_bell();
+    assert_eq!(fresh.pid(), source.pid());
+    assert!(fresh.metadata().is_empty());
+}
+
+#[test]
 fn migration_rejects_invalid_parser_indices_before_mutating_the_grid() {
     let mut source = make_terminal_pane_for_bell();
     source.handle_pty_bytes(b"source\x1b[31".to_vec());

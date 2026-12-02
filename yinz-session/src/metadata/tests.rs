@@ -82,6 +82,7 @@ fn serialize_and_deserialize_session_info_with_data() {
             plugin_url: None,
             is_selectable: true,
             index_in_pane_group: Default::default(), // we don't serialize this
+            metadata: Default::default(),
             default_fg: None,
             default_bg: None,
             cwd: Some("/work/agent".to_owned()),
@@ -120,6 +121,7 @@ fn serialize_and_deserialize_session_info_with_data() {
             plugin_url: Some("i_am_a_fake_plugin".to_owned()),
             is_selectable: true,
             index_in_pane_group: Default::default(), // we don't serialize this
+            metadata: Default::default(),
             default_fg: None,
             default_bg: None,
             cwd: None,
@@ -312,6 +314,19 @@ fn manifest_coordinates_preserve_kdl_and_reject_out_of_range_values() {
         };
         assert!(pane_info::encode_to_kdl(&pane).is_err());
     }
+}
+
+#[test]
+fn pane_metadata_round_trips_through_peer_session_info() {
+    let pane = PaneInfo {
+        metadata: [("yinz.issue".into(), serde_json::json!({"id": 42}))].into(),
+        ..Default::default()
+    };
+    let kdl = pane_info::encode_to_kdl(&pane).unwrap();
+    assert_eq!(
+        pane_info::decode_from_kdl(&kdl).unwrap().1.metadata,
+        pane.metadata
+    );
 }
 
 #[test]

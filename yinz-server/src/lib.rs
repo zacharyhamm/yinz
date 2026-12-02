@@ -1657,6 +1657,7 @@ pub fn start_server_impl(
                             warp_companions: true,
                             warp_held_terminals: true,
                             warp_agent_tracking: true,
+                            warp_pane_metadata: true,
                             warp_terminal_state: yinz_types::data::WARP_TERMINAL_STATE_VERSION,
                             signal_quit: true,
                             update_protocol: yinz_types::session_update::PROTOCOL_VERSION,
@@ -1855,6 +1856,7 @@ pub fn start_server_impl(
                                 .tabs()
                                 .into_iter()
                                 .map(|(name, tiled, floating)| InitialTab {
+                                    completion: None,
                                     name,
                                     tiled: Some(tiled.clone()),
                                     floating: floating.clone(),
@@ -1871,6 +1873,7 @@ pub fn start_server_impl(
                                 floating.push(setup_wizard_floating_pane());
                             }
                             vec![InitialTab {
+                                completion: None,
                                 name: None,
                                 tiled: None,
                                 floating,
@@ -2587,6 +2590,7 @@ pub fn start_server_impl(
                             warp_companions: true,
                             warp_held_terminals: true,
                             warp_agent_tracking: true,
+                            warp_pane_metadata: true,
                             warp_terminal_state: yinz_types::data::WARP_TERMINAL_STATE_VERSION,
                             signal_quit: true,
                             update_protocol: yinz_types::session_update::PROTOCOL_VERSION,

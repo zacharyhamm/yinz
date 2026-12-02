@@ -443,3 +443,40 @@ fn layout_tab_commands_preserve_kdl_cwds_without_a_tab_override() {
         }
     }
 }
+
+#[test]
+fn plugin_import_returns_tab_ids_in_layout_order() {
+    let kdl =
+        "layout {\n tab name=\"first\" { pane; }\n tab name=\"second\" focus=true { pane; }\n}";
+    for use_layout_info in [false, true] {
+        let mut env = crate::test_env::test_env();
+        let (tx, rx) = channels::unbounded();
+        env.senders.to_screen = Some(SenderWithContext::new(tx));
+        let host = thread::spawn(move || {
+            let (op, _) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            let ScreenInstruction::OpenInitialTabs { tabs, focused, .. } = op else {
+                panic!("expected one multi-tab import");
+            };
+            assert_eq!(focused.get(), 1);
+            assert_eq!(tabs.len(), 2);
+            // Completion order can differ from layout order.
+            for (mut tab, id) in tabs.into_iter().zip([27, 12]).rev() {
+                assert!(tab.floating.is_empty());
+                tab.completion
+                    .as_mut()
+                    .unwrap()
+                    .set_affected_tab_id(TabId::new(id));
+            }
+        });
+        let response = if use_layout_info {
+            new_tabs_with_layout_info(&mut env, LayoutInfo::Stringified(kdl.into()))
+        } else {
+            new_tabs_with_layout(&mut env, kdl)
+        };
+        host.join().unwrap();
+        assert_eq!(
+            response.unwrap(),
+            crate::response::DecodedResponse::Json(serde_json::json!([27, 12]))
+        );
+    }
+}

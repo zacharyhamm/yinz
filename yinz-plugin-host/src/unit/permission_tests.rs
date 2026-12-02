@@ -1405,6 +1405,7 @@ fn pane_tabs_mount_requires_application_state_and_plugin_launch_permissions() {
         layout: PaneTabsLayout {
             active: 0,
             tabs: vec![PaneTabDescriptor {
+                metadata: Default::default(),
                 label: "Files".into(),
                 location: "yinz:strider".into(),
                 initial_cwd: None,
@@ -2714,4 +2715,77 @@ fn prerelease_update_is_permission_gated_and_routes_the_acting_client() {
     run_plugin_command(&mut env, command).unwrap();
     assert!(matches!(server.try_recv().unwrap().0,
         ServerInstruction::StartPrereleaseSessionUpdate(client) if client == env.client_id));
+}
+
+#[test]
+fn pane_metadata_in_focus_replies_requires_read_application_state() {
+    use yinz_bus::screen::ScreenInstruction;
+    use yinz_runtime::channels::{unbounded, SenderWithContext};
+    use yinz_types::pane_tabs::*;
+    let mut env = crate::test_env::test_env();
+    let (tx, screen) = unbounded();
+    env.senders.to_screen = Some(SenderWithContext::new(tx));
+    let id = PaneTabsId(7);
+    let command = PaneTabsCommand::Focus { id, bar: true };
+    let worker = std::thread::spawn(move || {
+        let info = PaneTabsInfo {
+            id,
+            active: 0,
+            pane_id: PaneId::Plugin(PluginId::new(1)),
+            bar_focused: vec![],
+            overlay_group: false,
+            tabs: [Some(PluginId::new(1)), None]
+                .map(|plugin_id| PaneTabInfo {
+                    plugin_id,
+                    terminal_id: None,
+                    state: PaneTabLoadState::default(),
+                    descriptor: PaneTabDescriptor {
+                        label: "Files".into(),
+                        location: "yinz:strider".into(),
+                        metadata: [("issue".into(), 42.into())].into(),
+                        configuration: Default::default(),
+                        initial_cwd: None,
+                    },
+                })
+                .to_vec(),
+        };
+        for _ in 0..2 {
+            let (
+                ScreenInstruction::PaneTabs {
+                    command:
+                        PaneTabsCommand::Focus {
+                            id: focused,
+                            bar: true,
+                        },
+                    response,
+                    ..
+                },
+                _,
+            ) = screen
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected focus request")
+            };
+            assert_eq!(focused, id);
+            response.send(Ok(Some(info.clone()))).unwrap();
+        }
+    });
+    for read in [false, true] {
+        let mut grants = HashSet::from([PermissionType::ChangeApplicationState]);
+        if read {
+            grants.insert(PermissionType::ReadApplicationState);
+        }
+        *env.permissions.lock().unwrap() = Some(grants);
+        let reply = run_plugin_command(&mut env, PluginCommand::PaneTabs(command.clone()))
+            .unwrap()
+            .expect_json();
+        for slot in reply["tabs"].as_array().unwrap() {
+            assert_eq!(
+                slot["descriptor"].get("metadata").cloned(),
+                read.then(|| serde_json::json!({"issue": 42}))
+            );
+        }
+    }
+    worker.join().unwrap();
 }

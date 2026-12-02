@@ -1695,6 +1695,8 @@ pub struct WarpPaneAction {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AdoptPaneAction {
+    #[prost(string, optional, tag="17")]
+    pub metadata_json: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="16")]
     pub terminal_state: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="15")]
@@ -1750,6 +1752,8 @@ pub struct WarpedAgentInput {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WarpedPane {
+    #[prost(string, optional, tag="16")]
+    pub metadata_json: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="15")]
     pub terminal_state: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="14")]
@@ -2118,6 +2122,8 @@ pub struct TabGroup {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TiledPaneLayout {
+    #[prost(string, optional, tag="20")]
+    pub metadata_json: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(message, optional, tag="18")]
     pub tab_group: ::core::option::Option<TabGroup>,
     #[prost(bool, tag="19")]
@@ -2161,6 +2167,8 @@ pub struct TiledPaneLayout {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FloatingPaneLayout {
+    #[prost(string, optional, tag="16")]
+    pub metadata_json: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="15")]
     pub pane_tabs_json: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="1")]
@@ -4296,6 +4304,8 @@ pub struct ConnectedMsg {
     pub warp_held_terminals: bool,
     #[prost(bool, tag="4")]
     pub warp_agent_tracking: bool,
+    #[prost(bool, tag="11")]
+    pub warp_pane_metadata: bool,
     #[prost(uint32, tag="6")]
     pub warp_terminal_state: u32,
     #[prost(bool, tag="3")]

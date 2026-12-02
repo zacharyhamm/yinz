@@ -715,6 +715,13 @@ impl Tab {
         let mut pane = self.build_pane(id, initial_title, layout.run, None)?;
         pane.update_name("\0");
         pane.update_name(&layout.name.unwrap_or_default());
+        if let Some(plugin) = pane.plugin_control_mut() {
+            plugin
+                .restore_layout_metadata(&layout.metadata, layout.pane_tabs)
+                .context("restore warp companion plugin metadata")?;
+        } else {
+            *pane.metadata_mut() = layout.metadata;
+        }
         pane.set_borderless(layout.borderless.unwrap_or(false));
         if let Some(term) = pane.terminal_mut() {
             term.set_pane_default_colors(layout.default_fg, layout.default_bg);
@@ -738,10 +745,15 @@ impl Tab {
     /// Keep them reachable, with one visible pane if this tab would otherwise be empty.
     pub fn retain_adopted_layout_terminals(
         &mut self,
-        terminals: Vec<(TerminalId, RunCommand, HoldForCommand)>,
+        terminals: Vec<(
+            TerminalId,
+            RunCommand,
+            HoldForCommand,
+            yinz_types::data::PaneMetadataMap,
+        )>,
         client_id: ClientId,
     ) -> Result<()> {
-        for (terminal_id, command, held_command) in terminals {
+        for (terminal_id, command, held_command, metadata) in terminals {
             let pane_id = PaneId::Terminal(terminal_id);
             if self.get_pane_with_id(pane_id).is_some() {
                 continue;
@@ -749,6 +761,7 @@ impl Tab {
             let mut pane = self
                 .build_pane(pane_id, None, Some(Run::Command(command)), None)
                 .context("failed to retain an adopted terminal after layout rejection")?;
+            *pane.metadata_mut() = metadata;
             if let Some(command) = held_command
                 && let Some(term) = pane.terminal_mut()
             {

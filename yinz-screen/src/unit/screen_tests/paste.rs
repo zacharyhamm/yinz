@@ -166,6 +166,7 @@ fn client_paste_preserves_plugin_client_context_and_pane_tab_focus() {
             PaneTabsLayout {
                 active: 0,
                 tabs: vec![PaneTabDescriptor {
+                    metadata: Default::default(),
                     label: "Plugin".into(),
                     location: "yinz:strider".into(),
                     initial_cwd: None,

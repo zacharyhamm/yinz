@@ -18,6 +18,7 @@ fn pane_tab_cwd_must_be_utf8_in_pane_and_session_replies() {
             overlay_group: true,
             tabs: vec![PaneTabInfo {
                 descriptor: PaneTabDescriptor {
+                    metadata: Default::default(),
                     label: "Files".into(),
                     location: "yinz:strider".into(),
                     configuration: Default::default(),

@@ -84,7 +84,14 @@ fn rejected_landing_retains_adopted_terminals_and_their_buffered_output() {
         tab.retain_adopted_layout_terminals(
             [TerminalId::new(2), TerminalId::new(3)]
                 .into_iter()
-                .map(|id| (id, command.clone(), held.then(|| command.clone())))
+                .map(|id| {
+                    (
+                        id,
+                        command.clone(),
+                        held.then(|| command.clone()),
+                        [("id".into(), id.get().into())].into(),
+                    )
+                })
                 .collect(),
             client,
         )
@@ -101,6 +108,7 @@ fn rejected_landing_retains_adopted_terminals_and_their_buffered_output() {
             .contains_key(&PaneId::Terminal(TerminalId::new(3))));
         for id in [TerminalId::new(2), TerminalId::new(3)] {
             let pane = tab.get_pane_with_id(PaneId::Terminal(id)).unwrap();
+            assert_eq!(pane.metadata()["id"].as_u64(), Some(u64::from(id.get())));
             assert_eq!(pane.invoked_with(), &Some(Run::Command(command.clone())));
             assert_eq!(pane.terminal().unwrap().is_held(), held);
         }

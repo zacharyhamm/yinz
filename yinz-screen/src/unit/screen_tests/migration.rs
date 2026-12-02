@@ -675,11 +675,10 @@ fn rollback_adoption_completion_releases_the_hold_during_update_preparation() {
     let (event, _) = events
         .recv_timeout(yinz_test_support::default_timeout())
         .unwrap();
-    assert!(matches!(
-        screen.defer_for_migration(event),
-        Some(ScreenInstruction::PaneWarpFinished)
-    ));
-    screen.warp.finish_pane_warp();
+    let Some(ScreenInstruction::PaneWarpFinished(id)) = screen.defer_for_migration(event) else {
+        panic!("expected warp completion");
+    };
+    screen.warp.finish_pane_warp(id);
     assert_eq!(screen.warp.in_flight_pane_warps, 0);
     let (tx, pty) = channels::unbounded();
     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(tx));
@@ -786,7 +785,7 @@ fn migration_preparation_drains_completions_and_defers_new_structure() {
         ))
         .is_some());
     assert!(screen
-        .defer_for_migration(ScreenInstruction::PaneWarpFinished)
+        .defer_for_migration(ScreenInstruction::PaneWarpFinished(0))
         .is_some());
     assert!(screen
         .defer_for_migration(ScreenInstruction::ConfirmTerminalPlacement(

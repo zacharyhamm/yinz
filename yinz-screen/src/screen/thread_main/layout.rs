@@ -209,7 +209,7 @@ pub(super) fn override_layout_complete(
     screen: &mut Screen,
     tab_results: Vec<TabOverrideResult>,
     failed_tabs: Vec<TabId>,
-    tabs_to_close: Vec<TabId>,
+    tab_cleanup: yinz_bus::screen::OverrideTabCleanup,
     retain_existing_terminal_panes: bool,
     retain_existing_plugin_panes: bool,
     client_id: ClientId,
@@ -218,7 +218,7 @@ pub(super) fn override_layout_complete(
     if let Err(error) = screen.complete_override_layout(
         tab_results,
         failed_tabs,
-        tabs_to_close,
+        tab_cleanup,
         retain_existing_terminal_panes,
         retain_existing_plugin_panes,
         client_id,

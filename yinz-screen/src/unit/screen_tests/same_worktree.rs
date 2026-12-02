@@ -533,7 +533,7 @@ fn same_worktree_departures_are_published_while_warped_tab_close_is_deferred() {
         .collect();
     let payload = scene
         .screen
-        .take_released_tab_for_warp(tab, released, prepared)
+        .take_released_tab_for_warp(None, tab, released, prepared)
         .unwrap();
     assert_eq!(payload.tiled_panes.len(), 2);
     assert!(scene.screen.core.deferred_tab_closes.contains(&TAB));
@@ -651,6 +651,7 @@ impl Scene {
             active: 0,
             tabs: ["Agent", "Plugin"]
                 .map(|label| PaneTabDescriptor {
+                    metadata: Default::default(),
                     label: label.into(),
                     location: location.into(),
                     initial_cwd: None,

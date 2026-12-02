@@ -221,6 +221,7 @@ fn the_capability_probe_reads_its_answer_after_an_older_servers_pushes() {
             warp_companions: true,
             warp_held_terminals: false,
             warp_agent_tracking: false,
+            warp_pane_metadata: false,
             warp_terminal_state: 0,
             signal_quit: false,
             update_protocol: 0,
@@ -233,7 +234,7 @@ fn the_capability_probe_reads_its_answer_after_an_older_servers_pushes() {
             .join()
             .unwrap()
             .expect("the probe should receive its answer"),
-        (true, false, false, 0)
+        (true, false, false, false, 0)
     );
 }
 
@@ -394,6 +395,7 @@ fn adopting_times_out_rather_than_waiting_on_a_pty_thread_that_never_answers() {
         crate::ClientId::new(1),
         Box::new(WarpedPane {
             terminal_state: None,
+            metadata: Default::default(),
             terminal_state_warning: None,
             recovery_output: vec![],
             agent_tracking: None,
@@ -449,6 +451,7 @@ fn a_pty_side_refusal_to_adopt_comes_back_verbatim() {
         crate::ClientId::new(1),
         Box::new(WarpedPane {
             terminal_state: None,
+            metadata: Default::default(),
             terminal_state_warning: None,
             recovery_output: vec![],
             agent_tracking: None,
@@ -597,7 +600,7 @@ fn adopting_a_tab_times_out_rather_than_waiting_on_a_pty_thread_that_never_answe
         &harness.senders,
         crate::ClientId::new(1),
         Box::default(),
-        false,
+        None,
         TEST_TIMEOUT,
     );
 
@@ -606,13 +609,7 @@ fn adopting_a_tab_times_out_rather_than_waiting_on_a_pty_thread_that_never_answe
     // the request never being made.
     assert!(matches!(
         harness.pty.try_recv(),
-        Ok((
-            PtyInstruction::AdoptTab {
-                is_rollback: false,
-                ..
-            },
-            _
-        ))
+        Ok((PtyInstruction::AdoptTab { hold: None, .. }, _))
     ));
 }
 
@@ -628,10 +625,10 @@ fn a_pty_side_refusal_to_adopt_a_tab_comes_back_verbatim() {
             match instruction {
                 PtyInstruction::AdoptTab {
                     response_channel,
-                    is_rollback: received,
+                    hold,
                     ..
                 } => {
-                    assert_eq!(received, is_rollback);
+                    assert_eq!(hold.is_some(), is_rollback);
                     let _ = response_channel.send(Err(anyhow!(
                         "recover them with `yinz pty-host adopt abc123`"
                     )));
@@ -644,7 +641,7 @@ fn a_pty_side_refusal_to_adopt_a_tab_comes_back_verbatim() {
             &senders,
             crate::ClientId::new(1),
             Box::default(),
-            is_rollback,
+            is_rollback.then(|| PaneWarpHold::new(senders.clone())),
             Duration::from_secs(5),
         );
         responder.join().expect("the responder should not panic");
@@ -667,6 +664,7 @@ fn a_pty_side_refusal_to_adopt_a_tab_comes_back_verbatim() {
 fn remote_pane(host: &str, pane_token: &str) -> WarpedPane {
     WarpedPane {
         terminal_state: None,
+        metadata: Default::default(),
         terminal_state_warning: None,
         recovery_output: vec![],
         agent_tracking: None,
@@ -776,6 +774,7 @@ fn refuse_handoff(listener: interprocess::local_socket::Listener) {
             warp_companions: true,
             warp_held_terminals: true,
             warp_agent_tracking: true,
+            warp_pane_metadata: true,
             warp_terminal_state: 2,
             signal_quit: false,
             update_protocol: 0,
@@ -887,7 +886,7 @@ fn a_rollback_keeps_the_warp_hold_until_the_adoption_is_done_with_it() {
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .0,
-        ScreenInstruction::PaneWarpFinished
+        ScreenInstruction::PaneWarpFinished(_)
     ));
     destination.join().unwrap();
 }
@@ -1075,6 +1074,7 @@ fn warp_ipc_failure_returns_exact_snapshot_and_consumed_bytes_to_source() {
                 warp_companions: true,
                 warp_held_terminals: true,
                 warp_agent_tracking: true,
+                warp_pane_metadata: true,
                 warp_terminal_state: 2,
                 signal_quit: false,
                 update_protocol: 0,

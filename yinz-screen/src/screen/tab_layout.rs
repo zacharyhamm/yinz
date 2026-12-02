@@ -23,60 +23,57 @@ impl Screen {
         &mut self,
         tab_results: Vec<TabOverrideResult>,
         failed_tabs: Vec<TabId>,
-        tabs_to_close: Vec<TabId>,
+        mut cleanup: yinz_bus::screen::OverrideTabCleanup,
         retain_existing_terminal_panes: bool,
         retain_existing_plugin_panes: bool,
         client_id: ClientId,
         pending: &mut PendingEvents,
     ) -> Result<()> {
-        let mut result = if failed_tabs.is_empty() {
-            Ok(())
-        } else {
-            Err(anyhow!("Failed to spawn layout for tabs {failed_tabs:?}"))
-        };
-        for tab_result in &tab_results {
-            if result.is_err() {
-                break;
-            }
-            if !self.core.tabs.contains_key(&tab_result.tab_index) {
-                result = self.new_tab(
-                    tab_result.tab_index,
-                    (
-                        tab_result.swap_tiled_layouts.clone().unwrap_or_default(),
-                        tab_result.swap_floating_layouts.clone().unwrap_or_default(),
-                    ),
-                    tab_result.tab_name.clone(),
-                    None,
-                );
-            }
-            if result.is_ok() {
-                result = self
+        let mut result = (|| {
+            let mut projected = HashMap::new();
+            anyhow::ensure!(
+                failed_tabs.is_empty(),
+                "Failed to spawn layout for tabs {failed_tabs:?}"
+            );
+            for tab_result in &tab_results {
+                let id = tab_result.tab_index;
+                if !self.core.tabs.contains_key(&id) {
+                    self.new_tab(
+                        id,
+                        (
+                            tab_result.swap_tiled_layouts.clone().unwrap_or_default(),
+                            tab_result.swap_floating_layouts.clone().unwrap_or_default(),
+                        ),
+                        tab_result.tab_name.clone(),
+                        None,
+                    )?;
+                    cleanup.reserved.push(id);
+                }
+                let bytes = self
                     .core
                     .tabs
-                    .get_mut(&tab_result.tab_index)
-                    .context("override tab is missing")
-                    .and_then(|tab| {
-                        tab.validate_override_layout(
-                            &tab_result.tiled_layout,
-                            &tab_result.floating_layouts,
-                            &tab_result.new_terminal_pids,
-                            &tab_result.new_floating_pane_pids,
-                            &tab_result.plugin_ids,
-                            retain_existing_terminal_panes,
-                            retain_existing_plugin_panes,
-                            client_id,
-                        )
-                    })
-                    .with_context(|| {
-                        format!("Failed to override layout for tab {}", tab_result.tab_index)
-                    });
+                    .get_mut(&id)
+                    .context("override tab is missing")?
+                    .validate_override_layout(
+                        &tab_result.tiled_layout,
+                        &tab_result.floating_layouts,
+                        &tab_result.new_terminal_pids,
+                        &tab_result.new_floating_pane_pids,
+                        &tab_result.plugin_ids,
+                        retain_existing_terminal_panes,
+                        retain_existing_plugin_panes,
+                        client_id,
+                    )
+                    .with_context(|| format!("Failed to override layout for tab {id}"))?;
+                projected.insert(id, bytes);
             }
-        }
-        let reserved_tabs: Vec<_> = tab_results
-            .iter()
-            .map(|tab| tab.tab_index)
-            .chain(failed_tabs)
-            .collect();
+            self.check_resulting_metadata_capacity(
+                projected.values().sum(),
+                self.core.tabs.values().filter(|tab| {
+                    !projected.contains_key(&tab.id) && !cleanup.surplus.contains(&tab.id)
+                }),
+            )
+        })();
         let group_layouts: Vec<_> = tab_results
             .iter()
             .filter(|tab| tab.tiled_layout.tab_group.is_some())
@@ -151,13 +148,13 @@ impl Screen {
             if removed_plugin_panes {
                 self.retain_only_existing_panes_in_pane_groups();
             }
-            for tab_id in tabs_to_close {
+            for tab_id in cleanup.surplus {
                 if self.core.tabs.contains_key(&tab_id) {
                     self.close_tab_by_id(tab_id)?;
                 }
             }
         } else {
-            for tab_id in reserved_tabs {
+            for tab_id in cleanup.reserved {
                 self.recover_pending_tab(tab_id, None)?;
             }
         }
@@ -192,6 +189,7 @@ impl Screen {
             .get_mut(&tab_id)
             .filter(|tab| tab.is_pending())
         {
+            tab.pending_metadata_bytes = 0;
             tab.fail_pending_agent_placements(
                 "destination layout failed; inspect the retained pane and tab before retrying",
             );
@@ -274,7 +272,7 @@ impl Screen {
     /// replay what was waiting for the new panes, the client and the tab.
     pub(super) fn land_layout(
         &mut self,
-        layout: TiledPaneLayout,
+        mut layout: TiledPaneLayout,
         floating_panes_layout: Vec<FloatingPaneLayout>,
         new_pane_pids: Vec<(TerminalId, HoldForCommand)>,
         new_floating_pane_pids: Vec<(TerminalId, HoldForCommand)>,
@@ -344,13 +342,45 @@ impl Screen {
             .iter()
             .map(|(id, command, _)| (*id, command))
             .collect();
+        // Geometry can still reject the layout after adoption. Retain each terminal's
+        // admitted annotations along with its command when rebuilding it in the fallback tab.
+        let mut retained_metadata = HashMap::new();
+        if !adopted_commands.is_empty()
+            && self
+                .core
+                .tabs
+                .get(&tab_id)
+                .is_some_and(|tab| tab.pending_metadata_bytes > 0)
+        {
+            let tiled = layout
+                .warp_slots_mut()
+                .into_iter()
+                .filter(|slot| !matches!(slot.run, Some(yinz_types::input::layout::Run::Plugin(_))))
+                .map(|slot| &slot.metadata)
+                .zip(&new_pane_pids);
+            let floating = floating_panes_layout
+                .iter()
+                .filter(|slot| !matches!(slot.run, Some(yinz_types::input::layout::Run::Plugin(_))))
+                .map(|slot| &slot.metadata)
+                .zip(&new_floating_pane_pids);
+            for (metadata, (id, _)) in tiled.chain(floating) {
+                if !metadata.is_empty() && adopted_commands.contains_key(id) {
+                    retained_metadata.insert(*id, metadata.clone());
+                }
+            }
+        }
         let retained_terminals: Vec<_> = new_pane_pids
             .iter()
             .chain(&new_floating_pane_pids)
             .filter_map(|(id, held_command)| {
-                adopted_commands
-                    .get(id)
-                    .map(|&command| (*id, command.clone(), held_command.clone()))
+                adopted_commands.get(id).map(|&command| {
+                    (
+                        *id,
+                        command.clone(),
+                        held_command.clone(),
+                        retained_metadata.remove(id).unwrap_or_default(),
+                    )
+                })
             })
             .collect();
         let spawned_panes: Vec<_> = new_terminal_pane_ids

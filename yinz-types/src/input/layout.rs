@@ -789,8 +789,54 @@ pub struct FloatingPaneLayout {
     pub already_running: bool,
     pub pane_initial_contents: Option<String>,
     pub logical_position: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub metadata: crate::data::PaneMetadataMap,
     pub default_fg: Option<String>,
     pub default_bg: Option<String>,
+}
+
+/// Bytes stored by a layout slot after the active descriptor is merged into its pane.
+pub fn layout_slot_metadata_bytes(
+    map: &crate::data::PaneMetadataMap,
+    tabs: Option<&crate::pane_tabs::PaneTabsLayout>,
+) -> Result<usize, &'static str> {
+    use crate::data::pane_metadata_bytes;
+    let mut active_bytes = pane_metadata_bytes(map)?;
+    let mut dormant_bytes = 0;
+    if let Some(tabs) = tabs {
+        for (index, descriptor) in tabs.tabs.iter().enumerate() {
+            let bytes = pane_metadata_bytes(&descriptor.metadata)?;
+            if index != tabs.active {
+                dormant_bytes += bytes;
+            } else if map.is_empty() {
+                active_bytes = bytes;
+            } else if bytes > 0 {
+                let mut merged = map.clone();
+                merged.extend(descriptor.metadata.clone());
+                active_bytes = pane_metadata_bytes(&merged)?;
+            }
+        }
+    }
+    Ok(active_bytes + dormant_bytes)
+}
+
+/// Validate every annotation in a tab import, including deferred pane-tab slots.
+pub fn layout_metadata_bytes(
+    tiled: &TiledPaneLayout,
+    floating: &[FloatingPaneLayout],
+) -> Result<usize, &'static str> {
+    fn tree(node: &TiledPaneLayout) -> Result<usize, &'static str> {
+        let mut bytes = layout_slot_metadata_bytes(&node.metadata, node.pane_tabs.as_ref())?;
+        for child in &node.children {
+            bytes += tree(child)?;
+        }
+        Ok(bytes)
+    }
+    let mut bytes = tree(tiled)?;
+    for pane in floating {
+        bytes += layout_slot_metadata_bytes(&pane.metadata, pane.pane_tabs.as_ref())?;
+    }
+    Ok(bytes)
 }
 
 impl FloatingPaneLayout {
@@ -820,6 +866,7 @@ impl FloatingPaneLayout {
             already_running: false,
             pane_initial_contents: None,
             logical_position: None,
+            metadata: Default::default(),
             default_fg: None,
             default_bg: None,
         }
@@ -855,6 +902,7 @@ impl From<&TiledPaneLayout> for FloatingPaneLayout {
     fn from(pane_layout: &TiledPaneLayout) -> Self {
         FloatingPaneLayout {
             pane_tabs: pane_layout.pane_tabs.clone(),
+            metadata: pane_layout.metadata.clone(),
             name: pane_layout.name.clone(),
             run: pane_layout.run.clone(),
             focus: pane_layout.focus,
@@ -890,11 +938,30 @@ pub struct TiledPaneLayout {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub group_focused: bool,
     pub pane_initial_contents: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub metadata: crate::data::PaneMetadataMap,
     pub default_fg: Option<String>,
     pub default_bg: Option<String>,
 }
 
 impl TiledPaneLayout {
+    /// Leaf slots in the same first-child-first order as extract_run_instructions.
+    /// Warp layouts contain no ignored runs.
+    pub fn warp_slots_mut(&mut self) -> Vec<&mut Self> {
+        if self.children.is_empty() {
+            return vec![self];
+        }
+        let mut first = Vec::new();
+        let mut rest = Vec::new();
+        for child in &mut self.children {
+            let mut slots = child.warp_slots_mut().into_iter();
+            first.extend(slots.next());
+            rest.extend(slots);
+        }
+        first.extend(rest);
+        first
+    }
+
     pub fn insert_children_layout(&mut self, children_layout: &mut TiledPaneLayout) -> bool {
         // returns true if successfully inserted and false otherwise
         match self.external_children_index {

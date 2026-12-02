@@ -7657,6 +7657,7 @@ fn pane_tabs_lazy_children_receive_only_owning_tab_input_and_one_mode_update() {
         active: 0,
         tabs: ["First", "Child"]
             .map(|label| PaneTabDescriptor {
+                metadata: Default::default(),
                 label: label.into(),
                 location: "yinz:strider".into(),
                 initial_cwd: None,
@@ -8576,6 +8577,7 @@ fn configured_overlay_coalesced_completions_load_each_requested_slot() {
         .core
         .overlay_tab_plugins
         .push(yinz_types::pane_tabs::PaneTabDescriptor {
+            metadata: Default::default(),
             label: "Third".into(),
             location: "yinz:about".into(),
             configuration: Default::default(),
@@ -8828,6 +8830,7 @@ fn configured_overlay_coalesced_loads_keep_originating_clients() {
                 .core
                 .overlay_tab_plugins
                 .push(yinz_types::pane_tabs::PaneTabDescriptor {
+                    metadata: Default::default(),
                     label: "Third".into(),
                     location: "yinz:about".into(),
                     configuration: Default::default(),

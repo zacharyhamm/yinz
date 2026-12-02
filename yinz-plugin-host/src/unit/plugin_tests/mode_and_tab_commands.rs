@@ -203,15 +203,13 @@ pub fn new_tabs_with_layout_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
-        received_screen_instructions,
-        ScreenInstruction::NewTab,
+    let screen_thread = permissions_and_log_until_disconnect(
+        &received_screen_instructions,
         screen_receiver,
-        2,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        plugin_thread_sender.clone(),
+        client_id,
+        PermissionStatus::Granted,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -233,40 +231,42 @@ pub fn new_tabs_with_layout_plugin_command() {
         None,
         None,
     ));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    wait_for_permissions(&received_screen_instructions);
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('b'))), // this triggers a new_tabs_with_layout command in the fixture
                                                               // plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
+    let index =
+        received_screen_instructions.wait_until("multi-tab import", default_timeout(), |events| {
+            events
+                .iter()
+                .position(|event| matches!(event, ScreenInstruction::OpenInitialTabs { .. }))
+        });
+    let batch = received_screen_instructions.lock().remove(index);
+    let ScreenInstruction::OpenInitialTabs {
+        mut tabs,
+        focused,
+        client_id: requester,
+        ..
+    } = batch
+    else {
+        panic!("expected the plugin's multi-tab import");
+    };
+    assert_eq!(focused.get(), 0);
+    assert_eq!(requester, client_id);
+    assert_eq!(tabs.len(), 2);
+    for (index, tab) in tabs.iter_mut().enumerate() {
+        tab.completion
+            .take()
+            .unwrap()
+            .set_affected_tab_id(TabId::new(index + 3));
+    }
+    assert_snapshot!(format!("{:#?}", tabs[0]));
+    assert_snapshot!(format!("{:#?}", tabs[1]));
     teardown();
-    let first_new_tab_event = received_screen_instructions
-        .lock()
-        .iter()
-        .find_map(|i| {
-            if let ScreenInstruction::NewTab(..) = i {
-                Some(i.clone())
-            } else {
-                None
-            }
-        })
-        .clone();
-    let second_new_tab_event = received_screen_instructions
-        .lock()
-        .iter()
-        .rev()
-        .find_map(|i| {
-            if let ScreenInstruction::NewTab(..) = i {
-                Some(i.clone())
-            } else {
-                None
-            }
-        })
-        .clone();
-    assert_snapshot!(format!("{:#?}", first_new_tab_event));
-    assert_snapshot!(format!("{:#?}", second_new_tab_event));
+    screen_thread.join().unwrap();
 }
 
 #[test]

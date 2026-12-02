@@ -697,3 +697,109 @@ pub fn closing_tab_updates_input_modes_of_destination_tab_plugins() {
         mode_updates_received
     );
 }
+
+#[test]
+fn restored_pane_metadata_is_published_before_pane_tabs_mount() {
+    use yinz_types::pane_tabs::{PaneTabDescriptor, PaneTabsLayout};
+    for floating in [false, true] {
+        let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, true, true);
+        let (tx, updates) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+        let client = ClientId::new(1);
+        new_tab(&mut screen, 1, TabId::new(0));
+        screen
+            .core
+            .background_plugin_subscriptions
+            .insert((PLUGIN_2, client), HashSet::from([EventType::PaneUpdate]));
+        let tab = TabId::new(1);
+        screen.new_tab(tab, (vec![], vec![]), None, None).unwrap();
+        let run = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+            "yinz:strider",
+            &None,
+            None,
+            None,
+        )
+        .unwrap();
+        let tabs = Some(PaneTabsLayout {
+            active: 1,
+            tabs: [1, 2]
+                .map(|value| PaneTabDescriptor {
+                    metadata: [("issue".into(), value.into())].into(),
+                    label: format!("slot {value}"),
+                    location: "yinz:strider".into(),
+                    configuration: Default::default(),
+                    initial_cwd: None,
+                })
+                .to_vec(),
+        });
+        let metadata = [("issue".into(), 0.into()), ("layout".into(), true.into())].into();
+        let (tiled, floats, terminals) = if floating {
+            (
+                TiledPaneLayout::default(),
+                vec![FloatingPaneLayout {
+                    run: Some(Run::Plugin(run.clone())),
+                    metadata,
+                    pane_tabs: tabs,
+                    ..Default::default()
+                }],
+                vec![(TerminalId::new(4), None)],
+            )
+        } else {
+            (
+                TiledPaneLayout {
+                    run: Some(Run::Plugin(run.clone())),
+                    metadata,
+                    pane_tabs: tabs,
+                    ..Default::default()
+                },
+                vec![],
+                vec![],
+            )
+        };
+        let pane = PaneId::Plugin(PLUGIN_2);
+        screen
+            .apply_layout(
+                tiled,
+                floats,
+                terminals,
+                vec![],
+                [(run, vec![PLUGIN_2])].into(),
+                tab,
+                false,
+                client,
+                None,
+            )
+            .unwrap();
+        let published = updates
+            .try_iter()
+            .find_map(|(instruction, _)| {
+                let PluginInstruction::Update(events) = instruction else {
+                    return None;
+                };
+                events.into_iter().find_map(|(_, _, event)| {
+                    let Event::PaneUpdate(manifest) = event else {
+                        return None;
+                    };
+                    manifest
+                        .panes
+                        .into_values()
+                        .flatten()
+                        .find(|info| info.id == pane)
+                })
+            })
+            .expect("first snapshot of the restored pane");
+        assert!(published.pane_tabs.is_none());
+        assert_eq!(published.metadata["issue"], 2);
+        assert_eq!(published.metadata["layout"], true);
+        screen
+            .update_pane_metadata(pane, "issue".into(), Some(3.into()))
+            .unwrap();
+        screen.go_to_tab(TabNumber::new(2), client).unwrap();
+        screen.render_to_clients().unwrap();
+        let info = screen.get_pane_info(pane).unwrap();
+        assert_eq!(info.metadata["issue"], 3);
+        let strip = info.pane_tabs.unwrap();
+        assert_eq!(strip.tabs[0].descriptor.metadata["issue"], 1);
+        assert!(strip.tabs[1].descriptor.metadata.is_empty());
+    }
+}

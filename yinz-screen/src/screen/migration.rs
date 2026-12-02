@@ -1480,7 +1480,7 @@ impl super::MigrationController {
                 | ScreenInstruction::RestoreWarpedAgentInput(..)
                 | ScreenInstruction::RequestPaneRedraw(..)
                 | ScreenInstruction::WarpReplayFinished(..)
-                | ScreenInstruction::PaneWarpFinished
+                | ScreenInstruction::PaneWarpFinished(_)
                 | ScreenInstruction::PaneReleasedForWarp { .. }
                 | ScreenInstruction::TabReleasedForWarp { .. }
                 | ScreenInstruction::AdoptedPaneReady { .. }
@@ -1903,13 +1903,14 @@ impl super::ScreenCore {
         &self,
         agents: &super::AgentController,
         id: TabId,
-        prepared: &PreparedTabWarp,
+        prepared: &mut PreparedTabWarp,
         addresses: &HashMap<TerminalId, crate::os_input_output::ReleasedPane>,
     ) -> Result<MigrationTab> {
         let tab = self
             .tabs
             .get(&id)
             .context("missing source tab during snapshot")?;
+        prepared.capture_pane_metadata(tab);
         let mut terminal_states = Vec::new();
         let mut serialize = |pane_id: &PaneId| -> Result<WarpedPane> {
             let PaneId::Terminal(terminal) = pane_id else {
@@ -2072,7 +2073,7 @@ impl super::MigrationController {
             );
             state.snapshot.tabs = state
                 .prepared
-                .iter()
+                .iter_mut()
                 .map(|(id, tab)| core.migration_tab_snapshot(agents, *id, tab, &addresses))
                 .collect::<Result<_>>()?;
             if !state.forward_agent_reports {

@@ -414,6 +414,8 @@ pub struct Tab {
     /// see `render_cursor`. Keyed by stream rather than by client, for the reason `CursorMemoKey`
     /// gives.
     host_cursor_state: HashMap<CursorMemoKey, HostCursorState>,
+    /// Space held for annotations while the plugin and PTY threads build this tab.
+    pub pending_metadata_bytes: usize,
     is_pending: bool, // a pending tab is one that is still being loaded or otherwise waiting
     pending_instructions: Vec<BufferedTabInstruction>, // instructions that came while the tab was
     // pending and need to be re-applied
@@ -700,6 +702,7 @@ impl Tab {
             agent_layout_slot_expected: false,
             reserved_layout_slot: false,
             pending_agent_placements: vec![],
+            pending_metadata_bytes: 0,
             is_pending: true, // will be switched to false once the layout is applied
             pending_instructions: vec![],
             swap_layouts,

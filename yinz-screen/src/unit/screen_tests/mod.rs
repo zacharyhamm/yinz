@@ -1964,6 +1964,7 @@ fn released_remote_pane_for_warp(
 ) -> Box<WarpedPane> {
     screen
         .take_released_pane_for_warp(
+            None,
             terminal_id,
             Ok(released_for_warp(ReleasedPane::Remote(
                 ReleasedRemotePane {
@@ -2214,6 +2215,7 @@ mod overlays;
 mod override_layout;
 mod pane_animations;
 mod pane_state;
+mod pane_tab_layouts;
 mod paneless_plugins;
 mod paste;
 mod plugin_broadcasts;

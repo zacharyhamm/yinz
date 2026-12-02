@@ -328,6 +328,19 @@ pub(super) fn dispatch(
             client_id,
             response_channel,
         } => input::get_focused_pane_info(screen, client_id, response_channel)?,
+        ScreenInstruction::UpdatePaneMetadata {
+            pane_id,
+            key,
+            value,
+            response,
+        } => {
+            let result = screen.update_pane_metadata(pane_id, key, value);
+            let changed = result == Ok(true);
+            let _ = response.send(result);
+            if changed {
+                screen.log_and_report_session_state()?;
+            }
+        },
         ScreenInstruction::GetPaneInfo {
             pane_id,
             response_channel,
@@ -927,7 +940,7 @@ pub(super) fn dispatch(
         ScreenInstruction::OverrideLayoutComplete(
             tab_results,
             failed_tabs,
-            tabs_to_close,
+            tab_cleanup,
             retain_existing_terminal_panes,
             retain_existing_plugin_panes,
             client_id,
@@ -937,7 +950,7 @@ pub(super) fn dispatch(
             screen,
             tab_results,
             failed_tabs,
-            tabs_to_close,
+            tab_cleanup,
             retain_existing_terminal_panes,
             retain_existing_plugin_panes,
             client_id,
@@ -1249,6 +1262,7 @@ pub(super) fn dispatch(
             supports_companions,
             supports_held,
             supports_tracking,
+            supports_metadata,
             pane_id,
             to_session,
             placement,
@@ -1260,6 +1274,7 @@ pub(super) fn dispatch(
             supports_companions,
             supports_held,
             supports_tracking,
+            supports_metadata,
             pane_id,
             to_session,
             placement,
@@ -1267,8 +1282,8 @@ pub(super) fn dispatch(
             response_channel,
             deadline,
         )?,
-        ScreenInstruction::PaneWarpFinished => {
-            screen.warp.finish_pane_warp();
+        ScreenInstruction::PaneWarpFinished(id) => {
+            screen.warp.finish_pane_warp(id);
         },
         ScreenInstruction::AdoptedPaneFinished(finish) => {
             screen.finish_adopted_pane(finish);
@@ -1326,6 +1341,7 @@ pub(super) fn dispatch(
             supports_companions,
             supports_held,
             supports_tracking,
+            supports_metadata,
             tab_id,
             client_id,
             response_channel,
@@ -1335,6 +1351,7 @@ pub(super) fn dispatch(
             supports_companions,
             supports_held,
             supports_tracking,
+            supports_metadata,
             tab_id,
             client_id,
             response_channel,

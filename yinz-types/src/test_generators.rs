@@ -562,6 +562,7 @@ fn tiled_pane_layouts_of_depth(tc: &hegel::TestCase, depth: usize) -> TiledPaneL
         }),
         group_focused: booleans(tc),
         pane_initial_contents: optional_strings(tc),
+        metadata: Default::default(),
         default_fg: optional_strings(tc),
         default_bg: optional_strings(tc),
     }
@@ -582,6 +583,7 @@ fn floating_pane_layouts(tc: &hegel::TestCase) -> FloatingPaneLayout {
         already_running: booleans(tc),
         pane_initial_contents: optional_strings(tc),
         logical_position: optional_usize_as_u32(tc),
+        metadata: Default::default(),
         default_fg: optional_strings(tc),
         default_bg: optional_strings(tc),
     }
@@ -653,6 +655,7 @@ pub fn layout_infos(tc: &hegel::TestCase) -> LayoutInfo {
 fn warped_panes(tc: &hegel::TestCase) -> WarpedPane {
     WarpedPane {
         terminal_state: None,
+        metadata: Default::default(),
         terminal_state_warning: None,
         recovery_output: vec![],
         agent_tracking: None,

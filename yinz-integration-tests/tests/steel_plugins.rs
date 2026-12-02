@@ -940,9 +940,21 @@ fn steel_host_queries_configuration_layouts_and_cross_session_warp() {
   (yinz-catch (yinz-then (yinz-wait-for-permissions '("ReadApplicationState" "ChangeApplicationState" "ReadPaneContents" "Reconfigure"))
     (lambda (_)
       (define ids (yinz-command "GetPluginIds"))
-      (assert (hash-ref (yinz-command (hash "GetPaneInfo" (hash "Plugin" (hash-ref ids "plugin_id")))) "is_plugin") "plugin identity")
+      (define own (yinz-command (hash "GetPaneInfo" (hash "Plugin" (hash-ref ids "plugin_id")))))
+      (assert (hash-ref own "is_plugin") "plugin identity")
+      (assert (= (hash-ref (hash-ref own "metadata") "restored.issue") 8) "restored plugin metadata")
       (assert (json-null? (yinz-command (hash "GetPaneInfo" (hash "Terminal" 4294967295)))) "missing pane")
+      (define terminal (hash "Terminal" 0))
+      (define issue (hash "id" "SW-42" "labels" (list "infra" json-null)))
+      (assert (yinz-set-pane-metadata! terminal "swamp.issue" issue) "new metadata")
+      (assert (not (yinz-set-pane-metadata! terminal "swamp.issue" issue)) "unchanged metadata")
+      (assert (yinz-set-pane-metadata! terminal "yinz.issue" json-null) "store explicit null")
+      (assert (hash-contains? (hash-ref (yinz-command (hash "GetPaneInfo" terminal)) "metadata") "yinz.issue") "null entry exists")
+      (assert (yinz-remove-pane-metadata! terminal "yinz.issue") "remove one key")
+      (assert (not (yinz-remove-pane-metadata! terminal "yinz.issue")) "remove absent key")
+      (assert (with-handler (lambda (_) #t) (yinz-remove-pane-metadata! (hash "Terminal" 4294967295) "x") #f) "missing metadata target")
       (define pane (yinz-command (hash "GetPaneInfo" (hash "Terminal" 0))))
+      (assert (equal? (hash-ref (hash-ref pane "metadata") "swamp.issue") issue) "independent metadata")
       (assert (and (hash? pane) (not (hash-ref pane "is_plugin")) (equal? (hash-ref pane "target") "Local")) "terminal pane")
       (assert (equal? (hash-ref (yinz-command (hash "GetTabInfo" 0)) "name") "surface test") "tab reply")
       (define parsed (yinz-command (hash "ParseLayout" "layout {{\n tab name=\"parsed\" {{\n pane;\n }}\n}}")))
@@ -953,7 +965,8 @@ fn steel_host_queries_configuration_layouts_and_cross_session_warp() {
       (assert (not (null? (filter (lambda (session) (hash-ref session "is_current_session")) (hash-ref session "live_sessions")))) "session snapshot")
       (assert (list? (hash-ref session "resurrectable_sessions")) "absent sessions")
       (define initial-keys (yinz-wait-for-event "InitialKeybinds"))
-      (assert (string-contains? (hash-ref (yinz-command (hash "DumpSessionLayout" (hash "tab_index" 0))) "layout") "pane") "serialized layout")
+      (define saved (hash-ref (yinz-command (hash "DumpSessionLayout" (hash "tab_index" 0))) "layout"))
+      (assert (string-contains? saved "swamp.issue") "saved terminal metadata")
       (yinz-then initial-keys (lambda (keys)
         (assert (list? keys) "initial keybindings")
         (define updated (yinz-wait-for-event "ModeUpdate" (lambda (info) (hash-ref (hash-ref info "style") "rounded_corners"))))
@@ -969,7 +982,7 @@ fn steel_host_queries_configuration_layouts_and_cross_session_warp() {
 "#, receiver=receiver.session_name())).unwrap();
     let mut sender = TestRunner::new(TERMINAL_SIZE).skip_concurrency_slot()
         .with_config("load_plugins clear-defaults=true {}")
-        .with_layout(LayoutInfo::Stringified(format!("layout {{\n tab name=\"surface test\" {{\n pane;\n pane focus=true {{plugin location=\"file:{}\";}}\n }}\n}}", plugin.display())))
+        .with_layout(LayoutInfo::Stringified(format!("layout {{\n tab name=\"surface test\" {{\n pane;\n pane focus=true metadata=r#\"{{\"restored.issue\":8}}\"# {{plugin location=\"file:{}\";}}\n }}\n}}", plugin.display())))
         .start();
     let terminal = sender.expect_pty_spawn();
     terminal.output(b"Scheme cross-session output\r\n");
@@ -985,10 +998,89 @@ fn steel_host_queries_configuration_layouts_and_cross_session_warp() {
         "{result}\n{}",
         yinz_integration_tests::test_env::log_tail(150)
     );
+    // A plugin's own layout query excludes the requesting pane. The CLI sees it.
+    let (code, saved) = sender.run_cli_action_reporting(CliAction::DumpLayout);
+    assert_eq!(code, 0, "{saved}");
+    assert!(saved.contains("restored.issue"), "{saved}");
     receiver.wait_until(
         "Scheme moved the real terminal to the other session",
         |screen| screen.contains("Scheme cross-session output"),
     );
+    let (code, listed) = receiver.run_cli_action_reporting(CliAction::ListPanes {
+        tab: false,
+        command: false,
+        state: false,
+        geometry: false,
+        all: true,
+        json: true,
+    });
+    assert_eq!(code, 0, "{listed}");
+    let panes: Vec<yinz_types::data::PaneListEntry> = serde_json::from_str(&listed).unwrap();
+    let moved = panes
+        .iter()
+        .find(|entry| entry.pane_info.title == "Scheme warp payload")
+        .unwrap();
+    assert_eq!(
+        moved.pane_info.metadata["swamp.issue"],
+        serde_json::json!({"id": "SW-42", "labels": ["infra", null]})
+    );
+    let observer = directory.path().join("issue-observer.scm");
+    fs::write(
+        &observer,
+        format!(
+            r#"
+(yinz-declare-pane)
+(define state "waiting")
+(define target (hash "Terminal" {id}))
+(define (load configuration)
+  (unless (with-handler (lambda (_) #t) (yinz-set-pane-metadata! target "ungranted" #t) #f)
+    (error "metadata write before permission grant"))
+  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState" "ChangeApplicationState"))
+    (lambda (_)
+      (define metadata (hash-ref (yinz-command (hash "GetPaneInfo" target)) "metadata"))
+      (unless (equal? (hash-ref (hash-ref metadata "swamp.issue") "id") "SW-42")
+        (error "late reader lost the association"))
+      (yinz-command (hash "Subscribe" '("PaneUpdate")))
+      (define filler (make-string (- 65536 (string-length (yinz-json-string metadata)) 16) #\x))
+      ;; Adding ,"yinz.issue":"" costs 16 bytes, including the comma.
+      (yinz-set-pane-metadata! target "yinz.issue" filler)
+      (unless (equal? (hash-ref (hash-ref (yinz-command (hash "GetPaneInfo" target)) "metadata") "yinz.issue") filler)
+        (error "boundary read lost metadata"))
+      (unless (with-handler (lambda (_) #t) (yinz-set-pane-metadata! target "extra" #t) #f)
+        (error "over-budget write accepted")))))
+(define (update event)
+  (when (and (hash? event) (hash-contains? event "PaneUpdate"))
+    (for-each (lambda (pane)
+      (define metadata (hash-ref pane "metadata"))
+      (when (and (hash-contains? metadata "swamp.issue") (hash-contains? metadata "yinz.issue") (= 65536 (string-length (yinz-json-string metadata))))
+        (set! state "shared entries verified")))
+      (hash-ref (hash-ref (hash-ref event "PaneUpdate") "panes") "0")))
+  #t)
+(define (render rows columns) state)
+"#,
+            id = moved.pane_info.id.legacy_parts().0
+        ),
+    )
+    .unwrap();
+    let (code, output) = receiver.run_cli_action_reporting(CliAction::LaunchOrFocusPlugin {
+        floating: true,
+        in_place: false,
+        close_replaced_pane: false,
+        move_to_focused_tab: false,
+        url: format!("file:{}", observer.display()),
+        configuration: None,
+        configuration_json: None,
+        skip_plugin_cache: false,
+        tab_id: None,
+    });
+    assert_eq!(code, 0, "{output}");
+    receiver.wait_until("observer requests permissions", |grid| {
+        grid.contains("Plugin permissions")
+    });
+    receiver.send_stdin(b"\t\r");
+    receiver.wait_until("later plugin observes both issue associations", |grid| {
+        grid.contains("shared entries verified")
+    });
     sender.quit();
 }
 

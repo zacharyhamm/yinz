@@ -125,13 +125,27 @@ impl SessionLayoutMetadata {
         // thus is "dirty". A layout is considered dirty if one of the following is true:
         // 1. The current number of panes is different than the number of panes in the base layout
         //    (meaning a pane was opened or closed)
-        // 2. One or more terminal panes are running a command that is not the default shell
+        // 2. A pane carries shared metadata
+        // 3. One or more terminal panes are running a command that is not the default shell
         let base_layout_pane_count = self.default_layout.pane_count();
         let current_pane_count = self.pane_count();
         if current_pane_count != base_layout_pane_count {
             return true;
         }
         for tab in &self.tabs {
+            if tab
+                .tiled_panes
+                .iter()
+                .chain(&tab.floating_panes)
+                .any(|pane| {
+                    !pane.metadata.is_empty()
+                        || pane.pane_tabs.as_ref().is_some_and(|group| {
+                            group.tabs.iter().any(|slot| !slot.metadata.is_empty())
+                        })
+                })
+            {
+                return true;
+            }
             for tiled_pane in &tab.tiled_panes {
                 match tiled_pane.run.as_ref() {
                     Some(Run::Command(run_command)) => {
@@ -573,6 +587,7 @@ impl From<PaneLayoutMetadata> for PaneLayoutManifest {
             title: val.title,
             is_focused: val.is_focused,
             pane_contents: val.pane_contents,
+            metadata: val.metadata,
             default_fg: val.default_fg,
             default_bg: val.default_bg,
         }
@@ -593,6 +608,7 @@ pub struct TabLayoutMetadata {
 
 #[derive(Debug, Clone)]
 pub struct PaneLayoutMetadata {
+    metadata: yinz_types::data::PaneMetadataMap,
     pub pane_tabs: Option<yinz_types::pane_tabs::PaneTabsLayout>,
     id: PaneId,
     geom: PaneGeom,
@@ -651,17 +667,28 @@ impl PaneLayoutMetadata {
         self
     }
 
-    pub fn with_pane_tabs(mut self, tabs: Option<&yinz_types::pane_tabs::PaneTabsInfo>) -> Self {
+    pub fn with_pane_state(
+        mut self,
+        metadata: &yinz_types::data::PaneMetadataMap,
+        tabs: Option<&yinz_types::pane_tabs::PaneTabsInfo>,
+        pending_tabs: Option<&yinz_types::pane_tabs::PaneTabsLayout>,
+        live_metadata: impl Fn(PaneId) -> Option<yinz_types::data::PaneMetadataMap>,
+    ) -> Self {
         // Terminal-backed groups are runtime-only; layout descriptors can only restore plugins.
-        let tabs = tabs.filter(|tabs| tabs.tabs.iter().all(|slot| slot.terminal_id.is_none()));
-        self.pane_tabs = tabs.map(|tabs| yinz_types::pane_tabs::PaneTabsLayout {
-            active: tabs.active,
-            tabs: tabs
-                .tabs
-                .iter()
-                .map(|slot| slot.descriptor.clone())
-                .collect(),
-        });
+        self.pane_tabs = match tabs {
+            Some(tabs) => tabs.layout_with_metadata(live_metadata),
+            None => pending_tabs.cloned().and_then(|mut layout| {
+                layout
+                    .tabs
+                    .get_mut(layout.active)?
+                    .metadata
+                    .clone_from(metadata);
+                Some(layout)
+            }),
+        };
+        if self.pane_tabs.is_none() {
+            self.metadata.clone_from(metadata);
+        }
         self
     }
 
@@ -678,6 +705,7 @@ impl PaneLayoutMetadata {
         default_bg: Option<String>,
     ) -> Self {
         PaneLayoutMetadata {
+            metadata: Default::default(),
             pane_tabs: None,
             id,
             geom,

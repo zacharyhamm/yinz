@@ -60,6 +60,7 @@ impl Discovery {
                         warp_companions: false,
                         warp_held_terminals: false,
                         warp_agent_tracking: false,
+                        warp_pane_metadata: false,
                         warp_terminal_state: 0,
                         signal_quit: false,
                         update_protocol: yinz_types::session_update::PROTOCOL_VERSION,

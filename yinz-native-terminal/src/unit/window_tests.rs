@@ -4279,6 +4279,7 @@ fn advertisement(revision: Option<u32>) -> ServerToClientMsg {
         warp_companions: false,
         warp_held_terminals: false,
         warp_agent_tracking: false,
+        warp_pane_metadata: false,
         warp_terminal_state: 0,
         signal_quit: true,
         update_protocol: 0,

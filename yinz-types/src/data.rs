@@ -1194,6 +1194,51 @@ pub struct PaneManifest {
     pub panes: HashMap<TabPosition, Vec<PaneInfo>>, // keyed by display position
 }
 
+/// Shared plugin-defined entries attached to a pane.
+pub type PaneMetadataMap = BTreeMap<String, serde_json::Value>;
+
+pub const MAX_PANE_METADATA_BYTES: usize = 64 * 1024;
+pub const MAX_SESSION_METADATA_BYTES: usize = 4 * 1024 * 1024;
+
+/// The compact JSON size retained for a nonempty annotation map. The envelope
+/// and other panes also need to fit through the plugin bridge.
+pub fn pane_metadata_bytes(map: &PaneMetadataMap) -> Result<usize, &'static str> {
+    fn fits_depth(value: &serde_json::Value, depth: usize) -> bool {
+        depth <= 32
+            && match value {
+                serde_json::Value::Array(items) => {
+                    items.iter().all(|item| fits_depth(item, depth + 1))
+                },
+                serde_json::Value::Object(items) => {
+                    items.values().all(|item| fits_depth(item, depth + 1))
+                },
+                _ => true,
+            }
+    }
+    if map.is_empty() {
+        return Ok(0);
+    }
+    if !map.values().all(|value| fits_depth(value, 1)) {
+        return Err("pane metadata exceeds 32 levels of nesting");
+    }
+    struct Size(usize);
+    impl std::io::Write for Size {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            if self.0 > MAX_PANE_METADATA_BYTES {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Size(0);
+    serde_json::to_writer(&mut size, map).map_err(|_| "pane metadata exceeds 64 KiB")?;
+    Ok(size.0)
+}
+
 /// Contains all the information for a currently open pane
 ///
 /// # Difference between coordinates/size and content coordinates/size
@@ -1206,6 +1251,8 @@ pub struct PaneManifest {
 /// border.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct PaneInfo {
+    #[serde(default)]
+    pub metadata: PaneMetadataMap,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane_tabs: Option<crate::pane_tabs::PaneTabsInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2182,6 +2229,8 @@ pub const WARP_TERMINAL_STATE_VERSION: u32 = 2;
 /// server-side agent record attached to that process.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub struct WarpedPane {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: PaneMetadataMap,
     /// Versioned semantic emulator state, independent of pane identity and layout.
     #[serde(default)]
     pub terminal_state: Option<String>,
@@ -3180,6 +3229,8 @@ pub enum PluginCommand {
     SaveSession,
     CurrentSessionLastSavedTime,
     GetPaneInfo(PaneId),
+    SetPaneMetadata(PaneId, String, serde_json::Value),
+    RemovePaneMetadata(PaneId, String),
     GetTabInfo(TabId), // tab_id
     GetSessionEnvironmentVariables,
     /// The KDL configuration block declared for one plugin alias, by alias name.

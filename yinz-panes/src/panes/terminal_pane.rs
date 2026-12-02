@@ -204,6 +204,7 @@ impl WebTerminalLog {
 }
 
 pub struct TerminalPane {
+    metadata: yinz_types::data::PaneMetadataMap,
     web_terminal: Option<WebTerminalLog>,
     pub grid: Grid,
     pub pid: TerminalId,
@@ -1559,6 +1560,12 @@ impl TerminalPaneOps for TerminalPane {
 }
 
 impl Pane for TerminalPane {
+    fn metadata(&self) -> &yinz_types::data::PaneMetadataMap {
+        &self.metadata
+    }
+    fn metadata_mut(&mut self) -> &mut yinz_types::data::PaneMetadataMap {
+        &mut self.metadata
+    }
     fn terminal(&self) -> Option<&dyn TerminalPaneOps> {
         Some(self)
     }
@@ -2520,6 +2527,7 @@ impl TerminalPane {
             agent_hook_flash: false,
             max_content_width: 0,
             render_width: None,
+            metadata: Default::default(),
             pane_tabs: None,
             pane_tabs_views: HashMap::new(),
             pane_tab_titles: Vec::new(),

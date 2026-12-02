@@ -189,6 +189,7 @@ fn warp_departures_notify_plugins_and_subscribers_without_closing_processes() {
             let result = if let Some((tab_id, terminals, prepared)) = prepared {
                 screen
                     .take_released_tab_for_warp(
+                        None,
                         tab_id,
                         terminals.into_iter().map(|id| (id, release(id))).collect(),
                         prepared,
@@ -196,7 +197,11 @@ fn warp_departures_notify_plugins_and_subscribers_without_closing_processes() {
                     .map(|_| ())
             } else {
                 screen
-                    .take_released_pane_for_warp(TerminalId::new(1), release(TerminalId::new(1)))
+                    .take_released_pane_for_warp(
+                        None,
+                        TerminalId::new(1),
+                        release(TerminalId::new(1)),
+                    )
                     .map(|_| ())
             };
             assert_eq!(result.is_err(), failed);
@@ -678,7 +683,18 @@ fn an_adopted_focused_tab_pane_gets_focus_and_leaves_scroll_mode() {
             // Two panes would each get 800 cells, below this 1600-cell floor.
             mock_screen.config.options.agent_pane_min_columns = Some(80);
             mock_screen.config.options.agent_pane_min_rows = Some(20);
+            let receiver = mock_screen.plugin_receiver.take().unwrap();
             let screen_thread = mock_screen.run(None, vec![]);
+            let updates = Watched::new(vec![]);
+            let plugin_thread = log_actions_in_thread!(updates, PluginInstruction::Exit, receiver);
+            mock_screen
+                .to_screen
+                .send(ScreenInstruction::UpdateBackgroundPluginSubscriptions(
+                    crate::PluginId::new(91),
+                    client_id,
+                    HashSet::from([EventType::PaneUpdate]),
+                ))
+                .unwrap();
             let instructions = Watched::new(vec![]);
             let server_receiver = mock_screen.server_receiver.take().unwrap();
             let server_thread = log_actions_in_thread!(
@@ -701,7 +717,10 @@ fn an_adopted_focused_tab_pane_gets_focus_and_leaves_scroll_mode() {
                     hold: None,
                     placed: crossbeam::channel::unbounded().0,
                     terminal_id: crate::TerminalId::new(50),
-                    payload: Box::default(),
+                    payload: Box::new(WarpedPane {
+                        metadata: [("issue".into(), serde_json::json!(17))].into(),
+                        ..Default::default()
+                    }),
                     placement: yinz_types::data::WarpPlacement::FocusedTab,
                     client_id: crate::ClientId::new(requester),
                     cmd: RunCommand {
@@ -736,6 +755,30 @@ fn an_adopted_focused_tab_pane_gets_focus_and_leaves_scroll_mode() {
                     })
                 },
             );
+            updates.wait_until(
+                "subscriber's first snapshot of the adopted pane",
+                yinz_test_support::default_timeout(),
+                |instructions| {
+                    instructions.iter().find_map(|instruction| {
+                        let PluginInstruction::Update(events) = instruction else {
+                            return None;
+                        };
+                        events.iter().find_map(|(_, _, event)| {
+                            let Event::PaneUpdate(manifest) = event else {
+                                return None;
+                            };
+                            manifest
+                                .panes
+                                .values()
+                                .flatten()
+                                .find(|pane| pane.id == PaneId::Terminal(TERMINAL_50))
+                                .map(|pane| {
+                                    assert_eq!(pane.metadata["issue"], 17);
+                                })
+                        })
+                    })
+                },
+            );
             instructions.wait_until(
                 "focus to request the configured default mode for the attached client",
                 yinz_test_support::default_timeout(),
@@ -749,7 +792,7 @@ fn an_adopted_focused_tab_pane_gets_focus_and_leaves_scroll_mode() {
                         .then_some(())
                 },
             );
-            mock_screen.teardown(vec![server_thread, screen_thread]);
+            mock_screen.teardown(vec![plugin_thread, server_thread, screen_thread]);
         }
     }
 }
@@ -953,7 +996,7 @@ fn warping_a_visible_editor_carries_its_subject() {
         })
         .collect();
     let payload = screen
-        .take_released_tab_for_warp(tab_id, released, prepared)
+        .take_released_tab_for_warp(None, tab_id, released, prepared)
         .expect("transfer");
     assert!(payload.relationships.is_some());
     assert!(payload.tiled_layout.tab_group.is_none());
@@ -978,6 +1021,7 @@ fn a_release_that_failed_leaves_the_pane_where_it_was() {
     new_tab(&mut screen, 2, TabId::new(1));
 
     let result = screen.take_released_pane_for_warp(
+        None,
         crate::TerminalId::new(1),
         Err("pane 1 has no pty-host supervisor".to_owned()),
     );
@@ -1064,7 +1108,7 @@ fn warping_an_editor_pair_never_closes_either_process() {
         })
         .collect();
     let payload = screen
-        .take_released_tab_for_warp(tab_id, released, prepared)
+        .take_released_tab_for_warp(None, tab_id, released, prepared)
         .expect("transfer");
     assert!(payload.relationships.is_some());
     assert!(slots
@@ -1132,6 +1176,7 @@ fn the_sessions_only_pane_can_be_warped() {
             true,
             true,
             true,
+            true,
             Some(PaneId::Terminal(TerminalId::new(1))),
             yinz_types::internal_ids::SessionName::new("destination"),
             yinz_types::data::WarpPlacement::NewTab,
@@ -1195,6 +1240,7 @@ fn a_pane_released_after_its_caller_left_is_taken_back_with_its_hold() {
     let (response_tx, response_rx) = yinz_bus::warp::pane_warp_reply();
     screen
         .warp_pane(
+            true,
             true,
             true,
             true,
@@ -1359,7 +1405,7 @@ fn closing_a_pending_group_tab_releases_its_warp_hold() {
     assert!(response_rx.try_recv().unwrap().is_err());
     assert!(receiver
         .try_iter()
-        .any(|(instruction, _)| matches!(instruction, ScreenInstruction::PaneWarpFinished)));
+        .any(|(instruction, _)| matches!(instruction, ScreenInstruction::PaneWarpFinished(_))));
 }
 
 #[test]
@@ -1421,6 +1467,7 @@ fn released_remote_pane(
 ) -> Box<WarpedPane> {
     screen
         .take_released_pane_for_warp(
+            None,
             terminal_id,
             Ok(released_for_warp(ReleasedPane::Remote(
                 ReleasedRemotePane {
@@ -1522,6 +1569,7 @@ fn a_tab_is_not_taken_apart_for_a_caller_that_has_already_given_up() {
             supports_companions: true,
             supports_held: true,
             supports_tracking: true,
+            supports_metadata: true,
             tab_id: Some(TabId::new(0)),
             client_id,
             response_channel: response_tx,
@@ -1621,6 +1669,7 @@ fn a_tab_is_not_taken_apart_when_its_release_lands_inside_screens_own_reserve() 
             supports_companions: true,
             supports_held: true,
             supports_tracking: true,
+            supports_metadata: true,
             tab_id: Some(TabId::new(0)),
             client_id,
             response_channel: response_tx,
@@ -1708,6 +1757,7 @@ fn a_pane_is_not_taken_apart_for_a_caller_that_has_already_given_up() {
             supports_companions: true,
             supports_held: true,
             supports_tracking: true,
+            supports_metadata: true,
             pane_id: Some(PaneId::Terminal(crate::TerminalId::new(1))),
             to_session: "elsewhere".to_owned().into(),
             placement: yinz_types::data::WarpPlacement::NewTab,
@@ -1794,6 +1844,7 @@ fn a_refused_duplicate_tab_warp_does_not_strand_the_still_attached_panes() {
                 supports_companions: true,
                 supports_held: true,
                 supports_tracking: true,
+                supports_metadata: true,
                 tab_id: Some(TabId::new(0)),
                 client_id,
                 response_channel,
@@ -1844,6 +1895,7 @@ fn a_refused_duplicate_tab_warp_does_not_strand_the_still_attached_panes() {
             supports_companions: true,
             supports_held: true,
             supports_tracking: true,
+            supports_metadata: true,
             tab_id: Some(TabId::new(0)),
             client_id,
             response_channel: crossbeam::channel::unbounded().0,
@@ -2255,7 +2307,7 @@ fn warping_a_visible_stack_member_removes_the_whole_list() {
         .collect();
     let scans = screen.core.worktree_scans.get();
     let payload = screen
-        .take_released_tab_for_warp(tab_id, released, prepared)
+        .take_released_tab_for_warp(None, tab_id, released, prepared)
         .expect("transfer");
     assert_eq!(screen.core.worktree_scans.get() - scans, 1);
     assert!(payload.relationships.is_some());
@@ -3819,6 +3871,7 @@ fn companion_capability_refusal_and_expired_group_preserve_every_pane() {
                     supports_companions: false,
                     supports_held: true,
                     supports_tracking: true,
+                    supports_metadata: true,
                     tab_id: Some(TabId::new(0)),
                     client_id,
                     response_channel: tx,
@@ -3837,6 +3890,7 @@ fn companion_capability_refusal_and_expired_group_preserve_every_pane() {
                     supports_companions: scenario == "expired group",
                     supports_held: true,
                     supports_tracking: true,
+                    supports_metadata: true,
                     pane_id: Some(PaneId::Terminal(TerminalId::new(9))),
                     to_session: "elsewhere".to_owned().into(),
                     placement: yinz_types::data::WarpPlacement::FocusedTab,
@@ -4030,7 +4084,7 @@ fn warp_held_revalidation_recovers_every_released_peer() {
                 let (to_pty, receiver) = channels::unbounded();
                 screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
                 let error = screen
-                    .take_released_tab_for_warp(tab_id, released, prepared)
+                    .take_released_tab_for_warp(None, tab_id, released, prepared)
                     .unwrap_err();
                 assert!(error.contains(if failure == "pty failure" {
                     "release failed"
@@ -4218,6 +4272,7 @@ fn warp_held_state_survives_single_pane_tab_and_companion_transfers() {
                         true,
                         true,
                         true,
+                        true,
                         Some(pane_id),
                         "elsewhere".into(),
                         yinz_types::data::WarpPlacement::FocusedTab,
@@ -4263,6 +4318,7 @@ fn warp_held_state_survives_single_pane_tab_and_companion_transfers() {
                             true,
                             true,
                             true,
+                            true,
                             Some(TAB_0),
                             ClientId::new(1),
                             tx,
@@ -4293,11 +4349,12 @@ fn warp_held_state_survives_single_pane_tab_and_companion_transfers() {
                             })
                             .collect(),
                     );
-                    rx.recv().unwrap().unwrap().tiled_panes.remove(0)
+                    rx.recv().unwrap().unwrap().0.tiled_panes.remove(0)
                 } else {
                     let (tx, rx) = yinz_bus::warp::pane_warp_reply();
                     screen
                         .warp_pane(
+                            true,
                             true,
                             true,
                             true,
@@ -4437,6 +4494,7 @@ fn warp_held_replacements_resume_only_when_the_pane_stays_in_the_source() {
                                 true,
                                 true,
                                 true,
+                                true,
                                 Some(TAB_0),
                                 ClientId::new(1),
                                 tab_tx,
@@ -4446,6 +4504,7 @@ fn warp_held_replacements_resume_only_when_the_pane_stays_in_the_source() {
                     } else {
                         screen
                             .warp_pane(
+                                true,
                                 true,
                                 true,
                                 true,
@@ -4613,6 +4672,7 @@ fn warp_old_destination_and_failed_release_leave_held_panes_restartable() {
                 true,
                 supported,
                 true,
+                true,
                 Some(TAB_0),
                 ClientId::new(1),
                 tx,
@@ -4706,6 +4766,7 @@ fn warp_mixed_tab_keeps_terminal_8_distinct_from_status_bar_plugin_8() {
             true,
             true,
             true,
+            true,
             Some(TAB_0),
             ClientId::new(1),
             tx,
@@ -4742,7 +4803,7 @@ fn warp_mixed_tab_keeps_terminal_8_distinct_from_status_bar_plugin_8() {
             })
             .collect(),
     );
-    let payload = rx.recv().unwrap().unwrap();
+    let (payload, _hold) = rx.recv().unwrap().unwrap();
     assert_eq!(payload.tiled_panes.len(), 2);
     assert_eq!(
         payload
@@ -4796,7 +4857,11 @@ fn pane_and_tab_warp_capture_actual_paste_mode() {
                 )
                 .unwrap();
             assert!(screen
-                .take_released_pane_for_warp(TerminalId::new(1), Err("adoption refused".into()))
+                .take_released_pane_for_warp(
+                    None,
+                    TerminalId::new(1),
+                    Err("adoption refused".into())
+                )
                 .is_err());
             assert_eq!(
                 screen.core.tabs[&TabId::new(0)]
@@ -4825,7 +4890,7 @@ fn pane_and_tab_warp_capture_actual_paste_mode() {
                     })
                     .collect();
                 screen
-                    .take_released_tab_for_warp(tab, released, prepared)
+                    .take_released_tab_for_warp(None, tab, released, prepared)
                     .unwrap()
                     .tiled_panes
                     .remove(0)
@@ -4846,7 +4911,7 @@ fn a_pane_warp_keeps_the_last_tab_until_its_hold_drops() {
     let thread = mock.run(None, vec![]);
     // An unmatched finish is logged, not allowed to wrap the count.
     mock.to_screen
-        .send(ScreenInstruction::PaneWarpFinished)
+        .send(ScreenInstruction::PaneWarpFinished(0))
         .unwrap();
     let (reply, released) = yinz_bus::warp::pane_warp_reply();
     mock.to_screen
@@ -4854,6 +4919,7 @@ fn a_pane_warp_keeps_the_last_tab_until_its_hold_drops() {
             supports_companions: true,
             supports_held: true,
             supports_tracking: true,
+            supports_metadata: true,
             pane_id: Some(PaneId::Terminal(TerminalId::new(0))),
             to_session: "destination".into(),
             placement: yinz_types::data::WarpPlacement::FocusedTab,
@@ -4878,6 +4944,7 @@ fn a_pane_warp_keeps_the_last_tab_until_its_hold_drops() {
             supports_companions: true,
             supports_held: true,
             supports_tracking: true,
+            supports_metadata: true,
             pane_id: Some(PaneId::Terminal(TerminalId::new(999))),
             to_session: "destination".into(),
             placement: yinz_types::data::WarpPlacement::FocusedTab,
@@ -5052,6 +5119,7 @@ fn pane_and_tab_warps_preserve_history_independently_of_session_save_settings() 
                         .unwrap();
                     screen
                         .take_released_tab_for_warp(
+                            None,
                             tab,
                             ids.into_iter().map(|id| (id, release())).collect(),
                             prepared,
@@ -5061,7 +5129,7 @@ fn pane_and_tab_warps_preserve_history_independently_of_session_save_settings() 
                         .remove(0)
                 } else {
                     *screen
-                        .take_released_pane_for_warp(TerminalId::new(1), release())
+                        .take_released_pane_for_warp(None, TerminalId::new(1), release())
                         .unwrap()
                 };
                 let destination = screen
@@ -5206,6 +5274,7 @@ fn agent_theme_history_travels_through_pane_and_tab_warps() {
                 .unwrap();
             screen
                 .take_released_tab_for_warp(
+                    None,
                     tab,
                     ids.into_iter().map(|id| (id, release())).collect(),
                     prepared,
@@ -5215,7 +5284,7 @@ fn agent_theme_history_travels_through_pane_and_tab_warps() {
                 .remove(0)
         } else {
             *screen
-                .take_released_pane_for_warp(TerminalId::new(1), release())
+                .take_released_pane_for_warp(None, TerminalId::new(1), release())
                 .unwrap()
         };
         assert_eq!(payload.agent_theme.as_ref().unwrap().snapshots.len(), 2);
@@ -5322,4 +5391,463 @@ fn warp_snapshot_budget_and_partial_parser_fall_back_without_truncating_state() 
     let (state, warning) = capture_terminal_for_warp(pane.as_ref(), Screen::WARP_CONTENTS_BUDGET);
     assert!(state.is_none());
     assert!(warning.unwrap().contains("escape sequence"));
+}
+
+#[test]
+fn pane_metadata_for_legacy_warp_is_guarded_until_release_returns() {
+    let mut screen = screen_with_a_stack_list();
+    let (to_pty, pty) = channels::unbounded();
+    screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
+    let hidden = PaneId::Terminal(TerminalId::new(1));
+    let write =
+        |screen: &mut Screen, value| screen.update_pane_metadata(hidden, "issue".into(), value);
+    write(&mut screen, Some(17.into())).unwrap();
+    let (tx, rx) = crossbeam::channel::bounded(1);
+    screen
+        .warp_tab(
+            true,
+            true,
+            true,
+            false,
+            Some(TAB_0),
+            ClientId::new(1),
+            tx,
+            warp_deadline(),
+        )
+        .unwrap();
+    assert!(rx.try_recv().unwrap().unwrap_err().contains("metadata"));
+    assert!(pty.is_empty());
+    write(&mut screen, None).unwrap();
+    let (tx, rx) = crossbeam::channel::bounded(1);
+    screen
+        .warp_tab(
+            true,
+            true,
+            true,
+            false,
+            Some(TAB_0),
+            ClientId::new(1),
+            tx,
+            warp_deadline(),
+        )
+        .unwrap();
+    let (PtyInstruction::ReleaseTerminalsForWarp { terminal_ids, .. }, _) = pty.try_recv().unwrap()
+    else {
+        panic!("expected release")
+    };
+    assert!(write(&mut screen, Some(23.into())).is_err());
+    screen.tab_released_for_warp(
+        TAB_0,
+        terminal_ids
+            .into_iter()
+            .map(|id| (id, Err("failed".into())))
+            .collect(),
+    );
+    assert!(rx.try_recv().unwrap().is_err());
+    assert!(write(&mut screen, Some(23.into())).unwrap());
+}
+
+#[test]
+fn pane_metadata_warp_uses_every_live_slot_at_release() {
+    for whole_tab in [false, true] {
+        let mut screen = screen_with_a_stack_list();
+        let root = PaneId::Terminal(TerminalId::new(3));
+        screen
+            .update_pane_metadata(root, "removed".into(), Some(true.into()))
+            .unwrap();
+        let (tab, terminals, prepared) = if whole_tab {
+            screen
+                .check_tab_can_be_warped(Some(TAB_0), ClientId::new(1))
+                .unwrap()
+        } else {
+            screen
+                .prepare_pane_group(Some(root), ClientId::new(1))
+                .unwrap()
+                .unwrap()
+        };
+        let ids = prepared.slots.clone();
+        screen
+            .update_pane_metadata(root, "removed".into(), None)
+            .unwrap();
+        for id in ids.iter().filter(|id| **id != root) {
+            screen
+                .update_pane_metadata(*id, "id".into(), Some(id.to_string().into()))
+                .unwrap();
+        }
+        let released = terminals
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    Ok(released_for_warp(ReleasedPane::Local(ReleasedPtyHost {
+                        host_id: SupervisorId::new(format!("host-{id}")),
+                        host_pid: ProcessId::new(1),
+                        control_socket: Some(PathBuf::from(format!("/tmp/warp-{id}.sock"))),
+                    }))),
+                )
+            })
+            .collect();
+        let mut payload = screen
+            .take_released_tab_for_warp(None, tab, released, prepared)
+            .unwrap();
+        let maps = payload
+            .tiled_layout
+            .warp_slots_mut()
+            .into_iter()
+            .map(|layout| &mut layout.metadata)
+            .chain(
+                payload
+                    .floating_layout
+                    .iter_mut()
+                    .map(|layout| &mut layout.metadata),
+            )
+            .collect::<Vec<_>>();
+        assert_eq!(maps.len(), ids.len());
+        for (map, id) in maps.into_iter().zip(ids) {
+            if id == root {
+                assert!(map.is_empty());
+            } else {
+                assert_eq!(map["id"], id.to_string());
+            }
+        }
+    }
+}
+
+#[test]
+fn pane_metadata_on_a_standalone_floating_plugin_survives_release() {
+    let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+    let (to_plugin, _updates) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
+    new_tab(&mut screen, 1, TAB_0);
+    let plugin = PaneId::Plugin(crate::PluginId::new(8));
+    let run = Run::Plugin(RunPluginOrAlias::RunPlugin(
+        yinz_runtime::plugin_location::run_plugin_from_url("yinz:status-bar").unwrap(),
+    ));
+    screen
+        .core
+        .tabs
+        .get_mut(&TAB_0)
+        .unwrap()
+        .new_pane(
+            plugin,
+            None,
+            Some(run.clone()),
+            false,
+            true,
+            yinz_types::data::NewPanePlacement::Floating(None),
+            Some(ClientId::new(1)),
+            None,
+        )
+        .unwrap();
+    let (_, terminals, prepared) = screen
+        .prepare_pane_group(Some(plugin), ClientId::new(1))
+        .unwrap()
+        .unwrap();
+    assert!(terminals.is_empty());
+    screen
+        .update_pane_metadata(plugin, "issue".into(), Some(42.into()))
+        .unwrap();
+    let transfer = screen
+        .take_released_tab_for_warp(None, TAB_0, vec![], prepared)
+        .unwrap();
+    assert_eq!(transfer.tiled_layout.run, Some(run));
+    assert_eq!(transfer.tiled_layout.metadata["issue"], 42);
+}
+
+#[test]
+fn pane_metadata_growth_shares_capacity_with_pending_layouts() {
+    use yinz_types::data::{MAX_PANE_METADATA_BYTES, MAX_SESSION_METADATA_BYTES};
+    let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+    new_tab(&mut screen, 1, TAB_0);
+    let id = PaneId::Terminal(TerminalId::new(1));
+    let update =
+        |screen: &mut Screen, key: &str, value| screen.update_pane_metadata(id, key.into(), value);
+    // Leave exactly one pane's allowance while another tab's layout is in flight.
+    screen
+        .new_tab(TabId::new(2), (vec![], vec![]), None, None)
+        .unwrap();
+    screen
+        .core
+        .tabs
+        .get_mut(&TabId::new(2))
+        .unwrap()
+        .pending_metadata_bytes = MAX_SESSION_METADATA_BYTES - MAX_PANE_METADATA_BYTES;
+    let exact = serde_json::Value::String("a".repeat(MAX_PANE_METADATA_BYTES - 8));
+    assert!(update(&mut screen, "x", Some(exact.clone())).unwrap());
+    assert!(update(&mut screen, "y", Some(0.into())).is_err());
+    assert_eq!(screen.get_pane_info(id).unwrap().metadata["x"], exact);
+    assert!(update(&mut screen, "x", Some(3.into())).unwrap());
+    assert!(update(&mut screen, "y", Some(0.into())).unwrap());
+    assert!(update(&mut screen, "x", None).unwrap());
+    screen
+        .core
+        .tabs
+        .get_mut(&TabId::new(2))
+        .unwrap()
+        .pending_metadata_bytes = MAX_SESSION_METADATA_BYTES - 7;
+    assert!(update(&mut screen, "y", Some("longer".into())).is_err());
+    assert!(update(&mut screen, "y", None).unwrap());
+    let mut value = serde_json::json!(0);
+    for _ in 0..31 {
+        value = serde_json::Value::Array(vec![value]);
+    }
+    screen.recover_pending_tab(TabId::new(2), None).unwrap();
+    assert!(update(&mut screen, "x", Some(value.clone())).unwrap());
+    assert!(update(
+        &mut screen,
+        "x",
+        Some(serde_json::Value::Array(vec![value]))
+    )
+    .is_err());
+}
+
+#[test]
+fn pane_metadata_rejection_returns_the_adopted_tab_before_answering() {
+    let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+    new_tab(&mut screen, 1, TAB_0);
+    let (to_pty, pty) = channels::unbounded();
+    screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
+    let (tx, rx) = crossbeam::channel::bounded(1);
+    let mut payload = yinz_types::data::WarpedTab::default();
+    payload
+        .tiled_layout
+        .metadata
+        .insert("x".into(), "x".repeat(65536).into());
+    payload.tiled_panes.push(WarpedPane::default());
+    let id = TerminalId::new(42);
+    let adopted = yinz_bus::pty::AdoptedTabPanes {
+        tiled: vec![yinz_bus::pty::AdoptedPane {
+            terminal_id: id,
+            cmd: RunCommand::default(),
+            buffered: vec![],
+            child_exit_status: None,
+        }],
+        floating: vec![],
+    };
+    screen
+        .place_adopted_tab(
+            payload,
+            adopted,
+            ClientId::new(1),
+            false,
+            None,
+            Some(tx),
+            None,
+        )
+        .unwrap();
+    assert_eq!(screen.core.tabs.len(), 1);
+    let (
+        PtyInstruction::GiveBackAdoptedTab {
+            terminals,
+            reason,
+            placed,
+            ..
+        },
+        _,
+    ) = pty.try_recv().unwrap()
+    else {
+        panic!("expected to give the tab back")
+    };
+    assert_eq!(terminals, vec![(id, false)]);
+    assert!(reason.contains("64 KiB"));
+    assert!(rx.is_empty());
+    placed.send(Err(anyhow::anyhow!(reason))).unwrap();
+    assert!(rx.try_recv().unwrap().is_err());
+}
+
+#[test]
+fn pane_metadata_reservations_survive_overlapping_warps_and_held_rollback() {
+    use yinz_bus::warp::{pane_warp_reply, AdoptedPaneFinish};
+    use yinz_types::data::{WarpPlacement, MAX_SESSION_METADATA_BYTES};
+    let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+    let client = ClientId::new(1);
+    for n in 1..=3 {
+        new_tab(&mut screen, n, TabId::new(n as usize));
+    }
+    let (tx, messages) = channels::unbounded();
+    screen.core.bus.senders.to_screen = Some(SenderWithContext::new(tx));
+    let mut outgoing = vec![];
+    for n in 1..=2 {
+        let id = TerminalId::new(n);
+        let pane = PaneId::Terminal(id);
+        screen
+            .update_pane_metadata(pane, "x".into(), Some(n.into()))
+            .unwrap();
+        let terminal = screen
+            .core
+            .tabs
+            .get_mut(&TabId::new(n as usize))
+            .unwrap()
+            .get_pane_with_id_mut(pane)
+            .unwrap()
+            .terminal_mut()
+            .unwrap();
+        terminal.hold(Some(17), false, warp_restart_fixture());
+        let held = terminal.held_for_warp().unwrap();
+        let (reply, rx) = pane_warp_reply();
+        screen
+            .warp_pane(
+                true,
+                true,
+                true,
+                true,
+                Some(pane),
+                "elsewhere".into(),
+                WarpPlacement::FocusedTab,
+                client,
+                reply,
+                warp_deadline(),
+            )
+            .unwrap();
+        screen.pane_released_for_warp(id, Ok(released_for_warp(ReleasedPane::Held(held))));
+        outgoing.push(
+            rx.recv_timeout(yinz_test_support::default_timeout())
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    // Each released map serializes to seven bytes.
+    screen
+        .core
+        .tabs
+        .get_mut(&TabId::new(3))
+        .unwrap()
+        .pending_metadata_bytes = MAX_SESSION_METADATA_BYTES - 14;
+    let competing = PaneId::Terminal(TerminalId::new(3));
+    assert!(screen
+        .update_pane_metadata(competing, "x".into(), Some(3.into()))
+        .is_err());
+    drop(outgoing.pop().unwrap());
+    let (ScreenInstruction::PaneWarpFinished(id), _) = messages
+        .try_iter()
+        .find(|(msg, _)| matches!(msg, ScreenInstruction::PaneWarpFinished(_)))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    screen.warp.finish_pane_warp(id);
+    assert!(screen
+        .update_pane_metadata(competing, "x".into(), Some(3.into()))
+        .unwrap());
+    assert!(screen.check_metadata_capacity(1).is_err());
+    let (payload, hold) = outgoing.pop().unwrap();
+    let id = TerminalId::new(44);
+    let mut finish = Some(AdoptedPaneFinish {
+        terminal_id: id,
+        recovery: String::new(),
+        held: true,
+        placed: crossbeam::channel::bounded(1).0,
+        hold: Some(hold),
+    });
+    assert_eq!(payload.held.as_ref().unwrap().exit_status, Some(17));
+    screen
+        .place_adopted_pane(
+            id,
+            *payload,
+            WarpPlacement::FocusedTab,
+            client,
+            warp_restart_fixture(),
+            vec![],
+            None,
+            &mut finish,
+        )
+        .unwrap();
+    assert!(screen.warp.released_metadata_bytes.is_empty());
+    assert_eq!(screen.warp.staged_metadata[&PaneId::Terminal(id)]["x"], 1);
+    assert!(screen.check_metadata_capacity(1).is_err());
+}
+
+#[test]
+fn pane_metadata_rollback_reclaims_capacity_for_groups_and_whole_tabs() {
+    use yinz_bus::pty::{AdoptedPane, AdoptedTabPanes};
+    use yinz_types::data::{WarpPlacement, MAX_SESSION_METADATA_BYTES};
+    for whole_tab in [false, true] {
+        let mut screen = screen_with_a_stack_list();
+        let client = ClientId::new(1);
+        let first = PaneId::Terminal(TerminalId::new(1));
+        screen
+            .update_pane_metadata(first, "x".into(), Some(7.into()))
+            .unwrap();
+        let root = PaneId::Terminal(TerminalId::new(3));
+        let (tab, terminals, prepared) = if whole_tab {
+            screen.check_tab_can_be_warped(Some(TAB_0), client).unwrap()
+        } else {
+            screen
+                .prepare_pane_group(Some(root), client)
+                .unwrap()
+                .unwrap()
+        };
+        let released = terminals
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    Ok(released_for_warp(ReleasedPane::Local(ReleasedPtyHost {
+                        host_id: SupervisorId::new(format!("host-{id}")),
+                        host_pid: ProcessId::new(1),
+                        control_socket: Some("/test".into()),
+                    }))),
+                )
+            })
+            .collect();
+        let hold = yinz_bus::warp::PaneWarpHold::new(screen.core.bus.senders.clone());
+        let payload = screen
+            .take_released_tab_for_warp(Some(&hold), tab, released, prepared)
+            .unwrap();
+        screen
+            .core
+            .tabs
+            .get_mut(&TabId::new(1))
+            .unwrap()
+            .pending_metadata_bytes = MAX_SESSION_METADATA_BYTES - 7;
+        assert!(screen
+            .update_pane_metadata(
+                PaneId::Terminal(TerminalId::new(9)),
+                "y".into(),
+                Some(1.into())
+            )
+            .is_err());
+        let mut next = 20;
+        let mut adopt = |_| {
+            next += 1;
+            AdoptedPane {
+                terminal_id: TerminalId::new(next),
+                cmd: warp_restart_fixture(),
+                buffered: vec![],
+                child_exit_status: None,
+            }
+        };
+        let adopted = AdoptedTabPanes {
+            tiled: payload.tiled_panes.iter().map(&mut adopt).collect(),
+            floating: payload.floating_panes.iter().map(adopt).collect(),
+        };
+        let (tx, updates) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+        screen
+            .place_adopted_tab(
+                *payload,
+                adopted,
+                client,
+                whole_tab,
+                (!whole_tab).then_some(WarpPlacement::FocusedTab),
+                None,
+                Some(hold),
+            )
+            .unwrap();
+        assert!(screen.warp.released_metadata_bytes.is_empty());
+        assert!(screen.check_metadata_capacity(1).is_err());
+        let (tiled, floats) = updates
+            .try_iter()
+            .find_map(|(instruction, _)| match instruction {
+                PluginInstruction::NewTab(_, _, Some(tiled), Some(floats), ..) => {
+                    Some((tiled, floats))
+                },
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            yinz_types::input::layout::layout_metadata_bytes(&tiled, &floats).unwrap(),
+            7
+        );
+    }
 }

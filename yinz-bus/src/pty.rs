@@ -356,14 +356,14 @@ pub enum PtyInstruction {
     OverrideLayout(
         Option<PathBuf>,        // CWD
         Option<TerminalAction>, // Default Shell
-        Vec<TabId>,             // surplus tabs to close after successful application
+        crate::screen::OverrideTabCleanup,
         Vec<(
             TabId,
             TabLayoutInfo,
             HashMap<RunPluginOrAlias, Vec<PluginId>>,
         )>, // (resolved ID, layout, plugin_ids) per tab
-        bool,                   // retain_existing_terminal_panes
-        bool,                   // retain_existing_plugin_panes
+        bool, // retain_existing_terminal_panes
+        bool, // retain_existing_plugin_panes
         ClientId,
         Option<NotificationEnd>,
     ),
@@ -418,6 +418,13 @@ pub enum PtyInstruction {
         /// The adopter's `placed` channel, told once the terminal is given back.
         placed: Option<crossbeam::channel::Sender<Result<()>>>,
     },
+    /// Release an unplaced tab before the source gets permission to reclaim it.
+    GiveBackAdoptedTab {
+        terminals: Vec<(TerminalId, bool)>,
+        reason: String,
+        placed: crossbeam::channel::Sender<Result<()>>,
+        hold: Option<crate::warp::PaneWarpHold>,
+    },
     /// Give up every supervisor in a tab at once.
     ///
     /// Batched rather than looped by the caller because the reply is what Screen
@@ -454,7 +461,7 @@ pub enum PtyInstruction {
     AdoptTab {
         payload: Box<WarpedTab>,
         client_id: ClientId,
-        is_rollback: bool,
+        hold: Option<crate::warp::PaneWarpHold>,
         response_channel: crossbeam::channel::Sender<Result<()>>,
     },
     /// Set aside a tab's adopted terminals for the `NewTab` that will place them.

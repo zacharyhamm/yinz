@@ -139,6 +139,7 @@ impl<'a> KdlLayoutParser<'a> {
             || property_name == "expanded"
             || property_name == "exclude_from_sync"
             || property_name == "contents_file"
+            || property_name == "metadata"
             || property_name == "default_fg"
             || property_name == "default_bg"
             || property_name == "agent"
@@ -168,6 +169,7 @@ impl<'a> KdlLayoutParser<'a> {
             || property_name == "height"
             || property_name == "pinned"
             || property_name == "contents_file"
+            || property_name == "metadata"
             || property_name == "default_fg"
             || property_name == "default_bg"
             || property_name == "agent"
@@ -794,6 +796,7 @@ impl<'a> KdlLayoutParser<'a> {
                     .unwrap_or_default(),
             };
             tabs.push(yinz_types::pane_tabs::PaneTabDescriptor {
+                metadata: child.metadata.clone(),
                 label,
                 location: plugin.location_for_serialization(),
                 configuration,
@@ -876,12 +879,63 @@ impl<'a> KdlLayoutParser<'a> {
             children_are_stacked,
             is_expanded_in_stack,
             pane_initial_contents,
+            metadata: self.parse_pane_metadata(kdl_node)?,
             default_fg,
             default_bg,
             ..Default::default()
         };
         self.parse_pane_tabs(kdl_node, None, &mut pane)?;
         Ok(pane)
+    }
+    fn parse_pane_metadata(
+        &self,
+        kdl_node: &KdlNode,
+    ) -> Result<yinz_types::data::PaneMetadataMap, ConfigError> {
+        let mut metadata = Default::default();
+        self.merge_pane_metadata(kdl_node, &mut metadata)?;
+        Ok(metadata)
+    }
+
+    fn merge_pane_metadata(
+        &self,
+        kdl_node: &KdlNode,
+        metadata: &mut yinz_types::data::PaneMetadataMap,
+    ) -> Result<(), ConfigError> {
+        if !self.pane_templates.contains_key("metadata") {
+            Self::reject_metadata_child(kdl_node)?;
+        }
+        let Some(entry) = kdl_node.get("metadata") else {
+            return Ok(());
+        };
+        let invalid = |reason: String| {
+            ConfigError::new_layout_kdl_error(
+                format!("Invalid pane metadata: {reason}"),
+                entry.span().offset(),
+                entry.span().len(),
+            )
+        };
+        let text = entry
+            .value()
+            .as_string()
+            .ok_or_else(|| invalid("expected a JSON object in a string".into()))?;
+        metadata.extend(
+            serde_json::from_str::<yinz_types::data::PaneMetadataMap>(text)
+                .map_err(|err| invalid(err.to_string()))?,
+        );
+        yinz_types::data::pane_metadata_bytes(metadata).map_err(|err| invalid(err.into()))?;
+        Ok(())
+    }
+    fn reject_metadata_child(node: &KdlNode) -> Result<(), ConfigError> {
+        if let Some(child) = node
+            .children()
+            .and_then(|children| children.get("metadata"))
+        {
+            return Err(kdl_parsing_error!(
+                r##"Pane metadata must be an inline JSON property, for example metadata=r#"{"key":"value"}"#"##.into(),
+                child
+            ));
+        }
+        Ok(())
     }
     fn parse_floating_pane_node(
         &self,
@@ -944,6 +998,7 @@ impl<'a> KdlLayoutParser<'a> {
             pinned,
             borderless,
             pane_initial_contents,
+            metadata: self.parse_pane_metadata(kdl_node)?,
             default_fg,
             default_bg,
             ..Default::default()
@@ -1061,6 +1116,7 @@ impl<'a> KdlLayoutParser<'a> {
                     &mut pane_template,
                     pane_template_kdl_node,
                 )?;
+                self.merge_pane_metadata(kdl_node, &mut pane_template.metadata)?;
                 pane_template.run = self.merge_run(&pane_template.run, &run, kdl_node)?;
                 self.apply_line_number(kdl_node, &mut pane_template.run)?;
                 if let Some(pane_template_run_command) = pane_template.run.as_mut() {
@@ -1124,6 +1180,8 @@ impl<'a> KdlLayoutParser<'a> {
         pane_template: PaneOrFloatingPane,
         pane_template_kdl_node: &KdlNode,
     ) -> Result<FloatingPaneLayout, ConfigError> {
+        // Floating template consumers do not insert child panes.
+        Self::reject_metadata_child(kdl_node)?;
         match pane_template {
             PaneOrFloatingPane::Pane(_) => {
                 let pane_template_name = kdl_get_string_property_or_child_value_with_error!(
@@ -1155,6 +1213,7 @@ impl<'a> KdlLayoutParser<'a> {
                     &start_suspended,
                     kdl_node,
                 )?;
+                self.merge_pane_metadata(kdl_node, &mut pane_template.metadata)?;
                 pane_template.run = self.merge_run(&pane_template.run, &run, kdl_node)?;
                 self.apply_line_number(kdl_node, &mut pane_template.run)?;
                 if let Some(pane_template_run_command) = pane_template.run.as_mut() {
@@ -1210,6 +1269,7 @@ impl<'a> KdlLayoutParser<'a> {
                     &start_suspended,
                     kdl_node,
                 )?;
+                self.merge_pane_metadata(kdl_node, &mut pane_template.metadata)?;
                 pane_template.run = self.merge_run(&pane_template.run, &run, kdl_node)?;
                 self.apply_line_number(kdl_node, &mut pane_template.run)?;
                 if let Some(pane_template_run_command) = pane_template.run.as_mut() {
@@ -1407,6 +1467,7 @@ impl<'a> KdlLayoutParser<'a> {
                 template_name,
                 (
                     PaneOrFloatingPane::Either(TiledPaneLayout {
+                        metadata: self.parse_pane_metadata(kdl_node)?,
                         focus,
                         run,
                         ..Default::default()
@@ -1426,6 +1487,7 @@ impl<'a> KdlLayoutParser<'a> {
                 template_name,
                 (
                     PaneOrFloatingPane::FloatingPane(FloatingPaneLayout {
+                        metadata: self.parse_pane_metadata(kdl_node)?,
                         focus,
                         run,
                         height,
@@ -1463,6 +1525,7 @@ impl<'a> KdlLayoutParser<'a> {
                 (
                     PaneOrFloatingPane::Pane(TiledPaneLayout {
                         borderless,
+                        metadata: self.parse_pane_metadata(kdl_node)?,
                         focus,
                         split_size,
                         run,
@@ -2961,6 +3024,24 @@ impl<'a> KdlLayoutParser<'a> {
                 tab_cwd,
             )?
         };
+        let mut bytes = 0;
+        let explicit_tabs = layout
+            .tabs
+            .iter()
+            .map(|(_, tiled, floating)| (tiled, floating));
+        let implicit_tab = layout.template.as_ref().filter(|_| layout.tabs.is_empty());
+        for (tiled, floating) in
+            explicit_tabs.chain(implicit_tab.map(|(tiled, floating)| (tiled, floating)))
+        {
+            bytes += yinz_types::input::layout::layout_metadata_bytes(tiled, floating)
+                .map_err(|reason| kdl_parsing_error!(reason.to_owned(), layout_node))?;
+        }
+        if bytes > yinz_types::data::MAX_SESSION_METADATA_BYTES {
+            return Err(kdl_parsing_error!(
+                "session pane metadata exceeds 4 MiB".to_owned(),
+                layout_node
+            ));
+        }
         self.validate_bubblewrap_layout(&layout, layout_node)?;
         Ok(layout)
     }

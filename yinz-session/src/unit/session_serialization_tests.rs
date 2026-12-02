@@ -90,6 +90,32 @@ fn editor_line_numbers_survive_tiled_and_floating_session_serialization() {
 }
 
 #[test]
+fn pane_metadata_round_trips_through_tiled_and_floating_layouts() {
+    let mut tab = TabLayoutManifest::default();
+    let reference = serde_json::json!({"project": "infra", "ids": [7, null]});
+    for panes in [&mut tab.tiled_panes, &mut tab.floating_panes] {
+        panes.push(PaneLayoutManifest {
+            metadata: BTreeMap::from([("swamp.issue".into(), reference.clone())]),
+            geom: PaneGeom {
+                rows: Dimension::fixed(10),
+                cols: Dimension::fixed(40),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    let manifest = GlobalLayoutManifest {
+        tabs: vec![("issues".into(), tab)],
+        ..Default::default()
+    };
+    let (saved, _) = serialize_session_layout(manifest).unwrap();
+    let layout = yinz_config::kdl::layout::from_kdl(&saved, None, None, None).unwrap();
+    let (_, tiled, floating) = &layout.tabs()[0];
+    assert_eq!(tiled.children[0].metadata["swamp.issue"], reference);
+    assert_eq!(floating[0].metadata["swamp.issue"], reference);
+}
+
+#[test]
 fn geoms() {
     let geoms = PANEGEOMS_JSON[0]
         .iter()
@@ -1046,12 +1072,14 @@ fn pane_tabs_serialize_descriptors_configuration_and_selected_index() {
         active: 1,
         tabs: vec![
             PaneTabDescriptor {
+                metadata: [("yinz.issue".into(), serde_json::json!(1))].into(),
                 label: "Files".into(),
                 location: "yinz:strider".into(),
                 initial_cwd: Some(PathBuf::from("/tmp/files")),
                 configuration: BTreeMap::new(),
             },
             PaneTabDescriptor {
+                metadata: [("yinz.issue".into(), serde_json::json!(2))].into(),
                 label: "Files!".into(),
                 location: "yinz:strider".into(),
                 initial_cwd: None,

@@ -202,6 +202,7 @@ fn a_remote_handoff_without_a_command_arrives_as_no_remote_pane() {
 
     let adopt_pane = |cmd| ProtoAction {
         action_type: Some(ActionType::AdoptPane(ProtoAdoptPaneAction {
+            metadata_json: None,
             terminal_state: None,
             agent_tracking_json: None,
             agent_theme_json: None,
@@ -1315,6 +1316,7 @@ fn test_client_messages() {
     for first_run in [true, false] {
         let pane = WarpedPane {
             terminal_state: None,
+            metadata: Default::default(),
             terminal_state_warning: None,
             recovery_output: vec![],
             agent_tracking: None,
@@ -1420,6 +1422,7 @@ fn test_client_messages() {
         action: Action::AdoptPane {
             payload: Box::new(WarpedPane {
                 terminal_state: None,
+                metadata: Default::default(),
                 terminal_state_warning: None,
                 recovery_output: vec![],
                 agent_tracking: None,
@@ -1467,6 +1470,7 @@ fn test_client_messages() {
         action: Action::AdoptPane {
             payload: Box::new(WarpedPane {
                 terminal_state: None,
+                metadata: Default::default(),
                 terminal_state_warning: None,
                 recovery_output: vec![],
                 agent_tracking: None,
@@ -1514,6 +1518,7 @@ fn test_client_messages() {
         action: Action::AdoptPane {
             payload: Box::new(WarpedPane {
                 terminal_state: None,
+                metadata: Default::default(),
                 terminal_state_warning: None,
                 recovery_output: vec![],
                 agent_tracking: None,
@@ -1623,6 +1628,7 @@ fn test_client_messages() {
                 tiled_panes: vec![
                     WarpedPane {
                         terminal_state: None,
+                        metadata: Default::default(),
                         terminal_state_warning: None,
                         recovery_output: vec![],
                         agent_tracking: None,
@@ -1650,6 +1656,7 @@ fn test_client_messages() {
                     // the same message.
                     WarpedPane {
                         terminal_state: None,
+                        metadata: Default::default(),
                         terminal_state_warning: None,
                         recovery_output: vec![],
                         agent_tracking: None,
@@ -1688,6 +1695,7 @@ fn test_client_messages() {
                 ],
                 floating_panes: vec![WarpedPane {
                     terminal_state: None,
+                    metadata: Default::default(),
                     terminal_state_warning: None,
                     recovery_output: vec![],
                     agent_tracking: None,
@@ -3141,6 +3149,7 @@ fn test_client_messages() {
                     already_running: true,
                     pane_initial_contents: Some("pane_initial_contents".to_owned()),
                     logical_position: Some(15),
+                    metadata: [("swamp.issue".into(), serde_json::json!({"id": 41}))].into(),
                     default_fg: None,
                     default_bg: None,
                 },
@@ -5140,6 +5149,7 @@ fn test_server_messages() {
         warp_companions: true,
         warp_held_terminals: false,
         warp_agent_tracking: false,
+        warp_pane_metadata: false,
         warp_terminal_state: 0,
         signal_quit: false,
         update_protocol: 0,
@@ -5151,6 +5161,7 @@ fn test_server_messages() {
         warp_companions: true,
         warp_held_terminals: true,
         warp_agent_tracking: true,
+        warp_pane_metadata: true,
         warp_terminal_state: 2,
         signal_quit: true,
         update_protocol: 0,
@@ -5755,6 +5766,7 @@ fn warp_companion_relationships_roundtrip_and_reject_malformed_groups() {
         action: Action::AdoptPane {
             payload: Box::new(WarpedPane {
                 terminal_state: None,
+                metadata: Default::default(),
                 terminal_state_warning: None,
                 recovery_output: vec![],
                 agent_tracking: None,
@@ -6381,6 +6393,7 @@ fn signal_quit_capability_defaults_to_false_for_older_servers() {
             ServerToClientMsg::Connected {
                 signal_quit: false,
                 warp_agent_tracking: false,
+                warp_pane_metadata: false,
                 warp_terminal_state: 0,
                 update_protocol: 0,
                 server_version,
@@ -6398,6 +6411,7 @@ fn signal_quit_capability_defaults_to_false_for_older_servers() {
         ServerToClientMsg::Connected {
             signal_quit: false,
             warp_agent_tracking: false,
+            warp_pane_metadata: false,
             warp_terminal_state: 0,
             update_protocol: 0,
             server_version,

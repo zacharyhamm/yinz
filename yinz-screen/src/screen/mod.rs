@@ -77,7 +77,7 @@ use {
     yinz_types::data::EventType, yinz_types::data::LayoutInfo, yinz_types::data::LayoutWithError,
     yinz_types::data::NotificationInfo, yinz_types::data::OverlayPlacement,
     yinz_types::data::PaneInfo, yinz_types::data::PluginTag, yinz_types::data::RemotePaneHandoff,
-    yinz_types::data::SessionInfo, yinz_types::data::TabInfo, yinz_types::data::WarpedTab,
+    yinz_types::data::SessionInfo, yinz_types::data::TabInfo,
 };
 use {yinz_types::input::command::RunCommand, yinz_types::input::command::TerminalAction};
 use {
@@ -477,6 +477,7 @@ fn format_guest_modal_shortcut(keys: &[KeyWithModifier]) -> Vec<String> {
 /// screen has stopped moving.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedTabWarp {
+    supports_metadata: bool,
     relationships: Option<yinz_types::data::WarpRelationships>,
     slots: Vec<PaneId>,
     pane_group: bool,
@@ -562,11 +563,13 @@ pub(super) enum ThemePolicy {
 
 /// The channel a warp's caller waits on for the serialized pane or tab, or for the reason it
 /// could not be produced.
-type WarpReplySender<T> = crossbeam::channel::Sender<Result<Box<T>, String>>;
+type TabWarpReplySender =
+    crossbeam::channel::Sender<Result<yinz_bus::warp::ReleasedTabWarp, String>>;
 
 /// A parked pane warp's caller, and what is needed to take the pane back if that
 /// caller is gone by the time it is released.
 pub(crate) struct ParkedPaneWarp {
+    supports_metadata: bool,
     pub(crate) response_channel: yinz_bus::warp::PaneWarpReply,
     pub(crate) hold: yinz_bus::warp::PaneWarpHold,
     pub(crate) placement: yinz_types::data::WarpPlacement,
@@ -684,6 +687,9 @@ struct CommandPaletteController {
 }
 
 struct WarpController {
+    /// Released metadata still owned by each outgoing transfer.
+    released_metadata_bytes: HashMap<u64, usize>,
+    staged_metadata: HashMap<PaneId, yinz_types::data::PaneMetadataMap>,
     warped_tab_groups: HashMap<(String, u32), u32>,
     /// Warps waiting on the pty thread, keyed by the terminal id being released.
     ///
@@ -716,14 +722,7 @@ struct WarpController {
     pending_group_placements: HashMap<TabId, warp_ops::GroupPlacement>,
     pending_tab_adoptions: HashMap<TabId, crossbeam::channel::Sender<Result<()>>>,
     pending_warp_relationships: HashMap<TabId, yinz_types::data::WarpRelationships>,
-    pending_tab_warps: HashMap<
-        TabId,
-        (
-            WarpReplySender<WarpedTab>,
-            PreparedTabWarp,
-            std::time::Instant,
-        ),
-    >,
+    pending_tab_warps: HashMap<TabId, (TabWarpReplySender, PreparedTabWarp, std::time::Instant)>,
 }
 
 struct MigrationController {
@@ -1559,6 +1558,8 @@ impl Screen {
             warp: WarpController {
                 warped_tab_groups: HashMap::new(),
                 pending_warps: HashMap::new(),
+                released_metadata_bytes: HashMap::new(),
+                staged_metadata: HashMap::new(),
                 in_flight_pane_warps: 0,
                 pending_pane_groups: HashMap::new(),
                 pending_group_placements: HashMap::new(),
@@ -2151,6 +2152,13 @@ impl Screen {
         let requester_live = self.core.bus.senders.session.owns_attachment(client_id);
         let departed = self.departed_follow_source();
         let applied = (|| {
+            if let Some(tab) = self.core.tabs.get_mut(&tab_id) {
+                tab.pending_metadata_bytes = 0;
+            }
+            let bytes =
+                yinz_types::input::layout::layout_metadata_bytes(&layout, &floating_panes_layout)
+                    .map_err(|e| anyhow!(e))?;
+            self.check_metadata_capacity(bytes)?;
             if !self.core.tabs.contains_key(&tab_id) {
                 let message = format!("Tab with index {tab_id} not found. Cannot apply layout!");
                 return Err(anyhow!(message));
@@ -3027,6 +3035,69 @@ impl Screen {
         }
     }
 
+    fn check_metadata_capacity(&self, additional: usize) -> Result<()> {
+        if additional == 0 {
+            return Ok(());
+        }
+        self.check_resulting_metadata_capacity(additional, self.core.tabs.values())
+    }
+
+    fn check_resulting_metadata_capacity<'a>(
+        &self,
+        projected_bytes: usize,
+        unchanged_tabs: impl Iterator<Item = &'a Tab>,
+    ) -> Result<()> {
+        let mut bytes = projected_bytes + self.warp.released_metadata_bytes.values().sum::<usize>();
+        for tab in unchanged_tabs {
+            bytes += tab.retained_metadata_bytes().map_err(|e| anyhow!(e))?;
+        }
+        for map in self.warp.staged_metadata.values() {
+            bytes += yinz_types::data::pane_metadata_bytes(map).map_err(|e| anyhow!(e))?;
+        }
+        anyhow::ensure!(
+            bytes <= yinz_types::data::MAX_SESSION_METADATA_BYTES,
+            "session pane metadata exceeds 4 MiB"
+        );
+        Ok(())
+    }
+
+    fn update_pane_metadata(
+        &mut self,
+        pane_id: PaneId,
+        key: String,
+        value: Option<serde_json::Value>,
+    ) -> Result<bool, String> {
+        use yinz_types::data::pane_metadata_bytes;
+        let (tab, pane) = self
+            .core
+            .tabs
+            .values()
+            .find_map(|tab| tab.get_pane_with_id(pane_id).map(|pane| (tab, pane)))
+            .ok_or_else(|| format!("Pane {pane_id} not found"))?;
+        let current = pane.metadata();
+        if current.get(&key) == value.as_ref() {
+            return Ok(false);
+        }
+        let mut updated = current.clone();
+        if let Some(value) = value {
+            if self.warp.metadata_write_blocked(pane_id)
+                || self
+                    .warp
+                    .metadata_write_blocked(tab.pane_owner_for_extraction(pane_id))
+            {
+                return Err("destination does not support pane metadata".into());
+            }
+            updated.insert(key, value);
+            let bytes = pane_metadata_bytes(&updated)?;
+            self.check_metadata_capacity(bytes.saturating_sub(pane_metadata_bytes(current)?))
+                .map_err(|e| e.to_string())?;
+        } else {
+            updated.remove(&key);
+        }
+        self.with_pane(pane_id, |pane| *pane.metadata_mut() = updated);
+        Ok(true)
+    }
+
     /// Run `f` against `pane_id` wherever it lives.
     pub(super) fn with_pane<R>(
         &mut self,
@@ -3228,6 +3299,7 @@ impl Screen {
         {
             gate.layout_released();
         }
+        self.warp.staged_metadata.remove(&id);
         self.agents.discard_staged_transfer(id);
         self.notices.forget_notification_assemblies(id);
         self.retire_agent_event_pane(id, "pane_closed");
@@ -4279,7 +4351,15 @@ impl Screen {
                         default_fg,
                         default_bg,
                     )
-                    .with_pane_tabs(p.pane_tabs());
+                    .with_pane_state(
+                        p.metadata(),
+                        p.pane_tabs(),
+                        p.pending_pane_tabs_layout(),
+                        |id| {
+                            tab.get_pane_with_id(id)
+                                .map(|member| member.metadata().clone())
+                        },
+                    );
                     (
                         pane_id,
                         purpose.apply_agent(pane, p.terminal().and_then(|term| term.agent_info())),
@@ -4332,7 +4412,15 @@ impl Screen {
                     default_fg,
                     default_bg,
                 )
-                .with_pane_tabs(p.pane_tabs());
+                .with_pane_state(
+                    p.metadata(),
+                    p.pane_tabs(),
+                    p.pending_pane_tabs_layout(),
+                    |id| {
+                        tab.get_pane_with_id(id)
+                            .map(|member| member.metadata().clone())
+                    },
+                );
                 (
                     pane_id,
                     purpose.apply_agent(pane, p.terminal().and_then(|term| term.agent_info())),

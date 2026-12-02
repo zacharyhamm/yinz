@@ -106,6 +106,7 @@ fn only_client_keyboard_completion_waits_for_plugin_input() {
         layout: PaneTabsLayout {
             active: 0,
             tabs: vec![PaneTabDescriptor {
+                metadata: Default::default(),
                 label: "Plugin".into(),
                 location: "yinz:strider".into(),
                 initial_cwd: None,

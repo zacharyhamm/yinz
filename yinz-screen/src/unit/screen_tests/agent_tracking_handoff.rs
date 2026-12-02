@@ -1221,7 +1221,16 @@ fn warp_tracking_rejects_an_incompatible_destination_before_release() {
         let reason = if whole_tab {
             let (tx, rx) = crossbeam::channel::bounded(1);
             source
-                .warp_tab(true, true, false, Some(TabId::new(0)), CLIENT, tx, deadline)
+                .warp_tab(
+                    true,
+                    true,
+                    false,
+                    true,
+                    Some(TabId::new(0)),
+                    CLIENT,
+                    tx,
+                    deadline,
+                )
                 .unwrap();
             rx.try_recv().unwrap().unwrap_err()
         } else {
@@ -1231,6 +1240,7 @@ fn warp_tracking_rejects_an_incompatible_destination_before_release() {
                     true,
                     true,
                     false,
+                    true,
                     Some(PANE),
                     "destination".into(),
                     yinz_types::data::WarpPlacement::NewTab,

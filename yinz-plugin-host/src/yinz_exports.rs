@@ -483,7 +483,18 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                     })
                     .context("failed to send pane tabs command")?;
                 let result = receive.recv().context("pane tabs response disconnected")?;
-                return value(result.map_err(guest_error)?);
+                let mut info = result.map_err(guest_error)?;
+                if let Some(info) = &mut info
+                    && !permissions::has_permission(
+                        env,
+                        yinz_types::data::PermissionType::ReadApplicationState,
+                    )
+                {
+                    for slot in &mut info.tabs {
+                        slot.descriptor.metadata.clear();
+                    }
+                }
+                return value(info);
             },
             command @ (PluginCommand::CreateMultipane(_)
             | PluginCommand::UpdateMultipane(_)
@@ -589,6 +600,14 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             PluginCommand::SaveSession => return save_session(env).map_err(guest_error),
             PluginCommand::CurrentSessionLastSavedTime => {
                 return current_session_last_saved_time(env)
+            },
+            PluginCommand::SetPaneMetadata(pane, key, value) => {
+                return pane_control::update_pane_metadata(env, pane, key, Some(value))
+                    .map_err(guest_error)
+            },
+            PluginCommand::RemovePaneMetadata(pane, key) => {
+                return pane_control::update_pane_metadata(env, pane, key, None)
+                    .map_err(guest_error)
             },
             PluginCommand::GetPaneInfo(pane_id) => return get_pane_info(env, pane_id),
             PluginCommand::GetTabInfo(tab_id) => return get_tab_info(env, tab_id),

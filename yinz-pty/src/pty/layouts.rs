@@ -41,7 +41,7 @@ struct PendingLayoutSpawn {
 pub(super) struct PendingLayoutOverride {
     pub(super) cwd: Option<PathBuf>,
     pub(super) default_shell: Option<TerminalAction>,
-    pub(super) tabs_to_close: Vec<TabId>,
+    pub(super) tab_cleanup: yinz_bus::screen::OverrideTabCleanup,
     pub(super) tabs: Vec<(
         TabId,
         TabLayoutInfo,
@@ -658,7 +658,7 @@ impl Pty {
                 .send_to_screen(ScreenInstruction::OverrideLayoutComplete(
                     all_tab_results,
                     failed_tabs,
-                    pending.tabs_to_close,
+                    pending.tab_cleanup,
                     pending.retain_existing_terminal_panes,
                     pending.retain_existing_plugin_panes,
                     pending.client_id,

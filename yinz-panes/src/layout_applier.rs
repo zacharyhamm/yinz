@@ -5,7 +5,7 @@ use yinz_types::internal_ids::PluginId;
 use yinz_types::internal_ids::TerminalId;
 use yinz_types::multiplayer::AttachedClients;
 
-use crate::pane::{get_next_terminal_position, HoldForCommand, Pane};
+use crate::pane::{get_next_terminal_position, HoldForCommand, Pane, PluginPaneControl};
 use crate::resize_pty;
 
 use crate::{
@@ -162,7 +162,14 @@ impl PreparedTiledLayout {
     }
 }
 
+#[derive(Default)]
+pub struct OverrideMetadata {
+    pub closed_panes: HashSet<PaneId>,
+    pub new_pane_bytes: usize,
+}
+
 struct PreparedLayout {
+    metadata: OverrideMetadata,
     tiled: Vec<(TiledPaneLayout, PaneGeom)>,
     floating: Vec<PaneGeom>,
     retained_floating: Vec<(PaneId, PaneGeom)>,
@@ -303,7 +310,10 @@ impl<'a> LayoutApplier<'a> {
         retain_terminals: bool,
         retain_plugins: bool,
         client_id: ClientId,
-    ) -> Result<()> {
+    ) -> Result<OverrideMetadata> {
+        // Even a slot matched to a live pane must carry valid incoming maps.
+        yinz_types::input::layout::layout_metadata_bytes(layout, floating)
+            .map_err(|e| anyhow!(e))?;
         self.prepare_layout(
             Some(layout),
             Some(floating),
@@ -313,7 +323,7 @@ impl<'a> LayoutApplier<'a> {
             Some((retain_terminals, retain_plugins)),
             Some(client_id),
         )
-        .map(|_| ())
+        .map(|prepared| prepared.metadata)
     }
 
     fn prepare_layout(
@@ -326,11 +336,25 @@ impl<'a> LayoutApplier<'a> {
         retaining: Option<(bool, bool)>,
         client_id: Option<ClientId>,
     ) -> Result<PreparedLayout> {
+        let mut metadata = OverrideMetadata::default();
+        let (retain_terminals, retain_plugins) = retaining.unwrap_or_default();
+        let mut keep_unmatched = |pane: &LayoutPane| {
+            let keep = match pane.id {
+                PaneId::Terminal(_) => retain_terminals,
+                PaneId::Plugin(_) => retain_plugins,
+            };
+            if !keep {
+                metadata.closed_panes.insert(pane.id);
+            }
+            keep
+        };
         let mut plugins = plugins.clone();
         let mut allocate = |run: &Option<Run>,
+                            map: &yinz_types::data::PaneMetadataMap,
+                            tabs: Option<&yinz_types::pane_tabs::PaneTabsLayout>,
                             terminals: &mut std::slice::Iter<'_, (TerminalId, HoldForCommand)>|
          -> Result<Option<PaneId>> {
-            if let Some(Run::Plugin(run)) = run {
+            let id = if let Some(Run::Plugin(run)) = run {
                 self.senders
                     .to_plugin
                     .as_ref()
@@ -338,10 +362,22 @@ impl<'a> LayoutApplier<'a> {
                 let id = plugins.get_mut(run).and_then(Vec::pop).with_context(|| {
                     format!("missing plugin for layout: {}", run.location_string())
                 })?;
-                Ok(Some(PaneId::Plugin(id)))
+                Some(PaneId::Plugin(id))
             } else {
-                Ok(terminals.next().map(|(id, _)| PaneId::Terminal(*id)))
+                terminals.next().map(|(id, _)| PaneId::Terminal(*id))
+            };
+            if retaining.is_some()
+                && let Some(id) = id
+            {
+                let tabs = match id {
+                    PaneId::Plugin(_) => tabs,
+                    PaneId::Terminal(_) => None,
+                };
+                metadata.new_pane_bytes +=
+                    yinz_types::input::layout::layout_slot_metadata_bytes(map, tabs)
+                        .map_err(|e| anyhow!(e))?;
             }
+            Ok(id)
         };
         let mut tiled: Vec<_> = self
             .tiled_panes
@@ -370,11 +406,7 @@ impl<'a> LayoutApplier<'a> {
                     }
                 }
                 remaining_positions = unmatched;
-                let (retain_terminals, retain_plugins) = retaining.unwrap_or_default();
-                retained.extend(existing.into_iter().filter(|pane| match pane.id {
-                    PaneId::Terminal(_) => retain_terminals,
-                    PaneId::Plugin(_) => retain_plugins,
-                }));
+                retained.extend(existing.into_iter().filter(&mut keep_unmatched));
             } else {
                 for run in &layout.run_instructions_to_ignore {
                     let index = remaining_positions
@@ -395,7 +427,12 @@ impl<'a> LayoutApplier<'a> {
                 }
             }
             for (layout, geom) in remaining_positions {
-                if let Some(id) = allocate(&layout.run, &mut terminals)? {
+                if let Some(id) = allocate(
+                    &layout.run,
+                    &layout.metadata,
+                    layout.pane_tabs.as_ref(),
+                    &mut terminals,
+                )? {
                     tiled.push(LayoutPane {
                         id,
                         geom,
@@ -495,18 +532,20 @@ impl<'a> LayoutApplier<'a> {
                 let id = if matched.is_some() || (retaining.is_none() && layout.already_running) {
                     matched
                 } else {
-                    allocate(&layout.run, &mut terminals)?
+                    allocate(
+                        &layout.run,
+                        &layout.metadata,
+                        layout.pane_tabs.as_ref(),
+                        &mut terminals,
+                    )?
                 };
                 if let Some(id) = id {
                     occupied.retain(|(existing_id, _)| *existing_id != id);
                     occupied.push((id, geom));
                 }
             }
-            if let Some((retain_terminals, retain_plugins)) = retaining {
-                for pane in existing.into_iter().filter(|pane| match pane.id {
-                    PaneId::Terminal(_) => retain_terminals,
-                    PaneId::Plugin(_) => retain_plugins,
-                }) {
+            if retaining.is_some() {
+                for pane in existing.into_iter().filter(keep_unmatched) {
                     let geoms: Vec<_> = occupied.iter().map(|(_, geom)| *geom).collect();
                     let mut geom = FloatingPanes::find_room_in_viewport(viewport, &geoms)
                         .context("not enough room for retained floating pane")?;
@@ -517,6 +556,7 @@ impl<'a> LayoutApplier<'a> {
             }
         }
         Ok(PreparedLayout {
+            metadata,
             tiled: positions,
             floating: floating_positions,
             retained_floating,
@@ -1227,7 +1267,7 @@ impl<'a> LayoutApplier<'a> {
             self.arrow_fonts,
             self.styled_underlines,
         );
-        new_plugin.pending_pane_tabs = layout.pane_tabs.clone();
+        new_plugin.restore_layout_metadata(&layout.metadata, layout.pane_tabs.clone())?;
         if let Some(pane_initial_contents) = &layout.pane_initial_contents {
             new_plugin.set_initial_contents(pane_initial_contents);
         }
@@ -1277,7 +1317,10 @@ impl<'a> LayoutApplier<'a> {
             self.arrow_fonts,
             self.styled_underlines,
         );
-        new_pane.pending_pane_tabs = floating_pane_layout.pane_tabs.clone();
+        new_pane.restore_layout_metadata(
+            &floating_pane_layout.metadata,
+            floating_pane_layout.pane_tabs.clone(),
+        )?;
         if let Some(pane_initial_contents) = &floating_pane_layout.pane_initial_contents {
             new_pane.set_initial_contents(pane_initial_contents);
         }
@@ -1335,6 +1378,9 @@ impl<'a> LayoutApplier<'a> {
             self.explicitly_disable_kitty_keyboard_protocol,
             None,
         );
+        new_pane
+            .metadata_mut()
+            .clone_from(&floating_pane_layout.metadata);
         if let Some(pane_initial_contents) = &floating_pane_layout.pane_initial_contents {
             new_pane.set_initial_contents(pane_initial_contents);
         }
@@ -1412,6 +1458,7 @@ impl<'a> LayoutApplier<'a> {
             self.explicitly_disable_kitty_keyboard_protocol,
             notification_end,
         );
+        new_pane.metadata_mut().clone_from(&layout.metadata);
         if let Some(pane_initial_contents) = &layout.pane_initial_contents {
             new_pane.set_initial_contents(pane_initial_contents);
         }

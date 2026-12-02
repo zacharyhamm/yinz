@@ -1206,7 +1206,10 @@ fn layout_override_completion_reports_failed_tabs_alongside_successes() {
         pty.finish_layout_override(PendingLayoutOverride {
             cwd: None,
             default_shell: Some(TerminalAction::RunCommand(RunCommand::default())),
-            tabs_to_close: vec![TabId::new(9)],
+            tab_cleanup: yinz_bus::screen::OverrideTabCleanup {
+                surplus: vec![TabId::new(9)],
+                reserved: vec![TabId::new(10)],
+            },
             tabs: (0..2)
                 .map(|id| {
                     (
@@ -1245,7 +1248,8 @@ fn layout_override_completion_reports_failed_tabs_alongside_successes() {
             })
             .expect("completion is sent even when every tab fails");
         assert_eq!(tabs.len(), successful_tabs);
-        assert_eq!(tabs_to_close, vec![TabId::new(9)]);
+        assert_eq!(tabs_to_close.surplus, vec![TabId::new(9)]);
+        assert_eq!(tabs_to_close.reserved, vec![TabId::new(10)]);
         if successful_tabs == 1 {
             assert_eq!(tabs[0].tab_index, TabId::new(7));
             assert_eq!(tabs[0].new_terminal_pids, vec![(TerminalId::new(0), None)]);
@@ -1714,7 +1718,7 @@ fn layout_handoffs_after_screen_shutdown_close_panes_without_starting_remote_com
             pty.finish_layout_override(PendingLayoutOverride {
                 cwd: None,
                 default_shell,
-                tabs_to_close: vec![],
+                tab_cleanup: Default::default(),
                 tabs: vec![(
                     TabId::new(0),
                     TabLayoutInfo {

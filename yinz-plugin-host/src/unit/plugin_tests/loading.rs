@@ -751,6 +751,7 @@ fn pane_tabs_lazy_children_subscribe_as_foreground_plugins() {
             index: 1,
             generation: 1,
             descriptor: PaneTabDescriptor {
+                metadata: Default::default(),
                 label: "Child".into(),
                 location: format!("file:{}", *PLUGIN_FIXTURE),
                 configuration: BTreeMap::from([("subscribe_mode_update".into(), "true".into())]),

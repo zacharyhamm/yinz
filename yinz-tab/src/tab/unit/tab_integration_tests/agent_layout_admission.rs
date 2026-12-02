@@ -906,6 +906,7 @@ fn moving_a_controller_within_its_tab_and_holding_its_exit_preserve_ownership() 
 
     let layout = PaneTabsLayout {
         tabs: vec![PaneTabDescriptor {
+            metadata: Default::default(),
             label: "Controller".into(),
             location: "yinz:fixture-plugin-for-tests".into(),
             initial_cwd: None,

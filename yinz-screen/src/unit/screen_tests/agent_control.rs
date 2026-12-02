@@ -8499,6 +8499,7 @@ fn warped_codex_consumption_waits_for_parent_and_rejects_new_input() {
                     let before = source.warped_agent_input(PANE);
                     assert!(source
                         .take_released_pane_for_warp(
+                            None,
                             TerminalId::new(7),
                             Err("destination refused adoption".into())
                         )
@@ -8530,7 +8531,7 @@ fn warped_codex_consumption_waits_for_parent_and_rejects_new_input() {
                             let released =
                                 terminals.into_iter().map(|id| (id, released(id))).collect();
                             source
-                                .take_released_tab_for_warp(tab, released, prepared)
+                                .take_released_tab_for_warp(None, tab, released, prepared)
                                 .unwrap()
                                 .tiled_panes
                                 .into_iter()
@@ -8539,6 +8540,7 @@ fn warped_codex_consumption_waits_for_parent_and_rejects_new_input() {
                         } else {
                             *source
                                 .take_released_pane_for_warp(
+                                    None,
                                     TerminalId::new(7),
                                     released(TerminalId::new(7)),
                                 )
@@ -9986,6 +9988,7 @@ fn mount_agent_overview(tab: &mut crate::tab::Tab) -> yinz_types::pane_tabs::Pan
                 active: 0,
                 tabs: ["Conversation", "Overview"]
                     .map(|label| PaneTabDescriptor {
+                        metadata: Default::default(),
                         label: label.into(),
                         location: "yinz:fixture-plugin-for-tests".into(),
                         configuration: BTreeMap::new(),
@@ -10558,6 +10561,7 @@ fn hook_flash_pane_tab_repaints_when_terminal_is_hidden_behind_plugin_tab() {
                     active: 0,
                     tabs: ["Conversation", "Overview"]
                         .map(|label| PaneTabDescriptor {
+                            metadata: Default::default(),
                             label: label.into(),
                             location: "yinz:fixture-plugin-for-tests".into(),
                             configuration: BTreeMap::new(),
@@ -13115,6 +13119,7 @@ fn completed_worker_close_preserves_related_panes() {
                         active: 0,
                         tabs: ["Conversation", "Overview"]
                             .map(|label| PaneTabDescriptor {
+                                metadata: Default::default(),
                                 label: label.into(),
                                 location: "yinz:fixture-plugin-for-tests".into(),
                                 configuration: BTreeMap::new(),
@@ -14294,6 +14299,7 @@ fn launch_transaction_only_confirmed_warp_departure_retires_worker_ownership() {
                 .unwrap();
             assert!(screen
                 .take_released_tab_for_warp(
+                    None,
                     tab,
                     vec![(terminal, Err("release failed".into()))],
                     prepared
@@ -14301,7 +14307,7 @@ fn launch_transaction_only_confirmed_warp_departure_retires_worker_ownership() {
                 .is_err());
         } else {
             assert!(screen
-                .take_released_pane_for_warp(terminal, Err("release failed".into()))
+                .take_released_pane_for_warp(None, terminal, Err("release failed".into()))
                 .is_err());
         }
         assert!(!gate.snapshot().departed);
@@ -14312,11 +14318,11 @@ fn launch_transaction_only_confirmed_warp_departure_retires_worker_ownership() {
                 .unwrap();
             let addresses = terminals.into_iter().map(|id| (id, released(id))).collect();
             screen
-                .take_released_tab_for_warp(tab, addresses, prepared)
+                .take_released_tab_for_warp(None, tab, addresses, prepared)
                 .unwrap();
         } else {
             screen
-                .take_released_pane_for_warp(terminal, released(terminal))
+                .take_released_pane_for_warp(None, terminal, released(terminal))
                 .unwrap();
         }
         assert!(screen.get_pane_info(pane).is_none());
@@ -16766,6 +16772,7 @@ fn closeout_controller_preserves_related_panes() {
                         active: 0,
                         tabs: ["Conversation", "Overview"]
                             .map(|label| PaneTabDescriptor {
+                                metadata: Default::default(),
                                 label: label.into(),
                                 location: "yinz:fixture-plugin-for-tests".into(),
                                 configuration: BTreeMap::new(),
@@ -19924,6 +19931,7 @@ fn issue85_indirect_explicit_close_retains_each_qualified_worker() {
                             active: 0,
                             tabs: ["Worker", "Overview"]
                                 .map(|label| PaneTabDescriptor {
+                                    metadata: Default::default(),
                                     label: label.into(),
                                     location: "yinz:fixture-plugin-for-tests".into(),
                                     configuration: BTreeMap::new(),
@@ -20326,6 +20334,7 @@ fn issue85_plugin_pane_tabs_close_case(selected: &str, state: &str) {
                     active: 0,
                     tabs: ["Worker", "Overview"]
                         .map(|label| PaneTabDescriptor {
+                            metadata: Default::default(),
                             label: label.into(),
                             location: "yinz:fixture-plugin-for-tests".into(),
                             configuration: BTreeMap::new(),

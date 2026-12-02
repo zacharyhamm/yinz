@@ -3930,3 +3930,108 @@ fn saved_agent_defaults_to_its_binary_and_is_inherited_from_templates() {
         assert!(run.hold_on_close && !run.hold_on_start, "{source}");
     }
 }
+
+#[test]
+fn pane_metadata_templates_merge_and_allow_nested_metadata_template_names() {
+    let raw = r##"layout {
+        pane_template name="metadata" metadata=r#"{"inherited":1,"changed":0}"#
+        pane_template name="tile" size=5 metadata=r#"{"inherited":1,"changed":0}"#
+        pane_template name="float" width=5 metadata=r#"{"inherited":1,"changed":0}"#
+        tab {
+            pane { metadata; }
+            tile metadata=r#"{"changed":2}"#
+            floating_panes {
+                metadata metadata=r#"{"changed":3}"#
+                float metadata=r#"{"changed":4}"#
+            }
+        }
+    }"##;
+    let layout = crate::kdl::layout::from_kdl(raw, None, None, None).unwrap();
+    let (_, tiled, floating) = &layout.tabs[0];
+    for (map, changed) in [
+        (&tiled.children[0].children[0].metadata, 0),
+        (&tiled.children[1].metadata, 2),
+        (&floating[0].metadata, 3),
+        (&floating[1].metadata, 4),
+    ] {
+        assert_eq!(map["inherited"], 1);
+        assert_eq!(map["changed"], changed);
+    }
+}
+
+#[test]
+fn pane_metadata_import_limits_apply_after_template_expansion() {
+    let template = format!(
+        r##"pane_template name="big" metadata=r#"{{"x":"{}"}}"#"##,
+        "a".repeat(65528)
+    );
+    let layout = |tabs: usize| {
+        format!(
+            "layout {{\n{template}\n{}\n}}",
+            "tab { big; }\n".repeat(tabs)
+        )
+    };
+    assert!(crate::kdl::layout::from_kdl(&layout(64), None, None, None).is_ok());
+    assert!(crate::kdl::layout::from_kdl(&layout(65), None, None, None).is_err());
+    let over = format!(
+        r##"layout {{ {template}
+        big metadata=r#"{{"y":1}}"#
+    }}"##
+    );
+    assert!(crate::kdl::layout::from_kdl(&over, None, None, None).is_err());
+}
+
+#[test]
+fn pane_metadata_children_require_inline_json() {
+    for pane in [
+        "pane { metadata; }",
+        "pane { metadata \"{}\"; }",
+        "tile { metadata; }",
+        "floating_panes { pane { metadata; }; }",
+        "floating_panes { float { metadata; }; }",
+        "floating_panes { neutral { metadata; }; }",
+    ] {
+        let source = format!("layout {{\n pane_template name=\"tile\" size=5\n pane_template name=\"float\" width=5\n pane_template name=\"neutral\"\n tab {{ {pane}; }}\n}}");
+        let err = crate::kdl::layout::from_kdl(&source, None, None, None).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("inline JSON property"),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn pane_metadata_implicit_and_explicit_openings_share_the_same_limit() {
+    let big = "x".repeat(65536 - 8);
+    // 63 full maps, one dormant descriptor eight bytes below its limit, and
+    // a floating pane whose {"x":""} occupies the remaining eight bytes.
+    let templates = format!(
+        r##"pane_template name="big" metadata=r#"{{"x":"{big}"}}"#
+        pane_template name="strip" tabbed=true {{
+            pane name="active" {{ plugin location="yinz:strider"; }}
+            pane name="dormant" metadata=r#"{{"x":"{}"}}"# {{ plugin location="yinz:configuration"; }}
+        }}"##,
+        &big[..big.len() - 8]
+    );
+    for explicit in [false, true] {
+        for extra in ["", "x"] {
+            let panes = format!(
+                r##"{} strip
+                floating_panes {{ pane metadata=r#"{{"x":"{extra}"}}"#; }}"##,
+                "big\n".repeat(63)
+            );
+            let content = if explicit {
+                format!("tab {{\n{panes}\n}}")
+            } else {
+                panes
+            };
+            let source = format!("layout {{\n{templates}\n{content}\n}}");
+            let parsed = crate::kdl::layout::from_kdl(&source, None, None, None);
+            if extra.is_empty() {
+                assert_eq!(parsed.unwrap().tabs.is_empty(), !explicit);
+            } else {
+                assert!(format!("{:?}", parsed.unwrap_err()).contains("exceeds 4 MiB"));
+            }
+        }
+    }
+}

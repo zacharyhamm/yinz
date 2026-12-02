@@ -108,6 +108,11 @@ pub fn decode_from_kdl(
     let plugin_url = optional_string_node!("plugin_url");
     let is_selectable = bool_node!("is_selectable");
     let pane_info = PaneInfo {
+        metadata: optional_string_node!("metadata")
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|err| format!("Invalid pane metadata: {err}"))?
+            .unwrap_or_default(),
         pane_tabs: None,
         multipane: None,
         host: None,
@@ -175,6 +180,9 @@ pub fn encode_to_kdl(value: &PaneInfo) -> anyhow::Result<KdlDocument> {
         }};
     }
 
+    if !value.metadata.is_empty() {
+        string_node!("metadata", serde_json::to_string(&value.metadata)?);
+    }
     int_node!("id", value.id.legacy_parts().0);
     bool_node!("is_plugin", value.is_plugin());
     bool_node!("is_focused", value.is_focused);

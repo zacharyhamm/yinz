@@ -400,6 +400,8 @@ pub(super) fn command_permission(kind: CommandType) -> Option<PermissionType> {
         | CommandType::ReplaceMultipaneChild
         | CommandType::ChangeOverlayCoordinates
         | CommandType::TogglePaneBorderless
+        | CommandType::SetPaneMetadata
+        | CommandType::RemovePaneMetadata
         | CommandType::SetPaneBorderless
         | CommandType::SetPaneColor
         | CommandType::SetPaneAgent

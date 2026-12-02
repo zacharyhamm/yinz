@@ -733,6 +733,7 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
                 warp_companions,
                 warp_held_terminals,
                 warp_agent_tracking,
+                warp_pane_metadata,
                 warp_terminal_state,
                 signal_quit,
                 update_protocol,
@@ -744,6 +745,7 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
                 warp_companions,
                 warp_held_terminals,
                 warp_agent_tracking,
+                warp_pane_metadata,
                 warp_terminal_state,
                 signal_quit,
                 update_protocol,
@@ -968,6 +970,7 @@ impl TryFrom<ProtoServerToClientMsg> for ServerToClientMsg {
                     warp_companions: msg.warp_companions,
                     warp_held_terminals: msg.warp_held_terminals,
                     warp_agent_tracking: msg.warp_agent_tracking,
+                    warp_pane_metadata: msg.warp_pane_metadata,
                     warp_terminal_state: msg.warp_terminal_state,
                     signal_quit: msg.signal_quit,
                     update_protocol: msg.update_protocol,
@@ -1712,6 +1715,18 @@ fn warped_agent_input_from_protobuf(
     }
 }
 
+fn encode_pane_metadata(metadata: &yinz_types::data::PaneMetadataMap) -> Option<String> {
+    (!metadata.is_empty()).then(|| serde_json::json!(metadata).to_string())
+}
+
+fn decode_pane_metadata(json: Option<&str>) -> Result<yinz_types::data::PaneMetadataMap> {
+    Ok(json
+        .map(serde_json::from_str)
+        .transpose()
+        .context("invalid pane metadata")?
+        .unwrap_or_default())
+}
+
 fn warped_pane_to_protobuf(
     pane: &yinz_types::data::WarpedPane,
 ) -> crate::client_server_contract::client_server_contract::WarpedPane {
@@ -1731,6 +1746,7 @@ fn warped_pane_to_protobuf(
         host_id: pane.host_id.clone().into_string(),
         control_socket: pane.control_socket.to_string_lossy().to_string(),
         title: pane.title.clone(),
+        metadata_json: encode_pane_metadata(&pane.metadata),
         caption: pane.caption.clone(),
         contents: pane.contents.clone(),
         agent_theme_json: pane
@@ -1767,6 +1783,7 @@ fn warped_pane_from_protobuf(
         host_id: SupervisorId::new(pane.host_id),
         control_socket: std::path::PathBuf::from(pane.control_socket),
         title: pane.title,
+        metadata: decode_pane_metadata(pane.metadata_json.as_deref())?,
         caption: pane.caption,
         agent_theme: pane
             .agent_theme_json
@@ -2642,6 +2659,7 @@ impl TryFrom<yinz_types::input::actions::Action>
                     host_id: payload.host_id.clone().into_string(),
                     control_socket: payload.control_socket.to_string_lossy().to_string(),
                     title: payload.title.clone(),
+                    metadata_json: encode_pane_metadata(&payload.metadata),
                     caption: payload.caption.clone(),
                     contents: payload.contents.clone(),
                     agent_theme_json: payload
@@ -3790,6 +3808,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
                         host_id: SupervisorId::new(adopt_pane_action.host_id.clone()),
                         control_socket: PathBuf::from(&adopt_pane_action.control_socket),
                         title: adopt_pane_action.title.clone(),
+                        metadata: decode_pane_metadata(adopt_pane_action.metadata_json.as_deref())?,
                         caption: adopt_pane_action.caption.clone(),
                         contents: adopt_pane_action.contents.clone(),
                         agent_theme: adopt_pane_action
@@ -5710,6 +5729,7 @@ impl From<yinz_types::input::layout::TiledPaneLayout>
 {
     fn from(layout: yinz_types::input::layout::TiledPaneLayout) -> Self {
         Self {
+            metadata_json: encode_pane_metadata(&layout.metadata),
             pane_tabs_json: layout
                 .pane_tabs
                 .as_ref()
@@ -5746,6 +5766,7 @@ impl From<yinz_types::input::layout::FloatingPaneLayout>
 {
     fn from(layout: yinz_types::input::layout::FloatingPaneLayout) -> Self {
         Self {
+            metadata_json: encode_pane_metadata(&layout.metadata),
             pane_tabs_json: layout
                 .pane_tabs
                 .as_ref()
@@ -6174,6 +6195,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::TiledPaneLay
         });
 
         Ok(TiledPaneLayout {
+            metadata: decode_pane_metadata(layout.metadata_json.as_deref())?,
             pane_tabs: layout
                 .pane_tabs_json
                 .as_deref()
@@ -6226,6 +6248,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::FloatingPane
         let y = layout.y.map(|y| y.try_into()).transpose()?;
 
         Ok(yinz_types::input::layout::FloatingPaneLayout {
+            metadata: decode_pane_metadata(layout.metadata_json.as_deref())?,
             pane_tabs: layout
                 .pane_tabs_json
                 .as_deref()

@@ -288,6 +288,7 @@ fn screensaver_drains_background_frames_and_restores_on_wake() {
             warp_companions: true,
             warp_held_terminals: true,
             warp_agent_tracking: true,
+            warp_pane_metadata: true,
             warp_terminal_state: 0,
             signal_quit: true,
             update_protocol: 0,

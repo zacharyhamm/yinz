@@ -59,6 +59,27 @@ pub(super) struct GroupPlacement {
     _hold: Option<yinz_bus::warp::PaneWarpHold>,
 }
 
+impl PreparedTabWarp {
+    pub(super) fn capture_pane_metadata(&mut self, tab: &crate::tab::Tab) {
+        let maps = self
+            .tiled_layout
+            .warp_slots_mut()
+            .into_iter()
+            .map(|layout| (&mut layout.metadata, &mut layout.pane_tabs))
+            .chain(
+                self.floating_layout
+                    .iter_mut()
+                    .map(|layout| (&mut layout.metadata, &mut layout.pane_tabs)),
+            );
+        for ((metadata, pane_tabs), &id) in maps.zip(&self.slots) {
+            if let Some(pane) = tab.get_pane_with_id(id) {
+                metadata.clone_from(pane.metadata());
+                *pane_tabs = tab.pane_tabs_layout_for_warp(pane);
+            }
+        }
+    }
+}
+
 impl GroupPlacement {
     fn finish(self, result: Result<()>) -> Result<()> {
         if let Some(response) = self.response {
@@ -94,6 +115,26 @@ impl super::WarpController {
 
     fn take_group_placement(&mut self, tab: TabId) -> Option<GroupPlacement> {
         self.pending_group_placements.remove(&tab)
+    }
+
+    pub(super) fn metadata_write_blocked(&self, pane: PaneId) -> bool {
+        if let PaneId::Terminal(id) = pane
+            && self
+                .pending_warps
+                .get(&id)
+                .is_some_and(|(warp, _)| !warp.supports_metadata)
+        {
+            return true;
+        }
+        self.pending_tab_warps
+            .values()
+            .map(|(_, prepared, _)| prepared)
+            .chain(
+                self.pending_pane_groups
+                    .values()
+                    .map(|(_, prepared, _)| prepared),
+            )
+            .any(|warp| !warp.supports_metadata && warp.slots.contains(&pane))
     }
 
     pub(super) fn has_in_flight_work(&self) -> bool {
@@ -286,7 +327,7 @@ impl Screen {
         {
             if Instant::now() < deadline {
                 let result = self
-                    .take_released_tab_for_warp(tab_index, released, prepared)
+                    .take_released_tab_for_warp(Some(&parked.hold), tab_index, released, prepared)
                     .map(|group| {
                         Box::new(yinz_types::data::WarpedPane {
                             agent_tracking: None,
@@ -323,8 +364,13 @@ impl Screen {
             other => other,
         };
         if let Some((response_channel, prepared, _)) = still_waiting {
-            let result = self.take_released_tab_for_warp(tab_index, released, prepared);
-            if let Err(crossbeam::channel::SendError(Ok(payload))) = response_channel.send(result) {
+            let hold = self.warp.start_warp(&self.core.bus.senders);
+            let result = self
+                .take_released_tab_for_warp(Some(&hold), tab_index, released, prepared)
+                .map(|payload| (payload, hold));
+            if let Err(crossbeam::channel::SendError(Ok((payload, _hold)))) =
+                response_channel.send(result)
+            {
                 // The caller timed out between asking and being
                 // answered. The tab is out of this session by now and
                 // every process in it is running unwatched.
@@ -376,6 +422,29 @@ impl Screen {
         self.finish_held_warp(terminal_ids);
     }
 
+    fn has_pane_metadata(&self, ids: &[PaneId]) -> bool {
+        ids.iter().any(|&id| {
+            let Some(tab) = self.tab_containing_pane(id) else {
+                return false;
+            };
+            tab.get_pane_with_id(id).is_some_and(|pane| {
+                !pane.metadata().is_empty()
+                    || pane.pending_pane_tabs_layout().is_some_and(|layout| {
+                        layout.tabs.iter().any(|slot| !slot.metadata.is_empty())
+                    })
+                    || pane.pane_tabs().is_some_and(|info| {
+                        info.tabs.iter().any(|slot| {
+                            !slot.descriptor.metadata.is_empty()
+                                || slot
+                                    .pane_id()
+                                    .and_then(|id| tab.get_pane_with_id(id))
+                                    .is_some_and(|p| !p.metadata().is_empty())
+                        })
+                    })
+            })
+        })
+    }
+
     /// Starts a tab warp: refuses it outright if it cannot proceed, otherwise asks the pty thread
     /// to release every pane in the tab and parks the caller's channel until
     /// `TabReleasedForWarp` answers it.
@@ -384,16 +453,26 @@ impl Screen {
         supports_companions: bool,
         supports_held: bool,
         supports_tracking: bool,
+        supports_metadata: bool,
         tab_id: Option<TabId>,
         client_id: ClientId,
-        response_channel: crossbeam::channel::Sender<Result<Box<WarpedTab>, String>>,
+        response_channel: crossbeam::channel::Sender<
+            Result<yinz_bus::warp::ReleasedTabWarp, String>,
+        >,
         deadline: Instant,
     ) -> Result<()> {
         // Every check that can fail happens before the pty thread is
         // asked for anything, so a tab whose warp is going to be refused
         // stays exactly where it was.
         match self.check_tab_can_be_warped(tab_id, client_id) {
-            Ok((tab_index, terminal_ids, prepared)) => {
+            Ok((tab_index, terminal_ids, mut prepared)) => {
+                prepared.supports_metadata = supports_metadata;
+                if !supports_metadata && self.has_pane_metadata(&prepared.slots) {
+                    let _ = response_channel
+                        .send(Err("destination does not support pane metadata".into()));
+                    return Ok(());
+                }
+
                 if prepared.relationships.is_some() && !supports_companions {
                     let _ = response_channel.send(Err(
                         "destination does not support companion pane transfers".into(),
@@ -478,7 +557,8 @@ impl Screen {
             other => other,
         };
         if let Some((parked, _)) = still_waiting {
-            let result = self.take_released_pane_for_warp(terminal_id, released);
+            let result =
+                self.take_released_pane_for_warp(Some(&parked.hold), terminal_id, released);
             self.answer_parked_pane_warp(parked, result);
         } else {
             // Nobody is waiting, which means the supervisor has been
@@ -526,6 +606,7 @@ impl Screen {
             hold,
             placement,
             client_id,
+            ..
         } = parked;
         let Some((payload, hold)) = response_channel.answer(result.map(|payload| (payload, hold)))
         else {
@@ -559,12 +640,14 @@ impl Screen {
         response_channel: yinz_bus::warp::PaneWarpReply,
         placement: WarpPlacement,
         client_id: ClientId,
+        supports_metadata: bool,
     ) -> super::ParkedPaneWarp {
         self.warp.park_pane_warp(
             &self.core.bus.senders,
             response_channel,
             placement,
             client_id,
+            supports_metadata,
         )
     }
 
@@ -576,6 +659,7 @@ impl Screen {
         supports_companions: bool,
         supports_held: bool,
         supports_tracking: bool,
+        supports_metadata: bool,
         pane_id: Option<PaneId>,
         to_session: SessionName,
         placement: WarpPlacement,
@@ -587,7 +671,14 @@ impl Screen {
         // for anything: a warp that is going to be refused must leave the
         // pane exactly where it was.
         match self.prepare_pane_group(pane_id, client_id) {
-            Ok(Some((tab_index, terminal_ids, prepared))) => {
+            Ok(Some((tab_index, terminal_ids, mut prepared))) => {
+                prepared.supports_metadata = supports_metadata;
+                if !supports_metadata && self.has_pane_metadata(&prepared.slots) {
+                    let _ = response_channel
+                        .answer(Err("destination does not support pane metadata".into()));
+                    return Ok(());
+                }
+
                 if !supports_companions {
                     let _ = response_channel.answer(Err(
                         "destination does not support companion pane transfers".into(),
@@ -622,7 +713,8 @@ impl Screen {
                         return Ok(());
                     },
                 };
-                let parked = self.park_pane_warp(response_channel, placement, client_id);
+                let parked =
+                    self.park_pane_warp(response_channel, placement, client_id, supports_metadata);
                 self.warp
                     .pending_pane_groups
                     .insert(tab_index, (parked, prepared, deadline));
@@ -645,6 +737,12 @@ impl Screen {
         }
         match self.check_pane_can_be_warped(pane_id, client_id) {
             Ok(terminal_id) => {
+                if !supports_metadata && self.has_pane_metadata(&[PaneId::Terminal(terminal_id)]) {
+                    let _ = response_channel
+                        .answer(Err("destination does not support pane metadata".into()));
+                    return Ok(());
+                }
+
                 // Minus what this thread needs to serialize the pane
                 // once the release lands, so the answer still beats
                 // the caller's clock. `checked_sub` because `Instant -
@@ -674,7 +772,8 @@ impl Screen {
                         return Ok(());
                     },
                 };
-                let parked = self.park_pane_warp(response_channel, placement, client_id);
+                let parked =
+                    self.park_pane_warp(response_channel, placement, client_id, supports_metadata);
                 self.warp
                     .pending_warps
                     .insert(terminal_id, (parked, deadline));
@@ -901,6 +1000,7 @@ impl Screen {
             *tab_id,
             terminal_ids,
             PreparedTabWarp {
+                supports_metadata: true,
                 name: None,
                 user_named: false,
                 tiled_layout,
@@ -970,6 +1070,9 @@ impl Screen {
             .find(|tab| tab.get_pane_with_id(pane_id).is_some())
             .ok_or_else(|| format!("there is no pane {terminal_id} in this session"))?;
         tab.warp_pane_ids(Some(pane_id))?;
+        if self.warp.pending_warps.contains_key(&terminal_id) {
+            return Err("this pane already has a warp in progress".into());
+        }
         Ok(terminal_id)
     }
 
@@ -1033,6 +1136,7 @@ impl Screen {
     /// use the batch path below, including during rollback.
     pub(super) fn take_released_pane_for_warp(
         &mut self,
+        hold: Option<&yinz_bus::warp::PaneWarpHold>,
         terminal_id: TerminalId,
         released: Result<ReleasedPaneForWarp, String>,
     ) -> Result<Box<WarpedPane>, String> {
@@ -1063,6 +1167,7 @@ impl Screen {
         let (terminal_state, terminal_state_warning) =
             capture_terminal_for_warp(pane, Self::WARP_CONTENTS_BUDGET);
         let payload = Box::new(WarpedPane {
+            metadata: pane.metadata().clone(),
             terminal_state,
             terminal_state_warning,
             recovery_output: vec![],
@@ -1083,6 +1188,10 @@ impl Screen {
             agent_tracking,
             agent: pane.terminal().and_then(|term| term.agent_info()).cloned(),
         });
+        if let Some(hold) = hold {
+            let bytes = yinz_types::data::pane_metadata_bytes(&payload.metadata)?;
+            self.warp.released_metadata_bytes.insert(hold.id(), bytes);
+        }
         let removed = tab.extract_warp_panes(&[pane_id]);
         if !removed.is_empty() {
             self.refresh_agent_worktrees();
@@ -1249,6 +1358,7 @@ impl Screen {
             tab_index,
             terminal_ids,
             PreparedTabWarp {
+                supports_metadata: true,
                 relationships,
                 slots,
                 pane_group: false,
@@ -1278,9 +1388,10 @@ impl Screen {
     /// SIGHUP every child; taking the panes out first leaves it nothing to kill.
     pub(super) fn take_released_tab_for_warp(
         &mut self,
+        hold: Option<&yinz_bus::warp::PaneWarpHold>,
         tab_index: TabId,
         released: Vec<(TerminalId, Result<ReleasedPaneForWarp, String>)>,
-        prepared: PreparedTabWarp,
+        mut prepared: PreparedTabWarp,
     ) -> Result<Box<WarpedTab>, String> {
         // PTY release failures already strand every detached peer. Check those first
         // so a concurrent held-state change does not send duplicate recovery notices.
@@ -1349,6 +1460,7 @@ impl Screen {
             .tabs
             .get(&tab_index)
             .ok_or_else(|| format!("tab {tab_index} vanished while it was being released"))?;
+        prepared.capture_pane_metadata(tab);
         let warped_pane = |pane_id: &PaneId| {
             // A plugin pane has no process and so no address; it rides along as
             // its `Run::Plugin` layout node and starts afresh in the same slot.
@@ -1367,6 +1479,8 @@ impl Screen {
                 .map(|pane| capture_terminal_for_warp(pane, budget))
                 .unwrap_or_default();
             WarpedPane {
+                // Whole tabs carry pane metadata in their layout.
+                metadata: Default::default(),
                 terminal_state,
                 terminal_state_warning,
                 recovery_output: vec![],
@@ -1408,6 +1522,13 @@ impl Screen {
             .tabs
             .get_mut(&tab_index)
             .ok_or_else(|| "warp tab disappeared".to_owned())?;
+        if let Some(hold) = hold {
+            let bytes = yinz_types::input::layout::layout_metadata_bytes(
+                &prepared.tiled_layout,
+                &prepared.floating_layout,
+            )?;
+            self.warp.released_metadata_bytes.insert(hold.id(), bytes);
+        }
         let removed = tab.extract_warp_panes(&prepared.slots);
         // Whole-tab departure reconciles once, after relocating surviving overlays.
         if prepared.pane_group && !removed.is_empty() {
@@ -1539,6 +1660,10 @@ impl Screen {
             Some(held) => held.first_run.then(|| cmd.clone()),
             None => held_command_on_exit(&cmd, child_exit_status),
         };
+        let hold = finish.as_ref().and_then(|finish| finish.hold.as_ref());
+        let bytes =
+            yinz_types::data::pane_metadata_bytes(&payload.metadata).map_err(|e| anyhow!(e))?;
+        self.check_metadata_capacity(bytes.saturating_sub(self.warp.rollback_credit(hold)))?;
         let focus_client = match placement {
             WarpPlacement::FocusedTab => self.connected_client_to_act_for(client_id),
             _ => None,
@@ -1595,6 +1720,12 @@ impl Screen {
             payload.contents = None;
             payload.agent_theme = None;
         }
+        if let Some(hold) = hold {
+            self.warp.released_metadata_bytes.remove(&hold.id());
+        }
+        if !payload.metadata.is_empty() {
+            self.warp.staged_metadata.insert(pane_id, payload.metadata);
+        }
         self.agents.stage_transfer_identity(
             pane_id,
             (payload.agent.take(), payload.agent_tracking.take()),
@@ -1614,6 +1745,14 @@ impl Screen {
                 false,
             ))
             .with_context(err_context)?;
+        if let Some(caption) = payload.caption {
+            self.core
+                .bus
+                .senders
+                .send_to_screen(ScreenInstruction::SetPaneCaption(pane_id, caption))
+                .with_context(err_context)?;
+        }
+
         // Checked straight after `NewPane`, before the replayed exit queued below
         // can close the pane legitimately and make it look unplaced.
         if let Some(finish) = finish.take() {
@@ -1631,14 +1770,6 @@ impl Screen {
                 .send_to_screen(ScreenInstruction::FocusPaneWithId(
                     pane_id, false, false, client_id, None,
                 ))
-                .with_context(err_context)?;
-        }
-
-        if let Some(caption) = payload.caption {
-            self.core
-                .bus
-                .senders
-                .send_to_screen(ScreenInstruction::SetPaneCaption(pane_id, caption))
                 .with_context(err_context)?;
         }
 
@@ -1723,6 +1854,7 @@ impl Screen {
             let _ = placed.send(Ok(()));
             return;
         }
+        self.warp.staged_metadata.remove(&pane_id);
         self.agents.discard_staged_transfer(pane_id);
         self.core
             .bus
@@ -1859,6 +1991,43 @@ impl Screen {
         hold: Option<yinz_bus::warp::PaneWarpHold>,
         preserved_id: Option<TabId>,
     ) -> Result<()> {
+        let capacity = yinz_types::input::layout::layout_metadata_bytes(
+            &payload.tiled_layout,
+            &payload.floating_layout,
+        )
+        .map_err(|e| anyhow!(e))
+        .and_then(|bytes| {
+            self.check_metadata_capacity(
+                bytes.saturating_sub(self.warp.rollback_credit(hold.as_ref())),
+            )?;
+            Ok(bytes)
+        });
+        let metadata_bytes = match capacity {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let Some(placed) = response_channel else {
+                    return Err(error);
+                };
+                let terminals = adopted
+                    .tiled
+                    .iter()
+                    .chain(&adopted.floating)
+                    .zip(payload.tiled_panes.iter().chain(&payload.floating_panes))
+                    .map(|(adopted, pane)| (adopted.terminal_id, pane.held.is_some()))
+                    .collect();
+                return self
+                    .core
+                    .bus
+                    .senders
+                    .send_to_pty(PtyInstruction::GiveBackAdoptedTab {
+                        terminals,
+                        reason: error.to_string(),
+                        placed,
+                        hold,
+                    })
+                    .context("return adopted tab after metadata rejection");
+            },
+        };
         let target = self.tab_a_client_is_looking_at(client_id);
         let err_context = || "failed to place an adopted tab".to_string();
         let tab_index = preserved_id.unwrap_or_else(|| self.get_new_tab_id());
@@ -1911,6 +2080,9 @@ impl Screen {
             payload.name.clone(),
             Some(client_id),
         )?;
+        if let Some(hold) = &hold {
+            self.warp.released_metadata_bytes.remove(&hold.id());
+        }
         self.restore_tab_group(tab_index, &tiled_layout);
         if let (Some(source), Some(group)) = (source_group, &tiled_layout.tab_group) {
             self.warp.warped_tab_groups.insert(source, group.id);
@@ -1918,6 +2090,7 @@ impl Screen {
         // A name the tab was born with elsewhere is only a fallback here, as it was there;
         // a rename the user made there still holds.
         if let Some(tab) = self.core.tabs.get_mut(&tab_index) {
+            tab.pending_metadata_bytes = metadata_bytes;
             tab.set_user_named(payload.user_named);
         }
 
@@ -2108,7 +2281,8 @@ pub(super) fn capture_terminal_for_warp(
 }
 
 impl crate::screen::WarpController {
-    pub(in crate::screen) fn finish_pane_warp(&mut self) {
+    pub(in crate::screen) fn finish_pane_warp(&mut self, id: u64) {
+        self.released_metadata_bytes.remove(&id);
         match self.in_flight_pane_warps.checked_sub(1) {
             Some(remaining) => self.in_flight_pane_warps = remaining,
             None => log::warn!("a pane warp finished that was never started"),
@@ -2117,17 +2291,31 @@ impl crate::screen::WarpController {
 }
 
 impl super::WarpController {
+    fn start_warp(
+        &mut self,
+        senders: &yinz_bus::thread_bus::ThreadSenders,
+    ) -> yinz_bus::warp::PaneWarpHold {
+        self.in_flight_pane_warps += 1;
+        yinz_bus::warp::PaneWarpHold::new(senders.clone())
+    }
+
+    fn rollback_credit(&self, hold: Option<&yinz_bus::warp::PaneWarpHold>) -> usize {
+        hold.and_then(|hold| self.released_metadata_bytes.get(&hold.id()).copied())
+            .unwrap_or(0)
+    }
+
     fn park_pane_warp(
         &mut self,
         senders: &yinz_bus::thread_bus::ThreadSenders,
         response_channel: yinz_bus::warp::PaneWarpReply,
         placement: WarpPlacement,
         client_id: ClientId,
+        supports_metadata: bool,
     ) -> super::ParkedPaneWarp {
-        self.in_flight_pane_warps += 1;
         super::ParkedPaneWarp {
+            supports_metadata,
             response_channel,
-            hold: yinz_bus::warp::PaneWarpHold::new(senders.clone()),
+            hold: self.start_warp(senders),
             placement,
             client_id,
         }

@@ -733,6 +733,9 @@ impl Screen {
             }
             return Err(error);
         }
+        if let Some(metadata) = self.warp.staged_metadata.remove(&pid) {
+            self.with_pane(pid, |pane| *pane.metadata_mut() = metadata);
+        }
         if let Some(tab) = empty_launch_tab.and_then(|id| self.core.tabs.get_mut(&id))
             && tab.get_all_pane_ids() == vec![pid]
         {

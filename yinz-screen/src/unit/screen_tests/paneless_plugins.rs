@@ -259,7 +259,7 @@ fn an_override_layout_drops_the_slot_of_a_paneless_plugin() {
                 plugin_ids: HashMap::from([(headless_run(), vec![PLUGIN])]),
             }],
             vec![],
-            vec![],
+            Default::default(),
             true,
             true,
             CLIENT,
@@ -1230,6 +1230,7 @@ fn headless_recovery_preserves_only_a_registered_instance_on_launch() {
 fn a_paneless_pane_tab_child_takes_the_failure_path() {
     let mut harness = Harness::new();
     let descriptor = |label: &str| PaneTabDescriptor {
+        metadata: Default::default(),
         label: label.into(),
         location: "file:/path/to/headless/plugin".into(),
         initial_cwd: None,
@@ -1470,6 +1471,7 @@ fn an_unload_of_the_shown_pane_tab_keeps_the_container_usable() {
     for close_before_unload in [false, true] {
         let mut harness = Harness::new();
         let descriptor = |label: &str| PaneTabDescriptor {
+            metadata: Default::default(),
             label: label.into(),
             location: "file:/path/to/headless/plugin".into(),
             initial_cwd: None,
@@ -1574,6 +1576,7 @@ fn a_mounted_plugin_pane_that_goes_paneless_leaves_its_pane_tab_and_keeps_runnin
     let (placed, _answer) = harness.add_plugin(PLUGIN);
     assert!(placed && harness.has_pane(PLUGIN));
     let descriptor = |label: &str| PaneTabDescriptor {
+        metadata: Default::default(),
         label: label.into(),
         location: "file:/path/to/headless/plugin".into(),
         initial_cwd: None,
@@ -1628,6 +1631,7 @@ fn a_blank_pane_tab_slot_keeps_its_id_for_the_container_after_the_plugin_goes_he
     let (placed, _answer) = harness.add_plugin(PLUGIN);
     assert!(placed && harness.has_pane(PLUGIN));
     let descriptor = |label: &str| PaneTabDescriptor {
+        metadata: Default::default(),
         label: label.into(),
         location: "file:/path/to/headless/plugin".into(),
         initial_cwd: None,
@@ -1667,6 +1671,7 @@ fn a_reload_reclaims_its_blank_tiled_pane_tab_without_creating_a_duplicate() {
     let pane = PaneId::Plugin(PLUGIN);
     let sibling = PluginId::new(8);
     let descriptor = |label: &str| PaneTabDescriptor {
+        metadata: Default::default(),
         label: label.into(),
         location: "file:/path/to/headless/plugin".into(),
         initial_cwd: None,
@@ -1972,6 +1977,7 @@ fn a_pane_tab_child_in_a_multipane_slot_that_goes_paneless_keeps_the_container()
     let mut harness = Harness::new();
     let [owner, child] = harness.compose_with(PaneId::Plugin(PLUGIN));
     let descriptor = |label: &str| PaneTabDescriptor {
+        metadata: Default::default(),
         label: label.into(),
         location: "file:/path/to/headless/plugin".into(),
         initial_cwd: None,

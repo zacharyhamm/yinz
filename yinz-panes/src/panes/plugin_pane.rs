@@ -74,12 +74,13 @@ macro_rules! get_or_create_grid {
 }
 
 pub struct PluginPane {
+    metadata: yinz_types::data::PaneMetadataMap,
     pub pid: PluginId,
     pane_tabs_transfer: Option<crate::pane_tabs::PaneTabsTransfer>,
     pane_tabs_views: HashMap<ClientId, crate::pane_tabs::PaneTabsView>,
     pane_tab_titles: Vec<crate::ui::agent_title::AgentTitle>,
     pane_tabs: Option<yinz_types::pane_tabs::PaneTabsInfo>,
-    pub pending_pane_tabs: Option<yinz_types::pane_tabs::PaneTabsLayout>,
+    pending_pane_tabs: Option<yinz_types::pane_tabs::PaneTabsLayout>,
     pub should_render: HashMap<ClientId, bool>,
     pub selectable: bool,
     pub geom: PaneGeom,
@@ -179,6 +180,7 @@ impl PluginPane {
         let loading_indication = LoadingIndication::new(title.clone()).with_colors(style.colors);
         let mut plugin = PluginPane {
             pid,
+            metadata: Default::default(),
             pane_tabs: None,
             pane_tabs_views: HashMap::new(),
             pane_tab_titles: Vec::new(),
@@ -256,6 +258,24 @@ impl ClientLoad {
 }
 
 impl PluginPaneControl for PluginPane {
+    fn restore_layout_metadata(
+        &mut self,
+        metadata: &yinz_types::data::PaneMetadataMap,
+        pane_tabs: Option<yinz_types::pane_tabs::PaneTabsLayout>,
+    ) -> Result<()> {
+        self.metadata.clone_from(metadata);
+        self.pending_pane_tabs = pane_tabs;
+        if let Some(tabs) = &mut self.pending_pane_tabs {
+            let active = tabs
+                .tabs
+                .get_mut(tabs.active)
+                .context("invalid selected pane tab")?;
+            self.metadata.append(&mut active.metadata);
+            yinz_types::data::pane_metadata_bytes(&self.metadata).map_err(|e| anyhow!(e))?;
+        }
+        Ok(())
+    }
+
     fn handle_plugin_bytes(&mut self, client_id: ClientId, bytes: VteBytes) {
         self.set_client_should_render(client_id, true);
 
@@ -593,6 +613,12 @@ impl TiledGridPane for PluginPane {
 }
 
 impl Pane for PluginPane {
+    fn metadata(&self) -> &yinz_types::data::PaneMetadataMap {
+        &self.metadata
+    }
+    fn metadata_mut(&mut self) -> &mut yinz_types::data::PaneMetadataMap {
+        &mut self.metadata
+    }
     fn plugin_control(&self) -> Option<&dyn PluginPaneControl> {
         Some(self)
     }
@@ -1069,6 +1095,9 @@ impl Pane for PluginPane {
     }
     fn set_pane_tabs_transfer(&mut self, transfer: crate::pane_tabs::PaneTabsTransfer) {
         self.pane_tabs_transfer = Some(transfer);
+    }
+    fn pending_pane_tabs_layout(&self) -> Option<&yinz_types::pane_tabs::PaneTabsLayout> {
+        self.pending_pane_tabs.as_ref()
     }
     fn take_pane_tabs_layout(&mut self) -> Option<yinz_types::pane_tabs::PaneTabsLayout> {
         self.pending_pane_tabs.take()

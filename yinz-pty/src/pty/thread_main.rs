@@ -213,7 +213,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
             PtyInstruction::OverrideLayout(
                 cwd,
                 default_shell,
-                tabs_to_close,
+                tab_cleanup,
                 tab_layouts_with_plugin_ids,
                 retain_existing_terminal_panes,
                 retain_existing_plugin_panes,
@@ -223,7 +223,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 let pending = PendingLayoutOverride {
                     cwd,
                     default_shell,
-                    tabs_to_close,
+                    tab_cleanup,
                     tabs: tab_layouts_with_plugin_ids,
                     retain_existing_terminal_panes,
                     retain_existing_plugin_panes,
@@ -401,6 +401,15 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                     control.resume();
                 }
             },
+            PtyInstruction::GiveBackAdoptedTab {
+                terminals,
+                reason,
+                placed,
+                hold: _hold,
+            } => {
+                let error = pty.return_failed_adoption(terminals, anyhow!(reason));
+                let _ = placed.send(Err(error));
+            },
             PtyInstruction::GiveBackAdoptedTerminal {
                 terminal_id,
                 held,
@@ -433,7 +442,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
             PtyInstruction::AdoptTab {
                 payload,
                 client_id,
-                is_rollback,
+                hold,
                 response_channel,
             } => {
                 let result = match pty.adopt_tab(&payload) {
@@ -448,10 +457,10 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                         pty.bus
                             .senders
                             .send_to_screen(ScreenInstruction::AdoptedTabReady {
-                                is_rollback,
+                                is_rollback: hold.is_some(),
                                 placement: None,
                                 response_channel: Some(response_channel.clone()),
-                                hold: None,
+                                hold,
                                 payload,
                                 adopted: Box::new(adopted),
                                 client_id,

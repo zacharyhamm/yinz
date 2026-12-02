@@ -944,6 +944,7 @@ fn pane_surround_plugin_tabs_share_the_limit_and_restore_it() {
         active: 0,
         tabs: ["Conversation", "Overview"]
             .map(|label| PaneTabDescriptor {
+                metadata: Default::default(),
                 label: label.into(),
                 location: "yinz:fixture-plugin-for-tests".into(),
                 initial_cwd: None,

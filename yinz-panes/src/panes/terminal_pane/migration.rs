@@ -15,6 +15,8 @@ struct Snapshot {
     subtitle: Option<String>,
     subtitle_enabled: bool,
     pane_title: String,
+    #[serde(default)]
+    metadata: yinz_types::data::PaneMetadataMap,
     pane_name: String,
     prev_pane_name: String,
     remote_host: Option<String>,
@@ -80,6 +82,7 @@ impl TerminalPane {
             subtitle: self.subtitle.clone(),
             subtitle_enabled: self.subtitle_enabled,
             pane_title: self.pane_title.clone(),
+            metadata: self.metadata.clone(),
             pane_name: self.pane_name.clone(),
             prev_pane_name: self.prev_pane_name.clone(),
             remote_host: self.remote_host.clone(),
@@ -140,6 +143,7 @@ impl TerminalPane {
         self.subtitle = state.subtitle;
         self.subtitle_enabled = state.subtitle_enabled;
         self.pane_title = state.pane_title;
+        self.metadata = state.metadata;
         self.pane_name = state.pane_name;
         self.prev_pane_name = state.prev_pane_name;
         self.remote_host = state.remote_host;
