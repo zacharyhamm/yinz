@@ -165,15 +165,15 @@ impl CliArgs {
     pub fn try_parse_invocation(
         argv: impl IntoIterator<Item = impl Into<OsString>>,
     ) -> Result<Self, clap::Error> {
-        use clap::error::{ContextKind, ErrorKind};
+        use clap::error::{ContextKind, ContextValue, ErrorKind};
 
         let argv: Vec<_> = argv.into_iter().map(Into::into).collect();
-        let parsed = Self::try_parse_from(&argv);
+        let mut parsed = Self::try_parse_from(&argv);
         let ambiguous_child = |args: &Self| {
             matches!(&args.command, Some(Command::Terminal(terminal))
                 if terminal.session_name.is_none() && terminal.session_options() == Some(&CliOptions::default()))
         };
-        match &parsed {
+        match &mut parsed {
             Ok(args) if ambiguous_child(args) => {},
             Err(error)
                 if error.kind() == ErrorKind::UnknownArgument
@@ -186,8 +186,27 @@ impl CliArgs {
                     .ignore_errors(true)
                     .try_get_matches_from(&argv)
                     .and_then(|mut matches| Self::from_arg_matches_mut(&mut matches));
-                if !partial.as_ref().is_ok_and(ambiguous_child) {
-                    return parsed;
+                match partial {
+                    Ok(ref args) if ambiguous_child(args) => {},
+                    Ok(Self {
+                        command: Some(Command::Terminal(terminal)),
+                        ..
+                    }) if terminal.session_options().is_some()
+                        && matches!(error.get(ContextKind::InvalidArg),
+                                Some(ContextValue::String(flag)) if flag == "--create") =>
+                    {
+                        error.remove(ContextKind::SuggestedArg);
+                        error.remove(ContextKind::Usage);
+                        error.insert(
+                            ContextKind::Suggested,
+                            ContextValue::StyledStrs(vec![format!(
+                                "put --create before options, as in `{TERMINAL_CREATE_EXAMPLE}`"
+                            )
+                            .into()]),
+                        );
+                        return parsed;
+                    },
+                    _ => return parsed,
                 }
             },
             _ => return parsed,
@@ -514,6 +533,25 @@ const TERMINAL_REMOTE_HELP: &str = "Open the window on a session on this SSH hos
 
 const TERMINAL_USAGE: &str = "yinz terminal [OPTIONS] [SESSION_NAME] [options [SESSION_OPTIONS]...]\n       yinz terminal [OPTIONS] -- SESSION_NAME\n       yinz terminal --index <N> [OPTIONS] [options <SESSION_OPTION>...]";
 
+const TERMINAL_CREATE_EXAMPLE: &str = "yinz terminal --create demo options --pane-frames false";
+
+fn native_options_help(cmd: clap::Command) -> clap::Command {
+    cmd.about("Override configuration for a local native session")
+        .override_usage("yinz terminal [OPTIONS] [SESSION_NAME] options [SESSION_OPTIONS]...")
+        .before_help(
+            "Select the session with the positional SESSION_NAME or the root --session flag.",
+        )
+        .after_help(format!(
+            "Create a named session with overrides:\n  {TERMINAL_CREATE_EXAMPLE}"
+        ))
+        .mut_arg("session_name", |arg| {
+            arg.help("Set session_name in the session configuration")
+        })
+        .mut_arg("attach_to_session", |arg| {
+            arg.help("Set attach_to_session in the session configuration")
+        })
+}
+
 #[derive(Debug, Subcommand, Clone, Serialize, Deserialize)]
 pub enum Command {
     /// Open a native GPU terminal window.
@@ -526,7 +564,7 @@ pub enum Command {
             arg.help(TERMINAL_REMOTE_HELP).long_help(None)
         } else {
             arg
-        })
+        }).mut_subcommand("options", native_options_help)
     )]
     Terminal(TerminalArgs),
     /// Install the latest stable GitHub release into the current installation.

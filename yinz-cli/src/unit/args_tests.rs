@@ -59,11 +59,17 @@ fn native_session_options_literal_parent_diagnostics() {
     ])
     .unwrap_err();
     assert!(mixed.to_string().contains("unexpected argument '--create'"));
+    assert!(mixed.to_string().contains("put --create before options"));
+    assert!(!mixed.to_string().contains("--remote"));
     let unknown = try_parse_cli(["yinz", "terminal", "options", "--create", "--typo"]).unwrap_err();
     assert!(unknown.to_string().contains("unexpected argument '--typo'"));
     let named =
         try_parse_cli(["yinz", "terminal", "demo", "options", "--create", "--help"]).unwrap_err();
     assert_eq!(named.kind(), ErrorKind::UnknownArgument);
+    assert!(named.to_string().contains(TERMINAL_CREATE_EXAMPLE));
+    assert!(!named.to_string().contains("--remote"));
+    let attach = try_parse_cli(["yinz", "attach", "terminal", "options", "--create"]).unwrap_err();
+    assert!(!attach.to_string().contains(TERMINAL_CREATE_EXAMPLE));
 }
 
 #[test]
@@ -126,9 +132,25 @@ fn native_session_options_parse_explicit_overrides_and_selectors() {
             .unwrap();
         assert_eq!(cli.options().unwrap().pane_frames, Some(false));
     }
-    let help = try_parse_cli(["yinz", "terminal", "demo", "options", "--help"]).unwrap_err();
-    assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
-    assert!(help.to_string().contains("--pane-frames"));
+    for flag in ["-h", "--help"] {
+        let help = try_parse_cli(["yinz", "terminal", "demo", "options", flag]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let text = help.to_string();
+        assert!(text.contains("[SESSION_NAME] options"), "{text}");
+        assert!(
+            text.contains("positional SESSION_NAME or the root --session"),
+            "{text}"
+        );
+        assert!(text.contains(TERMINAL_CREATE_EXAMPLE), "{text}");
+        assert!(
+            text.contains("Set session_name in the session configuration"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Set attach_to_session in the session configuration"),
+            "{text}"
+        );
+    }
 }
 
 #[test]

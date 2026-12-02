@@ -390,6 +390,79 @@ fn native_headless_creates_and_reattaches_with_structured_content() {
 }
 
 #[test]
+fn native_missing_session_retry_keeps_explicit_options() {
+    let fixture = NativeFixture::new();
+    let output = GuardedChild::spawn(fixture.command().args([
+        "terminal",
+        "--headless",
+        "absent",
+        "options",
+        "--default-shell",
+        "/path with spaces/sh",
+    ]))
+    .wait_with_output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Session \"absent\" does not exist"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("add --create immediately after `terminal` in your original command"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("/path with spaces/sh"), "{stderr}");
+}
+
+#[test]
+fn native_override_error_uses_startup_window_policy() {
+    use std::os::unix::ffi::OsStrExt;
+
+    for (flags, expects_window) in [
+        (&["--headless"][..], false),
+        (&["--duration-secs", "1"][..], false),
+        // Without a Linux display, an attempted error window logs its failure
+        // and returns the original diagnostic.
+        #[cfg(target_os = "linux")]
+        (&[][..], true),
+    ] {
+        let fixture = NativeFixture::new();
+        fs::write(&fixture.config, "terminal { initial_rows 1001; }").unwrap();
+        let mut command = fixture.command();
+        command
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .env_remove("XDG_RUNTIME_DIR")
+            .arg("terminal")
+            .args(flags)
+            .args(["--create", "demo", "options", "--default-shell"])
+            .arg(std::ffi::OsStr::from_bytes(b"/invalid/\xff"));
+        let output = GuardedChild::spawn(&mut command)
+            .wait_with_output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("--default-shell requires a UTF-8 path"),
+            "{stderr}"
+        );
+        let log = fixture.log_text();
+        assert_eq!(
+            log.contains("could not open the startup error window"),
+            expects_window,
+            "{log}"
+        );
+        let socket = fixture
+            .fixture
+            .socket_dir()
+            .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR)
+            .join("demo");
+        assert!(!socket.try_exists().unwrap());
+    }
+}
+
+#[test]
 fn native_headless_session_options_override_layout_shell() {
     let fixture = NativeFixture::new();
     let root = fixture.fixture.path();

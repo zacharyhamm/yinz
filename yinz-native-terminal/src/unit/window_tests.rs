@@ -7422,7 +7422,10 @@ fn startup_error_session_failure_enters_error_state() {
         "{:#}",
         app.error.as_ref().expect("the session failure is kept")
     );
-    assert_eq!(error, session::missing_session_message(&name, &[]));
+    assert_eq!(
+        error,
+        session::missing_session_message(&name, &[], &app.args)
+    );
     assert!(
         error.contains(&format!("yinz terminal --create {name}")),
         "{error}"
@@ -7440,7 +7443,7 @@ fn startup_error_session_failure_without_window_returns_error() {
     let error = app.start_session(None, Host::Embedding).unwrap_err();
     assert_eq!(
         format!("{error:#}"),
-        session::missing_session_message(&name, &[])
+        session::missing_session_message(&name, &[], &app.args)
     );
     assert!(app.startup_error.is_none() && app.error.is_none());
 }
@@ -7906,14 +7909,14 @@ fn startup_error_config_failure_is_shown_with_default_settings() {
     };
     let args = TerminalArgs::default();
     let paths = crate::testing::paths();
-    let without_window = Startup::prepare(&paths, &args, &opts, None, false)
+    let without_window = Startup::prepare(&paths, &args, &opts, None, false, Ok(()))
         .err()
         .unwrap();
     assert!(
         format!("{without_window:#}").contains(&format!("{}:2:", config.display())),
         "{without_window:#}"
     );
-    let startup = Startup::prepare(&paths, &args, &opts, None, true).unwrap();
+    let startup = Startup::prepare(&paths, &args, &opts, None, true, Ok(())).unwrap();
     let error = startup.error.expect("the config failure is shown");
     assert_eq!(format!("{error:#}"), format!("{without_window:#}"));
     let (mut defaults, options) = startup.config;

@@ -64,14 +64,25 @@ pub fn run(
         opts.remote.is_none(),
         "a remote native terminal must be started through run_remote"
     );
-    if let Some(options) = args.session_options() {
-        options.validate_native_overrides()?;
-    }
+    run_local(paths, args, opts, None, Host::Embedding)
+}
+
+fn run_local(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
+    args: yinz_cli::args::TerminalArgs,
+    opts: yinz_cli::args::CliArgs,
+    cli_exit: Option<RemoteExit>,
+    host: Host,
+) -> anyhow::Result<()> {
+    let validation = args
+        .session_options()
+        .map_or(Ok(()), |options| options.validate_native_overrides());
     if args.headless {
+        validation?;
         let connection = session::connect(&paths, &args, &opts, args.opening_size())?;
         session::headless(connection, &args)
     } else {
-        window::run(paths, args, opts, None, None, Host::Embedding)
+        window::run(paths, args, opts, None, cli_exit, host, validation)
     }
 }
 
@@ -106,7 +117,7 @@ fn graphical_cli(
         !args.headless && opts.remote.is_none(),
         "expected a local graphical window"
     );
-    window::run(paths, args, opts, None, Some(exit), host)
+    run_local(paths, args, opts, Some(exit), host)
 }
 
 pub mod host_reply;
@@ -136,7 +147,15 @@ pub fn run_forwarded(
         session::headless(connection?, &args)
     } else {
         // A failed open reaches the same startup error surface as a local connection.
-        window::run(paths, args, opts, Some(connection), None, Host::Embedding)
+        window::run(
+            paths,
+            args,
+            opts,
+            Some(connection),
+            None,
+            Host::Embedding,
+            Ok(()),
+        )
     }
 }
 

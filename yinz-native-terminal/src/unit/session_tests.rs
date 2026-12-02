@@ -501,11 +501,11 @@ fn initial_launch_uses_the_only_session_generates_when_empty_and_rejects_ambigui
 #[test]
 fn missing_session_names_create_and_the_running_sessions() {
     assert_eq!(
-        missing_session_message("team demo", &[]),
+        missing_session_message("team demo", &[], &TerminalArgs::default()),
         "Session \"team demo\" does not exist. Create it with `yinz terminal --create 'team demo'`."
     );
     assert_eq!(
-        missing_session_message("absent", &sessions(&["b", "a"])),
+        missing_session_message("absent", &sessions(&["b", "a"]), &TerminalArgs::default()),
         "Session \"absent\" does not exist. Create it with `yinz terminal --create absent`. \
          Running sessions: a, b."
     );
@@ -710,7 +710,7 @@ fn missing_checkpoints_keep_normal_new_session_behavior() {
         .err()
         .unwrap();
     let name = args.session_name.as_deref().unwrap();
-    assert_eq!(error.to_string(), missing_session_message(name, &[]));
+    assert_eq!(error.to_string(), missing_session_message(name, &[], &args));
     assert!(error.to_string().contains("--create"));
     args.create = true;
     for supplied in [None, Some(SUPPLIED_LAYOUT)] {

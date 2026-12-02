@@ -22,6 +22,11 @@ yinz --layout compact terminal --create demo options --pane-frames false
 yinz terminal demo options --help
 ```
 
+The positional name (`demo` above) selects the destination. With no positional
+name, you can select one with the root `--session` flag before `terminal`.
+The child flags `--session-name` and `--attach-to-session` only set session
+configuration values.
+
 A lone `options` still names a session. Both of the first two commands below
 create or attach to that literal name. The third uses the root session selector
 so it can also pass overrides. With `--remote`, configure session options on
@@ -88,8 +93,9 @@ window to exit. Headless runs (`--headless`) and bounded captures
 (`--duration-secs`) never show this window and print to stderr only. Scripts
 that start a graphical client unattended should use one of them.
 
-The window covers configuration and recording-destination errors, session
-preparation and connection, handshake timeouts, and a session that exits or
+The window covers invalid local session overrides, configuration and
+recording-destination errors, session preparation and connection, handshake
+timeouts, and a session that exits or
 reports an error before its first repaint. After the first repaint, an unbounded
 `yinz terminal --remote` window that loses its SSH connection shows a reconnecting
 overlay, marks the retained screen stale, and retries the same session. After the

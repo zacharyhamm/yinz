@@ -610,7 +610,7 @@ pub(crate) fn prepare_connection(
             || args.create
             || args.session_name.is_none(),
         "{}",
-        missing_session_message(&name, sessions)
+        missing_session_message(&name, sessions, args)
     );
     let (config, layout, options, _, _) =
         yinz_cli::setup::Setup::native_connection_config(opts, paths)
@@ -697,11 +697,20 @@ fn running_sessions(sessions: &[(SessionName, Duration)]) -> String {
     names.join(", ")
 }
 
-pub(crate) fn missing_session_message(name: &str, sessions: &[(SessionName, Duration)]) -> String {
-    let mut message = format!(
-        "Session {name:?} does not exist. Create it with `yinz terminal --create {}`.",
-        shell_argument(name)
-    );
+pub(crate) fn missing_session_message(
+    name: &str,
+    sessions: &[(SessionName, Duration)],
+    args: &TerminalArgs,
+) -> String {
+    let mut message = format!("Session {name:?} does not exist. ");
+    if args.session_options().is_some() {
+        message.push_str("To create it with your options, add --create immediately after `terminal` in your original command.");
+    } else {
+        message.push_str(&format!(
+            "Create it with `yinz terminal --create {}`.",
+            shell_argument(name)
+        ));
+    }
     if !sessions.is_empty() {
         message.push_str(&format!(
             " Running sessions: {}.",

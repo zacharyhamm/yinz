@@ -682,9 +682,10 @@ impl Startup {
         opts: &CliArgs,
         forwarded: Option<Result<session::Connection>>,
         show_errors: bool,
+        validation: Result<()>,
     ) -> Result<Self> {
-        let loaded = load_native_config(opts, paths)
-            .context("load native settings")
+        let loaded = validation
+            .and_then(|()| load_native_config(opts, paths).context("load native settings"))
             .and_then(|config| {
                 if forwarded.is_none()
                     && let Some(path) = &args.record
@@ -730,6 +731,7 @@ pub fn run(
     forwarded: Option<Result<session::Connection>>,
     cli_exit: Option<crate::remote::RemoteExit>,
     host: Host,
+    validation: Result<()>,
 ) -> Result<()> {
     #[cfg(any(test, feature = "attachment-test-support"))]
     if let Some(observer) = crate::local_entry_test::OBSERVER.take() {
@@ -744,7 +746,7 @@ pub fn run(
         config,
         error: startup_error,
         forwarded,
-    } = Startup::prepare(&paths, &args, &opts, forwarded, show_errors)?;
+    } = Startup::prepare(&paths, &args, &opts, forwarded, show_errors, validation)?;
     let event_loop = match EventLoop::<u64>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(error) => {
@@ -822,7 +824,7 @@ pub(crate) fn run_remote(
         config,
         error: startup_error,
         ..
-    } = Startup::prepare(&paths, &args, &opts, None, show_errors)?;
+    } = Startup::prepare(&paths, &args, &opts, None, show_errors, Ok(()))?;
     let event_loop = match EventLoop::<u64>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(error) => {
