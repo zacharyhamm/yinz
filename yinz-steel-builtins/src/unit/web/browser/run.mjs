@@ -4061,6 +4061,26 @@ async function answerQuestion(open) {
     && await note.inputValue() === 'fixture answer', 'same-token recovery lost the draft');
   check(fx.count('/api/agent/question/answer') === 0, 'submitted while the question was unavailable');
   await noHorizontalOverflow(page, 'grouped question');
+  fx.fail.set('/api/agent/question/answer', { mode: 'reply', times: 1, status: 503,
+    body: { error: { code: 'unavailable', message: 'Provider reply timed out' } } });
+  // The first history page predates the POST outcome. Hold its successor as well.
+  fx.fail.set('/api/history', { mode: 'hold', times: 2 });
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await until('held history before answer submission', () => fx.held.length === 1);
+  const releaseHistory = async () => {
+    const [status, json] = fixtureReply(fx, fx.log.findLast(entry => entry.path === '/api/history'));
+    await fx.held.shift().fulfill({ status, json });
+  };
+  await submit.press('Enter');
+  await textUntil(page, '.question-form [role="status"]', 'Checking whether', 'awaiting question confirmation');
+  await releaseHistory();
+  await until('held owner confirmation', () => fx.held.length === 1);
+  check(await submit.isDisabled(), 'pre-submission read enabled an uncertain retry');
+  await page.click('#tab-details');
+  await page.click('#tab-timeline');
+  check(await submit.isDisabled() && await note.inputValue() === 'fixture answer', 'tab switch lost the pending draft');
+  await releaseHistory();
+  await until('owner reconfirmed the same token', () => submit.isEnabled());
   await submit.press('Enter');
   await form.waitFor({ state: 'hidden' });
   const [body] = fx.bodies('/api/agent/question/answer');
@@ -4091,7 +4111,7 @@ async function answerQuestion(open) {
   await form.waitFor({ state: 'hidden' });
   await interruptLookup();
   check(!await form.isVisible(), 'failed lookup revived a closed question');
-  check(fx.count('/api/agent/question/answer') === 1, 'terminal resolution repeated a web answer');
+  check(fx.count('/api/agent/question/answer') === 2, 'terminal resolution repeated a web answer');
 }
 
 async function timelineResponseSpinner(open) {

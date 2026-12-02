@@ -165,11 +165,16 @@ fn installing_twice_wires_each_event_once() {
         "{events:?}"
     );
     for event in &events {
-        assert_eq!(
-            twice["hooks"][event].as_array().expect("an array").len(),
-            1,
-            "{event} wired more than once"
-        );
+        let groups = twice["hooks"][event].as_array().expect("an array");
+        let mut expected = vec![json!({"hooks": [yinz_types::agent::hook_handler(
+            script, yinz_types::agent::CLAUDE_HOOK_TIMEOUT_SECONDS
+        )]})];
+        if event == "PermissionRequest" {
+            expected.push(yinz_types::agent::claude_question_hook(&format!(
+                "{script} question"
+            )));
+        }
+        assert_eq!(groups, &expected, "{event}");
     }
 
     // A path that moved still counts as ours, so it is replaced rather than doubled.
@@ -177,6 +182,10 @@ fn installing_twice_wires_each_event_once() {
     assert_eq!(
         moved["hooks"]["Stop"].as_array().expect("an array").len(),
         1
+    );
+    assert_eq!(
+        moved["hooks"]["PermissionRequest"][1],
+        yinz_types::agent::claude_question_hook("/opt/yinz/yinz-hook.sh question")
     );
     assert_eq!(
         moved["hooks"]["Stop"][0]["hooks"][0]["command"],

@@ -9,13 +9,12 @@ use yinz_process::questions::{parse, Pending};
 struct Request {
     thread: String,
     turn: String,
-    token: String,
     task: AbortHandle,
 }
 
 #[derive(Default)]
 pub(super) struct Questions {
-    tasks: JoinSet<Result<(Value, String, Value, UnixStream)>>,
+    tasks: JoinSet<Result<(Value, Value, UnixStream)>>,
     open: HashMap<Value, Request>,
     // A queued TUI reply may arrive after web submission or provider cancellation.
     outstanding: HashSet<Value>,
@@ -84,24 +83,25 @@ impl Questions {
         let Some(group) = parse("codex", &params["questions"]) else {
             return;
         };
-        let Ok(listener) =
-            Pending::open(&registration.socket_dir, reference, "codex", thread, group)
-        else {
-            return;
-        };
-        let token = listener.token().to_owned();
+        let sockets = registration.socket_dir.clone();
+        let reference = reference.clone();
+        let conversation = thread.to_owned();
+        // Fence completions even when a replacement uses the same JSON-RPC id.
         let task_id = id.clone();
-        let task_token = token.clone();
         let task = self.tasks.spawn(async move {
+            let listener = tokio::task::spawn_blocking(move || {
+                Pending::open(&sockets, &reference, "codex", &conversation, group)
+            })
+            .await
+            .context("join Codex question registration")??;
             let (answer, client) = listener.wait().await?;
-            Ok((task_id, task_token, answer, client))
+            Ok((task_id, answer, client))
         });
         self.open.insert(
             id,
             Request {
                 thread: thread.into(),
                 turn: turn.into(),
-                token,
                 task,
             },
         );
@@ -134,8 +134,12 @@ impl Questions {
             if self.tasks.is_empty() {
                 std::future::pending::<()>().await;
             }
-            if let Some(Ok(Ok((id, token, answers, client)))) = self.tasks.join_next().await
-                && self.open.get(&id).is_some_and(|entry| entry.token == token)
+            if let Some(Ok((generation, Ok((id, answers, client))))) =
+                self.tasks.join_next_with_id().await
+                && self
+                    .open
+                    .get(&id)
+                    .is_some_and(|entry| entry.task.id() == generation)
             {
                 self.open.remove(&id);
                 self.outstanding.remove(&id);

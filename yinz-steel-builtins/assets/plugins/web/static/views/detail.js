@@ -58,25 +58,22 @@ function useScrollLayout(ref, capture, restore, content, layoutKey, beforeResize
   return measure;
 }
 
-function QuestionForm({ group, submit, stale }) {
-  const [answers, setAnswers] = useState(() => group.questions.map(q => ({ id: q.id, choices: [], text: null })));
-  const [busy, setBusy] = useState(false);
-  const [done, setDone] = useState(false);
+function questionIdentity(live) {
+  return live?.ref && live.pending_question ? JSON.stringify([live.ref.id, live.ref.kind, live.ref.session_id,
+    live.run, live.pending_question.token]) : null;
+}
+
+function QuestionForm({ group, draft, changeDraft, submit, stale }) {
+  const { answers, phase } = draft;
+  const busy = phase === 'sending';
+  const done = phase === 'submitted';
+  stale ||= phase === 'checking';
   function update(index, answer) {
-    setAnswers(previous => previous.map((old, i) => i === index ? answer : old));
+    changeDraft({ ...draft, answers: answers.map((old, i) => i === index ? answer : old) });
   }
-  async function send(event) {
+  function send(event) {
     event.preventDefault();
-    if (busy || done || stale) return;
-    setBusy(true);
-    try {
-      if (await submit({ token: group.token, answers })) {
-        setAnswers([]);
-        setDone(true);
-      }
-    } finally {
-      setBusy(false);
-    }
+    if (!busy && !done && !stale) submit(draft);
   }
   if (done) return html`<p role="status">Answer submitted.</p>`;
   return html`<form class="question-form timeline-item" onSubmit=${send}>
@@ -126,7 +123,7 @@ function TimelineItem({ item, onTools, onEvent }) {
  * the first visible item is kept in place (prepends, group splits, reader close)
  * and a "New messages" control appears.
  */
-function Timeline({ items, live, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, loaded, waitingForAgent, layoutKey, beforeResize }) {
+function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, loaded, waitingForAgent, layoutKey, beforeResize }) {
   const group = live?.pending_question;
   const ref = useRef(null);
   const [fresh, setFresh] = useState(false);
@@ -165,8 +162,8 @@ function Timeline({ items, live, submit, stale, memory, earlier, loadingEarlier,
   const preview = group?.questions.map(q => [q.header !== q.question && q.header, q.question,
     ...q.options.map(option => '- ' + option.label)].filter(Boolean).join('\n')).join('\n\n');
   const tail = items.at(-1);
-  const formKey = group && JSON.stringify([live.ref.id, live.ref.kind, live.ref.session_id, live.run, group.token]);
-  const form = group ? html`<${QuestionForm} key=${formKey} group=${group} submit=${submit} stale=${stale || live.question_unavailable} />` : null;
+  const form = group && draft ? html`<${QuestionForm} key=${draft.key} group=${group} draft=${draft}
+    changeDraft=${changeDraft} submit=${submit} stale=${stale || live.question_unavailable} />` : null;
   const toBottom = () => {
     const el = ref.current;
     if (!el) return;
@@ -320,6 +317,7 @@ export function DetailView({ env, route, implicit, reportRetarget, storedSource,
   const liveRow = useRef(null);
   const [sending, setSending] = useState(null);
   const [awaitingStatus, setAwaitingStatus] = useState(null);
+  const [questionDraft, setQuestionDraft] = useState(null);
   const now = useNow(1000);
 
   useLayoutEffect(() => () => {
@@ -360,6 +358,7 @@ export function DetailView({ env, route, implicit, reportRetarget, storedSource,
     env,
     run: async ({ signal }) => {
       for (;;) {
+        const confirmation = questionDraft?.phase === 'checking' ? questionDraft : null;
         const ticket = store.ticket(store.loaded ? 'received' : 'latest');
         let r = await env.api.read(store.refreshRequest(), tz, { signal });
         if (signal.aborted || visit.signal.aborted) return r;
@@ -372,6 +371,9 @@ export function DetailView({ env, route, implicit, reportRetarget, storedSource,
             if (applied.rebuild) {
               bump();
               continue; // Read the recreated archive from its initial page now.
+            }
+            if (confirmation && !row?.question_unavailable && questionIdentity(row) === confirmation.key) {
+              setQuestionDraft(current => current === confirmation ? { ...current, phase: 'editing' } : current);
             }
             if (applied.retargeted) onRetarget(previous);
             bump();
@@ -406,6 +408,14 @@ export function DetailView({ env, route, implicit, reportRetarget, storedSource,
   const candidate = controlTarget(live);
   const currentRef = candidate?.id === route.id ? candidate : null;
   const actions = route.bind && !!currentRef && !meta.agent_gone && !peerRejected;
+  const group = actions && live.run === store?.run ? live.pending_question : null;
+  const questionKey = group ? questionIdentity(live) : null;
+  useLayoutEffect(() => {
+    setQuestionDraft(questionKey ? {
+      key: questionKey, token: group.token, phase: 'editing',
+      answers: group.questions.map(q => ({ id: q.id, choices: [], text: null })),
+    } : null);
+  }, [questionKey, visit]);
   useLayoutEffect(() => {
     if (peerStatus === 'verifying' && actions) verifiedPeer(route.id);
   }, [peerStatus, actions, route.id]);
@@ -598,14 +608,24 @@ export function DetailView({ env, route, implicit, reportRetarget, storedSource,
     };
   }
 
-  async function submitQuestion(submission) {
-    const result = await env.api.post('/api/agent/question/answer', { agent: currentRef, run: live.run, submission });
-    if (!visit.signal.aborted) {
-      if (!result.ok || !result.data?.submitted) env.toast(result.ok ? 'This question has closed.' : describeError(result));
-      refreshTail({ afterInflight: true });
-    }
-    return result.ok && result.data?.submitted;
+  async function submitQuestion(draft) {
+    if (draft.key !== questionKey || draft.phase !== 'editing') return;
+    const sending = { ...draft, phase: 'sending' };
+    setQuestionDraft(sending);
+    const { token, answers } = draft;
+    const result = await env.api.post('/api/agent/question/answer', { agent: currentRef, run: live.run, submission: { token, answers } });
+    if (visit.signal.aborted) return;
+    const submitted = result.ok && result.data?.submitted;
+    const next = submitted ? { ...draft, phase: 'submitted', answers: [] }
+      : { ...draft, phase: result.code === 'invalid' ? 'editing' : 'checking' };
+    setQuestionDraft(current => current === sending ? next : current);
+    if (!submitted) env.toast(result.ok ? 'This question has closed.' : describeError(result));
+    if (next.phase !== 'checking') refreshTail({ afterInflight: true });
   }
+
+  useEffect(() => {
+    if (questionDraft?.phase === 'checking') refreshTail({ afterInflight: true });
+  }, [questionDraft, refreshTail]);
 
   async function interrupt() {
     if (!actions) return;
@@ -684,7 +704,7 @@ export function DetailView({ env, route, implicit, reportRetarget, storedSource,
     </div>
     <div class=${cx('detail-body', stale && 'is-stale')}>
       <div id=${`panel-${activeTab}`} role="tabpanel" aria-labelledby=${`tab-${activeTab}`} class="panel">
-        ${activeTab === 'timeline' ? html`<${Timeline} items=${items} stale=${stale} live=${actions && live.run === store?.run ? live : null} submit=${submitQuestion} memory=${memory} loaded=${!store || store.loaded || store.confirmed} waitingForAgent=${waitingForAgent} layoutKey=${informationOpen} beforeResize=${beforeResize}
+        ${activeTab === 'timeline' ? html`<${Timeline} items=${items} stale=${stale} live=${actions && live.run === store?.run ? live : null} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!store || store.loaded || store.confirmed} waitingForAgent=${waitingForAgent} layoutKey=${informationOpen} beforeResize=${beforeResize}
           earlier=${store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
           onTools=${(item) => setSheet({ type: 'tools', item })} onEvent=${(item) => setSheet({ type: 'event', item })} />` : null}
         ${activeTab === 'term' ? (actions ? html`<${TermPanel} key=${JSON.stringify(currentRef)} env=${env}

@@ -280,6 +280,12 @@ async fn question_replies_are_one_shot_and_connection_scoped() {
     for _ in 0..2 {
         // The replacement transport gets the same JSON-RPC id and identical labels.
         let mut questions = questions::Questions::default();
+        // On this current-thread runtime the registration task cannot run until we yield.
+        // Let the native picker win immediately, then reuse its JSON-RPC id.
+        let mut cancelled = message.clone();
+        cancelled["params"]["questions"][0]["id"] = json!("cancelled");
+        questions.observe(&cancelled, &reg);
+        assert!(!questions.discard_native_reply(&native));
         questions.observe(&message, &reg);
         let (provider, _) = tokio::time::timeout(timeout, supervisor.accept())
             .await
@@ -291,11 +297,13 @@ async fn question_replies_are_one_shot_and_connection_scoped() {
         let Some(ServerToHostMsg::Question(QuestionRequest::Register {
             token,
             conversation,
+            questions: group,
             ..
         })) = read_msg(&mut provider).unwrap()
         else {
             panic!("expected question registration");
         };
+        assert_eq!(group[0].id, "q");
         assert_eq!(conversation, "selected");
         assert_ne!(old.replace(token.clone()), Some(token));
         serde_json::to_writer(&provider, &native["result"]["answers"]).unwrap();

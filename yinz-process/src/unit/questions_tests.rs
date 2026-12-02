@@ -65,3 +65,47 @@ fn codex_custom_text_is_a_user_note_even_when_it_matches_an_option() {
         Some(expected)
     );
 }
+
+#[test]
+fn registration_limit_preserves_existing_questions_and_releases_slots() {
+    let mut registry = QuestionRegistry::default();
+    let register = |registry: &mut QuestionRegistry| {
+        let (provider, client) = UnixStream::pair().unwrap();
+        let token = uuid::Uuid::new_v4().to_string();
+        let result = registry.handle(
+            QuestionRequest::Register {
+                kind: "codex".into(),
+                conversation: "session".into(),
+                token: token.clone(),
+                questions: parse("codex", &group(false)).unwrap(),
+            },
+            client,
+        );
+        (provider, token, result)
+    };
+    let mut providers = Vec::new();
+    for _ in 0..MAX_REGISTRATIONS {
+        let (provider, token, result) = register(&mut registry);
+        result.unwrap();
+        providers.push((provider, token));
+    }
+    assert!(register(&mut registry).2.is_err());
+    assert_eq!(registry.len(), MAX_REGISTRATIONS);
+    let (mut reader, writer) = UnixStream::pair().unwrap();
+    registry
+        .handle(
+            QuestionRequest::Query {
+                kind: "codex".into(),
+                conversation: "session".into(),
+                submission: None,
+            },
+            writer,
+        )
+        .unwrap();
+    assert_eq!(
+        read_msg::<Value, _>(&mut reader).unwrap().unwrap()["token"],
+        providers[0].1
+    );
+    registry.retire(0);
+    register(&mut registry).2.unwrap();
+}

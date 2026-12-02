@@ -130,9 +130,11 @@ pub const MUSE_HOOK_TIMEOUT_SECONDS: u64 = 5;
 /// Without yinz on PATH, installed hooks can still report through their absolute binary path.
 pub const CLAUDE_HOOK_REPORT_COMMAND: &str = r#"command -v yinz >/dev/null 2>&1 || exit 0; if [ -n "$YINZ_REMOTE_PANE_TOKEN" ]; then yinz --pty-broker report claude; else yinz action agent-report --hook-json; fi"#;
 
+pub const CLAUDE_QUESTION_TIMEOUT_SECONDS: u64 = 3600;
+
 /// A second, simultaneous responder scoped to Claude's question picker.
 pub fn claude_question_hook(command: &str) -> Value {
-    json!({"matcher":"AskUserQuestion","hooks":[hook_handler(command, 3600)]})
+    json!({"matcher":"AskUserQuestion","hooks":[hook_handler(command, CLAUDE_QUESTION_TIMEOUT_SECONDS)]})
 }
 
 /// The pipe the raw event is broadcast on beside the record, and the `--args` keys naming the

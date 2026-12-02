@@ -398,11 +398,19 @@ fn pane_hook_recency_survives_peer_metadata_and_is_optional_for_old_peers() {
 #[test]
 fn live_peer_question_owner_survives_checkpoint() {
     use yinz_types::command::PaneTarget;
+    use yinz_types::program_status::{ProgramState, ProgramStatusRecord, ProgramStatusView};
 
     let pane = PaneInfo {
+        program_status: ProgramStatusView {
+            current: Some(ProgramStatusRecord {
+                state: Some(ProgramState::Blocked),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
         agent: Some(
             serde_json::from_value(serde_json::json!({
-                "kind": "claude", "state": "Waiting", "session_id": "conversation",
+                "kind": "claude", "state": "Busy", "session_id": "conversation",
                 "run_id": "archived-run", "wait_needs_a_person": true
             }))
             .unwrap(),
@@ -432,12 +440,19 @@ fn live_peer_question_owner_survives_checkpoint() {
     let decoded = session_info::from_string(&encoded, &"serving".into()).unwrap();
     assert_eq!(decoded.panes, session.panes);
     assert_eq!(decoded.host_id, session.host_id);
+    let peer = &decoded.panes.panes[&TabPosition::new(0)][0];
+    let hook_state = peer.agent.as_ref().unwrap().state;
+    assert_eq!(hook_state, yinz_types::agent::AgentState::Busy);
+    assert_eq!(
+        peer.program_status.agent_state(hook_state),
+        yinz_types::agent::AgentState::Waiting
+    );
     let legacy = encoded
         .lines()
         .filter(|line| {
             !matches!(
                 line.split_whitespace().next(),
-                Some("host" | "target" | "host_id")
+                Some("host" | "target" | "host_id" | "program_status")
             )
         })
         .collect::<Vec<_>>()
@@ -446,6 +461,7 @@ fn live_peer_question_owner_survives_checkpoint() {
     assert!(decoded.host_id.is_none());
     let panes = &decoded.panes.panes[&TabPosition::new(0)];
     assert_eq!(panes.len(), 3);
+    assert!(panes.iter().all(|pane| pane.program_status.is_empty()));
     assert!(panes
         .iter()
         .all(|pane| pane.host.is_none() && pane.target.is_local()));

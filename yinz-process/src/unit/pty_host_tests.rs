@@ -2880,7 +2880,6 @@ fn claude_question_retires_when_its_owner_exits_with_a_waiting_status_file() {
         "waitingFor":"input needed",
         "statusUpdatedAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
     }).to_string();
-    std::fs::write(&registry, &waiting).unwrap();
     let launch = |token| {
         let sockets = sockets.to_owned();
         let reference = reference.to_owned();
@@ -2906,6 +2905,9 @@ fn claude_question_retires_when_its_owner_exits_with_a_waiting_status_file() {
     assert!(query().is_null());
 
     let live = launch(started);
+    // Exercise publication after the former one-second startup deadline.
+    std::thread::sleep(Duration::from_millis(1200));
+    std::fs::write(&registry, &waiting).unwrap();
     let mut submission = Submission {
         token: opened(),
         answers: vec![Answer {
@@ -2933,6 +2935,16 @@ fn claude_question_retires_when_its_owner_exits_with_a_waiting_status_file() {
         json!({"Which color?":"Indigo"})
     );
 
+    let replaced = launch(started);
+    opened();
+    let mut idle: Value = serde_json::from_str(&waiting).unwrap();
+    idle["status"] = json!("idle");
+    std::fs::write(&registry, idle.to_string()).unwrap();
+    assert!(finish(replaced).is_empty());
+    wait_until(|| query().is_null(), "replaced picker to retire");
+    // A newer terminal state also cancels a responder still waiting to register.
+    assert!(finish(launch(started)).is_empty());
+    std::fs::write(&registry, &waiting).unwrap();
     let abandoned = launch(started);
     submission.token = opened();
     // Leave the exited owner unreaped and its registry untouched until the hook retires.

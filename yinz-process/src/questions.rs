@@ -15,6 +15,7 @@ use tokio::{io::AsyncReadExt, net::UnixStream as AsyncStream};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::SupervisorId;
 
+const MAX_REGISTRATIONS: usize = 32;
 const LIMIT: usize = 64 * 1024;
 // A native answer can include labels from the group and text from the submission.
 const ANSWER_LIMIT: usize = LIMIT * 2;
@@ -179,6 +180,7 @@ impl QuestionRegistry {
                 token,
                 questions,
             } => {
+                ensure!(self.len() < MAX_REGISTRATIONS, "question registry is full");
                 ensure!(
                     matches!(kind.as_str(), "claude" | "codex")
                         && !conversation.is_empty()

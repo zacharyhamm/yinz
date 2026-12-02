@@ -1526,11 +1526,18 @@ fn answer_question_from(
     let Some(since) = since_ms(started) else {
         return Ok(());
     };
-    let picker = || {
-        let record = status.record(pid, &hook.session_id, since)?;
-        (record["status"] == "waiting" && record["waitingFor"] == "input needed")
+    let generation = |record: &Value| {
+        (record["sessionId"].as_str() == Some(hook.session_id.as_str())
+            && record["status"] == "waiting"
+            && record["waitingFor"] == "input needed")
             .then(|| record["statusUpdatedAt"].as_u64())
             .flatten()
+    };
+    let picker = || {
+        status
+            .process_record(pid, since)
+            .as_ref()
+            .and_then(generation)
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1539,15 +1546,27 @@ fn answer_question_from(
     runtime.block_on(async {
         let mut system = System::new();
         // Claude starts the permission handler before publishing the native picker.
-        let first = tokio::time::timeout(Duration::from_secs(1), async {
-            let mut tick = tokio::time::interval(Duration::from_millis(20));
+        let lifetime = Duration::from_secs(yinz_types::agent::CLAUDE_QUESTION_TIMEOUT_SECONDS);
+        let first = tokio::time::timeout(lifetime, async {
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
             loop {
                 tick.tick().await;
                 if !incarnation_alive(&mut system, identity) {
                     break None;
                 }
-                if let Some(opened) = picker() {
-                    break Some(opened);
+                if let Some(record) = status.process_record(pid, since) {
+                    if let Some(opened) = generation(&record) {
+                        break Some(opened);
+                    }
+                    // A subsequent idle state, different picker, or session switch ends this hook.
+                    if record["statusUpdatedAt"]
+                        .as_u64()
+                        .is_some_and(|at| at > status.after_ms)
+                        && (record["sessionId"].as_str() != Some(&hook.session_id)
+                            || matches!(record["status"].as_str(), Some("idle" | "waiting")))
+                    {
+                        break None;
+                    }
                 }
             }
         })
