@@ -156,10 +156,8 @@ else:
 
     def test_closeout_dispatch_is_thin_and_recovery_does_not_replace_target(self):
         self.env.update(YINZ_SESSION_NAME="recovery", YINZ_PANE_ID="99")
-        # closeout names the invoking pane, which the behavior uses only to
-        # recapture a failed origin for that same recorded controller.
-        expected = {"closeout": {"control": {"session": "recovery", "paneId": "terminal_99"}},
-                    "resume-closeout": {}}
+        self.env["YINZ_PANE_REF"] = "abcdef012345"
+        expected = {"closeout": {"paneRef": "abcdef012345"}, "resume-closeout": {}}
         for method, inputs in expected.items():
             with self.subTest(method=method):
                 result = self.launch(method)
@@ -198,12 +196,6 @@ else:
         self.assertEqual(self.calls()[-1]["args"][:2], ["data", "query"])
         self.assertIn('name == "state"', self.calls()[-1]["args"][2])
         self.assertIn(f"Issue issue-work-7: workers use {self.origin.resolve()}", result.stderr)
-
-    def test_start_passes_invoking_pane_for_closeout_identity(self):
-        self.env.update(YINZ_SESSION_NAME="dev", YINZ_PANE_ID="4")
-        result = self.launch("start")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.start_input()["control"], {"session": "dev", "paneId": "terminal_4"})
 
     def test_start_on_main_implies_new_worktree_and_flag_overrides_feature_origin(self):
         canonical = f"{self.control}/.worktrees/issue-7"

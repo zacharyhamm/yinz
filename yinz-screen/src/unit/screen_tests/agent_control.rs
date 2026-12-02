@@ -16655,64 +16655,58 @@ fn closeout_rejects_stale_incarnation_conversation_provider_turn_and_input() {
     screen.agent_control(AgentRequest::CloseoutClose { fence: original }, CLIENT);
     assert_eq!(
         replies(&messages, CLIENT).pop().unwrap().outcome,
-        AgentOutcome::Rejected
+        AgentOutcome::TargetChanged
     );
     assert!(screen.tab_containing_pane(PANE).is_some());
 }
 
 #[test]
-fn closeout_unavailable_turn_background_and_other_control_work_fail_closed() {
-    let (mut screen, messages, writes) = setup("codex");
+fn closeout_operator_prompt_with_unverified_input_and_additional_footer_rows() {
+    let (mut screen, messages, _writes) = setup("codex");
     report(&mut screen, hook("SessionStart"));
-    screen.agent_control(AgentRequest::CloseoutSnapshot { pane_id: PANE }, CLIENT);
-    assert_eq!(
-        replies(&messages, CLIENT).pop().unwrap().outcome,
-        AgentOutcome::Rejected
-    );
-    screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
-    finish_paste(&writes);
+    screen
+        .tab_containing_pane_mut(PANE)
+        .unwrap()
+        .write_to_active_terminal(&None, b"cleanup\r".to_vec(), false, CLIENT, None)
+        .unwrap();
     report(&mut screen, hook("UserPromptSubmit"));
-    replies(&messages, CLIENT);
-    let fence = closeout_snapshot(&mut screen, &messages);
-    let worker = HookEvent {
-        agent_id: Some("worker".into()),
-        ..hook("PermissionRequest")
-    };
-    report(&mut screen, worker.clone());
-    assert!(screen.agent_status_for_test().agent.wait_needs_a_person);
-    screen.agent_control(
-        AgentRequest::CloseoutClose {
-            fence: fence.clone(),
-        },
-        CLIENT,
-    );
-    assert_eq!(
-        replies(&messages, CLIENT).pop().unwrap().outcome,
-        AgentOutcome::Rejected
-    );
-    report(
+    captured_composer_frame(
         &mut screen,
-        HookEvent {
-            hook_event_name: "PostToolUse".into(),
-            ..worker
-        },
+        &serde_json::json!({
+            "ansi": "› \n  gpt-6 · main\n  working\n  ← for agents · ? for shortcuts",
+            "cursor": [2, 0]
+        }),
+        Instant::now(),
     );
-    assert!(!screen.agent_status_for_test().agent.wait_needs_a_person);
-    screen.agent_control(
-        AgentRequest::Wait {
-            pane_id: PANE,
-            expected_session_id: Some("conversation".into()),
-            until: AgentState::Idle,
-            timeout_ms: 60_000,
-        },
-        CLIENT,
-    );
+    let fence = closeout_snapshot(&mut screen, &messages);
     screen.agent_control(AgentRequest::CloseoutClose { fence }, CLIENT);
     assert_eq!(
         replies(&messages, CLIENT).pop().unwrap().outcome,
-        AgentOutcome::Rejected
+        AgentOutcome::Ok
     );
-    assert!(screen.tab_containing_pane(PANE).is_some());
+    assert!(screen.tab_containing_pane(PANE).is_none());
+}
+
+#[test]
+fn closeout_observes_the_controller_before_a_turn_and_while_workers_wait() {
+    let (mut screen, messages, _writes) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    assert!(closeout_snapshot(&mut screen, &messages).turn.is_empty());
+    report(&mut screen, hook("UserPromptSubmit"));
+    report(
+        &mut screen,
+        HookEvent {
+            agent_id: Some("worker".into()),
+            ..hook("PermissionRequest")
+        },
+    );
+    assert!(screen.agent_status_for_test().agent.wait_needs_a_person);
+    let fence = closeout_snapshot(&mut screen, &messages);
+    screen.agent_control(AgentRequest::CloseoutClose { fence }, CLIENT);
+    assert_eq!(
+        replies(&messages, CLIENT).pop().unwrap().outcome,
+        AgentOutcome::Ok
+    );
 }
 
 #[test]

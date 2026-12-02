@@ -760,7 +760,14 @@ impl super::AgentController {
                     if let Some(expected) = expected {
                         if expected != fence {
                             response.outcome = AgentOutcome::TargetChanged;
-                            response.message = Some("Controller identity, input or turn changed; obtain a fresh closeout offer and consent".into());
+                            response.message = Some(
+                                "Controller identity, input or turn changed since the snapshot"
+                                    .into(),
+                            );
+                        } else if !host.explicit_close_is_single_pane(pane) {
+                            response.outcome = AgentOutcome::Rejected;
+                            response.message =
+                                Some("Controller closeout would affect other panes".into());
                         } else {
                             return Some(close_completed::AgentClose::controller(
                                 pane,

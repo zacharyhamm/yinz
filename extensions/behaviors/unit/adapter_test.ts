@@ -269,7 +269,7 @@ sys.exit(1)
   }
 });
 
-Deno.test("closeout receipt failure after summarize preserves completion and publishes the actionable reason", async () => {
+Deno.test("summarize completes without requesting cleanup", async () => {
   const repo = await tempRepo();
   const previousPath = Deno.env.get("PATH");
   try {
@@ -293,8 +293,6 @@ Deno.test("closeout receipt failure after summarize preserves completion and pub
       issueDigest: state.issue.digest,
       ci: { status: "passed", command: ["cargo", "x", "ci", "check"] },
     };
-    const reason =
-      "Closeout requires a durable merged receipt; resume integration recovery before cleanup.";
     await Deno.writeTextFile(
       join(repo, "scripts", "issue_lifecycle", "git_ops.py"),
       `import json, sys
@@ -311,12 +309,6 @@ elif action == "inspect":
 elif action == "receipt":
     assert "failIfBusy" not in request
     result = json.loads(${JSON.stringify(JSON.stringify(raw))})
-elif action == "closeout-receipt":
-    assert "failIfBusy" not in request
-    assert request["issueKey"] == "default/85"
-    assert request["issueDigest"] == "${state.issue.digest}"
-    print(json.dumps({"error": ${JSON.stringify(reason)}}))
-    sys.exit(1)
 else:
     raise AssertionError(request)
 print(json.dumps(result))
@@ -357,12 +349,6 @@ print(json.dumps(result))
     equal(completed.receipt, before.receipt);
     equal(completed.outcome, { outcomeMet: true, summary: "Delivered" });
     assert(!completed.closeout);
-    const handoff = fixture.resources.get("handoff") as {
-      decision: string;
-      presentation: string;
-    };
-    equal(handoff.decision, "complete");
-    assert(handoff.presentation.includes(reason));
   } finally {
     if (previousPath === undefined) Deno.env.delete("PATH");
     else Deno.env.set("PATH", previousPath);
@@ -657,93 +643,6 @@ Deno.test("existing lifecycle start resumes without replacing lifecycle state", 
       "Invalid input",
     );
     equal(fixture.writes, []);
-  } finally {
-    if (previousPath === undefined) Deno.env.delete("PATH");
-    else Deno.env.set("PATH", previousPath);
-    await Deno.remove(repo, { recursive: true });
-  }
-});
-
-Deno.test("start captures the invoking controller's closeout identity and retries only a failed capture", async () => {
-  const repo = await tempRepo();
-  const previousPath = Deno.env.get("PATH");
-  try {
-    const bin = join(repo, "vault-bin");
-    const reply = join(repo, "snapshot.json");
-    await Deno.writeTextFile(
-      join(bin, "yinz"),
-      `#!/usr/bin/env python3
-import json, pathlib, sys
-args = sys.argv[1:]
-assert args[:3] == ["--session", "dev", "agent"] and args[-1] == "--json", args
-if args[3] == "closeout-support":
-    print(json.dumps({"outcome": "ok", "output": "agent-controller-closeout-v1", "server_instance": "incarnation"}))
-else:
-    assert args[3:5] == ["closeout-snapshot", "terminal_4"], args
-    print(pathlib.Path(${JSON.stringify(reply)}).read_text())
-`,
-    );
-    await Deno.chmod(join(bin, "yinz"), 0o755);
-    Deno.env.set(
-      "PATH",
-      `${bin}:${await stubAgenda(repo)}:${previousPath ?? ""}`,
-    );
-    const busy =
-      "Controller has background work, a draft or unverified input; inspect before closeout";
-    await Deno.writeTextFile(
-      reply,
-      JSON.stringify({
-        outcome: "rejected",
-        message: busy,
-        server_instance: "incarnation",
-      }),
-    );
-    const fixture = fakeContext(repo, createState(issue));
-    const control = { session: "dev", paneId: "terminal_4" };
-    await behavior.methods.start.execute({ control }, fixture.context);
-    const failed = fixture.resources.get("controller-origin") as {
-      unavailable: string;
-      control: unknown;
-    };
-    assert(failed.unavailable.includes(busy), failed.unavailable);
-    equal(failed.control, control);
-    await Deno.writeTextFile(
-      reply,
-      JSON.stringify({
-        outcome: "ok",
-        server_instance: "incarnation",
-        closeout_target: {
-          server_instance: "incarnation",
-          pane_id: "terminal_4",
-          provider: "claude",
-          conversation: "conversation",
-          input_revision: 3,
-          turn: "turn",
-        },
-      }),
-    );
-    // Another pane never replaces the recorded controller.
-    await behavior.methods.start.execute(
-      { control: { session: "dev", paneId: "terminal_5" } },
-      fixture.context,
-    );
-    equal(fixture.resources.get("controller-origin"), failed);
-    await behavior.methods.start.execute({ control }, fixture.context);
-    const origin = {
-      ...control,
-      server_instance: "incarnation",
-      provider: "claude",
-      conversation: "conversation",
-    };
-    equal(fixture.resources.get("controller-origin"), { origin });
-    // A successful capture is frozen.
-    await Deno.writeTextFile(reply, JSON.stringify({ outcome: "rejected" }));
-    await behavior.methods.start.execute({ control }, fixture.context);
-    equal(fixture.resources.get("controller-origin"), { origin });
-    equal(
-      fixture.writes.map((write) => write.name),
-      ["controller-origin", "controller-origin"],
-    );
   } finally {
     if (previousPath === undefined) Deno.env.delete("PATH");
     else Deno.env.set("PATH", previousPath);

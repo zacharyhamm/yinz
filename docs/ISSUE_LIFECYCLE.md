@@ -71,7 +71,7 @@ approval, merge authorization and a CI waiver are separate decisions.
 After saving a human-intervention handoff, `drive` sends an in-app Yinz
 notification to its saved control session and pane. This applies to
 `authorize_plan_revision`, `approve_plan`, `address_review_findings`,
-`authorize_merge`, `authorize_closeout` and `blocked` (and a legacy
+`authorize_merge` and `blocked` (and a legacy
 `approve_review_fixes` saved before repair planning was retired),
 including every repeated return of an unchanged handoff. Direct behavior calls
 and launcher calls use the same driver path. Automatic transitions, completion
@@ -302,7 +302,7 @@ decision, an optional `requirementsChange` and presentation, which ends with a
 `Next:` line naming the exact launcher command. A handoff never embeds the
 lifecycle state or tasks; see [Persisted record size](#persisted-record-size). Decisions are
 `authorize_plan_revision`, `approve_plan`, `address_review_findings`,
-`authorize_merge`, `integrate`, `summarize`, `authorize_closeout`,
+`authorize_merge`, `integrate`, `summarize`,
 `resume_closeout`, `complete` and `blocked`. A saved `approve_review_fixes`
 handoff from before repair planning was retired still parses; the next `drive`
 replaces it (see [Legacy states](#legacy-states)).
@@ -315,8 +315,7 @@ Each human decision is one launcher command bound to the presented handoff id
 (`--handoff`, never filled automatically) and the user's actual words
 (`--request`/`--request-file`), plus `--repair`/`--ignore`/`--ignore-remaining`
 for review findings, `--ignore`/`--ignore-remaining` on `approve` for plan
-findings, `--auto-repair`/`--no-auto-repair` on `drive` and
-`--decision` for close-out. The behavior derives plan
+findings and `--auto-repair`/`--no-auto-repair` on `drive`. The behavior derives plan
 versions, fingerprints, repair IDs and commits from that exact current handoff
 and rejects a stale one. Decision commands and `implement`, `repair`, `refresh`,
 `resume-rollback` and `merge` then continue with `drive` unless `--no-drive`.
@@ -332,8 +331,7 @@ CI gate can last hours, controllers run `ready`, `drive` and `merge` in the
 background or with long timeouts. Chained commands print exactly one handoff JSON on stdout, and
 exit with the merge's code if an automatic merge failed. Rollback,
 `restart-agent`, `continue-agent`, `discard-agent` and `closeout` never chain:
-surviving workers are inspected first, and close-out acceptance ends the
-controller conversation.
+surviving workers are inspected first, and close-out closes the requesting pane.
 
 The driver supplies role-specific prompts and validates results against the
 original task and current issue, plan and commit before import. Implementation
@@ -551,7 +549,7 @@ branch names or abbreviations.
 | `ready` | `handoffId` of the current `authorize_merge` handoff (commit derived); `mergeRequest` (from `--request`): user authorization to merge, accepting remaining findings at this commit. |
 | `merge` | Normally no input; explicit exception is `skipCiRequest`. |
 | `repair` | Optional `reason`; required only when no failed verification or merge attempt is recorded, whose details are attached automatically. |
-| `closeout` | `decision` (`accept` or `decline`) and actual user `request`; optional offer `handoffId`, which must match the current offer when given. Without a current offer, a decision creates one and decides it in one call. |
+| `closeout` | Invoke from the pane requesting cleanup. The launcher captures `YINZ_PANE_REF`; `resume-closeout` uses the saved reference. |
 | `discard-agent` | Actual operator `request`; optional `confirmedStopped: true` only for a completed worker the behavior reports it cannot observe. |
 | `accept-submission` | Current running pane task's `taskId`; `request`: actual user authorization to import its accepted evidence without waiting for the pane. |
 | `summarize` | `outcomeMet: true`; `summary`: original problem, delivered outcome and limits. Needed only to correct a rolled-back outcome; drive completes a landed merge itself. |
@@ -694,7 +692,7 @@ A failed add or link leaves the issue `merged` for the next completion attempt.
 When a merge lands, `drive` completes the issue without a handoff. It
 revalidates the Git receipt, records `outcomeMet: true` with a summary citing the
 merged commit, CI gate, approved plan and code review coverage, files
-follow-ups, marks the Agenda item done and continues to close-out. Drive compares
+follow-ups, marks the Agenda item done and returns completion. Drive compares
 Agenda requirements before dispatch, so changed requirements block instead of
 completing. Agenda must confirm completion of exactly the requested item and
 report an empty `completion.created_items` list. If the receipt includes
@@ -1089,164 +1087,31 @@ integration would bypass protection.
 
 The lifecycle advances local `main` only. Fetch, push, PR creation, remote merge,
 deployment and notifications to others are outside its scope and require their
-own user instruction. Optional close-out follows successful issue completion;
+own user instruction. Optional close-out can be requested after merge;
 failed worktrees remain for diagnosis. Completion requires local merge and
 `outcomeMet: true`; unmet issues remain open with remaining work recorded.
 
 ## Optional resource close-out
 
-After local merge, recorded `outcomeMet: true`, and Agenda completion, `drive`
-returns `authorize_closeout` when the targets can be validated. `summarize` also
-publishes this offer after saving completion; an unavailable offer reports
-completed outcome and retained resources. Completion itself deletes nothing.
-A user request to clean up the issue ("cleanup", "clean up", "merge and clean
-up") is the decision: pass it as `request` with `decision: "accept"` and do not
-ask again. Without such a request, present the bundled offer and record the
-user's answer. Plan approval and merge authorization alone never authorize
-deletion. For example:
-
-> Delete `/work/yinz/.worktrees/issue-77` including its build outputs, delete local
-> branch `issue-77`, then close the original controller `development/terminal_7`.
-> Accepting ends that conversation. Decline retains all resources and the completed
-> outcome.
-
-Record the decision with the user's actual words:
+Run this from the Yinz pane where cleanup was requested:
 
 ```sh
-scripts/issue-lifecycle --item 77 closeout --decision accept --request 'cleanup'
-scripts/issue-lifecycle --item 77 resume-closeout
+scripts/issue-lifecycle --item 77 closeout
 ```
 
-With no current offer, an accept or decline carrying `request` and no
-`handoffId` creates the offer and decides it in one call. With a current closeout
-offer, an omitted `handoffId` answers that offer; a supplied one must match it. The
-behavior revalidates every target before any effect, so a direct request cannot
-delete an unmerged, dirty, moved or in-use worktree. A renewed offer (after an
-expired pane fence, or the recovery offer after a summarize rollback) carries an
-earlier acceptance, so accepting it requires its `handoffId`: present it first.
-Replaying the earlier request is refused, including the one-call form that would
-create the recovery offer.
+The command verifies the recorded issue commit and current issue branch tip are
+in local `main`. Staged changes, unstaged edits, and non-ignored untracked files
+keep the worktree and pane open. Once merged and clean, Git removes the issue
+worktree (including ignored build outputs) and deletes its local branch. The
+launcher captures `YINZ_PANE_REF` and cleanup uses that reference to close the
+requesting pane last, even if another pane started the issue or has focus.
 
-These launcher methods dispatch directly to Swamp's issue behavior (`closeout`
-and `resume_closeout`). `decision: "decline"` records retention and ends the
-automatic offer for that completion. Omitting a decision creates or presents an
-offer; it grants no deletion permission. `status` shows the offer, targets and
-results. An initial decline leaves the merged/done outcome and all resources intact.
-Renewed offers describe only remaining actions: after Git deletion, decline keeps
-the original pane and completed outcome; it cannot restore deleted resources.
-Declining partial cleanup stops further effects and preserves saved progress and
-any unresolved ownership reservation, without claiming cleanup finished.
-
-The first successfully observed controller binding is stored independently of
-later worker placement. An offer pins that session, server incarnation, terminal
-pane, provider and conversation. Acceptance samples a fresh fence for the
-accepting turn. Recovery never substitutes its invoking pane, an active pane or
-a worker.
-
-The launcher passes the invoking pane to `start`, worker launches and `closeout`.
-`start` runs in the foreground and captures the binding there. The server refuses
-a snapshot while the controller has background work, a draft or unverified input,
-so a capture can fail, for example while the controller runs `drive` as a
-background task. A failed capture records the pane and its diagnostic. Later
-captures retry it for that same pane only; another pane never replaces the record,
-and a successful binding is frozen. When the recorded controller itself runs
-`closeout`, a failed capture is retried before the offer. A user's cleanup
-request then still decides in one call, and every fence and target check applies.
-Run that call in the foreground for the same reason. The diagnostic names the
-recorded controller when another pane asks.
-
-Old states, missing origin records and servers without
-`agent-controller-closeout-v1` retain resources with a diagnostic. To explicitly
-bind an unavailable legacy origin, inspect the exact intended controller using
-`yinz --session development agent closeout-snapshot terminal_7 --json`, then call
-`closeout` with `bind: {session, paneId, server_instance, provider, conversation}`.
-A binding creates an offer only, to present before a separate accept/decline
-request, unless it names the invoking pane: then the pane to close is the one
-where the user asked, and a binding with the user's cleanup request decides in one
-call. An existing qualified original binding cannot be replaced by this operation.
-Snapshot refusals retain the server's diagnostic, for example `Controller closeout
-would affect other panes`. Resolve that reported condition before requesting an
-offer again; a refusal never authorizes a replacement controller.
-
-Before deletion, the behavior checks completed, unchanged Agenda requirements,
-the durable local merge receipt, unresolved workers/recovery/reservations, and
-known session pane working directories. Unknown or active users of the issue
-directory block deletion. The Git helper validates the exact registered linked
-worktree, filesystem/registration identities, ownership, clean tracked/untracked
-state, unchanged merged HEAD, local-main ancestry and branch checkouts. It
-protects control/main/store and containing directories, and refuses locks,
-unfinished operations and submodules requiring manual handling.
-
-Closeout validates the recorded merged receipt with the read-only
-`closeout-receipt` Git-helper action. It checks issue/attempt identity and local
-`main` containment without taking the repository merge lock or reconciling a
-receipt. An unreconciled `verified` receipt still needs normal integration recovery
-before cleanup. Mandatory integration and pre-completion receipt reconciliation
-retain their existing merge-lock wait behavior.
-
-Closeout lock order is issue, then the brief worktree ownership guard; Git also
-uses its native locks. Standalone deletion of an already-merged worktree and local
-branch does not require the lifecycle merge lock and can complete during another
-issue's rebase/CI/merge. The helper reserves ownership with the cleanup UUID,
-writes durable intent before each step, removes the worktree with non-force Git
-removal, then compare-and-deletes the expected local branch OID. It retains a
-helper receipt after releasing the exact ownership entry. Arbitrary manual Git
-and external processes do not share the lifecycle guard; uncertain or changed
-targets fail closed. No remote Git is used.
-
-Optional close-out attempts the worktree ownership guard without queuing for
-preview or cleanup. If that guard is busy, it returns promptly with the blocked
-stage, lock and retry action. For example:
-
-> Optional closeout deferred during cleanup preview: worktree ownership lock is
-> busy; another lifecycle operation holds the brief worktree ownership guard.
-> The completed outcome and recorded cleanup progress are unchanged.
-> Let that operation finish, then retry closeout or resume-closeout.
-
-Preview contention creates no new offer or consent. For an already accepted
-partial cleanup, a busy result during `Git cleanup` leaves the pane open and keeps
-the same cleanup UUID, prior deletions and ownership reservation. It performs no
-new cleanup step and does not mean all resources still exist. Inspect the existing
-ownership operation, let it finish, then explicitly retry `closeout` or
-`resume-closeout`. This brief contention is independent of another issue's merge
-CI. Do not cancel another issue's merge gate, remove lock files or delete resources
-manually to bypass the guard. Retry still revalidates targets and may require
-fresh pane consent.
-
-Git results are saved in Swamp before the final pane-close intent. The server
-compares the exact fence and closes within the same screen-thread operation;
-it refuses later input/turns, background or additional control work and closes
-that would affect another pane. The correlated executing controller turn may
-end without becoming idle. The existing completed-worker close guards remain
-separate.
-
-A failure can read: `Git closeout failed; pane retained. Use resume-closeout:
-Worktree is not clean: /work/yinz/.worktrees/issue-77`. Fix the reported cause,
-then resume the saved cleanup. A removed worktree need not be reopened to finish
-branch deletion. Recreated paths/branches, changed claims and moved commits block
-replay. A pane-close problem never undoes completion or successful Git deletion.
-
-Self-close may terminate the caller before its reply. The saved pane result stays
-`unknown` until observation; run `resume-closeout` from another pane. Only absence
-of the exact pane in the same server incarnation reconciles as absent. Changed
-incarnation/conversation or unobservable state cannot prove success or authorize
-closing a replacement. A later turn/input expires the fence, producing a fresh
-offer ID; present it and record fresh explicit acceptance or decline for the same
-controller. With Git complete, the offer says the worktree and branch are already
-removed: accept closes that conversation; decline keeps its pane and makes drive
-complete without another offer. Git deletion is retained and not repeated. No
-background close job is scheduled.
-Rollback/refresh preserve historical cleanup facts while revoking current consent.
-After rollback to summarize, record the corrected outcome before recovering a
-saved cleanup operation. Re-completion with unchanged requirements, merge attempt
-and targets preserves its cleanup UUID and progress, including uncertain helper
-results. It offers fresh consent before partial Git cleanup or a pending pane close;
-recovery never previews the removed worktree or replaces a reserved operation.
-An unknown pane close can still reconcile same-incarnation exact absence without
-another close. Confirmed closure remains a fact. Changed requirements, merge
-identity or targets block reuse and retain historical progress without granting
-new authority. After accepted cleanup, implementation must deliberately select a new
-valid worktree; repeated start/status/drive/summarize do not inspect a removed one.
+Git progress and the pane reference are saved for `resume-closeout`. If the
+request lacked a pane reference, run `closeout` from the intended pane to finish.
+An older partial cleanup reuses its recorded Git progress. The legacy
+`--decision accept --request 'cleanup'` spelling still works. A merge by itself
+leaves the worktree, branch and pane in place. Agenda completion runs through
+the normal lifecycle independently of resource cleanup.
 
 ## Validation boundaries
 

@@ -1715,8 +1715,7 @@ async function drive(
           );
         }
         // Requirements were compared above: changed Agenda text never reaches
-        // dispatch. Record the outcome, close the Agenda item and continue to
-        // the optional closeout offer.
+        // dispatch. Record the outcome, close the Agenda item.
         handles.push(
           ...(await completeIssue(
             context,
@@ -1737,39 +1736,12 @@ async function drive(
             closeoutPresentation(state),
           );
         }
-        let offered = state;
-        try {
-          if (dependencies.offerCloseout) {
-            const result = await dependencies.offerCloseout(
-              context,
-              state,
-              undefined,
-              undefined,
-              input.control,
-            );
-            offered = result.state;
-            handles.push(...result.dataHandles);
-          }
-        } catch (error) {
-          if (state.closeout?.authorizedRequest) throw error;
-          return await handoff(
-            "complete",
-            `The issue is merged and its outcome is recorded. Optional closeout is unavailable; remaining resources and recorded cleanup progress are retained: ${error}`,
-          );
-        }
-        if (
-          offered.closeout?.git === "complete" &&
-          ["closed", "absent"].includes(offered.closeout.pane)
-        ) {
-          return await handoff("complete", closeoutPresentation(offered));
+        if (state.closeout?.decision === "accepted") {
+          return await handoff("resume_closeout", closeoutPresentation(state));
         }
         return await handoff(
-          offered.closeout?.decision === "accepted"
-            ? "resume_closeout"
-            : "authorize_closeout",
-          offered.closeout
-            ? closeoutPresentation(offered)
-            : "Original controller identity unavailable; run closeout from the recorded controller in the foreground, or call closeout with an exact explicit binding, or retain resources",
+          "complete",
+          "Issue complete. Run closeout from the pane you want to close to remove the merged worktree and branch.",
         );
       }
 

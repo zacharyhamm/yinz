@@ -368,79 +368,12 @@ earlier checks, time pressure or agent judgment do not. Skipped is never passed.
 
 ## Close-out failures
 
-If local merge landed but Agenda close-out failed, verify the recorded merge and
-resume close-out using its receipt rather than merging again. Compare delivered
-outcome to the original requirements. Complete only after merge and
-`outcomeMet: true`; keep an unmet issue open and describe the remaining work.
-After successful completion, `authorize_closeout` offers optional bundled cleanup.
-A user request for cleanup is the acceptance: run `closeout --decision accept
---request '<their words>'` directly. Otherwise present the directory (including
-build outputs), local branch and original controller session/pane, and record
-the answer the same way. Acceptance ends that conversation.
-Initial decline retains everything and is terminal for automatic drive. A renewed
-offer describes only remaining actions and needs fresh consent: present it and
-accept with `closeout --handoff <id>`; replaying the earlier request is refused.
-If Git is complete, decline keeps the
-original pane and completed outcome; deleted resources remain deleted. Declining
-partial cleanup stops further effects, retaining remaining resources, saved
-progress and any unresolved ownership reservation without claiming completion.
-
-On a Git failure the pane stays open. Read the saved `closeout.failure`, repair
-its cause, then run `resume-closeout`. The Swamp behavior reconciles its exact
-helper receipt and completes worktree removal before branch deletion. It never
-forces dirty/locked/moved/reused resources. Do not manually recycle a reserved
-ownership entry or infer absence from a parent checkout.
-
-Closeout uses read-only `closeout-receipt` validation without acquiring the
-repository merge lock or reconciling receipts. An unreconciled receipt needs
-normal integration recovery before cleanup. Standalone deletion of an
-already-merged worktree and branch can proceed during another issue's merge/CI;
-merge/rebase/CI serialization remains unchanged.
-
-Optional preview and cleanup return promptly when the brief worktree ownership
-guard is busy. The diagnostic names the stage and lock, for example
-`Optional closeout deferred during cleanup preview: worktree ownership lock is busy`.
-Before an offer exists, this creates no consent or cleanup authority. After an
-accepted partial operation, `Git cleanup` contention preserves the original UUID,
-recorded deletions, uncertain progress and reservation, and leaves the pane open;
-it does not mean all resources remain or that cleanup finished. Inspect the
-ownership operation, let it finish, then explicitly retry `closeout` or
-`resume-closeout`. This brief guard contention is independent of merge CI. Do not
-cancel another issue's merge gate, remove a lock file or use manual deletion to
-bypass the guard. Retry retains all target checks and expired-fence consent
-requirements.
-
-If self-close lost its acknowledgement, recover in another pane with
-`resume-closeout`; it observes the frozen original session/pane, never the
-recovery caller. Same-incarnation exact absence can be reconciled; a new server,
-conversation, input or turn cannot authorize closing a replacement. Unknown
-observations remain unconfirmed. An expired fence yields a fresh offer ID: present
-it and obtain fresh explicit acceptance or decline for the still-pending original
-pane. Decline is terminal for drive and resume, with no repeated offer. Successful
-Git deletion and the completed issue remain recorded.
-
-A failed origin capture (`Original controller identity unavailable`, typically
-because the controller ran `drive` as a background task) is retried when the
-recorded controller runs `closeout` in the foreground: the user's cleanup request
-still decides in one call. If the diagnostic names another recorded controller,
-run it there. Never work around a refusal by removing the worktree or branch with
-Git or by closing the controller pane yourself: that leaves the lifecycle without
-a cleanup record.
-
-Legacy/missing origins and older servers retain resources. Use the explicit
-exact-target `bind` procedure in the [lifecycle guide](../../../../docs/ISSUE_LIFECYCLE.md#optional-resource-close-out);
-it decides in one call only when it binds the invoking pane, otherwise present the
-offer before consent. Never choose the latest worker or another pane. Snapshot refusals preserve the server reason, such as `Controller closeout
-would affect other panes`; resolve that condition before retrying the offer.
-Accepted cleanup facts survive rollback/refresh while current consent is revoked.
-After rollback to summarize, record the corrected outcome again. With the same
-requirements, merge attempt and targets, recovery keeps the cleanup UUID and
-partial/uncertain helper progress rather than previewing the removed directory.
-Present its new offer and obtain fresh consent before any remaining effects.
-Same-incarnation exact absence can reconcile an unknown pane close; confirmed
-closure remains a fact. Changed requirements/merge identity/targets block reuse
-without discarding historical effects. Before restarting
-implementation after cleanup, deliberately select a new valid worktree.
+Check `closeout.git`, `gitResult`, `pane` and `failure` in status.
+Unmerged commits or local changes keep the worktree and pane open. Resolve
+the reported cause and run `resume-closeout`. Recovery reuses the saved Git
+progress and the requesting pane's reference. When a legacy or outside-pane
+request has no reference, run `closeout` in the pane you want to close.
+See the [lifecycle guide](../../../../docs/ISSUE_LIFECYCLE.md#optional-resource-close-out).
 
 ## Completion and stale-run diagnostics
 

@@ -2,7 +2,6 @@ import {
   type CompletionDependencies,
   completionDependencies,
 } from "./issue_completion.ts";
-import { captureCloseoutOrigin, offerCloseout } from "./issue_closeout.ts";
 import { yinzCommand, type YinzRunner } from "./yinz_agent.ts";
 /** Assign pane work and consume acknowledged Swamp evidence independently of chat. */
 import { join } from "node:path";
@@ -345,8 +344,6 @@ export type IssueAgentContext = Context & {
 
 export interface IssueAgentDependencies extends CompletionDependencies {
   notificationRunner: YinzRunner;
-  captureCloseoutOrigin?: typeof captureCloseoutOrigin;
-  offerCloseout?: typeof offerCloseout;
   withIssue: typeof withIssue;
   inspect: typeof inspect;
   reopenAgenda: typeof reopenAgenda;
@@ -384,8 +381,6 @@ export function abortableSleep(ms: number, signal: AbortSignal) {
 }
 export const defaultDependencies: IssueAgentDependencies = {
   notificationRunner: yinzCommand,
-  captureCloseoutOrigin,
-  offerCloseout,
   withIssue,
   reportAgendaStatus,
   inspect,
@@ -1294,7 +1289,6 @@ export async function prepareTask(
       : {}),
   });
   identity.round = await createRound(context, identity);
-  await dependencies.captureCloseoutOrigin?.(context, args.control);
   const controlDir = await dependencies.realPath(context.repoDir);
   const submission = EvidenceTargetSchema.parse({
     protocol: 1,

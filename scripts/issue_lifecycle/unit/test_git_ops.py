@@ -401,6 +401,40 @@ raise SystemExit(result.returncode)
             self.assertEqual(self.closeout_snapshot(request), before)
         self.assertTrue(worktree.exists())
 
+    def test_closeout_recognizes_an_issue_commit_merged_outside_the_lifecycle(self):
+        worktree = self.branch("manual")
+        request = self.request(worktree)
+        request.update(action="closeout-cleanup", cleanupId=str(uuid.uuid4()), implementation={
+            "worktree": str(worktree), "branch": "manual", "head": request["expectedHead"]})
+        self.assertIn("not merged", self.run_request(request, success=False)["error"])
+        self.git(self.repo, "merge", "--ff-only", "manual")
+        self.assertEqual(self.run_request(request)["worktree"], "removed")
+
+    def test_closeout_preserves_unstaged_staged_and_untracked_files(self):
+        worktree, request, _ = self.closeout_fixture()
+        del request["target"]
+        tracked = worktree / "closeout.txt"
+        tracked.write_text("local edits")
+        for change in ("unstaged", "staged", "untracked"):
+            with self.subTest(change=change):
+                if change == "staged":
+                    self.git(worktree, "add", tracked.name)
+                if change == "untracked":
+                    self.git(worktree, "restore", "--staged", "--worktree", tracked.name)
+                    (worktree / "new.txt").write_text("new file")
+                name = "new.txt" if change == "untracked" else tracked.name
+                self.assertIn(name, self.run_request(request, success=False)["error"])
+                self.assertTrue((worktree / name).is_file())
+
+    def test_closeout_accepts_a_new_branch_tip_only_once_merged(self):
+        worktree, request, _ = self.closeout_fixture()
+        del request["target"]
+        self.git(worktree, "commit", "--allow-empty", "-m", "later")
+        self.assertIn("unmerged", self.run_request(request, success=False)["error"])
+        self.assertTrue(worktree.exists())
+        self.git(self.repo, "merge", "--ff-only", "closeout")
+        self.assertEqual(self.run_request(request)["branch"], "removed")
+
     def test_closeout_rejects_a_changed_worktree_branch(self):
         worktree, request, _ = self.closeout_fixture()
         self.git(worktree, "switch", "-c", "replacement")

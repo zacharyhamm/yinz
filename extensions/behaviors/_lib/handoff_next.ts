@@ -100,7 +100,7 @@ export function nextStep(h: {
     case "summarize":
       return `Next: compare the receipt with the requirements, then ${run} summarize --input-file <{"outcomeMet": true, "summary": "..."}>; if the outcome is unmet, keep the Agenda item open and explain the remaining work`;
     case "authorize_closeout":
-      return `Next: ${run} closeout --handoff ${h.id} --decision accept|decline --request '<the explicit user closeout decision>'`;
+      return `Next: if the user asked for cleanup, run ${run} closeout from the requesting pane. Otherwise present the completed result.`;
     case "resume_closeout":
       return `Next: from a surviving pane, ${run} resume-closeout`;
     case "complete":

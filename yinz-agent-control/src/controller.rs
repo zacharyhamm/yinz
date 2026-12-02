@@ -551,77 +551,30 @@ impl AgentController {
         host: &impl AgentHost,
         pane: PaneId,
     ) -> std::result::Result<yinz_types::agent::control::CloseoutFence, String> {
-        let status = self
-            .agent_status(host, pane, None)
-            .ok_or("Controller identity unavailable; inspect the original pane")?;
+        // Closing this conversation is an explicit operator action. A prompt
+        // may have arrived directly through the terminal, with no Yinz
+        // submission or parseable composer to attest to its consumption.
+        let agent = host
+            .pane_info(pane)
+            .and_then(|info| info.agent)
+            .ok_or("Controller identity unavailable")?;
         let lifecycle = self
             .agent_lifecycle
             .get(&pane)
-            .ok_or("Controller hooks unavailable")?;
-        let revision = host.agent_input_revision(pane);
-        let turn = lifecycle
-            .closeout_turn
-            .as_ref()
-            .filter(|turn| !turn.is_empty())
-            .ok_or("Provider has no current turn identity; retain the pane")?;
-        if !matches!(pane, PaneId::Terminal(_))
-            || !status.status_available
-            || status.agent.session_id.as_ref() != Some(&lifecycle.conversation)
-            || lifecycle.conversation.is_empty()
-            || status.agent.kind != lifecycle.kind
-            || status.background
-            || lifecycle.event_background()
-            || !lifecycle.claude.notifications.is_empty()
-            || self
-                .agent_worker_waits
-                .get(&pane)
-                .is_some_and(|waits| !waits.waits.is_empty())
-            || self.agent_draft_clears.contains_key(&pane)
-            || self.agent_dialog_inputs.contains_key(&pane)
-            || self.agent_clear_inputs.contains_key(&pane)
-            || providers::draft_composer(host, pane, &status.agent.kind).is_some_and(|c| !c.empty)
-            || (lifecycle.input_revision != Some(revision)
-                && providers::draft_composer(host, pane, &status.agent.kind)
-                    .is_none_or(|c| !c.empty))
-        {
-            return Err("Controller has background work, a draft or unverified input; inspect before closeout".into());
-        }
-        let pending: Vec<_> = self
-            .agent_controls
-            .iter()
-            .filter(|p| p.pane == pane)
-            .collect();
-        if pending.len() > 1
-            || pending.iter().any(|p| {
-                p.delivery.is_some()
-                    || p.enter_at.is_some()
-                    || p.clear
-                    || p.steering
-                    || p.input_revision != revision
-                    || p.conversation.as_ref() != Some(&lifecycle.conversation)
-                    || p.prompt.as_ref().is_none_or(|prompt| {
-                        !prompt.acknowledged()
-                            || Provider::for_kind(&status.agent.kind)
-                                .closeout_id(prompt.turn_id(), prompt.prompt_id())
-                                != Some(turn.as_str())
-                    })
+            .filter(|lifecycle| {
+                matches!(pane, PaneId::Terminal(_))
+                    && agent.kind == lifecycle.kind
+                    && agent.session_id.as_ref() == Some(&lifecycle.conversation)
+                    && !lifecycle.conversation.is_empty()
             })
-        {
-            return Err(
-                "Controller has additional in-flight control work; resolve it before closeout"
-                    .into(),
-            );
-        }
-        if !host.explicit_close_is_single_pane(pane) {
-            return Err("Controller closeout would affect other panes".into());
-        }
+            .ok_or("Controller conversation unavailable")?;
         Ok(yinz_types::agent::control::CloseoutFence {
             server_instance: yinz_bus::agent_launch::server_instance().to_owned(),
             pane_id: pane,
-            provider: status.agent.kind,
+            provider: agent.kind,
             conversation: lifecycle.conversation.clone(),
-            input_revision: revision,
-            turn: turn.clone(),
+            input_revision: host.agent_input_revision(pane),
+            turn: lifecycle.closeout_turn.clone().unwrap_or_default(),
         })
     }
 }

@@ -529,8 +529,9 @@ def unfinished_operation(path):
 
 
 def clean(path):
-    if git(path, "status", "--porcelain", "--untracked-files=all")[1]:
-        raise LifecycleError(f"Worktree is not clean: {path}")
+    changes = git(path, "status", "--porcelain", "--untracked-files=all")[1]
+    if changes:
+        raise LifecycleError(f"Worktree is not clean: {path}\n{changes}")
     operation = unfinished_operation(path)
     if operation:
         raise LifecycleError(f"Unfinished Git operation in {path}: {operation}")
@@ -1507,16 +1508,16 @@ def closeout_target(request, repo, common, directory, receipt):
     if worktree != desired or other_common != common or gitdir == common or gitdir.parent != common / "worktrees":
         raise LifecycleError("Closeout requires an exact registered linked worktree")
     branch = receipt["branch"]
-    oid = receipt["mergedCommit"]
-    if entry.get("branch") != f"refs/heads/{branch}" or entry.get("HEAD") != oid:
+    oid = entry.get("HEAD")
+    if entry.get("branch") != f"refs/heads/{branch}" or not oid:
         raise LifecycleError("Closeout worktree branch or HEAD changed")
     if any(e is not entry and e.get("branch") == f"refs/heads/{branch}" for e in entries):
         raise LifecycleError("Closeout branch has another linked checkout")
     if (desired / ".git").is_symlink():
         raise LifecycleError("Closeout refuses a symlinked Git registration link")
     clean(desired)
-    if (desired / ".gitmodules").exists():
-        raise LifecycleError("Closeout refuses worktrees with submodules; retain for manual inspection")
+    if git(repo, "merge-base", "--is-ancestor", oid, "refs/heads/main", check=False)[0] != 0:
+        raise LifecycleError(f"Branch {branch} has unmerged commits")
     if git(repo, "rev-parse", f"refs/heads/{branch}")[1] != oid:
         raise LifecycleError("Closeout branch moved")
     owners = read_owners(directory)
@@ -1547,7 +1548,19 @@ def closeout_cleanup(request):
     if str(uuid.UUID(cleanup_id)) != cleanup_id:
         raise LifecycleError("cleanupId must be a canonical UUID")
     with merge_lock(common, 60, name="worktree-ownership", label="worktree ownership", busy_stage=busy_stage) as directory:
-        merge = closeout_merge(request, repo, directory)
+        if "implementation" in request:
+            implementation = request["implementation"]
+            head = text_field(implementation, "head")
+            if not re.fullmatch(r"[0-9a-f]{40,64}", head) or git(
+                    repo, "merge-base", "--is-ancestor", head, "refs/heads/main", check=False)[0]:
+                raise LifecycleError(f"Issue commit {head} is not merged into local main")
+            branch = text_field(implementation, "branch")
+            branch_name(repo, branch)
+            merge = {"issueKey": text_field(request, "issueKey"),
+                     "worktree": text_field(implementation, "worktree"),
+                     "branch": branch}
+        else:
+            merge = closeout_merge(request, repo, directory)
         receipts = directory / "closeouts"
         receipts.mkdir(exist_ok=True)
         path = receipts / f"{cleanup_id}.json"
@@ -1555,15 +1568,16 @@ def closeout_cleanup(request):
         binding = {key: request.get(key) for key in ("issueKey", "issueDigest", "attemptId", "cleanupId")}
         if path.exists():
             saved = json.loads(path.read_text())
-            if any(saved.get(key) != value for key, value in binding.items()) or saved["target"] != target:
+            if any(saved.get(key) != value for key, value in binding.items()) or (target is not None and saved["target"] != target):
                 raise LifecycleError("Closeout receipt belongs to another authorization or target")
         else:
             current = closeout_target(request, repo, common, directory, merge)
-            if current != target:
+            if target is not None and current != target:
                 raise LifecycleError("Closeout offer is stale; worktree identity changed")
             saved = {**binding, "target": current, "worktree": "pending", "branch": "pending"}
             save_receipt(path, saved)
-        if target["worktree"] != merge["worktree"] or target["branch"] != merge["branch"] or target["head"] != merge["mergedCommit"]:
+        target = saved["target"]
+        if target["worktree"] != merge["worktree"] or target["branch"] != merge["branch"]:
             raise LifecycleError("Closeout targets differ from the merged receipt")
         desired = Path(target["worktree"])
         branch = target["branch"]
@@ -1631,7 +1645,8 @@ def closeout_failure_receipt(request):
     if not path.is_file():
         return None
     saved = json.loads(path.read_text())
-    if any(saved.get(key) != request.get(key) for key in ("issueKey", "issueDigest", "attemptId", "cleanupId", "target")):
+    if any(saved.get(key) != request.get(key) for key in ("issueKey", "issueDigest", "attemptId", "cleanupId")) or (
+            request.get("target") is not None and saved.get("target") != request["target"]):
         return None
     return saved
 

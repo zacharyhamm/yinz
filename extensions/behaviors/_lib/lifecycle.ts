@@ -606,7 +606,7 @@ export const CloseoutFenceSchema = z.object({
   provider: Text,
   conversation: Text,
   input_revision: z.number().int().nonnegative().safe(),
-  turn: Text,
+  turn: z.string(),
 }).strict();
 export const CloseoutOriginSchema = z.object({
   session: Text,
@@ -640,9 +640,13 @@ export const CloseoutSchema = z.object({
   issueDigest: Text,
   attemptId: z.uuid(),
   rollbackId: z.uuid().optional(),
-  origin: CloseoutOriginSchema,
-  target: CloseoutTargetSchema,
-  fence: CloseoutFenceSchema,
+  origin: CloseoutOriginSchema.optional(),
+  paneRef: Text.optional(),
+  target: z.union([
+    CloseoutTargetSchema,
+    CloseoutTargetSchema.pick({ worktree: true, branch: true, head: true }),
+  ]),
+  fence: CloseoutFenceSchema.optional(),
   decision: z.enum(["offered", "declined", "accepted", "invalidated"]),
   request: UserRequestSchema.optional(),
   authorizedRequest: UserRequestSchema.optional(),
@@ -2829,28 +2833,6 @@ export async function readAgenda(
   );
   const issue = { workspace, itemId, text: item.text, note: item.note };
   return IssueSchema.parse({ ...issue, digest: await digestIssue(issue) });
-}
-
-/** Closeout requires completed, unchanged requirements, not just a done snapshot. */
-export async function requireCompletedAgenda(
-  issue: Issue,
-  command: AgendaCommand = agendaCommand,
-) {
-  const item = await eligibleAgendaRecord(
-    issue.workspace,
-    issue.itemId,
-    true,
-    command,
-  );
-  if (
-    !item.completed ||
-    await digestIssue({ ...issue, text: item.text, note: item.note }) !==
-      issue.digest
-  ) {
-    throw new Error(
-      "Closeout requires the completed Agenda task with unchanged requirements",
-    );
-  }
 }
 
 /** Rollback reopens a completed task without changing its requirements. Safe to retry. */

@@ -249,7 +249,6 @@ function verify(state: LifecycleState): LifecycleState {
 function harness(
   initial = createState(issue),
   evidence: unknown = triage,
-  offerCloseout?: IssueAgentDependencies["offerCloseout"],
 ) {
   const resources = new Map<string, unknown>([["state", initial]]);
   // The issue behavior's files, such as content-addressed review diffs.
@@ -651,7 +650,6 @@ function harness(
       controls.notifications.push(args);
       return Promise.resolve({ code: 0, stdout: "", stderr: "" });
     },
-    offerCloseout,
     withIssue: async (context, operation) => {
       assert(!issueLocked, "Nested issue lock");
       issueLocked = true;
@@ -7655,105 +7653,14 @@ Deno.test("legacy ready state with outstanding findings returns to user directio
   equal(result(h).decision, "authorize_merge");
 });
 
-Deno.test("driver closeout renewed consent and declined partial cleanup reach the correct terminal handoffs", async () => {
-  for (const decision of ["offered", "declined"] as const) {
-    for (const git of ["pending", "complete"] as const) {
-      const initial = createState(issue);
-      initial.phase = "done";
-      initial.outcome = { outcomeMet: true, summary: "Delivered" };
-      const identity = { device: "1", inode: "2" };
-      initial.closeout = {
-        id: crypto.randomUUID(),
-        offerId: crypto.randomUUID(),
-        issueDigest: issue.digest,
-        attemptId: crypto.randomUUID(),
-        origin: {
-          session: "development",
-          paneId: "terminal_1",
-          server_instance: "server",
-          provider: "codex",
-          conversation: "original",
-        },
-        fence: {
-          server_instance: "server",
-          pane_id: "terminal_1",
-          provider: "codex",
-          conversation: "original",
-          input_revision: 1,
-          turn: "turn",
-        },
-        target: {
-          worktree: "/repo/issue",
-          branch: "issue-85",
-          head,
-          gitDir: "/repo/.git/worktrees/issue",
-          branchIdentity: "ref",
-          directoryIdentity: identity,
-          registrationIdentity: identity,
-          linkIdentity: identity,
-          gitLink: "gitdir: /repo/.git/worktrees/issue",
-          owner: {
-            issueKey: "default/85",
-            worktree: "/repo/issue",
-            branch: "issue-85",
-          },
-        },
-        decision,
-        git,
-        pane: "expired",
-        authorizedRequest: "Original bundled authorization",
-      };
-      if (decision === "offered") {
-        for (const authorized of [false, true]) {
-          for (const stage of ["cleanup preview", "Git cleanup"]) {
-            const contended = structuredClone(initial);
-            if (!authorized) delete contended.closeout;
-            else contended.closeout!.decision = "accepted";
-            const reason =
-              `Optional closeout deferred during ${stage}: worktree ownership lock is busy; another lifecycle operation holds the brief worktree ownership guard. Retry closeout or resume-closeout after it finishes.`;
-            const busy = harness(contended, triage, () => {
-              throw new GitOperationError(reason, {
-                code: "lock_busy",
-                stage,
-                lock: "worktree ownership",
-              });
-            });
-            const beforeBusy = await loadState(busy.context);
-            await busy.drive.execute({}, busy.context);
-            equal(result(busy).decision, authorized ? "blocked" : "complete");
-            assert(result(busy).reason.includes(reason));
-            equal(await loadState(busy.context), beforeBusy);
-            equal(dispatchedRoles(busy), []);
-          }
-        }
-      }
-      const h = harness(initial);
-      await h.drive.execute({}, h.context);
-      equal(
-        result(h).decision,
-        decision === "declined" ? "complete" : "authorize_closeout",
-      );
-      if (decision === "offered") equal(result(h).id, initial.closeout.offerId);
-      const before = result(h);
-      await h.drive.execute({}, h.context);
-      equal(result(h), before);
-      equal(dispatchedRoles(h), []);
-      if (git === "complete" && decision === "offered") {
-        assert(before.reason.includes("already removed"));
-        assert(before.reason.includes("Decline keeps that pane"));
-        // Recovery can reconcile exact absence while preparing its new offer.
-        initial.closeout.decision = "invalidated";
-        const recovered = harness(initial, triage, async (context, state) => {
-          state.closeout!.pane = "absent";
-          state.closeout!.decision = "offered";
-          await saveState(context, "offer_closeout_recovery", state);
-          return { state, dataHandles: [] };
-        });
-        await recovered.drive.execute({}, recovered.context);
-        equal(result(recovered).decision, "complete");
-      }
-    }
-  }
+Deno.test("driver completes a done issue without starting cleanup", async () => {
+  const state = createState(issue);
+  state.phase = "done";
+  state.outcome = { outcomeMet: true, summary: "Delivered" };
+  const h = harness(state);
+  await h.drive.execute({}, h.context);
+  equal(result(h).decision, "complete");
+  assert(!(await loadState(h.context)).closeout);
 });
 
 Deno.test("issue85 accepted original assignment imports once through closed submission proof", async () => {

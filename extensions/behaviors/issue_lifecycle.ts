@@ -1,10 +1,4 @@
-import {
-  captureCloseoutOrigin,
-  closeout,
-  CloseoutArgsSchema,
-  offerCloseout,
-} from "./_lib/issue_closeout.ts";
-import { ControlIdentitySchema } from "./_lib/yinz_agent.ts";
+import { closeout, CloseoutArgsSchema } from "./_lib/issue_closeout.ts";
 /** Agenda-backed issue development with local Git integration and durable evidence. */
 import { z } from "npm:zod@4.6.7";
 import {
@@ -56,11 +50,9 @@ import {
   normalizeReceipt,
   reportAgendaStatus,
   saveState,
-  uniqueHandles,
   withIssue,
 } from "./_lib/runtime.ts";
 import { RoundRecord } from "./_lib/review_continuity.ts";
-import { handoffStateFields } from "./_lib/handoff_next.ts";
 import {
   loadVerificationSettings,
   runVerification,
@@ -77,12 +69,6 @@ const StartArgs = z.object({
   // The workflow supplies {} when no default was selected.
   agent: z.union([
     WorkerSelectionSchema,
-    z.object({}).strict().transform(() => undefined),
-  ]).optional(),
-  // The invoking controller pane. Start runs in the foreground, where the
-  // closeout identity snapshot can succeed; {} when outside a Yinz pane.
-  control: z.union([
-    ControlIdentitySchema,
     z.object({}).strict().transform(() => undefined),
   ]).optional(),
 })
@@ -206,17 +192,6 @@ export const behavior = {
       lifetime: "infinite",
       garbageCollection: 1000,
     },
-    "controller-origin": {
-      description:
-        "First controller binding, separately frozen from worker placement",
-      schema: z.object({
-        origin: StateSchema.shape.closeout.unwrap().shape.origin.optional(),
-        unavailable: z.string().optional(),
-        control: z.unknown().optional(),
-      }).strict(),
-      lifetime: "infinite",
-      garbageCollection: 1000,
-    },
     driver: {
       description:
         "Selected pane settings and the foreground driver's current assignment",
@@ -309,24 +284,20 @@ export const behavior = {
     closeout: {
       kind: "update",
       description:
-        "Offer or explicitly authorize completed issue cleanup; pane closes last",
+        "Remove merged issue resources and close the requesting pane",
       arguments: CloseoutArgsSchema,
       execute: (args: z.infer<typeof CloseoutArgsSchema>, context: Context) =>
-        withIssue(context, async () => {
-          await assertNoPendingAgent(context);
-          return closeout(context, CloseoutArgsSchema.parse(args));
-        }),
+        withIssue(
+          context,
+          () => closeout(context, CloseoutArgsSchema.parse(args)),
+        ),
     },
     resume_closeout: {
       kind: "update",
-      description:
-        "Reconcile the saved exact cleanup from another pane without repeating merge or completion",
+      description: "Finish the saved closeout for its requesting pane",
       arguments: Empty,
       execute: (_args: unknown, context: Context) =>
-        withIssue(context, async () => {
-          await assertNoPendingAgent(context);
-          return closeout(context, {});
-        }),
+        withIssue(context, () => closeout(context, {}, true)),
     },
     ...agentMethods,
     start: {
@@ -352,9 +323,6 @@ export const behavior = {
                 issueKey,
               });
             }
-            // Retries only a failed capture for the same controller pane.
-            const { control } = StartArgs.parse(args);
-            if (control) await captureCloseoutOrigin(context, control);
             // Repeated start never replaces the origin; say which one workers keep.
             context.logger.info(
               "Resuming existing issue {issue}; workers keep {worktree}",
@@ -405,9 +373,6 @@ export const behavior = {
             worktree: origin.worktree,
             issueKey,
           });
-          if (parsed.control) {
-            await captureCloseoutOrigin(context, parsed.control);
-          }
           return saved;
         }),
     },
@@ -629,34 +594,8 @@ export const behavior = {
       execute: (args: z.infer<typeof ActionSchemas.done>, context: Context) =>
         withIssue(context, async () => {
           const state = await mutableState(context);
-          const wasDone = state.phase === "done";
-          const { state: next, dataHandles: filed } = await completeIssue(
-            context,
-            state,
-            args,
-          );
-          if (wasDone) return { dataHandles: [] };
-          try {
-            const offered = await offerCloseout(context, next);
-            return {
-              dataHandles: uniqueHandles([...filed, ...offered.dataHandles]),
-            };
-          } catch (error) {
-            // Optional cleanup cannot undo successful Agenda/outcome completion.
-            const reason =
-              `The issue is merged and its outcome is recorded. Optional closeout is unavailable; remaining resources and recorded cleanup progress are retained: ${error}`;
-            const handoff = await context.writeResource("handoff", "handoff", {
-              id: crypto.randomUUID(),
-              status: "current",
-              decision: "complete",
-              reason,
-              createdAt: new Date().toISOString(),
-              ...handoffStateFields(StateSchema.parse(next)),
-              presentation: reason,
-            });
-            // Completion saves state once per filed follow-up.
-            return { dataHandles: uniqueHandles([...filed, handoff]) };
-          }
+          const { dataHandles } = await completeIssue(context, state, args);
+          return { dataHandles };
         }),
     },
   },

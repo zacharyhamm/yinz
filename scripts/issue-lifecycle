@@ -234,13 +234,12 @@ def main():
         agent = resolve_agent(control, inputs)
         inputs = {"agent": agent} if agent else {}
     identity = control_identity()
-    # Start runs in the foreground, where the controller's closeout identity can
-    # be captured; closeout lets the recorded controller recapture a failed one.
-    if args.command in ("start", "drive", "agent", "restart-agent", "closeout") and identity:
+    if args.command in ("drive", "agent", "restart-agent") and identity:
         inputs["control"] = identity
-    elif args.command == "closeout":
-        # Only the launcher attests the invoking pane; an input file cannot claim one.
-        inputs.pop("control", None)
+    if args.command in ("closeout", "resume-closeout"):
+        inputs.pop("paneRef", None)
+        if args.command == "closeout" and os.environ.get("YINZ_PANE_REF"):
+            inputs["paneRef"] = os.environ["YINZ_PANE_REF"]
     if args.command == "status" and inputs:
         parser.error("status takes no method inputs")
     if args.command == "verify" and inputs:
@@ -260,7 +259,7 @@ def main():
     tail = ["--repo-dir", str(control), "--no-telemetry"]
     if args.command == "status":
         result = subprocess.run([
-            "swamp", "data", "query", f"modelName == {json.dumps(name)} && (name == 'state' || name == 'agent-task' || name == 'recovery' || name == 'driver' || name == 'handoff' || name == 'controller-origin')",
+            "swamp", "data", "query", f"modelName == {json.dumps(name)} && (name == 'state' || name == 'agent-task' || name == 'recovery' || name == 'driver' || name == 'handoff')",
             "--select", "content", "--json", *tail,
         ], cwd=control, env=env, capture_output=True, text=True)
         if result.returncode:

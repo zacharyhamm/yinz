@@ -550,10 +550,12 @@ export async function yinzCommand(
   args: string[],
   stdin?: string,
   signal?: AbortSignal,
+  env?: Record<string, string>,
 ): Promise<CommandResult> {
   signal?.throwIfAborted();
   const process = new Deno.Command("yinz", {
     args,
+    env,
     stdin: stdin === undefined ? "null" : "piped",
     stdout: "piped",
     stderr: "piped",
