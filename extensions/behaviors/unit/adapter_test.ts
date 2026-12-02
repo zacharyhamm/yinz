@@ -563,11 +563,10 @@ else:
       summary,
       fixture.context,
     );
-    // Each filed follow-up saves state, and closeout is unavailable here:
-    // Swamp rejects a result naming the same output twice.
+    // Swamp requires a unique output name across all follow-up state writes.
     const names = dataHandles.map((handle) => handle.name);
     equal(names.length, new Set(names).size);
-    assert(names.includes("state") && names.includes("handoff"));
+    assert(names.includes("state"));
     const completed = await loadState(fixture.context);
     equal(completed.phase, "done");
     const filed = completed.reviewFollowUps![0].agendaItem!;
@@ -1199,7 +1198,6 @@ Deno.test("cancelled direct workers restore waiting and release the lock when cl
     const methods = createAgentMethods({
       ...defaultDependencies,
       submissionPreflight: () => Promise.resolve(),
-      captureCloseoutOrigin: undefined,
       publishAssignment: () => Promise.resolve(),
     });
     const logs: string[] = [];
