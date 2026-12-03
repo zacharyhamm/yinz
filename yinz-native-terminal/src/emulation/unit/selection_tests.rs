@@ -1246,9 +1246,10 @@ fn native_resume_selection_requires_the_finalized_supervisor_and_unique_content(
         terminal,
         supervisor,
     };
-    let frame = |seq, association, content: &str| {
+    let frame = |seq, association, full, clear, content: &str| {
         let mut builder = FrameBuilder::new(20, 2, seq);
-        builder.set_full_repaint(true);
+        builder.set_full_repaint(full);
+        builder.set_clear(clear);
         builder.push_geometry(&GeometryRecord {
             panes: vec![PaneRect {
                 cols: 20,
@@ -1279,7 +1280,7 @@ fn native_resume_selection_requires_the_finalized_supervisor_and_unique_content(
             None,
         );
         state
-            .apply_frame(&frame(1, initial, "hello world"))
+            .apply_frame(&frame(1, initial, true, false, "hello world"))
             .unwrap();
         state
     };
@@ -1295,8 +1296,94 @@ fn native_resume_selection_requires_the_finalized_supervisor_and_unique_content(
     selection
         .apply_frame(
             &mut state,
-            &frame(2, bind(source, *b"abcdef012345"), "hello world"),
+            &frame(
+                2,
+                bind(source, *b"abcdef012345"),
+                false,
+                false,
+                "hello world",
+            ),
         )
         .unwrap();
     assert!(selection.source_selection(&state).is_none());
+
+    // An accepted clear or full repaint breaks continuity even if every visible
+    // cell, coordinate and supervisor is identical after the reset.
+    for full in [true, false] {
+        let association = bind(source, supervisor);
+        let mut state = terminal(association);
+        let mut selection = selected(&state, Selection::at(0, 1).extended_to(0, 4));
+        selection.finalize_selection(&state);
+        assert!(selection.source_selection(&state).is_some());
+        let reset = frame(2, association, full, !full, "hello world");
+        selection.apply_frame(&mut state, &reset[..8]).unwrap_err();
+        assert!(selection.source_selection(&state).is_some());
+        selection.apply_frame(&mut state, &reset).unwrap();
+        assert!(selection.source_selection(&state).is_none());
+        assert_eq!(selection.text(state.screen()).as_deref(), Some("ello"));
+    }
+}
+
+#[test]
+fn native_capture_selection_budget_counts_joined_display_units() {
+    use yinz_types::{
+        internal_ids::TerminalId,
+        render_negotiation::{Agreement, PANE_ASSOCIATIONS},
+        structured_render::{
+            FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, WireCell, ATTR_GROUP_CONTINUE,
+            PANE_SELECTABLE,
+        },
+    };
+    let (cols, rows) = (128, 64);
+    let mut frame = FrameBuilder::new(cols, rows, 1);
+    frame.set_full_repaint(true);
+    frame.push_geometry(&GeometryRecord {
+        panes: vec![PaneRect {
+            cols,
+            rows,
+            flags: PANE_SELECTABLE,
+            ..Default::default()
+        }],
+    });
+    frame.push_pane_associations(&[PaneAssociation {
+        pane: 0,
+        terminal: TerminalId::new(4),
+        supervisor: *b"012345abcdef",
+    }]);
+    let group = [
+        WireCell {
+            ch: frame.cluster("👩‍").unwrap(),
+            width: 2,
+            ..WireCell::BLANK
+        },
+        WireCell::BLANK,
+        WireCell {
+            ch: '👧' as u32,
+            width: 2,
+            attrs: ATTR_GROUP_CONTINUE,
+            ..WireCell::BLANK
+        },
+        WireCell::BLANK,
+    ];
+    let row = group.repeat(usize::from(cols) / group.len());
+    for y in 0..rows {
+        frame.push_row(y, 0, &row);
+    }
+    let mut state = TerminalState::new(rows.into(), cols.into());
+    let defaults = Agreement::default();
+    state.negotiate(
+        Agreement {
+            features: defaults.features | PANE_ASSOCIATIONS,
+            ..defaults
+        },
+        None,
+    );
+    state.apply_frame(&frame.finish()).unwrap();
+    let mut local = LocalSelection::default();
+    local.start(0, 0);
+    local.extend(usize::from(rows - 1), usize::from(cols - 1));
+    local.finalize_selection(&state);
+    let saved = local.source_selection(&state).unwrap();
+    assert_eq!(saved.selected, 2048);
+    assert!(saved.pattern.iter().all(|unit| unit == "👩‍👧"));
 }

@@ -69,19 +69,19 @@ if [ -n "$WAYLAND_DISPLAY" ]; then backend=w; elif [ -n "$DISPLAY" ]; then backe
 printf '\000\000\000\014{"text":"%s"}' "$backend" >&0
 "#,
     );
-    assert!(ambiguous.reader(&stub, false).is_none());
+    assert!(ambiguous.reader(&stub, "regular").is_none());
     for (source, key, value, absent) in [
         (x, "DISPLAY", ":2", "WAYLAND_DISPLAY"),
         (w, "WAYLAND_DISPLAY", "/run/test/wayland-3", "DISPLAY"),
     ] {
-        let reader = source.reader(&stub, false).unwrap();
+        let reader = source.reader(&stub, "regular").unwrap();
         let env: std::collections::HashMap<_, _> = reader.get_envs().collect();
         assert_eq!(
             env[std::ffi::OsStr::new(key)],
             Some(std::ffi::OsStr::new(value))
         );
         assert_eq!(env[std::ffi::OsStr::new(absent)], None);
-        let result = read_offer(reader, Instant::now() + TIMEOUT).unwrap();
+        let result = reader_reply::<ClipboardText>(reader, Instant::now() + TIMEOUT, None).unwrap();
         assert!(
             matches!(result,ClipboardText::Text(text) if text == if key == "DISPLAY" { "x" } else { "w" })
         );
@@ -108,6 +108,7 @@ printf '\000\000\000\015%s' '{"text":"ok"}' >&0
                 cmd.env("STALL", stall);
                 Some(cmd)
             },
+            None,
             Instant::now() + Duration::from_secs(2),
             &mut |value| value.apply(&mut state),
         );
@@ -134,4 +135,49 @@ fn native_capture_reader_refuses_wrong_image_and_unlinked_source() {
     let link = dir.path().join("reader");
     assert!(!link_reader_image(&file, &link).unwrap());
     assert!(!link.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_capture_wayland_requests_the_original_seat_for_both_offers() {
+    let root = tempfile::tempdir().unwrap();
+    let stub = root.path().join("reader");
+    yinz_test_support::write_warm_script(
+        &stub,
+        r#"
+seat='{"global":7,"name":"A"}'
+case "$2" in
+    wayland-seat)
+        if [ -f "$0.changed" ]; then seat='{"global":8,"name":"B"}'; fi
+        printf '\000\000\000\027%s' "$seat" >&0 ;;
+    regular|primary)
+        head -c 4 >/dev/null
+        requested=$(head -c 23)
+        printf '%s' "$requested" >"$0.$2"
+        if [ "$2" = regular ]; then
+            touch "$0.changed"
+        else
+            seat='{"global":8,"name":"B"}'
+        fi
+        if [ "$requested" = "$seat" ]; then
+            printf '\000\000\000\014%s' '{"text":"x"}' >&0
+        else
+            printf '\000\000\000\017%s' '"indeterminate"' >&0
+        fi ;;
+esac
+"#,
+    );
+    let mut state = ClipboardState::unavailable();
+    snapshot_with_reader(
+        &Source::Wayland(root.path().join("display")),
+        &stub,
+        Instant::now() + TIMEOUT,
+        &mut |value| value.apply(&mut state),
+    );
+    assert!(matches!(state.regular, ClipboardText::Text(text) if text == "x"));
+    assert!(matches!(state.primary, ClipboardText::Indeterminate));
+    for mode in ["regular", "primary"] {
+        let request = std::fs::read_to_string(stub.with_extension(mode)).unwrap();
+        assert_eq!(request, r#"{"global":7,"name":"A"}"#);
+    }
 }

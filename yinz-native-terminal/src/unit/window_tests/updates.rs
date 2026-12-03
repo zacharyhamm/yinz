@@ -1009,6 +1009,34 @@ fn native_capture_recordings_keep_previous_frame_vocabulary() {
     }
 }
 
+fn left_button(app: &mut App, state: ElementState) {
+    app.event(
+        WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state,
+            button: MouseButton::Left,
+        },
+        || panic!("unexpected exit during drag"),
+    )
+    .unwrap();
+}
+
+fn point_at(app: &mut App, row: usize, column: usize) {
+    let (x, y) = app.content_origin((0, 0));
+    let metrics = app.cache.metrics();
+    app.event(
+        WindowEvent::CursorMoved {
+            device_id: winit::event::DeviceId::dummy(),
+            position: winit::dpi::PhysicalPosition::new(
+                f64::from(x) + (column as f64 + 0.5) * f64::from(metrics.width),
+                f64::from(y) + (row as f64 + 0.5) * f64::from(metrics.height),
+            ),
+        },
+        || panic!("unexpected exit during motion"),
+    )
+    .unwrap();
+}
+
 #[test]
 fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     use crate::resume::{Bounds, NativeResume};
@@ -1076,9 +1104,11 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     );
     source.message(&mut app, ServerToClientMsg::ConfigFileUpdated);
     app.change_scale(1.5, 1.25).unwrap();
-    app.selection.start(0, 0);
-    app.selection.extend(0, 3);
-    app.selection.finalize_selection(&app.state);
+    app.mouse_mode = false;
+    point_at(&mut app, 0, 0);
+    left_button(&mut app, ElementState::Pressed);
+    point_at(&mut app, 0, 3);
+    left_button(&mut app, ElementState::Released);
     {
         let mut clipboard = app.clipboard.lock().unwrap();
         clipboard.set("regular 🦀");
@@ -1117,12 +1147,37 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     let first = capture(&mut app, id, &normal, false);
     assert!(first["window"]["normal"].is_null());
     assert!(first["window"]["current"]["monitor"].is_null());
+    app.event(WindowEvent::Focused(false), || panic!()).unwrap();
+    assert_eq!(
+        source.receive(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: false }
+    );
+    app.event(
+        WindowEvent::Resized(PhysicalSize::new(8192, 4320)),
+        || panic!(),
+    )
+    .unwrap();
+    assert!(std::mem::take(&mut app.configure_pending));
     resume::sample_normal(
         &mut app.normal_bounds,
         Some(normal.clone()),
         true,
-        Some(false),
+        None,
+        app.focused,
+    );
+    assert!(app.normal_bounds.is_none());
+    app.event(WindowEvent::Focused(true), || panic!()).unwrap();
+    assert_eq!(
+        source.receive(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    );
+    assert!(std::mem::take(&mut app.configure_pending));
+    resume::sample_normal(
+        &mut app.normal_bounds,
+        Some(normal.clone()),
         true,
+        None,
+        app.focused,
     );
     let saved = capture(&mut app, id, &current, true);
     assert_eq!(saved["target"]["name"], "local");
@@ -1158,12 +1213,52 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         flags: PANE_SELECTABLE,
         ..Default::default()
     };
-    let mut duplicate = FrameBuilder::new(18, 2, 2);
+    let replace_supervisor = |supervisor, seq| {
+        let mut change = FrameBuilder::new(18, 2, seq);
+        change.push_geometry(&GeometryRecord { panes: vec![pane] });
+        change.push_pane_associations(&[PaneAssociation {
+            pane: 0,
+            terminal: TerminalId::new(4),
+            supervisor,
+        }]);
+        change.finish()
+    };
+    source.message(
+        &mut app,
+        ServerToClientMsg::RenderFrame {
+            frame: replace_supervisor(*b"abcdef012345", 2),
+        },
+    );
+    assert_eq!(
+        source.receive(),
+        ClientToServerMsg::RenderFrameAck { seq: 2 }
+    );
+    app.mouse_mode = true;
+    left_button(&mut app, ElementState::Pressed);
+    assert!(matches!(
+        source.receive(),
+        ClientToServerMsg::Action {
+            action: Action::MouseEvent { .. },
+            ..
+        }
+    ));
+    app.mouse_mode = false;
+    left_button(&mut app, ElementState::Released);
+    assert!(capture(&mut app, id, &current, true)
+        .get("selection")
+        .is_none());
+
+    point_at(&mut app, 0, 0);
+    left_button(&mut app, ElementState::Pressed);
+    point_at(&mut app, 0, 3);
+    left_button(&mut app, ElementState::Released);
+    assert!(app.selection.source_selection(&app.state).is_some());
+    let mut duplicate = FrameBuilder::new(18, 2, 3);
     duplicate.push_geometry(&GeometryRecord { panes: vec![pane] });
     duplicate.push_pane_associations(&[PaneAssociation {
         pane: 0,
         terminal: TerminalId::new(4),
-        supervisor: *b"012345abcdef",
+        supervisor: *b"abcdef012345",
     }]);
     duplicate.push_row(
         1,
@@ -1184,12 +1279,12 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     );
     assert_eq!(
         source.receive(),
-        ClientToServerMsg::RenderFrameAck { seq: 2 }
+        ClientToServerMsg::RenderFrameAck { seq: 3 }
     );
     let ambiguous = capture(&mut app, id, &current, true);
     assert!(ambiguous.get("selection").is_none());
     assert_eq!(ambiguous["clipboard"], saved["clipboard"]);
-    let mut unmapped = FrameBuilder::new(18, 2, 3);
+    let mut unmapped = FrameBuilder::new(18, 2, 4);
     unmapped.set_full_repaint(true);
     source.message(
         &mut app,
@@ -1199,13 +1294,13 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     );
     assert_eq!(
         source.receive(),
-        ClientToServerMsg::RenderFrameAck { seq: 3 }
+        ClientToServerMsg::RenderFrameAck { seq: 4 }
     );
     let stale = capture(&mut app, id, &current, true);
     assert!(stale.get("selection").is_none());
     assert_eq!(stale["window"], saved["window"]);
     assert_eq!(stale["clipboard"], saved["clipboard"]);
-    let mut large = FrameBuilder::new(2050, 1, 4);
+    let mut large = FrameBuilder::new(2050, 1, 5);
     large.set_full_repaint(true);
     large.push_geometry(&GeometryRecord {
         panes: vec![PaneRect {
@@ -1218,7 +1313,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     large.push_pane_associations(&[PaneAssociation {
         pane: 0,
         terminal: TerminalId::new(4),
-        supervisor: *b"012345abcdef",
+        supervisor: *b"abcdef012345",
     }]);
     source.message(
         &mut app,
@@ -1228,7 +1323,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     );
     assert_eq!(
         source.receive(),
-        ClientToServerMsg::RenderFrameAck { seq: 4 }
+        ClientToServerMsg::RenderFrameAck { seq: 5 }
     );
     app.selection.start(0, 0);
     app.selection.extend(0, 2048);
@@ -1329,29 +1424,51 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
         .poll_capture(deadline - Duration::from_millis(1))
         .unwrap()
         .is_none());
-    let record = app.poll_capture(deadline).unwrap().unwrap();
     assert!(app
         .begin_capture_observed(id, current.clone(), false, false)
         .is_err());
+    let record = app.poll_capture(deadline).unwrap().unwrap();
+    let old_worker = app.capture_worker.clone();
+    let mut destination = stage(&mut app);
+    destination.promote(&mut app);
+    let next = capture::CaptureIdentity {
+        operation: uuid::Uuid::new_v4(),
+        original: yinz_types::data::ClientId::new(19),
+        connection: app.connection_id,
+    };
+    app.begin_capture_observed(next, current.clone(), false, false)
+        .unwrap();
+    let subsequent = app.poll_capture(Instant::now()).unwrap().unwrap();
+    assert!(old_worker.ptr_eq(&app.capture_worker));
+    assert!(old_worker.upgrade().is_some());
     release.send(()).unwrap();
     until("reader setup released", || {
         app.capture_worker.upgrade().is_none().then_some(())
     });
-    yinz_client::update::resume::dispatch_resume(app.paths.clone(), &record.path(), |_, claim| {
-        let value = serde_json::to_value(NativeResume::decode(&claim)?).unwrap();
-        assert_eq!(value["clipboard"]["regular"], "indeterminate");
-        assert_eq!(
-            value["clipboard"]["primary"],
-            if cfg!(target_os = "linux") {
-                "indeterminate"
-            } else {
-                "unsupported"
-            }
-        );
-        Ok(0)
-    })
-    .unwrap();
-    app.begin_capture_observed(id, current, false, false)
+    for (record, identity, target) in [(record, id, "local"), (subsequent, next, "peer")] {
+        yinz_client::update::resume::dispatch_resume(
+            app.paths.clone(),
+            &record.path(),
+            |_, claim| {
+                let value = serde_json::to_value(NativeResume::decode(&claim)?).unwrap();
+                assert_eq!(value["operation"], identity.operation.to_string());
+                assert_eq!(value["source_client"], identity.original.get());
+                assert_eq!(value["target"]["name"], target);
+                assert_eq!(value["clipboard"]["regular"], "indeterminate");
+                assert_eq!(
+                    value["clipboard"]["primary"],
+                    if cfg!(target_os = "linux") {
+                        "indeterminate"
+                    } else {
+                        "unsupported"
+                    }
+                );
+                Ok(0)
+            },
+        )
+        .unwrap();
+    }
+    app.begin_capture_observed(next, current, false, false)
         .unwrap();
     until("subsequent capture completed", || {
         app.poll_capture(Instant::now()).unwrap()

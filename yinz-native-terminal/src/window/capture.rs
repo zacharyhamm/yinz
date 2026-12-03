@@ -71,7 +71,7 @@ impl App {
     ) -> Result<()> {
         let target = self.capture_target(identity.connection)?;
         anyhow::ensure!(
-            self.capture_pending.is_none() && self.capture_worker.upgrade().is_none(),
+            self.capture_pending.is_none(),
             "window capture already in progress"
         );
         let state = NativeResume {
@@ -113,17 +113,21 @@ impl App {
         let deadline = Instant::now() + Duration::from_secs(4);
         state.clipboard = ClipboardState::unavailable();
         let (send, clipboard) = mpsc::sync_channel(2);
-        let active = Arc::new(());
-        self.capture_worker = Arc::downgrade(&active);
-        std::thread::Builder::new()
-            .name("native-clipboard-read".into())
-            .spawn(move || {
-                read(deadline, &mut |value| {
-                    let _ = send.send(value);
-                });
-                drop(active);
-            })
-            .context("start clipboard capture")?;
+        // An expired or retired capture may still be in provider setup. Its replies
+        // belong to its own channel. Hand back this snapshot with unavailable offers.
+        if self.capture_worker.upgrade().is_none() {
+            let active = Arc::new(());
+            self.capture_worker = Arc::downgrade(&active);
+            std::thread::Builder::new()
+                .name("native-clipboard-read".into())
+                .spawn(move || {
+                    read(deadline, &mut |value| {
+                        let _ = send.send(value);
+                    });
+                    drop(active);
+                })
+                .context("start clipboard capture")?;
+        }
         self.capture_pending = Some(PendingCapture {
             state,
             connection,

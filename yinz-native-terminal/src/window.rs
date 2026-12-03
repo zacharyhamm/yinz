@@ -3265,6 +3265,12 @@ impl App {
         }
         let previous = self.cursor_options();
         self.focused = focused;
+        if focused {
+            // Wayland cannot report minimization. Focus can make an earlier resize observable.
+            self.configure_pending = true;
+        } else {
+            self.selection.cancel_drag();
+        }
         if self.connection_geometry.received_frame {
             self.observe_cursor_trail(Instant::now(), self.composition.shown().as_ref());
         }
@@ -3852,7 +3858,7 @@ impl App {
                 if !pane_ready {
                     return Ok(());
                 }
-                if self.buttons.0 && (self.modifiers.shift_key() || !self.mouse_mode) {
+                if self.buttons.0 && self.selection.dragging() {
                     let (row, col) = self.cell();
                     self.selection.extend(row, col);
                     self.pacer.schedule();
@@ -3862,6 +3868,9 @@ impl App {
             },
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
+                if button == MouseButton::Left && (pressed || !pane_ready) {
+                    self.selection.cancel_drag();
+                }
                 if !pane_ready && pressed {
                     self.buttons_pressed_before_repaint.insert(button);
                     return Ok(());
@@ -3887,14 +3896,14 @@ impl App {
                 {
                     open_link(&link.uri);
                 } else if button == MouseButton::Left
+                    && pressed
                     && (self.modifiers.shift_key() || !self.mouse_mode)
                 {
-                    if pressed {
-                        let (row, col) = self.cell();
-                        self.selection.start(row, col);
-                    } else {
-                        self.selection.finalize_selection(&self.state);
-                    }
+                    let (row, col) = self.cell();
+                    self.selection.start(row, col);
+                    self.pacer.schedule();
+                } else if button == MouseButton::Left && !pressed && self.selection.dragging() {
+                    self.selection.finalize_selection(&self.state);
                     self.pacer.schedule();
                 } else if button == MouseButton::Middle
                     && pressed

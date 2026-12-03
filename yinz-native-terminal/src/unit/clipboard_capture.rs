@@ -69,3 +69,33 @@ fn native_capture_wayland_abstains_with_two_seats() {
     assert_eq!(unique_seat(["seat-a", "seat-b"].into_iter()), None);
     assert_eq!(unique_seat(["seat-b"].into_iter()), Some("seat-b"));
 }
+
+#[test]
+fn native_capture_wayland_text_respects_the_offer_encoding() {
+    let offer = |mime, bytes: &[u8]| {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(bytes).unwrap();
+        drop(writer);
+        wayland_text(reader, mime, Instant::now() + Duration::from_secs(1))
+    };
+    for mime in [
+        "text/plain",
+        "UTF8_STRING",
+        "text/plain; Charset=\"UTF-8\"",
+        "text/html;charset=utf-8",
+        "text/plain;format=flowed;charset=utf-8",
+    ] {
+        assert!(matches!(offer(mime, "é".as_bytes()), ClipboardText::Text(text) if text == "é"));
+    }
+    for mime in [
+        "text/plain;charset=utf-16le",
+        "STRING",
+        "text/plain;charset=utf-8;charset=utf-16le",
+    ] {
+        assert!(matches!(offer(mime, b"A\0"), ClipboardText::Indeterminate));
+    }
+    assert!(matches!(
+        offer("UTF8_STRING", &[0xff]),
+        ClipboardText::Indeterminate
+    ));
+}

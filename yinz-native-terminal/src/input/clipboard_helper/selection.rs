@@ -1,6 +1,6 @@
 //! Bounded clipboard reads for the isolated capture process. The ownership helper never
 //! waits on a different application's selection transfer.
-use super::{remaining, Source, MAX_RESUME_BYTES};
+use super::{remaining, Source, WaylandSeat, MAX_RESUME_BYTES};
 use crate::resume::ClipboardText;
 use std::{
     io::Read,
@@ -32,7 +32,12 @@ fn wait_readable(stream: &impl AsFd, duration: Duration) -> Result<bool> {
     }
 }
 
-pub(super) fn capture(source: Source, primary: bool, deadline: Instant) -> ClipboardText {
+pub(super) fn capture(
+    source: Source,
+    seat: Option<&WaylandSeat>,
+    primary: bool,
+    deadline: Instant,
+) -> ClipboardText {
     match source {
         Source::X11(_) => X11::connect()
             .and_then(|reader| {
@@ -46,21 +51,27 @@ pub(super) fn capture(source: Source, primary: bool, deadline: Instant) -> Clipb
                 )
             })
             .unwrap_or(ClipboardText::Indeterminate),
-        Source::Wayland(_) => wayland(
-            if primary {
-                ClipboardType::Primary
-            } else {
-                ClipboardType::Regular
-            },
-            deadline,
-        ),
+        Source::Wayland(_) => {
+            let Some(seat) = seat else {
+                return ClipboardText::Indeterminate;
+            };
+            wayland(
+                seat,
+                if primary {
+                    ClipboardType::Primary
+                } else {
+                    ClipboardType::Regular
+                },
+                deadline,
+            )
+        },
         Source::Unknown => ClipboardText::Indeterminate,
     }
 }
 
 // arboard reads an unspecified seat. Only a sole named seat can identify the
 // same offer unambiguously. Request that exact seat on the transfer connection.
-fn only_wayland_seat() -> Option<String> {
+pub(super) fn only_wayland_seat() -> Option<WaylandSeat> {
     use wayland_client::{
         globals::{registry_queue_init, GlobalListContents},
         protocol::{wl_registry, wl_seat},
@@ -110,7 +121,10 @@ fn only_wayland_seat() -> Option<String> {
         .bind::<wl_seat::WlSeat, _, _>(global.0, 2, &queue.handle(), ());
     let mut probe = Probe::default();
     queue.roundtrip(&mut probe).ok()?;
-    probe.0
+    Some(WaylandSeat {
+        global: global.0,
+        name: probe.0?,
+    })
 }
 
 fn unique_seat<T>(mut seats: impl Iterator<Item = T>) -> Option<T> {
@@ -118,17 +132,43 @@ fn unique_seat<T>(mut seats: impl Iterator<Item = T>) -> Option<T> {
     seats.next().is_none().then_some(first)
 }
 
-fn wayland(selection: ClipboardType, deadline: Instant) -> ClipboardText {
-    let Some(seat) = only_wayland_seat() else {
-        return ClipboardText::Indeterminate;
-    };
-    match get_contents(selection, Seat::Specific(&seat), MimeType::Text) {
-        Ok((pipe, _)) => {
-            read_pipe(pipe, deadline, MAX_RESUME_BYTES).unwrap_or(ClipboardText::Indeterminate)
-        },
+fn wayland(seat: &WaylandSeat, selection: ClipboardType, deadline: Instant) -> ClipboardText {
+    // Request the pinned name on the offer connection and verify that its registry
+    // global still identifies the sole seat, even if a hotplug reused the name.
+    let result = match get_contents(selection, Seat::Specific(&seat.name), MimeType::Text) {
+        Ok((pipe, mime)) => wayland_text(pipe, &mime, deadline),
         Err(WaylandError::ClipboardEmpty) => ClipboardText::Absent,
         Err(WaylandError::PrimarySelectionUnsupported) => ClipboardText::Unsupported,
         Err(_) => ClipboardText::Indeterminate,
+    };
+    if only_wayland_seat().as_ref() == Some(seat) {
+        result
+    } else {
+        ClipboardText::Indeterminate
+    }
+}
+
+fn wayland_text(pipe: impl Read + AsFd, mime: &str, deadline: Instant) -> ClipboardText {
+    if wayland_utf8(mime) {
+        read_pipe(pipe, deadline, MAX_RESUME_BYTES).unwrap_or(ClipboardText::Indeterminate)
+    } else {
+        ClipboardText::Indeterminate
+    }
+}
+
+fn wayland_utf8(mime: &str) -> bool {
+    if mime == "UTF8_STRING" {
+        return true;
+    }
+    let Ok(offer) = mime.parse::<mime::Mime>() else {
+        return false;
+    };
+    let mut charsets = offer.params().filter(|(key, _)| *key == mime::CHARSET);
+    match charsets.next() {
+        Some((_, encoding)) => {
+            offer.type_() == mime::TEXT && encoding == mime::UTF_8 && charsets.next().is_none()
+        },
+        None => offer == mime::TEXT_PLAIN,
     }
 }
 

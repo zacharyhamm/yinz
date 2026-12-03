@@ -5,7 +5,7 @@ use super::clipboard::ClipboardRead;
 #[cfg(any(test, target_os = "macos"))]
 use crate::resume::ClipboardState;
 use crate::resume::ClipboardText;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
     os::{
@@ -109,6 +109,13 @@ fn link_reader_image(source: &std::fs::File, reader: &std::path::Path) -> Result
     Ok(false)
 }
 
+// The private reader channel carries this identity for both Wayland selections.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WaylandSeat {
+    global: u32,
+    name: String,
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
@@ -149,8 +156,8 @@ impl Source {
         }
     }
 
-    fn reader(&self, executable: &std::path::Path, primary: bool) -> Option<Command> {
-        let mut cmd = command(executable, if primary { "primary" } else { "regular" });
+    fn reader(&self, executable: &std::path::Path, mode: &str) -> Option<Command> {
+        let mut cmd = command(executable, mode);
         cmd.env_remove("WAYLAND_SOCKET");
         match self {
             Self::X11(display) => {
@@ -167,8 +174,36 @@ impl Source {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn snapshot(source: &Source, deadline: Instant, publish: &mut dyn FnMut(ClipboardRead)) {
+    snapshot_with_reader(
+        source,
+        std::path::Path::new("/proc/self/exe"),
+        deadline,
+        publish,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn snapshot_with_reader(
+    source: &Source,
+    executable: &std::path::Path,
+    deadline: Instant,
+    publish: &mut dyn FnMut(ClipboardRead),
+) {
+    let seat = if matches!(source, Source::Wayland(_)) {
+        let seat = source
+            .reader(executable, "wayland-seat")
+            .and_then(|cmd| reader_reply::<Option<WaylandSeat>>(cmd, deadline, None).ok())
+            .flatten();
+        if seat.is_none() {
+            return;
+        }
+        seat
+    } else {
+        None
+    };
     read_offers(
-        |primary| source.reader(std::path::Path::new("/proc/self/exe"), primary),
+        |primary| source.reader(executable, if primary { "primary" } else { "regular" }),
+        seat.as_ref(),
         deadline,
         publish,
     )
@@ -177,13 +212,14 @@ pub(crate) fn snapshot(source: &Source, deadline: Instant, publish: &mut dyn FnM
 #[cfg(target_os = "linux")]
 fn read_offers(
     mut command: impl FnMut(bool) -> Option<Command>,
+    seat: Option<&WaylandSeat>,
     deadline: Instant,
     publish: &mut dyn FnMut(ClipboardRead),
 ) {
     let half = Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
     let mut read = |primary, until| {
         command(primary)
-            .and_then(|cmd| read_offer(cmd, until).ok())
+            .and_then(|cmd| reader_reply(cmd, until, seat).ok())
             .unwrap_or(ClipboardText::Indeterminate)
     };
     publish(ClipboardRead::Regular(read(false, half)));
@@ -204,7 +240,7 @@ pub(crate) fn snapshot(deadline: Instant) -> ClipboardState {
             link_reader_image(&source, &reader)?,
             "cannot link the running clipboard reader"
         );
-        read_offer(command(&reader, "regular"), deadline)
+        reader_reply(command(&reader, "regular"), deadline, None)
     })()
     .unwrap_or(ClipboardText::Indeterminate);
     ClipboardState {
@@ -214,7 +250,11 @@ pub(crate) fn snapshot(deadline: Instant) -> ClipboardState {
     }
 }
 
-fn read_offer(mut cmd: Command, deadline: Instant) -> Result<ClipboardText> {
+fn reader_reply<T: DeserializeOwned>(
+    mut cmd: Command,
+    deadline: Instant,
+    seat: Option<&WaylandSeat>,
+) -> Result<T> {
     remaining(deadline).context("prepare clipboard reader before deadline")?;
     let (mut stream, peer) = UnixStream::pair().context("create clipboard reader channel")?;
     let fd: OwnedFd = peer.into();
@@ -224,11 +264,14 @@ fn read_offer(mut cmd: Command, deadline: Instant) -> Result<ClipboardText> {
         .spawn()
         .context("start isolated clipboard reader")?;
     let result = (|| {
-        let text = receive(&mut stream, deadline)?;
+        if let Some(seat) = seat {
+            send(&mut stream, seat, deadline)?;
+        }
+        let reply = receive(&mut stream, deadline)?;
         loop {
             if let Some(status) = child.try_wait().context("reap isolated clipboard reader")? {
                 anyhow::ensure!(status.success(), "isolated clipboard reader failed");
-                return Ok(text);
+                return Ok(reply);
             }
             std::thread::sleep(remaining(deadline)?.min(Duration::from_millis(5)));
         }
@@ -256,12 +299,21 @@ pub fn run(mode: &str) -> Result<()> {
         use nix::sys::resource::{setrlimit, Resource};
         setrlimit(Resource::RLIMIT_AS, 256 << 20, 256 << 20)
             .context("bound clipboard reader memory")?;
+        let source = Source::at_open();
+        if mode == "wayland-seat" && matches!(source, Source::Wayland(_)) {
+            return send(&mut stream, &selection::only_wayland_seat(), deadline);
+        }
         let primary = match mode {
             "primary" => true,
             "regular" => false,
             _ => bail!("invalid clipboard reader selection"),
         };
-        selection::capture(Source::at_open(), primary, deadline)
+        let seat = if matches!(source, Source::Wayland(_)) {
+            Some(receive(&mut stream, deadline)?)
+        } else {
+            None
+        };
+        selection::capture(source, seat.as_ref(), primary, deadline)
     };
     #[cfg(target_os = "macos")]
     let result = match mode {

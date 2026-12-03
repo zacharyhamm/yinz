@@ -84,6 +84,7 @@ impl Selection {
 /// its original bytes; highlights move only on a unique, unit-aligned match.
 #[derive(Default)]
 pub(crate) struct LocalSelection {
+    dragging: bool,
     range: Option<Selection>,
     captured: Option<CapturedSelection>,
     pending: Option<(usize, usize)>,
@@ -263,28 +264,33 @@ impl LocalSelection {
 
     pub(crate) fn start(&mut self, row: usize, col: usize) {
         self.clear();
+        self.dragging = true;
         self.range = Some(Selection::at(row, col));
+    }
+
+    pub(crate) fn dragging(&self) -> bool {
+        self.dragging
+    }
+
+    pub(crate) fn cancel_drag(&mut self) {
+        self.dragging = false;
     }
 
     pub(crate) fn extend(&mut self, row: usize, col: usize) {
         // Pointer motion after a resize must not revive an invalid old anchor.
-        if self.captured.is_none() {
+        if self.dragging && self.captured.is_none() {
             self.range = self.range.map(|range| range.extended_to(row, col));
         }
     }
 
     pub(crate) fn finalize_selection(&mut self, state: &TerminalState) {
+        if !std::mem::take(&mut self.dragging) {
+            return;
+        }
         self.finalized = None;
         let Some(range) = self.range.filter(|range| !range.is_empty()) else {
             return;
         };
-        let (start, end) = range.ordered();
-        let cols = state.size().cols;
-        let cells = (end.0 - start.0) * cols + end.1 - start.1 + 1;
-        // Even if every unit is double-width, a larger region cannot fit this record.
-        if cells > SourceSelection::MAX_UNITS * 2 {
-            return;
-        }
         let Some(source) = state.pane_associations().iter().copied().find(|entry| {
             let pane = &state.geometry().panes[usize::from(entry.pane)];
             pane.content_contains(range.anchor.1 as u16, range.anchor.0 as u16)
@@ -429,11 +435,13 @@ impl LocalSelection {
                 capture.location = None;
             }
         }
-        if self.finalized.as_ref().is_some_and(|saved| {
-            saved.generation != state.negotiation_generation()
-                || !verified_source(state, saved.source, saved.rect)
-                || !saved.capture.valid_location(state, &applied.damage)
-        }) {
+        if applied.cleared
+            || self.finalized.as_ref().is_some_and(|saved| {
+                saved.generation != state.negotiation_generation()
+                    || !verified_source(state, saved.source, saved.rect)
+                    || !saved.capture.valid_location(state, &applied.damage)
+            })
+        {
             self.finalized = None;
         }
         Ok(applied)
