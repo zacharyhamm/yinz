@@ -53,7 +53,7 @@ tempfile = { workspace = true }
 # Production round trips only: Grid -> serialize_native -> ScreenBuffer. Kept out of normal
 # dependencies by xtask's DEV_ONLY_DEPENDENCIES.
 vte = { workspace = true }
-yinz-terminal = { path = "../yinz-terminal", version = "0.1.2-alpha.30" }
+yinz-terminal = { path = "../yinz-terminal", version = "0.1.2-alpha.31" }
 # Update participant and prepared remote attachment fixtures use warm helpers and bounded waits.
 yinz-client = { path = "../yinz-client", features = ["attachment-test-support"] }
 yinz-test-support = { path = "../yinz-test-support" }
