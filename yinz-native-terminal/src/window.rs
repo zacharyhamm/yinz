@@ -3098,6 +3098,7 @@ impl App {
                         }),
                     "native resume activation preceded presentation and consumption"
                 );
+                self.state.discard_pending_clipboard();
                 self.resume = None;
                 self.connection_geometry.reported = None;
                 self.publish_palette()?;

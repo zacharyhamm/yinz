@@ -2,12 +2,13 @@
 mod selection;
 
 use crate::resume::{ClipboardState, ClipboardText};
+use nix::sys::socket::{recvmsg, sendmsg, ControlMessage, ControlMessageOwned, MsgFlags};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, IoSlice, IoSliceMut, Read, Write},
     os::{
-        fd::{AsFd, OwnedFd},
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
             fs::MetadataExt,
             net::{UnixListener, UnixStream},
@@ -59,7 +60,7 @@ impl Lease {
 
 #[derive(Serialize, Deserialize)]
 enum Request {
-    Set { primary: bool, text: String },
+    Set { primary: bool },
     Arm { record: PathBuf, lease: Lease },
     Adopt(Lease),
     Disarm,
@@ -92,7 +93,7 @@ impl Owner {
             .spawn()
             .context("start clipboard owner")?;
         let mut owner = Self { stream };
-        let acknowledged = owner.receive_ack(Instant::now() + TIMEOUT);
+        let acknowledged = receive_ack(&mut owner.stream, Instant::now() + TIMEOUT);
         if acknowledged.is_err() {
             let _ = child.kill();
             let _ = child.wait();
@@ -106,14 +107,12 @@ impl Owner {
     }
 
     pub fn set(&mut self, primary: bool, text: &str) -> Result<()> {
-        anyhow::ensure!(
-            text.len() <= MAX_RESUME_BYTES,
-            "clipboard text exceeds the owner message limit"
-        );
-        self.send(Request::Set {
-            primary,
-            text: text.to_owned(),
-        })
+        let deadline = Instant::now() + TIMEOUT;
+        let mut command = self.request(Request::Set { primary }, deadline)?;
+        // The resume record limit applies to capture. Ordinary copy carries raw UTF-8.
+        write_all(&mut command, &(text.len() as u64).to_be_bytes(), deadline)?;
+        write_all(&mut command, text.as_bytes(), deadline)?;
+        receive_ack(&mut command, deadline)
     }
 
     pub fn arm(&mut self, record: PathBuf, lease: Lease) -> Result<()> {
@@ -138,25 +137,86 @@ impl Owner {
         let stream =
             UnixStream::connect(&socket).context("connect to the retained clipboard owner")?;
         let mut owner = Self { stream };
-        owner.send(Request::Adopt(lease))?;
+        let deadline = Instant::now() + TIMEOUT;
+        send(&mut owner.stream, &Request::Adopt(lease), deadline)?;
+        receive_ack(&mut owner.stream, deadline)?;
         Ok(owner)
     }
 
     fn send(&mut self, request: Request) -> Result<()> {
         let deadline = Instant::now() + TIMEOUT;
-        send(&mut self.stream, &request, deadline).context("send private clipboard command")?;
-        self.receive_ack(deadline)
+        let mut command = self.request(request, deadline)?;
+        receive_ack(&mut command, deadline)
     }
 
-    fn receive_ack(&mut self, deadline: Instant) -> Result<()> {
-        let reply: Reply = receive(&mut self.stream, deadline)
-            .context("read private clipboard acknowledgement")?;
-        anyhow::ensure!(
-            matches!(reply, Reply::Accepted),
-            "the clipboard owner refused the operation"
-        );
-        Ok(())
+    fn request(&self, request: Request, deadline: Instant) -> Result<UnixStream> {
+        // Each command gets a fresh stream. A partial request or a late reply stays on
+        // that stream, and a timeout leaves the clipboard owner and its lease channel up.
+        let (mut command, peer) =
+            UnixStream::pair().context("create private clipboard command channel")?;
+        let descriptors = [peer.as_raw_fd()];
+        let sent = sendmsg::<()>(
+            self.stream.as_raw_fd(),
+            &[IoSlice::new(&[0])],
+            &[ControlMessage::ScmRights(&descriptors)],
+            MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_NOSIGNAL,
+            None,
+        )
+        .context("open private clipboard command")?;
+        anyhow::ensure!(sent == 1, "clipboard control channel closed during write");
+        send(&mut command, &request, deadline).context("send private clipboard command")?;
+        Ok(command)
     }
+}
+
+fn receive_ack(stream: &mut UnixStream, deadline: Instant) -> Result<()> {
+    let reply: Reply =
+        receive(stream, deadline).context("read private clipboard acknowledgement")?;
+    anyhow::ensure!(
+        matches!(reply, Reply::Accepted),
+        "the clipboard owner refused the operation"
+    );
+    Ok(())
+}
+
+fn receive_command(stream: &UnixStream) -> Result<Option<UnixStream>> {
+    // Linux permits at most 253 descriptors per message. Accept the ancillary data
+    // without truncation so unexpected descriptors can also be closed.
+    let mut ancillary = nix::cmsg_space!([RawFd; 253]);
+    let mut byte = [0];
+    let mut buffers = [IoSliceMut::new(&mut byte)];
+    let message = loop {
+        match recvmsg::<()>(
+            stream.as_raw_fd(),
+            &mut buffers,
+            Some(&mut ancillary),
+            MsgFlags::MSG_CMSG_CLOEXEC,
+        ) {
+            Ok(message) => break message,
+            Err(nix::errno::Errno::EINTR) => {},
+            Err(error) => return Err(error).context("receive private clipboard command channel"),
+        }
+    };
+    if message.bytes == 0 {
+        return Ok(None);
+    }
+    let mut descriptors = Vec::new();
+    for control in message
+        .cmsgs()
+        .context("read clipboard command descriptors")?
+    {
+        if let ControlMessageOwned::ScmRights(fds) = control {
+            descriptors.extend(fds.into_iter().map(|fd| {
+                // SAFETY: SCM_RIGHTS installs a new descriptor owned by the receiver.
+                unsafe { OwnedFd::from_raw_fd(fd) }
+            }));
+        }
+    }
+    anyhow::ensure!(
+        descriptors.len() == 1 && byte == [0],
+        "invalid clipboard command channel"
+    );
+    Ok(descriptors.pop().map(UnixStream::from))
 }
 
 impl Drop for Owner {
@@ -184,21 +244,39 @@ fn send(stream: &mut UnixStream, message: &impl Serialize, deadline: Instant) ->
         "clipboard message exceeded its limit"
     );
     let header = (payload.len() as u32).to_be_bytes();
-    for data in [&header[..], &payload] {
-        let mut data = data;
-        while !data.is_empty() {
-            stream
-                .set_write_timeout(Some(remaining(deadline)?))
-                .context("bound clipboard command write")?;
-            match stream.write(data) {
-                Ok(0) => bail!("clipboard channel closed during write"),
-                Ok(written) => data = &data[written..],
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-                Err(error) => return Err(error).context("write clipboard command"),
-            }
+    write_all(stream, &header, deadline)?;
+    write_all(stream, &payload, deadline)
+}
+
+fn write_all(stream: &mut UnixStream, mut data: &[u8], deadline: Instant) -> Result<()> {
+    while !data.is_empty() {
+        stream
+            .set_write_timeout(Some(remaining(deadline)?))
+            .context("bound clipboard command write")?;
+        match stream.write(data) {
+            Ok(0) => bail!("clipboard channel closed during write"),
+            Ok(written) => data = &data[written..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+            Err(error) => return Err(error).context("write clipboard command"),
         }
     }
     Ok(())
+}
+
+fn receive_text(stream: &mut UnixStream, deadline: Instant) -> Result<String> {
+    let mut length = [0; 8];
+    read_exact(stream, &mut length, deadline)?;
+    let mut remaining = u64::from_be_bytes(length);
+    let mut text = Vec::new();
+    let mut buffer = [0; 8192];
+    while remaining > 0 {
+        let count = remaining.min(buffer.len() as u64) as usize;
+        read_exact(stream, &mut buffer[..count], deadline)?;
+        text.try_reserve(count).context("allocate clipboard text")?;
+        text.extend_from_slice(&buffer[..count]);
+        remaining -= count as u64;
+    }
+    String::from_utf8(text).map_err(|_| anyhow!("invalid clipboard command text"))
 }
 
 fn read_exact(stream: &mut UnixStream, mut output: &mut [u8], deadline: Instant) -> Result<()> {
@@ -325,6 +403,17 @@ fn serve(mut stream: UnixStream) -> Result<()> {
     let mut clipboard =
         arboard::Clipboard::new().map_err(|_| anyhow!("open the desktop clipboard owner"))?;
     send(&mut stream, &Reply::Accepted, Instant::now() + TIMEOUT)?;
+    serve_commands(stream, |primary, text| {
+        let selection = if primary {
+            LinuxClipboardKind::Primary
+        } else {
+            LinuxClipboardKind::Clipboard
+        };
+        clipboard.set().clipboard(selection).text(text).is_ok()
+    })
+}
+
+fn serve_commands(mut stream: UnixStream, mut set: impl FnMut(bool, String) -> bool) -> Result<()> {
     let mut armed = None::<Armed>;
     loop {
         if armed.as_ref().is_some_and(|lease| !lease.linked()) {
@@ -333,25 +422,21 @@ fn serve(mut stream: UnixStream) -> Result<()> {
         if !wait_readable(&stream, LISTENER_POLL)? {
             continue;
         }
-        let request = match receive::<Request>(&mut stream, Instant::now() + TIMEOUT) {
-            Ok(request) => request,
-            Err(_) => {
-                let Some(lease) = &armed else { return Ok(()) };
-                let Some(recovered) = recover(lease)? else {
-                    return Ok(());
-                };
-                stream = recovered;
-                continue;
-            },
+        let Some(mut command) = receive_command(&stream)? else {
+            let Some(lease) = &armed else { return Ok(()) };
+            let Some(recovered) = recover(lease)? else {
+                return Ok(());
+            };
+            stream = recovered;
+            continue;
+        };
+        let deadline = Instant::now() + TIMEOUT;
+        let Ok(request) = receive::<Request>(&mut command, deadline) else {
+            continue;
         };
         let accepted = match request {
-            Request::Set { primary, text } if text.len() <= MAX_RESUME_BYTES => {
-                let selection = if primary {
-                    LinuxClipboardKind::Primary
-                } else {
-                    LinuxClipboardKind::Clipboard
-                };
-                clipboard.set().clipboard(selection).text(text).is_ok()
+            Request::Set { primary } => {
+                receive_text(&mut command, deadline).is_ok_and(|text| set(primary, text))
             },
             Request::Arm { record, lease } if armed.is_none() => {
                 armed = Armed::new(record, lease).ok();
@@ -369,7 +454,7 @@ fn serve(mut stream: UnixStream) -> Result<()> {
             Reply::Refused
         };
         // A vanished source or claimant can still leave a valid lease.
-        let _ = send(&mut stream, &reply, Instant::now() + TIMEOUT);
+        let _ = send(&mut command, &reply, Instant::now() + TIMEOUT);
     }
 }
 
@@ -440,3 +525,7 @@ pub fn run(mode: &str) -> Result<()> {
         _ => bail!("invalid clipboard helper invocation"),
     }
 }
+
+#[cfg(test)]
+#[path = "../unit/clipboard_owner.rs"]
+mod tests;

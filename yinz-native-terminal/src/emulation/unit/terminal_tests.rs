@@ -623,6 +623,29 @@ fn large_clipboard_updates_survive_fragmented_frame_sidebands() {
 }
 
 #[test]
+fn native_resume_drops_pending_clipboard_sidebands_at_activation() {
+    for terminator in [b"\x07".as_slice(), b"\x1b\\", b"\x9c"] {
+        let pending = [b"\x1b]52;c;cGVuZGluZw==".as_slice(), terminator].concat();
+        for split in 1..=pending.len() {
+            let mut state = TerminalState::new(2, 8);
+            state
+                .apply_frame(&frame_of(8, 2, 0, &pending[..split]))
+                .unwrap();
+            state.discard_pending_clipboard();
+            state
+                .apply_frame(&frame_of(8, 2, 1, &pending[split..]))
+                .unwrap();
+            assert_eq!(state.take_copied_text(), None, "split after byte {split}");
+            assert_eq!(state.take_bells(), 0, "split after byte {split}");
+            state
+                .apply_frame(&frame_of(8, 2, 2, b"\x1b]52;c;YWN0aXZl\x07"))
+                .unwrap();
+            assert_eq!(state.take_copied_text().as_deref(), Some("active"));
+        }
+    }
+}
+
+#[test]
 fn render_negotiation_commits_only_consumed_media_with_full_width_ids() {
     let mut state = TerminalState::new(6, 12);
     state.negotiate(caps::Agreement::default(), None);

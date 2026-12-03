@@ -202,6 +202,7 @@ pub struct ApcFilter {
     params: Vec<u8>,
     osc: Vec<u8>,
     osc_overflow: bool,
+    suppress_clipboard: bool,
 }
 
 impl ApcFilter {
@@ -211,13 +212,22 @@ impl ApcFilter {
             params: Vec::new(),
             osc: Vec::new(),
             osc_overflow: false,
+            suppress_clipboard: false,
         }
+    }
+
+    pub(crate) fn discard_partial_clipboard(&mut self) {
+        self.suppress_clipboard = matches!(
+            self.state,
+            FilterState::Esc | FilterState::OscForward | FilterState::OscForwardEsc
+        );
     }
 
     pub fn advance(&mut self, byte: u8) -> Step {
         match self.state {
             FilterState::Ground => match byte {
                 0x1b => {
+                    self.suppress_clipboard = false;
                     self.state = FilterState::Esc;
                     Step::forward(&[])
                 },
@@ -225,7 +235,10 @@ impl ApcFilter {
                 other => Step::forward(&[other]),
             },
             FilterState::Esc => match byte {
-                0x1b => Step::forward(&[0x1b]),
+                0x1b => {
+                    self.suppress_clipboard = false;
+                    Step::forward(&[0x1b])
+                },
                 b'[' => {
                     self.state = FilterState::EscBracket;
                     self.params.clear();
@@ -292,8 +305,12 @@ impl ApcFilter {
 
     fn finish_osc(&mut self, terminator: &[u8]) -> Step {
         let body = std::mem::take(&mut self.osc);
+        let suppress_clipboard = std::mem::take(&mut self.suppress_clipboard);
         if std::mem::take(&mut self.osc_overflow) {
             return Step::boundary(terminator);
+        }
+        if suppress_clipboard && body.starts_with(b"52;") {
+            return Step::forward(terminator);
         }
         match osc_signal(&body) {
             Some(signal) => Step::signal(terminator, signal),
@@ -304,6 +321,7 @@ impl ApcFilter {
     fn control_sequence(&mut self, byte: u8) -> Step {
         match byte {
             0x1b => {
+                self.suppress_clipboard = false;
                 self.state = FilterState::Esc;
                 Step::forward(&[])
             },

@@ -319,6 +319,11 @@ impl TerminalState {
         self.signals.clipboard.take()
     }
 
+    pub(crate) fn discard_pending_clipboard(&mut self) {
+        self.signals.clipboard = None;
+        self.filter.discard_partial_clipboard();
+    }
+
     pub fn take_title(&mut self) -> Option<Option<String>> {
         self.signals.title.take()
     }

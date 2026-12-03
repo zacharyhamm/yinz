@@ -40,6 +40,7 @@ sixel-tokenizer = { version = "0.1.0", default-features = false }
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true, features = ["socket", "uio"] }
 x11rb = { version = "0.13", default-features = false }
 wl-clipboard-rs = { version = "0.9", default-features = false }
 # Already locked through winit; used only to detect the compositor's blur protocol.
