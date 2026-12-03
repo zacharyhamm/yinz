@@ -691,6 +691,39 @@ fn native_resume_entry_reports_the_record_decoder() {
 }
 
 #[test]
+#[cfg(all(feature = "native-terminal", target_os = "linux"))]
+fn native_clipboard_capture_helper_replies_on_the_private_socket() {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+    let (mut parent, child) = UnixStream::pair().unwrap();
+    parent
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let child: OwnedFd = child.into();
+    let mut helper = Command::new(Fixture::built_binary())
+        .args([yinz_native_terminal::CLIPBOARD_OWNER_ARG, "read"])
+        .env_clear()
+        .stdin(Stdio::from(child))
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut reply = Vec::new();
+    let read = (&mut parent).take(1024).read_to_end(&mut reply);
+    if read.is_err() || reply.len() == 1024 {
+        let _ = helper.kill();
+    }
+    let status = helper.wait().unwrap();
+    read.unwrap();
+    assert!(status.success());
+    let size = u32::from_be_bytes(reply[..4].try_into().unwrap()) as usize;
+    assert_eq!(size, reply.len() - 4);
+    let state: serde_json::Value = serde_json::from_slice(&reply[4..]).unwrap();
+    assert_eq!(state["memory"], false);
+    assert_eq!(state["regular"], "indeterminate");
+    assert_eq!(state["primary"], "indeterminate");
+}
+
+#[test]
 fn native_resume_server_rejects_unissued_claims_before_attach() {
     use yinz_types::{
         input::cli_assets::CliAssets,

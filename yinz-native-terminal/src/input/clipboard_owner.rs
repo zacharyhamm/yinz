@@ -1,12 +1,13 @@
 //! Linux desktop selection ownership survives the graphical process's exec via a private lease.
 mod selection;
 
-use crate::resume::{ClipboardState, ClipboardText};
+use super::clipboard_helper::{command, read_exact, receive, remaining, send, write_all, TIMEOUT};
+use crate::resume::ClipboardText;
 use nix::sys::socket::{recvmsg, sendmsg, ControlMessage, ControlMessageOwned, MsgFlags};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, IoSlice, IoSliceMut, Read, Write},
+    io::{self, IoSlice, IoSliceMut},
     os::{
         fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
@@ -15,17 +16,14 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 use yinz_client::update::resume::{MAX_RESUME_BYTES, OWNER_SOCKET};
 use yinz_runtime::errors::prelude::*;
 
-pub const ARG: &str = "--native-clipboard-owner";
 // Earlier helpers acknowledged an unversioned Adopt with incompatible command framing.
 pub const REVISION: u32 = 2;
-const MESSAGE_LIMIT: usize = MAX_RESUME_BYTES * 6 + 1024;
-const TIMEOUT: Duration = Duration::from_secs(3);
 const LISTENER_POLL: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,18 +77,12 @@ pub(crate) struct Owner {
     stream: UnixStream,
 }
 
-fn helper(mode: &str) -> Command {
-    let mut command = Command::new("/proc/self/exe");
-    command.arg(ARG).arg(mode).stderr(Stdio::null());
-    command
-}
-
 impl Owner {
     pub fn start() -> Result<Self> {
         let (stream, peer) =
             UnixStream::pair().context("create private clipboard control channel")?;
         let fd: OwnedFd = peer.into();
-        let mut child = helper("serve")
+        let mut child = command("serve")?
             .stdin(Stdio::from(fd))
             .stdout(Stdio::null())
             .spawn()
@@ -246,44 +238,6 @@ impl Drop for Owner {
     }
 }
 
-fn remaining(deadline: Instant) -> io::Result<Duration> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "clipboard message deadline elapsed",
-        ))
-    } else {
-        Ok(remaining)
-    }
-}
-
-fn send(stream: &mut UnixStream, message: &impl Serialize, deadline: Instant) -> Result<()> {
-    let payload = serde_json::to_vec(message).map_err(|_| anyhow!("encode clipboard message"))?;
-    anyhow::ensure!(
-        payload.len() <= MESSAGE_LIMIT,
-        "clipboard message exceeded its limit"
-    );
-    let header = (payload.len() as u32).to_be_bytes();
-    write_all(stream, &header, deadline)?;
-    write_all(stream, &payload, deadline)
-}
-
-fn write_all(stream: &mut UnixStream, mut data: &[u8], deadline: Instant) -> Result<()> {
-    while !data.is_empty() {
-        stream
-            .set_write_timeout(Some(remaining(deadline)?))
-            .context("bound clipboard command write")?;
-        match stream.write(data) {
-            Ok(0) => bail!("clipboard channel closed during write"),
-            Ok(written) => data = &data[written..],
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-            Err(error) => return Err(error).context("write clipboard command"),
-        }
-    }
-    Ok(())
-}
-
 fn receive_text(stream: &mut UnixStream, deadline: Instant) -> Result<String> {
     let mut length = [0; 8];
     read_exact(stream, &mut length, deadline)?;
@@ -298,34 +252,6 @@ fn receive_text(stream: &mut UnixStream, deadline: Instant) -> Result<String> {
         remaining -= count as u64;
     }
     String::from_utf8(text).map_err(|_| anyhow!("invalid clipboard command text"))
-}
-
-fn read_exact(stream: &mut UnixStream, mut output: &mut [u8], deadline: Instant) -> Result<()> {
-    while !output.is_empty() {
-        stream
-            .set_read_timeout(Some(remaining(deadline)?))
-            .context("bound clipboard command read")?;
-        match stream.read(output) {
-            Ok(0) => bail!("clipboard control channel closed"),
-            Ok(read) => output = &mut output[read..],
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-            Err(error) => return Err(error).context("read clipboard command"),
-        }
-    }
-    Ok(())
-}
-
-fn receive<T: DeserializeOwned>(stream: &mut UnixStream, deadline: Instant) -> Result<T> {
-    let mut length = [0u8; 4];
-    read_exact(stream, &mut length, deadline)?;
-    let length = u32::from_be_bytes(length) as usize;
-    anyhow::ensure!(
-        length <= MESSAGE_LIMIT,
-        "clipboard message exceeded its limit"
-    );
-    let mut payload = vec![0; length];
-    read_exact(stream, &mut payload, deadline)?;
-    serde_json::from_slice(&payload).map_err(|_| anyhow!("invalid private clipboard message"))
 }
 
 struct Armed {
@@ -419,7 +345,7 @@ fn recover(armed: &Armed) -> Result<Option<UnixStream>> {
     }
 }
 
-fn serve(mut stream: UnixStream) -> Result<()> {
+pub(super) fn serve(mut stream: UnixStream) -> Result<()> {
     use arboard::{LinuxClipboardKind, SetExtLinux};
     let mut clipboard =
         arboard::Clipboard::new().map_err(|_| anyhow!("open the desktop clipboard owner"))?;
@@ -486,72 +412,14 @@ fn serve_commands(mut stream: UnixStream, mut set: impl FnMut(bool, String) -> b
     }
 }
 
-/// Read external selections in a disposable process. Arboard desktop reads can block or
-/// accumulate incremental transfers, so keep them away from the process serving owned text.
-pub(crate) fn capture() -> Result<ClipboardState> {
-    let (mut stream, peer) =
-        UnixStream::pair().context("create isolated clipboard reader channel")?;
-    let fd: OwnedFd = peer.into();
-    let mut child = helper("read")
-        .stdin(Stdio::from(fd))
-        .stdout(Stdio::null())
-        .spawn()
-        .context("start isolated clipboard reader")?;
-    let deadline = Instant::now() + TIMEOUT;
-    let result = (|| {
-        let state: ClipboardState = receive(&mut stream, deadline)
-            .context("capture desktop clipboard within its deadline")?;
-        loop {
-            if let Some(status) = child.try_wait().context("reap isolated clipboard reader")? {
-                anyhow::ensure!(
-                    status.success(),
-                    "the isolated clipboard reader exceeded its resource limit"
-                );
-                anyhow::ensure!(
-                    !matches!(state.regular, ClipboardText::TooLarge)
-                        && !matches!(state.primary, ClipboardText::TooLarge),
-                    "client resume state exceeded its 4 MiB limit while capturing desktop text"
-                );
-                return Ok(state);
-            }
-            std::thread::sleep(remaining(deadline)?.min(Duration::from_millis(10)));
-        }
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    result
-}
-
-fn read_desktop(mut stream: UnixStream) -> Result<()> {
+pub(super) fn read_desktop() -> Result<(ClipboardText, ClipboardText)> {
     use nix::sys::resource::{setrlimit, Resource};
     const MEMORY_LIMIT: u64 = 256 * 1024 * 1024;
     setrlimit(Resource::RLIMIT_AS, MEMORY_LIMIT, MEMORY_LIMIT)
         .context("bound isolated clipboard reader memory")?;
-    let (regular, primary) =
-        selection::capture(Instant::now() + TIMEOUT - Duration::from_millis(250));
-    let result = ClipboardState {
-        memory: false,
-        regular,
-        primary,
-        lease: None,
-    };
-    send(&mut stream, &result, Instant::now() + TIMEOUT)
-}
-
-pub fn run(mode: &str) -> Result<()> {
-    // The source passes one end of a socket pair as stdin. Duplicate it with CLOEXEC.
-    let fd = std::io::stdin()
-        .as_fd()
-        .try_clone_to_owned()
-        .context("open private clipboard control descriptor")?;
-    let stream = UnixStream::from(fd);
-    match mode {
-        "serve" => serve(stream),
-        "read" => read_desktop(stream),
-        _ => bail!("invalid clipboard helper invocation"),
-    }
+    Ok(selection::capture(
+        Instant::now() + TIMEOUT - Duration::from_millis(250),
+    ))
 }
 
 #[cfg(test)]

@@ -102,9 +102,9 @@ impl Clipboard {
                 #[cfg(target_os = "linux")]
                 lease: None,
             }),
-            #[cfg(target_os = "linux")]
-            Backend::System(_) => super::clipboard_owner::capture(),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Backend::System(_) => super::clipboard_helper::capture(),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             Backend::System(clipboard) => Ok(ClipboardState {
                 memory: false,
                 regular: clipboard

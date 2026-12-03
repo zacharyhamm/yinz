@@ -8,6 +8,8 @@ mod diagnostics {
 pub mod emulation;
 pub mod input {
     pub mod clipboard;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) mod clipboard_helper;
     #[cfg(target_os = "linux")]
     pub(crate) mod clipboard_owner;
     pub mod composition;
@@ -141,15 +143,15 @@ pub fn resume_client(
     Ok(0)
 }
 
-#[cfg(target_os = "linux")]
-pub const CLIPBOARD_OWNER_ARG: &str = input::clipboard_owner::ARG;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub const CLIPBOARD_OWNER_ARG: &str = input::clipboard_helper::ARG;
 
 #[cfg(target_os = "linux")]
 pub const CLIPBOARD_OWNER_REVISION: u32 = input::clipboard_owner::REVISION;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn clipboard_owner_main(mode: &str) -> anyhow::Result<()> {
-    input::clipboard_owner::run(mode)
+    input::clipboard_helper::run(mode)
 }
 
 pub mod host_reply;

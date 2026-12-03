@@ -71,7 +71,10 @@ fn main() {
         }
         return;
     }
-    #[cfg(all(feature = "native-terminal", target_os = "linux"))]
+    #[cfg(all(
+        feature = "native-terminal",
+        any(target_os = "linux", target_os = "macos")
+    ))]
     if std::env::args().nth(1).as_deref() == Some(yinz_native_terminal::CLIPBOARD_OWNER_ARG) {
         let result = std::env::args()
             .nth(2)
