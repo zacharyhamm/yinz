@@ -127,3 +127,34 @@ fn native_capture_wayland_selects_a_decodable_alternative() {
         Some("text/plain;charset=utf-8")
     );
 }
+
+#[test]
+fn native_capture_wayland_reads_text_after_offer_replacement() {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut offers = [
+        vec!["UTF8_STRING".into(), "text/plain".into()],
+        vec!["STRING".into(), "text/plain".into()],
+    ]
+    .into_iter();
+    let mut requests = Vec::new();
+    let text = read_wayland_offer(
+        deadline,
+        || Ok(offers.next().expect("unexpected offer lookup")),
+        |requested| {
+            requests.push(requested.to_owned());
+            // The owner changed after discovery. Both owners offer the same plain text.
+            let mime = wl_clipboard_rs::paste::select_mime_type(
+                vec!["STRING".into(), "text/plain".into()],
+                MimeType::Specific(requested),
+            )
+            .ok_or(WaylandError::NoMimeType)?;
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all("café".as_bytes()).unwrap();
+            drop(writer);
+            Ok(wayland_text(reader, &mime, deadline))
+        },
+    )
+    .unwrap();
+    assert_eq!(requests, ["UTF8_STRING", "text/plain"]);
+    assert!(matches!(text, ClipboardText::Text(value) if value == "café"));
+}

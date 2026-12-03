@@ -1,6 +1,6 @@
 use crate::emulation::{screen_buffer::ScreenBuffer, terminal::TerminalState};
 use serde::{Deserialize, Serialize};
-use yinz_types::structured_render::{PaneAssociation, PaneRect};
+use yinz_types::structured_render::{PaneAssociation, PaneRect, PANE_WANTS_MOUSE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
@@ -668,7 +668,14 @@ fn verified_source(state: &TerminalState, source: PaneAssociation, rect: PaneRec
         .filter(|entry| entry.terminal == source.terminal || entry.supervisor == source.supervisor);
     matching.next() == Some(&source)
         && matching.next().is_none()
-        && state.geometry().panes.get(pane) == Some(&rect)
+        && state.geometry().panes.get(pane).is_some_and(|current| {
+            // Mouse reporting can change during a local drag without moving its source.
+            let geometry = |pane: PaneRect| PaneRect {
+                flags: pane.flags & !PANE_WANTS_MOUSE,
+                ..pane
+            };
+            geometry(*current) == geometry(rect)
+        })
         && unoccluded_pane(state, pane)
 }
 

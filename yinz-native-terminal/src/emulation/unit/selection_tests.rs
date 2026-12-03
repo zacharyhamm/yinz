@@ -1236,7 +1236,8 @@ fn native_resume_selection_requires_the_finalized_supervisor_and_unique_content(
         internal_ids::TerminalId,
         render_negotiation::{Agreement, PANE_ASSOCIATIONS},
         structured_render::{
-            FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, WireCell, PANE_SELECTABLE,
+            FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, WireCell, PANE_POPUP,
+            PANE_SELECTABLE, PANE_WANTS_MOUSE,
         },
     };
     let source = TerminalId::new(7);
@@ -1306,6 +1307,38 @@ fn native_resume_selection_requires_the_finalized_supervisor_and_unique_content(
         )
         .unwrap();
     assert!(selection.source_selection(&state).is_none());
+
+    // Mouse reporting is an input preference. A drag still belongs to the same
+    // visible pane unless the frame also changes its bounds or covers it.
+    for (cols, covered) in [(20, false), (19, false), (20, true)] {
+        let original = bind(source, supervisor);
+        let mut state = terminal(original);
+        let mut selection = selected(&state, Selection::at(0, 1).extended_to(0, 4));
+        let mut update = FrameBuilder::new(20, 2, 2);
+        let mut panes = vec![PaneRect {
+            cols,
+            rows: 2,
+            flags: PANE_WANTS_MOUSE | PANE_SELECTABLE,
+            ..Default::default()
+        }];
+        if covered {
+            panes.push(PaneRect {
+                cols: 5,
+                rows: 1,
+                flags: PANE_POPUP,
+                ..Default::default()
+            });
+        }
+        update.push_geometry(&GeometryRecord { panes });
+        update.push_pane_associations(&[original]);
+        selection.apply_frame(&mut state, &update.finish()).unwrap();
+        selection.finalize_selection(&state);
+        assert_eq!(
+            selection.source_selection(&state).map(|saved| saved.source),
+            (cols == 20 && !covered).then_some(original)
+        );
+        assert_eq!(selection.text(state.screen()).as_deref(), Some("ello"));
+    }
 
     // Rejecting a frame preserves an in-flight drag. Actually replacing its pane
     // breaks provenance even if the original supervisor returns before release.

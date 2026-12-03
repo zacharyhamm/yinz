@@ -138,16 +138,14 @@ fn wayland(seat: &WaylandSeat, selection: ClipboardType, deadline: Instant) -> C
     // Request the pinned name on the offer connection and verify that its registry
     // global still identifies the sole seat, even if a hotplug reused the name.
     let pinned = Seat::Specific(&seat.name);
-    let transfer = get_mime_types_ordered(selection, pinned).and_then(|offers| {
-        let Some(mime) = wayland_text_offer(&offers) else {
-            return Err(WaylandError::NoMimeType);
-        };
-        if Instant::now() >= deadline {
-            return Ok(ClipboardText::Indeterminate);
-        }
-        get_contents(selection, pinned, MimeType::Specific(mime))
-            .map(|(pipe, mime)| wayland_text(pipe, &mime, deadline))
-    });
+    let transfer = read_wayland_offer(
+        deadline,
+        || get_mime_types_ordered(selection, pinned),
+        |mime| {
+            get_contents(selection, pinned, MimeType::Specific(mime))
+                .map(|(pipe, mime)| wayland_text(pipe, &mime, deadline))
+        },
+    );
     let result = match transfer {
         Ok(text) => text,
         Err(WaylandError::ClipboardEmpty) => ClipboardText::Absent,
@@ -159,6 +157,27 @@ fn wayland(seat: &WaylandSeat, selection: ClipboardType, deadline: Instant) -> C
     } else {
         ClipboardText::Indeterminate
     }
+}
+
+fn read_wayland_offer(
+    deadline: Instant,
+    mut list: impl FnMut() -> Result<Vec<String>, WaylandError>,
+    mut receive: impl FnMut(&str) -> Result<ClipboardText, WaylandError>,
+) -> Result<ClipboardText, WaylandError> {
+    while Instant::now() < deadline {
+        let offers = list()?;
+        let mime = wayland_text_offer(&offers).ok_or(WaylandError::NoMimeType)?;
+        if Instant::now() >= deadline {
+            break;
+        }
+        // wl-clipboard obtains a fresh offer for the transfer. If the type we
+        // just saw has disappeared, choose again from the replacement offer.
+        match receive(mime) {
+            Err(WaylandError::NoMimeType) => continue,
+            result => return result,
+        }
+    }
+    Ok(ClipboardText::Indeterminate)
 }
 
 fn wayland_text_offer(offers: &[String]) -> Option<&str> {
