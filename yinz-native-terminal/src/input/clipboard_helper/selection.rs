@@ -1,6 +1,6 @@
 //! Bounded clipboard reads for the isolated capture process. The ownership helper never
 //! waits on a different application's selection transfer.
-use super::{remaining, wait_readable, MAX_RESUME_BYTES};
+use super::{remaining, Source, MAX_RESUME_BYTES};
 use crate::resume::ClipboardText;
 use std::{
     io::Read,
@@ -21,30 +21,108 @@ use x11rb::{
 };
 use yinz_runtime::errors::prelude::*;
 
-pub(super) fn capture(deadline: Instant) -> (ClipboardText, ClipboardText) {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && wl_clipboard_rs::utils::is_primary_selection_supported().is_ok()
-    {
-        return (
-            wayland(ClipboardType::Regular, deadline),
-            wayland(ClipboardType::Primary, deadline),
-        );
-    }
-    match X11::connect() {
-        Ok(reader) => (
-            reader
-                .read(reader.regular, deadline)
-                .unwrap_or(ClipboardText::Indeterminate),
-            reader
-                .read(AtomEnum::PRIMARY.into(), deadline)
-                .unwrap_or(ClipboardText::Indeterminate),
-        ),
-        Err(_) => (ClipboardText::Indeterminate, ClipboardText::Indeterminate),
+fn wait_readable(stream: &impl AsFd, duration: Duration) -> Result<bool> {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    let mut descriptors = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
+    let timeout = PollTimeout::try_from(duration).context("encode clipboard channel wait")?;
+    match poll(&mut descriptors, timeout) {
+        Ok(count) => Ok(count > 0),
+        Err(nix::errno::Errno::EINTR) => Ok(false),
+        Err(error) => Err(error).context("wait on private clipboard channel"),
     }
 }
 
+pub(super) fn capture(source: Source, primary: bool, deadline: Instant) -> ClipboardText {
+    match source {
+        Source::X11(_) => X11::connect()
+            .and_then(|reader| {
+                reader.read(
+                    if primary {
+                        AtomEnum::PRIMARY.into()
+                    } else {
+                        reader.regular
+                    },
+                    deadline,
+                )
+            })
+            .unwrap_or(ClipboardText::Indeterminate),
+        Source::Wayland(_) => wayland(
+            if primary {
+                ClipboardType::Primary
+            } else {
+                ClipboardType::Regular
+            },
+            deadline,
+        ),
+        Source::Unknown => ClipboardText::Indeterminate,
+    }
+}
+
+// arboard reads an unspecified seat. Only a sole named seat can identify the
+// same offer unambiguously. Request that exact seat on the transfer connection.
+fn only_wayland_seat() -> Option<String> {
+    use wayland_client::{
+        globals::{registry_queue_init, GlobalListContents},
+        protocol::{wl_registry, wl_seat},
+        Connection, Dispatch, QueueHandle,
+    };
+    #[derive(Default)]
+    struct Probe(Option<String>);
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_seat::WlSeat, ()> for Probe {
+        fn event(
+            state: &mut Self,
+            _: &wl_seat::WlSeat,
+            event: wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_seat::Event::Name { name } = event {
+                state.0 = Some(name);
+            }
+        }
+    }
+    let connection = Connection::connect_to_env().ok()?;
+    let (globals, mut queue) = registry_queue_init::<Probe>(&connection).ok()?;
+    let global = globals.contents().with_list(|list| {
+        unique_seat(
+            list.iter()
+                .filter(|entry| entry.interface == "wl_seat")
+                .map(|entry| (entry.name, entry.version)),
+        )
+    })?;
+    if global.1 < 2 {
+        return None;
+    }
+    let _seat = globals
+        .registry()
+        .bind::<wl_seat::WlSeat, _, _>(global.0, 2, &queue.handle(), ());
+    let mut probe = Probe::default();
+    queue.roundtrip(&mut probe).ok()?;
+    probe.0
+}
+
+fn unique_seat<T>(mut seats: impl Iterator<Item = T>) -> Option<T> {
+    let first = seats.next()?;
+    seats.next().is_none().then_some(first)
+}
+
 fn wayland(selection: ClipboardType, deadline: Instant) -> ClipboardText {
-    match get_contents(selection, Seat::Unspecified, MimeType::Text) {
+    let Some(seat) = only_wayland_seat() else {
+        return ClipboardText::Indeterminate;
+    };
+    match get_contents(selection, Seat::Specific(&seat), MimeType::Text) {
         Ok((pipe, _)) => {
             read_pipe(pipe, deadline, MAX_RESUME_BYTES).unwrap_or(ClipboardText::Indeterminate)
         },
@@ -195,7 +273,7 @@ impl X11 {
             .flush()
             .context("flush X11 clipboard request")?;
         let mut incremental = false;
-        let mut bytes = Vec::new();
+        let mut transfer = PropertyText::default();
         loop {
             let remaining = remaining(deadline)?;
             match self
@@ -220,11 +298,18 @@ impl X11 {
                     incremental = reply.type_ == self.incr;
                     if incremental {
                         let announced = reply.value32().and_then(|mut values| values.next());
+                        anyhow::ensure!(
+                            reply.format == 32
+                                && reply.value.len() == 4
+                                && reply.bytes_after == 0
+                                && announced.is_some(),
+                            "malformed X11 INCR header"
+                        );
                         if announced.is_some_and(|size| size as usize > MAX_RESUME_BYTES) {
                             return Ok(Some(ClipboardText::TooLarge));
                         }
                     } else {
-                        return Ok(Some(text_reply(reply, target, MAX_RESUME_BYTES)));
+                        return Ok(transfer.accept(reply, &self.targets[..3], true));
                     }
                 },
                 Some(Event::PropertyNotify(event))
@@ -233,16 +318,12 @@ impl X11 {
                         && event.atom == self.property
                         && event.state == Property::NEW_VALUE =>
                 {
-                    let available = MAX_RESUME_BYTES - bytes.len();
+                    let available = MAX_RESUME_BYTES - transfer.bytes.len();
                     let reply = self.property(available)?;
-                    if reply.bytes_after > 0 || reply.value.len() > available {
-                        return Ok(Some(ClipboardText::TooLarge));
+                    let finished = reply.value.is_empty();
+                    if let Some(text) = transfer.accept(reply, &self.targets[..3], finished) {
+                        return Ok(Some(text));
                     }
-                    anyhow::ensure!(reply.format == 8, "unexpected X11 clipboard chunk type");
-                    if reply.value.is_empty() {
-                        return Ok(Some(decode_x11(bytes, target)));
-                    }
-                    bytes.extend_from_slice(&reply.value);
                 },
                 Some(_) => {},
                 None => std::thread::sleep(remaining.min(Duration::from_millis(1))),
@@ -262,13 +343,32 @@ impl X11 {
     }
 }
 
-fn text_reply(reply: xproto::GetPropertyReply, target: Atom, maximum: usize) -> ClipboardText {
-    if reply.bytes_after > 0 || reply.value.len() > maximum {
-        ClipboardText::TooLarge
-    } else if reply.format != 8 {
-        ClipboardText::Indeterminate
-    } else {
-        decode_x11(reply.value, target)
+#[derive(Default)]
+struct PropertyText {
+    bytes: Vec<u8>,
+    encoding: Option<Atom>,
+}
+
+impl PropertyText {
+    fn accept(
+        &mut self,
+        reply: xproto::GetPropertyReply,
+        utf8: &[Atom],
+        finished: bool,
+    ) -> Option<ClipboardText> {
+        let encoding = reply.type_;
+        if reply.format != 8
+            || !(encoding == u32::from(AtomEnum::STRING) || utf8.contains(&encoding))
+            || self.encoding.is_some_and(|old| old != encoding)
+        {
+            return Some(ClipboardText::Indeterminate);
+        }
+        if reply.bytes_after > 0 || reply.value.len() > MAX_RESUME_BYTES - self.bytes.len() {
+            return Some(ClipboardText::TooLarge);
+        }
+        self.encoding = Some(encoding);
+        self.bytes.extend(reply.value);
+        finished.then(|| decode_x11(std::mem::take(&mut self.bytes), encoding))
     }
 }
 

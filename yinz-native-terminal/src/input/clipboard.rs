@@ -9,12 +9,28 @@ pub type ClipboardHandle = Arc<Mutex<Clipboard>>;
 
 pub struct Clipboard {
     backend: Backend,
-    #[cfg(target_os = "macos")]
-    reader_image: Option<std::fs::File>,
     #[cfg(target_os = "linux")]
-    keep_owner: bool,
+    source: super::clipboard_helper::Source,
+}
+
+pub(crate) enum ClipboardRead {
+    Complete(crate::resume::ClipboardState),
     #[cfg(target_os = "linux")]
-    owner: Option<super::clipboard_owner::Owner>,
+    Regular(crate::resume::ClipboardText),
+    #[cfg(target_os = "linux")]
+    Primary(crate::resume::ClipboardText),
+}
+
+impl ClipboardRead {
+    pub(crate) fn apply(self, state: &mut crate::resume::ClipboardState) {
+        match self {
+            Self::Complete(value) => *state = value,
+            #[cfg(target_os = "linux")]
+            Self::Regular(text) => state.regular = text,
+            #[cfg(target_os = "linux")]
+            Self::Primary(text) => state.primary = text,
+        }
+    }
 }
 
 enum Backend {
@@ -23,41 +39,12 @@ enum Backend {
 }
 
 impl Clipboard {
-    pub(crate) fn restore(saved: &crate::resume::ClipboardState) -> Self {
-        use crate::resume::ClipboardText;
-        let text = |selection: &ClipboardText| match selection {
-            ClipboardText::Text(text) => text.clone(),
-            _ => String::new(),
-        };
-        if saved.memory {
-            Self {
-                backend: Backend::Memory {
-                    clipboard: text(&saved.regular),
-                    primary: text(&saved.primary),
-                },
-                #[cfg(target_os = "macos")]
-                reader_image: None,
-                #[cfg(target_os = "linux")]
-                keep_owner: false,
-                #[cfg(target_os = "linux")]
-                owner: None,
-            }
-        } else {
-            // A snapshot never establishes that the current system owner is the same one.
-            Self::open()
-        }
-    }
-
     pub fn open() -> Self {
         match arboard::Clipboard::new() {
             Ok(clipboard) => Self {
                 backend: Backend::System(Box::new(clipboard)),
-                #[cfg(target_os = "macos")]
-                reader_image: None,
                 #[cfg(target_os = "linux")]
-                keep_owner: false,
-                #[cfg(target_os = "linux")]
-                owner: None,
+                source: super::clipboard_helper::Source::at_open(),
             },
             Err(e) => {
                 report!(
@@ -71,137 +58,55 @@ impl Clipboard {
 
     pub fn in_memory() -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            source: super::clipboard_helper::Source::Unknown,
             backend: Backend::Memory {
                 clipboard: String::new(),
                 primary: String::new(),
             },
-            #[cfg(target_os = "macos")]
-            reader_image: None,
-            #[cfg(target_os = "linux")]
-            keep_owner: false,
-            #[cfg(target_os = "linux")]
-            owner: None,
         }
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn enable_owner(&mut self) {
-        self.keep_owner = true;
-    }
-
-    #[cfg(target_os = "linux")]
-    fn write_owned(&mut self, primary: bool, text: &str) -> anyhow::Result<()> {
-        if self.owner.is_none() {
-            self.owner = Some(super::clipboard_owner::Owner::start()?);
-        }
-        if let Some(owner) = &mut self.owner {
-            owner.set(primary, text)?;
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn pin_reader(&mut self) -> anyhow::Result<()> {
-        if matches!(self.backend, Backend::System(_)) && self.reader_image.is_none() {
-            self.reader_image = Some(super::clipboard_helper::open_reader_image()?);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn capture(
-        &mut self,
-        #[cfg(target_os = "macos")] directory: &std::path::Path,
-    ) -> anyhow::Result<crate::resume::ClipboardState> {
+    /// Freeze the memory values or the identity of the system provider while holding
+    /// the clipboard lock. Only the returned operation performs desktop I/O.
+    pub(crate) fn snapshot(
+        &self,
+    ) -> anyhow::Result<impl FnOnce(std::time::Instant, &mut dyn FnMut(ClipboardRead)) + Send + use<>>
+    {
         use crate::resume::{ClipboardState, ClipboardText};
-        #[cfg(target_os = "macos")]
-        self.pin_reader()?;
-        match &mut self.backend {
-            Backend::Memory { clipboard, primary } => Ok(ClipboardState {
-                memory: true,
-                regular: ClipboardText::Text(clipboard.clone()),
-                primary: ClipboardText::Text(primary.clone()),
-                #[cfg(target_os = "linux")]
-                lease: None,
-            }),
-            #[cfg(target_os = "linux")]
-            Backend::System(_) => {
-                super::clipboard_helper::capture(std::path::Path::new("/proc/self/exe"))
+        let memory = match &self.backend {
+            Backend::Memory { clipboard, primary } => {
+                anyhow::ensure!(
+                    clipboard.len().saturating_add(primary.len())
+                        <= yinz_client::update::resume::MAX_RESUME_BYTES,
+                    "clipboard text exceeds the native record limit"
+                );
+                Some(ClipboardState {
+                    memory: true,
+                    regular: ClipboardText::Text(clipboard.clone()),
+                    primary: ClipboardText::Text(primary.clone()),
+                })
             },
-            #[cfg(target_os = "macos")]
-            Backend::System(_) => {
-                use yinz_runtime::errors::prelude::*;
-                let source = self
-                    .reader_image
-                    .as_mut()
-                    .context("no pinned clipboard reader")?;
-                super::clipboard_helper::capture_from_image(source, directory)
-            },
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            Backend::System(clipboard) => Ok(ClipboardState {
-                memory: false,
-                regular: clipboard
-                    .get_text()
-                    .map_or(ClipboardText::Indeterminate, ClipboardText::Text),
-                primary: ClipboardText::Unsupported,
-            }),
-        }
-    }
-
-    pub(crate) fn owner_revision(&self) -> Option<u32> {
-        #[cfg(target_os = "linux")]
-        {
-            self.owner
-                .as_ref()
-                .map(|_| super::clipboard_owner::REVISION)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn arm_owner(
-        &mut self,
-        record: &std::path::Path,
-        operation: uuid::Uuid,
-    ) -> anyhow::Result<Option<super::clipboard_owner::Lease>> {
-        let Some(owner) = &mut self.owner else {
-            return Ok(None);
+            Backend::System(_) => None,
         };
-        let lease = super::clipboard_owner::Lease::new(record, operation)?;
-        owner.arm(record.to_owned(), lease.clone())?;
-        Ok(Some(lease))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn disarm_owner(&mut self) {
-        if let Some(owner) = &mut self.owner
-            && owner.disarm().is_err()
-        {
-            report!("could not disarm the native clipboard lease");
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn adopt_owner(
-        &mut self,
-        record: &std::path::Path,
-        lease: super::clipboard_owner::Lease,
-    ) -> anyhow::Result<()> {
-        self.owner = Some(super::clipboard_owner::Owner::adopt(record, lease)?);
-        self.enable_owner();
-        Ok(())
-    }
-
-    pub fn set(&mut self, text: &str) {
         #[cfg(target_os = "linux")]
-        if self.keep_owner && matches!(self.backend, Backend::System(_)) {
-            if let Err(error) = self.write_owned(false, text) {
-                report!("failed to write the clipboard: {error:#}");
+        let source = self.source.clone();
+        Ok(move |deadline, publish: &mut dyn FnMut(ClipboardRead)| {
+            if let Some(memory) = memory {
+                publish(ClipboardRead::Complete(memory));
+                return;
             }
-            return;
-        }
+            #[cfg(target_os = "linux")]
+            super::clipboard_helper::snapshot(&source, deadline, publish);
+            #[cfg(target_os = "macos")]
+            publish(ClipboardRead::Complete(super::clipboard_helper::snapshot(
+                deadline,
+            )));
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            publish(ClipboardRead::Complete(ClipboardState::unavailable()));
+        })
+    }
+    pub fn set(&mut self, text: &str) {
         match &mut self.backend {
             Backend::System(clipboard) => {
                 if let Err(e) = clipboard.set_text(text) {
@@ -230,13 +135,6 @@ impl Clipboard {
     }
 
     pub fn set_primary(&mut self, text: &str) {
-        #[cfg(target_os = "linux")]
-        if self.keep_owner && matches!(self.backend, Backend::System(_)) {
-            if let Err(error) = self.write_owned(true, text) {
-                report!("failed to write the primary selection: {error:#}");
-            }
-            return;
-        }
         match &mut self.backend {
             Backend::System(clipboard) => set_primary_text(clipboard, text),
             Backend::Memory { primary, .. } => {

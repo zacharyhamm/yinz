@@ -1,6 +1,10 @@
-//! Private transport for the clipboard owner and the disposable snapshot reader.
+//! Isolated read-only desktop clipboard acquisition.
 
-use crate::resume::{ClipboardState, ClipboardText};
+#[cfg(target_os = "linux")]
+use super::clipboard::ClipboardRead;
+#[cfg(any(test, target_os = "macos"))]
+use crate::resume::ClipboardState;
+use crate::resume::ClipboardText;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     io::{self, Read, Write},
@@ -16,8 +20,10 @@ use yinz_runtime::errors::prelude::*;
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "linux")]
+mod selection;
 
-pub const ARG: &str = "--native-clipboard-owner";
+pub const ARG: &str = "--native-clipboard-reader";
 pub(super) const TIMEOUT: Duration = Duration::from_secs(3);
 // A record may have up to six JSON bytes per input byte before the record writer
 // accounts for escaping and the other required state.
@@ -55,19 +61,26 @@ fn running_image_path() -> Result<std::path::PathBuf> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn open_reader_image() -> Result<std::fs::File> {
-    use std::os::unix::fs::MetadataExt;
     // Publication can exchange the path between proc_pidpath and open.
     for _ in 0..2 {
         let file =
             std::fs::File::open(running_image_path()?).context("open source clipboard reader")?;
-        let opened = file.metadata().context("inspect source clipboard reader")?;
-        let live =
-            std::fs::metadata(running_image_path()?).context("inspect running image after open")?;
-        if (opened.dev(), opened.ino()) == (live.dev(), live.ino()) {
+        if matches_running_image(&file)? {
             return Ok(file);
         }
     }
     bail!("native clipboard reader changed while opening the running image")
+}
+
+#[cfg(target_os = "macos")]
+fn matches_running_image(file: &std::fs::File) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let opened = file.metadata().context("inspect source clipboard reader")?;
+    unsafe extern "C" {
+        fn yinz_running_image_matches(dev: u64, ino: u64) -> bool;
+    }
+    // SAFETY: the helper compares integer identifiers without retaining any pointers.
+    Ok(unsafe { yinz_running_image_matches(opened.dev(), opened.ino()) })
 }
 
 // Run a private link to the source image. Publication and rollback exchange names,
@@ -96,73 +109,128 @@ fn link_reader_image(source: &std::fs::File, reader: &std::path::Path) -> Result
     Ok(false)
 }
 
-#[cfg(any(target_os = "macos", test))]
-pub(super) fn capture_from_image(
-    source: &mut std::fs::File,
-    directory: &std::path::Path,
-) -> Result<ClipboardState> {
-    use std::{fs, io::Seek, os::unix::fs::PermissionsExt};
-    let directory = tempfile::Builder::new()
-        .prefix(".yinz-clipboard-reader-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(directory)
-        .context("create private source clipboard reader directory")?;
-    let reader = directory.path().join("yinz");
-    #[cfg(target_os = "macos")]
-    if link_reader_image(source, &reader)? {
-        return capture(&reader);
-    }
-    // An unlinked source or a filesystem without hard links still has the open image.
-    let mut file =
-        fs::File::create_new(&reader).context("create private source clipboard reader")?;
-    source.rewind().context("rewind source clipboard reader")?;
-    io::copy(source, &mut file).context("copy source clipboard reader")?;
-    file.set_permissions(fs::Permissions::from_mode(0o500))
-        .context("enable private source clipboard reader")?;
-    drop(file);
-    capture(&reader)
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    X11(std::ffi::OsString),
+    Wayland(std::path::PathBuf),
+    Unknown,
 }
 
-fn desktop_snapshot() -> Result<ClipboardState> {
-    #[cfg(target_os = "linux")]
-    let (regular, primary) = super::clipboard_owner::read_desktop()?;
-    #[cfg(target_os = "macos")]
-    let (regular, primary) = (macos::read_text(), ClipboardText::Unsupported);
-    Ok(ClipboardState {
+#[cfg(target_os = "linux")]
+impl Source {
+    pub(super) fn at_open() -> Self {
+        Self::from_displays(
+            std::env::var_os("DISPLAY"),
+            std::env::var_os("WAYLAND_DISPLAY"),
+            std::env::var_os("XDG_RUNTIME_DIR"),
+            std::env::var_os("WAYLAND_SOCKET"),
+        )
+    }
+    fn from_displays(
+        x11: Option<std::ffi::OsString>,
+        wayland: Option<std::ffi::OsString>,
+        runtime: Option<std::ffi::OsString>,
+        socket: Option<std::ffi::OsString>,
+    ) -> Self {
+        match (x11, wayland, socket) {
+            (Some(display), None, None) => Self::X11(display),
+            (None, Some(name), None) => {
+                let path = std::path::PathBuf::from(name);
+                if path.is_absolute() {
+                    Self::Wayland(path)
+                } else if let Some(root) = runtime {
+                    Self::Wayland(std::path::PathBuf::from(root).join(path))
+                } else {
+                    Self::Unknown
+                }
+            },
+            _ => Self::Unknown,
+        }
+    }
+
+    fn reader(&self, executable: &std::path::Path, primary: bool) -> Option<Command> {
+        let mut cmd = command(executable, if primary { "primary" } else { "regular" });
+        cmd.env_remove("WAYLAND_SOCKET");
+        match self {
+            Self::X11(display) => {
+                cmd.env("DISPLAY", display).env_remove("WAYLAND_DISPLAY");
+            },
+            Self::Wayland(path) => {
+                cmd.env("WAYLAND_DISPLAY", path).env_remove("DISPLAY");
+            },
+            Self::Unknown => return None,
+        }
+        Some(cmd)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn snapshot(source: &Source, deadline: Instant, publish: &mut dyn FnMut(ClipboardRead)) {
+    read_offers(
+        |primary| source.reader(std::path::Path::new("/proc/self/exe"), primary),
+        deadline,
+        publish,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_offers(
+    mut command: impl FnMut(bool) -> Option<Command>,
+    deadline: Instant,
+    publish: &mut dyn FnMut(ClipboardRead),
+) {
+    let half = Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
+    let mut read = |primary, until| {
+        command(primary)
+            .and_then(|cmd| read_offer(cmd, until).ok())
+            .unwrap_or(ClipboardText::Indeterminate)
+    };
+    publish(ClipboardRead::Regular(read(false, half)));
+    publish(ClipboardRead::Primary(read(true, deadline)));
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn snapshot(deadline: Instant) -> ClipboardState {
+    let regular = (|| -> Result<ClipboardText> {
+        let source = open_reader_image()?;
+        let directory = tempfile::Builder::new()
+            .prefix(".yinz-clipboard-reader-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .context("create private clipboard reader directory")?;
+        let reader = directory.path().join("yinz");
+        anyhow::ensure!(
+            link_reader_image(&source, &reader)?,
+            "cannot link the running clipboard reader"
+        );
+        read_offer(command(&reader, "regular"), deadline)
+    })()
+    .unwrap_or(ClipboardText::Indeterminate);
+    ClipboardState {
         memory: false,
         regular,
-        primary,
-        #[cfg(target_os = "linux")]
-        lease: None,
-    })
+        primary: ClipboardText::Unsupported,
+    }
 }
 
-/// A desktop provider can stall or hand over a large value. Keep acquisition in
-/// a disposable process and bound the wait for its private reply.
-pub(crate) fn capture(executable: &std::path::Path) -> Result<ClipboardState> {
-    let (mut stream, peer) =
-        UnixStream::pair().context("create isolated clipboard reader channel")?;
+fn read_offer(mut cmd: Command, deadline: Instant) -> Result<ClipboardText> {
+    remaining(deadline).context("prepare clipboard reader before deadline")?;
+    let (mut stream, peer) = UnixStream::pair().context("create clipboard reader channel")?;
     let fd: OwnedFd = peer.into();
-    let mut child = command(executable, "read")
+    let mut child = cmd
         .stdin(Stdio::from(fd))
         .stdout(Stdio::null())
         .spawn()
         .context("start isolated clipboard reader")?;
-    let deadline = Instant::now() + TIMEOUT;
     let result = (|| {
-        let state: ClipboardState = receive(&mut stream, deadline)
-            .context("capture desktop clipboard within its deadline")?;
+        let text = receive(&mut stream, deadline)?;
         loop {
             if let Some(status) = child.try_wait().context("reap isolated clipboard reader")? {
-                anyhow::ensure!(status.success(), "the isolated clipboard reader failed");
-                anyhow::ensure!(
-                    !matches!(state.regular, ClipboardText::TooLarge)
-                        && !matches!(state.primary, ClipboardText::TooLarge),
-                    "client resume state exceeded its 4 MiB limit while capturing desktop text"
-                );
-                return Ok(state);
+                anyhow::ensure!(status.success(), "isolated clipboard reader failed");
+                return Ok(text);
             }
-            std::thread::sleep(remaining(deadline)?.min(Duration::from_millis(10)));
+            std::thread::sleep(remaining(deadline)?.min(Duration::from_millis(5)));
         }
     })();
     if result.is_err() {
@@ -182,12 +250,25 @@ pub fn run(mode: &str) -> Result<()> {
     stream
         .peer_addr()
         .context("clipboard helper requires a connected private Unix socket")?;
-    match mode {
-        #[cfg(target_os = "linux")]
-        "serve" => super::clipboard_owner::serve(stream),
-        "read" => send(&mut stream, &desktop_snapshot()?, Instant::now() + TIMEOUT),
-        _ => bail!("invalid clipboard helper invocation"),
-    }
+    let deadline = Instant::now() + TIMEOUT;
+    #[cfg(target_os = "linux")]
+    let result = {
+        use nix::sys::resource::{setrlimit, Resource};
+        setrlimit(Resource::RLIMIT_AS, 256 << 20, 256 << 20)
+            .context("bound clipboard reader memory")?;
+        let primary = match mode {
+            "primary" => true,
+            "regular" => false,
+            _ => bail!("invalid clipboard reader selection"),
+        };
+        selection::capture(Source::at_open(), primary, deadline)
+    };
+    #[cfg(target_os = "macos")]
+    let result = match mode {
+        "regular" => macos::read_text(),
+        _ => bail!("invalid clipboard reader selection"),
+    };
+    send(&mut stream, &result, deadline)
 }
 
 pub(super) fn remaining(deadline: Instant) -> io::Result<Duration> {

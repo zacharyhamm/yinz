@@ -14,6 +14,9 @@ pub(super) fn read_text() -> ClipboardText {
         let Some(items) = pasteboard.pasteboardItems() else {
             return ClipboardText::Indeterminate;
         };
+        if items.is_empty() {
+            return ClipboardText::Absent;
+        }
         for item in items.iter() {
             // SAFETY: AppKit provides this constant pasteboard type for the lifetime of the process.
             if let Some(text) = item.stringForType(unsafe { NSPasteboardTypeString }) {

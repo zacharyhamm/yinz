@@ -677,7 +677,9 @@ impl App {
             "preparing its forward"
         } else {
             match pending.handshake {
-                session::Handshake::Opening => "waiting for the session to answer",
+                session::Handshake::Opening | session::Handshake::CaptureOpening => {
+                    "waiting for the session to answer"
+                },
                 session::Handshake::Offered(..) => "negotiating native rendering",
                 session::Handshake::Selected(..) => "waiting for the first repaint",
             }

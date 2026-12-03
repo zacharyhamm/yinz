@@ -677,17 +677,14 @@ fn attached_client_update_reexecs_published_inode_preserving_input_focus_and_ter
 
 #[test]
 #[cfg(feature = "native-terminal")]
-fn native_resume_entry_reports_the_record_decoder() {
-    #[cfg(target_os = "linux")]
-    let owner = Some(yinz_native_terminal::CLIPBOARD_OWNER_REVISION);
-    #[cfg(not(target_os = "linux"))]
-    let owner = None;
-    yinz_client::update::require_native_successor(
-        &Fixture::built_binary(),
-        owner,
-        Duration::from_secs(10),
-    )
-    .unwrap();
+fn native_capture_entry_refuses_graphical_reopen() {
+    let result = Command::new("python3")
+        .args(["-I", "src/unit/check_native_resume_cli.py"])
+        .arg(Fixture::built_binary())
+        .arg("src/unit/fixtures/client-resume-native-v2.json")
+        .status()
+        .unwrap();
+    assert!(result.success());
 }
 
 #[test]
@@ -701,7 +698,7 @@ fn native_clipboard_capture_helper_replies_on_the_private_socket() {
         .unwrap();
     let child: OwnedFd = child.into();
     let mut helper = Command::new(Fixture::built_binary())
-        .args([yinz_native_terminal::CLIPBOARD_OWNER_ARG, "read"])
+        .args([yinz_native_terminal::CLIPBOARD_READER_ARG, "regular"])
         .env_clear()
         .stdin(Stdio::from(child))
         .stdout(Stdio::null())
@@ -718,9 +715,7 @@ fn native_clipboard_capture_helper_replies_on_the_private_socket() {
     let size = u32::from_be_bytes(reply[..4].try_into().unwrap()) as usize;
     assert_eq!(size, reply.len() - 4);
     let state: serde_json::Value = serde_json::from_slice(&reply[4..]).unwrap();
-    assert_eq!(state["memory"], false);
-    assert_eq!(state["regular"], "indeterminate");
-    assert_eq!(state["primary"], "indeterminate");
+    assert_eq!(state, "indeterminate");
 }
 
 #[test]

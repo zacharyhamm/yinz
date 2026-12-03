@@ -1271,6 +1271,7 @@ fn native_update_advertisement_stays_disabled_for_all_graphical_openings() {
     else {
         panic!("expected forwarded AttachClient");
     };
+    assert!(forwarded.native_update.is_none() && forwarded.native_resume.is_none());
     assert!(!forwarded.supports_in_place_update && !forwarded.supports_source_update);
     for new in [false, true] {
         let opening = yinz_client::native_first_message(
@@ -1291,6 +1292,7 @@ fn native_update_advertisement_stays_disabled_for_all_graphical_openings() {
             ClientToServerMsg::AttachClient { cli_assets, .. } if !new => cli_assets,
             _ => panic!("unexpected native opening"),
         };
+        assert!(assets.native_update.is_none() && assets.native_resume.is_none());
         assert!(!assets.supports_in_place_update && !assets.supports_source_update);
     }
 }

@@ -1186,6 +1186,7 @@ images in its own medium.
 | Kitty (4), Sixel (8) | Independently selectable. Both require geometry and inline media. Kitty also follows the server's graphics setting. Every native client gets Kitty Unicode placeholder cells as blanks that keep their styles; a Kitty client receives the image they name as placements. See [Graphics composition](#graphics-composition). |
 | Row shifts (16) | Move existing cells within the current grid. When a pane's whole viewport scrolls up (main or alternate screen), the writer moves the pane's rows and sends only the rows that changed; see [Full snapshots and incremental frames](#full-snapshots-and-incremental-frames). It sends ordinary rows instead for partial scroll regions, reverse scrolls, scrollback viewing, panes holding Sixel or Kitty images, a selection, search results, plugin highlights, a command-output flash or a synchronized-output frame, and for recipients the moved rectangle does not fit or that see a floating pane, overlay pane, translucent layer, toast, context menu, command palette or permission modal over it. |
 | Scroll metadata (32) | Signed lines for a pane indexed in the preceding applicable geometry. Requires v3 or later and geometry. The writer reports how far each pane's view moved through its scrollback since the previous frame, only when that frame carried the same geometry, the frame neither clears nor repaints fully, and the pane's scrollback was not reset, resized or swapped in between. The reader accepts the records only under this agreement and resolves each index before animating (see `smooth_scrolling`); unresolved indices are skipped. |
+| Pane associations (64) | Requires v4 and geometry. Each association identifies a terminal and its supervisor by index in this frame’s geometry. Unrecorded local graphical CLI windows offer this feature. Missing or ambiguous associations leave the selection out of a capture. |
 
 Inline (media bit 1) carries image bytes on the connection and works across a
 forward. Shared (bit 2) is an optional addition for Kitty RGBA on a proven local
@@ -1689,26 +1690,22 @@ font licenses are retained under `yinz-native-terminal/`. Session startup,
 configuration integration, and structured frame production use Yinz's existing
 crate boundaries and IPC transport.
 
-### Private executable replacement records
+### Private graphical capture
 
-The internal `--resume-client` entry recognizes versioned native-window state
-and the existing terminal state format. A native record is limited to 4 MiB
-of serialized data and lives in an owner-only directory. The reader locks
-and verifies the file while processing it. A failed validation or a failed
-first presentation leaves the record available for retry. A build without
-native terminal support refuses native records and retains the input file.
+The internal native v2 record describes the active local graphical attachment,
+including its session name, original client ID, operation, applied colors and fonts,
+zoom, scale and physical window bounds. Last observed normal bounds are independent
+of maximized and fullscreen state. Monitor identity and global position are optional.
+The compositor controls global placement on Wayland.
 
-The native entry restores font settings and zoom at the measured display scale.
-It keeps the last normal window bounds independently of maximized and
-fullscreen geometry. It uses a matching monitor when one is identifiable.
-Global window placement remains compositor-managed on Wayland.
+Capture reads the regular and primary clipboard separately. Desktop reads have a
+deadline and can return an unavailable status. On macOS only the regular pasteboard
+is supported. AppKit can materialize a provider's object in the disposable reader
+before its UTF-8 copy is bounded. A local selection is included only while the live
+frame still identifies its pane, supervisor and unique text range.
 
-Linux desktop clipboard ownership can be transferred through a private lease
-bound to the record. Clipboard reads for capture run separately from the
-owner, with a total deadline and a size limit. The resume entry never writes
-a saved desktop snapshot back to the system clipboard. The memory clipboard
-and optional visual selection use independent state.
-
-The destination server currently rejects native resume attachments before
-applying focus or size. Coordinator-driven native replacement requires the
-destination's provisional attachment and activation protocol.
+The serialized envelope fits in 4 MiB, including escaping. The reader verifies an
+owner-only directory and a singly linked mode-0600 regular file. The internal
+`--resume-client` entry retains native records and reports that graphical reopening
+is unavailable. Untagged terminal records retain their existing resume behavior.
+Graphical clients keep executable replacement disabled.

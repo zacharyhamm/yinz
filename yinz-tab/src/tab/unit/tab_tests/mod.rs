@@ -36,8 +36,10 @@ use {
     yinz_types::input::command::RunCommand, yinz_types::input::command::TerminalAction,
 };
 
-#[derive(Clone)]
-struct FakeInputOutput {}
+#[derive(Clone, Default)]
+struct FakeInputOutput {
+    supervisor_queries: Option<std::sync::Arc<std::sync::Mutex<Vec<TerminalId>>>>,
+}
 
 impl SupervisorThemeHooks for FakeInputOutput {}
 
@@ -95,7 +97,17 @@ impl TerminalProcesses for FakeInputOutput {
     }
 }
 
-impl TerminalSupervision for FakeInputOutput {}
+impl TerminalSupervision for FakeInputOutput {
+    fn question_supervisor(&self, id: TerminalId) -> Option<String> {
+        self.supervisor_queries.as_ref()?.lock().unwrap().push(id);
+        match id.get() {
+            1 => Some("111111111111".into()),
+            2 => Some("222222222222".into()),
+            3 => Some("invalid".into()),
+            _ => None,
+        }
+    }
+}
 
 impl RemotePanes for FakeInputOutput {}
 
@@ -181,7 +193,7 @@ fn create_new_tab_with_senders(size: Size, stacked_resize: bool, senders: Thread
     let index = 0;
     let position = 0;
     let name = String::new();
-    let os_api = Box::new(FakeInputOutput {});
+    let os_api = Box::<FakeInputOutput>::default();
     let max_panes = None;
     let mode_info = ModeInfo::default();
     let style = Style::default();
@@ -268,7 +280,7 @@ fn create_new_tab_with_layout(size: Size, layout: TiledPaneLayout) -> Tab {
     let index = 0;
     let position = 0;
     let name = String::new();
-    let os_api = Box::new(FakeInputOutput {});
+    let os_api = Box::<FakeInputOutput>::default();
     let senders = ThreadSenders {
         context: Some(crate::test_context()),
         ..Default::default()
@@ -367,7 +379,7 @@ fn create_new_tab_with_cell_size(
     let index = 0;
     let position = 0;
     let name = String::new();
-    let os_api = Box::new(FakeInputOutput {});
+    let os_api = Box::<FakeInputOutput>::default();
     let senders = ThreadSenders {
         context: Some(crate::test_context()),
         ..Default::default()

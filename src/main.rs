@@ -75,11 +75,11 @@ fn main() {
         feature = "native-terminal",
         any(target_os = "linux", target_os = "macos")
     ))]
-    if std::env::args().nth(1).as_deref() == Some(yinz_native_terminal::CLIPBOARD_OWNER_ARG) {
+    if std::env::args().nth(1).as_deref() == Some(yinz_native_terminal::CLIPBOARD_READER_ARG) {
         let result = std::env::args()
             .nth(2)
             .context("missing private clipboard helper mode")
-            .and_then(|mode| yinz_native_terminal::clipboard_owner_main(&mode));
+            .and_then(|mode| yinz_native_terminal::clipboard_reader_main(&mode));
         if let Err(error) = result {
             eprintln!("Error: {error:#}");
             std::process::exit(1);
@@ -97,16 +97,11 @@ fn main() {
                 let path = std::path::Path::new(&path);
                 #[cfg(feature = "native-terminal")]
                 {
-                    yinz_client::update::dispatch_resume(paths, path, |paths, claim| {
-                        yinz_native_terminal::resume_client(
-                            paths,
-                            claim,
-                            yinz_native_terminal::RemoteExit {
-                                publish: crate::remote_commands::publish_exit_signal,
-                                terminate: crate::remote_commands::exit,
-                            },
-                        )
-                    })
+                    yinz_client::update::dispatch_resume(
+                        paths,
+                        path,
+                        yinz_native_terminal::refuse_native_reopen,
+                    )
                 }
                 #[cfg(not(feature = "native-terminal"))]
                 yinz_client::update::resume_client(paths, path)

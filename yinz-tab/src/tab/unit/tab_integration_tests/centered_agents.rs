@@ -1701,7 +1701,7 @@ fn centered_agent_native_graphics_follow_the_shifted_neighbors_text() {
         Default::default(),
     );
     tab.render(&mut output, None).unwrap();
-    let (geometry, scroll) = tab.native_geometry_with_scroll(client);
+    let (geometry, scroll) = tab.native_geometry_with_scroll(client, false);
     output.set_native_geometry(client, geometry, scroll);
     output.set_kitty_visible_panes(client, tab.kitty_visible_pane_ids());
     let frames = output.serialize_native(

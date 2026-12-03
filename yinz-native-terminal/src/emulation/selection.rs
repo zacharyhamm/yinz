@@ -91,12 +91,11 @@ pub(crate) struct LocalSelection {
 }
 
 /// Selection text and neighboring display units. Pane identity comes from the exact frame
-/// that finalized the drag and the coordinator's adopted terminal map.
+/// that finalized the drag.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct MigrationSelection {
+pub(crate) struct SourceSelection {
     pub source: PaneAssociation,
-    pub destination: yinz_types::internal_ids::TerminalId,
     pattern: Vec<String>,
     before: usize,
     selected: usize,
@@ -104,12 +103,13 @@ pub(crate) struct MigrationSelection {
 }
 
 struct FinalizedSelection {
+    generation: u64,
     source: PaneAssociation,
     rect: PaneRect,
     capture: CapturedSelection,
 }
 
-impl MigrationSelection {
+impl SourceSelection {
     const MAX_UNITS: usize = 2048;
     const MAX_BYTES: usize = 64 * 1024;
 
@@ -217,7 +217,11 @@ impl Region {
             && (self.col..self.col + self.cols).contains(&point.1)
     }
 
-    fn units(self, buffer: &ScreenBuffer) -> impl Iterator<Item = (String, Selection)> + '_ {
+    fn units(
+        self,
+        buffer: &ScreenBuffer,
+        bounded: bool,
+    ) -> impl Iterator<Item = (String, Selection)> + '_ {
         let (mut row, mut col) = (self.row, self.col);
         std::iter::from_fn(move || {
             if row >= self.row + self.rows {
@@ -229,7 +233,13 @@ impl Region {
                 return None;
             }
             let unit = (
-                buffer.unit_text(row, span),
+                if bounded {
+                    buffer
+                        .bounded_unit_text(row, span, SourceSelection::MAX_BYTES)
+                        .unwrap_or_default()
+                } else {
+                    buffer.unit_text(row, span)
+                },
                 Selection::at(row, span.start).extended_to(row, span.end - 1),
             );
             col = span.end;
@@ -263,7 +273,7 @@ impl LocalSelection {
         }
     }
 
-    pub(crate) fn finalize_migration_selection(&mut self, state: &TerminalState) {
+    pub(crate) fn finalize_selection(&mut self, state: &TerminalState) {
         self.finalized = None;
         let Some(range) = self.range.filter(|range| !range.is_empty()) else {
             return;
@@ -272,7 +282,7 @@ impl LocalSelection {
         let cols = state.size().cols;
         let cells = (end.0 - start.0) * cols + end.1 - start.1 + 1;
         // Even if every unit is double-width, a larger region cannot fit this record.
-        if cells > MigrationSelection::MAX_UNITS * 2 {
+        if cells > SourceSelection::MAX_UNITS * 2 {
             return;
         }
         let Some(source) = state.pane_associations().iter().copied().find(|entry| {
@@ -283,16 +293,16 @@ impl LocalSelection {
             return;
         };
         let rect = state.geometry().panes[usize::from(source.pane)];
-        if !unoccluded_pane(state, usize::from(source.pane)) {
+        if !verified_source(state, source, rect) {
             return;
         }
-        let capture = CapturedSelection::new(state, range);
+        let capture = CapturedSelection::capture(state, range, true);
         if capture.mappable
-            && capture.pattern.len() <= MigrationSelection::MAX_UNITS
-            && capture.pattern.iter().map(String::len).sum::<usize>()
-                <= MigrationSelection::MAX_BYTES
+            && capture.pattern.len() <= SourceSelection::MAX_UNITS
+            && capture.pattern.iter().map(String::len).sum::<usize>() <= SourceSelection::MAX_BYTES
         {
             self.finalized = Some(FinalizedSelection {
+                generation: state.negotiation_generation(),
                 source,
                 rect,
                 capture,
@@ -300,64 +310,35 @@ impl LocalSelection {
         }
     }
 
-    pub(crate) fn migration_selection(
-        &self,
-        pane_map: &[yinz_types::update_client::NativePaneMigration],
-    ) -> Option<MigrationSelection> {
+    pub(crate) fn source_selection(&self, state: &TerminalState) -> Option<SourceSelection> {
         let finalized = self.finalized.as_ref()?;
-        let mut mappings = pane_map.iter().filter(|mapping| {
-            mapping.source == finalized.source.terminal
-                && mapping.supervisor == finalized.source.supervisor
-        });
-        let destination = mappings.next()?.destination;
-        if mappings.next().is_some() {
+        let capture = &finalized.capture;
+        if finalized.generation != state.negotiation_generation()
+            || !verified_source(state, finalized.source, finalized.rect)
+            || !capture.valid_location(state, &crate::emulation::damage::Damage::Everything)
+        {
             return None;
         }
-        let capture = &finalized.capture;
-        let saved = MigrationSelection {
+        let region = Region::of(state, capture.pane_index)?;
+        let (range, _) = unique_match(
+            state,
+            region,
+            &capture.pattern,
+            capture.before,
+            capture.selected,
+            capture.reverse,
+        )?;
+        if Some(range) != self.range {
+            return None;
+        }
+        let saved = SourceSelection {
             source: finalized.source,
-            destination,
             pattern: capture.pattern.clone(),
             before: capture.before,
             selected: capture.selected,
             reverse: capture.reverse,
         };
         saved.valid().then_some(saved)
-    }
-
-    pub(crate) fn restore_migration_selection(
-        &mut self,
-        state: &TerminalState,
-        saved: &MigrationSelection,
-    ) {
-        self.clear();
-        let mut associations = state.pane_associations().iter().filter(|entry| {
-            entry.terminal == saved.destination && entry.supervisor == saved.source.supervisor
-        });
-        let Some(association) = associations.next() else {
-            return;
-        };
-        if associations.next().is_some() || !unoccluded_pane(state, usize::from(association.pane)) {
-            return;
-        }
-        let pane = usize::from(association.pane);
-        let index = state.geometry().panes[..pane]
-            .iter()
-            .filter(|pane| !pane.popup())
-            .count();
-        let Some(region) = Region::of(state, Some(index)) else {
-            return;
-        };
-        if let Some((range, _)) = unique_match(
-            state,
-            region,
-            &saved.pattern,
-            saved.before,
-            saved.selected,
-            saved.reverse,
-        ) {
-            self.range = Some(range);
-        }
     }
 
     pub(crate) fn text(&self, buffer: &ScreenBuffer) -> Option<String> {
@@ -449,21 +430,9 @@ impl LocalSelection {
             }
         }
         if self.finalized.as_ref().is_some_and(|saved| {
-            // During release the source tab can disappear before Restart. Only the adopted
-            // mapping can authorize a later restore of that saved selection.
-            state.geometry().panes.iter().any(|pane| {
-                pane.x == saved.rect.x
-                    && pane.y == saved.rect.y
-                    && pane.cols == saved.rect.cols
-                    && pane.rows == saved.rect.rows
-            }) && (!state.pane_associations().contains(&saved.source)
-                || !unoccluded_pane(state, usize::from(saved.source.pane))
-                || !saved.capture.valid_location(state, &applied.damage))
-                || state.pane_associations().iter().any(|entry| {
-                    entry.supervisor == saved.source.supervisor
-                        && (entry != &saved.source
-                            || state.geometry().panes[usize::from(entry.pane)] != saved.rect)
-                })
+            saved.generation != state.negotiation_generation()
+                || !verified_source(state, saved.source, saved.rect)
+                || !saved.capture.valid_location(state, &applied.damage)
         }) {
             self.finalized = None;
         }
@@ -473,9 +442,17 @@ impl LocalSelection {
 
 impl CapturedSelection {
     fn new(state: &crate::emulation::terminal::TerminalState, range: Selection) -> Self {
+        Self::capture(state, range, false)
+    }
+
+    fn capture(state: &TerminalState, range: Selection, bounded: bool) -> Self {
         const CONTEXT: usize = 8;
         let mut capture = Self {
-            text: range.text(state.screen()),
+            text: if bounded {
+                String::new()
+            } else {
+                range.text(state.screen())
+            },
             pattern: Vec::new(),
             before: 0,
             selected: 0,
@@ -502,13 +479,24 @@ impl CapturedSelection {
         let mut after = 0;
         let mut reached_end = false;
         let mut units = Vec::new();
-        for (text, unit) in region.units(state.screen()) {
+        let mut bytes = 0;
+        for (text, unit) in region.units(state.screen(), bounded) {
             if unit.head < start {
+                bytes += text.len();
                 before.push_back((text, unit));
-                if before.len() > CONTEXT {
-                    before.pop_front();
+                if before.len() > CONTEXT
+                    && let Some((removed, _)) = before.pop_front()
+                {
+                    bytes -= removed.len();
                 }
+            } else if bounded
+                && (text.is_empty()
+                    || bytes.saturating_add(text.len()) > SourceSelection::MAX_BYTES
+                    || capture.pattern.len() >= SourceSelection::MAX_UNITS)
+            {
+                return capture;
             } else if unit.anchor <= end {
+                bytes += text.len();
                 if capture.selected == 0 {
                     capture.before = before.len();
                     for (text, unit) in before.drain(..) {
@@ -521,6 +509,7 @@ impl CapturedSelection {
                 capture.pattern.push(text);
                 units.push(unit);
             } else {
+                bytes += text.len();
                 capture.pattern.push(text);
                 units.push(unit);
                 after += 1;
@@ -569,7 +558,11 @@ impl CapturedSelection {
                 let span = state.screen().unit_span(row, col);
                 span.start == col
                     && span.end == unit.head.1 + 1
-                    && state.screen().unit_text(row, span) == *text
+                    && state
+                        .screen()
+                        .bounded_unit_text(row, span, text.len())
+                        .as_ref()
+                        == Some(text)
             })
     }
 
@@ -633,6 +626,18 @@ impl CapturedSelection {
     }
 }
 
+fn verified_source(state: &TerminalState, source: PaneAssociation, rect: PaneRect) -> bool {
+    let pane = usize::from(source.pane);
+    let mut matching = state
+        .pane_associations()
+        .iter()
+        .filter(|entry| entry.terminal == source.terminal || entry.supervisor == source.supervisor);
+    matching.next() == Some(&source)
+        && matching.next().is_none()
+        && state.geometry().panes.get(pane) == Some(&rect)
+        && unoccluded_pane(state, pane)
+}
+
 fn unoccluded_pane(state: &TerminalState, index: usize) -> bool {
     let Some(pane) = state.geometry().panes.get(index) else {
         return false;
@@ -680,7 +685,10 @@ fn unique_match(
     let mut positions = std::collections::VecDeque::new();
     let mut matched = 0;
     let mut found = None;
-    for (text, position) in region.units(state.screen()) {
+    let bounded = pattern
+        .iter()
+        .all(|text| text.len() <= SourceSelection::MAX_BYTES);
+    for (text, position) in region.units(state.screen(), bounded) {
         positions.push_back(position);
         if positions.len() > pattern.len() {
             positions.pop_front();

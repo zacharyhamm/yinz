@@ -77,7 +77,7 @@ impl Offer {
     pub fn reader(proof: Option<MediaProof>) -> Self {
         Self {
             versions: vec![4, 3, 2],
-            features: READABLE,
+            features: READABLE & !PANE_ASSOCIATIONS,
             media: INLINE | CHUNKED | if proof.is_some() { SHARED } else { 0 },
             proof,
         }

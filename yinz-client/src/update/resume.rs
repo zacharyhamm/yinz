@@ -22,10 +22,19 @@ use yinz_runtime::{errors::prelude::*, RuntimePaths};
 use yinz_types::{data::SessionConnection, update_client::RESUME_ARG};
 
 const FILE_PREFIX: &str = ".yinz-client-resume-";
+const NATIVE_FILE: &str = ".yinz-client-resume-native";
 const DIR_PREFIX: &str = ".yr-";
 pub const MAX_RESUME_BYTES: usize = 4 * 1024 * 1024;
-pub const NATIVE_RECORD_VERSION: u32 = 1;
-pub const OWNER_SOCKET: &str = "owner.sock";
+pub const NATIVE_RECORD_VERSION: u32 = 2;
+#[derive(Debug)]
+pub struct RecordTooLarge;
+
+impl std::fmt::Display for RecordTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("client resume state exceeded its 4 MiB limit")
+    }
+}
+impl std::error::Error for RecordTooLarge {}
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Resume {
@@ -108,11 +117,13 @@ impl Restart {
 struct BoundedWriter<W> {
     writer: W,
     remaining: usize,
+    oversized: bool,
 }
 
 impl<W: Write> Write for BoundedWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > self.remaining {
+            self.oversized = true;
             return Err(io::Error::other(
                 "client resume state exceeded its 4 MiB limit",
             ));
@@ -131,10 +142,16 @@ fn write_record(file: &mut File, value: &impl Serialize) -> Result<()> {
     let bounded = BoundedWriter {
         writer: file,
         remaining: MAX_RESUME_BYTES,
+        oversized: false,
     };
     let mut writer = io::BufWriter::new(bounded);
-    serde_json::to_writer(&mut writer, value).context("write client resume state")?;
-    writer.flush().context("flush client resume state")?;
+    let encoded = serde_json::to_writer(&mut writer, value)
+        .context("write client resume state")
+        .and_then(|()| writer.flush().context("flush client resume state"));
+    if writer.get_ref().oversized {
+        return Err(RecordTooLarge.into());
+    }
+    encoded?;
     writer
         .get_ref()
         .writer
@@ -168,6 +185,7 @@ struct NativeEnvelope<T> {
 enum Kind {
     Ansi,
     Native,
+    HistoricalNative,
 }
 
 fn kind(bytes: &[u8]) -> Result<Kind> {
@@ -181,6 +199,11 @@ fn kind(bytes: &[u8]) -> Result<Kind> {
         {
             Ok(Kind::Native)
         },
+        (Some(kind), Some(version))
+            if kind.as_str() == Some("native") && version.as_u64() == Some(1) =>
+        {
+            Ok(Kind::HistoricalNative)
+        },
         _ => bail!("unsupported client resume record kind or version"),
     }
 }
@@ -192,9 +215,13 @@ fn validate_name(path: &Path) -> Result<&std::ffi::OsStr> {
 }
 
 fn validate_file(file: &File) -> Result<std::fs::Metadata> {
+    validate_owner(file, geteuid().as_raw())
+}
+
+fn validate_owner(file: &File, expected_uid: u32) -> Result<std::fs::Metadata> {
     let metadata = file.metadata().context("inspect client resume state")?;
     anyhow::ensure!(
-        metadata.is_file() && metadata.uid() == geteuid().as_raw() && metadata.mode() & 0o077 == 0,
+        metadata.is_file() && metadata.uid() == expected_uid && metadata.mode() & 0o077 == 0,
         "client resume state must be a private file owned by this user"
     );
     Ok(metadata)
@@ -217,6 +244,10 @@ pub fn dispatch_resume(
     let bytes = read_bounded(file, MAX_RESUME_BYTES as u64)?;
     match kind(&bytes)? {
         Kind::Native => native(paths, NativeClaim::open(path)?),
+        Kind::HistoricalNative => {
+            let _claim = NativeClaim::open(path)?;
+            bail!("historical native resume v1 records cannot be reopened")
+        },
         Kind::Ansi => {
             let resume = Resume::decode(&bytes, paths.config())?;
             std::fs::remove_file(path).context("remove consumed client resume state")?;
@@ -240,6 +271,7 @@ struct RecordEntry {
 impl RecordEntry {
     fn open(path: &Path) -> Result<Self> {
         let name = validate_name(path)?.to_owned();
+        anyhow::ensure!(name == NATIVE_FILE, "invalid native resume file name");
         let directory = path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -329,6 +361,7 @@ impl NativeClaim {
     }
 
     pub fn decode<T: DeserializeOwned>(&self) -> Result<T> {
+        self.entry.verify(&self.file)?;
         let bytes = read_bounded(
             self.file
                 .try_clone()
@@ -343,30 +376,9 @@ impl NativeClaim {
             .map_err(|_| anyhow!("invalid native client resume state"))?;
         Ok(envelope.state)
     }
-
-    pub fn path(&self) -> PathBuf {
-        self.entry.path()
-    }
-
-    pub fn consume(self) -> Result<()> {
-        self.entry.unlink(&self.file)?;
-        if self
-            .entry
-            .directory
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with(DIR_PREFIX))
-            && let Ok(current) = std::fs::symlink_metadata(&self.entry.directory)
-            && let Ok(pinned) = self.entry.parent.metadata()
-            && current.dev() == pinned.dev()
-            && current.ino() == pinned.ino()
-        {
-            let _ = std::fs::remove_dir(&self.entry.directory);
-        }
-        Ok(())
-    }
 }
 
-/// A private native record owned by the source process until exec. Failure removes only the
+/// A private native record owned by the capturing caller. Failure removes only the
 /// original entry and an empty directory, retaining any unexpected replacement entry.
 pub struct NativeRecord {
     entry: RecordEntry,
@@ -375,38 +387,17 @@ pub struct NativeRecord {
 
 impl NativeRecord {
     pub fn create(paths: &RuntimePaths) -> Result<Self> {
-        #[cfg(target_os = "linux")]
-        let roots = [paths.tmp_dir(), paths.socket_dir(), Path::new("/tmp")];
-        #[cfg(not(target_os = "linux"))]
-        let roots = [paths.tmp_dir(), paths.socket_dir()];
         yinz_runtime::shared::ensure_secure_dir(paths.tmp_dir())
-            .context("prepare native resume temporary root")
-            .non_fatal();
-        Self::create_in(&roots)
-    }
-
-    fn create_in(roots: &[&Path]) -> Result<Self> {
-        let mut last = anyhow!("no native resume directory candidates");
-        for root in roots {
-            match Self::create_at(root) {
-                Ok(record) => return Ok(record),
-                Err(error) => last = error,
-            }
-        }
-        Err(last).context("no safe native resume directory fits the recovery socket")
+            .context("prepare native resume temporary root")?;
+        Self::create_at(paths.tmp_dir())
     }
 
     fn create_at(root: &Path) -> Result<Self> {
         let root = root.canonicalize().context("resolve native resume root")?;
         let metadata = root.metadata().context("inspect native resume root")?;
         let uid = geteuid().as_raw();
-        let trusted_tmp = cfg!(target_os = "linux")
-            && root == Path::new("/tmp")
-            && metadata.uid() == 0
-            && metadata.mode() & 0o7777 == 0o1777;
         anyhow::ensure!(
-            metadata.is_dir()
-                && (trusted_tmp || (metadata.uid() == uid && metadata.mode() & 0o022 == 0)),
+            metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o022 == 0,
             "unsafe native resume root"
         );
         let dir = tempfile::Builder::new()
@@ -414,9 +405,7 @@ impl NativeRecord {
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(root)
             .context("create private native resume directory")?;
-        #[cfg(target_os = "linux")]
-        yinz_runtime::paths::validate_unix_socket_path(&dir.path().join(OWNER_SOCKET))?;
-        let entry = RecordEntry::open(&dir.path().join(".yinz-client-resume-native"))?;
+        let entry = RecordEntry::open(&dir.path().join(NATIVE_FILE))?;
         let file: File = openat(
             &entry.parent,
             entry.name.as_os_str(),
@@ -430,6 +419,7 @@ impl NativeRecord {
     }
 
     pub fn write(&mut self, state: &impl Serialize) -> Result<()> {
+        self.entry.verify(&self.file)?;
         self.file
             .set_len(0)
             .context("reset unclaimed native resume record")?;
@@ -453,21 +443,17 @@ impl NativeRecord {
     pub fn path(&self) -> PathBuf {
         self.entry.path()
     }
-
-    pub fn exec(&self, executable: &Path) -> Result<()> {
-        self.entry.verify(&self.file)?;
-        let error = Command::new(executable)
-            .arg(RESUME_ARG)
-            .arg(self.path())
-            .exec();
-        Err(error).context("replace native client executable")
-    }
 }
 
 impl Drop for NativeRecord {
     fn drop(&mut self) {
         let _ = self.entry.unlink(&self.file);
-        let _ = std::fs::remove_dir(&self.entry.directory);
+        if let Ok(current) = std::fs::symlink_metadata(&self.entry.directory)
+            && let Ok(pinned) = self.entry.parent.metadata()
+            && (current.dev(), current.ino()) == (pinned.dev(), pinned.ino())
+        {
+            let _ = std::fs::remove_dir(&self.entry.directory);
+        }
     }
 }
 

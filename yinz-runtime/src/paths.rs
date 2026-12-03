@@ -416,7 +416,14 @@ impl RuntimePaths {
     /// The session's socket, refused when it would not fit in `sockaddr_un.sun_path`.
     pub fn socket_path(&self, session_name: &SessionName) -> Result<PathBuf> {
         let path = self.socket_dir.join(session_name);
-        validate_unix_socket_path(&path)?;
+        if path.as_os_str().len() >= YINZ_SOCK_MAX_LENGTH {
+            bail!(
+                "socket path {} is {} bytes, more than the {} a Unix socket allows",
+                path.display(),
+                path.as_os_str().len(),
+                YINZ_SOCK_MAX_LENGTH - 1
+            );
+        }
         Ok(path)
     }
 
@@ -475,19 +482,6 @@ impl RuntimePaths {
             }
         }
     }
-}
-
-/// Validate the full pathname, including space for the terminating NUL.
-pub fn validate_unix_socket_path(path: &Path) -> Result<()> {
-    if path.as_os_str().len() >= YINZ_SOCK_MAX_LENGTH {
-        bail!(
-            "socket path {} is {} bytes, more than the {} a Unix socket allows",
-            path.display(),
-            path.as_os_str().len(),
-            YINZ_SOCK_MAX_LENGTH - 1
-        );
-    }
-    Ok(())
 }
 
 /// The longest session name whose socket still fits under `socket_dir`.

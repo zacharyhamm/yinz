@@ -7,6 +7,11 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(bundled_emoji)");
     let unix = std::env::var_os("CARGO_CFG_UNIX").is_some();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if os == "macos" {
+        let source = "src/input/clipboard_helper/image.c";
+        println!("cargo:rerun-if-changed={source}");
+        cc::Build::new().file(source).compile("clipboard_image");
+    }
     if unix && os != "macos" && os != "android" {
         println!("cargo:rustc-cfg=freedesktop");
     }

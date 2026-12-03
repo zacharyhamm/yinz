@@ -10,7 +10,7 @@ fn render_negotiation_intersects_versions_features_and_media() {
     assert_eq!(
         selected,
         Agreement {
-            features: LEGACY | SHIFTS | SCROLL | PANE_ASSOCIATIONS,
+            features: LEGACY | SHIFTS | SCROLL,
             media: INLINE | CHUNKED,
             ..Agreement::default()
         }

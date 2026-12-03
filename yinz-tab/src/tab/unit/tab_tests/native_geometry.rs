@@ -359,7 +359,7 @@ fn native_geometry_overlay_panes_stay_floating_without_covering_tiled_panes() {
 fn native_geometry_with_scroll_follows_geometry_order() {
     let client = ClientId::new(1);
     let check = |tab: &Tab| {
-        let (geometry, scroll) = tab.native_geometry_with_scroll(client);
+        let (geometry, scroll) = tab.native_geometry_with_scroll(client, false);
         assert_eq!(geometry, tab.native_geometry(client));
         assert_eq!(scroll.len(), geometry.panes.len());
         for (rect, pane) in geometry.panes.iter().zip(&scroll) {
@@ -385,4 +385,57 @@ fn native_geometry_with_scroll_follows_geometry_order() {
     tab.tiled_panes.focus_pane(first, client);
     tab.toggle_active_pane_fullscreen(client);
     assert_eq!(check(&tab), vec![first]);
+}
+
+#[test]
+fn native_capture_tab_supervisors_match_render_rectangles() {
+    use yinz_terminal::output::{NativeRenderState, Output};
+    use yinz_types::{render_negotiation::PANE_ASSOCIATIONS, structured_render::decode};
+    let mut tab = create_tab_with_four_panes();
+    let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    tab.os_api = Box::new(FakeInputOutput {
+        supervisor_queries: Some(queries.clone()),
+    });
+    let client = ClientId::new(1);
+    tab.native_geometry(client);
+    tab.native_geometry_with_scroll(client, false);
+    assert!(queries.lock().unwrap().is_empty());
+    let (geometry, scroll) = tab.native_geometry_with_scroll(client, true);
+    assert_eq!(queries.lock().unwrap().len(), 4);
+    for (rect, pane) in geometry.panes.iter().zip(&scroll) {
+        assert_eq!(bounds(rect), pane_bounds(&tab, pane.pane));
+    }
+    let mut output = Output::default();
+    output.add_clients(&[client].into_iter().collect(), Default::default(), None);
+    output.set_native_geometry(client, geometry, scroll);
+    let mut render = NativeRenderState::default();
+    render.agreement.features |= PANE_ASSOCIATIONS;
+    // Clip the final column while retaining the two supervised panes.
+    let size = Size {
+        cols: 120,
+        rows: 20,
+    };
+    let frames = output.serialize_native(
+        &mut HashMap::from([(client, render)]),
+        &HashMap::from([(client, size)]),
+        &HashMap::new(),
+    );
+    let frame = decode(&frames[&client]).unwrap();
+    let geometry = frame.geometry().unwrap();
+    assert_eq!(frame.pane_associations().len(), 2);
+    for association in frame.pane_associations() {
+        let (x, y, cols, rows) = pane_bounds(&tab, PaneId::Terminal(association.terminal));
+        assert_eq!(
+            bounds(&geometry.panes[usize::from(association.pane)]),
+            (x, y, cols.min(size.cols - x), rows)
+        );
+        assert_eq!(
+            association.supervisor,
+            match association.terminal.get() {
+                1 => *b"111111111111",
+                2 => *b"222222222222",
+                _ => panic!("invalid supervisor"),
+            }
+        );
+    }
 }

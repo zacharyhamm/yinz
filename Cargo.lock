@@ -7312,6 +7312,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "base64 0.22.1",
+ "cc",
  "fontdb",
  "glow",
  "glutin",

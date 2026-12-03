@@ -1,18 +1,12 @@
 //! State of an attached graphical CLI window across executable replacement.
 use crate::{emulation::color::Paints, text::font::FontOptions, window};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use winit::{
-    dpi::{PhysicalPosition, PhysicalSize},
-    monitor::MonitorHandle,
-};
-use yinz_cli::args::CliArgs;
+use winit::monitor::MonitorHandle;
 use yinz_config::config::Config;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     data::{ClientId, SessionConnection},
-    input::native_terminal::{StartupMode, TerminalConfig},
-    session_update::ServerIdentity,
+    input::native_terminal::TerminalConfig,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -20,12 +14,7 @@ use yinz_types::{
 pub(crate) struct NativeResume {
     pub operation: uuid::Uuid,
     pub source_client: ClientId,
-    pub attempt: uuid::Uuid,
-    pub source: ServerIdentity,
-    pub destination: ServerIdentity,
     pub target: SessionConnection,
-    pub installation: Installation,
-    pub reload: Reload,
     pub settings: TerminalConfig,
     pub paints: Paints,
     pub zoom: f32,
@@ -34,30 +23,27 @@ pub(crate) struct NativeResume {
     pub window: WindowState,
     pub clipboard: ClipboardState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selection: Option<crate::emulation::selection::MigrationSelection>,
+    pub selection: Option<crate::emulation::selection::SourceSelection>,
 }
 
 impl NativeResume {
     pub fn validate(&self) -> Result<()> {
         anyhow::ensure!(
-            !self.operation.is_nil() && !self.attempt.is_nil() && self.source_client.get() > 0,
-            "invalid native resume operation, attempt or original client"
-        );
-        anyhow::ensure!(
-            valid_server(&self.source)
-                && valid_server(&self.destination)
-                && self.source != self.destination,
-            "invalid native resume source or destination server"
+            !self.operation.is_nil() && self.source_client.get() > 0,
+            "invalid native resume operation or original client"
         );
         let target = self
             .target
             .name
             .as_ref()
             .context("native resume requires a named session")?;
-        yinz_client::remote_sessions::validate_name(target.as_str())
-            .context("validate native resume destination name")?;
+        yinz_session::sessions::validate_session_name(target.as_str())
+            .map_err(|_| anyhow!("invalid active local session name"))?;
         anyhow::ensure!(
-            self.target.layout.is_none() && self.target.cwd.is_none(),
+            self.target.layout.is_none()
+                && self.target.cwd.is_none()
+                && self.target.tab_position.is_none()
+                && self.target.pane_id.is_none(),
             "native resume requires an attach-only session target"
         );
         anyhow::ensure!(
@@ -85,31 +71,36 @@ impl NativeResume {
                 && !matches!(self.clipboard.primary, ClipboardText::TooLarge),
             "invalid oversized clipboard marker in native resume state"
         );
-        self.installation.validate()
+        Ok(())
     }
 
-    pub fn claim(&self, generation: u32) -> yinz_types::update_client::NativeClaim {
-        yinz_types::update_client::NativeClaim {
-            attempt: self.attempt,
-            generation,
-            destination: self.destination.clone(),
+    pub fn decode(claim: &yinz_client::update::resume::NativeClaim) -> Result<Self> {
+        let state: Self = claim.decode()?;
+        state.validate()?;
+        Ok(state)
+    }
+
+    pub fn write(
+        mut self,
+        paths: &yinz_runtime::RuntimePaths,
+    ) -> Result<yinz_client::update::resume::NativeRecord> {
+        self.validate()?;
+        let mut record = yinz_client::update::resume::NativeRecord::create(paths)?;
+        self.write_with(|state| record.write(state))?;
+        Ok(record)
+    }
+
+    fn write_with(&mut self, mut write: impl FnMut(&Self) -> Result<()>) -> Result<()> {
+        match write(self) {
+            Err(error)
+                if error.is::<yinz_client::update::resume::RecordTooLarge>()
+                    && self.selection.take().is_some() =>
+            {
+                write(self)
+            },
+            result => result,
         }
     }
-
-    pub fn fonts_at_scale(&self, scale: f64) -> FontOptions {
-        if scale == self.scale {
-            self.fonts.clone()
-        } else {
-            window::effective_font_options(&self.settings, self.zoom, scale)
-        }
-    }
-}
-
-fn valid_server(server: &ServerIdentity) -> bool {
-    server.server_pid > 0
-        && !server.server_instance.is_empty()
-        && server.server_instance.len() <= 256
-        && !server.server_instance.chars().any(char::is_control)
 }
 
 fn validate_scale(scale: f64) -> Result<()> {
@@ -118,71 +109,6 @@ fn validate_scale(scale: f64) -> Result<()> {
         "invalid native resume scale"
     );
     Ok(())
-}
-
-/// The resolved updates directory is independent of what the new process gets from its environment.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Installation {
-    pub host: uuid::Uuid,
-    pub executable: PathBuf,
-    pub data_dir: PathBuf,
-}
-
-impl Installation {
-    fn validate(&self) -> Result<()> {
-        anyhow::ensure!(
-            !self.host.is_nil() && self.executable.is_absolute() && self.data_dir.is_absolute(),
-            "invalid native resume installation identity"
-        );
-        Ok(())
-    }
-
-    pub fn verify(&self) -> Result<()> {
-        let data = self
-            .data_dir
-            .canonicalize()
-            .context("resolve native resume data directory")?;
-        let image = std::env::current_exe()
-            .and_then(std::fs::canonicalize)
-            .context("resolve native resume executable")?;
-        anyhow::ensure!(
-            data == self.data_dir && image == self.executable,
-            "native resume installation path does not match this executable"
-        );
-        self.verify_host()
-    }
-
-    pub fn verify_host(&self) -> Result<()> {
-        let data = &self.data_dir;
-        let host = std::fs::read_to_string(data.join(".update-host-id"))
-            .context("read native resume installation identity")?;
-        anyhow::ensure!(
-            uuid::Uuid::parse_str(host.trim()).ok() == Some(self.host),
-            "native resume installation host does not match"
-        );
-        Ok(())
-    }
-}
-
-/// Only configuration lookup inputs can be replayed. A record cannot supply a recording path,
-/// startup command, timer, layout, or other launch arguments through this type.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Reload {
-    pub config: Option<PathBuf>,
-    pub config_dir: Option<PathBuf>,
-}
-
-impl Reload {
-    pub fn opts(&self, installation: &Installation) -> CliArgs {
-        CliArgs {
-            config: self.config.clone(),
-            config_dir: self.config_dir.clone(),
-            data_dir: Some(installation.data_dir.clone()),
-            ..Default::default()
-        }
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -201,20 +127,6 @@ impl WindowState {
             normal.validate()?;
         }
         Ok(())
-    }
-
-    pub fn mode(&self) -> StartupMode {
-        if self.fullscreen {
-            StartupMode::Fullscreen
-        } else if self.maximized {
-            StartupMode::Maximized
-        } else {
-            StartupMode::Windowed
-        }
-    }
-
-    pub fn starting_bounds(&self) -> &Bounds {
-        self.normal.as_ref().unwrap_or(&self.current)
     }
 }
 
@@ -246,45 +158,10 @@ impl Bounds {
         validate_scale(self.scale)?;
         let [width, height] = self.inner;
         anyhow::ensure!(
-            width > 0
-                && height > 0
-                && width <= 16_384
-                && height <= 16_384
-                && u64::from(width) * u64::from(height) <= 33_177_600,
+            width > 0 && height > 0,
             "native resume window extent is outside supported bounds"
         );
         Ok(())
-    }
-
-    pub fn hint(&self, monitor: Option<&MonitorHandle>) -> PhysicalSize<u32> {
-        let [width, height] = self.inner;
-        match monitor {
-            Some(monitor) => {
-                let limit = monitor.size();
-                PhysicalSize::new(
-                    width.min(limit.width).max(1),
-                    height.min(limit.height).max(1),
-                )
-            },
-            None => PhysicalSize::new(width, height),
-        }
-    }
-
-    pub fn position(&self, monitor: &MonitorHandle) -> Option<PhysicalPosition<i32>> {
-        let [x, y] = self.outer?;
-        let origin = monitor.position();
-        let size = monitor.size();
-        let hint = self.hint(Some(monitor));
-        let max_x = origin
-            .x
-            .saturating_add(i32::try_from(size.width - hint.width).ok()?);
-        let max_y = origin
-            .y
-            .saturating_add(i32::try_from(size.height - hint.height).ok()?);
-        Some(PhysicalPosition::new(
-            x.clamp(origin.x, max_x),
-            y.clamp(origin.y, max_y),
-        ))
     }
 }
 
@@ -321,14 +198,6 @@ impl Monitor {
             size: [size.width, size.height],
         }
     }
-
-    pub fn find(&self, handles: impl IntoIterator<Item = MonitorHandle>) -> Option<MonitorHandle> {
-        let mut matching = handles
-            .into_iter()
-            .filter(|handle| &Self::from_handle(handle.clone()) == self);
-        let monitor = matching.next()?;
-        matching.next().is_none().then_some(monitor)
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -337,8 +206,6 @@ pub(crate) struct ClipboardState {
     pub memory: bool,
     pub regular: ClipboardText,
     pub primary: ClipboardText,
-    #[cfg(target_os = "linux")]
-    pub lease: Option<crate::input::clipboard_owner::Lease>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -351,6 +218,19 @@ pub(crate) enum ClipboardText {
     TooLarge,
 }
 
+impl ClipboardState {
+    pub(crate) fn unavailable() -> Self {
+        Self {
+            memory: false,
+            regular: ClipboardText::Indeterminate,
+            primary: if cfg!(target_os = "linux") {
+                ClipboardText::Indeterminate
+            } else {
+                ClipboardText::Unsupported
+            },
+        }
+    }
+}
 #[cfg(test)]
 #[path = "unit/resume_tests.rs"]
 mod tests;

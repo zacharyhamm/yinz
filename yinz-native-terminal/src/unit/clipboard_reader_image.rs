@@ -1,50 +1,6 @@
 use super::*;
+#[cfg(target_os = "macos")]
 use std::fs;
-
-#[test]
-fn native_resume_clipboard_reader_uses_source_after_publication() {
-    let directory = tempfile::tempdir().unwrap();
-    let install = directory.path().join("yinz");
-    let staged = directory.path().join("staged");
-    let saved = directory.path().join("displaced");
-    let reply = r#"{"memory":false,"regular":{"text":"from source"},"primary":"unsupported"}"#;
-    let reader = format!(
-        r#"[ "$1" = "--native-clipboard-owner" ] && [ "$2" = read ] || exit 1
-printf '\000\000\000\{:03o}%s' '{}' >&0"#,
-        reply.len(),
-        reply
-    );
-    yinz_test_support::write_warm_script(&install, &reader);
-    let mut source = fs::File::open(&install).unwrap();
-    let report = r#"{"build_version":"1","client_server":1,"ssh_bootstrap":1,"update":1,"migration":1,"native_resume_record":1}"#;
-    yinz_test_support::write_warm_script(
-        &staged,
-        &format!(
-            r#"[ "$1" = --update-capabilities ] || exit 1
-printf '%s\n' '{report}'"#
-        ),
-    );
-
-    fs::rename(&install, &saved).unwrap();
-    fs::rename(&staged, &install).unwrap();
-    yinz_client::update::require_native_successor(&install, None, Duration::from_secs(15)).unwrap();
-    assert!(capture(&install).is_err());
-    // Exercise both the retained backup and repeated capture after its name disappears.
-    for unlinked in [false, true, true] {
-        if unlinked && saved.exists() {
-            fs::remove_file(&saved).unwrap();
-        }
-        let state = capture_from_image(&mut source, directory.path()).unwrap();
-        assert!(matches!(state.regular, ClipboardText::Text(text) if text == "from source"));
-        assert!(matches!(state.primary, ClipboardText::Unsupported));
-        assert!(fs::read_dir(directory.path()).unwrap().all(|item| !item
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".yinz-clipboard-reader-")));
-    }
-}
-
 #[cfg(target_os = "macos")]
 #[test]
 fn native_resume_clipboard_reader_opens_displaced_running_macos_image() {
@@ -90,4 +46,92 @@ fn native_resume_clipboard_reader_opens_displaced_running_macos_image() {
         "{}",
         String::from_utf8_lossy(&result.stdout)
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_capture_linux_binds_each_read_to_the_opened_display() {
+    let x = Source::from_displays(Some(":2".into()), None, None, None);
+    let w = Source::from_displays(
+        None,
+        Some("wayland-3".into()),
+        Some("/run/test".into()),
+        None,
+    );
+    let ambiguous = Source::from_displays(Some(":2".into()), Some("wayland-3".into()), None, None);
+    let root = tempfile::tempdir().unwrap();
+    let stub = root.path().join("reader");
+    yinz_test_support::write_warm_script(
+        &stub,
+        r#"
+# Both providers can answer now. Reply according to the reader's bound display.
+if [ -n "$WAYLAND_DISPLAY" ]; then backend=w; elif [ -n "$DISPLAY" ]; then backend=x; else exit 2; fi
+printf '\000\000\000\014{"text":"%s"}' "$backend" >&0
+"#,
+    );
+    assert!(ambiguous.reader(&stub, false).is_none());
+    for (source, key, value, absent) in [
+        (x, "DISPLAY", ":2", "WAYLAND_DISPLAY"),
+        (w, "WAYLAND_DISPLAY", "/run/test/wayland-3", "DISPLAY"),
+    ] {
+        let reader = source.reader(&stub, false).unwrap();
+        let env: std::collections::HashMap<_, _> = reader.get_envs().collect();
+        assert_eq!(
+            env[std::ffi::OsStr::new(key)],
+            Some(std::ffi::OsStr::new(value))
+        );
+        assert_eq!(env[std::ffi::OsStr::new(absent)], None);
+        let result = read_offer(reader, Instant::now() + TIMEOUT).unwrap();
+        assert!(
+            matches!(result,ClipboardText::Text(text) if text == if key == "DISPLAY" { "x" } else { "w" })
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_capture_stalled_offer_preserves_other_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let stub = root.path().join("reader");
+    yinz_test_support::write_warm_script(
+        &stub,
+        r#"
+if [ "$2" = "$STALL" ]; then exec sleep 15; fi
+printf '\000\000\000\015%s' '{"text":"ok"}' >&0
+"#,
+    );
+    for stall in ["regular", "primary"] {
+        let mut state = ClipboardState::unavailable();
+        read_offers(
+            |primary| {
+                let mut cmd = command(&stub, if primary { "primary" } else { "regular" });
+                cmd.env("STALL", stall);
+                Some(cmd)
+            },
+            Instant::now() + Duration::from_secs(2),
+            &mut |value| value.apply(&mut state),
+        );
+        let (stalled, available) = if stall == "regular" {
+            (state.regular, state.primary)
+        } else {
+            (state.primary, state.regular)
+        };
+        assert!(matches!(stalled, ClipboardText::Indeterminate));
+        assert!(matches!(available,ClipboardText::Text(text) if text=="ok"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_capture_reader_refuses_wrong_image_and_unlinked_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    fs::write(&path, b"wrong image").unwrap();
+    let file = fs::File::open(&path).unwrap();
+    assert!(!matches_running_image(&file).unwrap());
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, b"replacement entry").unwrap();
+    let link = dir.path().join("reader");
+    assert!(!link_reader_image(&file, &link).unwrap());
+    assert!(!link.exists());
 }

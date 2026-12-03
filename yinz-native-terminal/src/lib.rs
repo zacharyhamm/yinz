@@ -10,8 +10,6 @@ pub mod input {
     pub mod clipboard;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) mod clipboard_helper;
-    #[cfg(target_os = "linux")]
-    pub(crate) mod clipboard_owner;
     pub mod composition;
     pub mod keyboard;
     pub mod links;
@@ -125,33 +123,21 @@ fn graphical_cli(
     run_local(paths, args, opts, Some(exit), host)
 }
 
-/// Decode the private native record before opening a display, or connecting to a server.
-pub fn resume_client(
-    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
-    claim: yinz_client::update::resume::NativeClaim,
-    exit: RemoteExit,
-) -> anyhow::Result<i32> {
-    let state: resume::NativeResume = claim.decode()?;
-    state.validate()?;
-    state.installation.verify()?;
-    let paths = std::sync::Arc::new(
-        (*paths)
-            .clone()
-            .with_data_dir(state.installation.data_dir.clone()),
-    );
-    window::run_resume(paths, state, claim, exit)?;
-    Ok(0)
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub const CLIPBOARD_READER_ARG: &str = input::clipboard_helper::ARG;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn clipboard_reader_main(mode: &str) -> anyhow::Result<()> {
+    input::clipboard_helper::run(mode)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub const CLIPBOARD_OWNER_ARG: &str = input::clipboard_helper::ARG;
-
-#[cfg(target_os = "linux")]
-pub const CLIPBOARD_OWNER_REVISION: u32 = input::clipboard_owner::REVISION;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn clipboard_owner_main(mode: &str) -> anyhow::Result<()> {
-    input::clipboard_helper::run(mode)
+/// Validate the recognized native record before reporting the unavailable reopen operation.
+pub fn refuse_native_reopen(
+    _: std::sync::Arc<yinz_runtime::RuntimePaths>,
+    claim: yinz_client::update::resume::NativeClaim,
+) -> anyhow::Result<i32> {
+    resume::NativeResume::decode(&claim)?;
+    anyhow::bail!("this build does not support native client resume")
 }
 
 pub mod host_reply;

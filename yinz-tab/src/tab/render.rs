@@ -873,7 +873,10 @@ impl Tab {
         &self,
         client: ClientId,
     ) -> yinz_types::structured_render::GeometryRecord {
-        let panes = self.native_panes(client).map(|(rect, _)| rect).collect();
+        let panes = self
+            .native_panes(client, false)
+            .map(|(rect, _)| rect)
+            .collect();
         yinz_types::structured_render::GeometryRecord { panes }
     }
 
@@ -882,11 +885,12 @@ impl Tab {
     pub fn native_geometry_with_scroll(
         &self,
         client: ClientId,
+        associations: bool,
     ) -> (
         yinz_types::structured_render::GeometryRecord,
         Vec<yinz_terminal::output::NativePaneScroll>,
     ) {
-        let (panes, scroll) = self.native_panes(client).unzip();
+        let (panes, scroll) = self.native_panes(client, associations).unzip();
         (
             yinz_types::structured_render::GeometryRecord { panes },
             scroll,
@@ -896,6 +900,7 @@ impl Tab {
     fn native_panes(
         &self,
         client: ClientId,
+        associations: bool,
     ) -> impl Iterator<
         Item = (
             yinz_types::structured_render::PaneRect,
@@ -976,7 +981,8 @@ impl Tab {
                 };
                 let supervisor = match id {
                     PaneId::Terminal(id)
-                        if self.overlay_panes.get(&PaneId::Terminal(id)).is_none() =>
+                        if associations
+                            && self.overlay_panes.get(&PaneId::Terminal(id)).is_none() =>
                     {
                         self.os_api
                             .question_supervisor(id)

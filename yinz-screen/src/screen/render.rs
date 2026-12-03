@@ -643,14 +643,19 @@ impl Screen {
                 if trace_attach {
                     log::info!("attach trace: render output serialization begin");
                 }
-                for client in self.core.native_render_clients.keys() {
+                for (client, render) in &self.core.native_render_clients {
                     if let Some(tab) = self
                         .core
                         .active_tab_ids
                         .get(client)
                         .and_then(|tab| self.core.tabs.get(tab))
                     {
-                        let (geometry, scroll) = tab.native_geometry_with_scroll(*client);
+                        let (geometry, scroll) = tab.native_geometry_with_scroll(
+                            *client,
+                            render.agreement.features
+                                & yinz_types::render_negotiation::PANE_ASSOCIATIONS
+                                != 0,
+                        );
                         output.set_native_geometry(*client, geometry, scroll);
                     }
                 }

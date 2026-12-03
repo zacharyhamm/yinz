@@ -243,6 +243,28 @@ impl ScreenBuffer {
         text
     }
 
+    pub(crate) fn bounded_unit_text(
+        &self,
+        row: usize,
+        span: UnitSpan,
+        maximum: usize,
+    ) -> Option<String> {
+        let mut text = String::new();
+        for col in span.start..span.end {
+            if self.occupancy(row, col) != Occupancy::WideTail {
+                let bytes = self.cluster_at(row, col).map_or_else(
+                    || self.cell(row, col).character().len_utf8(),
+                    |cluster| cluster.len(),
+                );
+                if bytes > maximum - text.len() {
+                    return None;
+                }
+                self.push_text_to(row, col, &mut text);
+            }
+        }
+        Some(text)
+    }
+
     pub fn blink_at(&self, row: usize, col: usize) -> Blink {
         let cell = self.cell(row, col);
         Blink {

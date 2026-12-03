@@ -153,63 +153,6 @@ fn switch_app(opts: CliArgs) -> App {
     app
 }
 
-#[test]
-fn native_resume_activation_keeps_the_clipboard_from_pending_frames() {
-    use yinz_types::structured_render::FrameBuilder;
-    use yinz_types::update_client::{ClientRequest, NativeGrant, Request};
-
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../src/unit/fixtures/client-resume-native-v1.json"
-    ))
-    .unwrap();
-    let state: NativeResume = serde_json::from_value(fixture["state"].clone()).unwrap();
-    let grant = NativeGrant {
-        operation: state.operation.to_string(),
-        source_client: state.source_client,
-        claim: state.claim(1),
-        frame: 1,
-    };
-    let token = "test-activation".to_owned();
-    let mut app = switch_app(Default::default());
-    let (sender, _peer) = switch_peer();
-    app.sender = Some(sender);
-    app.set_clipboard("existing".to_owned());
-    app.resume = Some(PendingResume {
-        state,
-        claim: None,
-        geometry: None,
-        frame: Some(grant.frame),
-        selection_checked: true,
-        grant: Some((token.clone(), grant.clone())),
-        next_activation: None,
-        activation_uncertain: false,
-        deadline: Instant::now() + Duration::from_secs(3),
-    });
-    let frame = |seq, sideband: &[u8]| {
-        let mut frame = FrameBuilder::new(18, 2, seq);
-        frame.sideband_mut().extend_from_slice(sideband);
-        frame.finish()
-    };
-    app.handle_frame(&frame(1, b"\x1b]52;c;cGVuZGluZw=="), Instant::now)
-        .unwrap();
-    assert_eq!(app.get_clipboard().as_deref(), Some("existing"));
-    app.handle_message(
-        ServerToClientMsg::UpdateRequest(Request {
-            token,
-            request: ClientRequest::NativeActivated(grant),
-        }),
-        || panic!("unexpected exit"),
-    )
-    .unwrap();
-
-    app.handle_frame(&frame(2, b"\x07"), Instant::now).unwrap();
-    assert_eq!(app.get_clipboard().as_deref(), Some("existing"));
-
-    app.handle_frame(&frame(3, b"\x1b]52;c;YWN0aXZl\x07"), Instant::now)
-        .unwrap();
-    assert_eq!(app.get_clipboard().as_deref(), Some("active"));
-}
-
 #[cfg(unix)]
 fn stage_test_switch(
     app: &mut App,

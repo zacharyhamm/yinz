@@ -6788,7 +6788,7 @@ fn render_negotiation_presence_and_legacy_wire_tags() {
 }
 
 #[test]
-fn native_resume_handoff_claim_and_grant_roundtrip() {
+fn native_resume_incoming_attach_claim_roundtrip() {
     use yinz_types::{session_update::ServerIdentity, update_client::*};
 
     let operation = "8a2328e7-6ecc-4ecb-9534-31228ac5a5ad".to_owned();
@@ -6801,12 +6801,6 @@ fn native_resume_handoff_claim_and_grant_roundtrip() {
         },
     };
     let source_client = ClientId::new(7);
-    let grant = NativeGrant {
-        operation: operation.clone(),
-        source_client,
-        claim: claim.clone(),
-        frame: 3,
-    };
     test_client_roundtrip!(ClientToServerMsg::AttachClient {
         cli_assets: CliAssets {
             native_update: Some(NATIVE_RESUME_REVISION),
@@ -6817,10 +6811,6 @@ fn native_resume_handoff_claim_and_grant_roundtrip() {
         tab_number_to_focus: None,
         pane_to_focus: None,
     });
-    test_client_roundtrip!(ClientToServerMsg::UpdateReply(Reply {
-        token: operation,
-        result: Ok(ClientReply::NativeResumed(grant)),
-    }));
     assert!(CliAssets::default().native_update.is_none());
     assert!(CliAssets::default().native_resume.is_none());
     assert!(!CliAssets::default().supports_in_place_update);

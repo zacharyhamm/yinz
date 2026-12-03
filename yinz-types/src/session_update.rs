@@ -146,11 +146,6 @@ pub struct Capabilities {
     pub migration: u32,
     #[serde(default)]
     pub pane_metadata: bool,
-    /// Version decoded by the native executable entry, independent of server admission.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_resume_record: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_clipboard_owner: Option<u32>,
 }
 
 /// All generations on the same host and canonical installation share this identity.

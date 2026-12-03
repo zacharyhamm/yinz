@@ -861,81 +861,499 @@ fn check_inventory(mut app: App, mut peer: Peer, executable: &Path, selected: &P
     }
 }
 
-#[test]
-fn native_resume_restart_checks_original_client_and_incarnation_on_renamed_attachment() {
-    use yinz_types::session_update;
-    let (helper, mut app, mut peer) = Helper::new();
-    let operation = uuid::Uuid::new_v4();
-    peer.start(
-        &mut app,
-        "publish",
-        Work::Publish {
-            operation: operation.to_string(),
-        },
-    );
-    assert_eq!(peer.complete(&mut app, "publish"), value("publish"));
-    let retired = format!(".retired-{operation}");
+fn negotiate_capture(app: &mut App, peer: &mut Peer) -> yinz_types::render_negotiation::Agreement {
+    use yinz_types::render_negotiation as caps;
+    peer.message(app, advertisement(Some(caps::REVISION)));
+    let ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer)) = peer.receive() else {
+        panic!("expected a native render offer");
+    };
+    let agreement = offer.select(None).unwrap();
     peer.message(
+        app,
+        ServerToClientMsg::NativeRenderResult(caps::Decision::Selected(agreement.clone())),
+    );
+    agreement
+}
+
+fn supervised_frame(agreement: yinz_types::render_negotiation::Agreement) -> Vec<u8> {
+    use yinz_terminal::output::{NativePaneScroll, NativeRenderState, Output};
+    use yinz_types::{
+        data::{ClientId, PaneId},
+        internal_ids::TerminalId,
+        structured_render::{GeometryRecord, PaneRect, PANE_SELECTABLE},
+    };
+    let client = ClientId::new(1);
+    let mut output = Output::default();
+    output.add_clients(&[client].into_iter().collect(), Default::default(), None);
+    output.set_native_geometry(
+        client,
+        GeometryRecord {
+            panes: vec![PaneRect {
+                rows: 2,
+                cols: 18,
+                flags: PANE_SELECTABLE,
+                ..Default::default()
+            }],
+        },
+        vec![NativePaneScroll {
+            pane: PaneId::Terminal(TerminalId::new(4)),
+            supervisor: Some(*b"012345abcdef"),
+            state: None,
+        }],
+    );
+    let mut frames = output.serialize_native(
+        &mut std::collections::HashMap::from([(
+            client,
+            NativeRenderState::negotiated(agreement, None, None),
+        )]),
+        &std::collections::HashMap::from([(client, Size { rows: 2, cols: 18 })]),
+        &Default::default(),
+    );
+    frames.remove(&client).unwrap()
+}
+
+#[test]
+fn native_capture_recordings_keep_previous_frame_vocabulary() {
+    use yinz_types::structured_render::decode;
+    let directory = tempfile::tempdir().unwrap();
+    for (headless, recorded) in [(true, true), (false, true), (false, false)] {
+        let mut app = switch_app(CliArgs::default());
+        let path = directory
+            .path()
+            .join(if headless { "headless" } else { "window" });
+        app.args.record = recorded.then(|| path.clone());
+        app.args.headless = headless;
+        app.recorder = Recorder::new(app.args.record.as_deref());
+        let frame = if headless {
+            let (local, remote) = UnixStream::pair().unwrap();
+            let sender = IpcSenderWithContext::new(Stream::from(local).into());
+            let connection = session::Connection {
+                receiver: sender.get_receiver().unwrap(),
+                sender: Arc::new(Mutex::new(sender)),
+                name: "fixture".into(),
+                endpoint: session::Endpoint::Local,
+                write_timeout: None,
+                indexed: false,
+                named_startup: false,
+            };
+            std::thread::scope(|scope| {
+                let args = app.args.clone();
+                let capture = scope.spawn(move || session::headless(connection, &args));
+                let mut server =
+                    IpcSenderWithContext::<ServerToClientMsg>::new(Stream::from(remote).into());
+                let mut rx = server.get_receiver::<ClientToServerMsg>().unwrap();
+                rx.set_recv_timeout(Some(Duration::from_secs(10))).unwrap();
+                server
+                    .send_server_msg(advertisement(Some(
+                        yinz_types::render_negotiation::REVISION,
+                    )))
+                    .unwrap();
+                let ClientToServerMsg::NativeRenderRequest(
+                    yinz_types::render_negotiation::Request::Offer(offer),
+                ) = rx.recv_client_msg().msg().unwrap().0
+                else {
+                    panic!("expected headless offer")
+                };
+                let agreement = offer.select(None).unwrap();
+                server
+                    .send_server_msg(ServerToClientMsg::NativeRenderResult(
+                        yinz_types::render_negotiation::Decision::Selected(agreement.clone()),
+                    ))
+                    .unwrap();
+                let frame = supervised_frame(agreement);
+                server
+                    .send_server_msg(ServerToClientMsg::RenderFrame {
+                        frame: frame.clone(),
+                    })
+                    .unwrap();
+                assert!(matches!(
+                    rx.recv_client_msg().msg().unwrap().0,
+                    ClientToServerMsg::RenderFrameAck { .. }
+                ));
+                server
+                    .send_server_msg(ServerToClientMsg::Exit {
+                        exit_reason: ExitReason::Normal,
+                    })
+                    .unwrap();
+                capture.join().unwrap().unwrap();
+                frame
+            })
+        } else {
+            let (mut app, mut peer) = open(app, Host::YinzCli, session::Endpoint::Local);
+            let agreement = negotiate_capture(&mut app, &mut peer);
+            let frame = supervised_frame(agreement);
+            app.connection_geometry.received_frame = false;
+            peer.message(
+                &mut app,
+                ServerToClientMsg::RenderFrame {
+                    frame: frame.clone(),
+                },
+            );
+            assert!(matches!(
+                peer.receive(),
+                ClientToServerMsg::RenderFrameAck { .. }
+            ));
+            frame
+        };
+        if recorded {
+            let saved = fs::read(path).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(saved[..4].try_into().unwrap()) as usize,
+                frame.len()
+            );
+            assert_eq!(&saved[4..], frame);
+            assert!(decode(&saved[4..]).unwrap().pane_associations().is_empty());
+        } else {
+            assert_eq!(decode(&frame).unwrap().pane_associations().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn native_capture_private_round_trip_after_reload_and_attachment_change() {
+    use crate::resume::{Bounds, NativeResume};
+    use capture::CaptureIdentity;
+    use yinz_types::{
+        data::ClientId,
+        internal_ids::TerminalId,
+        structured_render::{
+            FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, WireCell, PANE_SELECTABLE,
+        },
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.kdl");
+    fs::write(&config, "terminal { system_fonts false; font_size 12; }").unwrap();
+    let (mut app, mut source) = open_local(
+        CliArgs {
+            config: Some(config),
+            ..Default::default()
+        },
+        cli_window,
+    );
+    app.paths = Arc::new(
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::paths::PathInputs::for_root(
+            directory.path(),
+        ))
+        .unwrap(),
+    );
+    negotiate_capture(&mut app, &mut source);
+    app.connection_geometry.received_frame = false;
+    let mut frame = FrameBuilder::new(18, 2, 1);
+    frame.set_full_repaint(true);
+    frame.push_geometry(&GeometryRecord {
+        panes: vec![PaneRect {
+            cols: 18,
+            rows: 2,
+            flags: PANE_SELECTABLE,
+            ..Default::default()
+        }],
+    });
+    frame.push_pane_associations(&[PaneAssociation {
+        pane: 0,
+        terminal: TerminalId::new(4),
+        supervisor: *b"012345abcdef",
+    }]);
+    frame.push_row(
+        0,
+        0,
+        &"hello"
+            .chars()
+            .map(|ch| WireCell {
+                ch: ch as u32,
+                ..WireCell::BLANK
+            })
+            .collect::<Vec<_>>(),
+    );
+    source.message(
         &mut app,
-        ServerToClientMsg::RenamedSession {
-            name: retired.clone().into(),
+        ServerToClientMsg::RenderFrame {
+            frame: frame.finish(),
         },
     );
-    let restart = serde_json::from_value::<update_client::NativeRestart>(serde_json::json!({
-        "operation": operation, "attempt": uuid::Uuid::new_v4(), "source_client": 7,
-        "source_name": retired, "source": { "server_pid": 10, "server_instance": "source" },
-        "destination": { "server_pid": 11, "server_instance": "destination" },
-        "target": { "name": "local" },
-        "installation": {
-            "host": uuid::Uuid::new_v4(), "executable": helper.path("helper"),
-            "data_dir": helper.0.path(), "target": "target", "installed_version": "1",
-            "running_version": "1", "capabilities": { "build_version":"1", "client_server":1,
-                "ssh_bootstrap":1, "update":1, "migration":1 }
-        }
-    }))
-    .unwrap();
-    for (client, instance, expired, expected) in [
-        (3, "source", false, "different source attachment"),
-        (7, "other", false, "different source incarnation"),
-        (7, "source", true, "stale native restart identity reply"),
-        (7, "source", false, "different update data directory"),
-    ] {
-        let request = ServerToClientMsg::UpdateRequest(Request {
-            token: "restart".into(),
-            request: ClientRequest::NativeRestart(Box::new(restart.clone())),
-        });
-        peer.message(&mut app, request.clone());
-        peer.message(&mut app, request);
-        let ClientToServerMsg::SessionUpdate(query) = peer.receive() else {
-            panic!("expected source Identity query")
-        };
-        assert!(matches!(query.command, session_update::Command::Identity));
-        assert_eq!(query.operation, operation.to_string());
-        let mut status = serde_json::to_value(&restart.source).unwrap();
-        status["initialized"] = true.into();
-        status["requesting_client"] = client.into();
-        status["server_instance"] = instance.into();
-        let mut reply = session_update::Reply {
-            token: "unrelated".into(),
-            operation: query.operation,
-            result: Ok(status),
-        };
-        peer.message(
-            &mut app,
-            ServerToClientMsg::SessionUpdateReply(reply.clone()),
-        );
-        assert!(app.restart_identity.is_some());
-        reply.token = query.token;
-        if expired {
-            app.restart_identity.as_mut().unwrap().deadline = Instant::now();
-        }
-        peer.message(&mut app, ServerToClientMsg::SessionUpdateReply(reply));
-        let ClientToServerMsg::UpdateReply(reply) = peer.receive() else {
-            panic!("expected restart result")
-        };
-        assert_eq!(reply.token, "restart");
-        let error = reply.result.unwrap_err();
-        assert!(error.contains(expected), "{error}");
-        assert!(app.restart_identity.is_none());
+    assert_eq!(
+        source.receive(),
+        ClientToServerMsg::RenderFrameAck { seq: 1 }
+    );
+    source.message(&mut app, ServerToClientMsg::ConfigFileUpdated);
+    app.change_scale(1.5, 1.25).unwrap();
+    app.selection.start(0, 0);
+    app.selection.extend(0, 3);
+    app.selection.finalize_selection(&app.state);
+    {
+        let mut clipboard = app.clipboard.lock().unwrap();
+        clipboard.set("regular 🦀");
+        clipboard.set_primary("primary α");
     }
+    let id = CaptureIdentity {
+        operation: uuid::Uuid::new_v4(),
+        original: ClientId::new(7),
+        connection: app.connection_id,
+    };
+    let normal = Bounds {
+        inner: [8192, 4320],
+        outer: None,
+        monitor: None,
+        scale: 1.25,
+    };
+    let current: Bounds = serde_json::from_value(serde_json::json!({"inner":[9000,4500],"outer":[3,5],"monitor":{"name":"display","origin":[0,0],"size":[9000,4500]},"scale":1.25})).unwrap();
+    let capture = |app: &mut App, id, bounds: &Bounds, mode| {
+        app.begin_capture_observed(id, bounds.clone(), mode, mode)
+            .unwrap();
+        let record = until("private capture", || {
+            app.poll_capture(Instant::now()).unwrap()
+        });
+        let mut value = None;
+        yinz_client::update::resume::dispatch_resume(
+            app.paths.clone(),
+            &record.path(),
+            |_, claim| {
+                value = Some(serde_json::to_value(NativeResume::decode(&claim)?).unwrap());
+                Ok(0)
+            },
+        )
+        .unwrap();
+        value.unwrap()
+    };
+    let first = capture(&mut app, id, &normal, false);
+    assert!(first["window"]["normal"].is_null());
+    assert!(first["window"]["current"]["monitor"].is_null());
+    resume::sample_normal(
+        &mut app.normal_bounds,
+        Some(normal.clone()),
+        true,
+        Some(false),
+        true,
+    );
+    let saved = capture(&mut app, id, &current, true);
+    assert_eq!(saved["target"]["name"], "local");
+    assert_eq!(saved["operation"], id.operation.to_string());
+    assert_eq!(saved["source_client"], 7);
+    assert_eq!(saved["settings"]["font_size"], 12.0);
+    assert_eq!(saved["fonts"]["size"], 30.0);
+    assert_eq!(saved["fonts"]["system_fonts"], false);
+    assert_eq!(saved["paints"], serde_json::to_value(app.paints).unwrap());
+    assert_eq!(saved["zoom"], 1.5);
+    assert_eq!(saved["scale"], 1.25);
+    assert_eq!(
+        saved["window"]["normal"],
+        serde_json::to_value(&normal).unwrap()
+    );
+    assert_eq!(
+        saved["window"]["current"],
+        serde_json::to_value(&current).unwrap()
+    );
+    assert_eq!(saved["window"]["fullscreen"], true);
+    assert_eq!(saved["window"]["maximized"], true);
+    assert_eq!(saved["clipboard"]["regular"]["text"], "regular 🦀");
+    assert_eq!(saved["clipboard"]["primary"]["text"], "primary α");
+    assert_eq!(saved["selection"]["selected"], 4);
+    assert_eq!(saved["selection"]["source"]["terminal"], 4);
+    assert_eq!(
+        saved["paints"]["foreground"],
+        serde_json::json!([229, 229, 229])
+    );
+    let pane = PaneRect {
+        cols: 18,
+        rows: 2,
+        flags: PANE_SELECTABLE,
+        ..Default::default()
+    };
+    let mut duplicate = FrameBuilder::new(18, 2, 2);
+    duplicate.push_geometry(&GeometryRecord { panes: vec![pane] });
+    duplicate.push_pane_associations(&[PaneAssociation {
+        pane: 0,
+        terminal: TerminalId::new(4),
+        supervisor: *b"012345abcdef",
+    }]);
+    duplicate.push_row(
+        1,
+        0,
+        &"hello"
+            .chars()
+            .map(|ch| WireCell {
+                ch: ch as u32,
+                ..WireCell::BLANK
+            })
+            .collect::<Vec<_>>(),
+    );
+    source.message(
+        &mut app,
+        ServerToClientMsg::RenderFrame {
+            frame: duplicate.finish(),
+        },
+    );
+    assert_eq!(
+        source.receive(),
+        ClientToServerMsg::RenderFrameAck { seq: 2 }
+    );
+    let ambiguous = capture(&mut app, id, &current, true);
+    assert!(ambiguous.get("selection").is_none());
+    assert_eq!(ambiguous["clipboard"], saved["clipboard"]);
+    let mut unmapped = FrameBuilder::new(18, 2, 3);
+    unmapped.set_full_repaint(true);
+    source.message(
+        &mut app,
+        ServerToClientMsg::RenderFrame {
+            frame: unmapped.finish(),
+        },
+    );
+    assert_eq!(
+        source.receive(),
+        ClientToServerMsg::RenderFrameAck { seq: 3 }
+    );
+    let stale = capture(&mut app, id, &current, true);
+    assert!(stale.get("selection").is_none());
+    assert_eq!(stale["window"], saved["window"]);
+    assert_eq!(stale["clipboard"], saved["clipboard"]);
+    let mut large = FrameBuilder::new(2050, 1, 4);
+    large.set_full_repaint(true);
+    large.push_geometry(&GeometryRecord {
+        panes: vec![PaneRect {
+            cols: 2050,
+            rows: 1,
+            flags: PANE_SELECTABLE,
+            ..Default::default()
+        }],
+    });
+    large.push_pane_associations(&[PaneAssociation {
+        pane: 0,
+        terminal: TerminalId::new(4),
+        supervisor: *b"012345abcdef",
+    }]);
+    source.message(
+        &mut app,
+        ServerToClientMsg::RenderFrame {
+            frame: large.finish(),
+        },
+    );
+    assert_eq!(
+        source.receive(),
+        ClientToServerMsg::RenderFrameAck { seq: 4 }
+    );
+    app.selection.start(0, 0);
+    app.selection.extend(0, 2048);
+    app.selection.finalize_selection(&app.state);
+    let oversized = capture(&mut app, id, &current, true);
+    assert!(oversized.get("selection").is_none());
+    assert_eq!(oversized["window"], saved["window"]);
+    assert_eq!(oversized["clipboard"], saved["clipboard"]);
+    let rename = |name: &str| ServerToClientMsg::RenamedSession { name: name.into() };
+    let renamed = "active\tsource";
+    for fail in [false, true] {
+        let pending = stage(&mut app);
+        let staged = pending.staged.as_ref().unwrap().0;
+        pending.message(&mut app, rename("discarded"));
+        source.message(&mut app, rename(renamed));
+        assert!(app
+            .begin_capture_observed(id, normal.clone(), false, false)
+            .is_err());
+        if fail {
+            pending.message(
+                &mut app,
+                ServerToClientMsg::RenderFrame {
+                    frame: FrameBuilder::new(18, 2, 3).finish(),
+                },
+            );
+        } else {
+            cancel(&mut app);
+        }
+        app.receive_switch(staged, Instant::now()).unwrap();
+        assert_eq!(app.connection_id, id.connection);
+        let saved = capture(&mut app, id, &current, true);
+        assert_eq!(saved["target"]["name"], renamed);
+        assert_eq!(saved["source_client"], 7);
+    }
+    app.begin_capture_observed(id, current.clone(), true, true)
+        .unwrap();
+    let mut pending = stage(&mut app);
+    pending.message(&mut app, rename("B"));
+    pending.message(&mut app, rename("C"));
+    assert_eq!(app.args.session_name.as_deref(), Some(renamed));
+    assert!(app.poll_capture(Instant::now()).is_err());
+    pending.promote(&mut app);
+    assert!(app
+        .begin_capture_observed(id, normal.clone(), false, false)
+        .is_err());
+    let promoted = CaptureIdentity {
+        operation: uuid::Uuid::new_v4(),
+        original: ClientId::new(19),
+        connection: app.connection_id,
+    };
+    until("retired clipboard reader released", || {
+        app.capture_worker.upgrade().is_none().then_some(())
+    });
+    let saved = capture(&mut app, promoted, &normal, false);
+    assert_eq!(
+        saved["target"],
+        serde_json::to_value(SessionConnection {
+            name: Some("C".into()),
+            ..Default::default()
+        })
+        .unwrap()
+    );
+    assert_eq!(saved["source_client"], 19);
+    assert_eq!(saved["operation"], promoted.operation.to_string());
+    assert!(saved.get("selection").is_none());
+    assert_eq!(saved["clipboard"]["primary"]["text"], "primary α");
+    pending.frame(&mut app);
+}
+
+#[test]
+fn native_capture_stalled_reader_setup_has_bounded_handback() {
+    use crate::resume::NativeResume;
+    let (mut app, _peer) = open_local(Default::default(), cli_window);
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../src/unit/fixtures/client-resume-native-v2.json"
+    ))
+    .unwrap();
+    let mut state: NativeResume = serde_json::from_value(fixture["state"].clone()).unwrap();
+    state.target = SessionConnection {
+        name: Some("local".into()),
+        ..Default::default()
+    };
+    let id = capture::CaptureIdentity {
+        operation: state.operation,
+        original: state.source_client,
+        connection: app.connection_id,
+    };
+    let current = state.window.current.clone();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (started, observe) = std::sync::mpsc::channel();
+    app.start_clipboard_capture(id.connection, state, move |deadline, _publish| {
+        started.send(deadline).unwrap();
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+    })
+    .unwrap();
+    let deadline = observe.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(app
+        .poll_capture(deadline - Duration::from_millis(1))
+        .unwrap()
+        .is_none());
+    let record = app.poll_capture(deadline).unwrap().unwrap();
+    assert!(app
+        .begin_capture_observed(id, current.clone(), false, false)
+        .is_err());
+    release.send(()).unwrap();
+    until("reader setup released", || {
+        app.capture_worker.upgrade().is_none().then_some(())
+    });
+    yinz_client::update::resume::dispatch_resume(app.paths.clone(), &record.path(), |_, claim| {
+        let value = serde_json::to_value(NativeResume::decode(&claim)?).unwrap();
+        assert_eq!(value["clipboard"]["regular"], "indeterminate");
+        assert_eq!(
+            value["clipboard"]["primary"],
+            if cfg!(target_os = "linux") {
+                "indeterminate"
+            } else {
+                "unsupported"
+            }
+        );
+        Ok(0)
+    })
+    .unwrap();
+    app.begin_capture_observed(id, current, false, false)
+        .unwrap();
+    until("subsequent capture completed", || {
+        app.poll_capture(Instant::now()).unwrap()
+    });
 }

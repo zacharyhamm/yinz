@@ -155,14 +155,6 @@ pub(crate) fn resume_client_update(
 pub(crate) fn capabilities() -> Capabilities {
     Capabilities {
         pane_metadata: true,
-        #[cfg(feature = "native-terminal")]
-        native_resume_record: Some(yinz_client::update::resume::NATIVE_RECORD_VERSION),
-        #[cfg(not(feature = "native-terminal"))]
-        native_resume_record: None,
-        #[cfg(all(feature = "native-terminal", target_os = "linux"))]
-        native_clipboard_owner: Some(yinz_native_terminal::CLIPBOARD_OWNER_REVISION),
-        #[cfg(not(all(feature = "native-terminal", target_os = "linux")))]
-        native_clipboard_owner: None,
         prerelease_update: true,
         source_binary_sha256: yinz_runtime::session_update::running_executable_digest().ok(),
         source_update: true,

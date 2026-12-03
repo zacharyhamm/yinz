@@ -2,7 +2,7 @@ use super::*;
 
 fn fixture() -> NativeResume {
     serde_json::from_str(include_str!(
-        "../../../src/unit/fixtures/client-resume-native-v1.json"
+        "../../../src/unit/fixtures/client-resume-native-v2.json"
     ))
     .map(|envelope: serde_json::Value| serde_json::from_value(envelope["state"].clone()).unwrap())
     .unwrap()
@@ -12,21 +12,7 @@ fn fixture() -> NativeResume {
 fn native_resume_validates_the_complete_cli_fixture_and_dpi_state() {
     let mut state = fixture();
     state.validate().unwrap();
-    assert_eq!(state.fonts_at_scale(state.scale), state.fonts);
-    assert_eq!(
-        state.fonts_at_scale(2.0),
-        window::effective_font_options(&state.settings, state.zoom, 2.0)
-    );
-    assert!(state.fonts_at_scale(2.0).size > state.fonts.size);
-    assert_eq!(state.window.mode(), StartupMode::Fullscreen);
-    assert_eq!(state.window.starting_bounds().inner, [1024, 768]);
-    assert_eq!(state.source_client.get(), 8);
-    assert_eq!(state.target.name.as_ref().unwrap().as_str(), "migrated");
-    assert_eq!(
-        state.reload.opts(&state.installation).data_dir,
-        Some(PathBuf::from("/custom/data"))
-    );
-
+    assert_eq!(state.target.name.as_ref().unwrap().as_str(), "active");
     state.target.cwd = Some("/tmp".into());
     assert!(state.validate().is_err());
     state.target.cwd = None;
@@ -115,23 +101,57 @@ fn native_resume_only_records_valid_normal_observations() {
 }
 
 #[test]
-fn native_resume_memory_clipboard_restores_regular_and_primary_independently() {
-    let state = fixture();
-    let mut clipboard = crate::input::clipboard::Clipboard::restore(&state.clipboard);
-    assert_eq!(clipboard.get().as_deref(), Some("regular 🦀\nclipboard"));
-    assert_eq!(clipboard.get_primary().as_deref(), Some("primary"));
-    clipboard.set("new regular");
-    assert_eq!(clipboard.get_primary().as_deref(), Some("primary"));
-}
-
-#[test]
 fn native_resume_rejects_side_effecting_launch_fields() {
     let state = fixture();
     let mut serialized = serde_json::to_value(&state).unwrap();
-    serialized["reload"]["duration_secs"] = 15.into();
+    serialized["duration_secs"] = 15.into();
     assert!(serde_json::from_value::<NativeResume>(serialized).is_err());
 
     let mut serialized = serde_json::to_value(&state).unwrap();
     serialized["record"] = "/tmp/sentinel".into();
     assert!(serde_json::from_value::<NativeResume>(serialized).is_err());
+}
+
+#[test]
+fn native_capture_optional_selection_retries_only_for_serialized_size() {
+    use yinz_client::update::resume::{NativeRecord, MAX_RESUME_BYTES};
+    use yinz_runtime::{paths::PathInputs, RuntimePaths};
+    let root = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap();
+    let mut state = fixture();
+    state.clipboard.primary = ClipboardText::Unsupported;
+    state.clipboard.regular = ClipboardText::Text(String::new());
+    let mut probe = NativeRecord::create(&paths).unwrap();
+    probe.write(&state).unwrap();
+    let overhead = probe.path().metadata().unwrap().len() as usize;
+    state.clipboard.regular = ClipboardText::Text("x".repeat(MAX_RESUME_BYTES - overhead));
+    state.selection = Some(
+        serde_json::from_value(serde_json::json!({
+            "source":{"pane":0,"terminal":1,"supervisor":b"012345abcdef"},
+            "pattern":["x","y"], "before":0, "selected":2,"reverse":false
+        }))
+        .unwrap(),
+    );
+    let mut calls = 0;
+    let error = state
+        .write_with(|_| {
+            calls += 1;
+            Err(std::io::Error::other("storage unavailable").into())
+        })
+        .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(error.to_string(), "storage unavailable");
+    assert!(state.selection.is_some());
+    let record = state.write(&paths).unwrap();
+    assert_eq!(
+        record.path().metadata().unwrap().len(),
+        MAX_RESUME_BYTES as u64
+    );
+    yinz_client::update::resume::dispatch_resume(std::sync::Arc::new(paths),&record.path(),|_,claim|{
+        let decoded = NativeResume::decode(&claim)?;
+        assert!(decoded.selection.is_none());
+        assert!(matches!(decoded.clipboard.primary,ClipboardText::Unsupported));
+        assert!(matches!(decoded.clipboard.regular,ClipboardText::Text(text) if text.len()==MAX_RESUME_BYTES-overhead));
+        Ok(0)
+    }).unwrap();
 }

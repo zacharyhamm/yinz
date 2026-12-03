@@ -5,6 +5,14 @@ fn resume_decodes_legacy_fixture_without_a_discriminator() {
     let bytes = include_bytes!("fixtures/client-resume-legacy.json");
     assert!(matches!(kind(bytes).unwrap(), Kind::Ansi));
     let record = Resume::decode(bytes, &yinz_runtime::ConfigSearch::empty()).unwrap();
+    assert_eq!(record.operation, "operation-1");
+    assert_eq!(record.options, Default::default());
+    assert_eq!(
+        record.target.pane_id,
+        Some(yinz_types::data::PaneId::Terminal(
+            yinz_types::internal_ids::TerminalId::new(42)
+        ))
+    );
     assert_eq!(record.source_client.get(), 7);
     assert_eq!(record.remote_host.as_deref(), Some("user@example"));
     assert_eq!(record.target.name.unwrap().as_str(), "legacy-session");
@@ -35,7 +43,7 @@ fn native_resume_claim_rejects_busy_stale_and_rebound_entries() {
 
     let entry = RecordEntry::open(&path).unwrap();
     let retry = NativeClaim::open(&path).unwrap();
-    retry.consume().unwrap();
+    retry.entry.unlink(&retry.file).unwrap();
     assert!(NativeClaim::lock(entry, waiting).is_err());
     assert!(!path.exists());
 
@@ -47,7 +55,7 @@ fn native_resume_claim_rejects_busy_stale_and_rebound_entries() {
     std::fs::rename(&path, &moved).unwrap();
     std::fs::write(&path, "replacement").unwrap();
     std::fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
-    assert!(claim.consume().is_err());
+    assert!(claim.decode::<String>().is_err());
     drop(record);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
     assert!(moved.exists());
@@ -59,7 +67,7 @@ fn native_resume_serialized_byte_limit_is_inclusive_on_read_and_write() {
     let mut record = NativeRecord::create_at(root.path()).unwrap();
     let fields = NativeEnvelope {
         kind: "native".into(),
-        version: 1,
+        version: NATIVE_RECORD_VERSION,
         state: "",
     };
     let overhead = serde_json::to_vec(&fields).unwrap().len();
@@ -93,27 +101,63 @@ fn native_resume_serialized_byte_limit_is_inclusive_on_read_and_write() {
     assert!(!path.exists());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn native_resume_finds_a_short_private_root_and_binds_a_recovery_socket() {
-    use std::os::unix::net::UnixListener;
-    let short = tempfile::tempdir_in("/tmp").unwrap();
-    let long = short.path().join("x".repeat(115));
+fn native_capture_validates_private_entries_and_descriptor_owner() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let long = root.path().join("a".repeat(120));
     std::fs::create_dir(&long).unwrap();
-    assert!(NativeRecord::create_in(&[&long]).is_err());
-    let record = NativeRecord::create_in(&[&long, short.path()]).unwrap();
-    let socket = record.entry.directory.join(OWNER_SOCKET);
-    let listener = UnixListener::bind(&socket).unwrap();
-    assert!(socket.exists());
-    drop(listener);
-    std::fs::remove_file(socket).unwrap();
+    let record = NativeRecord::create_at(&long).unwrap();
+    let path = record.path();
+    assert!(validate_owner(&record.file, geteuid().as_raw().wrapping_add(1)).is_err());
+    let wrong = path.with_file_name(".yinz-client-resume-wrong");
+    std::fs::rename(&path, &wrong).unwrap();
+    assert!(NativeClaim::open(&wrong).is_err());
+    symlink(&wrong, &path).unwrap();
+    assert!(NativeClaim::open(&path).is_err());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(&wrong, &path).unwrap();
+    std::fs::hard_link(&path, &wrong).unwrap();
+    assert!(NativeClaim::open(&path).is_err());
+    std::fs::remove_file(&wrong).unwrap();
+    for mode in [0o400, 0o644] {
+        std::fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+        assert!(NativeClaim::open(&path).is_err());
+    }
+    std::fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+    let parent = path.parent().unwrap();
+    let link = root.path().join("parent");
+    symlink(parent, &link).unwrap();
+    assert!(NativeClaim::open(&link.join(path.file_name().unwrap())).is_err());
+    std::fs::set_permissions(parent, Permissions::from_mode(0o755)).unwrap();
+    assert!(NativeClaim::open(&path).is_err());
+    std::fs::set_permissions(parent, Permissions::from_mode(0o700)).unwrap();
+    assert!(NativeClaim::open(&path).is_ok());
+    std::fs::rename(&path, &wrong).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(NativeClaim::open(&path).is_err());
+    assert!(path.is_dir());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&wrong, &path).unwrap();
+    assert!(path.exists());
+}
 
-    let directory = short.path().canonicalize().unwrap();
-    let name = "x".repeat(yinz_runtime::paths::max_session_name_bytes(&directory));
-    let exact = directory.join(&name);
-    let over = directory.join(format!("{name}x"));
-    yinz_runtime::paths::validate_unix_socket_path(&exact).unwrap();
-    assert!(yinz_runtime::paths::validate_unix_socket_path(&over).is_err());
-    UnixListener::bind(&exact).unwrap();
-    assert!(UnixListener::bind(&over).is_err());
+#[test]
+fn native_capture_refuses_historical_and_malformed_tags() {
+    assert!(matches!(
+        kind(include_bytes!(
+            "../../../src/unit/fixtures/client-resume-native-v1.json"
+        ))
+        .unwrap(),
+        Kind::HistoricalNative
+    ));
+    for bytes in [
+        r#"{"version":2}"#,
+        r#"{"kind":"native"}"#,
+        r#"{"kind":"native","version":99}"#,
+        r#"{"kind":"native","version":null}"#,
+        r#"{"kind":"native","version":"2"}"#,
+    ] {
+        assert!(kind(bytes.as_bytes()).is_err());
+    }
 }

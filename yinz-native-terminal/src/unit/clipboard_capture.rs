@@ -23,3 +23,49 @@ fn native_resume_clipboard_reader_bounds_partial_and_completed_offers() {
     assert!(Instant::now() >= deadline);
     drop(stalled);
 }
+
+#[test]
+fn native_capture_x11_text_uses_returned_type_for_immediate_and_incremental_text() {
+    let latin = u32::from(AtomEnum::STRING);
+    let utf8 = [88];
+    let reply = |type_, format, bytes: &[u8]| xproto::GetPropertyReply {
+        type_,
+        format,
+        sequence: 1,
+        length: 1,
+        bytes_after: 0,
+        value_len: bytes.len() as u32,
+        value: bytes.to_vec(),
+    };
+    for incremental in [false, true] {
+        let mut transfer = PropertyText::default();
+        let mut result = transfer.accept(reply(latin, 8, &[0xe9]), &utf8, !incremental);
+        if incremental {
+            assert!(result.is_none());
+            result = transfer.accept(reply(latin, 8, &[]), &utf8, true);
+        }
+        assert!(matches!(result, Some(ClipboardText::Text(text)) if text == "é"));
+    }
+    for (type_, format, data) in [
+        (99, 8, &b"x"[..]),
+        (88, 16, &b"x"[..]),
+        (88, 8, &[0xff][..]),
+    ] {
+        assert!(matches!(
+            PropertyText::default().accept(reply(type_, format, data), &utf8, true),
+            Some(ClipboardText::Indeterminate)
+        ));
+    }
+    let mut mixed = PropertyText::default();
+    assert!(mixed.accept(reply(latin, 8, b"a"), &utf8, false).is_none());
+    assert!(matches!(
+        mixed.accept(reply(88, 8, b"b"), &utf8, false),
+        Some(ClipboardText::Indeterminate)
+    ));
+}
+
+#[test]
+fn native_capture_wayland_abstains_with_two_seats() {
+    assert_eq!(unique_seat(["seat-a", "seat-b"].into_iter()), None);
+    assert_eq!(unique_seat(["seat-b"].into_iter()), Some("seat-b"));
+}

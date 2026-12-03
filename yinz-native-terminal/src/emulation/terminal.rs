@@ -248,6 +248,7 @@ pub struct TerminalState {
     signals: Signals,
     assembly: NotificationAssembly,
     geometry: GeometryRecord,
+    negotiation_generation: u64,
     pane_associations: Vec<structured_render::PaneAssociation>,
     geometry_stamp: u64,
     shared_media: bool,
@@ -277,6 +278,7 @@ impl TerminalState {
             signals: Signals::default(),
             assembly: NotificationAssembly::default(),
             geometry: GeometryRecord::default(),
+            negotiation_generation: 0,
             pane_associations: Vec::new(),
             geometry_stamp: 0,
             shared_media: true,
@@ -288,6 +290,7 @@ impl TerminalState {
 
     /// Install the validated attachment agreement before its first live frame.
     pub fn negotiate(&mut self, agreement: caps::Agreement, root: Option<Arc<MediaRoot>>) {
+        self.negotiation_generation = self.negotiation_generation.wrapping_add(1);
         self.live = Some((agreement, root));
         self.applied_seq = None;
         self.pane_associations.clear();
@@ -301,6 +304,10 @@ impl TerminalState {
 
     pub fn geometry(&self) -> &GeometryRecord {
         &self.geometry
+    }
+
+    pub(crate) fn negotiation_generation(&self) -> u64 {
+        self.negotiation_generation
     }
 
     pub(crate) fn pane_associations(&self) -> &[structured_render::PaneAssociation] {
@@ -317,11 +324,6 @@ impl TerminalState {
 
     pub fn take_copied_text(&mut self) -> Option<String> {
         self.signals.clipboard.take()
-    }
-
-    pub(crate) fn discard_pending_clipboard(&mut self) {
-        self.signals.clipboard = None;
-        self.filter.discard_partial_clipboard();
     }
 
     pub fn take_title(&mut self) -> Option<Option<String>> {

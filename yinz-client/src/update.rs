@@ -212,11 +212,7 @@ impl Updates {
                 }
                 key
             },
-            ClientRequest::Restart { .. }
-            | ClientRequest::Ready { .. }
-            | ClientRequest::NativeRestart(_)
-            | ClientRequest::NativeReady(_)
-            | ClientRequest::NativeActivated(_) => {
+            ClientRequest::Restart { .. } | ClientRequest::Ready { .. } => {
                 bail!("restart readiness must pass through the client render loop")
             },
         };
@@ -294,7 +290,7 @@ impl Updates {
         }))
     }
 
-    pub fn validate_restart(
+    pub(crate) fn validate_restart(
         &self,
         operation: &str,
         executable: &Path,
@@ -335,36 +331,6 @@ impl Updates {
         );
         Ok(())
     }
-}
-
-/// Check the published executable before handing it a native record or a live clipboard owner.
-pub fn require_native_successor(
-    executable: &Path,
-    clipboard_owner_revision: Option<u32>,
-    timeout: Duration,
-) -> Result<()> {
-    let output = yinz_process::ssh::response_output(
-        Command::new(executable).arg(yinz_types::session_update::CAPABILITIES_ARG),
-        timeout,
-        None,
-    )
-    .context("query native replacement executable capabilities")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "replacement executable could not report its native update capabilities"
-    );
-    let capabilities: yinz_types::session_update::Capabilities =
-        serde_json::from_slice(&output.stdout).context("decode replacement update capabilities")?;
-    anyhow::ensure!(
-        capabilities.native_resume_record == Some(resume::NATIVE_RECORD_VERSION),
-        "replacement executable cannot decode this native resume record"
-    );
-    anyhow::ensure!(
-        clipboard_owner_revision.is_none()
-            || capabilities.native_clipboard_owner == clipboard_owner_revision,
-        "replacement executable is incompatible with the live clipboard owner"
-    );
-    Ok(())
 }
 
 fn write_participant_input(output: impl Write, invocation: &ParticipantInvocation) -> Result<()> {

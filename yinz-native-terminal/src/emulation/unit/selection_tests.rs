@@ -1238,10 +1238,8 @@ fn native_resume_selection_requires_the_finalized_supervisor_and_unique_content(
         structured_render::{
             FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, WireCell, PANE_SELECTABLE,
         },
-        update_client::NativePaneMigration,
     };
     let source = TerminalId::new(7);
-    let destination = TerminalId::new(9);
     let supervisor = *b"012345abcdef";
     let bind = |terminal, supervisor| PaneAssociation {
         pane: 0,
@@ -1289,28 +1287,16 @@ fn native_resume_selection_requires_the_finalized_supervisor_and_unique_content(
     let mut selection = LocalSelection::default();
     selection.start(0, 1);
     selection.extend(0, 4);
-    selection.finalize_migration_selection(&state);
-    let pane_map = [NativePaneMigration {
-        source,
-        destination,
-        supervisor,
-    }];
-    let saved = selection.migration_selection(&pane_map).unwrap();
-
-    let migrated = terminal(bind(destination, supervisor));
-    let mut restored = LocalSelection::default();
-    restored.restore_migration_selection(&migrated, &saved);
-    assert_eq!(restored.text(migrated.screen()).as_deref(), Some("ello"));
-
-    let reused_id = terminal(bind(destination, *b"abcdef012345"));
-    restored.restore_migration_selection(&reused_id, &saved);
-    assert!(restored.range().is_none());
-
+    selection.finalize_selection(&state);
+    assert_eq!(
+        selection.source_selection(&state).unwrap().source,
+        bind(source, supervisor)
+    );
     selection
         .apply_frame(
             &mut state,
             &frame(2, bind(source, *b"abcdef012345"), "hello world"),
         )
         .unwrap();
-    assert!(selection.migration_selection(&pane_map).is_none());
+    assert!(selection.source_selection(&state).is_none());
 }
