@@ -754,14 +754,25 @@ fn native_resume_server_rejects_unissued_claims_before_attach() {
             _ => panic!("first client did not receive its settled render"),
         }
     }
-    let identity: yinz_types::session_update::ServerIdentity = serde_json::from_value(
-        control
-            .request(&operation, SessionCommand::Identity)
-            .unwrap(),
-    )
-    .unwrap();
+    let control_identity = control
+        .request(&operation, SessionCommand::Identity)
+        .unwrap();
+    let active_identity = active
+        .request(&operation, SessionCommand::Identity)
+        .unwrap();
     let before = control.inventory(&operation);
     assert_eq!(before.clients.len(), 1);
+    assert_eq!(
+        active_identity["requesting_client"],
+        before.clients[0].id.get()
+    );
+    assert_ne!(
+        control_identity["requesting_client"],
+        active_identity["requesting_client"]
+    );
+    let identity: yinz_types::session_update::ServerIdentity =
+        serde_json::from_value(control_identity).unwrap();
+    assert_eq!(identity, serde_json::from_value(active_identity).unwrap());
     let pane_layout = || -> Vec<PaneInfo> {
         serde_json::from_slice(&fixture.success(&[
             "--session",

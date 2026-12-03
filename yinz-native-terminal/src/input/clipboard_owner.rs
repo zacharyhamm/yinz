@@ -82,7 +82,7 @@ impl Owner {
         let (stream, peer) =
             UnixStream::pair().context("create private clipboard control channel")?;
         let fd: OwnedFd = peer.into();
-        let mut child = command("serve")?
+        let mut child = command(Path::new("/proc/self/exe"), "serve")
             .stdin(Stdio::from(fd))
             .stdout(Stdio::null())
             .spawn()

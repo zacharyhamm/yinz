@@ -131,6 +131,7 @@ struct App {
     inventory_env: Arc<yinz_types::envs::EnvironmentVariables>,
     updates: Option<Updates>,
     resume: Option<PendingResume>,
+    restart_identity: Option<RestartIdentity>,
     normal_bounds: Option<resume::Bounds>,
     configure_pending: bool,
     endpoint: session::Endpoint,
@@ -232,6 +233,39 @@ struct App {
     write_timeout: Option<Duration>,
     /// Set when recovery ends the run, which the loop's handlers then exit.
     exit_requested: bool,
+}
+
+struct RestartIdentity {
+    connection: u64,
+    query: String,
+    token: String,
+    restart: Box<update_client::NativeRestart>,
+    deadline: Instant,
+}
+
+impl RestartIdentity {
+    fn verify(&self, reply: yinz_types::session_update::Reply, now: Instant) -> Result<()> {
+        anyhow::ensure!(
+            now < self.deadline
+                && reply.token == self.query
+                && reply.operation == self.restart.operation.to_string(),
+            "stale native restart identity reply"
+        );
+        let status = reply.result.map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            status["initialized"].as_bool() == Some(true)
+                && status["requesting_client"].as_u64()
+                    == Some(u64::from(self.restart.source_client.get())),
+            "native restart names a different source attachment"
+        );
+        let source: yinz_types::session_update::ServerIdentity =
+            serde_json::from_value(status).context("decode native restart source identity")?;
+        anyhow::ensure!(
+            source == self.restart.source,
+            "native restart names a different source incarnation"
+        );
+        Ok(())
+    }
 }
 
 struct PendingResume {
@@ -2049,6 +2083,7 @@ impl App {
             inventory_env: Arc::new(config.env),
             updates: None,
             resume: None,
+            restart_identity: None,
             normal_bounds: None,
             configure_pending: false,
             surfaces: None,
@@ -2368,6 +2403,7 @@ impl App {
     fn release_error_window_state(&mut self) {
         self.requests.detach();
         self.updates = None;
+        self.restart_identity = None;
         self.pending_switch = None;
         self.messages = None;
         self.sender = None;
@@ -2414,13 +2450,17 @@ impl App {
             },
             _ => None,
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.updates.is_some() && self.args.record.is_none() && self.args.duration_secs.is_none()
         {
-            self.clipboard
+            let mut clipboard = self
+                .clipboard
                 .lock()
-                .map_err(|_| anyhow!("native clipboard lock poisoned"))?
-                .enable_owner();
+                .map_err(|_| anyhow!("native clipboard lock poisoned"))?;
+            #[cfg(target_os = "linux")]
+            clipboard.enable_owner();
+            #[cfg(target_os = "macos")]
+            clipboard.pin_reader().non_fatal();
         }
         let (tx, rx) = reader_queue();
         let sender = AttachedSender(connection.sender);
@@ -2895,6 +2935,8 @@ impl App {
     fn verify_native_restart(&self, restart: &update_client::NativeRestart) -> Result<()> {
         anyhow::ensure!(
             self.resume.is_none()
+                && self.pending_switch.is_none()
+                && matches!(self.endpoint, session::Endpoint::Local)
                 && self.connection_geometry.received_frame
                 && self.args.record.is_none()
                 && self.args.duration_secs.is_none()
@@ -2984,7 +3026,12 @@ impl App {
                 maximized: window.is_maximized(),
                 fullscreen: window.fullscreen().is_some(),
             },
-            clipboard: clipboard.capture()?,
+            clipboard: clipboard.capture(
+                #[cfg(target_os = "macos")]
+                executable
+                    .parent()
+                    .context("native installation has no directory")?,
+            )?,
             selection: self.selection.migration_selection(&restart.pane_map),
         };
         #[cfg(target_os = "linux")]
@@ -3001,32 +3048,108 @@ impl App {
         Ok(record)
     }
 
-    fn handle_native_restart(&mut self, token: String, restart: update_client::NativeRestart) {
-        let sender = self.sender.as_ref().map(|sender| sender.0.clone());
-        let write_timeout = self.write_timeout;
-        let reply = |result| {
+    fn restart_reply(
+        &self,
+        token: String,
+        result: std::result::Result<update_client::ClientReply, String>,
+    ) -> Result<()> {
+        session::send_reply(
+            &self
+                .sender
+                .as_ref()
+                .context("missing native restart sender")?
+                .0,
+            ClientToServerMsg::UpdateReply(update_client::Reply { token, result }),
+            self.write_timeout,
+        )
+    }
+
+    fn request_restart_identity(
+        &mut self,
+        token: String,
+        restart: Box<update_client::NativeRestart>,
+    ) {
+        use yinz_types::session_update;
+        if let Some(pending) = &self.restart_identity
+            && pending.connection == self.connection_id
+            && pending.token == token
+        {
+            if pending.restart != restart {
+                self.restart_identity = None;
+                self.restart_reply(
+                    token,
+                    Err("native restart token reused for a different request".into()),
+                )
+                .non_fatal();
+            }
+            // An identical retry receives the original correlated result.
+            return;
+        }
+        let query = uuid::Uuid::new_v4().to_string();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let result = (|| -> Result<()> {
+            anyhow::ensure!(
+                !token.is_empty() && token.len() <= 256,
+                "invalid native restart token"
+            );
+            anyhow::ensure!(
+                self.restart_identity.is_none(),
+                "native restart identity query already pending"
+            );
+            self.verify_native_restart(&restart)?;
+            // The reader continues processing frames and window events during the query.
             session::send_reply(
-                sender.as_ref().context("missing native restart sender")?,
-                ClientToServerMsg::UpdateReply(update_client::Reply {
-                    token: token.clone(),
-                    result,
+                &self
+                    .sender
+                    .as_ref()
+                    .context("missing native restart sender")?
+                    .0,
+                ClientToServerMsg::SessionUpdate(session_update::Request {
+                    token: query.clone(),
+                    operation: restart.operation.to_string(),
+                    command: session_update::Command::Identity,
                 }),
-                write_timeout,
+                self.write_timeout,
             )
+        })();
+        if let Err(error) = result {
+            self.restart_reply(token, Err(format!("{error:#}")))
+                .non_fatal();
+            return;
+        }
+        self.restart_identity = Some(RestartIdentity {
+            connection: self.connection_id,
+            query,
+            token,
+            restart,
+            deadline,
+        });
+    }
+
+    fn finish_restart_identity(&mut self, reply: yinz_types::session_update::Reply) {
+        let Some(pending) = self
+            .restart_identity
+            .take_if(|p| p.connection == self.connection_id && p.query == reply.token)
+        else {
+            return;
         };
-        if token.is_empty() || token.len() > 256 {
-            reply(Err("invalid native restart token".into())).non_fatal();
+        // A switch or another update may have started while waiting for Identity.
+        if let Err(error) = pending
+            .verify(reply, Instant::now())
+            .and_then(|()| self.verify_native_restart(&pending.restart))
+        {
+            self.restart_reply(pending.token, Err(format!("{error:#}")))
+                .non_fatal();
             return;
         }
-        if let Err(error) = self.verify_native_restart(&restart) {
-            reply(Err(format!("{error:#}"))).non_fatal();
-            return;
-        }
+        let RestartIdentity { token, restart, .. } = pending;
         let failure = match self.prepare_native_restart(&restart) {
-            Ok(record) => reply(Ok(update_client::ClientReply::Restarting))
+            Ok(record) => self
+                .restart_reply(token, Ok(update_client::ClientReply::Restarting))
                 .and_then(|()| record.exec(&restart.installation.executable)),
             Err(error) => {
-                reply(Err(format!("{error:#}"))).non_fatal();
+                self.restart_reply(token, Err(format!("{error:#}")))
+                    .non_fatal();
                 Err(error)
             },
         };
@@ -3035,7 +3158,7 @@ impl App {
             clipboard.disarm_owner();
         }
         if let Err(error) = failure {
-            self.recover_native_restart(restart, &error);
+            self.recover_native_restart(*restart, &error);
         }
     }
 
@@ -3590,9 +3713,10 @@ impl App {
                     }
                 }
             },
+            ServerToClientMsg::SessionUpdateReply(reply) => self.finish_restart_identity(reply),
             ServerToClientMsg::UpdateRequest(request) => {
                 if let update_client::ClientRequest::NativeRestart(restart) = request.request {
-                    self.handle_native_restart(request.token, *restart);
+                    self.request_restart_identity(request.token, restart);
                     return Ok(());
                 }
                 if self.handle_native_resume_update(&request)? {
@@ -3924,6 +4048,17 @@ impl App {
     }
 
     fn retire_updates(&mut self, id: u64) {
+        if let Some(pending) = self
+            .restart_identity
+            .take_if(|pending| pending.connection == id)
+            && self.connection_id == id
+        {
+            self.restart_reply(
+                pending.token,
+                Err("native restart source attachment retired".into()),
+            )
+            .non_fatal();
+        }
         if let Some(updates) = &mut self.updates {
             updates.retire(id);
         }
@@ -5038,6 +5173,15 @@ impl ApplicationHandler<u64> for App {
             self.fail(error, event_loop);
             return;
         }
+        if let Some(pending) = self.restart_identity.take_if(|p| now >= p.deadline)
+            && pending.connection == self.connection_id
+        {
+            self.restart_reply(
+                pending.token,
+                Err("native restart source identity timed out".into()),
+            )
+            .non_fatal();
+        }
         self.sample_normal_bounds();
         self.record_window_observation();
         if self.first_frame_overdue(now) {
@@ -5077,6 +5221,9 @@ impl ApplicationHandler<u64> for App {
             self.pacer.schedule();
         }
         let mut wake = self.next_blink;
+        if let Some(pending) = &self.restart_identity {
+            wake = wake.min(pending.deadline);
+        }
         if let Some(pending) = &self.resume
             && !pending.activation_uncertain
         {

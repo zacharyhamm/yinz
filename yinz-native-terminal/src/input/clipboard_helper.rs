@@ -23,14 +23,104 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(3);
 // accounts for escaping and the other required state.
 const MESSAGE_LIMIT: usize = MAX_RESUME_BYTES * 6 + 1024;
 
-pub(super) fn command(mode: &str) -> Result<Command> {
-    #[cfg(target_os = "linux")]
-    let executable = "/proc/self/exe";
-    #[cfg(target_os = "macos")]
-    let executable = std::env::current_exe().context("locate native clipboard reader")?;
+pub(super) fn command(executable: &std::path::Path, mode: &str) -> Command {
     let mut command = Command::new(executable);
     command.arg(ARG).arg(mode).stderr(Stdio::null());
-    Ok(command)
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn running_image_path() -> Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // The kernel resolves the process's executable vnode, including after a rename.
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: proc_pidpath writes at most the supplied buffer size.
+    let len = unsafe {
+        libc::proc_pidpath(
+            std::process::id() as i32,
+            path.as_mut_ptr().cast(),
+            path.len() as u32,
+        )
+    };
+    if len <= 0 {
+        return Err(io::Error::last_os_error())
+            .context("locate the running native clipboard reader");
+    }
+    let path =
+        std::ffi::CStr::from_bytes_until_nul(&path).context("read native executable path")?;
+    Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+        path.to_bytes(),
+    )))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn open_reader_image() -> Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    // Publication can exchange the path between proc_pidpath and open.
+    for _ in 0..2 {
+        let file =
+            std::fs::File::open(running_image_path()?).context("open source clipboard reader")?;
+        let opened = file.metadata().context("inspect source clipboard reader")?;
+        let live =
+            std::fs::metadata(running_image_path()?).context("inspect running image after open")?;
+        if (opened.dev(), opened.ino()) == (live.dev(), live.ino()) {
+            return Ok(file);
+        }
+    }
+    bail!("native clipboard reader changed while opening the running image")
+}
+
+// Run a private link to the source image. Publication and rollback exchange names,
+// so compare the new link with the retained descriptor before executing it.
+#[cfg(target_os = "macos")]
+fn link_reader_image(source: &std::fs::File, reader: &std::path::Path) -> Result<bool> {
+    use std::os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    };
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH expects a writable MAXPATHLEN-sized byte buffer.
+    if unsafe { libc::fcntl(source.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } < 0 {
+        return Ok(false);
+    }
+    let path = std::ffi::CStr::from_bytes_until_nul(&path).context("read pinned reader path")?;
+    if std::fs::hard_link(std::ffi::OsStr::from_bytes(path.to_bytes()), reader).is_err() {
+        return Ok(false);
+    }
+    let linked = std::fs::symlink_metadata(reader).context("inspect linked reader image")?;
+    let pinned = source.metadata().context("inspect pinned reader image")?;
+    if (linked.dev(), linked.ino()) == (pinned.dev(), pinned.ino()) {
+        return Ok(true);
+    }
+    std::fs::remove_file(reader).context("discard link to a displaced reader image")?;
+    Ok(false)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn capture_from_image(
+    source: &mut std::fs::File,
+    directory: &std::path::Path,
+) -> Result<ClipboardState> {
+    use std::{fs, io::Seek, os::unix::fs::PermissionsExt};
+    let directory = tempfile::Builder::new()
+        .prefix(".yinz-clipboard-reader-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(directory)
+        .context("create private source clipboard reader directory")?;
+    let reader = directory.path().join("yinz");
+    #[cfg(target_os = "macos")]
+    if link_reader_image(source, &reader)? {
+        return capture(&reader);
+    }
+    // An unlinked source or a filesystem without hard links still has the open image.
+    let mut file =
+        fs::File::create_new(&reader).context("create private source clipboard reader")?;
+    source.rewind().context("rewind source clipboard reader")?;
+    io::copy(source, &mut file).context("copy source clipboard reader")?;
+    file.set_permissions(fs::Permissions::from_mode(0o500))
+        .context("enable private source clipboard reader")?;
+    drop(file);
+    capture(&reader)
 }
 
 fn desktop_snapshot() -> Result<ClipboardState> {
@@ -49,11 +139,11 @@ fn desktop_snapshot() -> Result<ClipboardState> {
 
 /// A desktop provider can stall or hand over a large value. Keep acquisition in
 /// a disposable process and bound the wait for its private reply.
-pub(crate) fn capture() -> Result<ClipboardState> {
+pub(crate) fn capture(executable: &std::path::Path) -> Result<ClipboardState> {
     let (mut stream, peer) =
         UnixStream::pair().context("create isolated clipboard reader channel")?;
     let fd: OwnedFd = peer.into();
-    let mut child = command("read")?
+    let mut child = command(executable, "read")
         .stdin(Stdio::from(fd))
         .stdout(Stdio::null())
         .spawn()
@@ -176,3 +266,7 @@ pub(super) fn receive<T: DeserializeOwned>(
     read_exact(stream, &mut payload, deadline)?;
     serde_json::from_slice(&payload).map_err(|_| anyhow!("invalid private clipboard message"))
 }
+
+#[cfg(test)]
+#[path = "../unit/clipboard_reader_image.rs"]
+mod tests;

@@ -219,6 +219,8 @@ fn dispatch(
     );
     if let Command::Identity = request.command {
         let mut value = serde_json::to_value(identity()).context("encode server incarnation")?;
+        // The router supplies the ID of this socket, independent of the request payload.
+        value["requesting_client"] = client.get().into();
         value["initialized"] = serde_json::Value::Bool(
             data.read()
                 .to_anyhow()

@@ -9,6 +9,8 @@ pub type ClipboardHandle = Arc<Mutex<Clipboard>>;
 
 pub struct Clipboard {
     backend: Backend,
+    #[cfg(target_os = "macos")]
+    reader_image: Option<std::fs::File>,
     #[cfg(target_os = "linux")]
     keep_owner: bool,
     #[cfg(target_os = "linux")]
@@ -33,6 +35,8 @@ impl Clipboard {
                     clipboard: text(&saved.regular),
                     primary: text(&saved.primary),
                 },
+                #[cfg(target_os = "macos")]
+                reader_image: None,
                 #[cfg(target_os = "linux")]
                 keep_owner: false,
                 #[cfg(target_os = "linux")]
@@ -48,6 +52,8 @@ impl Clipboard {
         match arboard::Clipboard::new() {
             Ok(clipboard) => Self {
                 backend: Backend::System(Box::new(clipboard)),
+                #[cfg(target_os = "macos")]
+                reader_image: None,
                 #[cfg(target_os = "linux")]
                 keep_owner: false,
                 #[cfg(target_os = "linux")]
@@ -69,6 +75,8 @@ impl Clipboard {
                 clipboard: String::new(),
                 primary: String::new(),
             },
+            #[cfg(target_os = "macos")]
+            reader_image: None,
             #[cfg(target_os = "linux")]
             keep_owner: false,
             #[cfg(target_os = "linux")]
@@ -92,8 +100,21 @@ impl Clipboard {
         Ok(())
     }
 
-    pub(crate) fn capture(&mut self) -> anyhow::Result<crate::resume::ClipboardState> {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pin_reader(&mut self) -> anyhow::Result<()> {
+        if matches!(self.backend, Backend::System(_)) && self.reader_image.is_none() {
+            self.reader_image = Some(super::clipboard_helper::open_reader_image()?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture(
+        &mut self,
+        #[cfg(target_os = "macos")] directory: &std::path::Path,
+    ) -> anyhow::Result<crate::resume::ClipboardState> {
         use crate::resume::{ClipboardState, ClipboardText};
+        #[cfg(target_os = "macos")]
+        self.pin_reader()?;
         match &mut self.backend {
             Backend::Memory { clipboard, primary } => Ok(ClipboardState {
                 memory: true,
@@ -102,8 +123,19 @@ impl Clipboard {
                 #[cfg(target_os = "linux")]
                 lease: None,
             }),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Backend::System(_) => super::clipboard_helper::capture(),
+            #[cfg(target_os = "linux")]
+            Backend::System(_) => {
+                super::clipboard_helper::capture(std::path::Path::new("/proc/self/exe"))
+            },
+            #[cfg(target_os = "macos")]
+            Backend::System(_) => {
+                use yinz_runtime::errors::prelude::*;
+                let source = self
+                    .reader_image
+                    .as_mut()
+                    .context("no pinned clipboard reader")?;
+                super::clipboard_helper::capture_from_image(source, directory)
+            },
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             Backend::System(clipboard) => Ok(ClipboardState {
                 memory: false,

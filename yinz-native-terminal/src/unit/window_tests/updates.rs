@@ -860,3 +860,82 @@ fn check_inventory(mut app: App, mut peer: Peer, executable: &Path, selected: &P
         assert_eq!(inventory.capabilities.source_binary_sha256, None);
     }
 }
+
+#[test]
+fn native_resume_restart_checks_original_client_and_incarnation_on_renamed_attachment() {
+    use yinz_types::session_update;
+    let (helper, mut app, mut peer) = Helper::new();
+    let operation = uuid::Uuid::new_v4();
+    peer.start(
+        &mut app,
+        "publish",
+        Work::Publish {
+            operation: operation.to_string(),
+        },
+    );
+    assert_eq!(peer.complete(&mut app, "publish"), value("publish"));
+    let retired = format!(".retired-{operation}");
+    peer.message(
+        &mut app,
+        ServerToClientMsg::RenamedSession {
+            name: retired.clone().into(),
+        },
+    );
+    let restart = serde_json::from_value::<update_client::NativeRestart>(serde_json::json!({
+        "operation": operation, "attempt": uuid::Uuid::new_v4(), "source_client": 7,
+        "source_name": retired, "source": { "server_pid": 10, "server_instance": "source" },
+        "destination": { "server_pid": 11, "server_instance": "destination" },
+        "target": { "name": "local" },
+        "installation": {
+            "host": uuid::Uuid::new_v4(), "executable": helper.path("helper"),
+            "data_dir": helper.0.path(), "target": "target", "installed_version": "1",
+            "running_version": "1", "capabilities": { "build_version":"1", "client_server":1,
+                "ssh_bootstrap":1, "update":1, "migration":1 }
+        }
+    }))
+    .unwrap();
+    for (client, instance, expired, expected) in [
+        (3, "source", false, "different source attachment"),
+        (7, "other", false, "different source incarnation"),
+        (7, "source", true, "stale native restart identity reply"),
+        (7, "source", false, "different update data directory"),
+    ] {
+        let request = ServerToClientMsg::UpdateRequest(Request {
+            token: "restart".into(),
+            request: ClientRequest::NativeRestart(Box::new(restart.clone())),
+        });
+        peer.message(&mut app, request.clone());
+        peer.message(&mut app, request);
+        let ClientToServerMsg::SessionUpdate(query) = peer.receive() else {
+            panic!("expected source Identity query")
+        };
+        assert!(matches!(query.command, session_update::Command::Identity));
+        assert_eq!(query.operation, operation.to_string());
+        let mut status = serde_json::to_value(&restart.source).unwrap();
+        status["initialized"] = true.into();
+        status["requesting_client"] = client.into();
+        status["server_instance"] = instance.into();
+        let mut reply = session_update::Reply {
+            token: "unrelated".into(),
+            operation: query.operation,
+            result: Ok(status),
+        };
+        peer.message(
+            &mut app,
+            ServerToClientMsg::SessionUpdateReply(reply.clone()),
+        );
+        assert!(app.restart_identity.is_some());
+        reply.token = query.token;
+        if expired {
+            app.restart_identity.as_mut().unwrap().deadline = Instant::now();
+        }
+        peer.message(&mut app, ServerToClientMsg::SessionUpdateReply(reply));
+        let ClientToServerMsg::UpdateReply(reply) = peer.receive() else {
+            panic!("expected restart result")
+        };
+        assert_eq!(reply.token, "restart");
+        let error = reply.result.unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(app.restart_identity.is_none());
+    }
+}
