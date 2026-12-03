@@ -35,6 +35,17 @@ impl Selection {
         }
     }
 
+    fn aligned_to_units(mut self, buffer: &ScreenBuffer) -> Self {
+        let (start, end) = if self.anchor <= self.head {
+            (&mut self.anchor, &mut self.head)
+        } else {
+            (&mut self.head, &mut self.anchor)
+        };
+        start.1 = buffer.unit_span(start.0, start.1).start;
+        end.1 = buffer.unit_span(end.0, end.1).end - 1;
+        self
+    }
+
     pub fn rows(&self) -> std::ops::RangeInclusive<usize> {
         let (start, end) = self.ordered();
         start.0..=end.0
@@ -133,6 +144,24 @@ impl SelectionPane {
 struct FinalizedSelection {
     pane: SelectionPane,
     capture: CapturedSelection,
+}
+
+impl FinalizedSelection {
+    fn valid_location(
+        &self,
+        state: &TerminalState,
+        damage: &crate::emulation::damage::Damage,
+    ) -> bool {
+        self.pane.matches(state) && self.capture.valid_location(state, damage, source_geometry)
+    }
+}
+
+// Mouse reporting changes input routing without moving or obscuring a selection.
+fn source_geometry(pane: &PaneRect) -> PaneRect {
+    PaneRect {
+        flags: pane.flags & !PANE_WANTS_MOUSE,
+        ..*pane
+    }
 }
 
 impl SourceSelection {
@@ -343,9 +372,7 @@ impl LocalSelection {
     pub(crate) fn source_selection(&self, state: &TerminalState) -> Option<SourceSelection> {
         let finalized = self.finalized.as_ref()?;
         let capture = &finalized.capture;
-        if !finalized.pane.matches(state)
-            || !capture.valid_location(state, &crate::emulation::damage::Damage::Everything)
-        {
+        if !finalized.valid_location(state, &crate::emulation::damage::Damage::Everything) {
             return None;
         }
         let region = Region::of(state, capture.pane_index)?;
@@ -357,7 +384,7 @@ impl LocalSelection {
             capture.selected,
             capture.reverse,
         )?;
-        if Some(range) != self.range {
+        if range != self.range?.aligned_to_units(state.screen()) {
             return None;
         }
         let saved = SourceSelection {
@@ -453,7 +480,9 @@ impl LocalSelection {
                 if self.pending == Some(size) {
                     self.pending = None;
                 }
-            } else if self.range.is_some() && !capture.valid_location(state, &applied.damage) {
+            } else if self.range.is_some()
+                && !capture.valid_location(state, &applied.damage, |pane| *pane)
+            {
                 self.range = None;
                 capture.location = None;
             }
@@ -464,9 +493,10 @@ impl LocalSelection {
             self.drag_source = None;
         }
         if applied.cleared
-            || self.finalized.as_ref().is_some_and(|saved| {
-                !saved.pane.matches(state) || !saved.capture.valid_location(state, &applied.damage)
-            })
+            || self
+                .finalized
+                .as_ref()
+                .is_some_and(|saved| !saved.valid_location(state, &applied.damage))
         {
             self.finalized = None;
         }
@@ -566,11 +596,17 @@ impl CapturedSelection {
         &self,
         state: &crate::emulation::terminal::TerminalState,
         damage: &crate::emulation::damage::Damage,
+        geometry: impl Fn(&PaneRect) -> PaneRect,
     ) -> bool {
         let Some(location) = &self.location else {
             return false;
         };
-        if !location.panes.iter().eq(scene_panes(state)) {
+        if !location
+            .panes
+            .iter()
+            .map(&geometry)
+            .eq(scene_panes(state).map(&geometry))
+        {
             return false;
         }
         let affected = |row| match damage {
@@ -668,14 +704,11 @@ fn verified_source(state: &TerminalState, source: PaneAssociation, rect: PaneRec
         .filter(|entry| entry.terminal == source.terminal || entry.supervisor == source.supervisor);
     matching.next() == Some(&source)
         && matching.next().is_none()
-        && state.geometry().panes.get(pane).is_some_and(|current| {
-            // Mouse reporting can change during a local drag without moving its source.
-            let geometry = |pane: PaneRect| PaneRect {
-                flags: pane.flags & !PANE_WANTS_MOUSE,
-                ..pane
-            };
-            geometry(*current) == geometry(rect)
-        })
+        && state
+            .geometry()
+            .panes
+            .get(pane)
+            .is_some_and(|current| source_geometry(current) == source_geometry(&rect))
         && unoccluded_pane(state, pane)
 }
 
