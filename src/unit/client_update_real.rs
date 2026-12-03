@@ -676,6 +676,21 @@ fn attached_client_update_reexecs_published_inode_preserving_input_focus_and_ter
 }
 
 #[test]
+#[cfg(feature = "native-terminal")]
+fn native_resume_entry_reports_the_record_decoder() {
+    #[cfg(target_os = "linux")]
+    let owner = Some(yinz_native_terminal::CLIPBOARD_OWNER_REVISION);
+    #[cfg(not(target_os = "linux"))]
+    let owner = None;
+    yinz_client::update::require_native_successor(
+        &Fixture::built_binary(),
+        owner,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+}
+
+#[test]
 fn native_resume_server_rejects_unissued_claims_before_attach() {
     use yinz_types::{
         input::cli_assets::CliAssets,

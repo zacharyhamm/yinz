@@ -24,6 +24,7 @@ use yinz_types::{data::SessionConnection, update_client::RESUME_ARG};
 const FILE_PREFIX: &str = ".yinz-client-resume-";
 const DIR_PREFIX: &str = ".yr-";
 pub const MAX_RESUME_BYTES: usize = 4 * 1024 * 1024;
+pub const NATIVE_RECORD_VERSION: u32 = 1;
 pub const OWNER_SOCKET: &str = "owner.sock";
 
 #[derive(Debug, Clone, Serialize)]
@@ -175,7 +176,8 @@ fn kind(bytes: &[u8]) -> Result<Kind> {
     match (header.kind, header.version) {
         (None, None) => Ok(Kind::Ansi),
         (Some(kind), Some(version))
-            if kind.as_str() == Some("native") && version.as_u64() == Some(1) =>
+            if kind.as_str() == Some("native")
+                && version.as_u64() == Some(u64::from(NATIVE_RECORD_VERSION)) =>
         {
             Ok(Kind::Native)
         },
@@ -438,7 +440,7 @@ impl NativeRecord {
             &mut self.file,
             &NativeEnvelope {
                 kind: "native".into(),
-                version: 1,
+                version: NATIVE_RECORD_VERSION,
                 state,
             },
         )?;

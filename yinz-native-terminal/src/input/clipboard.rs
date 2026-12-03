@@ -115,17 +115,28 @@ impl Clipboard {
         }
     }
 
+    pub(crate) fn owner_revision(&self) -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            self.owner
+                .as_ref()
+                .map(|_| super::clipboard_owner::REVISION)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn arm_owner(
         &mut self,
-        executable: &std::path::Path,
         record: &std::path::Path,
         operation: uuid::Uuid,
     ) -> anyhow::Result<Option<super::clipboard_owner::Lease>> {
         let Some(owner) = &mut self.owner else {
             return Ok(None);
         };
-        super::clipboard_owner::verify_successor(executable)?;
         let lease = super::clipboard_owner::Lease::new(record, operation)?;
         owner.arm(record.to_owned(), lease.clone())?;
         Ok(Some(lease))

@@ -2955,6 +2955,11 @@ impl App {
             .clipboard
             .lock()
             .map_err(|_| anyhow!("native clipboard lock poisoned"))?;
+        yinz_client::update::require_native_successor(
+            executable,
+            clipboard.owner_revision(),
+            Duration::from_secs(3),
+        )?;
         let mut record = yinz_client::update::resume::NativeRecord::create(&self.paths)?;
         let mut state = NativeResume {
             operation: restart.operation,
@@ -2984,8 +2989,7 @@ impl App {
         };
         #[cfg(target_os = "linux")]
         {
-            state.clipboard.lease =
-                clipboard.arm_owner(executable, &record.path(), restart.operation)?;
+            state.clipboard.lease = clipboard.arm_owner(&record.path(), restart.operation)?;
         }
         state.validate()?;
         if let Err(error) = record.write(&state) {

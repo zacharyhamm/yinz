@@ -210,12 +210,60 @@ fn clipboard_owner_rejects_unversioned_adoption_acknowledgement() {
 }
 
 #[test]
-fn clipboard_owner_checks_published_successor_revision() {
+fn native_resume_checks_published_successor_and_clipboard_owner_revisions() {
+    use yinz_client::update::{require_native_successor, resume::NATIVE_RECORD_VERSION};
+
     let directory = tempfile::tempdir().unwrap();
-    for (name, revision, compatible) in [
-        ("matching", Some(REVISION), true),
-        ("different", Some(REVISION + 1), false),
-        ("absent", None, false),
+    for (name, record_version, owner_revision, required_owner, expected_error) in [
+        (
+            "matching",
+            Some(NATIVE_RECORD_VERSION),
+            Some(REVISION),
+            Some(REVISION),
+            None,
+        ),
+        (
+            "different-owner",
+            Some(NATIVE_RECORD_VERSION),
+            Some(REVISION + 1),
+            Some(REVISION),
+            Some("incompatible with the live clipboard owner"),
+        ),
+        (
+            "absent-owner",
+            Some(NATIVE_RECORD_VERSION),
+            None,
+            Some(REVISION),
+            Some("incompatible with the live clipboard owner"),
+        ),
+        (
+            "no-live-owner",
+            Some(NATIVE_RECORD_VERSION),
+            None,
+            None,
+            None,
+        ),
+        (
+            "different-record",
+            Some(NATIVE_RECORD_VERSION + 1),
+            Some(REVISION),
+            Some(REVISION),
+            Some("cannot decode this native resume record"),
+        ),
+        (
+            "absent-record",
+            None,
+            Some(REVISION),
+            Some(REVISION),
+            Some("cannot decode this native resume record"),
+        ),
+        (
+            "absent-record-no-live-owner",
+            None,
+            None,
+            None,
+            Some("cannot decode this native resume record"),
+        ),
     ] {
         let executable = directory.path().join(name);
         let mut report = serde_json::json!({
@@ -225,18 +273,23 @@ fn clipboard_owner_checks_published_successor_revision() {
             "update": 1,
             "migration": 1,
         });
-        if let Some(revision) = revision {
+        if let Some(version) = record_version {
+            report["native_resume_record"] = version.into();
+        }
+        if let Some(revision) = owner_revision {
             report["native_clipboard_owner"] = revision.into();
         }
         yinz_test_support::write_warm_script(
             &executable,
             &format!("[ \"$1\" = '--update-capabilities' ] || exit 1\nprintf '%s\\n' '{report}'\n"),
         );
-        let result = verify_successor(&executable);
-        if compatible {
-            result.unwrap();
-        } else {
-            assert!(result.unwrap_err().to_string().contains("incompatible"));
+        let result = require_native_successor(&executable, required_owner, TIMEOUT);
+        match expected_error {
+            None => result.unwrap(),
+            Some(message) => {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains(message), "{name}: {error:#}");
+            },
         }
     }
 }

@@ -85,10 +85,6 @@ fn helper(mode: &str) -> Command {
     command
 }
 
-pub(crate) fn verify_successor(executable: &Path) -> Result<()> {
-    yinz_client::update::require_clipboard_owner_revision(executable, REVISION, TIMEOUT)
-}
-
 impl Owner {
     pub fn start() -> Result<Self> {
         let (stream, peer) =

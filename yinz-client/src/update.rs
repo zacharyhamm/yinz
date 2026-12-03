@@ -337,11 +337,10 @@ impl Updates {
     }
 }
 
-/// Check the published successor before handing it a live Linux clipboard owner.
-#[cfg(target_os = "linux")]
-pub fn require_clipboard_owner_revision(
+/// Check the published executable before handing it a native record or a live clipboard owner.
+pub fn require_native_successor(
     executable: &Path,
-    revision: u32,
+    clipboard_owner_revision: Option<u32>,
     timeout: Duration,
 ) -> Result<()> {
     let output = yinz_process::ssh::response_output(
@@ -349,15 +348,20 @@ pub fn require_clipboard_owner_revision(
         timeout,
         None,
     )
-    .context("query replacement executable's clipboard owner revision")?;
+    .context("query native replacement executable capabilities")?;
     anyhow::ensure!(
         output.status.success(),
-        "replacement executable could not report its clipboard owner revision"
+        "replacement executable could not report its native update capabilities"
     );
     let capabilities: yinz_types::session_update::Capabilities =
         serde_json::from_slice(&output.stdout).context("decode replacement update capabilities")?;
     anyhow::ensure!(
-        capabilities.native_clipboard_owner == Some(revision),
+        capabilities.native_resume_record == Some(resume::NATIVE_RECORD_VERSION),
+        "replacement executable cannot decode this native resume record"
+    );
+    anyhow::ensure!(
+        clipboard_owner_revision.is_none()
+            || capabilities.native_clipboard_owner == clipboard_owner_revision,
         "replacement executable is incompatible with the live clipboard owner"
     );
     Ok(())

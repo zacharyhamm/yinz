@@ -37,7 +37,7 @@ def main():
 
         capabilities = run("--update-capabilities")
         assert capabilities.returncode == 0, capabilities.stderr.decode()
-        assert not json.loads(capabilities.stdout).get("native_resume")
+        assert "native_resume_record" not in json.loads(capabilities.stdout)
         failure = run("--resume-client", resume)
         assert failure.returncode != 0, "feature-disabled CLI accepted a native resume"
         assert b"this build does not support native client resume" in failure.stderr
