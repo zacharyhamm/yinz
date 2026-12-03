@@ -627,7 +627,7 @@ fn captured_context_damage_erases_highlight_on_an_undamaged_selected_row() {
         p.text(1, 0, "ABCDsuffix");
     });
     let mut selection = LocalSelection::default();
-    selection.start(1, 0);
+    selection.start(&state, 1, 0);
     selection.extend(1, 3);
     selection.resizing(&state, 4, 10);
     let repaint = Painter::frame(4, 10, |p| {

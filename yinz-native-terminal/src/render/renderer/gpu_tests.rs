@@ -558,7 +558,7 @@ fn resize_repaint_reanchors_copy_and_gpu_highlight(cell_metrics: bool) {
     let mut state = crate::emulation::terminal::TerminalState::new(5, 80);
     let mut selection = LocalSelection::default();
     selection.apply_frame(&mut state, &old_frame).unwrap();
-    selection.start(0, 70);
+    selection.start(&state, 0, 70);
     selection.extend(0, 73);
     let expected_range = Selection::at(1, 10).extended_to(1, 13);
     with_renderer(|renderer| {
@@ -675,7 +675,7 @@ fn font_faces_new_selection_during_resize_reanchors_copy_and_gpu_highlight() {
     let mut state = crate::emulation::terminal::TerminalState::new(5, 80);
     let mut selection = LocalSelection::default();
     selection.apply_frame(&mut state, &old_frame).unwrap();
-    selection.start(0, 70);
+    selection.start(&state, 0, 70);
     selection.extend(0, 73);
     let old_range = Selection::at(1, 10).extended_to(1, 13);
     let expected = Selection::at(1, 30).extended_to(1, 33);
@@ -699,7 +699,7 @@ fn font_faces_new_selection_during_resize_reanchors_copy_and_gpu_highlight() {
         );
         selection.resizing(&state, 5, 60);
         // This press cancels ABCD while the old grid is still displayed.
-        selection.start(1, 10);
+        selection.start(&state, 1, 10);
         selection.extend(1, 13);
         assert_eq!(selection.text(state.screen()).as_deref(), Some("WXYZ"));
         let applied = selection.apply_frame(&mut state, &old_frame).unwrap();
@@ -781,7 +781,7 @@ fn ligatures_live_toggles_match_fresh_pixels_and_preserve_copy_cursor_and_cells(
         let mut state = font_state();
         Painter::apply(&mut state, |p| p.cursor(0, cursor_col, CursorShape::Beam));
         let mut selection = LocalSelection::default();
-        selection.start(0, 3);
+        selection.start(&state, 0, 3);
         selection.extend(0, 4);
         let range = selection.range();
         let cursor = state.cursor_position();
@@ -885,7 +885,7 @@ fn font_features_live_reloads_match_fresh_pixels_and_preserve_copy_cursor_and_ce
         let mut state = font_state();
         Painter::apply(&mut state, |p| p.cursor(0, cursor_col, CursorShape::Beam));
         let mut selection = LocalSelection::default();
-        selection.start(0, 3);
+        selection.start(&state, 0, 3);
         selection.extend(0, 4);
         let range = selection.range();
         let cursor = state.cursor_position();

@@ -167,6 +167,7 @@ struct App {
     pointer: (f64, f64),
     scroll: ScrollAccumulator,
     buttons: (bool, bool, bool),
+    local_left_press: bool,
     buttons_pressed_before_repaint: HashSet<MouseButton>,
     selection: LocalSelection,
     mouse_mode: bool,
@@ -1973,6 +1974,7 @@ impl App {
             pointer: (0.0, 0.0),
             scroll: ScrollAccumulator::default(),
             buttons: (false, false, false),
+            local_left_press: false,
             buttons_pressed_before_repaint: HashSet::new(),
             selection: LocalSelection::default(),
             mouse_mode: true,
@@ -2956,7 +2958,7 @@ impl App {
         self.action(Action::MouseEvent {
             event: MouseEvent {
                 event_type: kind,
-                left: self.buttons.0,
+                left: self.buttons.0 && !self.local_left_press,
                 right: self.buttons.1,
                 middle: self.buttons.2,
                 wheel_up: wheel.0,
@@ -3858,16 +3860,23 @@ impl App {
                 if !pane_ready {
                     return Ok(());
                 }
-                if self.buttons.0 && self.selection.dragging() {
-                    let (row, col) = self.cell();
-                    self.selection.extend(row, col);
-                    self.pacer.schedule();
+                if self.buttons.0 && self.local_left_press {
+                    if self.selection.dragging() {
+                        let (row, col) = self.cell();
+                        self.selection.extend(row, col);
+                        self.pacer.schedule();
+                    }
                 } else if self.mouse_mode {
                     self.mouse(MouseEventType::Motion, (false, false, false, false))?;
                 }
             },
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
+                let was_local =
+                    button == MouseButton::Left && std::mem::take(&mut self.local_left_press);
+                if button == MouseButton::Left && !pressed {
+                    self.buttons.0 = false;
+                }
                 if button == MouseButton::Left && (pressed || !pane_ready) {
                     self.selection.cancel_drag();
                 }
@@ -3894,17 +3903,21 @@ impl App {
                         links::run_at(self.state.screen(), row, col)
                     }
                 {
+                    self.local_left_press = true;
                     open_link(&link.uri);
                 } else if button == MouseButton::Left
                     && pressed
                     && (self.modifiers.shift_key() || !self.mouse_mode)
                 {
                     let (row, col) = self.cell();
-                    self.selection.start(row, col);
+                    self.local_left_press = true;
+                    self.selection.start(&self.state, row, col);
                     self.pacer.schedule();
-                } else if button == MouseButton::Left && !pressed && self.selection.dragging() {
-                    self.selection.finalize_selection(&self.state);
-                    self.pacer.schedule();
+                } else if !pressed && was_local {
+                    if self.selection.dragging() {
+                        self.selection.finalize_selection(&self.state);
+                        self.pacer.schedule();
+                    }
                 } else if button == MouseButton::Middle
                     && pressed
                     && self.settings.middle_click_paste.unwrap_or(true)

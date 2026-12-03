@@ -1038,6 +1038,58 @@ fn point_at(app: &mut App, row: usize, column: usize) {
 }
 
 #[test]
+fn local_link_and_canceled_drag_consume_motion_and_release() {
+    const URI: &str = "https://example.org/link";
+    let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
+    crate::testing::painter::Painter::apply(&mut app.state, |p| {
+        p.links(&[(1, URI)]);
+        p.linked(0, 0, "link", 1);
+    });
+    peer.message(&mut app, ServerToClientMsg::SetMouseMode { enabled: false });
+    point_at(&mut app, 0, 0);
+    peer.message(&mut app, ServerToClientMsg::SetMouseMode { enabled: true });
+    links::launch::forget_opened();
+    app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    left_button(&mut app, ElementState::Pressed);
+    assert_eq!(links::launch::opened()[0].1, URI);
+    point_at(&mut app, 0, 1);
+    left_button(&mut app, ElementState::Released);
+
+    app.modifiers = ModifiersState::SHIFT;
+    left_button(&mut app, ElementState::Pressed);
+    assert!(app.selection.dragging());
+    app.event(WindowEvent::Focused(false), || panic!()).unwrap();
+    assert!(!app.selection.dragging());
+    assert_eq!(
+        peer.receive(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: false }
+    );
+    app.modifiers = ModifiersState::empty();
+    point_at(&mut app, 0, 2);
+    left_button(&mut app, ElementState::Released);
+
+    // The next ordinary session gesture is the first mouse input on the wire.
+    left_button(&mut app, ElementState::Pressed);
+    point_at(&mut app, 0, 3);
+    left_button(&mut app, ElementState::Released);
+    for kind in [
+        MouseEventType::Press,
+        MouseEventType::Motion,
+        MouseEventType::Release,
+    ] {
+        let ClientToServerMsg::Action {
+            action: Action::MouseEvent { event },
+            ..
+        } = peer.receive()
+        else {
+            panic!("expected a session mouse event");
+        };
+        assert_eq!(event.event_type, kind);
+        assert!(event.left);
+    }
+}
+
+#[test]
 fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     use crate::resume::{Bounds, NativeResume};
     use capture::CaptureIdentity;
@@ -1248,17 +1300,44 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         .get("selection")
         .is_none());
 
+    // The press belongs to the old supervisor even if the pane is replaced at
+    // identical coordinates and the session starts mouse reporting before release.
+    point_at(&mut app, 0, 0);
+    left_button(&mut app, ElementState::Pressed);
+    point_at(&mut app, 0, 3);
+    source.message(
+        &mut app,
+        ServerToClientMsg::RenderFrame {
+            frame: replace_supervisor(*b"012345abcdef", 3),
+        },
+    );
+    assert_eq!(
+        source.receive(),
+        ClientToServerMsg::RenderFrameAck { seq: 3 }
+    );
+    source.message(&mut app, ServerToClientMsg::SetMouseMode { enabled: true });
+    left_button(&mut app, ElementState::Released);
+    let changed_during_drag = capture(&mut app, id, &current, true);
+    assert!(changed_during_drag.get("selection").is_none());
+    assert_eq!(changed_during_drag["window"], saved["window"]);
+    assert_eq!(changed_during_drag["clipboard"], saved["clipboard"]);
+    assert_eq!(
+        app.selection.text(app.state.screen()).as_deref(),
+        Some("hell")
+    );
+    source.message(&mut app, ServerToClientMsg::SetMouseMode { enabled: false });
+
     point_at(&mut app, 0, 0);
     left_button(&mut app, ElementState::Pressed);
     point_at(&mut app, 0, 3);
     left_button(&mut app, ElementState::Released);
     assert!(app.selection.source_selection(&app.state).is_some());
-    let mut duplicate = FrameBuilder::new(18, 2, 3);
+    let mut duplicate = FrameBuilder::new(18, 2, 4);
     duplicate.push_geometry(&GeometryRecord { panes: vec![pane] });
     duplicate.push_pane_associations(&[PaneAssociation {
         pane: 0,
         terminal: TerminalId::new(4),
-        supervisor: *b"abcdef012345",
+        supervisor: *b"012345abcdef",
     }]);
     duplicate.push_row(
         1,
@@ -1279,12 +1358,12 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     );
     assert_eq!(
         source.receive(),
-        ClientToServerMsg::RenderFrameAck { seq: 3 }
+        ClientToServerMsg::RenderFrameAck { seq: 4 }
     );
     let ambiguous = capture(&mut app, id, &current, true);
     assert!(ambiguous.get("selection").is_none());
     assert_eq!(ambiguous["clipboard"], saved["clipboard"]);
-    let mut unmapped = FrameBuilder::new(18, 2, 4);
+    let mut unmapped = FrameBuilder::new(18, 2, 5);
     unmapped.set_full_repaint(true);
     source.message(
         &mut app,
@@ -1294,13 +1373,13 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     );
     assert_eq!(
         source.receive(),
-        ClientToServerMsg::RenderFrameAck { seq: 4 }
+        ClientToServerMsg::RenderFrameAck { seq: 5 }
     );
     let stale = capture(&mut app, id, &current, true);
     assert!(stale.get("selection").is_none());
     assert_eq!(stale["window"], saved["window"]);
     assert_eq!(stale["clipboard"], saved["clipboard"]);
-    let mut large = FrameBuilder::new(2050, 1, 5);
+    let mut large = FrameBuilder::new(2050, 1, 6);
     large.set_full_repaint(true);
     large.push_geometry(&GeometryRecord {
         panes: vec![PaneRect {
@@ -1313,7 +1392,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     large.push_pane_associations(&[PaneAssociation {
         pane: 0,
         terminal: TerminalId::new(4),
-        supervisor: *b"abcdef012345",
+        supervisor: *b"012345abcdef",
     }]);
     source.message(
         &mut app,
@@ -1323,9 +1402,9 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     );
     assert_eq!(
         source.receive(),
-        ClientToServerMsg::RenderFrameAck { seq: 5 }
+        ClientToServerMsg::RenderFrameAck { seq: 6 }
     );
-    app.selection.start(0, 0);
+    app.selection.start(&app.state, 0, 0);
     app.selection.extend(0, 2048);
     app.selection.finalize_selection(&app.state);
     let oversized = capture(&mut app, id, &current, true);

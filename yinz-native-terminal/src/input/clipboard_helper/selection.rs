@@ -7,7 +7,9 @@ use std::{
     os::fd::AsFd,
     time::{Duration, Instant},
 };
-use wl_clipboard_rs::paste::{get_contents, ClipboardType, Error as WaylandError, MimeType, Seat};
+use wl_clipboard_rs::paste::{
+    get_contents, get_mime_types_ordered, ClipboardType, Error as WaylandError, MimeType, Seat,
+};
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -135,8 +137,19 @@ fn unique_seat<T>(mut seats: impl Iterator<Item = T>) -> Option<T> {
 fn wayland(seat: &WaylandSeat, selection: ClipboardType, deadline: Instant) -> ClipboardText {
     // Request the pinned name on the offer connection and verify that its registry
     // global still identifies the sole seat, even if a hotplug reused the name.
-    let result = match get_contents(selection, Seat::Specific(&seat.name), MimeType::Text) {
-        Ok((pipe, mime)) => wayland_text(pipe, &mime, deadline),
+    let pinned = Seat::Specific(&seat.name);
+    let transfer = get_mime_types_ordered(selection, pinned).and_then(|offers| {
+        let Some(mime) = wayland_text_offer(&offers) else {
+            return Err(WaylandError::NoMimeType);
+        };
+        if Instant::now() >= deadline {
+            return Ok(ClipboardText::Indeterminate);
+        }
+        get_contents(selection, pinned, MimeType::Specific(mime))
+            .map(|(pipe, mime)| wayland_text(pipe, &mime, deadline))
+    });
+    let result = match transfer {
+        Ok(text) => text,
         Err(WaylandError::ClipboardEmpty) => ClipboardText::Absent,
         Err(WaylandError::PrimarySelectionUnsupported) => ClipboardText::Unsupported,
         Err(_) => ClipboardText::Indeterminate,
@@ -146,6 +159,20 @@ fn wayland(seat: &WaylandSeat, selection: ClipboardType, deadline: Instant) -> C
     } else {
         ClipboardText::Indeterminate
     }
+}
+
+fn wayland_text_offer(offers: &[String]) -> Option<&str> {
+    // Keep wl-clipboard's preferred text types, then the provider's order among
+    // the remaining encodings we can actually decode.
+    offers
+        .iter()
+        .map(String::as_str)
+        .filter(|mime| wayland_utf8(mime))
+        .min_by_key(|mime| match *mime {
+            "text/plain;charset=utf-8" => 0,
+            "UTF8_STRING" => 1,
+            _ => 2,
+        })
 }
 
 fn wayland_text(pipe: impl Read + AsFd, mime: &str, deadline: Instant) -> ClipboardText {

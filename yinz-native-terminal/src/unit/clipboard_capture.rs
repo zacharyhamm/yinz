@@ -99,3 +99,31 @@ fn native_capture_wayland_text_respects_the_offer_encoding() {
         ClipboardText::Indeterminate
     ));
 }
+
+#[test]
+fn native_capture_wayland_selects_a_decodable_alternative() {
+    let select = |offers: &[&str]| {
+        let offers = offers
+            .iter()
+            .map(|mime| (*mime).to_owned())
+            .collect::<Vec<_>>();
+        wayland_text_offer(&offers).map(str::to_owned)
+    };
+    for offers in [
+        ["STRING", "text/plain"],
+        ["text/plain", "STRING"],
+        ["text/plain;charset=utf-16le", "text/plain"],
+    ] {
+        assert_eq!(select(&offers).as_deref(), Some("text/plain"));
+    }
+    assert_eq!(select(&["STRING", "text/plain;charset=utf-16le"]), None);
+    assert_eq!(
+        select(&[
+            "text/html;charset=utf-8",
+            "UTF8_STRING",
+            "text/plain;charset=utf-8"
+        ])
+        .as_deref(),
+        Some("text/plain;charset=utf-8")
+    );
+}

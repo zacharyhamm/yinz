@@ -85,14 +85,15 @@ impl Selection {
 #[derive(Default)]
 pub(crate) struct LocalSelection {
     dragging: bool,
+    drag_source: Option<SelectionPane>,
     range: Option<Selection>,
     captured: Option<CapturedSelection>,
     pending: Option<(usize, usize)>,
     finalized: Option<FinalizedSelection>,
 }
 
-/// Selection text and neighboring display units. Pane identity comes from the exact frame
-/// that finalized the drag.
+/// Selection text and neighboring display units from the release frame, bound to the
+/// continuously verified pane on which the drag started.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SourceSelection {
@@ -103,10 +104,34 @@ pub(crate) struct SourceSelection {
     reverse: bool,
 }
 
-struct FinalizedSelection {
+#[derive(Clone, Copy)]
+struct SelectionPane {
     generation: u64,
     source: PaneAssociation,
     rect: PaneRect,
+}
+
+impl SelectionPane {
+    fn at(state: &TerminalState, row: usize, col: usize) -> Option<Self> {
+        let source = state.pane_associations().iter().copied().find(|entry| {
+            state.geometry().panes[usize::from(entry.pane)].content_contains(col as u16, row as u16)
+        })?;
+        let pane = Self {
+            generation: state.negotiation_generation(),
+            source,
+            rect: state.geometry().panes[usize::from(source.pane)],
+        };
+        pane.matches(state).then_some(pane)
+    }
+
+    fn matches(self, state: &TerminalState) -> bool {
+        self.generation == state.negotiation_generation()
+            && verified_source(state, self.source, self.rect)
+    }
+}
+
+struct FinalizedSelection {
+    pane: SelectionPane,
     capture: CapturedSelection,
 }
 
@@ -262,9 +287,10 @@ impl LocalSelection {
         *self = Self::default();
     }
 
-    pub(crate) fn start(&mut self, row: usize, col: usize) {
+    pub(crate) fn start(&mut self, state: &TerminalState, row: usize, col: usize) {
         self.clear();
         self.dragging = true;
+        self.drag_source = SelectionPane::at(state, row, col);
         self.range = Some(Selection::at(row, col));
     }
 
@@ -274,6 +300,7 @@ impl LocalSelection {
 
     pub(crate) fn cancel_drag(&mut self) {
         self.dragging = false;
+        self.drag_source = None;
     }
 
     pub(crate) fn extend(&mut self, row: usize, col: usize) {
@@ -288,18 +315,20 @@ impl LocalSelection {
             return;
         }
         self.finalized = None;
+        let Some(pane) = self.drag_source.take() else {
+            return;
+        };
         let Some(range) = self.range.filter(|range| !range.is_empty()) else {
             return;
         };
-        let Some(source) = state.pane_associations().iter().copied().find(|entry| {
-            let pane = &state.geometry().panes[usize::from(entry.pane)];
-            pane.content_contains(range.anchor.1 as u16, range.anchor.0 as u16)
-                && pane.content_contains(range.head.1 as u16, range.head.0 as u16)
-        }) else {
-            return;
-        };
-        let rect = state.geometry().panes[usize::from(source.pane)];
-        if !verified_source(state, source, rect) {
+        if !pane.matches(state)
+            || !pane
+                .rect
+                .content_contains(range.anchor.1 as u16, range.anchor.0 as u16)
+            || !pane
+                .rect
+                .content_contains(range.head.1 as u16, range.head.0 as u16)
+        {
             return;
         }
         let capture = CapturedSelection::capture(state, range, true);
@@ -307,20 +336,14 @@ impl LocalSelection {
             && capture.pattern.len() <= SourceSelection::MAX_UNITS
             && capture.pattern.iter().map(String::len).sum::<usize>() <= SourceSelection::MAX_BYTES
         {
-            self.finalized = Some(FinalizedSelection {
-                generation: state.negotiation_generation(),
-                source,
-                rect,
-                capture,
-            });
+            self.finalized = Some(FinalizedSelection { pane, capture });
         }
     }
 
     pub(crate) fn source_selection(&self, state: &TerminalState) -> Option<SourceSelection> {
         let finalized = self.finalized.as_ref()?;
         let capture = &finalized.capture;
-        if finalized.generation != state.negotiation_generation()
-            || !verified_source(state, finalized.source, finalized.rect)
+        if !finalized.pane.matches(state)
             || !capture.valid_location(state, &crate::emulation::damage::Damage::Everything)
         {
             return None;
@@ -338,7 +361,7 @@ impl LocalSelection {
             return None;
         }
         let saved = SourceSelection {
-            source: finalized.source,
+            source: finalized.pane.source,
             pattern: capture.pattern.clone(),
             before: capture.before,
             selected: capture.selected,
@@ -435,11 +458,14 @@ impl LocalSelection {
                 capture.location = None;
             }
         }
+        // Losing the pane even for one accepted frame breaks the drag's provenance.
+        // Keep the local highlight and ordinary copy behavior through release.
+        if applied.cleared || self.drag_source.is_some_and(|pane| !pane.matches(state)) {
+            self.drag_source = None;
+        }
         if applied.cleared
             || self.finalized.as_ref().is_some_and(|saved| {
-                saved.generation != state.negotiation_generation()
-                    || !verified_source(state, saved.source, saved.rect)
-                    || !saved.capture.valid_location(state, &applied.damage)
+                !saved.pane.matches(state) || !saved.capture.valid_location(state, &applied.damage)
             })
         {
             self.finalized = None;

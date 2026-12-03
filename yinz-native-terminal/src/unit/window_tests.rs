@@ -147,7 +147,7 @@ fn switch_app(opts: CliArgs) -> App {
     )
     .unwrap();
     crate::testing::painter::Painter::apply(&mut app.state, |p| p.text(0, 0, "source content"));
-    app.selection.start(0, 0);
+    app.selection.start(&app.state, 0, 0);
     app.selection.extend(0, 5);
     app.connection_geometry.received_frame = true;
     app
@@ -385,7 +385,7 @@ fn native_switch_pending_escape_cancels_without_detaching_source() {
             if key.bare_key == BareKey::Esc && key.key_modifiers.contains(&KeyModifier::Shift)
     ));
     assert!(app.pending_switch.is_some());
-    app.selection.start(0, 0);
+    app.selection.start(&app.state, 0, 0);
     app.selection.extend(0, 5);
     let selection = app.selection.range();
     let copied = app.selection.text(app.state.screen()).unwrap();
@@ -1243,7 +1243,7 @@ fn font_reload_zoom_and_scale_geometry_share_selection_frame_and_copy_transition
         let text = format!("{}ABCD end", "x".repeat(70));
         let mut state = Painter::state(first.grid.rows, first.grid.cols, |p| p.text(0, 0, &text));
         let mut selection = LocalSelection::default();
-        selection.start(0, 70);
+        selection.start(&state, 0, 70);
         selection.extend(0, 73);
         // This is the same geometry message/capture hook used by App after
         // successful preparation for reload, keyboard zoom and monitor scale.
@@ -1298,7 +1298,7 @@ fn font_reload_zoom_and_scale_geometry_share_selection_frame_and_copy_transition
         let mut state = TerminalState::new(first.grid.rows, first.grid.cols);
         state.apply_frame(&old_frame).unwrap();
         let mut selection = LocalSelection::default();
-        selection.start(0, 70);
+        selection.start(&state, 0, 70);
         selection.extend(0, 73);
         for message in geometry.messages(Some(first)) {
             if let ClientToServerMsg::TerminalResize { new_size } = message {
@@ -1307,7 +1307,7 @@ fn font_reload_zoom_and_scale_geometry_share_selection_frame_and_copy_transition
         }
         let old_range = Selection::at(90 / first.grid.cols, 90 % first.grid.cols)
             .extended_to(93 / first.grid.cols, 93 % first.grid.cols);
-        selection.start(old_range.anchor.0, old_range.anchor.1);
+        selection.start(&state, old_range.anchor.0, old_range.anchor.1);
         selection.extend(old_range.head.0, old_range.head.1);
         assert_eq!(selection.text(state.screen()).as_deref(), Some("WXYZ"));
         selection.apply_frame(&mut state, &old_frame).unwrap();
@@ -1340,7 +1340,7 @@ fn font_reload_zoom_and_scale_geometry_share_selection_frame_and_copy_transition
     assert!(prepare_fonts(&initial, &invalid).is_err());
     let mut state = Painter::state(3, 80, |p| p.text(0, 0, "old!"));
     let mut selection = LocalSelection::default();
-    selection.start(0, 0);
+    selection.start(&state, 0, 0);
     selection.extend(0, 3);
     selection
         .apply_frame(&mut state, &Painter::frame(3, 80, |p| p.text(0, 0, "new!")))
@@ -1379,7 +1379,7 @@ fn ligature_reload_from_files_preserves_warmed_caches_cells_selection_and_geomet
         p.cursor(0, 10, crate::emulation::screen_buffer::CursorShape::Beam);
     });
     let mut selection = LocalSelection::default();
-    selection.start(0, 1);
+    selection.start(&state, 0, 1);
     selection.extend(0, 2);
     retained.set_selection(selection.range());
     let range = selection.range();
@@ -1551,7 +1551,7 @@ fn font_feature_reload_from_files_reshapes_runs_and_preserves_caches_cells_selec
         p.cursor(0, 10, crate::emulation::screen_buffer::CursorShape::Beam);
     });
     let mut selection = LocalSelection::default();
-    selection.start(0, 1);
+    selection.start(&state, 0, 1);
     selection.extend(0, 2);
     retained.set_selection(selection.range());
     let range = selection.range();
@@ -1915,7 +1915,7 @@ fn baseline_offset_and_cell_metrics_file_reload_uses_metric_path_and_preserves_c
         p.cluster(1, 6, "e\u{301}", 1);
     });
     let mut selection = LocalSelection::default();
-    selection.start(1, 0);
+    selection.start(&state, 1, 0);
     selection.extend(1, 6);
     let expected = selection.text(state.screen());
     let range = selection.range();
@@ -3414,7 +3414,7 @@ fn underline_metrics_native_reload_rejects_nonregular_main_and_recovers() {
         });
     });
     let mut selection = LocalSelection::default();
-    selection.start(0, 0);
+    selection.start(&state, 0, 0);
     selection.extend(0, 1);
     retained.set_selection(selection.range());
     let copy = selection.text(state.screen());
@@ -3551,7 +3551,7 @@ fn underline_metrics_saved_reload_scales_once_and_keeps_cells_and_copy() {
         p.cursor(1, 6, CursorShape::Underline);
     });
     let mut selection = LocalSelection::default();
-    selection.start(0, 5);
+    selection.start(&state, 0, 5);
     selection.extend(0, 7);
     let range = selection.range();
     retained.set_selection(range);
@@ -6568,7 +6568,7 @@ fn focus_change_with_unfocused_hollow_marks_only_the_cursor_row() {
                 }
             });
             // An active selection that covers the cursor cell.
-            app.selection.start(0, 2);
+            app.selection.start(&app.state, 0, 2);
             app.selection.extend(1, 6);
             let selection = app.selection.range();
             let copied = app.selection.text(app.state.screen());
@@ -6678,7 +6678,7 @@ fn unfocused_hollow_reload_marks_only_the_cursor_row() {
         p.text(1, 0, "second row");
         p.cursor(1, 4, CursorShape::Block);
     });
-    app.selection.start(0, 2);
+    app.selection.start(&app.state, 0, 2);
     app.selection.extend(1, 6);
     let selection = app.selection.range();
     let copied = app.selection.text(app.state.screen());

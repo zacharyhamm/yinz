@@ -167,7 +167,7 @@ fn wrapped_frame(rows: usize, cols: usize, text: &str) -> Vec<u8> {
 
 fn selected(state: &crate::emulation::terminal::TerminalState, range: Selection) -> LocalSelection {
     let mut local = LocalSelection::default();
-    local.start(range.anchor.0, range.anchor.1);
+    local.start(state, range.anchor.0, range.anchor.1);
     local.extend(range.head.0, range.head.1);
     assert_eq!(local.text(state.screen()), Some(range.text(state.screen())));
     local
@@ -570,7 +570,7 @@ fn captured_highlight_disappears_after_delta_full_clear_or_scroll_output() {
         assert_eq!(local.range(), Some(Selection::at(0, 70).extended_to(0, 73)));
         local.clear();
         assert_eq!(local.text(state.screen()), None);
-        local.start(0, 70);
+        local.start(&state, 0, 70);
         local.extend(0, 73);
         local
             .apply_frame(
@@ -794,7 +794,7 @@ fn new_selection_during_pending_resize_preserves_latest_phrase_and_direction() {
             state.apply_frame(&wrapped_frame(3, 80, &text)).unwrap();
             let mut local = LocalSelection::default();
             if previous != "none" {
-                local.start(0, 70);
+                local.start(&state, 0, 70);
                 local.extend(0, 73);
             }
             local.resizing(&state, 3, 60);
@@ -802,7 +802,7 @@ fn new_selection_during_pending_resize_preserves_latest_phrase_and_direction() {
                 local.clear();
             }
             if previous == "replaced" {
-                local.start(0, 20);
+                local.start(&state, 0, 20);
                 local.extend(0, 23);
             }
             let old = if reverse {
@@ -810,7 +810,7 @@ fn new_selection_during_pending_resize_preserves_latest_phrase_and_direction() {
             } else {
                 Selection::at(1, 10).extended_to(1, 13)
             };
-            local.start(old.anchor.0, old.anchor.1);
+            local.start(&state, old.anchor.0, old.anchor.1);
             local.extend(old.head.0, old.head.1);
             assert_eq!(local.text(state.screen()).as_deref(), Some("WXYZ"));
             local
@@ -851,7 +851,7 @@ fn new_selection_during_pending_resize_preserves_latest_phrase_and_direction() {
                 .unwrap();
             assert_eq!(local.text(state.screen()).as_deref(), Some("WXYZ"));
             assert_eq!(local.range().unwrap().text(state.screen()), "WXYZ");
-            local.start(0, 70);
+            local.start(&state, 0, 70);
             local.extend(0, 73);
             assert_eq!(local.text(state.screen()).as_deref(), Some("ABCD"));
         }
@@ -870,7 +870,7 @@ fn new_selection_between_coalesced_resize_frames_replaces_intermediate_capture()
         .apply_frame(&mut state, &wrapped_frame(3, 70, &text))
         .unwrap();
     assert_eq!(local.text(state.screen()).as_deref(), Some("ABCD"));
-    local.start(1, 20);
+    local.start(&state, 1, 20);
     local.extend(1, 23);
     assert_eq!(local.text(state.screen()).as_deref(), Some("WXYZ"));
     local
@@ -889,7 +889,7 @@ fn rejected_reshape_does_not_commit_new_capture_or_cancel_an_empty_anchor() {
         state.apply_frame(&wrapped_frame(3, 80, &text)).unwrap();
         let mut local = LocalSelection::default();
         local.resizing(&state, 3, 60);
-        local.start(1, 10);
+        local.start(&state, 1, 10);
         if !empty {
             local.extend(1, 13);
         }
@@ -948,7 +948,7 @@ fn lazy_capture_keeps_spaces_and_original_newlines_through_shrink_and_expansion(
         } else {
             Selection::at(0, 78).extended_to(1, 3)
         };
-        local.start(range.anchor.0, range.anchor.1);
+        local.start(&state, range.anchor.0, range.anchor.1);
         local.extend(range.head.0, range.head.1);
         assert_eq!(local.text(state.screen()).as_deref(), Some("AB\n  CD"));
         local
@@ -980,7 +980,7 @@ fn lazy_capture_maps_complete_unicode_units_before_replacing_the_buffer() {
     });
     let mut local = LocalSelection::default();
     local.resizing(&state, 4, 25);
-    local.start(0, 26);
+    local.start(&state, 0, 26);
     local.extend(0, 31);
     let expected = format!("漢e\u{301}{FAMILY_TEXT}");
     assert_eq!(local.text(state.screen()), Some(expected.clone()));
@@ -1010,7 +1010,7 @@ fn lazy_capture_uses_the_approved_ambiguous_offscreen_and_layout_fallback() {
         state.apply_frame(&wrapped_frame(3, 80, &text)).unwrap();
         let mut local = LocalSelection::default();
         local.resizing(&state, 3, 60);
-        local.start(1, 10);
+        local.start(&state, 1, 10);
         local.extend(1, 13);
         let expected = local.text(state.screen());
         let frame = match reason {
@@ -1046,7 +1046,7 @@ fn new_capture_is_invalidated_by_later_context_or_layout_changes_and_session_res
         state.apply_frame(&wrapped_frame(3, 80, &text)).unwrap();
         let mut local = LocalSelection::default();
         local.resizing(&state, 3, 60);
-        local.start(1, 10);
+        local.start(&state, 1, 10);
         local.extend(1, 13);
         local
             .apply_frame(&mut state, &wrapped_frame(3, 60, &text))
@@ -1286,7 +1286,7 @@ fn native_resume_selection_requires_the_finalized_supervisor_and_unique_content(
     };
     let mut state = terminal(bind(source, supervisor));
     let mut selection = LocalSelection::default();
-    selection.start(0, 1);
+    selection.start(&state, 0, 1);
     selection.extend(0, 4);
     selection.finalize_selection(&state);
     assert_eq!(
@@ -1306,6 +1306,43 @@ fn native_resume_selection_requires_the_finalized_supervisor_and_unique_content(
         )
         .unwrap();
     assert!(selection.source_selection(&state).is_none());
+
+    // Rejecting a frame preserves an in-flight drag. Actually replacing its pane
+    // breaks provenance even if the original supervisor returns before release.
+    for replace in [false, true] {
+        let original = bind(source, supervisor);
+        let mut state = terminal(original);
+        let mut selection = selected(&state, Selection::at(0, 1).extended_to(0, 4));
+        let replacement = frame(
+            2,
+            bind(source, *b"abcdef012345"),
+            false,
+            false,
+            "hello world",
+        );
+        if replace {
+            selection.apply_frame(&mut state, &replacement).unwrap();
+        } else {
+            selection
+                .apply_frame(&mut state, &replacement[..8])
+                .unwrap_err();
+        }
+        selection
+            .apply_frame(
+                &mut state,
+                &frame(
+                    if replace { 3 } else { 2 },
+                    original,
+                    false,
+                    false,
+                    "hello world",
+                ),
+            )
+            .unwrap();
+        selection.finalize_selection(&state);
+        assert_eq!(selection.source_selection(&state).is_some(), !replace);
+        assert_eq!(selection.text(state.screen()).as_deref(), Some("ello"));
+    }
 
     // An accepted clear or full repaint breaks continuity even if every visible
     // cell, coordinate and supervisor is identical after the reset.
@@ -1380,7 +1417,7 @@ fn native_capture_selection_budget_counts_joined_display_units() {
     );
     state.apply_frame(&frame.finish()).unwrap();
     let mut local = LocalSelection::default();
-    local.start(0, 0);
+    local.start(&state, 0, 0);
     local.extend(usize::from(rows - 1), usize::from(cols - 1));
     local.finalize_selection(&state);
     let saved = local.source_selection(&state).unwrap();
