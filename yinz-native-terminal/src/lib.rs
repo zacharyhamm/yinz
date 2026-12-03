@@ -145,6 +145,9 @@ pub fn resume_client(
 pub const CLIPBOARD_OWNER_ARG: &str = input::clipboard_owner::ARG;
 
 #[cfg(target_os = "linux")]
+pub const CLIPBOARD_OWNER_REVISION: u32 = input::clipboard_owner::REVISION;
+
+#[cfg(target_os = "linux")]
 pub fn clipboard_owner_main(mode: &str) -> anyhow::Result<()> {
     input::clipboard_owner::run(mode)
 }

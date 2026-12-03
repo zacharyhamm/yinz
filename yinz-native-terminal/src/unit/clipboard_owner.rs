@@ -1,5 +1,31 @@
 use super::*;
-use std::sync::mpsc;
+use std::{
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    sync::mpsc,
+};
+
+// The previous helper and successor serialized this request on the lease socket.
+#[derive(Serialize, Deserialize)]
+enum LegacyRequest {
+    Adopt(Lease),
+}
+
+fn lease_record() -> (tempfile::TempDir, PathBuf, Lease) {
+    let root = tempfile::Builder::new()
+        .prefix("clipboard-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let record = root.path().join("resume");
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&record)
+        .unwrap();
+    let lease = Lease::new(&record, uuid::Uuid::new_v4()).unwrap();
+    (root, record, lease)
+}
 
 #[test]
 fn clipboard_owner_copies_text_larger_than_the_resume_limit() {
@@ -101,24 +127,9 @@ fn clipboard_owner_rejects_incomplete_copies_and_keeps_serving() {
 }
 
 #[test]
-fn clipboard_owner_accepts_commands_after_lease_adoption() {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
+fn clipboard_owner_rejects_old_successor_and_accepts_current_lease_retry() {
     std::thread::scope(|scope| {
-        let root = tempfile::Builder::new()
-            .prefix("clipboard-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")
-            .unwrap();
-        let record = root.path().join("resume");
-        fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&record)
-            .unwrap();
-        let lease = Lease::new(&record, uuid::Uuid::new_v4()).unwrap();
-
+        let (root, record, lease) = lease_record();
         let (stream, peer) = UnixStream::pair().unwrap();
         let server = scope.spawn(|| {
             let mut copied = Vec::new();
@@ -133,11 +144,99 @@ fn clipboard_owner_accepts_commands_after_lease_adoption() {
         owner.set(false, "source").unwrap();
         owner.arm(record.clone(), lease.clone()).unwrap();
         drop(owner);
+
+        let socket = root.path().join(OWNER_SOCKET);
+        let mut legacy = UnixStream::connect(&socket).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        send(&mut legacy, &LegacyRequest::Adopt(lease.clone()), deadline).unwrap();
+        let refused: Reply = receive(&mut legacy, deadline).unwrap();
+        assert!(matches!(refused, Reply::Refused));
+        drop(legacy);
+
+        let mut incompatible = UnixStream::connect(&socket).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        send(
+            &mut incompatible,
+            &Request::AdoptOwner {
+                revision: REVISION + 1,
+                lease: lease.clone(),
+            },
+            deadline,
+        )
+        .unwrap();
+        let refused: Reply = receive(&mut incompatible, deadline).unwrap();
+        assert!(matches!(refused, Reply::Refused));
+        drop(incompatible);
+
         let mut successor = Owner::adopt(&record, lease).unwrap();
         successor.set(false, "successor").unwrap();
-        // A detached helper with a still-linked record intentionally waits for a retry.
         fs::remove_file(&record).unwrap();
+        let (_next_root, next_record, next_lease) = lease_record();
+        successor
+            .arm(next_record.clone(), next_lease.clone())
+            .unwrap();
         drop(successor);
-        assert_eq!(server.join().unwrap(), ["source", "successor"]);
+
+        let mut next = Owner::adopt(&next_record, next_lease).unwrap();
+        next.set(true, "next successor").unwrap();
+        // A detached helper with a still-linked record intentionally waits for a retry.
+        fs::remove_file(&next_record).unwrap();
+        drop(next);
+        assert_eq!(
+            server.join().unwrap(),
+            ["source", "successor", "next successor"]
+        );
     });
+}
+
+#[test]
+fn clipboard_owner_rejects_unversioned_adoption_acknowledgement() {
+    let (root, record, lease) = lease_record();
+    let listener = UnixListener::bind(root.path().join(OWNER_SOCKET)).unwrap();
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            assert!(wait_readable(&listener, TIMEOUT).unwrap());
+            let (mut stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + TIMEOUT;
+            assert!(receive::<LegacyRequest>(&mut stream, deadline).is_err());
+            // Even a peer that incorrectly acknowledges cannot certify the new framing.
+            send(&mut stream, &"Accepted", deadline).unwrap();
+        });
+        let error = Owner::adopt(&record, lease).err().unwrap();
+        assert!(error.to_string().contains("required command revision"));
+        assert!(record.is_file());
+        peer.join().unwrap();
+    });
+}
+
+#[test]
+fn clipboard_owner_checks_published_successor_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    for (name, revision, compatible) in [
+        ("matching", Some(REVISION), true),
+        ("different", Some(REVISION + 1), false),
+        ("absent", None, false),
+    ] {
+        let executable = directory.path().join(name);
+        let mut report = serde_json::json!({
+            "build_version": "0.0.0",
+            "client_server": 1,
+            "ssh_bootstrap": 1,
+            "update": 1,
+            "migration": 1,
+        });
+        if let Some(revision) = revision {
+            report["native_clipboard_owner"] = revision.into();
+        }
+        yinz_test_support::write_warm_script(
+            &executable,
+            &format!("[ \"$1\" = '--update-capabilities' ] || exit 1\nprintf '%s\\n' '{report}'\n"),
+        );
+        let result = verify_successor(&executable);
+        if compatible {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().to_string().contains("incompatible"));
+        }
+    }
 }

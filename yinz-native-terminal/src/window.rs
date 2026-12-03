@@ -2984,7 +2984,8 @@ impl App {
         };
         #[cfg(target_os = "linux")]
         {
-            state.clipboard.lease = clipboard.arm_owner(&record.path(), restart.operation)?;
+            state.clipboard.lease =
+                clipboard.arm_owner(executable, &record.path(), restart.operation)?;
         }
         state.validate()?;
         if let Err(error) = record.write(&state) {

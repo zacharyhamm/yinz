@@ -337,6 +337,32 @@ impl Updates {
     }
 }
 
+/// Check the published successor before handing it a live Linux clipboard owner.
+#[cfg(target_os = "linux")]
+pub fn require_clipboard_owner_revision(
+    executable: &Path,
+    revision: u32,
+    timeout: Duration,
+) -> Result<()> {
+    let output = yinz_process::ssh::response_output(
+        Command::new(executable).arg(yinz_types::session_update::CAPABILITIES_ARG),
+        timeout,
+        None,
+    )
+    .context("query replacement executable's clipboard owner revision")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "replacement executable could not report its clipboard owner revision"
+    );
+    let capabilities: yinz_types::session_update::Capabilities =
+        serde_json::from_slice(&output.stdout).context("decode replacement update capabilities")?;
+    anyhow::ensure!(
+        capabilities.native_clipboard_owner == Some(revision),
+        "replacement executable is incompatible with the live clipboard owner"
+    );
+    Ok(())
+}
+
 fn write_participant_input(output: impl Write, invocation: &ParticipantInvocation) -> Result<()> {
     // SourceChunk's JSON byte array produces a write for each number and separator.
     // Batch those writes before reaching the temporary file; a source update can

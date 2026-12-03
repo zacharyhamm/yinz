@@ -22,6 +22,8 @@ use yinz_client::update::resume::{MAX_RESUME_BYTES, OWNER_SOCKET};
 use yinz_runtime::errors::prelude::*;
 
 pub const ARG: &str = "--native-clipboard-owner";
+// Earlier helpers acknowledged an unversioned Adopt with incompatible command framing.
+pub const REVISION: u32 = 2;
 const MESSAGE_LIMIT: usize = MAX_RESUME_BYTES * 6 + 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
 const LISTENER_POLL: Duration = Duration::from_millis(200);
@@ -62,13 +64,14 @@ impl Lease {
 enum Request {
     Set { primary: bool },
     Arm { record: PathBuf, lease: Lease },
-    Adopt(Lease),
+    AdoptOwner { revision: u32, lease: Lease },
     Disarm,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Accepted,
+    OwnerReady { revision: u32 },
     Refused,
 }
 
@@ -82,6 +85,10 @@ fn helper(mode: &str) -> Command {
     command
 }
 
+pub(crate) fn verify_successor(executable: &Path) -> Result<()> {
+    yinz_client::update::require_clipboard_owner_revision(executable, REVISION, TIMEOUT)
+}
+
 impl Owner {
     pub fn start() -> Result<Self> {
         let (stream, peer) =
@@ -93,7 +100,7 @@ impl Owner {
             .spawn()
             .context("start clipboard owner")?;
         let mut owner = Self { stream };
-        let acknowledged = receive_ack(&mut owner.stream, Instant::now() + TIMEOUT);
+        let acknowledged = receive_owner_ready(&mut owner.stream, Instant::now() + TIMEOUT);
         if acknowledged.is_err() {
             let _ = child.kill();
             let _ = child.wait();
@@ -138,8 +145,16 @@ impl Owner {
             UnixStream::connect(&socket).context("connect to the retained clipboard owner")?;
         let mut owner = Self { stream };
         let deadline = Instant::now() + TIMEOUT;
-        send(&mut owner.stream, &Request::Adopt(lease), deadline)?;
-        receive_ack(&mut owner.stream, deadline)?;
+        // The old request tag would authenticate against an incompatible helper.
+        send(
+            &mut owner.stream,
+            &Request::AdoptOwner {
+                revision: REVISION,
+                lease,
+            },
+            deadline,
+        )?;
+        receive_owner_ready(&mut owner.stream, deadline)?;
         Ok(owner)
     }
 
@@ -175,6 +190,16 @@ fn receive_ack(stream: &mut UnixStream, deadline: Instant) -> Result<()> {
     anyhow::ensure!(
         matches!(reply, Reply::Accepted),
         "the clipboard owner refused the operation"
+    );
+    Ok(())
+}
+
+fn receive_owner_ready(stream: &mut UnixStream, deadline: Instant) -> Result<()> {
+    let reply: Reply =
+        receive(stream, deadline).context("read clipboard owner revision acknowledgement")?;
+    anyhow::ensure!(
+        matches!(reply, Reply::OwnerReady { revision: REVISION }),
+        "clipboard owner did not acknowledge the required command revision"
     );
     Ok(())
 }
@@ -384,11 +409,11 @@ fn recover(armed: &Armed) -> Result<Option<UnixStream>> {
             Err(error) => return Err(error).context("accept clipboard recovery claimant"),
         };
         let deadline = Instant::now() + TIMEOUT;
-        let authenticated = receive::<Request>(&mut stream, deadline)
-            .is_ok_and(|request| matches!(request, Request::Adopt(lease) if lease == armed.lease))
-            && armed.linked();
+        let authenticated = receive::<Request>(&mut stream, deadline).is_ok_and(|request| {
+            matches!(request, Request::AdoptOwner { revision: REVISION, lease } if lease == armed.lease)
+        }) && armed.linked();
         let reply = if authenticated {
-            Reply::Accepted
+            Reply::OwnerReady { revision: REVISION }
         } else {
             Reply::Refused
         };
@@ -402,7 +427,11 @@ fn serve(mut stream: UnixStream) -> Result<()> {
     use arboard::{LinuxClipboardKind, SetExtLinux};
     let mut clipboard =
         arboard::Clipboard::new().map_err(|_| anyhow!("open the desktop clipboard owner"))?;
-    send(&mut stream, &Reply::Accepted, Instant::now() + TIMEOUT)?;
+    send(
+        &mut stream,
+        &Reply::OwnerReady { revision: REVISION },
+        Instant::now() + TIMEOUT,
+    )?;
     serve_commands(stream, |primary, text| {
         let selection = if primary {
             LinuxClipboardKind::Primary
@@ -416,10 +445,13 @@ fn serve(mut stream: UnixStream) -> Result<()> {
 fn serve_commands(mut stream: UnixStream, mut set: impl FnMut(bool, String) -> bool) -> Result<()> {
     let mut armed = None::<Armed>;
     loop {
+        let readable = wait_readable(&stream, LISTENER_POLL)?;
+        // A successor can consume its record and arm the next one while we're
+        // waiting for a command. Retire the consumed lease before dispatch.
         if armed.as_ref().is_some_and(|lease| !lease.linked()) {
             armed = None;
         }
-        if !wait_readable(&stream, LISTENER_POLL)? {
+        if !readable {
             continue;
         }
         let Some(mut command) = receive_command(&stream)? else {

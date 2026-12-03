@@ -146,6 +146,8 @@ pub struct Capabilities {
     pub migration: u32,
     #[serde(default)]
     pub pane_metadata: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_clipboard_owner: Option<u32>,
 }
 
 /// All generations on the same host and canonical installation share this identity.
