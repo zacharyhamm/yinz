@@ -468,7 +468,7 @@ export function createApi({
     },
     /**
      * Explicit logout clears local credentials even when the network fails.
-     * `confirmed` is true only for an empty 204 (or 401: the token is already dead).
+     * All-device revocation requires a 204. A 401 only confirms this token is dead.
      */
     async logout({ all = false } = {}) {
       const hadToken = !!tokens.get();
@@ -478,7 +478,7 @@ export function createApi({
       }
       authGeneration += 1;
       tokens.clear();
-      const confirmed = !hadToken ? !all : result.status === 204 || result.status === 401;
+      const confirmed = all ? hadToken && result.status === 204 : result.status === 204 || result.status === 401;
       return { confirmed, result };
     },
     /** Called after a fresh login to fence results from before it. */

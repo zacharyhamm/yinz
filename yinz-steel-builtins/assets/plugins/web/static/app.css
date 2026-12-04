@@ -595,12 +595,14 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   grid-area: 1 / 1 / 2 / -1;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
   padding: var(--top-chrome) calc(8px + var(--safe-right)) 0 calc(8px + var(--safe-left));
   box-shadow: inset 0 -1px var(--border);
   background: var(--surface);
   white-space: nowrap;
+  /* Keep full command labels in one row when the browser enlarges text. */
+  font-family: system-ui, sans-serif;
   font-size: 13px;
   position: relative;
   z-index: 8;
@@ -609,24 +611,24 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   .desktop-workbench { --command-height: 40px; }
   .workbench-bar { --ctrl: 30px; }
 }
-.workbench-bar > .button, .workbench-siri > .button, .workbench-confirm > .button {
+.workbench-bar > .button, .workbench-disclosure > .button, .workbench-confirm > .button {
   flex: none;
   min-width: var(--ctrl);
   min-height: var(--ctrl);
-  padding: 0 5px;
+  padding: 0 3px;
 }
-.workbench-title, .workbench-session, .workbench-status, .workbench-push-hint {
+.workbench-title, .workbench-session, .workbench-status {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .workbench-title { flex: 1 1 18ch; font-size: 15px; }
 .workbench-session { max-width: 21ch; display: block; }
-.workbench-status { flex: 0 0 min(17ch, 11vw); }
+.workbench-status { flex: 0 1 min(17ch, 11vw); }
 .workbench-bar .need-count { color: var(--waiting); font-size: inherit; }
-.workbench-push-hint { max-width: 11ch; color: var(--danger); }
-.workbench-confirm { display: flex; align-items: center; gap: 4px; }
-.workbench-siri { position: relative; flex: none; }
+.workbench-push-error { color: var(--danger); border-color: var(--danger); font-weight: 700; }
+.workbench-confirm { display: flex; align-items: center; gap: 3px; }
+.workbench-disclosure { position: relative; flex: none; }
 .workbench-popover {
   position: absolute;
   top: calc(100% + 5px);

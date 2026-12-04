@@ -120,6 +120,9 @@ function AgentPages({ route, env }) {
   const pendingFocus = useRef(null);
   const wide = tier !== 'phone';
   const desktop = tier === 'desktop';
+  function consumeResizePosition(restored) {
+    setLayout((layout) => layout.position === restored ? { tier: layout.tier, position: null } : layout);
+  }
   const explicit = route.view === 'detail';
   const showList = wide || !explicit;
   useLayoutEffect(() => {
@@ -234,7 +237,7 @@ function AgentPages({ route, env }) {
   return html`<div class=${cx(wide && 'split-view', desktop && 'desktop-workbench')}>
     ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} agentsRequestId=${agentsRequestId} setWaitingForLaunch=${setListWait}
       agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
-      desktop=${desktop} resizePosition=${position?.route === route ? position : null}
+      desktop=${desktop} resizePosition=${position?.route === route ? position : null} consumeResizePosition=${consumeResizePosition}
       peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer} />`}
     ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit}
       showBack=${!wide}
@@ -261,7 +264,7 @@ function currentRoute() {
 }
 
 function App({ initialNotice }) {
-  const push = useNotifications(api);
+  const push = useNotifications(api, visibility, desktopLayout);
   const siri = useSiriOperation(api);
   const [route, setRoute] = useState(currentRoute);
   const [toast, setToast] = useState(null);

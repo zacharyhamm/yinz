@@ -237,6 +237,20 @@ test('logout: empty 204 without JSON parsing; failure still clears local credent
   assert.match(logoutNotice({ ...all, all: true }), /revocation is unconfirmed/);
 });
 
+test('logout: an expired token only confirms single-device logout', async () => {
+  for (const all of [false, true]) {
+    const { client, fetch, tokens, events } = setup();
+    fetch.push(response(401, { error: { code: 'unauthenticated' } }));
+    const outcome = await client.logout({ all });
+    assert.equal(outcome.result.status, 401);
+    assert.equal(outcome.confirmed, !all);
+    assert.equal(tokens.get(), null);
+    assert.equal(events.length, 0);
+    assert.equal(logoutNotice({ ...outcome, all }), all
+      ? 'Signed out on this device; server revocation is unconfirmed.' : 'Signed out.');
+  }
+});
+
 test('deadlines: GET 10 s, POST 45 s; abort is a timeout, not cancellation', async () => {
   const { fetch, client, clock } = setup();
   fetch.hold();

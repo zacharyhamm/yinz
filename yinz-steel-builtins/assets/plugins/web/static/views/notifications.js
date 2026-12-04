@@ -1,7 +1,7 @@
 import { html, useState, useLayoutEffect, useRef } from './ui.js';
 import { createPush, pushSupport } from '../push.js';
 
-export function useNotifications(api) {
+export function useNotifications(api, visibility, desktopLayout) {
   const [client] = useState(() => createPush({ api }));
   const support = pushSupport();
   const [enabled, setEnabled] = useState(null);
@@ -29,9 +29,15 @@ export function useNotifications(api) {
   }
   const check = () => run('sync');
   useLayoutEffect(() => {
-    if (!support) check();
+    if (!support) {
+      check();
+      return visibility.subscribe(() => {
+        if (desktopLayout.matches && !visibility.isHidden()) check();
+      });
+    }
     // Keep the app worker registered even when this browser cannot use Push.
-    else if (navigator.serviceWorker && window.isSecureContext) client.register().catch(() => {});
+    if (navigator.serviceWorker && window.isSecureContext) client.register().catch(() => {});
+    return undefined;
   }, []);
   const needsCheck = enabled === null || failure?.action === 'sync';
   return {

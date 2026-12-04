@@ -194,7 +194,7 @@ function AgentCard({ row, session, href, identity, current, env, onKeys, onNext,
   </li>`;
 }
 
-export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, desktop, resizePosition, peerStatus, rejectPeer, reopenPeer }) {
+export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, desktop, resizePosition, consumeResizePosition, peerStatus, rejectPeer, reopenPeer }) {
   const { groupKey, navigation } = route;
   const detail = route.view === 'detail' ? route : null;
   const now = useNow(1000);
@@ -332,7 +332,10 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   }, [detail?.id, detail?.bind, !!currentRow, pageKey]);
 
   useLayoutEffect(() => {
-    if (resizeTop !== undefined && hasData) listScrollPort().scrollTo({ top: resizeTop, behavior: 'instant' });
+    if (!resizePosition || !hasData) return;
+    if (resizeTop !== undefined) listScrollPort().scrollTo({ top: resizeTop, behavior: 'instant' });
+    // This snapshot belongs to the tier transition, even if Agents now shows a different group.
+    consumeResizePosition(resizePosition);
   }, [resizePosition, resizeTop, hasData]);
 
   useEffect(() => {

@@ -623,8 +623,8 @@ function attachPage(page, guard) {
   });
 }
 
-async function openContext(options = {}) {
-  const context = await browser.newContext({
+async function openContext(options = {}, activeBrowser = browser) {
+  const context = await activeBrowser.newContext({
     viewport: options.viewport || { width: 390, height: 844 },
     colorScheme: options.colorScheme || 'light',
     reducedMotion: 'reduce',
@@ -982,16 +982,18 @@ const RESULTS_DIR = path.join(REPO, 'target', 'web-browser-results');
 
 const FILTER = process.argv[3] || process.env.YINZ_WEB_BROWSER_FILTER || '';
 
-async function scenario(name, fn) {
+async function scenario(name, fn, launchOptions) {
   if (FILTER && !name.includes(FILTER)) return;
   const opened = [];
+  let isolatedBrowser;
   const open = async (options) => {
-    const c = await openContext(options);
+    const c = await openContext(options, isolatedBrowser);
     opened.push(c);
     return c;
   };
   let error = null;
   try {
+    if (launchOptions) isolatedBrowser = await firefox.launch({ headless: true, ...launchOptions });
     await fn(open);
   } catch (e) {
     error = redact(e && e.message ? e.message : e);
@@ -1019,6 +1021,7 @@ async function scenario(name, fn) {
     await c.context.close().catch(() => {});
     contexts.delete(c.context);
   }
+  await isolatedBrowser?.close();
   results.push({ name, ok: !error, error });
   console.log(`${error ? 'FAIL' : 'PASS'} ${name}${error ? `: ${error}` : ''}`);
 }
@@ -2090,6 +2093,36 @@ async function desktopSplitListPosition(open) {
     const max = root.scrollHeight - root.clientHeight;
     return !document.querySelector('.split-view') && top > max && Math.abs(root.scrollTop - max) <= 1;
   }, bottom));
+}
+
+async function workbenchResizeGroupUpdates(open) {
+  const { page, fx } = await open({ viewport: { width: 1100, height: 720 } });
+  fx.rows = Array.from({ length: 32 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'idle'));
+  const original = fx.rows[8];
+  await openList(page);
+  const pane = page.locator('.split-view > .list-page');
+  const href = await pane.locator('.agent-open-area').nth(8).getAttribute('href');
+  await page.evaluate((hash) => { location.hash = hash; }, href);
+  await expectSelection(page, original, 'timeline');
+  const entry = await page.evaluate(() => history.state.yinzIndex);
+  await pane.evaluate((el) => { el.scrollTop = 1950; });
+  await page.setViewportSize({ width: 1099, height: 720 });
+  await until('split restores the outgoing desktop offset', () => pane.evaluate((el) =>
+    !!document.getElementById('list-header') && Math.abs(el.scrollTop - 1950) <= 1));
+
+  fx.rows[8] = { ...original, tab_group: { id: 2, name: 'Moved' } };
+  await domClick(page, '#list-refresh');
+  await textUntil(page, '#agent-group-title', 'Moved', 'the selected agent moves to a different group');
+  fx.rows[8] = original;
+  await domClick(page, '#list-refresh');
+  await until('group update reveals the selected card instead of replaying the resize', () => pane.evaluate((el) => {
+    const heading = el.querySelector('#agent-group-title').getBoundingClientRect();
+    const card = el.querySelector('.agent-open-area[aria-current="page"]')?.getBoundingClientRect();
+    return JSON.parse(el.dataset.listGroup)[1] === 0 && card && card.top >= heading.bottom - 1
+      && card.bottom <= el.getBoundingClientRect().bottom + 1;
+  }));
+  check(hashOf(page) === href && await page.evaluate(() => history.state.yinzIndex) === entry,
+    'the Agents group updates changed the explicit detail entry');
 }
 
 async function desktopSplitNavigation(open) {
@@ -5220,7 +5253,7 @@ async function backThroughHistory(open) {
   check(replaced === deep, `deep-link back changed history length (${deep} -> ${replaced})`);
 }
 
-async function workbenchGeometry(page, width, coarse, confirm = false) {
+async function workbenchGeometry(page, width, coarse, { confirm = false, waiting = 5, pushError = false, enlarged = false } = {}) {
   const geometry = await page.evaluate(() => {
     const bar = document.getElementById('workbench-bar');
     const box = bar.getBoundingClientRect();
@@ -5230,6 +5263,8 @@ async function workbenchGeometry(page, width, coarse, confirm = false) {
     };
     return {
       y: box.y, width: box.width, height: box.height,
+      documentWidth: document.documentElement.scrollWidth,
+      refreshWidth: bar.querySelector('#list-refresh').getBoundingClientRect().width,
       list: pane('.list-page'), detail: pane('.detail-page'), heightOfWindow: innerHeight,
       fine: matchMedia('(pointer: fine)').matches, coarse: matchMedia('(pointer: coarse)').matches,
       buttons: [...bar.querySelectorAll('button')].map((button) => {
@@ -5243,19 +5278,21 @@ async function workbenchGeometry(page, width, coarse, confirm = false) {
     };
   });
   const target = coarse ? 44 : 30;
-  check(geometry.y === 0 && geometry.width === width && geometry.height === (coarse ? 54 : 40) &&
+  check(geometry.y === 0 && geometry.width === width && geometry.documentWidth === width && geometry.height === (coarse ? 54 : 40) &&
     geometry.list.top === geometry.height && geometry.detail.top === geometry.height &&
     geometry.list.bottom === geometry.heightOfWindow && geometry.detail.bottom === geometry.heightOfWindow &&
     Math.abs(geometry.detail.right - width) < 0.1, `workbench row and body geometry at ${width}px: ${JSON.stringify(geometry)}`);
   check(geometry.fine !== coarse && geometry.coarse === coarse, 'Firefox did not emulate the requested pointer type');
-  const expected = ['Refresh', '5 need you · Next', '+ Start agent', 'Switch group', 'Siri ▾', 'Log out', 'Log out all'];
-  if (confirm) expected.push('Yes', 'Cancel');
+  const expected = ['Refresh', `${waiting} need you · Next`, '+ Start agent', 'Switch group', 'Siri ▾', 'Log out'];
+  expected.push(...(confirm ? ['Yes', 'Cancel'] : ['Log out all']));
+  if (pushError) expected.push('!');
   const labels = geometry.buttons.map((item) => item.label);
   check(expected.every((label) => labels.includes(label)) &&
     geometry.buttons.length === expected.length + 1 && labels.some((label) => label.includes('Push')),
   `workbench buttons differ from expected: ${labels.join(', ')}`);
   check(geometry.buttons.every((button) => button.fits && button.width >= target && button.height === target),
     `a command clipped, wrapped or missed its target size: ${JSON.stringify(geometry.buttons)}`);
+  if (enlarged) check(geometry.refreshWidth >= 70, 'Firefox did not render the enlarged command text');
 }
 
 async function workbenchCommands(open, coarse) {
@@ -5291,7 +5328,7 @@ async function workbenchCommands(open, coarse) {
   await workbenchGeometry(page, 1100, coarse);
   await page.click('#logout-all');
   await until('confirmation focuses Cancel', () => page.locator('.workbench-confirm button:last-child').evaluate((el) => el === document.activeElement));
-  await workbenchGeometry(page, 1100, coarse, true);
+  await workbenchGeometry(page, 1100, coarse, { confirm: true });
   await page.keyboard.press('Escape');
   await until('Cancel returns focus', () => activeId(page).then((id) => id === 'logout-all'));
   check(await fetchCount(page, '/api/logout-all', 'POST') === 0, 'opening and closing confirmation revoked a sign-in');
@@ -5300,7 +5337,7 @@ async function workbenchCommands(open, coarse) {
   await page.setViewportSize({ width: 1280, height: 720 });
   await workbenchGeometry(page, 1280, false);
   await page.click('#logout-all');
-  await workbenchGeometry(page, 1280, false, true);
+  await workbenchGeometry(page, 1280, false, { confirm: true });
   await page.getByRole('button', { name: 'Cancel' }).click();
   const next = page.locator('#list-next-waiting');
   for (const target of [first, second, local]) {
@@ -5325,7 +5362,7 @@ async function workbenchCommands(open, coarse) {
   await textUntil(page, '#workbench-connection', 'Retrying in 20s', 'compact Retry-After countdown');
   await textUntil(page, '#list-offline', 'extended server explanation', 'full error visible in the list');
   await domClick(page, '#logout-all');
-  await workbenchGeometry(page, 1100, false, true);
+  await workbenchGeometry(page, 1100, false, { confirm: true });
   await context.clock.runFor(5000);
   await textUntil(page, '#workbench-connection', 'Retrying in 15s', 'command countdown updates');
   check(fx.count('/api/agents') === before + 1, 'status or resize issued a second Agents read');
@@ -5384,8 +5421,24 @@ async function workbenchSharedSheets(open) {
   await until('group-picker focus returns to the list', () => activeId(page).then((id) => id === 'main'));
 }
 
-async function workbenchPush(open) {
-  const { context, page, fx } = await open({ viewport: { width: 1100, height: 720 }, clock: true, systemFixtures: true });
+async function workbenchPush(open, enlarged = false) {
+  const { context, page, fx } = await open({
+    viewport: { width: 1100, height: 720 }, hasTouch: true, clock: true, systemFixtures: true,
+  });
+  if (enlarged) {
+    fx.session = 'Serving session with a long identifier '.repeat(4);
+    fx.rows = [row(fx, AGENT_ID, 'waiting', { session: fx.session }),
+      row(fx, 'live:peer:9', 'idle', { session: 'peer', current_session: false })];
+    fx.counts = { waiting: 52 };
+    await page.addInitScript(() => {
+      document.addEventListener('readystatechange', () => {
+        const node = document.getElementById('yinz-config');
+        if (document.readyState !== 'interactive' || !node) return;
+        node.textContent = JSON.stringify({ ...JSON.parse(node.textContent),
+          title: 'Workbench for a very long configured application title'.padEnd(64, '!') });
+      });
+    });
+  }
   await page.addInitScript(() => {
     let rejectRegistration, finishActivation;
     const stub = window.pushStub = { registrations: 0, denied: false, gestures: [], current: null };
@@ -5432,9 +5485,25 @@ async function workbenchPush(open) {
   await push.click();
   await textUntil(page, '#workbench-push', 'Push: Off', 'registration retry');
   check(await page.evaluate(() => pushStub.registrations === 2 && pushStub.gestures.length === 0), 'registration retry tried to enable Push');
+  check(await page.evaluate(() => matchMedia('(pointer: coarse) and (hover: none)').matches), 'Push denial requires touch without hover');
   await page.evaluate(() => { pushStub.denied = true; });
-  await push.click();
+  await push.tap();
   await textUntil(page, '#workbench-push-status', 'Notifications are blocked', 'denied Push permission');
+  const errorButton = page.getByRole('button', { name: 'Push error details' });
+  const errorDetails = page.locator('#workbench-push-error');
+  await errorButton.tap();
+  await errorDetails.waitFor({ state: 'visible' });
+  check((await errorDetails.innerText()).includes('Allow notifications for Yinz in your device settings.'),
+    'the touch disclosure did not expose the permission advice');
+  await page.keyboard.press('Escape');
+  await errorDetails.waitFor({ state: 'detached' });
+  if (enlarged) {
+    await page.evaluate(() => document.fonts.ready);
+    await workbenchGeometry(page, 1100, true, { waiting: 52, pushError: true, enlarged });
+    await page.tap('#logout-all');
+    await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, pushError: true, enlarged });
+    await page.getByRole('button', { name: 'Cancel' }).tap();
+  }
   await page.evaluate(() => { pushStub.denied = false; });
   await push.click();
   await until('activation wait started', () => page.evaluate(() => pushStub.gestures.length === 2));
@@ -5465,6 +5534,16 @@ async function workbenchPush(open) {
   check(await push.textContent() === 'Push: Off', 'failed mutation changed the confirmed state');
   await push.click();
   await textUntil(page, '#workbench-push', 'Push: On', 'Push mutation retry succeeds');
+  const gestures = await page.evaluate(() => pushStub.gestures.length);
+  await setDocumentHidden(page, true);
+  // Another tab removed the origin's subscription while this tab was hidden.
+  await page.evaluate(() => { pushStub.current = null; });
+  await setDocumentHidden(page, false);
+  await textUntil(page, '#workbench-push', 'Push: Off', 'desktop resume picked up external unsubscribe');
+  check(await page.evaluate(() => pushStub.gestures.length) === gestures, 'resuming asked for permission');
+  await push.tap();
+  await textUntil(page, '#workbench-push', 'Push: On', 'first tap after resume enables Push');
+  check(await page.evaluate(() => !!pushStub.current && pushStub.gestures.at(-1)), 'Push did not resubscribe from the tap');
   await push.click();
   await textUntil(page, '#workbench-push', 'Push: Off', 'desktop Push can be disabled');
 }
@@ -5621,6 +5700,34 @@ async function workbenchLogout(open, transportError = false) {
   }
 }
 
+async function workbenchExpiredLogout(open) {
+  const { context, page } = await open({ viewport: { width: 1100, height: 720 } });
+  const other = await open();
+  await openList(other.page);
+  await openApp(page, groupRoute('browser-check', 0), { remember: true });
+  await page.locator('.agent-card').first().waitFor();
+  const statuses = [];
+  await page.route('**/api/logout-all', async (route) => {
+    const authorization = await route.request().headerValue('authorization');
+    const expired = await liveFetch(context, '/api/logout', 'POST', {
+      authorization, 'content-type': 'application/json', origin: ORIGIN,
+    }, '{}');
+    const response = await route.fetch();
+    statuses.push({ single: expired.status(), all: response.status() });
+    await route.fulfill({ response });
+  });
+  await page.click('#logout-all');
+  check(statuses.length === 0, 'opening confirmation contacted the server');
+  await page.click('#logout-all-confirm');
+  await waitLogin(page);
+  await textUntil(page, '#login-status', 'server revocation is unconfirmed', 'explicit native 401 stays unconfirmed');
+  check(JSON.stringify(statuses) === JSON.stringify([{ single: 204, all: 401 }]), 'expected exactly one native logout-all rejection');
+  const cleared = await tokenStores(page);
+  check(!cleared.local && !cleared.session, 'expired desktop logout retained credentials');
+  await other.page.reload();
+  await other.page.locator('.agent-card').first().waitFor();
+}
+
 async function logoutFlows(open) {
   const other = await open();
   await openList(other.page);
@@ -5677,6 +5784,7 @@ async function main() {
   await scenario('desktop split navigation across 719px, 720px and 1440px', desktopSplitNavigation);
   await scenario('preview follows run changes from history and Agents', desktopPreviewRunChange);
   await scenario('list scroll survives both split breakpoint transitions', desktopSplitListPosition);
+  await scenario('list scroll survives workbench resize and subsequent Agents group updates', workbenchResizeGroupUpdates);
   await scenario('desktop split rejected peer card reopens', desktopSplitPeerReopen);
   await scenario('desktop split rejected runless peer waits for fresh verification', desktopSplitRunlessPeerReopen);
   await scenario('desktop split shares a runless Agents lookup across resizing', desktopSplitSharedAgents);
@@ -5696,6 +5804,9 @@ async function main() {
   await scenario('workbench preserves shared sheets during resize', workbenchSharedSheets);
   await scenario('workbench launch after destination group closes', (open) => manageClosedLaunchGroup(open, false, 1100));
   await scenario('workbench Push shares state and recovers from errors', workbenchPush);
+  await scenario('workbench command row and Push with enlarged text', (open) => workbenchPush(open, true), {
+    firefoxUserPrefs: { 'font.minimum-size.x-western': 20 },
+  });
   await scenario('workbench Siri disclosure, actions and keyboard access', workbenchSiri);
   await scenario('compact agent list 1024px desktop', (open) => compactAgentList(open, 1024, 'light'));
   await scenario('short phone viewport with a long retry and sparse cached card', cachedAgentList);
@@ -5769,6 +5880,7 @@ async function main() {
   await scenario('live logout and logout everywhere', logoutFlows);
   await scenario('workbench native logout and logout all', workbenchLogout);
   await scenario('workbench logout clears credentials on transport error', (open) => workbenchLogout(open, true));
+  await scenario('workbench logout clears credentials on native 401', workbenchExpiredLogout);
 }
 
 let exitCode = 1;
