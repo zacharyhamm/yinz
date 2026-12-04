@@ -68,6 +68,13 @@ pub(super) struct EventLoopState {
     pending_escape_count: usize,
 }
 
+#[cfg(test)]
+impl EventLoopState {
+    pub(super) fn pending_for_test(&mut self) -> &mut PendingEvents {
+        &mut self.pending
+    }
+}
+
 pub fn screen_thread_main(
     observer: Option<crate::RestoredAgentObserver>,
     bus: Bus<ScreenInstruction>,

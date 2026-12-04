@@ -567,20 +567,24 @@ fn notify(ready: Option<RenderReady>) {
 struct LiveWriters {
     count: Mutex<usize>,
     drained: Condvar,
-    #[cfg(feature = "native-update-test-support")]
+    #[cfg(any(test, feature = "native-update-test-support"))]
     provisional_observer: std::sync::OnceLock<Box<dyn Fn(ProvisionalWriterEvent) + Send + Sync>>,
 }
 
-#[cfg(feature = "native-update-test-support")]
+#[cfg(any(test, feature = "native-update-test-support"))]
 #[derive(Clone, Debug)]
 pub enum ProvisionalWriterEvent {
+    #[cfg(feature = "native-update-test-support")]
     GrantWritten(yinz_types::update_client::NativeGrant),
     PrefixWritten,
+    RefusalPrefixWritten(yinz_types::update_client::NativeProjectionRefusal),
+    #[cfg(feature = "native-update-test-support")]
     BeforeCompletion(yinz_bus::native_update::WriteResult),
+    #[cfg(feature = "native-update-test-support")]
     ShutdownDrain(bool),
 }
 
-#[cfg(feature = "native-update-test-support")]
+#[cfg(any(test, feature = "native-update-test-support"))]
 impl ServerOsInputOutput {
     /// Per-server barriers at the real socket write and its completion.
     pub fn observe_provisional_writer(
@@ -766,13 +770,18 @@ impl ClientSender {
                     QueuedWrite::Ordinary(message) => message,
                     QueuedWrite::Provisional(work) => {
                         use yinz_bus::native_update::{SendStart, WriteResult};
-                        #[cfg(feature = "native-update-test-support")]
+                        #[cfg(any(test, feature = "native-update-test-support"))]
                         let observe = writer_registration.writers.provisional_observer.get();
                         #[cfg(feature = "native-update-test-support")]
                         let is_baseline = matches!(&work.message, ServerToClientMsg::NativeUpdateBaseline { .. });
-                        #[cfg(feature = "native-update-test-support")]
-                        let mut prefix_written = observe.filter(|_| is_baseline).map(|observe| {
-                            move || observe(ProvisionalWriterEvent::PrefixWritten)
+                        #[cfg(any(test, feature = "native-update-test-support"))]
+                        let mut prefix_written = observe.and_then(|observe| {
+                            let event = match &work.message {
+                                ServerToClientMsg::NativeUpdateBaseline { .. } => ProvisionalWriterEvent::PrefixWritten,
+                                ServerToClientMsg::NativeUpdateProjectionRefused(refusal) => ProvisionalWriterEvent::RefusalPrefixWritten(refusal.clone()),
+                                _ => return None,
+                            };
+                            Some(move || observe(event.clone()))
                         });
                         let mut gate = SendStart::Revoked;
                         let result = sender.send_provisional_until(
@@ -783,9 +792,9 @@ impl ClientSender {
                                 gate = work.permit.start(work.slot);
                                 gate == SendStart::Proceed
                             },
-                            #[cfg(feature = "native-update-test-support")]
+                            #[cfg(any(test, feature = "native-update-test-support"))]
                             prefix_written.as_mut().map(|hook| hook as &mut dyn FnMut()),
-                            #[cfg(not(feature = "native-update-test-support"))]
+                            #[cfg(not(any(test, feature = "native-update-test-support")))]
                             None,
                         );
                         let result = match result {
@@ -978,6 +987,9 @@ impl Drop for ClientSender {
 /// and height when the client reported them.
 type CachedResize = (u16, u16, Option<u16>, Option<u16>);
 
+#[cfg(feature = "native-update-test-support")]
+type PtyResizeObserver = Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>;
+
 #[derive(Clone)]
 pub struct ServerOsInputOutput {
     pty_backend: PtyBackendImpl,
@@ -985,6 +997,8 @@ pub struct ServerOsInputOutput {
     /// Writer threads that have not finished draining yet. See `LiveWriters`.
     live_writers: Arc<LiveWriters>,
     cached_resizes: Arc<Mutex<Option<BTreeMap<TerminalId, CachedResize>>>>,
+    #[cfg(feature = "native-update-test-support")]
+    pty_resize_observer: PtyResizeObserver,
     /// The session's paths and host identity, with the ssh forwards that live under its socket
     /// dir. Set once by `set_runtime_context` at session init, before any pane exists.
     runtime: Arc<std::sync::OnceLock<SessionRuntime>>,
@@ -999,6 +1013,11 @@ struct SessionRuntime {
 }
 
 impl ServerOsInputOutput {
+    #[cfg(feature = "native-update-test-support")]
+    pub fn observe_pty_resizes(&self, observe: impl Fn() + Send + Sync + 'static) -> bool {
+        self.pty_resize_observer.set(Box::new(observe)).is_ok()
+    }
+
     fn runtime(&self) -> Result<&SessionRuntime> {
         self.runtime
             .get()
@@ -1438,6 +1457,10 @@ impl TerminalIo for ServerOsInputOutput {
         if let Some(cached_resizes) = self.cached_resizes.lock().unwrap().as_mut() {
             cached_resizes.insert(id, (cols, rows, width_in_pixels, height_in_pixels));
             return Ok(());
+        }
+        #[cfg(feature = "native-update-test-support")]
+        if let Some(observe) = self.pty_resize_observer.get() {
+            observe();
         }
         self.pty_backend
             .set_terminal_size(id, cols, rows, width_in_pixels, height_in_pixels)
@@ -2282,6 +2305,8 @@ fn server_os_input_with_backend(
         client_senders: Arc::new(Mutex::new(HashMap::new())),
         live_writers: Arc::new(LiveWriters::default()),
         cached_resizes: Arc::new(Mutex::new(None)),
+        #[cfg(feature = "native-update-test-support")]
+        pty_resize_observer: Default::default(),
     })
 }
 

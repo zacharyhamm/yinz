@@ -1667,6 +1667,7 @@ fn attachment_generation_invalid_offer_and_withdraw_diverge() {
 #[test]
 fn native_update_provisional_wire() {
     use crate::client_server_contract::client_server_contract as wire;
+    use interprocess::TryClone;
     use prost::Message;
     use yinz_types::{
         data::ClientId, input::cli_assets::CliAssets, render_negotiation::AttachmentGeneration,
@@ -1675,7 +1676,9 @@ fn native_update_provisional_wire() {
     let (_guard, name) = new_ipc();
     let listener = bind_listener(&name);
     let mut client = connect_stream(&name);
-    let mut server = IpcReceiverWithContext::<ClientToServerMsg>::new(listener.accept().unwrap());
+    let mut raw_reply = listener.accept().unwrap();
+    let mut server =
+        IpcReceiverWithContext::<ClientToServerMsg>::new(raw_reply.try_clone().unwrap());
     server
         .bind_server_attachment(AttachmentGeneration([7; 16]))
         .unwrap();
@@ -1772,7 +1775,7 @@ fn native_update_provisional_wire() {
         ServerToClientMsg::NativeUpdateGrant(grant.clone()),
         ServerToClientMsg::NativeUpdateBaseline {
             header: NativeBaselineHeader {
-                grant,
+                grant: grant.clone(),
                 measurement,
                 sequence: 1,
                 receipt: "7fd3af5d-e624-4b43-98ae-0f39c2f0d92c".parse().unwrap(),
@@ -1787,4 +1790,47 @@ fn native_update_provisional_wire() {
         sender.send_server_msg(message.clone()).unwrap();
         assert_eq!(receiver.recv_server_msg().msg().unwrap().0, message);
     }
+    let refusal = NativeProjectionRefusal {
+        grant,
+        measurement: measurement.revision,
+        reason: NativeProjectionRefusalReason::PaneTextUnavailable,
+    };
+    let message = ServerToClientMsg::NativeUpdateProjectionRefused(refusal.clone());
+    let proto: wire::ServerToClientMsg = message.clone().into();
+    assert_eq!(proto.attachment_generation, None);
+    let read = |receiver: &mut IpcReceiverWithContext<ServerToClientMsg>, checked| {
+        if checked {
+            receiver.recv_native_server_msg(None)
+        } else {
+            receiver.recv_server_msg()
+        }
+    };
+    for checked in [false, true] {
+        write_raw_client_frame(&mut raw_reply, &proto.encode_to_vec());
+        assert_eq!(read(&mut receiver, checked).msg().unwrap().0, message);
+        for field in ["reason", "measurement", "grant"] {
+            let mut json = serde_json::to_value(&refusal).unwrap();
+            match field {
+                "reason" => json[field] = serde_json::json!("Unknown"),
+                "measurement" => json[field] = serde_json::json!(0),
+                _ => json[field]["revision"] = serde_json::json!(2),
+            }
+            let invalid = wire::ServerToClientMsg {
+                message: Some(
+                    wire::server_to_client_msg::Message::NativeUpdateProjectionRefusedJson(
+                        json.to_string(),
+                    ),
+                ),
+                ..Default::default()
+            };
+            write_raw_client_frame(&mut raw_reply, &invalid.encode_to_vec());
+            assert!(matches!(read(&mut receiver, checked), IpcRecv::Malformed));
+        }
+    }
+    let ambiguous = [proto.encode_to_vec(), proto.encode_to_vec()].concat();
+    write_raw_client_frame(&mut raw_reply, &ambiguous);
+    assert!(matches!(
+        receiver.recv_native_server_msg(None),
+        IpcRecv::Malformed
+    ));
 }

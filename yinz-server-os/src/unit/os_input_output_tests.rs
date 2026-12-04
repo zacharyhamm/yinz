@@ -3180,4 +3180,208 @@ fn native_update_provisional_writer_completion() {
         os.remove_client(owner).unwrap();
         assert!(completion.take().is_none());
     }
+    verify_projection_refusal_writer();
+}
+
+fn verify_projection_refusal_writer() {
+    use interprocess::local_socket::Stream;
+    use std::{
+        io::Read,
+        os::fd::{AsFd, AsRawFd},
+    };
+    use yinz_bus::native_update::{
+        Completion, ReceiptEpoch, Transport, WritePermit, WriteResult, WriteWork,
+    };
+    use yinz_ipc::ipc::{IpcReceiverWithContext, IpcSenderWithContext, IpcStream};
+    use yinz_types::{render_negotiation::AttachmentGeneration, update_client::*};
+
+    #[derive(PartialEq, Eq)]
+    enum Delivery {
+        Complete,
+        AbortAfterPrefix,
+        RevokeBeforeStart,
+        ExpireBeforeStart,
+        BaselineExpiresBeforeStart,
+    }
+    let refusal = NativeProjectionRefusal {
+        grant: NativeGrant {
+            revision: NATIVE_RESUME_REVISION,
+            operation: "8a2328e7-6ecc-4ecb-9534-31228ac5a5ad".to_owned(),
+            source_client: ClientId::new(3),
+            claim: NativeClaim {
+                attempt: "80b18ee3-2902-4134-98a2-80989dba2280".parse().unwrap(),
+                generation: 3,
+                destination: yinz_types::session_update::ServerIdentity {
+                    server_pid: std::process::id(),
+                    server_instance: "terminal-refusal-writer".into(),
+                },
+            },
+        },
+        measurement: 1,
+        reason: NativeProjectionRefusalReason::PaneTextUnavailable,
+    };
+    for delivery in [
+        Delivery::Complete,
+        Delivery::AbortAfterPrefix,
+        Delivery::RevokeBeforeStart,
+        Delivery::ExpireBeforeStart,
+        Delivery::BaselineExpiresBeforeStart,
+    ] {
+        let (_dir, socket, mut peer) = client_writer_flush::socket_pair();
+        peer.set_read_timeout(Some(AMPLE_TIMEOUT)).unwrap();
+        let Stream::UdSocket(stream) = &socket;
+        let fd = stream.as_fd().try_clone_to_owned().unwrap();
+        let abort_fd = fd.try_clone().unwrap();
+        let owner = ClientId::for_attachment(19, AttachmentGeneration([5; 16]));
+        let queue = Arc::new(CoalescingSendQueue::new());
+        queue.state.lock().unwrap().provisional = true;
+        let transport_queue = queue.clone();
+        let epoch = ReceiptEpoch::new();
+        let expires = matches!(
+            delivery,
+            Delivery::ExpireBeforeStart | Delivery::BaselineExpiresBeforeStart
+        );
+        let (wake, notifications) = yinz_runtime::channels::bounded(1);
+        let completion = Completion::new(&wake);
+        let deadline = Instant::now()
+            + if expires {
+                Duration::from_secs(1)
+            } else {
+                AMPLE_TIMEOUT
+            };
+        let permit = WritePermit::new(
+            epoch.clone(),
+            owner,
+            deadline,
+            Some(refusal.grant.clone()),
+            Transport::new(move || {
+                let _ = nix::sys::socket::shutdown(
+                    abort_fd.as_raw_fd(),
+                    nix::sys::socket::Shutdown::Both,
+                );
+                transport_queue.close();
+            }),
+        )
+        .unwrap();
+        assert!(permit.measure(1));
+        let is_refusal = delivery != Delivery::BaselineExpiresBeforeStart;
+        let message = if is_refusal {
+            ServerToClientMsg::NativeUpdateProjectionRefused(refusal.clone())
+        } else {
+            ServerToClientMsg::NativeUpdateBaseline {
+                header: NativeBaselineHeader {
+                    grant: refusal.grant.clone(),
+                    measurement: NativeMeasurement {
+                        revision: 1,
+                        cols: 3,
+                        rows: 2,
+                        window_pixels: None,
+                        cell_pixels: None,
+                    },
+                    sequence: 1,
+                    receipt: "7fd3af5d-e624-4b43-98ae-0f39c2f0d92c".parse().unwrap(),
+                    tab: yinz_types::internal_ids::TabId::new(1),
+                    pane: PaneId::Terminal(TerminalId::new(1)),
+                },
+                frame: vec![1, 2, 3],
+            }
+        };
+        assert!(queue.push_provisional(WriteWork {
+            permit: permit.clone(),
+            slot: (1, 1),
+            message: message.clone(),
+            completion: completion.clone(),
+            close_after: is_refusal,
+        }));
+
+        let mut os = get_server_os_input().unwrap();
+        let (at_prefix, prefix) = yinz_runtime::channels::bounded(1);
+        let (resume, release) = yinz_runtime::channels::bounded::<()>(1);
+        if delivery == Delivery::AbortAfterPrefix {
+            let expected = refusal.clone();
+            assert!(os.observe_provisional_writer(move |event| {
+                if let ProvisionalWriterEvent::RefusalPrefixWritten(actual) = event {
+                    assert_eq!(actual, expected);
+                    at_prefix.send(()).unwrap();
+                    assert_ne!(
+                        release.recv_timeout(AMPLE_TIMEOUT),
+                        Err(yinz_runtime::channels::RecvTimeoutError::Timeout)
+                    );
+                }
+            }));
+        }
+        if expires {
+            assert_eq!(
+                notifications.recv_deadline(deadline),
+                Err(yinz_runtime::channels::RecvTimeoutError::Timeout),
+                "work should be queued as its deadline lapses"
+            );
+        } else if delivery == Delivery::RevokeBeforeStart {
+            epoch.revoke();
+        }
+        let _writer = ClientSender::with_queue(
+            owner,
+            IpcSenderWithContext::new(socket),
+            os.live_writers.clone(),
+            fd,
+            queue,
+            yinz_ipc::MAX_IPC_FRAME_LEN,
+        )
+        .unwrap();
+        if delivery == Delivery::Complete {
+            let mut receiver = IpcReceiverWithContext::<ServerToClientMsg>::new(peer);
+            let until = Instant::now() + AMPLE_TIMEOUT;
+            assert_eq!(
+                receiver
+                    .recv_native_server_msg(Some(until))
+                    .msg()
+                    .unwrap()
+                    .0,
+                message
+            );
+            assert!(receiver.recv_native_server_msg(Some(until)).is_eof());
+        } else {
+            if delivery == Delivery::AbortAfterPrefix {
+                prefix.recv_timeout(AMPLE_TIMEOUT).unwrap();
+                let mut length = [0; 4];
+                peer.read_exact(&mut length).unwrap();
+                assert!(u32::from_le_bytes(length) > 0);
+                assert!(completion.take().is_none());
+                // An exact transport abort leaves other socket owners usable.
+                let (_dir, other_socket, other_peer) = client_writer_flush::socket_pair();
+                let other = ClientId::for_attachment(owner.get(), AttachmentGeneration([6; 16]));
+                let _incoming = os.new_client(other, other_socket).unwrap();
+                permit.abort();
+                let control = ServerToClientMsg::Exit {
+                    exit_reason: yinz_ipc::ipc::ExitReason::Normal,
+                };
+                os.send_to_client(other, control.clone()).unwrap();
+                let mut receiver = IpcReceiverWithContext::<ServerToClientMsg>::new(other_peer);
+                assert_eq!(
+                    receiver
+                        .recv_server_msg_until(Instant::now() + AMPLE_TIMEOUT)
+                        .msg()
+                        .unwrap()
+                        .0,
+                    control
+                );
+                os.remove_client(other).unwrap();
+            }
+            assert_eq!(
+                peer.read(&mut [0]).unwrap(),
+                0,
+                "terminal writer appended bytes"
+            );
+        }
+        drop(resume);
+        notifications.recv_timeout(AMPLE_TIMEOUT).unwrap();
+        let expected = if delivery == Delivery::Complete {
+            WriteResult::Written
+        } else {
+            WriteResult::Failed
+        };
+        assert_eq!(completion.take(), Some(expected));
+        assert!(!permit.live());
+        assert!(completion.take().is_none());
+    }
 }

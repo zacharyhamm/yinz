@@ -9,6 +9,7 @@ struct PartialWrite {
     writes: Arc<AtomicUsize>,
     timeout: std::cell::Cell<Duration>,
     stalled: mpsc::Receiver<()>,
+    interrupt: bool,
 }
 impl Read for PartialWrite {
     fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
@@ -21,7 +22,11 @@ impl Write for PartialWrite {
         // Timing is under test: a write can return partial progress at the end of its
         // socket timeout. The next write must not renew the frame's deadline.
         let _ = self.stalled.recv_timeout(self.timeout.get());
-        Ok(1)
+        if self.interrupt {
+            Err(io::ErrorKind::Interrupted.into())
+        } else {
+            Ok(1)
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
         panic!("an incomplete frame must not flush")
@@ -50,6 +55,7 @@ fn partial_progress_cannot_renew_the_write_deadline_and_the_sender_is_invalidate
                 writes: writes.clone(),
                 timeout: std::cell::Cell::new(Duration::ZERO),
                 stalled,
+                interrupt: false,
             }));
         let deadline = Instant::now()
             + if expired {
@@ -73,4 +79,35 @@ fn partial_progress_cannot_renew_the_write_deadline_and_the_sender_is_invalidate
             io::ErrorKind::BrokenPipe
         );
     }
+
+    let writes = Arc::new(AtomicUsize::new(0));
+    let (_unblock, stalled) = mpsc::channel();
+    let mut sender =
+        IpcSenderWithContext::<ServerToClientMsg>::from_boxed(Box::new(PartialWrite {
+            writes: writes.clone(),
+            timeout: std::cell::Cell::new(Duration::ZERO),
+            stalled,
+            interrupt: true,
+        }));
+    let error = sender
+        .send_provisional_until(
+            ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Error("refused".into()),
+            },
+            MAX_IPC_FRAME_LEN,
+            Instant::now() + Duration::from_secs(1),
+            || true,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        1,
+        "retry must recheck the original deadline"
+    );
+    assert!(sender.closed);
 }

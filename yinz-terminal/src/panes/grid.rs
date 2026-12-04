@@ -4000,6 +4000,16 @@ impl Grid {
             self.provisional_inherited = false;
         }
         self.provisional_budget = budget;
+        #[cfg(feature = "native-update-test-support")]
+        if self.provisional_inherited
+            && let Some(test) = self
+                .provisional_budget
+                .as_ref()
+                .and_then(|budget| budget.test_sync.as_ref())
+        {
+            self.render_lock_deadline = Some(std::time::Instant::now() + test.timeout);
+            (test.observe)(true, !self.completed_text.is_empty());
+        }
     }
 
     fn capture_provisional_text(&self, budget: ProvisionalTextBudget) -> Option<ProvisionalText> {

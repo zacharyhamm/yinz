@@ -311,6 +311,7 @@ pub enum ServerToClientMsg {
         header: yinz_types::update_client::NativeBaselineHeader,
         frame: Vec<u8>,
     },
+    NativeUpdateProjectionRefused(yinz_types::update_client::NativeProjectionRefusal),
     NativeRenderResult(yinz_types::render_negotiation::Decision),
     RenderFrame {
         frame: Vec<u8>,

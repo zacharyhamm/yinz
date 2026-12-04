@@ -631,6 +631,11 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
                     frame,
                 })
             },
+            ServerToClientMsg::NativeUpdateProjectionRefused(refusal) => {
+                server_to_client_msg::Message::NativeUpdateProjectionRefusedJson(
+                    serde_json::to_string(&refusal).unwrap_or_default(),
+                )
+            },
             ServerToClientMsg::UpdateRequest(request) => {
                 server_to_client_msg::Message::UpdateRequestJson(
                     serde_json::to_string(&request)
@@ -882,6 +887,17 @@ impl TryFrom<ProtoServerToClientMsg> for ServerToClientMsg {
                         .context("decode provisional baseline")?,
                     frame: msg.frame,
                 })
+            },
+            Some(server_to_client_msg::Message::NativeUpdateProjectionRefusedJson(json)) => {
+                use yinz_types::update_client::{NativeProjectionRefusal, NATIVE_RESUME_REVISION};
+
+                let refusal: NativeProjectionRefusal =
+                    serde_json::from_str(&json).context("decode provisional projection refusal")?;
+                anyhow::ensure!(
+                    refusal.grant.revision == NATIVE_RESUME_REVISION && refusal.measurement != 0,
+                    "invalid provisional projection refusal revision"
+                );
+                Ok(ServerToClientMsg::NativeUpdateProjectionRefused(refusal))
             },
             Some(server_to_client_msg::Message::NativeRenderResult(msg)) => {
                 use wire::native_render_result_msg::Result as Reply;

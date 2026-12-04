@@ -2,12 +2,13 @@
 use super::*;
 use std::sync::Arc;
 use yinz_bus::native_update::{
-    Baseline, Completion, Receipt, ReceiptEpoch, Request, ScreenWork, WritePermit, WriteResult,
-    WriteWork,
+    Baseline, Completion, ProjectionFailure, Receipt, ReceiptEpoch, Request, ScreenWork,
+    WritePermit, WriteResult, WriteWork,
 };
 use yinz_ipc::session_ownership::SessionOwnership;
 use yinz_types::update_client::{
-    NativeBaselineHeader, NativeControlKind, NativeGrant, NativeMeasurement, NATIVE_RESUME_REVISION,
+    NativeBaselineHeader, NativeControlKind, NativeGrant, NativeMeasurement,
+    NativeProjectionRefusal, NATIVE_RESUME_REVISION,
 };
 
 const ATTEMPT_LIFETIME: Duration = Duration::from_secs(30);
@@ -16,7 +17,10 @@ const REFUSAL_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const REFUSAL: &str = "native resume has no authorized destination attachment";
 
 type Key = (String, ClientId);
-type Projection = (NativeMeasurement, Arc<Completion<Result<Baseline, String>>>);
+type Projection = (
+    NativeMeasurement,
+    Arc<Completion<Result<Baseline, ProjectionFailure>>>,
+);
 
 #[cfg(test)]
 #[derive(Clone)]
@@ -25,6 +29,8 @@ pub(crate) enum TestEvent {
     Measured(u64),
     ProjectionReady(u64),
     Queued(NativeBaselineHeader),
+    RefusalQueued(NativeProjectionRefusal),
+    IgnoredClosingControl(NativeControlKind),
     Written(u64, bool),
     Ack(u64, bool, bool),
 }
@@ -68,6 +74,7 @@ struct Connection {
     writing: Option<Publication>,
     written: Option<NativeBaselineHeader>,
     acked: bool,
+    closing: bool,
     sequence: u64,
     #[cfg(test)]
     observe: TestObserver,
@@ -147,19 +154,34 @@ impl Connection {
         &mut self,
         os: &dyn ServerOsApi,
         wake: &channels::Sender<()>,
+        slot: (u64, u64),
         message: ServerToClientMsg,
-        header: Option<NativeBaselineHeader>,
     ) -> bool {
-        let slot = header
-            .as_ref()
-            .map_or((0, 0), |h| (h.measurement.revision, h.sequence));
+        let header = match &message {
+            ServerToClientMsg::NativeUpdateBaseline { header, .. } => Some(header.clone()),
+            _ => None,
+        };
+        let close_after = matches!(
+            &message,
+            ServerToClientMsg::NativeUpdateProjectionRefused(_)
+        );
+        #[cfg(test)]
+        let event = match &message {
+            ServerToClientMsg::NativeUpdateBaseline { header, .. } => {
+                Some(TestEvent::Queued(header.clone()))
+            },
+            ServerToClientMsg::NativeUpdateProjectionRefused(refusal) => {
+                Some(TestEvent::RefusalQueued(refusal.clone()))
+            },
+            _ => None,
+        };
         let output = Completion::new(wake);
         let written = os.write_provisional(WriteWork {
             permit: self.permit.clone(),
             slot,
             message,
             completion: output.clone(),
-            close_after: false,
+            close_after,
         });
         if written {
             self.writing = Some(Publication {
@@ -168,11 +190,16 @@ impl Connection {
                 output,
                 ack: false,
             });
+            if close_after {
+                self.closing = true;
+                self.written = None;
+                self.acked = false;
+            }
             #[cfg(test)]
             if let Some(observe) = self.observe.get()
-                && let Some(header) = self.writing.as_ref().and_then(|work| work.header.as_ref())
+                && let Some(event) = event
             {
-                observe(TestEvent::Queued(header.clone()));
+                observe(event);
             }
         }
         written
@@ -205,6 +232,9 @@ impl Connection {
             }
             self.writing = None;
         }
+        if self.closing {
+            return self.writing.is_some();
+        }
         if let Some((measurement, projection)) = &self.projection
             && let Some(result) = projection.take()
         {
@@ -215,7 +245,6 @@ impl Connection {
             }
             self.projection = None;
             if Some(measurement) == self.measurement {
-                let Ok(baseline) = result else { return false };
                 let Some(seq) = self.sequence.checked_add(1) else {
                     return false;
                 };
@@ -223,23 +252,28 @@ impl Connection {
                     return false;
                 };
                 self.sequence = seq;
-                let header = NativeBaselineHeader {
-                    grant: grant.clone(),
-                    measurement,
-                    sequence: seq,
-                    receipt: uuid::Uuid::new_v4(),
-                    tab: baseline.tab,
-                    pane: baseline.pane,
-                };
-                if !self.write(
-                    os,
-                    wake,
-                    ServerToClientMsg::NativeUpdateBaseline {
-                        header: header.clone(),
+                let message = match result {
+                    Ok(baseline) => ServerToClientMsg::NativeUpdateBaseline {
+                        header: NativeBaselineHeader {
+                            grant: grant.clone(),
+                            measurement,
+                            sequence: seq,
+                            receipt: uuid::Uuid::new_v4(),
+                            tab: baseline.tab,
+                            pane: baseline.pane,
+                        },
                         frame: baseline.frame,
                     },
-                    Some(header),
-                ) {
+                    Err(ProjectionFailure::Refused(reason)) => {
+                        ServerToClientMsg::NativeUpdateProjectionRefused(NativeProjectionRefusal {
+                            grant: grant.clone(),
+                            measurement: measurement.revision,
+                            reason,
+                        })
+                    },
+                    Err(ProjectionFailure::Failed) => return false,
+                };
+                if !self.write(os, wake, (measurement.revision, seq), message) {
                     return false;
                 }
             }
@@ -512,6 +546,7 @@ impl Attachments {
                             writing: None,
                             written: None,
                             acked: false,
+                            closing: false,
                             sequence: 0,
                             #[cfg(test)]
                             observe: self.observe.clone(),
@@ -519,8 +554,8 @@ impl Attachments {
                         if !connection.write(
                             os,
                             &self.wake,
+                            (0, 0),
                             ServerToClientMsg::NativeUpdateGrant(attempt.grant.clone()),
-                            None,
                         ) {
                             connection.permit.abort();
                         }
@@ -578,6 +613,13 @@ impl Attachments {
                 else {
                     return Ok(());
                 };
+                if connection.closing && request.control != NativeControlKind::Cancel {
+                    #[cfg(test)]
+                    if let Some(observe) = self.observe.get() {
+                        observe(TestEvent::IgnoredClosingControl(request.control));
+                    }
+                    return Ok(());
+                }
                 match request.control {
                     NativeControlKind::Measure(measurement) => {
                         if connection

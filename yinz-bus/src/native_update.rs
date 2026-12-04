@@ -8,7 +8,7 @@ use yinz_types::{
     internal_ids::{ClientId, TabId},
     pane_id::PaneId,
     session_migration::SessionMigrationMap,
-    update_client::{NativeGrant, NativeMeasurement},
+    update_client::{NativeGrant, NativeMeasurement, NativeProjectionRefusalReason},
 };
 
 /// One successful Finish. Screen revokes it before changing the live ownership.
@@ -252,6 +252,12 @@ pub struct Baseline {
 }
 
 #[derive(Debug)]
+pub enum ProjectionFailure {
+    Refused(NativeProjectionRefusalReason),
+    Failed,
+}
+
+#[derive(Debug)]
 pub struct WriteWork {
     pub permit: Arc<WritePermit>,
     pub slot: (u64, u64),
@@ -291,6 +297,6 @@ pub enum ScreenWork {
         receipt: Receipt,
         measurement: NativeMeasurement,
         permit: Arc<WritePermit>,
-        result: Arc<Completion<Result<Baseline, String>>>,
+        result: Arc<Completion<Result<Baseline, ProjectionFailure>>>,
     },
 }

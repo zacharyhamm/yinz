@@ -4204,7 +4204,7 @@ impl HostTerminalThemeIndication {
 pub struct ServerToClientMsg {
     #[prost(bytes="vec", optional, tag="38")]
     pub attachment_generation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof="server_to_client_msg::Message", tags="39, 40, 36, 35, 34, 32, 33, 31, 30, 29, 28, 23, 24, 25, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 26, 14, 15, 16, 18, 20, 21, 22, 27, 37")]
+    #[prost(oneof="server_to_client_msg::Message", tags="39, 40, 41, 36, 35, 34, 32, 33, 31, 30, 29, 28, 23, 24, 25, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 26, 14, 15, 16, 18, 20, 21, 22, 27, 37")]
     pub message: ::core::option::Option<server_to_client_msg::Message>,
 }
 /// Nested message and enum types in `ServerToClientMsg`.
@@ -4216,6 +4216,8 @@ pub mod server_to_client_msg {
         NativeUpdateGrantJson(::prost::alloc::string::String),
         #[prost(message, tag="40")]
         NativeUpdateBaseline(super::NativeUpdateBaselineMsg),
+        #[prost(string, tag="41")]
+        NativeUpdateProjectionRefusedJson(::prost::alloc::string::String),
         #[prost(message, tag="36")]
         NativeRenderResult(super::NativeRenderResultMsg),
         #[prost(message, tag="35")]

@@ -112,6 +112,34 @@ pub struct NativeBaselineHeader {
     pub pane: crate::pane_id::PaneId,
 }
 
+/// A terminal response to a measurement on an admitted provisional socket.
+/// Act only on a complete reply for the exact grant and a measurement sent on
+/// that socket. A newer measurement sent after enqueue cannot replace it.
+/// Wait for synchronized output to finish or try a smaller eligible viewport,
+/// then obtain a fresh claim. EOF or a partial reply conveys no refusal reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeProjectionRefusal {
+    pub grant: NativeGrant,
+    pub measurement: u64,
+    pub reason: NativeProjectionRefusalReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeProjectionRefusalReason {
+    PaneTextUnavailable,
+}
+
+impl std::fmt::Display for NativeProjectionRefusalReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PaneTextUnavailable => f.write_str("migrated pane completed text is unavailable"),
+        }
+    }
+}
+
+impl std::error::Error for NativeProjectionRefusalReason {}
+
 /// Immutable identity of one server-built archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceArtifact {

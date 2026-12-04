@@ -21,6 +21,7 @@ use yinz_types::{
     session_update::{Command, Inventory},
     update_client::{
         NativeBaselineHeader, NativeControl, NativeControlKind, NativeGrant, NativeMeasurement,
+        NativeProjectionRefusal, NativeProjectionRefusalReason,
     },
 };
 
@@ -359,6 +360,7 @@ fn native_update_provisional_destination_ipc() {
     let _failure_log = FailureLog(log_paths.log_file().to_path_buf());
     for scenario in [
         Scenario::Forward,
+        Scenario::InheritedLock,
         Scenario::Recovery,
         Scenario::PrepareAbort,
         Scenario::Rename,
@@ -370,6 +372,7 @@ fn native_update_provisional_destination_ipc() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Forward,
+    InheritedLock,
     Recovery,
     PrepareAbort,
     Rename,
@@ -424,6 +427,10 @@ fn verify_native_admission(scenario: Scenario) {
 tty > "$0-$1.tty"
 printf '%s\n' "$1"
 if [ "$1" = MIGRATED-BASELINE ]; then
+        if [ "$2" = inherited ]; then
+            read -r signal < "$0-finish"
+            printf '\033[HRETRY-TEXT\033[K\033[?2026l'
+        fi
     read -r signal < "$0-begin"
     printf '\033[?2026h\033[HUNFINISHED'
     read -r signal < "$0-finish"
@@ -468,8 +475,9 @@ done
     )
     .unwrap();
     let layout = format!(
-        "layout {{ tab name=\"captured\" focus=true {{ pane command=\"{0}\" {{ args \"{MARKER}\"; }}; }}; tab name=\"active\" {{ pane command=\"{0}\" {{ args \"ACTIVE-CLIENT\"; }}; }}; }}",
+        "layout {{ tab name=\"captured\" focus=true {{ pane command=\"{0}\" {{ args \"{MARKER}\" \"{1}\"; }}; }}; tab name=\"active\" {{ pane command=\"{0}\" {{ args \"ACTIVE-CLIENT\"; }}; }}; }}",
         script.display(),
+        if scenario == Scenario::InheritedLock { "inherited" } else { "unlocked" },
     );
     let assets = CliAssets {
         config_file_path: Some(config_path),
@@ -536,6 +544,22 @@ done
         .iter()
         .find(|focus| focus.client_id == source)
         .unwrap();
+    if scenario == Scenario::InheritedLock {
+        // Use the private snapshot's supported inherited lock state with its
+        // optional completed text absent, leaving adoption and ownership real.
+        let mut saved = yinz_bus::migration::load_snapshot(&snapshot, &operation).unwrap();
+        let (_, pane) = saved
+            .tabs
+            .iter_mut()
+            .flat_map(|tab| &mut tab.terminal_states)
+            .find(|(id, _)| Some(*id) == focus.pane_id)
+            .unwrap();
+        let grid = pane["grid"].as_object_mut().unwrap();
+        assert_eq!(grid["lock_renders"], json!(false));
+        grid.insert("lock_renders".into(), json!(true));
+        grid.remove("completed_text");
+        yinz_bus::migration::save_snapshot(&snapshot, &saved).unwrap();
+    }
     if scenario == Scenario::Recovery {
         original.request(
             &operation,
@@ -559,13 +583,16 @@ done
     let writer = Arc::new(Probe::default());
     let server = Arc::new(Probe::default());
     let screen = Arc::new(Probe::default());
+    let effects = Watched::new(Vec::new());
     let target_thread = {
         let paths = paths.clone();
         let private = private.clone();
         let writer = writer.clone();
+        let effects = effects.clone();
         thread::spawn(move || {
             let os = yinz_server_os::get_server_os_input().unwrap();
             assert!(os.observe_provisional_writer(move |event| writer.record(event)));
+            assert!(os.observe_pty_resizes(move || effects.lock().push("PTY resize")));
             run_server(paths, None, Box::new(os), private, false, None, Some(tap))
         })
     };
@@ -720,49 +747,58 @@ done
     save_role(&role);
 
     let senders = session.read().unwrap().as_ref().unwrap().senders.clone();
-    let fail_plugin_resume = observe(&senders, |sent| {
-        if let Sent::Plugin(PluginInstruction::ResumeAfterUpdate { reply, .. }) = sent {
-            reply
-                .send(Err("fixture plugin readiness failure".into()))
-                .unwrap();
-        }
-    })
-    .unwrap();
-    assert_eq!(
-        target.request_result(&operation, Command::FinishMigration),
-        Err("fixture plugin readiness failure".into())
-    );
-    drop(fail_plugin_resume);
-    assert!(
-        issue().is_err(),
-        "failed Finish must leave no eligible receipt"
-    );
-    target.request(&operation, Command::FinishMigration);
-    trigger_pane(&begin);
-    let painted =
-        synchronized.wait_until("first adopted synchronized output lock", WAIT, |events| {
-            events
-                .iter()
-                .find_map(|(locked, painted)| locked.then_some(*painted))
-        });
-    assert!(
-        !painted,
-        "the restored grid must capture text before its first paint"
-    );
-    role["handoff_committed"] = json!(false);
-    save_role(&role);
-    assert!(
-        issue().is_err(),
-        "an uncommitted journal cannot authorize a claim"
-    );
-    role["handoff_committed"] = json!(true);
-    role["replacement_identity"]["server_instance"] = json!("another-incarnation");
-    save_role(&role);
-    assert!(issue().is_err());
-    role["replacement_identity"] = identity;
-    fs::remove_file(&journal).unwrap();
-    assert!(issue().is_err());
-    save_role(&role);
+    if scenario == Scenario::InheritedLock {
+        target.request(&operation, Command::FinishMigration);
+        synchronized.wait_until(
+            "restored inherited lock without completed text",
+            WAIT,
+            |events| events.contains(&(true, false)).then_some(()),
+        );
+    } else {
+        let fail_plugin_resume = observe(&senders, |sent| {
+            if let Sent::Plugin(PluginInstruction::ResumeAfterUpdate { reply, .. }) = sent {
+                reply
+                    .send(Err("fixture plugin readiness failure".into()))
+                    .unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            target.request_result(&operation, Command::FinishMigration),
+            Err("fixture plugin readiness failure".into())
+        );
+        drop(fail_plugin_resume);
+        assert!(
+            issue().is_err(),
+            "failed Finish must leave no eligible receipt"
+        );
+        target.request(&operation, Command::FinishMigration);
+        trigger_pane(&begin);
+        let painted =
+            synchronized.wait_until("first adopted synchronized output lock", WAIT, |events| {
+                events
+                    .iter()
+                    .find_map(|(locked, painted)| locked.then_some(*painted))
+            });
+        assert!(
+            !painted,
+            "the restored grid must capture text before its first paint"
+        );
+        role["handoff_committed"] = json!(false);
+        save_role(&role);
+        assert!(
+            issue().is_err(),
+            "an uncommitted journal cannot authorize a claim"
+        );
+        role["handoff_committed"] = json!(true);
+        role["replacement_identity"]["server_instance"] = json!("another-incarnation");
+        save_role(&role);
+        assert!(issue().is_err());
+        role["replacement_identity"] = identity;
+        fs::remove_file(&journal).unwrap();
+        assert!(issue().is_err());
+        save_role(&role);
+    }
 
     let mut active = Peer::connect(&endpoint);
     active.send(ClientToServerMsg::AttachClient {
@@ -858,10 +894,22 @@ done
             extent.ws_ypixel,
         )
     };
-    let extent = tty_extent();
-    assert!(extent.0 > 0 && extent.1 > 0);
+    active.send(ClientToServerMsg::TerminalPixelDimensions {
+        pixel_dimensions: yinz_ipc::ipc::PixelDimensions {
+            character_cell_size: Some(yinz_types::pane_size::SizeInPixels {
+                width: 11,
+                height: 21,
+            }),
+            ..Default::default()
+        },
+    });
     active.write_to_pane("before");
     active.wait_for_render("ECHO:ACTIVE-CLIENT:before");
+    let extent = tty_extent();
+    assert!(extent.0 > 0 && extent.1 > 0);
+    assert_eq!(extent.2, extent.1 * 11);
+    assert_eq!(extent.3, extent.0 * 21);
+    assert!(effects.lock().contains(&"PTY resize"));
     senders
         .send_to_screen(ScreenInstruction::SetFollowedClient(active_id))
         .unwrap();
@@ -876,7 +924,7 @@ done
         .unwrap();
     fence.recv_timeout(WAIT).unwrap();
     assert_eq!(attachments.watched_source(), Some(active_id));
-    let effects = yinz_test_support::Watched::new(Vec::new());
+    effects.lock().clear();
     let observed = effects.clone();
     let _tap = observe(&senders, move |sent| {
         let kind = match sent {
@@ -898,6 +946,145 @@ done
         observed.lock().push(kind);
     })
     .unwrap();
+    if scenario == Scenario::InheritedLock {
+        let grant = issue().unwrap();
+        let held_writer = hold_grant_written(&writer, &grant);
+        let mut peer = Peer::admitted(&endpoint, &grant);
+        held_writer.wait();
+        let held_projection = screen.hold(|revision| *revision == 1);
+        peer.measure(&grant, 1);
+        held_projection.wait();
+        peer.measure(&grant, 2);
+        server.wait_for("Server accepted the newer measurement", |event| {
+            matches!(event, TestEvent::Measured(2)).then_some(())
+        });
+        drop(held_projection);
+        let expected = NativeProjectionRefusal {
+            grant: grant.clone(),
+            measurement: 2,
+            reason: NativeProjectionRefusalReason::PaneTextUnavailable,
+        };
+        assert_eq!(queued_refusal(&server, &grant), expected);
+        peer.measure(&grant, 3);
+        peer.control(
+            &grant,
+            NativeControlKind::Ack {
+                measurement: 2,
+                sequence: 1,
+                receipt: uuid::Uuid::nil(),
+            },
+        );
+        server.wait_for("measurement after terminal enqueue ignored", |event| {
+            matches!(event, TestEvent::IgnoredClosingControl(NativeControlKind::Measure(measurement)) if measurement.revision == 3)
+                .then_some(())
+        });
+        server.wait_for("ACK after terminal enqueue ignored", |event| {
+            matches!(
+                event,
+                TestEvent::IgnoredClosingControl(NativeControlKind::Ack { measurement: 2, .. })
+            )
+            .then_some(())
+        });
+        drop(held_writer);
+        assert_eq!(
+            peer.receive(),
+            ServerToClientMsg::NativeUpdateProjectionRefused(expected)
+        );
+        peer.expect_eof();
+        assert!(!screen.events.lock().contains(&3));
+        assert!(!server.events.lock().iter().any(|event| matches!(
+            event,
+            TestEvent::Queued(_) | TestEvent::Written(..) | TestEvent::Ack(..)
+        )));
+        let mut replay = Peer::connect(&endpoint);
+        replay.open(&grant);
+        replay.expect_refusal();
+
+        let cancelled = issue().unwrap();
+        let held_writer = hold_grant_written(&writer, &cancelled);
+        let mut queued = Peer::admitted(&endpoint, &cancelled);
+        held_writer.wait();
+        queued.measure(&cancelled, 4);
+        assert_eq!(queued_refusal(&server, &cancelled).measurement, 4);
+        queued.control(&cancelled, NativeControlKind::Cancel);
+        queued.expect_eof();
+        drop(held_writer);
+
+        trigger_pane(&finish);
+        synchronized.wait_until("adopted PTY unlocked inherited output", WAIT, |events| {
+            events.contains(&(false, false)).then_some(())
+        });
+        let retry = issue().unwrap();
+        assert!(retry.claim.generation > cancelled.claim.generation);
+        let mut peer = Peer::admitted(&endpoint, &retry);
+        peer.measure(&cancelled, 99);
+        tx.send(ServerInstruction::NativeUpdate(Request::Cancel {
+            grant: cancelled,
+        }))
+        .unwrap();
+        let measurement = NativeMeasurement {
+            revision: 5,
+            cols: 37,
+            rows: 12,
+            window_pixels: Some([296, 216]),
+            cell_pixels: Some([8, 18]),
+        };
+        peer.control(&retry, NativeControlKind::Measure(measurement));
+        let ServerToClientMsg::NativeUpdateBaseline { header, frame } = peer.receive() else {
+            panic!("expected a fresh baseline after inherited output unlocked");
+        };
+        assert_eq!(header.grant, retry);
+        assert_eq!(header.measurement, measurement);
+        assert_eq!((header.tab, header.pane), (mapped_tab, mapped_pane));
+        let frame = decode(&frame).unwrap();
+        assert_eq!(
+            (frame.header().cols, frame.header().rows, frame.header().seq),
+            (37, 12, 1)
+        );
+        assert!(frame
+            .geometry()
+            .unwrap()
+            .panes
+            .iter()
+            .any(|pane| pane.focused()));
+        let mut cells = vec![WireCell::BLANK; 37 * 12];
+        frame.apply(&mut cells, 37, 12);
+        let text: String = cells.iter().map(WireCell::character).collect();
+        assert!(text.contains("RETRY-TEXT"), "{text:?}");
+        peer.ack(&header);
+        server.wait_for("fresh grant accepted its own baseline ACK", |event| {
+            matches!(
+                event,
+                TestEvent::Ack(5, _, true) | TestEvent::Written(5, true)
+            )
+            .then_some(())
+        });
+        drop(peer);
+        active.write_to_pane("after-projection-refusal");
+        active.wait_for_render("ECHO:ACTIVE-CLIENT:after-projection-refusal");
+        let (response_channel, fence) = channels::bounded(1);
+        senders
+            .send_to_screen(ScreenInstruction::ListNotifications { response_channel })
+            .unwrap();
+        fence.recv_timeout(WAIT).unwrap();
+        assert!(
+            effects.lock().is_empty(),
+            "provisional refusal emitted ordinary work"
+        );
+        assert_eq!(tty_extent(), extent);
+        assert_eq!(attachments.watched_source(), Some(active_id));
+        assert_eq!(
+            target.request(&operation, Command::Inventory)["clients"],
+            before["clients"]
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pane-input")).unwrap(),
+            "before\nafter-projection-refusal\n"
+        );
+        yinz_ipc::ipc::kill_session_with_completion(&endpoint).unwrap();
+        target_thread.join().unwrap();
+        return;
+    }
     let first = issue().unwrap();
     let grant = issue().unwrap();
     assert!(grant.claim.generation > first.claim.generation);
@@ -1184,6 +1371,16 @@ fn queued_header(server: &Probe<TestEvent>, revision: u64) -> NativeBaselineHead
             TestEvent::Queued(header) if header.measurement.revision == revision => {
                 Some(header.clone())
             },
+            _ => None,
+        },
+    )
+}
+
+fn queued_refusal(server: &Probe<TestEvent>, grant: &NativeGrant) -> NativeProjectionRefusal {
+    server.wait_for(
+        "Server queued the exact terminal refusal",
+        |event| match event {
+            TestEvent::RefusalQueued(refusal) if &refusal.grant == grant => Some(refusal.clone()),
             _ => None,
         },
     )

@@ -1,9 +1,10 @@
 use super::Screen;
 use std::sync::Arc;
-use yinz_bus::native_update::{Baseline, Receipt, ScreenWork};
+use yinz_bus::native_update::{Baseline, ProjectionFailure, Receipt, ScreenWork};
 use yinz_runtime::errors::prelude::*;
 use yinz_terminal::panes::grid::ProvisionalTextBudget;
 use yinz_types::internal_ids::ClientId;
+use yinz_types::update_client::NativeProjectionRefusalReason;
 
 impl Screen {
     pub(super) fn native_update(&self, work: ScreenWork) {
@@ -59,7 +60,12 @@ impl Screen {
                 if let Some(grant) = &permit.grant {
                     test_clock::projected(&grant.operation, measurement.revision);
                 }
-                result.finish(projected.map_err(|e: anyhow::Error| e.to_string()));
+                result.finish(projected.map_err(|error: anyhow::Error| {
+                    error
+                        .downcast_ref::<NativeProjectionRefusalReason>()
+                        .copied()
+                        .map_or(ProjectionFailure::Failed, ProjectionFailure::Refused)
+                }));
             },
         }
     }

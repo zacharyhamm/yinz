@@ -9,6 +9,7 @@ message ServerToClientMsg {
   oneof message {
     string native_update_grant_json = 39;
     NativeUpdateBaselineMsg native_update_baseline = 40;
+    string native_update_projection_refused_json = 41;
     NativeRenderResultMsg native_render_result = 36;
     RenderFrameMsg render_frame = 35;
     WarpAdoptionFailure warp_adoption_failed = 34;

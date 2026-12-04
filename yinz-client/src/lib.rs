@@ -118,7 +118,8 @@ impl From<ServerToClientMsg> for ClientInstruction {
         match instruction {
             ServerToClientMsg::Exit { exit_reason } => ClientInstruction::Exit(exit_reason),
             ServerToClientMsg::NativeUpdateGrant(_)
-            | ServerToClientMsg::NativeUpdateBaseline { .. } => ClientInstruction::Error(
+            | ServerToClientMsg::NativeUpdateBaseline { .. }
+            | ServerToClientMsg::NativeUpdateProjectionRefused(_) => ClientInstruction::Error(
                 "Unexpected provisional update message on an ANSI connection".into(),
             ),
             ServerToClientMsg::NativeRenderResult(_) | ServerToClientMsg::RenderFrame { .. } => {

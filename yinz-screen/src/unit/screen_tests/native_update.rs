@@ -2,8 +2,14 @@ use super::*;
 use yinz_tab::tab::Tab;
 use yinz_terminal::panes::grid::ProvisionalTextBudget;
 use yinz_types::{
-    session_migration::SessionMigrationMap,
+    session_migration::{
+        ClientFocus, SessionMigrationInventory, SessionMigrationMap, SESSION_MIGRATION_FORMAT,
+    },
     structured_render::{decode, WireCell, WireColor, ATTR_BOLD},
+    update_client::{
+        NativeClaim, NativeGrant, NativeMeasurement, NativeProjectionRefusalReason,
+        NativeProjectionRefusalReason::PaneTextUnavailable, NATIVE_RESUME_REVISION,
+    },
 };
 
 #[test]
@@ -14,7 +20,7 @@ fn native_update_provisional_frame_isolation() {
     let mut screen = create_fixed_size_screen();
     new_tab(&mut screen, 1, TabId::new(0));
     new_tab(&mut screen, 2, tab_id);
-    let (saved, locked_without_completed_text) = {
+    let (saved, inherited, locked_without_completed_text) = {
         let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
         let pane = tab.get_pane_with_id_mut(source).unwrap();
         let terminal = pane.terminal_mut().unwrap();
@@ -24,15 +30,24 @@ fn native_update_provisional_frame_isolation() {
                 .to_vec(),
         );
         let saved = terminal.migration_state().unwrap();
+        assert!(pane.render(Some(ClientId::new(1))).unwrap().is_some());
+        let terminal = pane.terminal_mut().unwrap();
         terminal.handle_pty_bytes(b"\x1b[?2026h\x1b[HINHERITED".to_vec());
-        let mut locked = terminal.migration_state().unwrap();
+        let locked = terminal.migration_state().unwrap();
         assert_eq!(locked["grid"]["lock_renders"].as_bool(), Some(true));
-        locked["grid"]
+        let mut missing_text = locked.clone();
+        missing_text["grid"]
             .as_object_mut()
             .unwrap()
             .remove("completed_text")
             .unwrap();
-        (saved, locked)
+        (saved, locked, missing_text)
+    };
+    let assert_text_unavailable = |result: Result<Vec<u8>>| {
+        assert_eq!(
+            result.unwrap_err().downcast_ref(),
+            Some(&PaneTextUnavailable)
+        );
     };
     let assert_defaults = |cell: &WireCell| {
         assert_eq!(WireColor::unpack(cell.fg), WireColor::Rgb(0x12, 0x34, 0x56));
@@ -48,6 +63,7 @@ fn native_update_provisional_frame_isolation() {
     pane.terminal_mut().unwrap().handle_pty_bytes(
         b"\x1b[?2026h\x1b[HUNFINISHED\x1b[?2026h\x1b]52;c;c2F2ZWQ=\x07\x1b[14t".to_vec(),
     );
+    assert!(pane.should_render());
     let mapping = SessionMigrationMap {
         panes: vec![(source, migrated)],
         tabs: vec![(TabId::new(0), tab_id)],
@@ -81,6 +97,10 @@ fn native_update_provisional_frame_isolation() {
         .any(|cell| cell.ch == '界' as u32 && cell.width == 2 && cell.attrs & ATTR_BOLD != 0));
     assert_defaults(cells.iter().find(|cell| cell.character() == '界').unwrap());
     let pane = tab.get_pane_with_id_mut(migrated).unwrap();
+    assert!(
+        pane.should_render(),
+        "projection must preserve the pending paint"
+    );
     let terminal = pane.terminal_mut().unwrap();
     assert_eq!(terminal.drain_clipboard_updates(), vec!["saved".to_owned()]);
     assert_eq!(terminal.drain_forwarded_queries().len(), 1);
@@ -124,11 +144,17 @@ fn native_update_provisional_frame_isolation() {
     pane.terminal_mut()
         .unwrap()
         .set_provisional_text_budget(Some(ProvisionalTextBudget::default()));
-    let result = tab.provisional_snapshot(migrated, &mapping, size);
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("completed text is unavailable"));
+    assert_text_unavailable(tab.provisional_snapshot(migrated, &mapping, size));
+
+    let pane = tab.get_pane_with_id_mut(migrated).unwrap();
+    let terminal = pane.terminal_mut().unwrap();
+    terminal.restore_migration_state(inherited).unwrap();
+    terminal.set_provisional_text_budget(Some(ProvisionalTextBudget::default()));
+    assert!(pane.is_mid_frame());
+    let cells = inspect(tab, size);
+    let text: String = cells.iter().map(WireCell::character).collect();
+    assert!(text.contains("PRE-界"), "{text:?}");
+    assert!(!text.contains("INHERITED"), "{text:?}");
 
     // A genuinely inherited lock must also refuse projection when the saved
     // snapshot omitted its completed text.
@@ -139,9 +165,160 @@ fn native_update_provisional_frame_isolation() {
         .unwrap();
     terminal.set_provisional_text_budget(Some(ProvisionalTextBudget::default()));
     assert!(pane.is_mid_frame());
-    let result = tab.provisional_snapshot(migrated, &mapping, size);
-    assert!(result
-        .expect_err("restored lock without completed text must refuse projection")
-        .to_string()
-        .contains("completed text is unavailable"));
+    assert_text_unavailable(tab.provisional_snapshot(migrated, &mapping, size));
+
+    use super::super::thread_main::{process_instruction, EventLoopState};
+    use yinz_bus::migration::ScreenRequest;
+    use yinz_bus::native_update::{
+        Completion, ProjectionFailure, ReceiptEpoch, ScreenWork, Transport, WritePermit,
+    };
+
+    let operation = uuid::Uuid::new_v4().to_string();
+    let owner = ClientId::new(3);
+    let original = ClientId::new(1);
+    let epoch = ReceiptEpoch::new();
+    screen.transfer.native_epoch = Some(epoch.clone());
+    screen.transfer.completed_migration = Some((
+        operation.clone(),
+        SessionMigrationInventory {
+            format: SESSION_MIGRATION_FORMAT,
+            session_name: "source".into(),
+            instance_id: "source-instance".into(),
+            tabs: vec![],
+            clients: vec![ClientFocus {
+                client_id: original,
+                source_generation: None,
+                tab_id: Some(TabId::new(0)),
+                pane_id: Some(source),
+                tab_history: vec![],
+                pane_history: vec![],
+                mode_info: Default::default(),
+                marked_panes: vec![],
+            }],
+            remote_hosts: vec![],
+            global_last_active_tab: TabId::new(0),
+            tab_group_preferences: vec![],
+            paneless_plugins: vec![],
+            display_size: None,
+        },
+        mapping.clone(),
+    ));
+    let (wake, _) = yinz_runtime::channels::bounded(1);
+    let mut state = EventLoopState::default();
+    let receipt = Completion::new(&wake);
+    let _ = process_instruction(
+        &mut screen,
+        &mut state,
+        ScreenInstruction::SessionMigration(ScreenRequest::NativeUpdate(ScreenWork::Receipt {
+            operation: operation.clone(),
+            source: original,
+            result: receipt.clone(),
+        })),
+    )
+    .unwrap();
+    let permit = WritePermit::new(
+        epoch,
+        owner,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        Some(NativeGrant {
+            revision: NATIVE_RESUME_REVISION,
+            operation,
+            source_client: original,
+            claim: NativeClaim {
+                attempt: uuid::Uuid::new_v4(),
+                generation: 1,
+                destination: yinz_types::session_update::ServerIdentity {
+                    server_pid: std::process::id(),
+                    server_instance: "test-destination".into(),
+                },
+            },
+        }),
+        Transport::new(|| {}),
+    )
+    .unwrap();
+    let measurement = NativeMeasurement {
+        revision: 1,
+        cols: size.cols as u32,
+        rows: size.rows as u32,
+        window_pixels: None,
+        cell_pixels: None,
+    };
+    assert!(permit.measure(measurement.revision));
+    state
+        .pending_for_test()
+        .waiting_for_client
+        .push(ScreenInstruction::Render);
+    let result = Completion::new(&wake);
+    let _ = process_instruction(
+        &mut screen,
+        &mut state,
+        ScreenInstruction::SessionMigration(ScreenRequest::NativeUpdate(ScreenWork::Project {
+            receipt: receipt.take().unwrap().unwrap(),
+            permit,
+            measurement,
+            result: result.clone(),
+        })),
+    )
+    .unwrap();
+    assert!(matches!(
+        result.take(),
+        Some(Err(ProjectionFailure::Refused(PaneTextUnavailable)))
+    ));
+    let pending = state.pending_for_test();
+    assert!(matches!(
+        pending.waiting_for_client.as_slice(),
+        [ScreenInstruction::Render]
+    ));
+    screen
+        .attach_client(
+            ClientId::new(2),
+            Size {
+                cols: 121,
+                rows: 20,
+            },
+            None,
+            None,
+            &mut HashMap::new(),
+            pending,
+        )
+        .unwrap();
+    assert!(pending.waiting_for_client.is_empty());
+
+    // A floating pane covers the measured crop of the unavailable terminal.
+    // The same lock now causes a hard focus failure rather than a typed retry.
+    use yinz_types::geometry::{FloatingPaneCoordinates, PercentOrFixed::Fixed};
+    let floating = PaneId::Terminal(TerminalId::new(1));
+    let pane = screen
+        .core
+        .tabs
+        .get_mut(&TabId::new(0))
+        .unwrap()
+        .extract_warp_panes(&[floating])
+        .pop()
+        .unwrap();
+    let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
+    tab.add_floating_pane(
+        pane,
+        floating,
+        Some(FloatingPaneCoordinates {
+            x: Some(Fixed(0)),
+            y: Some(Fixed(0)),
+            width: Some(Fixed(20)),
+            height: Some(Fixed(10)),
+            ..Default::default()
+        }),
+        true,
+        Some(ClientId::new(1)),
+    )
+    .unwrap();
+    tab.show_floating_panes();
+    let mut mapping = mapping;
+    mapping.panes.push((floating, floating));
+    let error = tab
+        .provisional_snapshot(migrated, &mapping, size)
+        .unwrap_err();
+    assert!(error
+        .downcast_ref::<NativeProjectionRefusalReason>()
+        .is_none());
+    assert!(error.to_string().contains("mapped focus is occluded"));
 }

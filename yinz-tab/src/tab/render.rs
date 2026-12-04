@@ -1018,7 +1018,9 @@ impl Tab {
         size: yinz_types::pane_size::Size,
     ) -> Result<Vec<u8>> {
         use yinz_types::structured_render::{GeometryRecord, PANE_FOCUSED};
-        use yinz_types::update_client::NATIVE_BASELINE_BYTE_LIMIT;
+        use yinz_types::update_client::{
+            NativeProjectionRefusalReason, NATIVE_BASELINE_BYTE_LIMIT,
+        };
 
         let mapped: HashSet<_> = mapping.panes.iter().map(|(_, to)| *to).collect();
         let panes: Vec<_> = self
@@ -1038,8 +1040,7 @@ impl Tab {
         let origin_x = if content_x >= size.cols { content_x } else { 0 };
         let origin_y = if content_y >= size.rows { content_y } else { 0 };
         let mut geometry = GeometryRecord::default();
-        let mut chunks = Vec::new();
-        let mut remaining = NATIVE_BASELINE_BYTE_LIMIT;
+        let mut visible = Vec::new();
         for (mut rect, entry) in panes {
             let (x, y) = (usize::from(rect.x), usize::from(rect.y));
             let right = x + usize::from(rect.cols);
@@ -1055,6 +1056,7 @@ impl Tab {
             if left >= right || top >= bottom {
                 continue;
             }
+            visible.push((rect, entry.pane));
             rect.x = (left - origin_x) as u16;
             rect.y = (top - origin_y) as u16;
             rect.cols = (right - left) as u16;
@@ -1072,7 +1074,30 @@ impl Tab {
                 rect.flags |= PANE_FOCUSED;
             }
             geometry.panes.push(rect);
+        }
+        let focus = geometry
+            .panes
+            .iter()
+            .find(|pane| pane.focused())
+            .context("mapped focus is outside the measured viewport")?;
+        let focus_visible = (focus.y..focus.y + focus.rows).any(|y| {
+            (focus.x..focus.x + focus.cols).any(|x| {
+                focus.content_contains(x, y)
+                    && geometry.pane_at(x, y).is_some_and(|pane| pane.focused())
+            })
+        });
+        anyhow::ensure!(
+            focus_visible,
+            "mapped focus is occluded in the measured viewport"
+        );
 
+        let mut chunks = Vec::new();
+        let mut remaining = NATIVE_BASELINE_BYTE_LIMIT;
+        for ((original, pane), clipped) in visible.into_iter().zip(&geometry.panes) {
+            let left = origin_x + usize::from(clipped.x);
+            let top = origin_y + usize::from(clipped.y);
+            let right = left + usize::from(clipped.cols);
+            let bottom = top + usize::from(clipped.rows);
             // Fill a pane's complete rectangle to cover lower layers, including
             // blank plugin regions and clipped content with no saved cells.
             let row_charge = (right - left)
@@ -1090,19 +1115,25 @@ impl Tab {
                 ));
             }
 
-            let view_right = right.min(content_right);
-            let view_bottom = bottom.min(content_bottom);
+            let content_x = usize::from(original.x) + usize::from(original.left);
+            let content_y = usize::from(original.y) + usize::from(original.top);
+            let view_right = right.min(
+                usize::from(original.x) + usize::from(original.cols) - usize::from(original.right),
+            );
+            let view_bottom = bottom.min(
+                usize::from(original.y) + usize::from(original.rows) - usize::from(original.bottom),
+            );
             if left.max(content_x) >= view_right || top.max(content_y) >= view_bottom {
                 continue;
             }
-            if let Some(terminal) = self.get_terminal(entry.pane) {
+            if let Some(terminal) = self.get_terminal(pane) {
                 let text = terminal
                     .provisional_text(
                         view_right - content_x,
                         view_bottom - content_y,
                         &mut remaining,
                     )
-                    .context("migrated pane completed text is unavailable")?;
+                    .context(NativeProjectionRefusalReason::PaneTextUnavailable)?;
                 for mut chunk in text {
                     let y = content_y + chunk.y;
                     if y < top {
@@ -1121,21 +1152,6 @@ impl Tab {
                 }
             }
         }
-        let focus = geometry
-            .panes
-            .iter()
-            .find(|pane| pane.focused())
-            .context("mapped focus is outside the measured viewport")?;
-        let focus_visible = (focus.y..focus.y + focus.rows).any(|y| {
-            (focus.x..focus.x + focus.cols).any(|x| {
-                focus.content_contains(x, y)
-                    && geometry.pane_at(x, y).is_some_and(|pane| pane.focused())
-            })
-        });
-        anyhow::ensure!(
-            focus_visible,
-            "mapped focus is occluded in the measured viewport"
-        );
         yinz_terminal::output::serialize_provisional_snapshot(size, geometry, chunks)
     }
 }

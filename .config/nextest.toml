@@ -28,6 +28,12 @@ filter = 'binary(plugin_testing) & test(=installed_builtin_scheme_integration_su
 threads-required = "num-test-threads"
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# Allow separate 30-second discovery and execution budgets for each of the
+# three runs, plus time to reap the servers after failures and the forced timeout.
+[[profile.default.overrides]]
+filter = 'binary(plugin_testing) & test(=installed_integration_failure_and_timeout_reap_the_owned_session)'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
 [[profile.default.overrides]]
 filter = 'binary(nested_fullscreen) + binary(nested_sessions) + binary(nested_hardening) + binary(nested_guest_modal) + binary(nested_status_hints) + binary(startup_host_query)'
 threads-required = 4
