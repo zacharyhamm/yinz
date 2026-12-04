@@ -8,6 +8,9 @@ description = "The yinz server's OS backend: ptys, pane supervisors, remote pane
 [lints]
 workspace = true
 
+[features]
+native-update-test-support = []
+
 [dependencies]
 yinz-bus = { path = "../yinz-bus", version = "0.1.2-alpha.32" }
 yinz-process = { path = "../yinz-process", version = "0.1.2-alpha.32" }

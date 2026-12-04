@@ -667,6 +667,7 @@ impl<T: Serialize> IpcSenderWithContext<T> {
         limit: usize,
         deadline: Instant,
         start: impl FnOnce() -> bool,
+        prefix_written: Option<&mut dyn FnMut()>,
     ) -> Result<bool> {
         anyhow::ensure!(!self.closed, "IPC sender is closed");
         let proto = ProtoServerToClientMsg::from(msg);
@@ -692,10 +693,17 @@ impl<T: Serialize> IpcSenderWithContext<T> {
             deadline: Some(deadline),
             progress: None,
         };
-        let result = writer
-            .write_all(&packet)
-            .and_then(|()| writer.flush())
-            .and_then(|()| writer.bound());
+        let result = (|| {
+            if let Some(prefix_written) = prefix_written {
+                writer.write_all(&packet[..4])?;
+                prefix_written();
+                writer.write_all(&packet[4..])
+            } else {
+                writer.write_all(&packet)
+            }
+        })()
+        .and_then(|()| writer.flush())
+        .and_then(|()| writer.bound());
         self.closed |= result.is_err();
         result
             .context("write complete provisional IPC message")

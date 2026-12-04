@@ -18,6 +18,20 @@ pub(crate) const REFUSAL: &str = "native resume has no authorized destination at
 type Key = (String, ClientId);
 type Projection = (NativeMeasurement, Arc<Completion<Result<Baseline, String>>>);
 
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) enum TestEvent {
+    BeforeCancel,
+    Measured(u64),
+    ProjectionReady(u64),
+    Queued(NativeBaselineHeader),
+    Written(u64, bool),
+    Ack(u64, bool, bool),
+}
+
+#[cfg(test)]
+pub(crate) type TestObserver = Arc<std::sync::OnceLock<Box<dyn Fn(TestEvent) + Send + Sync>>>;
+
 struct Issue {
     result: Arc<Completion<Result<Receipt, String>>>,
     reply: yinz_bus::migration::Reply<NativeGrant>,
@@ -55,11 +69,15 @@ struct Connection {
     written: Option<NativeBaselineHeader>,
     acked: bool,
     sequence: u64,
+    #[cfg(test)]
+    observe: TestObserver,
 }
 
 pub(crate) struct Attachments {
     grants: HashMap<Key, GrantSlot>,
     wake: channels::Sender<()>,
+    #[cfg(test)]
+    pub(crate) observe: TestObserver,
 }
 
 fn key(grant: &NativeGrant) -> Key {
@@ -150,6 +168,12 @@ impl Connection {
                 output,
                 ack: false,
             });
+            #[cfg(test)]
+            if let Some(observe) = self.observe.get()
+                && let Some(header) = self.writing.as_ref().and_then(|work| work.header.as_ref())
+            {
+                observe(TestEvent::Queued(header.clone()));
+            }
         }
         written
     }
@@ -174,6 +198,10 @@ impl Connection {
             {
                 self.written = Some(header.clone());
                 self.acked = writing.ack;
+                #[cfg(test)]
+                if let Some(observe) = self.observe.get() {
+                    observe(TestEvent::Written(header.measurement.revision, self.acked));
+                }
             }
             self.writing = None;
         }
@@ -181,6 +209,10 @@ impl Connection {
             && let Some(result) = projection.take()
         {
             let measurement = *measurement;
+            #[cfg(test)]
+            if let Some(observe) = self.observe.get() {
+                observe(TestEvent::ProjectionReady(measurement.revision));
+            }
             self.projection = None;
             if Some(measurement) == self.measurement {
                 let Ok(baseline) = result else { return false };
@@ -266,6 +298,8 @@ impl Attachments {
         Self {
             grants: HashMap::new(),
             wake,
+            #[cfg(test)]
+            observe: Default::default(),
         }
     }
 
@@ -479,6 +513,8 @@ impl Attachments {
                             written: None,
                             acked: false,
                             sequence: 0,
+                            #[cfg(test)]
+                            observe: self.observe.clone(),
                         };
                         if !connection.write(
                             os,
@@ -519,6 +555,10 @@ impl Attachments {
                         .is_some_and(|attempt| attempt.grant == grant)
                     && let Some(attempt) = slot.current.take()
                 {
+                    #[cfg(test)]
+                    if let Some(observe) = self.observe.get() {
+                        observe(TestEvent::BeforeCancel);
+                    }
                     attempt.retire();
                 }
             },
@@ -552,6 +592,10 @@ impl Attachments {
                             connection.measurement = Some(measurement);
                             connection.written = None;
                             connection.acked = false;
+                            #[cfg(test)]
+                            if let Some(observe) = self.observe.get() {
+                                observe(TestEvent::Measured(measurement.revision));
+                            }
                         }
                     },
                     NativeControlKind::Ack {
@@ -563,6 +607,14 @@ impl Attachments {
                         // role/epoch and mapped focus, then register Screen and plugin
                         // state before it opens live routing. ACK has no such effect here.
                         connection.ack(measurement, sequence, receipt);
+                        #[cfg(test)]
+                        if let Some(observe) = self.observe.get() {
+                            observe(TestEvent::Ack(
+                                measurement,
+                                connection.writing.as_ref().is_some_and(|work| work.ack),
+                                connection.acked,
+                            ));
+                        }
                     },
                     NativeControlKind::Cancel => connection.permit.abort(),
                 }

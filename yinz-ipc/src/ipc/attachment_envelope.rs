@@ -44,12 +44,13 @@ fn scan_fields<'a>(
     mut bytes: &'a [u8],
     mut visit: impl FnMut(u32, WireType, Result<&'a [u8]>) -> Result<()>,
 ) -> Result<()> {
+    let mut invalid_field = false;
     while !bytes.is_empty() {
-        let key = u32::try_from(decode_varint(&mut bytes).context("read attachment field key")?)
-            .context("attachment field key overflowed")?;
-        let field = key >> 3;
-        ensure!(field != 0, "invalid attachment field number");
-        let Ok(wire) = WireType::try_from(u64::from(key & 7)) else {
+        let key = decode_varint(&mut bytes).context("read attachment field key")?;
+        let field = u32::try_from(key).map_or(0, |key| key >> 3);
+        // An invalid field number can still have a known wire extent.
+        invalid_field |= field == 0;
+        let Ok(wire) = WireType::try_from(key & 7) else {
             visit(
                 field,
                 WireType::LengthDelimited,
@@ -79,6 +80,7 @@ fn scan_fields<'a>(
             bail!("unknown IPC field extent");
         }
     }
+    ensure!(!invalid_field, "invalid attachment field number");
     Ok(())
 }
 

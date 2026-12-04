@@ -1339,6 +1339,8 @@ pub fn start_server_impl(
 #[cfg(test)]
 struct TestServerView {
     server: SenderWithContext<ServerInstruction>,
+    inbox: channels::Sender<(ServerInstruction, yinz_types::diagnostics::ErrorContext)>,
+    native_observer: update::native_attachment::TestObserver,
     owners: envs::SessionState,
     session: Arc<RwLock<Option<SessionMetaData>>>,
 }
@@ -1420,6 +1422,8 @@ fn run_server(
 
     let shutdown = Shutdown::default();
     let (to_server, server_receiver): ChannelWithContext<ServerInstruction> = channels::bounded(50);
+    #[cfg(test)]
+    let inbox = to_server.clone();
     let to_server = shutdown.sender(to_server);
     // A panic hook may still hold a session lock. Its report must not wait for the main loop.
     let (to_panic, panic_receiver): ChannelWithContext<ServerInstruction> = channels::unbounded();
@@ -1601,6 +1605,8 @@ fn run_server(
     if let Some(test_server) = test_server {
         let _ = test_server.try_send(TestServerView {
             server: to_server.clone(),
+            inbox,
+            native_observer: provisional.observe.clone(),
             owners: session_identity.clone(),
             session: session_data.clone(),
         });

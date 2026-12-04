@@ -3,7 +3,7 @@ use yinz_tab::tab::Tab;
 use yinz_terminal::panes::grid::ProvisionalTextBudget;
 use yinz_types::{
     session_migration::SessionMigrationMap,
-    structured_render::{decode, WireCell, ATTR_BOLD},
+    structured_render::{decode, WireCell, WireColor, ATTR_BOLD},
 };
 
 #[test]
@@ -17,10 +17,16 @@ fn native_update_provisional_frame_isolation() {
     let saved = {
         let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
         let pane = tab.get_pane_with_id_mut(source).unwrap();
-        pane.terminal_mut()
-            .unwrap()
-            .handle_pty_bytes("\x1b[1mPRE-界-END".as_bytes().to_vec());
+        pane.terminal_mut().unwrap().handle_pty_bytes(
+            "\x1b]10;#123456\x07\x1b]11;#abcdef\x07\x1b[1mPRE-界-END"
+                .as_bytes()
+                .to_vec(),
+        );
         pane.terminal().unwrap().migration_state().unwrap()
+    };
+    let assert_defaults = |cell: &WireCell| {
+        assert_eq!(WireColor::unpack(cell.fg), WireColor::Rgb(0x12, 0x34, 0x56));
+        assert_eq!(WireColor::unpack(cell.bg), WireColor::Rgb(0xab, 0xcd, 0xef));
     };
     let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
     let pane = tab.get_pane_with_id_mut(migrated).unwrap();
@@ -63,6 +69,7 @@ fn native_update_provisional_frame_isolation() {
     assert!(cells
         .iter()
         .any(|cell| cell.ch == '界' as u32 && cell.width == 2 && cell.attrs & ATTR_BOLD != 0));
+    assert_defaults(cells.iter().find(|cell| cell.character() == '界').unwrap());
     let pane = tab.get_pane_with_id_mut(migrated).unwrap();
     let terminal = pane.terminal_mut().unwrap();
     assert_eq!(terminal.drain_clipboard_updates(), vec!["saved".to_owned()]);
@@ -76,6 +83,7 @@ fn native_update_provisional_frame_isolation() {
         .filter_map(|cell| char::from_u32(cell.ch))
         .collect();
     assert!(text.contains("UNFINISHED"), "{text:?}");
+    assert_defaults(cells.iter().find(|cell| cell.character() == 'U').unwrap());
 
     let pane = tab.get_pane_with_id_mut(migrated).unwrap();
     pane.terminal_mut()

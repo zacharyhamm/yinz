@@ -55,6 +55,10 @@ impl Screen {
                         frame,
                     })
                 })();
+                #[cfg(feature = "native-update-test-support")]
+                if let Some(grant) = &permit.grant {
+                    test_clock::projected(&grant.operation, measurement.revision);
+                }
                 result.finish(projected.map_err(|e: anyhow::Error| e.to_string()));
             },
         }
@@ -175,6 +179,7 @@ pub mod test_clock {
     struct Fixture {
         timeout: Duration,
         observe: Observer,
+        projected: Arc<dyn Fn(u64) + Send + Sync>,
         backlogged_bootstrap: ClientId,
     }
 
@@ -196,12 +201,14 @@ pub mod test_clock {
         timeout: Duration,
         backlogged_bootstrap: ClientId,
         observe: Observer,
+        projected: Arc<dyn Fn(u64) + Send + Sync>,
     ) -> Registration {
         FIXTURES.lock().unwrap_or_else(|e| e.into_inner()).insert(
             operation.clone(),
             Fixture {
                 timeout,
                 observe,
+                projected,
                 backlogged_bootstrap,
             },
         );
@@ -214,6 +221,17 @@ pub mod test_clock {
             fixture.timeout,
             fixture.observe,
         ))
+    }
+
+    pub(super) fn projected(operation: &str, revision: u64) {
+        let observer = FIXTURES.lock().ok().and_then(|fixtures| {
+            fixtures
+                .get(operation)
+                .map(|fixture| fixture.projected.clone())
+        });
+        if let Some(observer) = observer {
+            observer(revision);
+        }
     }
 
     pub(in crate::screen) fn bootstrap_is_backlogged(client: ClientId) -> bool {

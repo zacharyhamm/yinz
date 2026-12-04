@@ -567,6 +567,31 @@ fn notify(ready: Option<RenderReady>) {
 struct LiveWriters {
     count: Mutex<usize>,
     drained: Condvar,
+    #[cfg(feature = "native-update-test-support")]
+    provisional_observer: std::sync::OnceLock<Box<dyn Fn(ProvisionalWriterEvent) + Send + Sync>>,
+}
+
+#[cfg(feature = "native-update-test-support")]
+#[derive(Clone, Debug)]
+pub enum ProvisionalWriterEvent {
+    GrantWritten,
+    PrefixWritten,
+    BeforeCompletion(yinz_bus::native_update::WriteResult),
+    ShutdownDrain(bool),
+}
+
+#[cfg(feature = "native-update-test-support")]
+impl ServerOsInputOutput {
+    /// Per-server barriers at the real socket write and its completion.
+    pub fn observe_provisional_writer(
+        &self,
+        observe: impl Fn(ProvisionalWriterEvent) + Send + Sync + 'static,
+    ) -> bool {
+        self.live_writers
+            .provisional_observer
+            .set(Box::new(observe))
+            .is_ok()
+    }
 }
 
 impl LiveWriters {
@@ -741,6 +766,14 @@ impl ClientSender {
                     QueuedWrite::Ordinary(message) => message,
                     QueuedWrite::Provisional(work) => {
                         use yinz_bus::native_update::{SendStart, WriteResult};
+                        #[cfg(feature = "native-update-test-support")]
+                        let observe = writer_registration.writers.provisional_observer.get();
+                        #[cfg(feature = "native-update-test-support")]
+                        let is_baseline = matches!(&work.message, ServerToClientMsg::NativeUpdateBaseline { .. });
+                        #[cfg(feature = "native-update-test-support")]
+                        let mut prefix_written = observe.filter(|_| is_baseline).map(|observe| {
+                            move || observe(ProvisionalWriterEvent::PrefixWritten)
+                        });
                         let mut gate = SendStart::Revoked;
                         let result = sender.send_provisional_until(
                             work.message,
@@ -750,6 +783,10 @@ impl ClientSender {
                                 gate = work.permit.start(work.slot);
                                 gate == SendStart::Proceed
                             },
+                            #[cfg(feature = "native-update-test-support")]
+                            prefix_written.as_mut().map(|hook| hook as &mut dyn FnMut()),
+                            #[cfg(not(feature = "native-update-test-support"))]
+                            None,
                         );
                         let result = match result {
                             Ok(true) if work.permit.live() => WriteResult::Written,
@@ -760,7 +797,17 @@ impl ClientSender {
                         if terminal {
                             work.permit.abort();
                         }
+                        #[cfg(feature = "native-update-test-support")]
+                        if let Some(observe) = observe.filter(|_| is_baseline) {
+                            observe(ProvisionalWriterEvent::BeforeCompletion(result));
+                        }
                         work.completion.finish(result);
+                        #[cfg(feature = "native-update-test-support")]
+                        if let Some(observe) = observe
+                            && work.slot == (0, 0) && !work.close_after && result == WriteResult::Written
+                        {
+                            observe(ProvisionalWriterEvent::GrantWritten);
+                        }
                         if terminal {
                             break;
                         }
@@ -2011,7 +2058,12 @@ impl ClientTransport for ServerOsInputOutput {
         for queue in queues {
             queue.close();
         }
-        if !self.live_writers.wait_until_drained(deadline) {
+        let drained = self.live_writers.wait_until_drained(deadline);
+        #[cfg(feature = "native-update-test-support")]
+        if let Some(observe) = self.live_writers.provisional_observer.get() {
+            observe(ProvisionalWriterEvent::ShutdownDrain(drained));
+        }
+        if !drained {
             log::warn!("timed out waiting for client writer threads to drain; some clients may not have been told why the session ended");
         }
     }

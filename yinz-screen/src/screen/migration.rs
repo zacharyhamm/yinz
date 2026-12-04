@@ -1059,6 +1059,9 @@ impl Screen {
                 let result = match activation {
                     Ok(()) => {
                         if result.is_ok() {
+                            if self.transfer.native_capture.is_none() {
+                                self.rearm_provisional_text_after_finish(&operation);
+                            }
                             if let Some(state) = self.transfer.migration.take() {
                                 self.transfer.native_epoch =
                                     Some(yinz_bus::native_update::ReceiptEpoch::new());
@@ -1383,6 +1386,34 @@ impl Screen {
             }
         }
         Ok(())
+    }
+
+    fn rearm_provisional_text_after_finish(&mut self, operation: &str) {
+        let Some(state) = &self.transfer.migration else {
+            return;
+        };
+        let Some(budget) =
+            self.provisional_adoption_budget(operation, &state.snapshot.inventory.instance_id)
+        else {
+            return;
+        };
+        let mapped: HashSet<_> = state
+            .snapshot
+            .mapping
+            .panes
+            .iter()
+            .map(|(_, to)| *to)
+            .collect();
+        for tab in self.core.tabs.values_mut() {
+            for pane in tab.get_all_pane_ids() {
+                if mapped.contains(&pane)
+                    && let Some(terminal) = tab.get_terminal_mut(pane)
+                {
+                    terminal.set_provisional_text_budget(Some(budget.clone()));
+                }
+            }
+        }
+        self.transfer.native_capture = Some(budget);
     }
 
     pub(super) fn finish_migration_tab(&mut self, tab_id: TabId, slots: &[PaneId]) {

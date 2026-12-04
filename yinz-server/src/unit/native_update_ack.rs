@@ -73,6 +73,7 @@ fn attachment_generation_native_update_provisional_ack_requires_full_write() {
             written: None,
             acked: false,
             sequence: 1,
+            observe: Default::default(),
         };
         connection.ack(1, 1, uuid::Uuid::nil());
         assert!(!connection.writing.as_ref().unwrap().ack);

@@ -1,15 +1,27 @@
 use super::*;
-use interprocess::local_socket::Stream;
-use std::{fs, process::Stdio, time::Instant};
-use yinz_bus::native_update::Request;
+use crate::update::native_attachment::TestEvent;
+use interprocess::{local_socket::Stream, TryClone};
+use std::{
+    fs,
+    io::Read,
+    os::fd::{AsFd, AsRawFd},
+    process::Stdio,
+    sync::Mutex,
+    time::Instant,
+};
+use yinz_bus::native_update::{Request, WriteResult};
 use yinz_ipc::ipc::{ClientToServerMsg, IpcReceiverWithContext, IpcRecv, IpcSenderWithContext};
+use yinz_server_os::ProvisionalWriterEvent;
+use yinz_test_support::Watched;
 use yinz_types::{
     data::LayoutInfo,
     internal_ids::TabNumber,
     pane_size::Size,
     session_migration::{MigrationPreparation, SessionMigrationInventory, SessionMigrationMap},
     session_update::{Command, Inventory},
-    update_client::{NativeControl, NativeControlKind, NativeGrant, NativeMeasurement},
+    update_client::{
+        NativeBaselineHeader, NativeControl, NativeControlKind, NativeGrant, NativeMeasurement,
+    },
 };
 
 const WAIT: Duration = Duration::from_secs(45);
@@ -61,6 +73,7 @@ impl Peer {
         }
     }
 
+    #[track_caller]
     fn expect_eof(&mut self) {
         assert!(self
             .reader
@@ -70,6 +83,16 @@ impl Peer {
 
     #[track_caller]
     fn request(&mut self, operation: &str, command: Command) -> serde_json::Value {
+        self.request_result(operation, command)
+            .unwrap_or_else(|error| panic!("update request: {error}"))
+    }
+
+    #[track_caller]
+    fn request_result(
+        &mut self,
+        operation: &str,
+        command: Command,
+    ) -> Result<serde_json::Value, String> {
         let token = uuid::Uuid::new_v4().to_string();
         let description = format!("{command:?}");
         self.send(ClientToServerMsg::SessionUpdate(
@@ -85,9 +108,7 @@ impl Peer {
                 IpcRecv::Msg(ServerToClientMsg::SessionUpdateReply(response), _)
                     if response.token == token =>
                 {
-                    return response
-                        .result
-                        .unwrap_or_else(|error| panic!("update request: {error}"));
+                    return response.result;
                 },
                 IpcRecv::Msg(ServerToClientMsg::Exit { exit_reason }, _) => {
                     panic!("{description} ended the update connection: {exit_reason:?}");
@@ -147,6 +168,137 @@ impl Peer {
             control,
         }));
     }
+
+    fn expect_refusal(&mut self) {
+        assert!(matches!(
+            self.receive(),
+            ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Error(_)
+            }
+        ));
+        self.expect_eof();
+    }
+
+    fn admitted(endpoint: &Path, grant: &NativeGrant) -> Self {
+        let mut peer = Self::connect(endpoint);
+        peer.expect_grant(grant);
+        peer
+    }
+
+    fn expect_grant(&mut self, grant: &NativeGrant) {
+        self.open(grant);
+        assert_eq!(
+            self.receive(),
+            ServerToClientMsg::NativeUpdateGrant(grant.clone())
+        );
+    }
+
+    fn measure(&mut self, grant: &NativeGrant, revision: u64) {
+        self.control(
+            grant,
+            NativeControlKind::Measure(NativeMeasurement {
+                revision,
+                cols: 30,
+                rows: 10,
+                window_pixels: None,
+                cell_pixels: None,
+            }),
+        );
+    }
+
+    fn baseline(&mut self) -> NativeBaselineHeader {
+        let ServerToClientMsg::NativeUpdateBaseline { header, frame } = self.receive() else {
+            panic!("expected a provisional baseline");
+        };
+        let decoded = yinz_types::structured_render::decode(&frame).unwrap();
+        assert_eq!(decoded.header().seq, 1);
+        header
+    }
+
+    fn ack(&mut self, header: &NativeBaselineHeader) {
+        self.control(
+            &header.grant,
+            NativeControlKind::Ack {
+                measurement: header.measurement.revision,
+                sequence: header.sequence,
+                receipt: header.receipt,
+            },
+        );
+    }
+}
+
+struct Gate<E> {
+    matches: Box<dyn Fn(&E) -> bool + Send>,
+    entered: channels::Sender<()>,
+    resume: channels::Receiver<()>,
+}
+
+struct Barrier {
+    entered: channels::Receiver<()>,
+    _resume: channels::Sender<()>,
+}
+
+impl Barrier {
+    fn wait(&self) {
+        self.entered
+            .recv_timeout(WAIT)
+            .expect("reach fixture barrier");
+    }
+}
+
+struct Probe<E> {
+    events: Watched<Vec<E>>,
+    gate: Mutex<Option<Gate<E>>>,
+}
+
+impl<E> Default for Probe<E> {
+    fn default() -> Self {
+        Self {
+            events: Watched::new(Vec::new()),
+            gate: Mutex::default(),
+        }
+    }
+}
+
+impl<E> Probe<E> {
+    fn hold(&self, matches: impl Fn(&E) -> bool + Send + 'static) -> Barrier {
+        let (enter, entered) = channels::bounded(1);
+        let (resume, release) = channels::bounded(1);
+        let old = self.gate.lock().unwrap().replace(Gate {
+            matches: Box::new(matches),
+            entered: enter,
+            resume: release,
+        });
+        assert!(old.is_none(), "only one barrier per worker");
+        Barrier {
+            entered,
+            _resume: resume,
+        }
+    }
+
+    fn record(&self, event: E) {
+        let gate = {
+            let mut gate = self.gate.lock().unwrap();
+            if gate.as_ref().is_some_and(|gate| (gate.matches)(&event)) {
+                gate.take()
+            } else {
+                None
+            }
+        };
+        self.events.lock().push(event);
+        if let Some(gate) = gate {
+            let _ = gate.entered.try_send(());
+            assert_ne!(
+                gate.resume.recv_timeout(WAIT),
+                Err(channels::RecvTimeoutError::Timeout)
+            );
+        }
+    }
+
+    fn wait_for<T>(&self, what: &str, select: impl Fn(&E) -> Option<T>) -> T {
+        self.events
+            .wait_until(what, WAIT, |events| events.iter().find_map(&select))
+    }
 }
 
 struct Endpoints(Vec<PathBuf>);
@@ -200,15 +352,38 @@ fn trigger_pane(path: &Path) {
 
 #[test]
 fn native_update_provisional_destination_ipc() {
+    let log_root = tempfile::tempdir().unwrap();
+    let log_paths =
+        RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(log_root.path())).unwrap();
+    yinz_runtime::logging::configure_logger(&log_paths);
+    let _failure_log = FailureLog(log_paths.log_file().to_path_buf());
+    for scenario in [
+        Scenario::Forward,
+        Scenario::Recovery,
+        Scenario::PrepareAbort,
+        Scenario::Rename,
+    ] {
+        verify_native_admission(scenario);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Forward,
+    Recovery,
+    PrepareAbort,
+    Rename,
+}
+
+fn verify_native_admission(scenario: Scenario) {
     use serde_json::json;
+    use yinz_bus::thread_bus::native_update_test_observer::{observe, Sent};
     use yinz_types::structured_render::{decode, WireCell};
 
     let root = tempfile::Builder::new().prefix("y332-").tempdir().unwrap();
     let root = root.path().canonicalize().unwrap();
     let paths =
         Arc::new(RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(&root)).unwrap());
-    yinz_runtime::logging::configure_logger(&paths);
-    let _failure_log = FailureLog(paths.log_file().to_path_buf());
     for path in [
         paths.socket_dir(),
         paths.data_dir(),
@@ -222,7 +397,12 @@ fn native_update_provisional_destination_ipc() {
     let dir = paths.data_dir().join("updates").join(&operation);
     yinz_runtime::shared::ensure_secure_dir(&dir).unwrap();
     let endpoint = paths.socket_dir().join("main");
-    let private = paths.socket_dir().join("next");
+    let replacement = paths.socket_dir().join("next");
+    let private = if scenario == Scenario::Recovery {
+        paths.socket_dir().join("recovery")
+    } else {
+        replacement.clone()
+    };
     let retired = paths.socket_dir().join("retired");
     let renamed = paths.socket_dir().join("renamed");
     let _cleanup = Endpoints(vec![
@@ -298,9 +478,33 @@ done
         cli_assets: assets.clone(),
     });
     original.wait_for_render(MARKER);
+    let source = ClientId::new(
+        u32::try_from(
+            original.request(&operation, Command::Identity)["requesting_client"]
+                .as_u64()
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    let second_source = (scenario == Scenario::PrepareAbort).then(|| {
+        let mut second = Peer::connect(&endpoint);
+        second.send(ClientToServerMsg::AttachClient {
+            cli_assets: CliAssets {
+                terminal_window_size: SIZE,
+                ..Default::default()
+            },
+            tab_number_to_focus: Some(TabNumber::new(1)),
+            pane_to_focus: None,
+        });
+        second.wait_for_render(MARKER);
+        let id = second.request(&operation, Command::Identity);
+        (
+            ClientId::new(u32::try_from(id["requesting_client"].as_u64().unwrap()).unwrap()),
+            second,
+        )
+    });
     let source_inv: Inventory =
         serde_json::from_value(original.request(&operation, Command::Inventory)).unwrap();
-    let source = source_inv.clients[0].id;
     let prepare_deadline = Instant::now() + WAIT;
     loop {
         let preparation: MigrationPreparation =
@@ -327,28 +531,51 @@ done
         .iter()
         .find(|focus| focus.client_id == source)
         .unwrap();
+    if scenario == Scenario::Recovery {
+        original.request(
+            &operation,
+            Command::RenameSession {
+                name: "retired".into(),
+            },
+        );
+        // Recreate the released source without running its ordinary shutdown.
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(source_inv.server_pid).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match original.reader.recv_server_msg_until(deadline) {
+                IpcRecv::Msg(_, _) => {}, // Already queued ordinary output can precede EOF.
+                IpcRecv::Eof => break,
+                _ => panic!("the original source transport survived process death"),
+            }
+        }
+    }
     let (tap, instructions) = channels::bounded(1);
+    let writer = Arc::new(Probe::default());
+    let server = Arc::new(Probe::default());
+    let screen = Arc::new(Probe::default());
     let target_thread = {
         let paths = paths.clone();
         let private = private.clone();
+        let writer = writer.clone();
         thread::spawn(move || {
-            run_server(
-                paths,
-                None,
-                Box::new(yinz_server_os::get_server_os_input().unwrap()),
-                private,
-                false,
-                None,
-                Some(tap),
-            )
+            let os = yinz_server_os::get_server_os_input().unwrap();
+            assert!(os.observe_provisional_writer(move |event| writer.record(event)));
+            run_server(paths, None, Box::new(os), private, false, None, Some(tap))
         })
     };
     let TestServerView {
         server: tx,
+        inbox,
+        native_observer,
         owners: attachments,
         session,
     } = instructions.recv_timeout(WAIT).unwrap();
-    let issue = || {
+    let observed_server = server.clone();
+    assert!(native_observer
+        .set(Box::new(move |event| observed_server.record(event)))
+        .is_ok());
+    let issue_for = |source| {
         let (reply, issued) = channels::bounded(1);
         tx.send(ServerInstruction::NativeUpdate(Request::Issue {
             operation: operation.clone(),
@@ -358,6 +585,7 @@ done
         .unwrap();
         issued.recv_timeout(WAIT).unwrap()
     };
+    let issue = || issue_for(source);
     let mut target = Peer::connect(&private);
     let identity = target.request(&operation, Command::Identity);
     target.send(ClientToServerMsg::FirstClientConnected {
@@ -378,9 +606,21 @@ done
     );
     let journal = dir.join("journal.json");
     let mut role = json!({
-        "format": 1, "operation": operation, "source_socket": endpoint, "replacement_socket": private,
+        "format": 1, "operation": operation, "source_socket": endpoint, "replacement_socket": replacement,
         "source": source_inv, "replacement_identity": identity, "migration": frozen, "handoff_committed": false,
     });
+    if scenario == Scenario::Recovery {
+        // A recreated source is a distinct owner from both the frozen source
+        // and the previous replacement. Keep the rollback decision durable.
+        role["replacement_identity"]["server_instance"] = json!(uuid::Uuid::new_v4().to_string());
+        role["recovery_source_identity"] = identity.clone();
+        target.request(
+            &operation,
+            Command::RestoreClients {
+                clients: source_inv.clients.clone(),
+            },
+        );
+    }
     let save_role = |role: &serde_json::Value| {
         let staged = dir.join("staged.json");
         fs::write(&staged, serde_json::to_vec(role).unwrap()).unwrap();
@@ -398,6 +638,10 @@ done
         3 * WAIT,
         bootstrap,
         Arc::new(move |locked, painted| observations.lock().push((locked, painted))),
+        {
+            let screen = screen.clone();
+            Arc::new(move |revision| screen.record(revision))
+        },
     );
     let map: SessionMigrationMap =
         serde_json::from_value(target.request(&operation, Command::AdoptMigration { snapshot }))
@@ -416,22 +660,80 @@ done
         .unwrap()
         .1;
     role["mapping"] = json!(map);
-    original.request(
-        &operation,
-        Command::RenameSession {
-            name: "retired".to_owned(),
-        },
-    );
+    if scenario != Scenario::Recovery {
+        original.request(
+            &operation,
+            Command::RenameSession {
+                name: "retired".into(),
+            },
+        );
+    }
     target.request(
         &operation,
         Command::RenameSession {
             name: "main".to_owned(),
         },
     );
+    if scenario == Scenario::Recovery {
+        role["source_restored"] = json!(true);
+        save_role(&role);
+        target.request(&operation, Command::FinishMigration);
+        let mut restored = Peer::connect(&endpoint);
+        restored.send(ClientToServerMsg::AttachClient {
+            cli_assets: CliAssets {
+                terminal_window_size: SIZE,
+                update_resume: Some((operation.clone(), source)),
+                ..Default::default()
+            },
+            tab_number_to_focus: None,
+            pane_to_focus: None,
+        });
+        restored.wait_for_render(MARKER);
+        assert!(
+            issue()
+                .unwrap_err()
+                .contains("does not identify this forward destination"),
+            "the live receipt must be refused by the journal role verifier"
+        );
+        let mut unissued = Peer::connect(&endpoint);
+        unissued.open(&NativeGrant {
+            revision: yinz_types::update_client::NATIVE_RESUME_REVISION,
+            operation,
+            source_client: source,
+            claim: yinz_types::update_client::NativeClaim {
+                attempt: uuid::Uuid::new_v4(),
+                generation: 1,
+                destination: serde_json::from_value(identity).unwrap(),
+            },
+        });
+        unissued.expect_refusal();
+        yinz_ipc::ipc::kill_session_with_completion(&endpoint).unwrap();
+        target_thread.join().unwrap();
+        return;
+    }
     role["handoff_committed"] = json!(true);
     save_role(&role);
-    trigger_pane(&begin);
+
+    let senders = session.read().unwrap().as_ref().unwrap().senders.clone();
+    let fail_plugin_resume = observe(&senders, |sent| {
+        if let Sent::Plugin(PluginInstruction::ResumeAfterUpdate { reply, .. }) = sent {
+            reply
+                .send(Err("fixture plugin readiness failure".into()))
+                .unwrap();
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        target.request_result(&operation, Command::FinishMigration),
+        Err("fixture plugin readiness failure".into())
+    );
+    drop(fail_plugin_resume);
+    assert!(
+        issue().is_err(),
+        "failed Finish must leave no eligible receipt"
+    );
     target.request(&operation, Command::FinishMigration);
+    trigger_pane(&begin);
     let painted =
         synchronized.wait_until("first adopted synchronized output lock", WAIT, |events| {
             events
@@ -473,6 +775,62 @@ done
     let active_id = attachments
         .resolve_client(ClientId::new(public_id))
         .unwrap();
+    if let Some((second_source, _original_connection)) = second_source {
+        let next_operation = uuid::Uuid::new_v4().to_string();
+        let grant = issue().unwrap();
+        let held = writer.hold(|event| matches!(event, ProvisionalWriterEvent::GrantWritten));
+        let mut queued = Peer::admitted(&endpoint, &grant);
+        held.wait();
+        queued.measure(&grant, 100);
+        queued_header(&server, 100);
+
+        let second_grant = issue_for(second_source).unwrap();
+        let mut projected = Peer::admitted(&endpoint, &second_grant);
+        let awaiting_publish =
+            server.hold(|event| matches!(event, TestEvent::ProjectionReady(101)));
+        projected.measure(&second_grant, 101);
+        awaiting_publish.wait();
+        let preparation =
+            yinz_bus::migration::prepare_update(&senders, &next_operation, active_id, WAIT);
+        preparation.unwrap();
+        yinz_bus::migration::abort_session(&senders, &next_operation, WAIT).unwrap();
+        queued.expect_eof();
+        projected.expect_eof();
+        drop(awaiting_publish);
+        drop(held);
+        assert!(
+            issue().is_err(),
+            "an aborted preparation cannot restore the revoked epoch"
+        );
+        assert!(!server.events.lock().iter().any(|event| matches!(
+            event, TestEvent::Queued(header) if header.measurement.revision == 101
+        )));
+        active.write_to_pane("after-abort");
+        active.wait_for_render("ECHO:ACTIVE-CLIENT:after-abort");
+        yinz_ipc::ipc::kill_session_with_completion(&endpoint).unwrap();
+        target_thread.join().unwrap();
+        return;
+    }
+    if scenario == Scenario::Rename {
+        let grant = issue().unwrap();
+        let mut renamed_peer = Peer::admitted(&endpoint, &grant);
+        active.send(ClientToServerMsg::Action {
+            action: yinz_types::input::actions::Action::RenameSession {
+                name: "renamed".into(),
+            },
+            terminal_id: None,
+            client_id: None,
+            is_cli_client: false,
+        });
+        renamed_peer.expect_eof();
+        assert!(
+            issue().is_err(),
+            "renaming must revoke the published endpoint receipt"
+        );
+        yinz_ipc::ipc::kill_session_with_completion(&renamed).unwrap();
+        target_thread.join().unwrap();
+        return;
+    }
     let tty_extent = || {
         use std::os::fd::AsRawFd;
         let tty = fs::read_to_string(root.join("pane-ACTIVE-CLIENT.tty")).unwrap();
@@ -499,8 +857,6 @@ done
     assert!(extent.0 > 0 && extent.1 > 0);
     active.write_to_pane("before");
     active.wait_for_render("ECHO:ACTIVE-CLIENT:before");
-    use yinz_bus::thread_bus::native_update_test_observer::{observe, Sent};
-    let senders = session.read().unwrap().as_ref().unwrap().senders.clone();
     senders
         .send_to_screen(ScreenInstruction::SetFollowedClient(active_id))
         .unwrap();
@@ -543,31 +899,24 @@ done
     let refuse = |claim: &NativeGrant| {
         let mut peer = Peer::connect(&endpoint);
         peer.open(claim);
-        assert!(matches!(
-            peer.receive(),
-            ServerToClientMsg::Exit {
-                exit_reason: ExitReason::Error(_)
-            }
-        ));
-        peer.expect_eof();
+        peer.expect_refusal();
     };
     refuse(&first);
-    {
+    for bad_opening in [
+        &[0x42, 2, 0x0a, 8][..],                  // truncated assets
+        &[0x02, 0, 0x42, 5, 0x0a, 3, 0xd2, 1, 0], // field zero before a claim marker
+    ] {
         use std::io::Write;
         let mut stream = yinz_ipc::consts::ipc_connect(&endpoint).unwrap();
-        // One write pipelines a truncated assets arm and an ordinary 2×2 attach.
-        let packet = [
-            4, 0, 0, 0, 0x42, 2, 0x0a, 8, 10, 0, 0, 0, 0x42, 8, 0x0a, 6, 0x32, 4, 0x08, 2, 0x10, 2,
-        ];
+        // Pipeline a valid ordinary 2×2 attach behind the malformed opening.
+        let mut packet = u32::try_from(bad_opening.len())
+            .unwrap()
+            .to_le_bytes()
+            .to_vec();
+        packet.extend(bad_opening);
+        packet.extend([10, 0, 0, 0, 0x42, 8, 0x0a, 6, 0x32, 4, 0x08, 2, 0x10, 2]);
         stream.write_all(&packet).unwrap();
-        let mut peer = Peer::from_stream(stream);
-        assert!(matches!(
-            peer.receive(),
-            ServerToClientMsg::Exit {
-                exit_reason: ExitReason::Error(_)
-            }
-        ));
-        peer.expect_eof();
+        Peer::from_stream(stream).expect_refusal();
     }
     let mut wrong = grant.clone();
     wrong.claim.attempt = uuid::Uuid::new_v4();
@@ -694,24 +1043,38 @@ done
     tx.send(ServerInstruction::NativeUpdate(Request::Cancel { grant }))
         .unwrap();
     peer.expect_eof();
-    let retry = issue().unwrap();
-    let mut unchecked = Peer::connect(&endpoint);
-    unchecked.open(&retry);
-    assert_eq!(
-        unchecked.receive(),
-        ServerToClientMsg::NativeUpdateGrant(retry.clone())
+    for (revision, cols, rows) in [(4, 65536, 1), (5, 1, 65536)] {
+        let retry = issue().unwrap();
+        let mut unchecked = Peer::admitted(&endpoint, &retry);
+        unchecked.control(
+            &retry,
+            NativeControlKind::Measure(NativeMeasurement {
+                revision,
+                cols,
+                rows,
+                window_pixels: None,
+                cell_pixels: None,
+            }),
+        );
+        unchecked.expect_eof();
+        assert!(
+            !screen.events.lock().contains(&revision),
+            "invalid viewport reached Screen projection"
+        );
+    }
+
+    verify_writer_races(
+        &endpoint,
+        || issue().unwrap(),
+        &tx,
+        &inbox,
+        &server,
+        &writer,
+        &screen,
+        &mut active,
+        active_id,
     );
-    unchecked.control(
-        &retry,
-        NativeControlKind::Measure(NativeMeasurement {
-            revision: 1,
-            cols: 65536,
-            rows: 1,
-            window_pixels: None,
-            cell_pixels: None,
-        }),
-    );
-    unchecked.expect_eof();
+
     let (response_channel, fence) = channels::bounded(1);
     senders
         .send_to_screen(ScreenInstruction::ListNotifications { response_channel })
@@ -724,9 +1087,12 @@ done
     );
 
     let grant = issue().unwrap();
-    let mut bulk = Peer::connect(&endpoint);
-    bulk.open(&grant);
-    assert_eq!(bulk.receive(), ServerToClientMsg::NativeUpdateGrant(grant));
+    let hold_bulk_writer =
+        writer.hold(|event| matches!(event, ProvisionalWriterEvent::GrantWritten));
+    let mut bulk = Peer::admitted(&endpoint, &grant);
+    hold_bulk_writer.wait();
+    bulk.measure(&grant, 110);
+    queued_header(&server, 110);
     let (reply, targets) = channels::bounded(1);
     tx.send(ServerInstruction::GetDisconnectTargets(active_id, reply))
         .unwrap();
@@ -735,6 +1101,7 @@ done
     tx.send(ServerInstruction::DisconnectAllClientsExcept(active_id))
         .unwrap();
     bulk.expect_eof();
+    drop(hold_bulk_writer);
     let (reply, fence) = channels::bounded(1);
     tx.send(ServerInstruction::GetDisconnectTargets(active_id, reply))
         .unwrap();
@@ -755,25 +1122,202 @@ done
     );
 
     let grant = issue().unwrap();
-    let mut renamed_peer = Peer::connect(&endpoint);
-    renamed_peer.open(&grant);
+    let (mut shutdown_peer, mut raw) = peer_with_raw_stream(&endpoint, &grant);
+    let hold_shutdown_writer =
+        writer.hold(|event| matches!(event, ProvisionalWriterEvent::PrefixWritten));
+    shutdown_peer.measure(&grant, 111);
+    hold_shutdown_writer.wait();
+    read_baseline_prefix(&mut raw);
+    yinz_ipc::ipc::kill_session_with_completion(&endpoint).unwrap();
     assert_eq!(
-        renamed_peer.receive(),
-        ServerToClientMsg::NativeUpdateGrant(grant)
+        raw.read(&mut [0]).unwrap(),
+        0,
+        "shutdown appended bytes to a partial baseline"
     );
-    active.send(ClientToServerMsg::Action {
-        action: yinz_types::input::actions::Action::RenameSession {
-            name: "renamed".into(),
+    let drained = writer.wait_for(
+        "ordinary drain finished while the provisional writer was held",
+        |event| match event {
+            ProvisionalWriterEvent::ShutdownDrain(drained) => Some(*drained),
+            _ => None,
         },
-        terminal_id: None,
-        client_id: None,
-        is_cli_client: false,
-    });
-    renamed_peer.expect_eof();
-    assert!(
-        issue().is_err(),
-        "renaming must revoke the published endpoint receipt"
     );
-    yinz_ipc::ipc::kill_session_with_completion(&renamed).unwrap();
+    assert!(
+        drained,
+        "the partial provisional write held the ordinary shutdown drain"
+    );
+    drop(hold_shutdown_writer);
     target_thread.join().unwrap();
+}
+
+fn queued_header(server: &Probe<TestEvent>, revision: u64) -> NativeBaselineHeader {
+    server.wait_for(
+        "Server queued the correlated baseline",
+        |event| match event {
+            TestEvent::Queued(header) if header.measurement.revision == revision => {
+                Some(header.clone())
+            },
+            _ => None,
+        },
+    )
+}
+
+fn peer_with_raw_stream(endpoint: &Path, grant: &NativeGrant) -> (Peer, Stream) {
+    use yinz_ipc::ipc::IpcStream;
+    let raw = yinz_ipc::consts::ipc_connect(endpoint).unwrap();
+    raw.set_read_timeout(Some(WAIT)).unwrap();
+    let mut peer = Peer::from_stream(raw.try_clone().unwrap());
+    peer.expect_grant(grant);
+    (peer, raw)
+}
+
+fn read_baseline_prefix(raw: &mut Stream) {
+    let mut prefix = [0; 4];
+    raw.read_exact(&mut prefix).unwrap();
+    assert!(u32::from_le_bytes(prefix) > 0);
+}
+
+fn verify_writer_races(
+    endpoint: &Path,
+    issue: impl Fn() -> NativeGrant,
+    tx: &SenderWithContext<ServerInstruction>,
+    inbox: &channels::Sender<(ServerInstruction, yinz_types::diagnostics::ErrorContext)>,
+    server: &Probe<TestEvent>,
+    writer: &Probe<ProvisionalWriterEvent>,
+    screen: &Probe<u64>,
+    active: &mut Peer,
+    active_id: ClientId,
+) {
+    let grant = issue();
+    let held_writer = writer.hold(|event| matches!(event, ProvisionalWriterEvent::GrantWritten));
+    let mut peer = Peer::admitted(endpoint, &grant);
+    held_writer.wait();
+    peer.measure(&grant, 10);
+    queued_header(server, 10);
+    let cancel = server.hold(|event| matches!(event, TestEvent::BeforeCancel));
+    tx.send(ServerInstruction::NativeUpdate(Request::Cancel { grant }))
+        .unwrap();
+    cancel.wait();
+    let capacity = inbox.capacity().unwrap();
+    let (reply, fence) = channels::bounded(capacity);
+    while inbox
+        .try_send((
+            ServerInstruction::GetDisconnectTargets(active_id, reply.clone()),
+            Default::default(),
+        ))
+        .is_ok()
+    {}
+    assert_eq!(inbox.len(), capacity);
+    drop(cancel);
+    peer.expect_eof();
+    fence.recv_timeout(WAIT).unwrap();
+    active.write_to_pane("after-full-inbox-cancel");
+    active.wait_for_render("ECHO:ACTIVE-CLIENT:after-full-inbox-cancel");
+    drop(held_writer);
+
+    let grant = issue();
+    let held_writer = writer.hold(|event| matches!(event, ProvisionalWriterEvent::GrantWritten));
+    let mut peer = Peer::admitted(endpoint, &grant);
+    held_writer.wait();
+    peer.measure(&grant, 20);
+    let stale = queued_header(server, 20);
+    peer.measure(&grant, 21);
+    server.wait_for("new measurement superseded the queued write", |event| {
+        matches!(event, TestEvent::Measured(21)).then_some(())
+    });
+    peer.ack(&stale);
+    server.wait_for("stale receipt ignored", |event| {
+        matches!(event, TestEvent::Ack(20, false, false)).then_some(())
+    });
+    drop(held_writer);
+    writer.wait_for("superseded before write", |event| {
+        matches!(
+            event,
+            ProvisionalWriterEvent::BeforeCompletion(WriteResult::SupersededBeforeWrite)
+        )
+        .then_some(())
+    });
+    let header = peer.baseline();
+    assert_eq!(
+        header.measurement.revision, 21,
+        "older baseline reached the socket"
+    );
+    server.wait_for("full write with no ACK", |event| {
+        matches!(event, TestEvent::Written(21, false)).then_some(())
+    });
+    peer.ack(&header);
+    server.wait_for("ACK after the write completed", |event| {
+        matches!(event, TestEvent::Ack(21, false, true)).then_some(())
+    });
+
+    let hold_projection = screen.hold(|revision| *revision == 22);
+    peer.measure(&grant, 22);
+    hold_projection.wait();
+    peer.measure(&grant, 23);
+    server.wait_for(
+        "new measurement superseded the projected baseline",
+        |event| matches!(event, TestEvent::Measured(23)).then_some(()),
+    );
+    let hold_completion = writer.hold(|event| {
+        matches!(
+            event,
+            ProvisionalWriterEvent::BeforeCompletion(WriteResult::Written)
+        )
+    });
+    drop(hold_projection);
+    let header = peer.baseline();
+    assert_eq!(
+        header.measurement.revision, 23,
+        "obsolete projection reached the socket"
+    );
+    hold_completion.wait();
+    peer.ack(&header);
+    server.wait_for("early ACK latched without readiness", |event| {
+        matches!(event, TestEvent::Ack(23, true, false)).then_some(())
+    });
+    drop(hold_completion);
+    server.wait_for("write completion applied the latched ACK", |event| {
+        matches!(event, TestEvent::Written(23, true)).then_some(())
+    });
+
+    let failed = issue();
+    peer.expect_eof();
+    let (mut peer, mut raw) = peer_with_raw_stream(endpoint, &failed);
+    let hold_prefix = writer.hold(|event| matches!(event, ProvisionalWriterEvent::PrefixWritten));
+    peer.measure(&failed, 30);
+    let header = queued_header(server, 30);
+    hold_prefix.wait();
+    read_baseline_prefix(&mut raw);
+    peer.ack(&header);
+    server.wait_for("ACK for the partial envelope stayed pending", |event| {
+        matches!(event, TestEvent::Ack(30, true, false)).then_some(())
+    });
+    peer.measure(&failed, 31);
+    server.wait_for("new measurement during the partial write", |event| {
+        matches!(event, TestEvent::Measured(31)).then_some(())
+    });
+    let Stream::UdSocket(socket) = &raw;
+    nix::sys::socket::shutdown(socket.as_fd().as_raw_fd(), nix::sys::socket::Shutdown::Read)
+        .unwrap();
+    drop(hold_prefix);
+    writer.wait_for("transport failure after a stale partial write", |event| {
+        matches!(
+            event,
+            ProvisionalWriterEvent::BeforeCompletion(WriteResult::Failed)
+        )
+        .then_some(())
+    });
+    let retry = issue();
+    let mut peer = Peer::admitted(endpoint, &retry);
+    peer.ack(&header);
+    peer.measure(&retry, 32);
+    let header = peer.baseline();
+    assert_eq!(header.grant, retry);
+    assert_eq!(header.measurement.revision, 32);
+    server.wait_for("replacement wrote its own baseline", |event| {
+        matches!(event, TestEvent::Written(32, false)).then_some(())
+    });
+    peer.ack(&header);
+    server.wait_for("replacement accepted its own ACK", |event| {
+        matches!(event, TestEvent::Ack(32, false, true)).then_some(())
+    });
 }

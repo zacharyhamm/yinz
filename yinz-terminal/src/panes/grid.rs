@@ -3996,7 +3996,10 @@ impl Grid {
     }
     pub fn set_provisional_text_budget(&mut self, budget: Option<ProvisionalTextBudget>) {
         self.provisional_text = None;
-        self.provisional_inherited = budget.is_some() && self.is_mid_frame();
+        // Only migration restore can supply inherited completed text.
+        if budget.is_none() {
+            self.provisional_inherited = false;
+        }
         self.provisional_budget = budget;
     }
 
@@ -4050,6 +4053,10 @@ impl Grid {
                 let characters = OutputBuffer::extract_viewport_row(row, cols);
                 let mut chunk = CharacterChunk::new(characters, 0, y);
                 chunk.changed_colors = self.effective_colors();
+                chunk.add_pane_defaults(
+                    self.effective_foreground().map(AnsiCode::RgbCode),
+                    self.effective_background().map(AnsiCode::RgbCode),
+                );
                 match row {
                     Some(row) => row.split_palette_chunks(chunk),
                     None => vec![chunk],

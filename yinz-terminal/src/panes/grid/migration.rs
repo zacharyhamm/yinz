@@ -560,6 +560,7 @@ impl Grid {
         self.render_lock_deadline = state
             .lock_renders
             .then(|| std::time::Instant::now() + SYNCHRONIZED_OUTPUT_TIMEOUT);
+        self.provisional_inherited = state.lock_renders;
         self.ui_component_bytes = state.ui_component_bytes;
         self.nested_frame_bytes = state.nested_frame_bytes;
         self.xtgettcap_bytes = state.xtgettcap_bytes;

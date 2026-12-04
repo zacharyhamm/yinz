@@ -10,6 +10,8 @@
 mod os_input_output;
 mod os_input_output_unix;
 
+#[cfg(feature = "native-update-test-support")]
+pub use os_input_output::ProvisionalWriterEvent;
 pub use os_input_output::{
     get_server_os_input, get_server_os_input_from_termios_arg, get_server_os_input_with_termios,
     ServerOsInputOutput,
