@@ -1091,9 +1091,20 @@ impl Tab {
             "mapped focus is occluded in the measured viewport"
         );
 
+        let occlusion =
+            crate::output::FloatingPanesStack::occluding(geometry.panes.iter().map(|pane| {
+                CellRect {
+                    x: usize::from(pane.x),
+                    y: usize::from(pane.y),
+                    cols: usize::from(pane.cols),
+                    rows: usize::from(pane.rows),
+                }
+            }));
         let mut chunks = Vec::new();
         let mut remaining = NATIVE_BASELINE_BYTE_LIMIT;
-        for ((original, pane), clipped) in visible.into_iter().zip(&geometry.panes) {
+        for (depth, ((original, pane), clipped)) in
+            visible.into_iter().zip(&geometry.panes).enumerate()
+        {
             let left = origin_x + usize::from(clipped.x);
             let top = origin_y + usize::from(clipped.y);
             let right = left + usize::from(clipped.cols);
@@ -1127,29 +1138,32 @@ impl Tab {
                 continue;
             }
             if let Some(terminal) = self.get_terminal(pane) {
-                let text = terminal
+                let mut text = terminal
                     .provisional_text(
                         view_right - content_x,
                         view_bottom - content_y,
                         &mut remaining,
                     )
                     .context(NativeProjectionRefusalReason::PaneTextUnavailable)?;
-                for mut chunk in text {
+                text.retain_mut(|chunk| {
                     let y = content_y + chunk.y;
                     if y < top {
-                        continue;
+                        return false;
                     }
                     let x = content_x + chunk.x;
                     if x < left {
                         drop(chunk.drain_by_width(left - x));
                         if chunk.terminal_characters.is_empty() {
-                            continue;
+                            return false;
                         }
                     }
                     chunk.x = x.max(left) - origin_x;
                     chunk.y = y - origin_y;
-                    chunks.push(chunk);
-                }
+                    true
+                });
+                // Remove lower glyphs that straddle a higher pane's boundary
+                // before the higher pane paints over their continuation cells.
+                chunks.extend(occlusion.clip_snapshot_text(text, depth + 1, &mut remaining)?);
             }
         }
         yinz_terminal::output::serialize_provisional_snapshot(size, geometry, chunks)

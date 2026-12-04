@@ -113,6 +113,9 @@ impl Screen {
                 None => transaction(),
             };
             if let Err(error) = renamed {
+                if epoch.is_some_and(|epoch| !epoch.live()) {
+                    self.revoke_provisional_epoch();
+                }
                 if let Some(os_input) = &self.core.bus.os_input {
                     os_input
                         .send_to_client(

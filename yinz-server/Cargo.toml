@@ -49,6 +49,7 @@ yinz-client = { path = "../yinz-client", features = ["attachment-test-support"] 
 yinz-steel-builtins = { path = "../yinz-steel-builtins" }
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 criterion = { workspace = true }
+prost = { workspace = true }
 yinz-test-support = { path = "../yinz-test-support" }
 tempfile = "3.2.0"
 

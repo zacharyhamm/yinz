@@ -2076,8 +2076,27 @@ impl FloatingPanesStack {
 
     pub fn visible_character_chunks(
         &self,
-        mut character_chunks: Vec<CharacterChunk>,
+        character_chunks: Vec<CharacterChunk>,
         z_index: Option<usize>,
+    ) -> Result<Vec<CharacterChunk>> {
+        self.clip_character_chunks(character_chunks, z_index, None)
+    }
+
+    /// Apply the live text clipping rules within a standalone snapshot's allocation budget.
+    pub fn clip_snapshot_text(
+        &self,
+        chunks: Vec<CharacterChunk>,
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Result<Vec<CharacterChunk>> {
+        self.clip_character_chunks(chunks, Some(depth), Some(remaining))
+    }
+
+    fn clip_character_chunks(
+        &self,
+        mut chunks_to_check: Vec<CharacterChunk>,
+        z_index: Option<usize>,
+        mut remaining: Option<&mut usize>,
     ) -> Result<Vec<CharacterChunk>> {
         let err_context = || {
             format!(
@@ -2087,7 +2106,6 @@ impl FloatingPanesStack {
         };
 
         let z_index = z_index.unwrap_or(0);
-        let mut chunks_to_check: Vec<CharacterChunk> = std::mem::take(&mut character_chunks);
         let mut visible_chunks = vec![];
         'chunk_loop: loop {
             match chunks_to_check.pop() {
@@ -2095,7 +2113,7 @@ impl FloatingPanesStack {
                     let panes_to_check = self.layers.iter().skip(z_index);
                     for pane_geom in panes_to_check {
                         let new_chunk_to_check = self
-                            .remove_covered_parts(pane_geom, &mut c_chunk)
+                            .remove_covered_parts(pane_geom, &mut c_chunk, remaining.as_deref_mut())
                             .with_context(err_context)?;
                         if let Some(new_chunk_to_check) = new_chunk_to_check {
                             // this happens when the pane covers the middle of the chunk, and so we
@@ -2187,6 +2205,7 @@ impl FloatingPanesStack {
         &self,
         pane_geom: &PaneGeom,
         c_chunk: &mut CharacterChunk,
+        remaining: Option<&mut usize>,
     ) -> Result<Option<CharacterChunk>> {
         let err_context = || {
             format!(
@@ -2224,6 +2243,11 @@ impl FloatingPanesStack {
                 return Ok(None);
             } else if pane_left_edge >= c_chunk_left_side && pane_right_edge <= c_chunk_right_side {
                 // pane covers chunk middle
+                if let Some(remaining) = remaining {
+                    *remaining = remaining
+                        .checked_sub(std::mem::size_of::<CharacterChunk>())
+                        .context("clipped pane text exceeds the snapshot budget")?;
+                }
                 let (left_chunk_characters, right_chunk_characters) = c_chunk
                     .cut_middle_out(
                         pane_left_edge - c_chunk_left_side,

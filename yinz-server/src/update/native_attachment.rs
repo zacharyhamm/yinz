@@ -26,6 +26,8 @@ type Projection = (
 #[derive(Clone)]
 pub(crate) enum TestEvent {
     BeforeCancel,
+    BeforeJournalProof,
+    JournalProofReaped,
     Measured(u64),
     ProjectionReady(u64),
     Queued(NativeBaselineHeader),
@@ -39,9 +41,17 @@ pub(crate) enum TestEvent {
 pub(crate) type TestObserver = Arc<std::sync::OnceLock<Box<dyn Fn(TestEvent) + Send + Sync>>>;
 
 struct Issue {
-    result: Arc<Completion<Result<Receipt, String>>>,
+    receipt: Arc<Completion<Result<Receipt, String>>>,
     reply: yinz_bus::migration::Reply<NativeGrant>,
     deadline: Instant,
+}
+
+struct JournalProof {
+    request: Arc<Completion<Result<Receipt, String>>>,
+    receipt: Receipt,
+    endpoint: PathBuf,
+    destination: yinz_types::session_update::ServerIdentity,
+    result: Arc<Completion<Result<(), String>>>,
 }
 
 struct Publication {
@@ -83,6 +93,7 @@ struct Connection {
 pub(crate) struct Attachments {
     grants: HashMap<Key, GrantSlot>,
     wake: channels::Sender<()>,
+    journal_proof: Option<JournalProof>,
     #[cfg(test)]
     pub(crate) observe: TestObserver,
 }
@@ -332,6 +343,7 @@ impl Attachments {
         Self {
             grants: HashMap::new(),
             wake,
+            journal_proof: None,
             #[cfg(test)]
             observe: Default::default(),
         }
@@ -350,30 +362,64 @@ impl Attachments {
             .min()
     }
 
+    fn start_journal_proof(
+        wake: &channels::Sender<()>,
+        issue: &Issue,
+        operation: &str,
+        receipt: Receipt,
+        senders: &ThreadSenders,
+        ownership: &SessionOwnership,
+        #[cfg(test)] observer: TestObserver,
+    ) -> Result<JournalProof> {
+        let endpoint = ownership.socket_path();
+        let destination = identity();
+        let data_dir = senders.context()?.paths.data_dir().to_owned();
+        let operation = operation.to_owned();
+        let result = Completion::new(wake);
+        let proof = JournalProof {
+            request: issue.receipt.clone(),
+            receipt: receipt.clone(),
+            endpoint: endpoint.clone(),
+            destination: destination.clone(),
+            result: result.clone(),
+        };
+        thread::Builder::new()
+            .name("native-update-journal-proof".into())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(observe) = observer.get() {
+                    observe(TestEvent::BeforeJournalProof);
+                }
+                result.finish(
+                    Self::prove(&operation, &receipt, &data_dir, &endpoint, &destination)
+                        .map_err(|error| error.to_string()),
+                );
+            })
+            .context("start native update journal proof")?;
+        Ok(proof)
+    }
+
     fn prove(
         operation: &str,
         receipt: &Receipt,
-        senders: &ThreadSenders,
-        ownership: &SessionOwnership,
-    ) -> Result<PathBuf> {
-        let endpoint = ownership.socket_path();
-        let canonical = yinz_runtime::session_update::canonical_socket(&endpoint)?;
-        let context = senders.context()?;
+        data_dir: &Path,
+        endpoint: &Path,
+        destination: &yinz_types::session_update::ServerIdentity,
+    ) -> Result<()> {
+        let canonical = yinz_runtime::session_update::canonical_socket(endpoint)?;
         let evidence = yinz_runtime::session_update::ForwardUpdateEvidence::read(
-            context.paths.data_dir(),
+            data_dir,
             operation,
-            &identity(),
+            destination,
             &receipt.source_instance,
         )?;
         anyhow::ensure!(
             evidence.handoff_committed
                 && evidence.source_socket == canonical
-                && evidence.mapping.as_ref() == Some(receipt.mapping.as_ref())
-                && receipt.epoch.live()
-                && endpoint == ownership.socket_path(),
+                && evidence.mapping.as_ref() == Some(receipt.mapping.as_ref()),
             "destination does not hold the committed migration receipt"
         );
-        Ok(endpoint)
+        Ok(())
     }
 
     pub fn maintain(
@@ -383,51 +429,62 @@ impl Attachments {
         state: &RwLock<SessionState>,
         data: &Arc<RwLock<Option<SessionMetaData>>>,
     ) -> Result<()> {
+        // Keep one filesystem worker even if its issuer times out while the
+        // read is blocked. A late result owns only the original request slot.
+        let mut finished = self
+            .journal_proof
+            .as_ref()
+            .and_then(|proof| proof.result.take())
+            .and_then(|result| self.journal_proof.take().map(|proof| (proof, result)));
+        #[cfg(test)]
+        let reaped_proof = finished.is_some();
         for ((operation, source), slot) in &mut self.grants {
-            if let Some(issue) = &slot.issue
-                && let Some(result) = if issue.deadline <= Instant::now() {
-                    Some(Err("native receipt request expired".into()))
-                } else {
-                    issue.result.take()
-                }
-            {
-                let result = (|| {
-                    let receipt = result.map_err(|error| anyhow!("{error}"))?;
-                    anyhow::ensure!(receipt.source == *source, "original client changed");
-                    let senders = initialized(operation, state, data)?;
-                    let endpoint = Self::prove(operation, &receipt, &senders, ownership)?;
-                    let generation = slot
-                        .generation
-                        .checked_add(1)
-                        .context("native generation exhausted")?;
-                    let grant = NativeGrant {
-                        revision: NATIVE_RESUME_REVISION,
-                        operation: operation.clone(),
-                        source_client: *source,
-                        claim: update_client::NativeClaim {
-                            attempt: uuid::Uuid::new_v4(),
-                            generation,
-                            destination: identity(),
-                        },
-                    };
-                    if let Some(previous) = slot.current.take() {
-                        previous.retire();
-                    }
-                    slot.generation = generation;
-                    slot.epoch = Arc::downgrade(&receipt.epoch);
-                    slot.current = Some(Attempt {
-                        grant: grant.clone(),
-                        receipt,
-                        endpoint,
-                        deadline: Instant::now() + ATTEMPT_LIFETIME,
-                        connection: None,
+            if let Some(issue) = &slot.issue {
+                if issue.deadline <= Instant::now() {
+                    let _ = issue
+                        .reply
+                        .try_send(Err("native receipt request expired".into()));
+                    slot.issue = None;
+                } else if let Some((proof, proof_result)) =
+                    finished.take_if(|(proof, _)| Arc::ptr_eq(&proof.request, &issue.receipt))
+                {
+                    let result = proof_result.and_then(|()| {
+                        Self::complete_issue(
+                            operation, *source, slot, proof, ownership, state, data,
+                        )
+                        .map_err(|error| error.to_string())
                     });
-                    Ok(grant)
-                })();
-                let _ = issue
-                    .reply
-                    .try_send(result.map_err(|error: anyhow::Error| error.to_string()));
-                slot.issue = None;
+                    if let Some(issue) = slot.issue.take()
+                        && let Err(error) = result
+                    {
+                        let _ = issue.reply.try_send(Err(error));
+                    }
+                } else if self.journal_proof.is_none()
+                    && let Some(receipt) = issue.receipt.take()
+                {
+                    let result = (|| {
+                        let receipt = receipt.map_err(|error| anyhow!("{error}"))?;
+                        anyhow::ensure!(receipt.source == *source, "original client changed");
+                        let senders = initialized(operation, state, data)?;
+                        Self::start_journal_proof(
+                            &self.wake,
+                            issue,
+                            operation,
+                            receipt,
+                            &senders,
+                            ownership,
+                            #[cfg(test)]
+                            self.observe.clone(),
+                        )
+                    })();
+                    match result {
+                        Ok(proof) => self.journal_proof = Some(proof),
+                        Err(error) => {
+                            let _ = issue.reply.try_send(Err(error.to_string()));
+                            slot.issue = None;
+                        },
+                    }
+                }
             }
 
             if let Some(attempt) = &mut slot.current {
@@ -441,6 +498,10 @@ impl Attachments {
                     attempt.retire();
                 }
             }
+        }
+        #[cfg(test)]
+        if reaped_proof && let Some(observe) = self.observe.get() {
+            observe(TestEvent::JournalProofReaped);
         }
 
         self.grants.retain(|_, slot| {
@@ -467,6 +528,69 @@ impl Attachments {
         Ok(())
     }
 
+    fn complete_issue(
+        operation: &str,
+        source: ClientId,
+        slot: &mut GrantSlot,
+        proof: JournalProof,
+        ownership: &SessionOwnership,
+        state: &RwLock<SessionState>,
+        data: &Arc<RwLock<Option<SessionMetaData>>>,
+    ) -> Result<()> {
+        let issue = slot
+            .issue
+            .as_ref()
+            .context("native receipt request disappeared")?;
+        initialized(operation, state, data)?;
+        anyhow::ensure!(
+            proof.destination == identity() && proof.endpoint == ownership.socket_path(),
+            "destination does not hold the committed migration receipt"
+        );
+        let generation = slot
+            .generation
+            .checked_add(1)
+            .context("native generation exhausted")?;
+        let grant = NativeGrant {
+            revision: NATIVE_RESUME_REVISION,
+            operation: operation.to_owned(),
+            source_client: source,
+            claim: update_client::NativeClaim {
+                attempt: uuid::Uuid::new_v4(),
+                generation,
+                destination: proof.destination,
+            },
+        };
+        // The reply can race a new socket opening, but only this Server loop
+        // handles the opening. Retire the predecessor before dispatch resumes.
+        let reply = grant.clone();
+        let now = proof
+            .receipt
+            .epoch
+            .while_live(|| -> Result<Instant> {
+                let now = Instant::now();
+                anyhow::ensure!(now < issue.deadline, "native receipt request expired");
+                issue
+                    .reply
+                    .try_send(Ok(reply))
+                    .context("publish native update grant")?;
+                Ok(now)
+            })
+            .context("native update receipt was revoked")??;
+        if let Some(previous) = slot.current.take() {
+            previous.retire();
+        }
+        slot.generation = generation;
+        slot.epoch = Arc::downgrade(&proof.receipt.epoch);
+        slot.current = Some(Attempt {
+            grant,
+            receipt: proof.receipt,
+            endpoint: proof.endpoint,
+            deadline: now + ATTEMPT_LIFETIME,
+            connection: None,
+        });
+        Ok(())
+    }
+
     pub fn handle(
         &mut self,
         request: Request,
@@ -481,6 +605,7 @@ impl Attachments {
                 source,
                 reply,
             } => {
+                let deadline = Instant::now() + ISSUE_TIMEOUT;
                 let result = Completion::new(&self.wake);
                 if let Err(error) = initialized(&operation, state, data).and_then(|senders| {
                     send_screen(
@@ -501,9 +626,9 @@ impl Attachments {
                     .or_default()
                     .issue
                     .replace(Issue {
-                        result,
+                        receipt: result,
                         reply,
-                        deadline: Instant::now() + ISSUE_TIMEOUT,
+                        deadline,
                     });
                 if let Some(old) = old {
                     let _ = old

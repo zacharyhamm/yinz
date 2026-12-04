@@ -58,6 +58,9 @@ fn scan_fields<'a>(
             )?;
             bail!("invalid attachment field wire type");
         };
+        // A standalone terminator is invalid here, but it has no body.
+        // Continue at the next key so it cannot hide a later attachment arm.
+        invalid_field |= wire == WireType::EndGroup;
         let extent = (|| {
             let body = if wire == WireType::LengthDelimited {
                 let len = usize::try_from(decode_varint(&mut bytes).context("read field length")?)
@@ -68,8 +71,10 @@ fn scan_fields<'a>(
                 bytes = rest;
                 body
             } else {
-                skip_field(wire, field, &mut bytes, DecodeContext::default())
-                    .context("skip attachment field")?;
+                if wire != WireType::EndGroup {
+                    skip_field(wire, field, &mut bytes, DecodeContext::default())
+                        .context("skip attachment field")?;
+                }
                 &[]
             };
             Ok(body)
@@ -80,7 +85,7 @@ fn scan_fields<'a>(
             bail!("unknown IPC field extent");
         }
     }
-    ensure!(!invalid_field, "invalid attachment field number");
+    ensure!(!invalid_field, "invalid attachment field key");
     Ok(())
 }
 

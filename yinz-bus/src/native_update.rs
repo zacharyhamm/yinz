@@ -28,6 +28,13 @@ impl ReceiptEpoch {
         self.permits.lock().is_ok_and(|permits| permits.is_some())
     }
 
+    /// Serialize a short, nonblocking publication with revocation.
+    pub fn while_live<T>(&self, publish: impl FnOnce() -> T) -> Option<T> {
+        let permits = self.permits.lock().ok()?;
+        permits.as_ref()?;
+        Some(publish())
+    }
+
     pub fn revoke(&self) {
         let permits = self
             .permits

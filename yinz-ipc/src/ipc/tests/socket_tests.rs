@@ -1715,15 +1715,18 @@ fn native_update_provisional_wire() {
     ordinary_then_native.extend_from_slice(&encoded);
     let mut native_then_ordinary = encoded.clone();
     native_then_ordinary.extend(ordinary.encode_to_vec());
-    let zero_then_ordinary = [&[0x02, 1, 0xff][..], &ordinary.encode_to_vec()].concat();
-    write_raw_client_frame(&mut client, &zero_then_ordinary);
-    assert!(matches!(
-        server.recv_attachment_request(None).unwrap(),
-        IpcRecv::Malformed
-    ));
+    for invalid_key in [&[0x02, 1, 0xff][..], &[0x0c][..]] {
+        let malformed = [invalid_key, &ordinary.encode_to_vec()].concat();
+        write_raw_client_frame(&mut client, &malformed);
+        assert!(matches!(
+            server.recv_attachment_request(None).unwrap(),
+            IpcRecv::Malformed
+        ));
+    }
     for malformed in [
         [&[0x02, 1, 0xff][..], &encoded].concat(), // invalid field zero with known extent
         [&[0x82, 0x80, 0x80, 0x80, 0x10, 0][..], &encoded].concat(), // oversized field key
+        [&[0x0c][..], &encoded].concat(),          // stray EndGroup with zero-byte extent
         ordinary_then_native,
         native_then_ordinary,
         tagged.encode_to_vec(),

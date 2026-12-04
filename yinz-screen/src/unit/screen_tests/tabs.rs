@@ -1488,9 +1488,36 @@ fn rename_session_rejects_unlisted_socket_cache_and_lookup_errors_without_mutati
     assert!(old_socket.exists());
     std::fs::remove_file(&target_cache).unwrap();
     std::fs::remove_file(&old_socket).unwrap();
+    let epoch = yinz_bus::native_update::ReceiptEpoch::new();
+    screen.transfer.native_epoch = Some(epoch.clone());
+    let budget = yinz_terminal::panes::grid::ProvisionalTextBudget::default();
+    screen.transfer.native_capture = Some(budget.clone());
+    let pane = PaneId::Terminal(TerminalId::new(1));
+    let terminal = screen
+        .core
+        .tabs
+        .get_mut(&TabId::new(0))
+        .unwrap()
+        .get_terminal_mut(pane)
+        .unwrap();
+    terminal.set_provisional_text_budget(Some(budget));
+    terminal.handle_pty_bytes(b"before\x1b[?2026h\x1b[Hunfinished".to_vec());
+    let mut remaining = yinz_types::update_client::NATIVE_BASELINE_BYTE_LIMIT;
+    assert!(terminal.provisional_text(12, 3, &mut remaining).is_some());
     // Fail after moving the checkpoint: the missing source socket forces rollback.
     screen.rename_session(target, client).unwrap();
     assert_eq!(screen.core.session_name, old);
+    assert!(!epoch.live());
+    assert!(screen.transfer.native_epoch.is_none());
+    assert!(screen.transfer.native_capture.is_none());
+    let tab = &screen.core.tabs[&TabId::new(0)];
+    let mut remaining = yinz_types::update_client::NATIVE_BASELINE_BYTE_LIMIT;
+    assert!(tab.get_pane_with_id(pane).unwrap().is_mid_frame());
+    assert!(tab
+        .get_terminal(pane)
+        .unwrap()
+        .provisional_text(12, 3, &mut remaining)
+        .is_none());
     assert_eq!(
         std::fs::read_to_string(cache.join("sentinel")).unwrap(),
         "old"

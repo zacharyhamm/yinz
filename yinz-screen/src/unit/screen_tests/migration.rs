@@ -1403,10 +1403,16 @@ fn migration_mixed_slots_refuse_incomplete_restoration() {
     }
 }
 
+#[test]
+fn migration_disarms_provisional_text_when_replay_cannot_save() {
+    check_mixed_slot_placement(Some(StateDamage::ReplaySave));
+}
+
 #[derive(Clone, Copy)]
 enum StateDamage {
     Missing,
     Invalid,
+    ReplaySave,
 }
 
 fn check_mixed_slot_placement(damage: Option<StateDamage>) {
@@ -1553,7 +1559,7 @@ fn check_mixed_slot_placement(damage: Option<StateDamage>) {
             saved.terminal_states.pop();
         },
         Some(StateDamage::Invalid) => saved.terminal_states[1].1 = serde_json::Value::Null,
-        None => {},
+        Some(StateDamage::ReplaySave) | None => {},
     }
     migration::save_snapshot(&path, &snapshot).unwrap();
     let mut destination = create_new_screen(
@@ -1573,6 +1579,18 @@ fn check_mixed_slot_placement(damage: Option<StateDamage>) {
         client,
         reply: reply.clone(),
     });
+    let fail_replay_save = matches!(damage, Some(StateDamage::ReplaySave));
+    if fail_replay_save {
+        use yinz_terminal::panes::grid::ProvisionalTextBudget;
+        #[cfg(feature = "native-update-test-support")]
+        let budget = ProvisionalTextBudget::with_test_sync_output(
+            yinz_test_support::default_timeout(),
+            std::sync::Arc::new(|_, _| {}),
+        );
+        #[cfg(not(feature = "native-update-test-support"))]
+        let budget = ProvisionalTextBudget::default();
+        destination.transfer.native_capture = Some(budget);
+    }
     let new_live = TerminalId::new(11);
     let new_held = TerminalId::new(12);
     let new_plugin = PluginId::new(17);
@@ -1605,12 +1623,52 @@ fn check_mixed_slot_placement(damage: Option<StateDamage>) {
             None,
         )
         .unwrap();
+    let pane = PaneId::Terminal(new_live);
+    if fail_replay_save {
+        destination
+            .handle_pty_bytes(
+                new_live,
+                b"\x1b[?2026h\x1b[HUNFINISHED".to_vec(),
+                &mut Default::default(),
+            )
+            .unwrap();
+        let tab = &destination.core.tabs[&tab_id];
+        assert!(tab.get_pane_with_id(pane).unwrap().is_mid_frame());
+        let mut remaining = yinz_types::update_client::NATIVE_BASELINE_BYTE_LIMIT;
+        assert!(
+            tab.get_terminal(pane)
+                .unwrap()
+                .provisional_text(12, 3, &mut remaining)
+                .is_some(),
+            "slot placement must have armed capture before replay"
+        );
+        // The snapshot identity was valid through placement. Break only the
+        // final Adopted save, after replay has already captured completed text.
+        std::fs::write(&path, b"invalid snapshot identity").unwrap();
+    }
     destination.session_migration(ScreenRequest::TabReplayed {
         operation: operation.clone(),
         tab: tab_id,
     });
     let result = adopted.try_recv().unwrap();
-    if damage.is_some() {
+    if fail_replay_save {
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("read migration snapshot identity"),
+            "{error}"
+        );
+        assert!(destination.transfer.native_capture.is_none());
+        let mut remaining = yinz_types::update_client::NATIVE_BASELINE_BYTE_LIMIT;
+        let tab = &destination.core.tabs[&tab_id];
+        assert!(tab.get_pane_with_id(pane).unwrap().is_mid_frame());
+        assert!(
+            tab.get_terminal(pane)
+                .unwrap()
+                .provisional_text(12, 3, &mut remaining)
+                .is_none(),
+            "failed adoption must release text on the already locked grid"
+        );
+    } else if damage.is_some() {
         let error = result.unwrap_err();
         assert!(error.contains("terminal_2"), "{error}");
         let recovery = migration::load_snapshot(&path, &operation).unwrap();

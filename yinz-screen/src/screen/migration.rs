@@ -1317,10 +1317,22 @@ impl Screen {
     }
 
     fn finish_migration_replay(&mut self) {
-        if let Some(state) = self.transfer.take_replayed_adoption() {
-            let focus =
-                self.restore_migration_focus(&state.snapshot.inventory, &state.snapshot.mapping);
-            self.transfer.finish_replay(state, focus);
+        let Some(mut state) = self.transfer.take_replayed_adoption() else {
+            return;
+        };
+        let saved = self
+            .restore_migration_focus(&state.snapshot.inventory, &state.snapshot.mapping)
+            .and_then(|()| {
+                state.stage = Stage::Adopted;
+                state.snapshot.phase = MigrationPhase::Adopted;
+                migration::save_snapshot(&state.path, &state.snapshot)
+            });
+        let state = self.transfer.migration.insert(state);
+        if let Err(error) = saved {
+            self.disarm_provisional_text();
+            self.transfer.fail_migration_adoption(format!("{error:#}"));
+        } else if let Some(reply) = state.adoption_reply.take() {
+            let _ = reply.send(Ok(state.snapshot.mapping.clone()));
         }
     }
 
@@ -2197,23 +2209,6 @@ impl super::MigrationController {
                 && state.pending_tabs.is_empty()
                 && state.replay_tabs.is_empty()
         })
-    }
-
-    fn finish_replay(&mut self, mut state: MigrationState, focus: Result<()>) {
-        let saved = focus.and_then(|()| {
-            state.stage = Stage::Adopted;
-            state.snapshot.phase = MigrationPhase::Adopted;
-            migration::save_snapshot(&state.path, &state.snapshot)
-        });
-        let state = self.migration.insert(state);
-        match saved {
-            Err(error) => self.fail_migration_adoption(format!("{error:#}")),
-            Ok(()) => {
-                if let Some(reply) = state.adoption_reply.take() {
-                    let _ = reply.send(Ok(state.snapshot.mapping.clone()));
-                }
-            },
-        }
     }
 }
 

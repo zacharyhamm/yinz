@@ -322,3 +322,76 @@ fn native_update_provisional_frame_isolation() {
         .is_none());
     assert!(error.to_string().contains("mapped focus is occluded"));
 }
+
+#[test]
+fn native_update_provisional_frame_clips_wide_cells_under_borderless_panes() {
+    use yinz_types::geometry::{FloatingPaneCoordinates, PercentOrFixed::Fixed};
+
+    let mut screen = create_fixed_size_screen();
+    let tab_id = TabId::new(0);
+    let lower = PaneId::Terminal(TerminalId::new(1));
+    let upper = PaneId::Terminal(TerminalId::new(2));
+    new_tab(&mut screen, 1, tab_id);
+    new_tab(&mut screen, 2, TabId::new(1));
+    let pane = screen
+        .core
+        .tabs
+        .get_mut(&TabId::new(1))
+        .unwrap()
+        .extract_warp_panes(&[upper])
+        .pop()
+        .unwrap();
+    let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
+    let pane_below = tab.get_pane_with_id_mut(lower).unwrap();
+    let geom = pane_below.render_geom();
+    let inset = pane_below.get_content_offset();
+    let (x, y) = (geom.x + inset.left, geom.y + inset.top);
+    pane_below
+        .terminal_mut()
+        .unwrap()
+        .handle_pty_bytes("界LOWER".as_bytes().to_vec());
+    let mut mapping = SessionMigrationMap {
+        panes: vec![(lower, lower)],
+        tabs: vec![(tab_id, tab_id)],
+    };
+    let size = Size { cols: 30, rows: 12 };
+    let cells = |tab: &Tab, mapping: &SessionMigrationMap| {
+        let frame = tab.provisional_snapshot(lower, mapping, size).unwrap();
+        let mut cells = vec![WireCell::BLANK; size.rows * size.cols];
+        decode(&frame)
+            .unwrap()
+            .apply(&mut cells, size.cols, size.rows);
+        cells
+    };
+    let head = y * size.cols + x;
+    let before = cells(tab, &mapping);
+    assert_eq!((before[head].character(), before[head].width), ('界', 2));
+    tab.add_floating_pane(
+        pane,
+        upper,
+        Some(FloatingPaneCoordinates {
+            x: Some(Fixed(x + 1)),
+            y: Some(Fixed(y)),
+            width: Some(Fixed(10)),
+            height: Some(Fixed(5)),
+            borderless: Some(true),
+            ..Default::default()
+        }),
+        true,
+        Some(ClientId::new(1)),
+    )
+    .unwrap();
+    tab.show_floating_panes();
+    tab.get_pane_with_id_mut(upper)
+        .unwrap()
+        .terminal_mut()
+        .unwrap()
+        .handle_pty_bytes(b"UPPER".to_vec());
+    mapping.panes.push((upper, upper));
+    let after = cells(tab, &mapping);
+    assert_eq!((after[head].character(), after[head].width), (' ', 1));
+    assert_eq!(
+        (after[head + 1].character(), after[head + 1].width),
+        ('U', 1)
+    );
+}

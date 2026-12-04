@@ -7658,6 +7658,7 @@ dependencies = [
  "libc",
  "log",
  "nix",
+ "prost",
  "serde",
  "serde_json",
  "tempfile",

@@ -150,7 +150,11 @@ impl Peer {
     }
 
     fn open(&mut self, grant: &NativeGrant) {
-        self.send(ClientToServerMsg::AttachClient {
+        self.send(Self::opening(grant));
+    }
+
+    fn opening(grant: &NativeGrant) -> ClientToServerMsg {
+        ClientToServerMsg::AttachClient {
             cli_assets: CliAssets {
                 terminal_window_size: Size { cols: 7, rows: 5 },
                 native_update: Some(grant.revision),
@@ -160,7 +164,7 @@ impl Peer {
             },
             tab_number_to_focus: None,
             pane_to_focus: None,
-        });
+        }
     }
 
     fn control(&mut self, grant: &NativeGrant, control: NativeControlKind) {
@@ -364,6 +368,7 @@ fn native_update_provisional_destination_ipc() {
         Scenario::Recovery,
         Scenario::PrepareAbort,
         Scenario::Rename,
+        Scenario::FailedRename,
     ] {
         verify_native_admission(scenario);
     }
@@ -376,6 +381,7 @@ enum Scenario {
     Recovery,
     PrepareAbort,
     Rename,
+    FailedRename,
 }
 
 fn verify_native_admission(scenario: Scenario) {
@@ -408,11 +414,13 @@ fn verify_native_admission(scenario: Scenario) {
     };
     let retired = paths.socket_dir().join("retired");
     let renamed = paths.socket_dir().join("renamed");
+    let displaced = paths.socket_dir().join("displaced");
     let _cleanup = Endpoints(vec![
         endpoint.clone(),
         private.clone(),
         retired,
         renamed.clone(),
+        displaced.clone(),
     ]);
     let script = root.join("pane");
     let begin = root.join("pane-begin");
@@ -607,7 +615,7 @@ done
     assert!(native_observer
         .set(Box::new(move |event| observed_server.record(event)))
         .is_ok());
-    let issue_for = |source| {
+    let request_issue = |source| {
         let (reply, issued) = channels::bounded(1);
         tx.send(ServerInstruction::NativeUpdate(Request::Issue {
             operation: operation.clone(),
@@ -615,8 +623,9 @@ done
             reply,
         }))
         .unwrap();
-        issued.recv_timeout(WAIT).unwrap()
+        issued
     };
+    let issue_for = |source| request_issue(source).recv_timeout(WAIT).unwrap();
     let issue = || issue_for(source);
     let mut target = Peer::connect(&private);
     let identity = target.request(&operation, Command::Identity);
@@ -852,9 +861,15 @@ done
         target_thread.join().unwrap();
         return;
     }
-    if scenario == Scenario::Rename {
+    if matches!(scenario, Scenario::Rename | Scenario::FailedRename) {
         let grant = issue().unwrap();
         let mut renamed_peer = Peer::admitted(&endpoint, &grant);
+        let failed = scenario == Scenario::FailedRename;
+        if failed {
+            // Leave existing connections open, but make the socket move fail
+            // after Screen moves the checkpoint and revokes the receipt.
+            fs::rename(&endpoint, &displaced).unwrap();
+        }
         active.send(ClientToServerMsg::Action {
             action: yinz_types::input::actions::Action::RenameSession {
                 name: "renamed".into(),
@@ -864,11 +879,28 @@ done
             is_cli_client: false,
         });
         renamed_peer.expect_eof();
+        if failed {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                match active.reader.recv_server_msg_until(deadline) {
+                    IpcRecv::Msg(ServerToClientMsg::LogError { lines }, _) => {
+                        assert!(lines.iter().any(|line| line.contains("rename IPC socket")));
+                        break;
+                    },
+                    IpcRecv::Msg(_, _) => {},
+                    _ => panic!("ordinary client did not receive the rename error"),
+                }
+            }
+            fs::rename(&displaced, &endpoint).unwrap();
+            active.write_to_pane("after-failed-rename");
+            active.wait_for_render("ECHO:ACTIVE-CLIENT:after-failed-rename");
+        }
         assert!(
             issue().is_err(),
             "renaming must revoke the published endpoint receipt"
         );
-        yinz_ipc::ipc::kill_session_with_completion(&renamed).unwrap();
+        yinz_ipc::ipc::kill_session_with_completion(if failed { &endpoint } else { &renamed })
+            .unwrap();
         target_thread.join().unwrap();
         return;
     }
@@ -1085,7 +1117,49 @@ done
         target_thread.join().unwrap();
         return;
     }
-    let first = issue().unwrap();
+    let incumbent = issue().unwrap();
+    let mut incumbent_peer = Peer::admitted(&endpoint, &incumbent);
+    let before_proof = server.hold(|event| matches!(event, TestEvent::BeforeJournalProof));
+    let delayed_issue = request_issue(source);
+    before_proof.wait();
+    active.write_to_pane("during-journal-proof");
+    active.wait_for_render("ECHO:ACTIVE-CLIENT:during-journal-proof");
+    assert!(delayed_issue
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap_err()
+        .contains("expired"));
+    let reaped_proof = server.hold(|event| matches!(event, TestEvent::JournalProofReaped));
+    drop(before_proof);
+    reaped_proof.wait();
+    drop(reaped_proof);
+    incumbent_peer.measure(&incumbent, 90);
+    assert_eq!(incumbent_peer.baseline().grant, incumbent);
+
+    let before_proof = server.hold(|event| matches!(event, TestEvent::BeforeJournalProof));
+    let dropped_issue = request_issue(source);
+    before_proof.wait();
+    drop(dropped_issue);
+    let reaped_proof = server.hold(|event| matches!(event, TestEvent::JournalProofReaped));
+    drop(before_proof);
+    reaped_proof.wait();
+    drop(reaped_proof);
+    incumbent_peer.measure(&incumbent, 91);
+    assert_eq!(incumbent_peer.baseline().grant, incumbent);
+
+    let before_proof = server.hold(|event| matches!(event, TestEvent::BeforeJournalProof));
+    let superseded_issue = request_issue(source);
+    before_proof.wait();
+    let current_issue = request_issue(source);
+    assert!(superseded_issue
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap_err()
+        .contains("superseded"));
+    drop(before_proof);
+    let first = current_issue.recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(first.claim.generation, incumbent.claim.generation + 1);
+    incumbent_peer.expect_eof();
     let grant = issue().unwrap();
     assert!(grant.claim.generation > first.claim.generation);
     let refuse = |claim: &NativeGrant| {
@@ -1094,22 +1168,7 @@ done
         peer.expect_refusal();
     };
     refuse(&first);
-    for bad_opening in [
-        &[0x42, 2, 0x0a, 8][..],                  // truncated assets
-        &[0x02, 0, 0x42, 5, 0x0a, 3, 0xd2, 1, 0], // field zero before a claim marker
-    ] {
-        use std::io::Write;
-        let mut stream = yinz_ipc::consts::ipc_connect(&endpoint).unwrap();
-        // Pipeline a valid ordinary 2×2 attach behind the malformed opening.
-        let mut packet = u32::try_from(bad_opening.len())
-            .unwrap()
-            .to_le_bytes()
-            .to_vec();
-        packet.extend(bad_opening);
-        packet.extend([10, 0, 0, 0, 0x42, 8, 0x0a, 6, 0x32, 4, 0x08, 2, 0x10, 2]);
-        stream.write_all(&packet).unwrap();
-        Peer::from_stream(stream).expect_refusal();
-    }
+    verify_native_opening_fence(&endpoint, &grant);
     let mut wrong = grant.clone();
     wrong.claim.attempt = uuid::Uuid::new_v4();
     refuse(&wrong);
@@ -1118,6 +1177,12 @@ done
     refuse(&wrong);
     wrong = grant.clone();
     wrong.claim.destination.server_pid += 1;
+    refuse(&wrong);
+    wrong = grant.clone();
+    wrong.claim.destination.server_instance = uuid::Uuid::new_v4().to_string();
+    refuse(&wrong);
+    wrong = grant.clone();
+    wrong.operation = uuid::Uuid::new_v4().to_string();
     refuse(&wrong);
     wrong = grant.clone();
     wrong.source_client = ClientId::new(source.get() + 1);
@@ -1148,6 +1213,20 @@ done
         peer.receive(),
         ServerToClientMsg::NativeUpdateGrant(grant.clone())
     );
+    peer.send(ClientToServerMsg::TerminalResize {
+        new_size: Size { cols: 3, rows: 3 },
+    });
+    peer.send(ClientToServerMsg::Text(
+        "post-grant-input-must-be-ignored\n".into(),
+    ));
+    peer.write_to_pane("post-grant-action-must-be-ignored");
+    peer.send(ClientToServerMsg::AttachWatcherClient {
+        terminal_size: SIZE,
+    });
+    peer.send(ClientToServerMsg::ForwardedReplyFromHost {
+        token: 1,
+        reply_bytes: b"provisional-reply".to_vec(),
+    });
     for (revision, cols, rows, marker) in [
         (1, 30, 10, MARKER),
         (2, 43, 12, "UNFINISHED"),
@@ -1250,7 +1329,7 @@ done
     assert_eq!(attachments.watched_source(), Some(active_id));
     assert_eq!(
         fs::read_to_string(root.join("pane-input")).unwrap(),
-        "before\nafter\n"
+        "before\nduring-journal-proof\nafter\n"
     );
     assert_eq!(
         target.request(&operation, Command::Inventory)["clients"],
@@ -1301,7 +1380,6 @@ done
         Vec::<&str>::new(),
         "provisional transport emitted ordinary work"
     );
-
     let grant = issue().unwrap();
     let hold_bulk_writer = hold_grant_written(&writer, &grant);
     let mut bulk = Peer::admitted(&endpoint, &grant);
@@ -1335,6 +1413,7 @@ done
                 .then_some(())
         },
     );
+    verify_ordinary_opening_recovery(&endpoint);
 
     let grant = issue().unwrap();
     let (mut shutdown_peer, mut raw) = peer_with_raw_stream(&endpoint, &grant);
@@ -1362,6 +1441,73 @@ done
     );
     drop(hold_shutdown_writer);
     target_thread.join().unwrap();
+}
+
+fn encode_opening(message: ClientToServerMsg, owner: Option<Vec<u8>>) -> Vec<u8> {
+    use prost::Message;
+    use yinz_ipc::client_server_contract::client_server_contract::ClientToServerMsg as Wire;
+    let mut wire = Wire::try_from(message).unwrap();
+    wire.attachment_generation = owner;
+    wire.encode_to_vec()
+}
+
+fn ordinary_opening() -> ClientToServerMsg {
+    ClientToServerMsg::AttachClient {
+        cli_assets: CliAssets {
+            terminal_window_size: SIZE,
+            ..Default::default()
+        },
+        tab_number_to_focus: Some(TabNumber::new(2)),
+        pane_to_focus: None,
+    }
+}
+
+fn pipeline_openings(endpoint: &Path, first: &[u8], second: &[u8]) -> Peer {
+    use std::io::Write;
+    let mut stream = yinz_ipc::consts::ipc_connect(endpoint).unwrap();
+    let mut packet = Vec::new();
+    for frame in [first, second] {
+        packet.extend(u32::try_from(frame.len()).unwrap().to_le_bytes());
+        packet.extend_from_slice(frame);
+    }
+    stream.write_all(&packet).unwrap();
+    Peer::from_stream(stream)
+}
+
+fn verify_native_opening_fence(endpoint: &Path, grant: &NativeGrant) {
+    let ordinary = encode_opening(ordinary_opening(), None);
+    let native = encode_opening(Peer::opening(grant), None);
+    for bad_opening in [
+        vec![0x42, 2, 0x0a, 8],                      // truncated assets
+        vec![0x02, 0, 0x42, 5, 0x0a, 3, 0xd2, 1, 0], // field zero before a claim marker
+        [&[0x0c][..], &native].concat(),             // stray EndGroup before a complete claim
+        [&ordinary[..], &native].concat(),
+        [&native[..], &ordinary].concat(),
+        encode_opening(Peer::opening(grant), Some(vec![])),
+        encode_opening(Peer::opening(grant), Some(vec![0; 16])),
+    ] {
+        pipeline_openings(endpoint, &bad_opening, &ordinary).expect_refusal();
+    }
+}
+
+fn verify_ordinary_opening_recovery(endpoint: &Path) {
+    let opening = encode_opening(ordinary_opening(), None);
+    let malformed = [&[0x0c][..], &opening].concat();
+    let mut ordinary = pipeline_openings(endpoint, &malformed, &opening);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match ordinary.reader.recv_server_msg_until(deadline) {
+            IpcRecv::Msg(ServerToClientMsg::Connected { .. }, _) => break,
+            IpcRecv::Msg(ServerToClientMsg::Exit { exit_reason }, _) => {
+                panic!("ordinary opening was refused: {exit_reason:?}");
+            },
+            IpcRecv::Msg(_, _) => {},
+            _ => panic!("ordinary opening did not receive Connected"),
+        }
+    }
+    ordinary.wait_for_render("ACTIVE-CLIENT");
+    ordinary.write_to_pane("fresh-ordinary-attachment");
+    ordinary.wait_for_render("ECHO:ACTIVE-CLIENT:fresh-ordinary-attachment");
 }
 
 fn queued_header(server: &Probe<TestEvent>, revision: u64) -> NativeBaselineHeader {
