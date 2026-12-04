@@ -26,20 +26,23 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
   const logoutAll = useRef(null);
   const cancel = useRef(null);
   const returnFocus = useRef(null);
-  const restoreAbandonedFocus = !open && disclosure &&
-    (siri.current?.contains(document.activeElement) || cancel.current?.parentElement?.contains(document.activeElement) ||
-      pushErrorButton.current === document.activeElement);
+  const active = document.activeElement;
+  const atPushError = pushErrorButton.current === active || pushError.current?.contains(active);
+  const abandoned = !!disclosure && !open;
+  const restoreAbandonedFocus = abandoned &&
+    (siri.current?.contains(active) || cancel.current?.parentElement?.contains(active) || atPushError);
+  const restorePushFocus = !message && atPushError;
 
   useLayoutEffect(() => {
-    if (!disclosure || open) return;
-    setDisclosure(null);
-    if (restoreAbandonedFocus && document.activeElement === document.body) {
-      const target = disclosure.name === 'push'
+    if (abandoned) setDisclosure(null);
+    if ((restoreAbandonedFocus || restorePushFocus) && document.activeElement === document.body) {
+      const name = restorePushFocus ? 'push' : disclosure.name;
+      const target = name === 'push'
         ? pushErrorButton.current ?? (pushButton.current.disabled ? refreshButton.current : pushButton.current)
-        : disclosure.name === 'siri' ? siriButton.current : logoutAll.current;
+        : name === 'siri' ? siriButton.current : logoutAll.current;
       target?.focus({ preventScroll: true });
     }
-  }, [route, open]);
+  }, [route, open, message]);
 
   function dismiss(restoreFocus) {
     if (restoreFocus) returnFocus.current = open === 'siri' ? siriButton : open === 'push' ? pushErrorButton : logoutAll;
@@ -83,8 +86,10 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
   }, [open]);
 
   const session = state?.data?.session;
-  const pushLabel = support ? 'Push unavailable' : busy ? 'Checking Push…'
-    : enabled === null ? 'Retry Push check' : enabled ? 'Push: On' : 'Push: Off';
+  const pushLabel = support ? 'Push unavailable' : busy ? 'Push…'
+    : enabled === null ? 'Retry Push' : enabled ? 'Push: On' : 'Push: Off';
+  const pushName = busy ? 'Checking Push…'
+    : needsCheck && enabled !== null ? `${pushLabel}. Retry notification check` : undefined;
   const pushFeedback = support || message || (busy ? 'Checking notifications…' : '');
   return html`<header id="workbench-bar" class="workbench-bar" aria-label="Yinz commands">
     <h1 class="workbench-title" title=${env.config.title}>${env.config.title}</h1>
@@ -99,7 +104,7 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
       aria-haspopup="dialog" onClick=${start}>+ Start agent</button>
     ${switchGroup ? html`<button type="button" class="button" id="switch-group" aria-haspopup="dialog" onClick=${switchGroup}>Switch group</button>` : null}
     <button type="button" class="button" id="workbench-push" ref=${pushButton} disabled=${!!support || busy}
-      aria-label=${needsCheck && enabled !== null && !busy ? `${pushLabel}. Retry notification check` : undefined}
+      aria-label=${pushName}
       aria-describedby="workbench-push-status" title=${pushFeedback} onClick=${togglePush}>${pushLabel}</button>
     <span id="workbench-push-status" role="status" class="visually-hidden">${pushFeedback}</span>
     ${message ? html`<div class="workbench-disclosure">

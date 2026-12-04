@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { staticUrl } from './fakes.mjs';
-const { pushSupport, createPush } = await import(staticUrl('push.js'));
+const { pushSupport, createPush, PushPermissionError } = await import(staticUrl('push.js'));
 
 function fixture() {
   const calls = [];
@@ -38,11 +38,25 @@ test('enable requests permission synchronously from the tap and saves encrypted 
 test('denied permission and failed server registration are shown as failures', async () => {
   const f = fixture();
   f.win.Notification.requestPermission = async () => 'denied';
-  await assert.rejects(createPush(f).enable(), /blocked/);
+  await assert.rejects(createPush(f).enable(), PushPermissionError);
   assert.deepEqual(f.calls, []);
   f.win.Notification.requestPermission = async () => 'granted';
   f.api.post = async () => ({ ok: false });
   await assert.rejects(createPush(f).enable(), /Could not save/);
+});
+
+test('reading browser Push status leaves permission and server ownership alone', async () => {
+  const f = fixture();
+  let registrations = 0;
+  const push = createPush({ ...f, register: () => { registrations += 1; return f.register(); } });
+  assert.deepEqual(await push.browserStatus(), { subscribed: false, permission: 'granted' });
+  assert.equal(registrations, 0);
+  await push.enable();
+  const calls = f.calls.slice();
+  assert.deepEqual(await push.browserStatus(), { subscribed: true, permission: 'granted' });
+  f.win.Notification.permission = 'denied';
+  assert.deepEqual(await push.browserStatus(), { subscribed: true, permission: 'denied' });
+  assert.deepEqual(f.calls, calls);
 });
 
 test('service worker displays every push and focuses an existing app on notification tap', async () => {

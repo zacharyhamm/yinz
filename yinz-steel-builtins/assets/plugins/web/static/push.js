@@ -15,6 +15,12 @@ export function publicKeyBytes(value) {
 export function registerWorker(nav = navigator) {
   return nav.serviceWorker.register('/static/sw.js', { scope: '/', updateViaCache: 'none' });
 }
+export class PushPermissionError extends Error {
+  constructor() {
+    super('Notifications are blocked. Allow notifications for Yinz in your device settings.');
+  }
+}
+
 export function createPush({ api, nav = navigator, win = window, register = () => registerWorker(nav) }) {
   let registration;
   function worker() {
@@ -41,21 +47,28 @@ export function createPush({ api, nav = navigator, win = window, register = () =
     const result = await api.post('/api/push', subscription.toJSON());
     if (!result.ok) throw new Error('Could not save notifications on the server. Try again.');
   }
+  async function readSubscription(registration) {
+    const registered = await registration;
+    return registered.pushManager.getSubscription();
+  }
   return {
     register: worker,
     async sync() {
       if (pushSupport(win, nav)) return false;
-      const registered = await worker();
-      const subscription = await registered.pushManager.getSubscription();
+      const subscription = await readSubscription(worker());
       if (!subscription || win.Notification.permission !== 'granted') return false;
       await save(subscription);
       return true;
+    },
+    async browserStatus() {
+      const subscription = registration ? await readSubscription(registration) : null;
+      return { subscribed: !!subscription, permission: win.Notification.permission };
     },
     async enable() {
       const unsupported = pushSupport(win, nav);
       if (unsupported) throw new Error(unsupported);
       const permission = await win.Notification.requestPermission();
-      if (permission !== 'granted') throw new Error('Notifications are blocked. Allow notifications for Yinz in your device settings.');
+      if (permission !== 'granted') throw new PushPermissionError();
       await worker();
       const active = await activeWorker();
       const result = await api.get('/api/push');
@@ -71,8 +84,7 @@ export function createPush({ api, nav = navigator, win = window, register = () =
       await save(subscription);
     },
     async disable() {
-      const registered = await worker();
-      const subscription = await registered.pushManager.getSubscription();
+      const subscription = await readSubscription(worker());
       if (!subscription) return;
       const result = await api.post('/api/push', { endpoint: subscription.endpoint });
       if (!result.ok) throw new Error('Could not disable notifications on the server. Try again.');

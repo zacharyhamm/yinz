@@ -1,5 +1,5 @@
 import { html, useState, useLayoutEffect, useRef } from './ui.js';
-import { createPush, pushSupport } from '../push.js';
+import { createPush, PushPermissionError, pushSupport } from '../push.js';
 
 export function useNotifications(api, visibility, desktopLayout) {
   const [client] = useState(() => createPush({ api }));
@@ -13,15 +13,22 @@ export function useNotifications(api, visibility, desktopLayout) {
     if (pending.current || support) return;
     pending.current = true;
     setBusy(true);
-    setFailure(null);
+    if (action !== 'resume') setFailure(null);
     try {
-      if (action === 'sync') setEnabled(await client.sync());
+      if (action === 'resume') {
+        const { permission, subscribed } = await client.browserStatus();
+        // Browser state can invalidate a confirmed subscription. Only a server
+        // write can confirm it for this sign-in.
+        if (!subscribed || permission !== 'granted') setEnabled((previous) => previous === true ? false : previous);
+        if (permission === 'granted') setFailure((previous) => previous?.error instanceof PushPermissionError ? null : previous);
+      } else if (action === 'sync') setEnabled(await client.sync());
       else {
         await client[action]();
         setEnabled(action === 'enable');
       }
     } catch (error) {
-      setFailure({ action, message: error.message });
+      if (action === 'resume') setFailure((previous) => previous ?? { action: 'sync', error });
+      else setFailure({ action, error });
     } finally {
       pending.current = false;
       setBusy(false);
@@ -32,7 +39,7 @@ export function useNotifications(api, visibility, desktopLayout) {
     if (!support) {
       check();
       return visibility.subscribe(() => {
-        if (desktopLayout.matches && !visibility.isHidden()) check();
+        if (desktopLayout.matches && !visibility.isHidden()) run('resume');
       });
     }
     // Keep the app worker registered even when this browser cannot use Push.
@@ -41,7 +48,7 @@ export function useNotifications(api, visibility, desktopLayout) {
   }, []);
   const needsCheck = enabled === null || failure?.action === 'sync';
   return {
-    enabled, busy, support, needsCheck, message: failure?.message,
+    enabled, busy, support, needsCheck, message: failure?.error.message,
     check, toggle: () => run(needsCheck ? 'sync' : enabled ? 'disable' : 'enable'),
   };
 }

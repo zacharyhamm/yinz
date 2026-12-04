@@ -5441,7 +5441,7 @@ async function workbenchPush(open, enlarged = false) {
   }
   await page.addInitScript(() => {
     let rejectRegistration, finishActivation;
-    const stub = window.pushStub = { registrations: 0, denied: false, gestures: [], current: null };
+    const stub = window.pushStub = { registrations: 0, reads: 0, denied: false, gestures: [], current: null };
     const subscription = {
       endpoint: 'https://example.invalid/push',
       options: {},
@@ -5449,7 +5449,7 @@ async function workbenchPush(open, enlarged = false) {
       async unsubscribe() { stub.current = null; },
     };
     const worker = { pushManager: {
-      async getSubscription() { return stub.current; },
+      async getSubscription() { stub.reads += 1; return stub.current; },
       async subscribe() { return (stub.current = subscription); },
     } };
     Object.defineProperty(navigator, 'serviceWorker', { value: {
@@ -5472,16 +5472,26 @@ async function workbenchPush(open, enlarged = false) {
   });
   await openList(page);
   const push = page.locator('#workbench-push');
-  await textUntil(page, '#workbench-push', 'Checking Push', 'initial Push check in progress');
+  await textUntil(page, '#workbench-push-status', 'Checking notifications', 'initial Push check in progress');
   check(await push.isDisabled(), 'initial Push check is actionable');
   await page.setViewportSize({ width: 719, height: 720 });
   await page.click('#menu-button');
   await textUntil(page, '#sheet-menu [aria-label="Session notifications"]', 'Checking notifications', 'same initial check in Menu');
   check(await page.evaluate(() => pushStub.registrations === 1 && pushStub.gestures.length === 0), 'opening Menu duplicated work or asked permission');
-  await page.evaluate(() => pushStub.failRegistration());
-  await textUntil(page, '#sheet-menu [aria-label="Session notifications"] [role=status]', 'Registration interrupted.', 'registration failure');
-  await page.setViewportSize({ width: 1100, height: 720 });
-  await textUntil(page, '#workbench-push', 'Retry Push check', 'failed check is actionable across resize');
+  if (enlarged) {
+    await page.setViewportSize({ width: 1100, height: 720 });
+    await page.tap('#logout-all');
+    await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, enlarged });
+    await page.evaluate(() => pushStub.failRegistration());
+    await textUntil(page, '#workbench-push', 'Retry Push', 'failed check while confirmation is open');
+    await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, pushError: true, enlarged });
+    await page.getByRole('button', { name: 'Cancel' }).tap();
+  } else {
+    await page.evaluate(() => pushStub.failRegistration());
+    await textUntil(page, '#sheet-menu [aria-label="Session notifications"] [role=status]', 'Registration interrupted.', 'registration failure');
+    await page.setViewportSize({ width: 1100, height: 720 });
+  }
+  await textUntil(page, '#workbench-push', 'Retry Push', 'failed check is actionable across resize');
   await push.click();
   await textUntil(page, '#workbench-push', 'Push: Off', 'registration retry');
   check(await page.evaluate(() => pushStub.registrations === 2 && pushStub.gestures.length === 0), 'registration retry tried to enable Push');
@@ -5497,6 +5507,14 @@ async function workbenchPush(open, enlarged = false) {
     'the touch disclosure did not expose the permission advice');
   await page.keyboard.press('Escape');
   await errorDetails.waitFor({ state: 'detached' });
+  check(await errorButton.evaluate((button) => button === document.activeElement), 'Escape did not restore the Push error trigger');
+  const readsBeforeDenialResume = await page.evaluate(() => pushStub.reads);
+  await setDocumentHidden(page, true);
+  await setDocumentHidden(page, false);
+  await until('subscription read after returning with permission denied', async () =>
+    await page.evaluate(() => pushStub.reads) > readsBeforeDenialResume && await push.isEnabled());
+  await textUntil(page, '#workbench-push-status', 'Notifications are blocked', 'permission guidance survives resume');
+  check(await errorButton.evaluate((button) => button === document.activeElement), 'permission denial resume lost keyboard focus');
   if (enlarged) {
     await page.evaluate(() => document.fonts.ready);
     await workbenchGeometry(page, 1100, true, { waiting: 52, pushError: true, enlarged });
@@ -5504,7 +5522,15 @@ async function workbenchPush(open, enlarged = false) {
     await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, pushError: true, enlarged });
     await page.getByRole('button', { name: 'Cancel' }).tap();
   }
-  await page.evaluate(() => { pushStub.denied = false; });
+  await errorButton.focus();
+  await setDocumentHidden(page, true);
+  await page.evaluate(() => { pushStub.denied = false; Notification.permission = 'granted'; });
+  await setDocumentHidden(page, false);
+  await errorButton.waitFor({ state: 'detached' });
+  await until('focus moves to Push when a browser settings change resolves the error', () =>
+    activeId(page).then((id) => id === 'workbench-push'));
+  check(await push.textContent() === 'Push: Off' && fx.count('/api/push', 'POST') === 0,
+    'granting permission outside the app enabled Push without an explicit action');
   await push.click();
   await until('activation wait started', () => page.evaluate(() => pushStub.gestures.length === 2));
   await context.clock.fastForward(11000);
@@ -5546,6 +5572,44 @@ async function workbenchPush(open, enlarged = false) {
   check(await page.evaluate(() => !!pushStub.current && pushStub.gestures.at(-1)), 'Push did not resubscribe from the tap');
   await push.click();
   await textUntil(page, '#workbench-push', 'Push: Off', 'desktop Push can be disabled');
+}
+
+async function workbenchPushOwnership(open) {
+  const { context, page: first, fx } = await open({
+    viewport: { width: 1100, height: 720 }, systemFixtures: true,
+  });
+  await context.addInitScript(() => {
+    const subscription = {
+      toJSON() { return { endpoint: 'https://example.invalid/shared-push', keys: {} }; },
+    };
+    Object.defineProperty(navigator, 'serviceWorker', { value: {
+      async register() {
+        return { pushManager: {
+          async getSubscription() {
+            if (window.holdSubscriptionRead) await new Promise((resolve) => { window.finishSubscriptionRead = resolve; });
+            return subscription;
+          },
+        } };
+      },
+    } });
+    Object.defineProperty(window, 'PushManager', { value: function PushManager() {} });
+    Object.defineProperty(window, 'Notification', { value: { permission: 'granted' } });
+  });
+  await openList(first);
+  await textUntil(first, '#workbench-push', 'Push: On', 'first sign-in registers the shared subscription');
+  await setDocumentHidden(first, true);
+  const second = await context.newPage();
+  await openList(second);
+  await textUntil(second, '#workbench-push', 'Push: On', 'second sign-in registers the shared subscription');
+  const writes = fx.bodies('/api/push');
+  check(writes.length === 2 && writes.every((body) => body.endpoint === 'https://example.invalid/shared-push'),
+    'expected two independent sign-ins to register the same browser endpoint');
+  await first.evaluate(() => { window.holdSubscriptionRead = true; });
+  await setDocumentHidden(first, false);
+  await until('first tab rereads the shared subscription', () => first.evaluate(() => Boolean(window.finishSubscriptionRead)));
+  await first.evaluate(() => window.finishSubscriptionRead());
+  await textUntil(first, '#workbench-push', 'Push: On', 'first tab finishes its passive subscription read');
+  check(fx.count('/api/push', 'POST') === 2, 'resuming the first sign-in wrote ownership of the shared endpoint again');
 }
 
 async function workbenchSiri(open) {
@@ -5804,6 +5868,7 @@ async function main() {
   await scenario('workbench preserves shared sheets during resize', workbenchSharedSheets);
   await scenario('workbench launch after destination group closes', (open) => manageClosedLaunchGroup(open, false, 1100));
   await scenario('workbench Push shares state and recovers from errors', workbenchPush);
+  await scenario('workbench Push resume preserves endpoint ownership across sign-ins', workbenchPushOwnership);
   await scenario('workbench command row and Push with enlarged text', (open) => workbenchPush(open, true), {
     firefoxUserPrefs: { 'font.minimum-size.x-western': 20 },
   });
