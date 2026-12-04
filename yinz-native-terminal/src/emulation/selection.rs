@@ -1,6 +1,6 @@
 use crate::emulation::{screen_buffer::ScreenBuffer, terminal::TerminalState};
 use serde::{Deserialize, Serialize};
-use yinz_types::structured_render::{PaneAssociation, PaneRect, PANE_WANTS_MOUSE};
+use yinz_types::structured_render::{PaneAssociation, PaneRect, PANE_FOCUSED, PANE_WANTS_MOUSE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
@@ -156,10 +156,10 @@ impl FinalizedSelection {
     }
 }
 
-// Mouse reporting changes input routing without moving or obscuring a selection.
+// Focus and mouse reporting change input routing without moving or obscuring a selection.
 fn source_geometry(pane: &PaneRect) -> PaneRect {
     PaneRect {
-        flags: pane.flags & !PANE_WANTS_MOUSE,
+        flags: pane.flags & !(PANE_FOCUSED | PANE_WANTS_MOUSE),
         ..*pane
     }
 }

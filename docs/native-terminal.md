@@ -1186,7 +1186,7 @@ images in its own medium.
 | Kitty (4), Sixel (8) | Independently selectable. Both require geometry and inline media. Kitty also follows the server's graphics setting. Every native client gets Kitty Unicode placeholder cells as blanks that keep their styles; a Kitty client receives the image they name as placements. See [Graphics composition](#graphics-composition). |
 | Row shifts (16) | Move existing cells within the current grid. When a pane's whole viewport scrolls up (main or alternate screen), the writer moves the pane's rows and sends only the rows that changed; see [Full snapshots and incremental frames](#full-snapshots-and-incremental-frames). It sends ordinary rows instead for partial scroll regions, reverse scrolls, scrollback viewing, panes holding Sixel or Kitty images, a selection, search results, plugin highlights, a command-output flash or a synchronized-output frame, and for recipients the moved rectangle does not fit or that see a floating pane, overlay pane, translucent layer, toast, context menu, command palette or permission modal over it. |
 | Scroll metadata (32) | Signed lines for a pane indexed in the preceding applicable geometry. Requires v3 or later and geometry. The writer reports how far each pane's view moved through its scrollback since the previous frame, only when that frame carried the same geometry, the frame neither clears nor repaints fully, and the pane's scrollback was not reset, resized or swapped in between. The reader accepts the records only under this agreement and resolves each index before animating (see `smooth_scrolling`); unresolved indices are skipped. |
-| Pane associations (64) | Requires v4 and geometry. Each association identifies a terminal and its supervisor by index in this frame’s geometry. Unrecorded local graphical CLI windows offer this feature. Missing or ambiguous associations leave the selection out of a capture. |
+| Pane associations (64) | Requires v4 and geometry. Each association identifies a terminal and its supervisor by index in this frame’s geometry. Local graphical CLI windows offer this feature when opened without a duration limit or a recording. Missing or ambiguous associations leave the selection out of a capture. |
 
 Inline (media bit 1) carries image bytes on the connection and works across a
 forward. Shared (bit 2) is an optional addition for Kitty RGBA on a proven local
@@ -1669,6 +1669,9 @@ preceded the first repaint.
 ```sh
 yinz terminal demo --create --headless --duration-secs 5 --record demo.frames
 ```
+
+To check pane associations in a live session, open a local graphical window with
+`yinz terminal SESSION` and omit both `--duration-secs` and `--record`.
 
 A recording contains repeated little-endian u32 frame lengths followed by frame
 bytes. Decode each frame with `yinz_types::structured_render::decode`. Inline

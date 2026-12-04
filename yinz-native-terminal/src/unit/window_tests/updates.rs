@@ -916,13 +916,19 @@ fn supervised_frame(agreement: yinz_types::render_negotiation::Agreement) -> Vec
 fn native_capture_recordings_keep_previous_frame_vocabulary() {
     use yinz_types::structured_render::decode;
     let directory = tempfile::tempdir().unwrap();
-    for (headless, recorded) in [(true, true), (false, true), (false, false)] {
+    for (headless, recorded, duration) in [
+        (true, true, None),
+        (false, true, None),
+        (false, false, Some(5)),
+        (false, false, None),
+    ] {
         let mut app = switch_app(CliArgs::default());
         let path = directory
             .path()
             .join(if headless { "headless" } else { "window" });
         app.args.record = recorded.then(|| path.clone());
         app.args.headless = headless;
+        app.args.duration_secs = duration;
         app.recorder = Recorder::new(app.args.record.as_deref());
         let frame = if headless {
             let (local, remote) = UnixStream::pair().unwrap();
@@ -1003,6 +1009,8 @@ fn native_capture_recordings_keep_previous_frame_vocabulary() {
             );
             assert_eq!(&saved[4..], frame);
             assert!(decode(&saved[4..]).unwrap().pane_associations().is_empty());
+        } else if duration.is_some() {
+            assert!(decode(&frame).unwrap().pane_associations().is_empty());
         } else {
             assert_eq!(decode(&frame).unwrap().pane_associations().len(), 1);
         }
@@ -1111,13 +1119,13 @@ fn capture_private(
 }
 
 #[test]
-fn native_capture_private_selection_uses_display_units_across_mouse_mode_changes() {
+fn native_capture_private_selection_survives_mouse_mode_and_pane_focus_changes() {
     use yinz_types::{
         data::ClientId,
         internal_ids::TerminalId,
         structured_render::{
             FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, WireCell, ATTR_GROUP_CONTINUE,
-            PANE_SELECTABLE, PANE_WANTS_MOUSE,
+            PANE_FOCUSED, PANE_SELECTABLE, PANE_WANTS_MOUSE,
         },
     };
     let directory = tempfile::tempdir().unwrap();
@@ -1136,12 +1144,15 @@ fn native_capture_private_selection_uses_display_units_across_mouse_mode_changes
         flags: PANE_SELECTABLE,
         ..Default::default()
     };
-    let geometry = |mouse| GeometryRecord {
+    let geometry = |first_flags, second_flags| GeometryRecord {
         panes: vec![
-            pane,
+            PaneRect {
+                flags: pane.flags | first_flags,
+                ..pane
+            },
             PaneRect {
                 x: 9,
-                flags: PANE_SELECTABLE | mouse,
+                flags: pane.flags | second_flags,
                 ..pane
             },
         ],
@@ -1160,7 +1171,7 @@ fn native_capture_private_selection_uses_display_units_across_mouse_mode_changes
     ];
     let mut frame = FrameBuilder::new(18, 2, 1);
     frame.set_full_repaint(true);
-    frame.push_geometry(&geometry(0));
+    frame.push_geometry(&geometry(PANE_FOCUSED, 0));
     frame.push_pane_associations(&associations);
     let cell = |ch, width, attrs| WireCell {
         ch,
@@ -1201,7 +1212,7 @@ fn native_capture_private_selection_uses_display_units_across_mouse_mode_changes
         monitor: None,
         scale: 1.0,
     };
-    app.mouse_mode = false;
+    peer.message(&mut app, ServerToClientMsg::SetMouseMode { enabled: true });
     app.modifiers = ModifiersState::SHIFT;
     for (anchor, head, units) in [
         (2, 3, &["漢", "b"][..]),
@@ -1212,6 +1223,9 @@ fn native_capture_private_selection_uses_display_units_across_mouse_mode_changes
         (6, 5, &["👩‍👧"][..]),
     ] {
         point_at(&mut app, 0, anchor);
+        assert!(
+            matches!(peer.receive(), ClientToServerMsg::Action { action: Action::MouseEvent { event }, .. } if event.event_type == MouseEventType::Motion)
+        );
         left_button(&mut app, ElementState::Pressed);
         point_at(&mut app, 0, head);
         left_button(&mut app, ElementState::Released);
@@ -1232,21 +1246,50 @@ fn native_capture_private_selection_uses_display_units_across_mouse_mode_changes
     }
 
     let before = capture_private(&mut app, id, &bounds, false, false);
-    let mut update = FrameBuilder::new(18, 2, 2);
-    update.push_geometry(&geometry(PANE_WANTS_MOUSE));
-    update.push_pane_associations(&associations);
-    peer.message(
-        &mut app,
-        ServerToClientMsg::RenderFrame {
-            frame: update.finish(),
-        },
-    );
-    assert_eq!(peer.receive(), ClientToServerMsg::RenderFrameAck { seq: 2 });
-    let after = capture_private(&mut app, id, &bounds, false, false);
-    assert_eq!(
-        after.get("selection").unwrap(),
-        before.get("selection").unwrap()
-    );
+    let repaint = |app: &mut App, peer: &mut Peer, seq, first_flags, second_flags| {
+        let mut update = FrameBuilder::new(18, 2, seq);
+        update.push_geometry(&geometry(first_flags, second_flags));
+        update.push_pane_associations(&associations);
+        peer.message(
+            app,
+            ServerToClientMsg::RenderFrame {
+                frame: update.finish(),
+            },
+        );
+        assert_eq!(peer.receive(), ClientToServerMsg::RenderFrameAck { seq });
+        let after = capture_private(app, id, &bounds, false, false);
+        assert_eq!(
+            after.get("selection"),
+            Some(&before["selection"]),
+            "selection after frame {seq}"
+        );
+    };
+    repaint(&mut app, &mut peer, 2, PANE_FOCUSED, PANE_WANTS_MOUSE);
+
+    // A plain click is forwarded to the second pane. Only focus moves in the
+    // resulting frame, so the private record still identifies the first pane.
+    app.modifiers = ModifiersState::empty();
+    point_at(&mut app, 0, 11);
+    left_button(&mut app, ElementState::Pressed);
+    left_button(&mut app, ElementState::Released);
+    for kind in [
+        MouseEventType::Motion,
+        MouseEventType::Press,
+        MouseEventType::Release,
+    ] {
+        let ClientToServerMsg::Action {
+            action: Action::MouseEvent { event },
+            ..
+        } = peer.receive()
+        else {
+            panic!("expected mouse input in the second pane");
+        };
+        assert_eq!(event.position, Position::new(0, 11));
+        assert_eq!(event.event_type, kind);
+        assert!(!event.shift);
+        assert_eq!(event.left, kind != MouseEventType::Motion);
+    }
+    repaint(&mut app, &mut peer, 3, 0, PANE_FOCUSED | PANE_WANTS_MOUSE);
 }
 
 #[test]
