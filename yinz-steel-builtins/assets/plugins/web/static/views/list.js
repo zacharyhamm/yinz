@@ -426,7 +426,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
         if (groupKey === JSON.stringify([data?.session, closedGroup])) {
           const beforeRefresh = agentsRequestId();
           refresh({ afterInflight: true });
-          env.replaceHash('#/', beforeRefresh);
+          env.replaceHash('#/', { homeAfter: beforeRefresh });
         }
       }}
       onLaunched=${(launch) => { setLauncher({ entry, launch }); refresh(); }} />` : null}

@@ -4,7 +4,7 @@ import {
 } from '../api.js';
 import { ToolsReader } from '../timeline.js';
 import { sameTarget, targetOf, validTarget } from '../submission.js';
-import { controlTarget, detailHash, detailListRow, isPeerDetail, isScopedPeer } from '../app-route.js';
+import { controlTarget, detailHash, detailListRow, isPeerDetail, isScopedPeer, validGroupId } from '../app-route.js';
 import {
   html, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, useNow,
   ServerHtml, StateBadge, UsageColumn, Banner, paneTitle, responseText, cx,
@@ -285,7 +285,7 @@ function chooseTab(route, live) {
   return live && live.state === 'waiting' ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route, implicit, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch }) {
+export function DetailView({ env, route, implicit, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch }) {
   const peerRejected = peerStatus === 'rejected';
   const pane = useRef(null);
   useLayoutEffect(() => {
@@ -608,11 +608,14 @@ export function DetailView({ env, route, implicit, reportRetarget, storedSource,
 
   function onCloseSubmit() {
     const stillHere = captureNavigation();
+    const groupId = live.location?.group?.id;
+    const preferredGroupKey = typeof live.session === 'string' && live.session.trim() && validGroupId(groupId)
+      ? JSON.stringify([live.session, groupId]) : groupKey;
     return () => {
       if (!visit.signal.aborted) setSheet((current) => current === sheet ? null : current);
       const beforeRefresh = agentsRequestId();
       refreshAgents({ afterInflight: true });
-      if (stillHere()) env.replaceHash('#/', beforeRefresh);
+      if (stillHere()) env.replaceHash('#/', { homeAfter: beforeRefresh, preferredGroupKey });
     };
   }
 

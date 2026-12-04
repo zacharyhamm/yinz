@@ -144,7 +144,7 @@ function AgentPages({ route, env, entry }) {
       return r.ok && !Array.isArray(r.data?.agents) ? { ok: false, kind: 'malformed' } : r;
     },
   });
-  // Redirecting home after a closure needs a list read started after that closure.
+  // Returning to the list after a closure needs a read started after that closure.
   const waitingForHomeRead = route.homeAfter !== undefined && !(state?.dataRequestId > route.homeAfter);
   const listState = waitingForHomeRead && state ? { ...state, data: undefined } : state;
   const data = listState?.data;
@@ -154,14 +154,17 @@ function AgentPages({ route, env, entry }) {
   const previousGroup = useRef(null);
   const preview = useRef(null);
   let currentRow = explicit ? detailCardRow(agents, route, session) : null;
+  const detailGroupKey = explicit ? groups.find((group) => group.rows.includes(currentRow))?.key : undefined;
   let groupKey = route.groupKey;
   let detail = explicit ? route : null;
   if (wide && explicit) {
-    groupKey = groups.find((group) => group.rows.includes(currentRow))?.key
+    groupKey = detailGroupKey
       ?? groups.find((group) => group.key === previousGroup.current)?.key;
   }
   const selected = groupKey == null
-    ? groups.find((group) => group.session === session && group.id === 0) ?? groups[0]
+    ? groups.find((group) => group.key === route.preferredGroupKey)
+      ?? groups.find((group) => group.session === session && group.id === 0)
+      ?? groups[0]
     : groups.find((group) => group.key === groupKey);
   if (showList && selected) previousGroup.current = selected.key;
 
@@ -206,6 +209,7 @@ function AgentPages({ route, env, entry }) {
       agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
       peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer} />`}
     ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit}
+      groupKey=${wide ? selected?.key : detailGroupKey}
       setWaitingForLaunch=${setDetailWait} reportRetarget=${visit.retarget}
       storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}
       refreshAgents=${refresh} agentsRequestId=${agentsRequestId} />`}
@@ -279,12 +283,12 @@ function App({ initialNotice }) {
       if (lineage) window.history.replaceState({ ...window.history.state, yinzLineage: lineage }, '', hash);
       handleHash.current?.();
     },
-    replaceHash: (hash, homeAfter) => {
+    replaceHash: (hash, { homeAfter, preferredGroupKey } = {}) => {
       if (window.location.hash === hash) return;
       window.history.replaceState(window.history.state, '', hash);
       lastHash = window.location.hash;
       navigationVersion.current += 1;
-      setRoute({ ...currentRoute(), homeAfter });
+      setRoute({ ...currentRoute(), homeAfter, preferredGroupKey });
     },
     canGoBack: () => !!window.history.state && window.history.state.yinzBack === true,
     navigationVersion: () => navigationVersion.current,
