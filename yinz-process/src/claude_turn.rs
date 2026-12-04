@@ -1483,8 +1483,7 @@ pub(crate) fn send(
 #[path = "unit/claude_turn_tests.rs"]
 pub(crate) mod tests;
 
-/// Claude runs PermissionRequest responders alongside its native picker. Keep
-/// the responder open while this process reports the same picker generation.
+/// Claude runs PermissionRequest responders alongside its native picker.
 pub fn answer_question(paths: &yinz_runtime::RuntimePaths, reference: &str) -> Result<()> {
     let raw: Value = serde_json::from_reader(std::io::stdin().take(1024 * 1024))
         .context("read Claude question hook")?;
@@ -1520,18 +1519,46 @@ fn answer_question_from(
     discovery_timeout: Duration,
     waiting: impl Fn(QuestionWait),
 ) -> Result<()> {
+    use crate::questions::{Pending, PermissionDecision, PermissionPrompt};
     use tokio::io::AsyncWriteExt;
     let hook: HookEvent =
         serde_json::from_value(raw.clone()).context("decode Claude question hook")?;
-    if hook.is_worker()
-        || hook.hook_event_name != "PermissionRequest"
-        || hook.tool_name.as_deref() != Some("AskUserQuestion")
-    {
+    if hook.is_worker() || hook.hook_event_name != "PermissionRequest" {
         return Ok(());
     }
-    let mut input = raw["tool_input"].clone();
-    let Some(questions) = crate::questions::parse("claude", &input["questions"]) else {
+    let Some(tool) = hook.tool_name.as_deref().filter(|tool| !tool.is_empty()) else {
         return Ok(());
+    };
+    let mut input = raw["tool_input"].clone();
+    if !input.is_object() {
+        return Ok(());
+    }
+    let permission = match tool {
+        "AskUserQuestion" => None,
+        "ExitPlanMode" => {
+            let Some(plan) = input["plan"]
+                .as_str()
+                .filter(|plan| !plan.trim().is_empty())
+            else {
+                return Ok(());
+            };
+            Some(PermissionPrompt::Plan { plan: plan.into() })
+        },
+        name => Some(PermissionPrompt::Tool {
+            name: name.into(),
+            input: input.clone(),
+        }),
+    };
+    if permission.as_ref().is_some_and(|prompt| !prompt.fits()) {
+        return Ok(());
+    }
+    let questions = if permission.is_none() {
+        let Some(questions) = crate::questions::parse("claude", &input["questions"]) else {
+            return Ok(());
+        };
+        questions
+    } else {
+        Vec::new()
     };
     let Some((identity, status)) = owner() else {
         return Ok(());
@@ -1540,13 +1567,18 @@ fn answer_question_from(
     let Some(since) = since_ms(started) else {
         return Ok(());
     };
-    let Some(mut request) = question::Request::open(&hook, &raw["tool_input"]) else {
+    let Some(mut request) = question::Request::open(&hook, tool, &raw["tool_input"]) else {
         return Ok(());
     };
     let generation = |record: &Value| {
+        let reason = if tool == "AskUserQuestion" {
+            "input needed"
+        } else {
+            "permission prompt"
+        };
         (record["sessionId"].as_str() == Some(hook.session_id.as_str())
             && record["status"] == "waiting"
-            && record["waitingFor"] == "input needed")
+            && record["waitingFor"] == reason)
             .then(|| record["statusUpdatedAt"].as_u64())
             .flatten()
     };
@@ -1600,13 +1632,11 @@ fn answer_question_from(
             return Ok(());
         };
 
-        let pending = crate::questions::Pending::open(
-            sockets,
-            reference,
-            "claude",
-            &hook.session_id,
-            questions,
-        )?;
+        let pending = if let Some(permission) = permission {
+            Pending::open_permission(sockets, reference, &hook.session_id, permission)?
+        } else {
+            Pending::open(sockets, reference, "claude", &hook.session_id, questions)?
+        };
         let answer = pending.wait();
         tokio::pin!(answer);
         // Claude can leave the losing hook alive after the TUI answers. A change
@@ -1631,10 +1661,27 @@ fn answer_question_from(
                 }
             }
         };
-        input["answers"] = answers;
+        let decision = if tool == "AskUserQuestion" {
+            input["answers"] = answers;
+            serde_json::json!({"behavior":"allow","updatedInput":input})
+        } else {
+            match serde_json::from_value(answers).context("decode Claude permission decision")? {
+                PermissionDecision::Allow if tool == "ExitPlanMode" => serde_json::json!({
+                    "behavior":"allow","updatedInput":input,
+                    "updatedPermissions":[{"type":"setMode","mode":"default","destination":"session"}]
+                }),
+                PermissionDecision::Allow => serde_json::json!({"behavior":"allow"}),
+                PermissionDecision::Deny if tool == "ExitPlanMode" => serde_json::json!({
+                    "behavior":"deny","message":"The user asked to keep planning."
+                }),
+                PermissionDecision::Deny => serde_json::json!({
+                    "behavior":"deny","message":"The user denied this tool request."
+                }),
+            }
+        };
         let result = serde_json::json!({"hookSpecificOutput":{
             "hookEventName":"PermissionRequest",
-            "decision":{"behavior":"allow","updatedInput":input}
+            "decision":decision
         }});
         loop {
             match current() {
@@ -1646,10 +1693,10 @@ fn answer_question_from(
                 None => return Ok(()),
             }
         }
-        serde_json::to_writer(&mut output, &result).context("answer native Claude question")?;
+        serde_json::to_writer(&mut output, &result).context("answer native Claude prompt")?;
         output
             .flush()
-            .context("flush native Claude question answer")?;
+            .context("flush native Claude prompt answer")?;
         let _ = client.write_all(b"true").await;
         Ok(())
     })

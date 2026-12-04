@@ -799,10 +799,8 @@ fn normalize_command_settings(value: &mut Value, current: bool) {
                                 .pointer_mut("/hooks/PermissionRequest")
                                 .and_then(Value::as_array_mut)
                         {
-                            use yinz_types::agent::{
-                                claude_question_hook, CLAUDE_QUESTION_COMMAND,
-                            };
-                            let responder = claude_question_hook(CLAUDE_QUESTION_COMMAND);
+                            use yinz_types::agent::{claude_prompt_hook, CLAUDE_QUESTION_COMMAND};
+                            let responder = claude_prompt_hook(CLAUDE_QUESTION_COMMAND);
                             if groups.last() == Some(&responder) {
                                 groups.pop();
                             }

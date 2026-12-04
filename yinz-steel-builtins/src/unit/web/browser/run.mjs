@@ -391,6 +391,14 @@ function agentRoute(fx, entry) {
     return [200, { response: { outcome: fx.prompt, submission_id: body.submission_id, acknowledged: true, prompt_delivery: 'started' } }];
   }
   if (p === '/api/agent/question/answer') {
+    if (body.submission?.decision) {
+      if (!validRef(body.agent) || body.run !== fx.live.run ||
+          !exactKeys(body.submission, ['token', 'decision']) ||
+          body.submission.token !== fx.live.pending_permission?.token ||
+          !['allow', 'deny'].includes(body.submission.decision)) return invalid('permission');
+      fx.live.pending_permission = null;
+      return [200, { submitted: true }];
+    }
     if (!validRef(body?.agent) || body.run !== fx.live.run || body.submission?.token !== fx.live.pending_question?.token) return invalid('question');
     fx.live.pending_question = null;
     return [200, { submitted: true }];
@@ -4354,6 +4362,56 @@ async function answerQuestion(open) {
   check(fx.count('/api/agent/question/answer') === 2, 'terminal resolution repeated a web answer');
 }
 
+async function answerPermission(open) {
+  const { page, fx } = await open({ width: 390 });
+  fx.live.run = 'run-7';
+  fx.live.ref = { ...REF7, kind: 'claude' };
+  const path = '/api/agent/question/answer';
+  const command = `printf '%s' '<script>' > fixture.txt`;
+  const bidiCodes = ['061C', '200E', '200F', '202A', '202B', '202C', '202D', '202E', '2066', '2067', '2068', '2069'];
+  const bidi = bidiCodes.map(code => String.fromCodePoint(parseInt(code, 16))).join('');
+  const tool = { token: 'tool', permission: {
+    kind: 'tool', name: 'Bash\u202E',
+    input_preview: JSON.stringify({ command, bidi }, null, 2),
+  } };
+  fx.live.pending_permission = tool;
+  await openDetail(page);
+  const card = page.locator('.permission-card');
+  const allow = card.getByRole('button', { name: 'Allow once' });
+  const toolPreview = await card.locator('pre').textContent();
+  const toolHeading = await card.locator('h3').textContent();
+  check(toolPreview === JSON.stringify({ command, bidi }, null, 2)
+    .replace(bidi, bidiCodes.map(code => '\\u' + code).join('')), 'permission card lost tool argument text or escapes');
+  check(toolHeading === 'Allow Claude to use Bash\\u202E?', 'tool name did not show its bidi escape');
+  check(!/\p{Bidi_Control}/u.test(toolPreview + toolHeading), 'raw bidi control in the tool card');
+  await noHorizontalOverflow(page, 'tool permission');
+  delete fx.live.pending_permission;
+  fx.live.question_unavailable = true;
+  await fixturePoll(page, fx);
+  check(await allow.isDisabled(), 'unverified permission could be approved');
+  delete fx.live.question_unavailable;
+  fx.live.pending_permission = tool;
+  await fixturePoll(page, fx);
+  await allow.click();
+  await card.waitFor({ state: 'hidden' });
+  await until('tool decision', () => fx.count(path) === 1);
+  const allowed = fx.bodies(path)[0].submission;
+  check(exactKeys(allowed, ['token', 'decision']) && allowed.token === 'tool' && allowed.decision === 'allow',
+    'wrong tool decision payload');
+
+  fx.live.pending_permission = { token: 'plan', permission: { kind: 'plan', plan: '# Fixture plan\n\nRun \u2067the checks\u2069.' } };
+  await fixturePoll(page, fx);
+  const planPreview = await card.locator('pre').textContent();
+  check(planPreview === '# Fixture plan\n\nRun \\u2067the checks\\u2069.', 'permission card lost plan text or escapes');
+  check(!/\p{Bidi_Control}/u.test(planPreview), 'raw bidi control in the plan card');
+  await card.getByRole('button', { name: 'Keep planning' }).click();
+  await card.waitFor({ state: 'hidden' });
+  await until('plan decision', () => fx.count(path) === 2);
+  const denied = fx.bodies(path)[1].submission;
+  check(exactKeys(denied, ['token', 'decision']) && denied.token === 'plan' && denied.decision === 'deny',
+    'wrong plan decision payload');
+}
+
 async function timelineResponseSpinner(open) {
   const { page, fx } = await open();
   const spinner = '#timeline .timeline-spinner';
@@ -5041,6 +5099,7 @@ async function main() {
   await scenario('keyboard-only login, session-only token, repeated entry', keyboardLogin);
   await scenario('remembered login across tabs and contexts', rememberedLogin);
   await scenario('grouped chat question at phone width', answerQuestion);
+  await scenario('Claude permission and plan at phone width', answerPermission);
   await scenario('phone layout 320px: overflow, touch targets, text-only server strings', (open) => phoneLayout(open, 320));
   await scenario('phone layout 390px: overflow, touch targets, text-only server strings', (open) => phoneLayout(open, 390));
   await scenario('iPhone 16 Screen key row with defaults', (open) => iphoneScreenKeys(open));

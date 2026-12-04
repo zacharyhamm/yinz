@@ -170,7 +170,7 @@ fn installing_twice_wires_each_event_once() {
             script, yinz_types::agent::CLAUDE_HOOK_TIMEOUT_SECONDS
         )]})];
         if event == "PermissionRequest" {
-            expected.push(yinz_types::agent::claude_question_hook(&format!(
+            expected.push(yinz_types::agent::claude_prompt_hook(&format!(
                 "{script} question"
             )));
         }
@@ -185,7 +185,7 @@ fn installing_twice_wires_each_event_once() {
     );
     assert_eq!(
         moved["hooks"]["PermissionRequest"][1],
-        yinz_types::agent::claude_question_hook("/opt/yinz/yinz-hook.sh question")
+        yinz_types::agent::claude_prompt_hook("/opt/yinz/yinz-hook.sh question")
     );
     assert_eq!(
         moved["hooks"]["Stop"][0]["hooks"][0]["command"],

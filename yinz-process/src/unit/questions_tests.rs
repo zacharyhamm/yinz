@@ -78,6 +78,7 @@ fn registration_limit_preserves_existing_questions_and_releases_slots() {
                 conversation: "session".into(),
                 token: token.clone(),
                 questions: parse("codex", &group(false)).unwrap(),
+                permission: None,
             },
             client,
         );
@@ -98,6 +99,7 @@ fn registration_limit_preserves_existing_questions_and_releases_slots() {
                 kind: "codex".into(),
                 conversation: "session".into(),
                 submission: None,
+                include_permissions: false,
             },
             writer,
         )

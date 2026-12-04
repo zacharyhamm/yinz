@@ -322,6 +322,53 @@ fn display_command_drops_only_the_planners_hook_wiring() {
     }
 }
 
+#[test]
+fn display_args_matches_complete_claude_hook_settings_across_versions() {
+    use super::{display_args, legacy_claude_hook_settings};
+    use serde_json::json;
+
+    let current = crate::claude_hook_settings(crate::CLAUDE_HOOK_REPORT_COMMAND);
+    let reporting_only = legacy_claude_hook_settings();
+    let mut question_only = reporting_only.clone();
+    question_only["hooks"]["PermissionRequest"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "matcher": "AskUserQuestion",
+            "hooks": current["hooks"]["PermissionRequest"][1]["hooks"],
+        }));
+
+    let args = |settings: &str| {
+        ["--model", "haiku", "--settings", settings, "--resume", "x"].map(str::to_owned)
+    };
+    for settings in [
+        current.to_string(),
+        reporting_only.to_string(),
+        question_only.to_string(),
+        serde_json::to_string_pretty(&question_only).unwrap(),
+    ] {
+        assert_eq!(
+            display_args(&args(&settings)),
+            ["--model", "haiku", "--resume", "x"]
+        );
+        assert_eq!(
+            display_command(&format!("claude --settings {settings} --resume x")),
+            "claude --resume x"
+        );
+    }
+
+    let malformed = format!("{current}garbage");
+    let mut custom = current;
+    custom["custom"] = json!(true);
+    for settings in [malformed, custom.to_string(), r#"{"hooks":"#.to_owned()] {
+        let args = args(&settings);
+        assert_eq!(display_args(&args), args);
+        let command = format!("claude --settings {settings} --resume x");
+        assert_eq!(display_command(&command), command);
+    }
+    assert_eq!(display_args(&["--settings".into()]), ["--settings"]);
+}
+
 fn shown(command: yinz_types::command::CommandToRun) -> String {
     yinz_types::input::command::RunCommand::from(yinz_types::input::command::RunCommandAction {
         command: command.path,

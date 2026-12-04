@@ -3096,6 +3096,226 @@ fn claude_question_discovery_and_retirement_follow_the_native_request() {
     host.join();
 }
 
+#[test]
+fn claude_permission_responder_binds_tool_and_plan_decisions_to_live_requests() {
+    use crate::claude_turn::tests::run_permission_hook;
+    use crate::questions::{request_prompt, PromptSubmission};
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sockets = dir.path();
+    let (mut host, host_id, _) = TestHost::start_in(sockets.to_owned());
+    let (_pid, _master) = host.spawn(sh("exec cat"));
+    let reference = host_id.as_str();
+    let mut owner = Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = owner.id();
+    let sys_pid = sysinfo::Pid::from_u32(pid);
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sys_pid]), true);
+    let started = crate::process_start::start_token(system.process(sys_pid).unwrap()).unwrap();
+    let mut waiting = json!({
+        "pid":pid, "kind":"interactive", "sessionId":"conversation", "status":"waiting",
+        "waitingFor":"permission prompt",
+        "statusUpdatedAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+    });
+    let send = |conversation: &str, submission| {
+        request_prompt(sockets, reference, "claude", conversation, submission).unwrap()
+    };
+    let reply = |token: &Value, decision| -> PromptSubmission {
+        serde_json::from_value(json!({"token":token,"decision":decision})).unwrap()
+    };
+
+    let mut prior_token = json!("stale");
+    for (index, (tool, action)) in [
+        ("Bash", "terminal"),
+        ("Bash", "next-picker"),
+        ("Bash", "drop-transcript"),
+        ("Bash", "allow"),
+        ("Bash", "deny"),
+        ("ExitPlanMode", "allow"),
+        ("ExitPlanMode", "deny"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let model_input = if tool == "Bash" {
+            json!({"command":"printf fixture > fixture.txt"})
+        } else {
+            json!({})
+        };
+        let input = if tool == "ExitPlanMode" {
+            json!({"plan":"# Fixture plan\n\nRun the checks.","planFilePath":"/fixture.md"})
+        } else {
+            model_input.clone()
+        };
+        let transcript_input = if tool == "ExitPlanMode" && action == "allow" {
+            &input
+        } else {
+            &model_input
+        };
+        waiting["statusUpdatedAt"] = json!(waiting["statusUpdatedAt"].as_u64().unwrap() + 1);
+
+        std::thread::scope(|scope| {
+            // Unlink the transcript before the scope joins the responder on a failed assertion.
+            let transcript = tempfile::Builder::new()
+                .suffix(".jsonl")
+                .tempfile_in(sockets)
+                .unwrap()
+                .into_temp_path();
+            let registry = transcript.with_extension("json");
+            std::fs::write(&transcript, format!("{}\n", json!({
+                "sessionId":"conversation","type":"assistant","message":{"content":[
+                    {"type":"tool_use","name":tool,"id":format!("tool-{index}"),"input":transcript_input}
+                ]}
+            }))).unwrap();
+            std::fs::write(&registry, waiting.to_string()).unwrap();
+            let input = input.clone();
+            let responder_registry = registry.clone();
+            let run = scope.spawn(move || {
+                run_permission_hook(
+                    sockets,
+                    reference,
+                    (pid, started),
+                    responder_registry,
+                    tool,
+                    input,
+                )
+            });
+            let mut prompt = Value::Null;
+            wait_until(
+                || {
+                    prompt = send("conversation", None);
+                    !prompt.is_null()
+                },
+                "Claude permission to register",
+            );
+            if tool == "Bash" {
+                assert_eq!(
+                    prompt["permission"],
+                    json!({"kind":"tool","name":tool,"input":model_input})
+                );
+            } else {
+                assert_eq!(
+                    prompt["permission"],
+                    json!({"kind":"plan","plan":"# Fixture plan\n\nRun the checks."})
+                );
+            }
+            assert!(send("conversation", Some(reply(&prior_token, "allow")))["error"].is_string());
+            assert!(
+                send("other-conversation", Some(reply(&prompt["token"], "allow")))["error"]
+                    .is_string()
+            );
+            if matches!(action, "terminal" | "next-picker" | "drop-transcript") {
+                if action == "drop-transcript" {
+                    drop(transcript);
+                } else {
+                    let mut replaced = waiting.clone();
+                    if action == "terminal" {
+                        replaced["status"] = json!("idle");
+                    } else {
+                        replaced["statusUpdatedAt"] =
+                            json!(waiting["statusUpdatedAt"].as_u64().unwrap() + 1);
+                    }
+                    std::fs::write(&registry, replaced.to_string()).unwrap();
+                }
+                wait_until(|| run.is_finished(), "Claude permission hook to retire");
+                assert!(run.join().unwrap().unwrap().is_empty());
+                wait_until(
+                    || send("conversation", None).is_null(),
+                    "retired Claude permission to clear",
+                );
+            } else {
+                assert_eq!(
+                    send("conversation", Some(reply(&prompt["token"], action))),
+                    true
+                );
+                let result: Value = serde_json::from_slice(&run.join().unwrap().unwrap()).unwrap();
+                let decision = &result["hookSpecificOutput"]["decision"];
+                assert_eq!(decision["behavior"], action);
+                if tool == "ExitPlanMode" && action == "allow" {
+                    assert_eq!(
+                        decision["updatedInput"]["plan"],
+                        prompt["permission"]["plan"]
+                    );
+                    assert_eq!(
+                        decision["updatedPermissions"],
+                        json!([
+                            {"type":"setMode","mode":"default","destination":"session"}
+                        ])
+                    );
+                } else {
+                    assert!(decision["updatedPermissions"].is_null());
+                    assert!(decision["updatedInput"].is_null());
+                }
+            }
+            assert!(
+                send("conversation", Some(reply(&prompt["token"], "allow")))["error"].is_string()
+            );
+            prior_token = prompt["token"].clone();
+        });
+    }
+    drop(owner.stdin.take());
+    owner.wait().unwrap();
+    host.send(&ServerToHostMsg::Terminate);
+    host.join();
+}
+
+#[tokio::test]
+async fn question_endpoint_legacy_queries_skip_permission_registrations() {
+    use crate::questions::{parse, request_prompt, Pending, PermissionPrompt};
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sockets = dir.path();
+    let (mut host, host_id, path) = TestHost::start_in(sockets.to_owned());
+    let (_pid, _master) = host.spawn(sh("exec cat"));
+    let path = path.unwrap();
+    let reference = host_id.as_str();
+
+    let permission = PermissionPrompt::Tool {
+        name: "Bash".into(),
+        input: json!({"command":"printf fixture"}),
+    };
+    let pending_permission =
+        Pending::open_permission(sockets, reference, "conversation", permission.clone()).unwrap();
+    let opted_in = || request_prompt(sockets, reference, "claude", "conversation", None).unwrap();
+    let expected_permission = json!({"token":pending_permission.token(),"permission":permission});
+    assert_eq!(opted_in(), expected_permission);
+
+    let legacy_query = || {
+        let mut stream = UnixStream::connect(&path).unwrap();
+        stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let query = json!({"Question":{"Query":{"kind":"claude","conversation":"conversation","submission":null}}});
+        write_msg(&mut stream, &query).unwrap();
+        read_msg::<Value, _>(&mut stream).unwrap().unwrap()
+    };
+    assert_eq!(legacy_query(), Value::Null);
+    let questions = parse(
+        "claude",
+        &crate::claude_turn::tests::question_input("Which color?")["questions"],
+    )
+    .unwrap();
+    let pending_question = Pending::open(
+        sockets,
+        reference,
+        "claude",
+        "conversation",
+        questions.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_query(),
+        json!({"token":pending_question.token(),"questions":questions})
+    );
+    assert_eq!(opted_in(), expected_permission);
+
+    host.send(&ServerToHostMsg::Terminate);
+    host.join();
+}
+
 #[tokio::test]
 async fn question_endpoint_rejects_stale_token_and_retires_after_submission() {
     use crate::questions::{parse, request, Answer, Pending, Submission};

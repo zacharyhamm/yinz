@@ -337,12 +337,11 @@ export class TimelineStore {
       this.confirmed = true;
       this.navigation = navigation;
       let live = page.live || null;
-      // Only a failed lookup can carry a question forward. A successful
-      // lookup with a null question confirms the provider closed it.
-      if (live?.question_unavailable && previousLive?.pending_question
+      // Carry a prompt forward only while its owner lookup is unavailable.
+      if (live?.question_unavailable && (previousLive?.pending_question || previousLive?.pending_permission)
           && !switched && !page.agent_gone && live.run === page.run
           && previousLive.run === live.run && sameTarget(previousLive.ref, live.ref)) {
-        live = { ...live, pending_question: previousLive.pending_question };
+        live = { ...live, pending_question: previousLive.pending_question, pending_permission: previousLive.pending_permission };
       }
       this.meta = {
         ...this.meta,

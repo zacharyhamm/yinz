@@ -336,6 +336,11 @@ plugin configuration or secrets.
   including Bubblewrap panes and panes in peer sessions. Claude must publish its interactive picker
   status, as it does in Claude Code 2.1.334. For Claude started outside the Yinz agent
   launcher, refresh the hook with `yinz hooks install --agent claude` and restart Claude.
+- When Claude asks for a tool permission, Timeline shows the tool and its arguments
+  with **Allow once** and **Deny**. When Claude asks to exit plan mode, Timeline shows
+  the proposed plan with **Approve plan in Manual mode** and **Keep planning**.
+  The terminal picker stays available. These controls use the same local pane
+  and hook setup described above.
 - At 720 CSS pixels and wider, the current group stays on the left while
   **Timeline**, **Term**, and **Details** open on the right. A group initially
   shows the first card with an Open link. The panes scroll independently.

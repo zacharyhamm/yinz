@@ -111,7 +111,7 @@ enum Operation {
     AnswerQuestion {
         agent: WebAgentRef,
         run: String,
-        submission: yinz_process::questions::Submission,
+        submission: yinz_process::questions::PromptSubmission,
     },
     SubmissionStatus {
         agent: WebAgentRef,
@@ -685,7 +685,7 @@ fn question(
     live: &WebLiveAgent,
     agent: &WebAgentRef,
     run: String,
-    submission: Option<yinz_process::questions::Submission>,
+    submission: Option<yinz_process::questions::PromptSubmission>,
     client: ClientId,
     senders: &ThreadSenders,
     data: &DataAccess,
@@ -704,22 +704,22 @@ fn question(
     let reference = guard
         .output
         .filter(|_| guard.outcome == AgentOutcome::Ok)
-        .ok_or_else(|| error("unavailable", "Question owner is unavailable."))?;
-    let result = yinz_process::questions::request(
+        .ok_or_else(|| error("unavailable", "Prompt owner is unavailable."))?;
+    let result = yinz_process::questions::request_prompt(
         &socket_dir(senders)?,
         &reference,
         &agent.kind,
         &agent.session_id,
-        submission.as_ref(),
+        submission,
     )
     .map_err(|_| {
         error(
             "unavailable",
-            "Question response unavailable. Refresh to check its status.",
+            "Prompt response unavailable. Refresh to check its status.",
         )
     })?;
     if result["invalid"] == true {
-        return Err(invalid("Choose a valid answer for each question."));
+        return Err(invalid("Choose a valid response for the open prompt."));
     }
     if let Some(message) = result["error"].as_str() {
         return Err(error("question_closed", message));
@@ -1626,6 +1626,23 @@ fn execute(
                     senders,
                     data,
                 ) {
+                    Ok(mut group) if group["permission"].is_object() => {
+                        let permission = &mut group["permission"];
+                        if permission["kind"] == "tool"
+                            && let Some(fields) = permission.as_object_mut()
+                            && let Some(input) = fields.remove("input")
+                        {
+                            // Tool arguments can exceed the Steel JSON bridge's nesting limit.
+                            let preview = serde_json::to_string_pretty(&input).map_err(|e| {
+                                error(
+                                    "failed",
+                                    format!("Cannot format tool permission input: {e}"),
+                                )
+                            })?;
+                            fields.insert("input_preview".into(), Value::String(preview));
+                        }
+                        page["live"]["pending_permission"] = group;
+                    },
                     Ok(group) => page["live"]["pending_question"] = group,
                     Err(error) if error.code == "target_changed" => {
                         page["live"]["pending_question"] = Value::Null

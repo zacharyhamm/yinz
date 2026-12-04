@@ -134,9 +134,9 @@ pub const CLAUDE_QUESTION_COMMAND: &str = r#"if [ -n "$YINZ_PANE_REF" ] && [ -z 
 
 pub const CLAUDE_QUESTION_TIMEOUT_SECONDS: u64 = 3600;
 
-/// A second, simultaneous responder scoped to Claude's question picker.
-pub fn claude_question_hook(command: &str) -> Value {
-    json!({"matcher":"AskUserQuestion","hooks":[hook_handler(command, CLAUDE_QUESTION_TIMEOUT_SECONDS)]})
+/// A second, simultaneous responder for Claude's interactive prompts.
+pub fn claude_prompt_hook(command: &str) -> Value {
+    json!({"hooks":[hook_handler(command, CLAUDE_QUESTION_TIMEOUT_SECONDS)]})
 }
 
 /// The pipe the raw event is broadcast on beside the record, and the `--args` keys naming the
@@ -234,7 +234,7 @@ pub fn hook_handler(command: &str, timeout: u64) -> Value {
 pub fn claude_hook_settings(command: &str) -> Value {
     let mut settings = hook_settings(CLAUDE_HOOK_EVENTS, command, CLAUDE_HOOK_TIMEOUT_SECONDS);
     if let Some(groups) = settings["hooks"]["PermissionRequest"].as_array_mut() {
-        groups.push(claude_question_hook(CLAUDE_QUESTION_COMMAND));
+        groups.push(claude_prompt_hook(CLAUDE_QUESTION_COMMAND));
     }
     settings
 }

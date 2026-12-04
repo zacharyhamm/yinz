@@ -58,9 +58,14 @@ function useScrollLayout(ref, capture, restore, content, layoutKey, beforeResize
   return measure;
 }
 
-function questionIdentity(live) {
-  return live?.ref && live.pending_question ? JSON.stringify([live.ref.id, live.ref.kind, live.ref.session_id,
-    live.run, live.pending_question.token]) : null;
+function pendingPrompt(live) {
+  return live?.pending_permission || live?.pending_question;
+}
+
+function promptIdentity(live) {
+  const prompt = pendingPrompt(live);
+  return live?.ref && prompt ? JSON.stringify([live.ref.id, live.ref.kind, live.ref.session_id,
+    live.run, prompt.token]) : null;
 }
 
 function QuestionForm({ group, draft, changeDraft, submit, stale }) {
@@ -100,6 +105,28 @@ function QuestionForm({ group, draft, changeDraft, submit, stale }) {
   </form>`;
 }
 
+function escapeBidiControls(text) {
+  return (text ?? '').replace(/\p{Bidi_Control}/gu, ch => '\\u' + ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0'));
+}
+
+function PermissionCard({ permission, draft, submit, stale }) {
+  const plan = permission.kind === 'plan';
+  const busy = draft.phase === 'sending';
+  stale ||= draft.phase === 'checking';
+  if (draft.phase === 'submitted') return html`<p role="status">Decision submitted.</p>`;
+  return html`<section class="permission-card timeline-item" aria-labelledby="permission-heading">
+    <h3 id="permission-heading">${plan ? 'Review Claude’s plan' : `Allow Claude to use ${escapeBidiControls(permission.name)}?`}</h3>
+    <pre>${escapeBidiControls(plan ? permission.plan : permission.input_preview)}</pre>
+    ${stale || busy ? html`<p role="status">${busy ? 'Submitting…' : 'Checking whether this request is still open…'}</p>` : null}
+    <div class="permission-actions">
+      <button type="button" class="button" disabled=${busy || stale}
+        onClick=${() => submit(draft, 'deny')}>${plan ? 'Keep planning' : 'Deny'}</button>
+      <button type="button" class="button button-primary" disabled=${busy || stale}
+        onClick=${() => submit(draft, 'allow')}>${plan ? 'Approve plan in Manual mode' : 'Allow once'}</button>
+    </div>
+  </section>`;
+}
+
 function TimelineItem({ item, onTools, onEvent }) {
   if (item.kind === 'tools') {
     const n = Number.isInteger(item.tool_calls) ? item.tool_calls : 0;
@@ -125,6 +152,7 @@ function TimelineItem({ item, onTools, onEvent }) {
  */
 function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, loaded, waitingForAgent, layoutKey, beforeResize }) {
   const group = live?.pending_question;
+  const permission = live?.pending_permission;
   const ref = useRef(null);
   const [fresh, setFresh] = useState(false);
   const lastKey = useRef(memory.lastKey);
@@ -157,7 +185,7 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
     lastKey.current = last;
     memory.lastKey = last;
   }, [items]);
-  const measure = useScrollLayout(ref, capture, restore, items, `${layoutKey}|${waitingForAgent}|${group?.token || ''}`, beforeResize);
+  const measure = useScrollLayout(ref, capture, restore, items, `${layoutKey}|${waitingForAgent}|${pendingPrompt(live)?.token || ''}`, beforeResize);
   // Replace the matching tail preview while the provider request owns the form.
   const preview = group?.questions.map(q => [q.header !== q.question && q.header, q.question,
     ...q.options.map(option => '- ' + option.label)].filter(Boolean).join('\n')).join('\n\n');
@@ -175,10 +203,12 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
     <div class="timeline-scroll" ref=${ref} onScroll=${measure} id="timeline" aria-live="off">
       ${earlier ? html`<div class="timeline-earlier"><button type="button" class="button" id="timeline-earlier" disabled=${loadingEarlier}
         onClick=${onEarlier}>${loadingEarlier ? 'Loading…' : 'Load earlier'}</button></div>` : null}
-      ${loaded && !items.length && !group ? html`<p class="empty">No messages in this run yet.</p>` : null}
+      ${loaded && !items.length && !group && !permission ? html`<p class="empty">No messages in this run yet.</p>` : null}
       ${!loaded ? html`<p class="empty">Loading timeline…</p>` : null}
       ${items.map((item) => form && item === tail && item.kind === 'question' && item.markdown === preview ? null : html`<${TimelineItem} key=${item.key} item=${item} onTools=${onTools} onEvent=${onEvent} />`)}
       ${form}
+      ${permission && draft ? html`<${PermissionCard} key=${draft.key} permission=${permission.permission}
+        draft=${draft} submit=${submit} stale=${stale || live.question_unavailable} />` : null}
       <div class="timeline-response" role="status" aria-live="polite">${waitingForAgent ? html`
         <span class="timeline-spinner" aria-hidden="true"></span>Waiting for agent…
       ` : null}</div>
@@ -380,7 +410,7 @@ export function DetailView({ env, route, implicit, groupKey, reportRetarget, sto
               bump();
               continue; // Read the recreated archive from its initial page now.
             }
-            if (confirmation && !row?.question_unavailable && questionIdentity(row) === confirmation.key) {
+            if (confirmation && !row?.question_unavailable && promptIdentity(row) === confirmation.key) {
               setQuestionDraft(current => current === confirmation ? { ...current, phase: 'editing' } : current);
             }
             if (applied.retargeted) onRetarget(previous);
@@ -416,12 +446,12 @@ export function DetailView({ env, route, implicit, groupKey, reportRetarget, sto
   const candidate = controlTarget(live);
   const currentRef = candidate?.id === route.id ? candidate : null;
   const actions = route.bind && !!currentRef && !meta.agent_gone && !peerRejected;
-  const group = actions && live.run === store?.run ? live.pending_question : null;
-  const questionKey = group ? questionIdentity(live) : null;
+  const group = actions && live.run === store?.run ? pendingPrompt(live) : null;
+  const questionKey = group ? promptIdentity(live) : null;
   useLayoutEffect(() => {
     setQuestionDraft(questionKey ? {
       key: questionKey, token: group.token, phase: 'editing',
-      answers: group.questions.map(q => ({ id: q.id, choices: [], text: null })),
+      answers: group.questions?.map(q => ({ id: q.id, choices: [], text: null })),
     } : null);
   }, [questionKey, visit]);
   useLayoutEffect(() => {
@@ -623,18 +653,19 @@ export function DetailView({ env, route, implicit, groupKey, reportRetarget, sto
     };
   }
 
-  async function submitQuestion(draft) {
-    if (draft.key !== questionKey || draft.phase !== 'editing') return;
+  async function submitQuestion(draft, decision) {
+    if (draft.key !== questionKey || draft.phase !== 'editing' || live.question_unavailable) return;
     const sending = { ...draft, phase: 'sending' };
     setQuestionDraft(sending);
     const { token, answers } = draft;
-    const result = await env.api.post('/api/agent/question/answer', { agent: currentRef, run: live.run, submission: { token, answers } });
+    const submission = decision ? { token, decision } : { token, answers };
+    const result = await env.api.post('/api/agent/question/answer', { agent: currentRef, run: live.run, submission });
     if (visit.signal.aborted) return;
     const submitted = result.ok && result.data?.submitted;
     const next = submitted ? { ...draft, phase: 'submitted', answers: [] }
       : { ...draft, phase: result.code === 'invalid' ? 'editing' : 'checking' };
     setQuestionDraft(current => current === sending ? next : current);
-    if (!submitted) env.toast(result.ok ? 'This question has closed.' : describeError(result));
+    if (!submitted) env.toast(result.ok ? 'This prompt has closed.' : describeError(result));
     if (next.phase !== 'checking') refreshTail({ afterInflight: true });
   }
 

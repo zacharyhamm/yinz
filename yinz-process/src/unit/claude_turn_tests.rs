@@ -76,6 +76,39 @@ pub(crate) fn run_question_hook(
     Ok(output)
 }
 
+pub(crate) fn run_permission_hook(
+    sockets: &Path,
+    reference: &str,
+    identity: (u32, u64),
+    registry: PathBuf,
+    tool: &str,
+    input: Value,
+) -> Result<Vec<u8>> {
+    let raw = json!({
+        "session_id":"conversation", "hook_event_name":"PermissionRequest", "tool_name":tool,
+        "transcript_path":registry.with_extension("jsonl"), "tool_input":input
+    });
+    let mut output = Vec::new();
+    answer_question_from(
+        sockets,
+        reference,
+        raw,
+        || {
+            Some((
+                identity,
+                ClaudeStatusObservation {
+                    path: registry,
+                    after_ms: 0,
+                },
+            ))
+        },
+        &mut output,
+        QUESTION_DISCOVERY_TIMEOUT,
+        |_| {},
+    )?;
+    Ok(output)
+}
+
 #[test]
 fn claude_question_transcript_retires_on_completion_or_supersession() {
     let dir = tempfile::tempdir().unwrap();
@@ -96,7 +129,7 @@ fn claude_question_transcript_retires_on_completion_or_supersession() {
             transcript_path: Some(path.to_str().unwrap().into()),
             ..hook()
         };
-        let mut request = question::Request::open(&hook, &Value::Null).unwrap();
+        let mut request = question::Request::open(&hook, "AskUserQuestion", &Value::Null).unwrap();
         assert_eq!(request.current(), Some(false));
         writeln!(file, "{}", call("first")).unwrap();
         writeln!(file, "{}", result("unrelated")).unwrap();
@@ -126,7 +159,11 @@ fn claude_question_without_hook_id_requires_a_unique_outstanding_input() {
     };
     let mut file = std::fs::File::create(&path).unwrap();
     writeln!(file, "{}", call("other", &question_input("Which shape?"))).unwrap();
-    let current = || question::Request::open(&hook, &input).unwrap().current();
+    let current = || {
+        question::Request::open(&hook, "AskUserQuestion", &input)
+            .unwrap()
+            .current()
+    };
     assert_eq!(current(), Some(false));
     writeln!(file, "{}", call("first", &input)).unwrap();
     writeln!(file, "{}", call("second", &input)).unwrap();
@@ -136,12 +173,64 @@ fn claude_question_without_hook_id_requires_a_unique_outstanding_input() {
         "message":{"content":[{"type":"tool_result","tool_use_id":id}]}})
     };
     writeln!(file, "{}", result("first")).unwrap();
-    let mut bound = question::Request::open(&hook, &input).unwrap();
+    let mut bound = question::Request::open(&hook, "AskUserQuestion", &input).unwrap();
     assert_eq!(bound.current(), Some(true));
     writeln!(file, "{}", result("second")).unwrap();
     writeln!(file, "{}", call("third", &input)).unwrap();
     assert_eq!(bound.current(), None);
     assert_eq!(current(), Some(true));
+    writeln!(file, "{}", call("fourth", &question_input("Which size?"))).unwrap();
+    assert_eq!(current(), Some(false));
+}
+
+#[test]
+fn claude_permission_transcript_tracks_only_matching_unresolved_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("root.jsonl");
+    let input = json!({"command":"printf first"});
+    let different = json!({"command":"printf second"});
+    let hook = HookEvent {
+        transcript_path: Some(path.to_str().unwrap().into()),
+        ..hook()
+    };
+    let row =
+        |role, block| json!({"sessionId":"conversation","type":role,"message":{"content":[block]}});
+    let call = |id, input: &Value| {
+        row(
+            "assistant",
+            json!({"type":"tool_use","name":"Bash","id":id,"input":input}),
+        )
+    };
+    let result = |id| row("user", json!({"type":"tool_result","tool_use_id":id}));
+    let request = || question::Request::open(&hook, "Bash", &input).unwrap();
+
+    for second_already_present in [true, false] {
+        let mut file = std::fs::File::create(&path).unwrap();
+        writeln!(file, "{}", call("first", &input)).unwrap();
+        if second_already_present {
+            writeln!(file, "{}", call("second", &different)).unwrap();
+        }
+        let mut bound = request();
+        assert_eq!(bound.current(), Some(true));
+        if !second_already_present {
+            writeln!(file, "{}", call("second", &different)).unwrap();
+            assert_eq!(bound.current(), Some(true));
+        }
+        writeln!(file, "{}", result("second")).unwrap();
+        assert_eq!(bound.current(), Some(true));
+        writeln!(file, "{}", result("first")).unwrap();
+        assert_eq!(bound.current(), None);
+    }
+
+    let mut file = std::fs::File::create(&path).unwrap();
+    writeln!(file, "{}", call("first", &input)).unwrap();
+    writeln!(file, "{}", call("second", &input)).unwrap();
+    assert_eq!(request().current(), None);
+    writeln!(file, "{}", result("second")).unwrap();
+    let mut bound = request();
+    assert_eq!(bound.current(), Some(true));
+    writeln!(file, "{}", call("third", &input)).unwrap();
+    assert_eq!(bound.current(), None);
 }
 
 #[test]

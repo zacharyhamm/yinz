@@ -592,20 +592,30 @@ fn legacy_claude_hook_settings() -> serde_json::Value {
     )
 }
 
+fn claude_question_only_settings() -> serde_json::Value {
+    let mut settings = super::claude_hook_settings(super::CLAUDE_HOOK_REPORT_COMMAND);
+    settings["hooks"]["PermissionRequest"][1]["matcher"] = "AskUserQuestion".into();
+    settings
+}
+
+fn is_claude_hook_settings(settings: serde_json::Value) -> bool {
+    settings == super::claude_hook_settings(super::CLAUDE_HOOK_REPORT_COMMAND)
+        || settings == legacy_claude_hook_settings()
+        || settings == claude_question_only_settings()
+}
+
 /// The planned arguments without the `--settings <hook json>` pair this planner adds for
 /// claude, and the `--extension <path>` pair it adds for pi: a few kilobytes of hook
 /// wiring and a data-dir path that say nothing about the launch. Only the planner's own
 /// pairs are dropped; any other `--settings` or `--extension` is kept.
 pub fn display_args(args: &[String]) -> Vec<String> {
-    let hooks = claude_hook_settings_argument();
-    let legacy = legacy_claude_hook_settings().to_string();
     let mut shown = Vec::with_capacity(args.len());
     let mut index = 0;
     while index < args.len() {
         if args[index] == "--settings"
             && args
                 .get(index + 1)
-                .is_some_and(|arg| arg == &hooks || arg == &legacy)
+                .is_some_and(|arg| serde_json::from_str(arg).is_ok_and(is_claude_hook_settings))
             || args[index] == "--extension"
                 && args
                     .get(index + 1)
@@ -635,12 +645,15 @@ pub fn display_command(command: &str) -> String {
         let json = flag + FLAG.len();
         let mut values =
             serde_json::Deserializer::from_str(&command[json..]).into_iter::<serde_json::Value>();
-        if let Some(Ok(value)) = values.next()
-            && (value == super::claude_hook_settings(super::CLAUDE_HOOK_REPORT_COMMAND)
-                || value == legacy_claude_hook_settings())
+        if values
+            .next()
+            .is_some_and(|value| value.is_ok_and(is_claude_hook_settings))
         {
             let end = json + values.byte_offset();
-            command.replace_range(flag..end, "");
+            let rest = &command[end..];
+            if rest.is_empty() || rest.starts_with(' ') {
+                command.replace_range(flag..end, "");
+            }
         }
     }
     let mut words: Vec<&str> = command.split(' ').collect();

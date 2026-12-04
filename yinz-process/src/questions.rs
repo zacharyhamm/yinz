@@ -50,6 +50,49 @@ pub struct Submission {
     pub answers: Vec<Answer>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    Allow,
+    Deny,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionSubmission {
+    token: String,
+    decision: PermissionDecision,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum PromptSubmission {
+    Question(Submission),
+    Permission(PermissionSubmission),
+}
+
+impl PromptSubmission {
+    fn token(&self) -> &str {
+        match self {
+            Self::Question(submission) => &submission.token,
+            Self::Permission(submission) => &submission.token,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PermissionPrompt {
+    Tool { name: String, input: Value },
+    Plan { plan: String },
+}
+
+impl PermissionPrompt {
+    pub(crate) fn fits(&self) -> bool {
+        serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() < LIMIT - 256)
+    }
+}
+
 pub fn parse(kind: &str, raw: &Value) -> Option<Vec<Question>> {
     let mut ids = HashSet::new();
     let questions = raw
@@ -132,11 +175,15 @@ pub enum QuestionRequest {
         conversation: String,
         token: String,
         questions: Vec<Question>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission: Option<PermissionPrompt>,
     },
     Query {
         kind: String,
         conversation: String,
-        submission: Option<Submission>,
+        submission: Option<PromptSubmission>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_permissions: bool,
     },
 }
 
@@ -145,6 +192,7 @@ struct Registration {
     conversation: String,
     token: String,
     questions: Vec<Question>,
+    permission: Option<PermissionPrompt>,
     provider: UnixStream,
 }
 
@@ -179,17 +227,23 @@ impl QuestionRegistry {
                 conversation,
                 token,
                 questions,
+                permission,
             } => {
                 ensure!(self.len() < MAX_REGISTRATIONS, "question registry is full");
                 ensure!(
                     matches!(kind.as_str(), "claude" | "codex")
                         && !conversation.is_empty()
                         && uuid::Uuid::parse_str(&token).is_ok()
-                        && !questions.is_empty()
-                        && serde_json::to_vec(&questions)
-                            .context("measure question group")?
-                            .len()
-                            < LIMIT,
+                        && match &permission {
+                            Some(prompt) =>
+                                kind == "claude" && questions.is_empty() && prompt.fits(),
+                            None =>
+                                !questions.is_empty()
+                                    && serde_json::to_vec(&questions)
+                                        .context("measure question group")?
+                                        .len()
+                                        < LIMIT,
+                        },
                     "invalid question registration"
                 );
                 self.registrations.push(Registration {
@@ -197,6 +251,7 @@ impl QuestionRegistry {
                     conversation,
                     token,
                     questions,
+                    permission,
                     provider: client,
                 });
                 Ok(())
@@ -205,15 +260,17 @@ impl QuestionRegistry {
                 kind,
                 conversation,
                 submission,
+                include_permissions,
             } => {
                 let index = self.registrations.iter().position(|r| {
                     r.kind == kind
                         && r.conversation == conversation
-                        && submission.as_ref().is_none_or(|s| s.token == r.token)
+                        && (include_permissions || r.permission.is_none())
+                        && submission.as_ref().is_none_or(|s| s.token() == r.token)
                 });
                 let Some(index) = index else {
                     let absent = if submission.is_some() {
-                        json!({"error":"This question has closed."})
+                        json!({"error":"This prompt has closed."})
                     } else {
                         Value::Null
                     };
@@ -221,11 +278,15 @@ impl QuestionRegistry {
                 };
                 let registration = &self.registrations[index];
                 let Some(submission) = submission else {
-                    return write_msg(
-                        &mut client,
-                        &json!({"token":registration.token, "questions":registration.questions}),
-                    )
-                    .context("send question");
+                    let prompt = match &registration.permission {
+                        Some(permission) => {
+                            json!({"token":registration.token,"permission":permission})
+                        },
+                        None => {
+                            json!({"token":registration.token,"questions":registration.questions})
+                        },
+                    };
+                    return write_msg(&mut client, &prompt).context("send prompt");
                 };
                 if serde_json::to_vec(&submission)
                     .context("measure question submission")?
@@ -235,9 +296,16 @@ impl QuestionRegistry {
                     return write_msg(&mut client, &json!({"invalid":true}))
                         .context("reject oversized answer");
                 }
-                let Some(answer) =
-                    encode_answers(&kind, &registration.questions, &submission.answers)
-                else {
+                let answer = match (submission, &registration.permission) {
+                    (PromptSubmission::Question(submission), None) => {
+                        encode_answers(&kind, &registration.questions, &submission.answers)
+                    },
+                    (PromptSubmission::Permission(submission), Some(_)) => {
+                        Some(json!(submission.decision))
+                    },
+                    _ => None,
+                };
+                let Some(answer) = answer else {
                     return write_msg(&mut client, &json!({"invalid":true}))
                         .context("reject invalid answer");
                 };
@@ -308,6 +376,33 @@ impl Pending {
         conversation: &str,
         questions: Vec<Question>,
     ) -> Result<Self> {
+        Self::register(sockets, reference, kind, conversation, questions, None)
+    }
+
+    pub(crate) fn open_permission(
+        sockets: &Path,
+        reference: &str,
+        conversation: &str,
+        permission: PermissionPrompt,
+    ) -> Result<Self> {
+        Self::register(
+            sockets,
+            reference,
+            "claude",
+            conversation,
+            Vec::new(),
+            Some(permission),
+        )
+    }
+
+    fn register(
+        sockets: &Path,
+        reference: &str,
+        kind: &str,
+        conversation: &str,
+        questions: Vec<Question>,
+        permission: Option<PermissionPrompt>,
+    ) -> Result<Self> {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let mut stream = connect(sockets, reference)?;
         let registration = QuestionRequest::Register {
@@ -315,6 +410,7 @@ impl Pending {
             conversation: conversation.into(),
             token: token.clone(),
             questions,
+            permission,
         };
         write_msg(&mut stream, &ServerToHostMsg::Question(registration))
             .context("register provider question")?;
@@ -347,11 +443,40 @@ pub fn request(
     conversation: &str,
     submission: Option<&Submission>,
 ) -> Result<Value> {
+    query(
+        sockets,
+        reference,
+        kind,
+        conversation,
+        submission.cloned().map(PromptSubmission::Question),
+        false,
+    )
+}
+
+pub fn request_prompt(
+    sockets: &Path,
+    reference: &str,
+    kind: &str,
+    conversation: &str,
+    submission: Option<PromptSubmission>,
+) -> Result<Value> {
+    query(sockets, reference, kind, conversation, submission, true)
+}
+
+fn query(
+    sockets: &Path,
+    reference: &str,
+    kind: &str,
+    conversation: &str,
+    submission: Option<PromptSubmission>,
+    include_permissions: bool,
+) -> Result<Value> {
     let mut stream = connect(sockets, reference)?;
     let query = QuestionRequest::Query {
         kind: kind.into(),
         conversation: conversation.into(),
-        submission: submission.cloned(),
+        submission,
+        include_permissions,
     };
     write_msg(&mut stream, &ServerToHostMsg::Question(query)).context("query provider question")?;
     read_msg(&mut stream)

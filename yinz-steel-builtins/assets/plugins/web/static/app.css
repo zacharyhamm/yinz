@@ -569,3 +569,6 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .question-choice { display: flex; align-items: baseline; gap: .65rem; padding: .55rem 0; cursor: pointer; }
 .question-custom { display: grid; gap: .25rem; }
 .question-form { overflow-wrap: anywhere; }
+.permission-card h3 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
+.permission-card pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.permission-actions { display: flex; flex-wrap: wrap; gap: 8px; }

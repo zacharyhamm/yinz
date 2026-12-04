@@ -821,10 +821,25 @@ fn web_agents_controls_keep_complete_guard_and_uncertain_submission_and_sanitize
     }
 }
 #[test]
-fn web_agents_history_distinguishes_closed_questions_from_unavailable_lookups() {
+fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_unavailable_lookups()
+{
     use nix::poll::{poll, PollFd, PollFlags};
     use std::os::{fd::AsFd, unix::net::UnixListener};
-    use yinz_process::{pty_host::protocol, questions::QuestionRequest};
+    use yinz_process::{pty_host::protocol, questions::Submission};
+
+    #[derive(serde::Deserialize)]
+    enum LegacyMessage {
+        Question(LegacyQuestionRequest),
+    }
+
+    #[derive(serde::Deserialize)]
+    enum LegacyQuestionRequest {
+        Query {
+            kind: String,
+            conversation: String,
+            submission: Option<Submission>,
+        },
+    }
 
     let (_dir, data) = history_navigation_data();
     let context = crate::test_env::test_context();
@@ -832,14 +847,43 @@ fn web_agents_history_distinguishes_closed_questions_from_unavailable_lookups() 
     std::fs::create_dir_all(protocol::socket_dir(sockets)).unwrap();
     let owner = "0123456789ab";
     let listener = UnixListener::bind(protocol::socket_path(sockets, &owner.into())).unwrap();
+    let mut steel = yinz_steel::Runtime::new(|_| panic!("unexpected host command")).unwrap();
+    let input = json!({
+        "command": "printf fixture > fixture.txt",
+        "nested": (0..80).fold(json!("leaf"), |value, _| Value::Array(vec![value])),
+    });
     // Only the supervisor's successful null reply confirms closure.
     for (reference, supervisor_reply) in [
         (None, None),
         (Some("aaaaaaaaaaaa"), None),
         (Some(owner), Some(Value::Null)),
-        (Some(owner), Some(json!({"token":"first","questions":[]}))),
+        (
+            Some(owner),
+            Some(json!({"token":"first","questions":[{
+                "id":"color","header":"Color","question":"Which color?",
+                "options":[{"label":"Blue","description":""}],
+                "multiple":false,"custom":false,"secret":false
+            }]})),
+        ),
+        (
+            Some(owner),
+            Some(json!({"token":"second","permission":{
+                "kind":"tool","name":"Bash","input":input
+            }})),
+        ),
+        (
+            Some(owner),
+            Some(json!({"token":"third","permission":{
+                "kind":"plan","plan":"# Fixture plan"
+            }})),
+        ),
     ] {
-        let agent = live("local", AgentState::Waiting, true);
+        let permission = supervisor_reply
+            .as_ref()
+            .is_some_and(|group| group["permission"].is_object());
+        let kind = if permission { "claude" } else { "codex" };
+        let mut agent = live("local", AgentState::Waiting, true);
+        agent.pane.agent.as_mut().unwrap().kind = kind.into();
         let request = json!({"op":"history","agent":agent.id,"run":"run"});
         let (tx, rx) = channels::unbounded();
         let senders = ThreadSenders {
@@ -868,7 +912,7 @@ fn web_agents_history_distinguishes_closed_questions_from_unavailable_lookups() 
                                 expected_kind.as_str(),
                                 expected_session_id.as_str()
                             ),
-                            ("run", "codex", "conversation")
+                            ("run", kind, "conversation")
                         );
                         let mut response = AgentResponse::new(AgentOutcome::Ok);
                         response.output = reference.map(str::to_owned);
@@ -883,25 +927,98 @@ fn web_agents_history_distinguishes_closed_questions_from_unavailable_lookups() 
                     let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
                     assert_eq!(poll(&mut fds, 5000u16).unwrap(), 1);
                     let (mut stream, _) = listener.accept().unwrap();
-                    assert!(matches!(protocol::read_msg(&mut stream).unwrap(), Some(protocol::ServerToHostMsg::Question(
-                        QuestionRequest::Query { kind, conversation, submission: None }
-                    )) if kind == "codex" && conversation == "conversation"));
+                    let query = protocol::read_msg::<Value, _>(&mut stream)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(query["Question"]["Query"]["include_permissions"], true);
+                    let LegacyMessage::Question(LegacyQuestionRequest::Query {
+                        kind: provider,
+                        conversation,
+                        submission,
+                    }) = serde_json::from_value(query).unwrap();
+                    assert_eq!(provider, kind);
+                    assert_eq!(conversation, "conversation");
+                    assert!(submission.is_none());
                     protocol::write_msg(&mut stream, value).unwrap();
                 });
             }
             let response = handle(&request.to_string(), ClientId::new(1), &senders, &data);
-            let page = &response["ok"];
+            let envelope = json!({"id":"history","reply":response}).to_string();
+            let decoded = steel
+                .invoke("yinz-json-parse", vec![json!(envelope)])
+                .unwrap();
+            assert_eq!(decoded["reply"], response);
+            let page = &decoded["reply"]["ok"];
             assert!(!page["events"].as_array().unwrap().is_empty());
-            assert_eq!(
-                page["live"].get("pending_question"),
-                supervisor_reply.as_ref()
-            );
+            let pending = page["live"].get(if permission {
+                "pending_permission"
+            } else {
+                "pending_question"
+            });
+            if let Some(group) = supervisor_reply
+                .as_ref()
+                .filter(|group| group["permission"]["kind"] == "tool")
+            {
+                let pending = pending.unwrap();
+                assert_eq!(pending["token"], group["token"]);
+                let preview = &pending["permission"];
+                assert_eq!(preview["kind"], "tool");
+                assert_eq!(preview["name"], "Bash");
+                assert!(preview.get("input").is_none());
+                let preview = preview["input_preview"].as_str().unwrap();
+                assert!(preview.starts_with("{\n  \"command\": "));
+                assert_eq!(serde_json::from_str::<Value>(preview).unwrap(), input);
+            } else {
+                assert_eq!(pending, supervisor_reply.as_ref());
+            }
             assert_eq!(
                 page["live"]["question_unavailable"] == true,
                 supervisor_reply.is_none()
             );
         });
     }
+}
+
+#[test]
+fn web_agents_permission_reply_requires_the_current_run() {
+    let (_dir, data) = history_navigation_data();
+    let mut agent = live("local", AgentState::Waiting, true);
+    agent.pane.agent.as_mut().unwrap().kind = "claude".into();
+    let request = json!({
+        "op":"answer_question","agent":{"id":agent.id,"kind":"claude","session_id":"conversation"},
+        "run":"old-run","submission":{"token":"old-token","decision":"allow"}
+    });
+    let (tx, rx) = channels::unbounded();
+    let senders = ThreadSenders {
+        to_screen: Some(SenderWithContext::new(tx)),
+        ..Default::default()
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let ScreenInstruction::WebLiveAgents { reply } =
+                rx.recv_timeout(Duration::from_secs(5)).unwrap().0
+            else {
+                panic!("expected live agents lookup");
+            };
+            reply.send(vec![agent]).unwrap();
+            let ScreenInstruction::AgentControlReply(
+                AgentRequest::WebGuarded {
+                    action: WebAgentAction::QuestionOwner { run },
+                    ..
+                },
+                reply,
+            ) = rx.recv_timeout(Duration::from_secs(5)).unwrap().0
+            else {
+                panic!("expected guarded prompt lookup");
+            };
+            assert_eq!(run, "old-run");
+            reply
+                .send(AgentResponse::new(AgentOutcome::TargetChanged))
+                .unwrap();
+        });
+        let response = handle(&request.to_string(), ClientId::new(1), &senders, &data);
+        assert_eq!(response["error"]["code"], "target_changed", "{response}");
+    });
 }
 
 #[test]

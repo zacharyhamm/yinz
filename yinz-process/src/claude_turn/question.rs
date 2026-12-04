@@ -7,10 +7,11 @@ use std::os::unix::fs::OpenOptionsExt;
 pub(super) struct Request<'a> {
     path: &'a Path,
     session: &'a str,
+    tool: &'a str,
     id: Option<String>,
     input: &'a Value,
     candidates: HashSet<String>,
-    latest_match: Option<String>,
+    question_picker: Option<String>,
     reader: BufReader<std::fs::File>,
     offset: u64,
     line: Vec<u8>,
@@ -18,7 +19,7 @@ pub(super) struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    pub fn open(hook: &'a HookEvent, input: &'a Value) -> Option<Self> {
+    pub fn open(hook: &'a HookEvent, tool: &'a str, input: &'a Value) -> Option<Self> {
         let path = Path::new(hook.transcript_path.as_deref()?);
         let id = hook
             .tool_use_id
@@ -50,10 +51,11 @@ impl<'a> Request<'a> {
         Some(Self {
             path,
             session: &hook.session_id,
+            tool,
             id,
             input,
             candidates: HashSet::new(),
-            latest_match: None,
+            question_picker: None,
             reader,
             offset,
             line: vec![],
@@ -97,10 +99,14 @@ impl<'a> Request<'a> {
             if self.candidates.len() > 1 {
                 return None;
             }
-            if let Some(call) = &self.latest_match
-                && self.candidates.remove(call)
+            if let Some(call) = self.candidates.iter().next()
+                && self
+                    .question_picker
+                    .as_ref()
+                    .is_none_or(|picker| picker == call)
             {
-                self.id = self.latest_match.take();
+                self.id = Some(call.clone());
+                self.candidates.clear();
                 self.active = true;
             }
         }
@@ -111,18 +117,23 @@ impl<'a> Request<'a> {
         for block in row["message"]["content"].as_array().into_iter().flatten() {
             if row["type"] == "assistant"
                 && block["type"] == "tool_use"
-                && block["name"] == "AskUserQuestion"
+                && block["name"] == self.tool
             {
                 let call = block["id"].as_str().filter(|id| !id.is_empty())?;
                 if let Some(id) = &self.id {
                     if call == id {
                         self.active = true;
-                    } else if self.active {
+                    } else if self.active
+                        && (self.tool == "AskUserQuestion" || self.matches_input(&block["input"]))
+                    {
                         return None;
                     }
                 } else {
-                    self.latest_match = (&block["input"] == self.input).then(|| call.to_owned());
-                    if self.latest_match.is_some() {
+                    // AskUserQuestion pickers supersede each other during discovery too.
+                    if self.tool == "AskUserQuestion" {
+                        self.question_picker = Some(call.to_owned());
+                    }
+                    if self.matches_input(&block["input"]) {
                         self.candidates.insert(call.to_owned());
                     }
                 }
@@ -138,5 +149,24 @@ impl<'a> Request<'a> {
             }
         }
         Some(())
+    }
+
+    fn matches_input(&self, transcript: &Value) -> bool {
+        if transcript == self.input {
+            return true;
+        }
+        if self.tool != "ExitPlanMode"
+            || transcript.get("plan").is_some()
+            || transcript.get("planFilePath").is_some()
+        {
+            return false;
+        }
+        // Some Claude versions journal the model's input before injecting the plan.
+        let mut input = self.input.clone();
+        if let Some(input) = input.as_object_mut() {
+            input.remove("plan");
+            input.remove("planFilePath");
+        }
+        transcript == &input
     }
 }

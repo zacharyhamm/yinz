@@ -9,6 +9,14 @@ fn reinstall_replaces_legacy_reports_and_keeps_other_handlers() {
                 {"command": "user-handler", "type": "command"}
             ]}]);
         }
+        if events == CLAUDE_EVENTS {
+            let mut old = yinz_types::agent::claude_prompt_hook("/old/yinz-hook.sh question");
+            old["matcher"] = json!("AskUserQuestion");
+            settings["hooks"]["PermissionRequest"]
+                .as_array_mut()
+                .unwrap()
+                .push(old);
+        }
         let installed = install_events_into(settings, "yinz-hook.sh", events, 10).unwrap();
         let repeated = install_events_into(installed.clone(), "yinz-hook.sh", events, 10).unwrap();
         assert_eq!(installed, repeated);
@@ -22,8 +30,9 @@ fn reinstall_replaces_legacy_reports_and_keeps_other_handlers() {
             if pick {
                 assert_eq!(
                     installed["hooks"][*event][2],
-                    yinz_types::agent::claude_question_hook("yinz-hook.sh question")
+                    yinz_types::agent::claude_prompt_hook("yinz-hook.sh question")
                 );
+                assert!(installed["hooks"][*event][2].get("matcher").is_none());
             }
         }
     }
