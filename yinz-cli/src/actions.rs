@@ -6,6 +6,7 @@ mod layouts;
 mod panes;
 
 use crate::args::CliAction;
+pub use agents::actions_from_hook_report;
 use std::path::PathBuf;
 use std::str::FromStr;
 use uuid::Uuid;

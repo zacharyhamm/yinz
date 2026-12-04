@@ -4378,7 +4378,9 @@ async function answerPermission(open) {
   await openDetail(page);
   const card = page.locator('.permission-card');
   const allow = card.getByRole('button', { name: 'Allow once' });
+  const respond = page.getByRole('button', { name: 'Respond in terminal' });
   const toolPreview = await card.locator('pre').textContent();
+  check(!await respond.isVisible(), 'terminal response offered alongside a web permission card');
   const toolHeading = await card.locator('h3').textContent();
   check(toolPreview === JSON.stringify({ command, bidi }, null, 2)
     .replace(bidi, bidiCodes.map(code => '\\u' + code).join('')), 'permission card lost tool argument text or escapes');
@@ -4410,6 +4412,20 @@ async function answerPermission(open) {
   const denied = fx.bodies(path)[1].submission;
   check(exactKeys(denied, ['token', 'decision']) && denied.token === 'plan' && denied.decision === 'deny',
     'wrong plan decision payload');
+
+  await respond.waitFor();
+  fx.live.state = 'idle';
+  await fixturePoll(page, fx);
+  await respond.waitFor({ state: 'hidden' });
+  fx.live.state = 'waiting';
+  fx.live.wait_needs_a_person = true;
+  fx.live.waiting_on = 'mcp__fixture__interact';
+  await fixturePoll(page, fx);
+  await respond.click();
+  await page.locator('#panel-term').waitFor();
+  await until('terminal snapshot', () => fx.count('/api/agent/term') > 0);
+  check(fx.count(path) === 2 && fx.count('/api/agent/keys') === 0 && fx.count('/api/agent/prompt') === 0,
+    'opening Term sent a permission decision or terminal input');
 }
 
 async function timelineResponseSpinner(open) {

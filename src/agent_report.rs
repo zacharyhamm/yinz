@@ -68,11 +68,37 @@ pub fn run(
         }
         // Reuse the same parser, state mapping, and bounded event construction as manual
         // actions. These values are packaged, never dispatched as generic actions.
-        let actions = yinz_cli::actions::actions_from_cli(
-            action,
-            yinz_cli::actions::PathResolution::Session,
-            None,
-        )
+        let actions = match action {
+            CliAction::AgentReport {
+                ref pane_id,
+                ref kind,
+                hook_json: true,
+                ..
+            } if !remote => yinz_cli::actions::actions_from_hook_report(
+                pane_id.as_deref(),
+                kind.as_deref(),
+                |kind, pane, hook| {
+                    if kind == "claude"
+                        && caller.is_some_and(|id| PaneId::Terminal(id) == pane)
+                        && let Ok(reference) =
+                            std::env::var(yinz_process::pty_host::PANE_REF_ENV_KEY)
+                    {
+                        yinz_process::claude_turn::observe_tool_call(
+                            paths.tmp_dir(),
+                            &reference,
+                            hook,
+                        )
+                        .context("record local Claude tool call")
+                        .non_fatal();
+                    }
+                },
+            ),
+            _ => yinz_cli::actions::actions_from_cli(
+                action,
+                yinz_cli::actions::PathResolution::Session,
+                None,
+            ),
+        }
         .map_err(|_| anyhow!("invalid agent report input"))?;
         let (pane_id, state, mut event) = report_parts(actions)?;
         if let Some(event) = event.as_mut().filter(|e| e.kind == "claude") {

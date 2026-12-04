@@ -150,7 +150,7 @@ function TimelineItem({ item, onTools, onEvent }) {
  * the first visible item is kept in place (prepends, group splits, reader close)
  * and a "New messages" control appears.
  */
-function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, loaded, waitingForAgent, layoutKey, beforeResize }) {
+function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, waitingForAgent, layoutKey, beforeResize }) {
   const group = live?.pending_question;
   const permission = live?.pending_permission;
   const ref = useRef(null);
@@ -185,7 +185,7 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
     lastKey.current = last;
     memory.lastKey = last;
   }, [items]);
-  const measure = useScrollLayout(ref, capture, restore, items, `${layoutKey}|${waitingForAgent}|${pendingPrompt(live)?.token || ''}`, beforeResize);
+  const measure = useScrollLayout(ref, capture, restore, items, `${layoutKey}|${waitingForAgent}|${!!onRespondInTerminal}|${pendingPrompt(live)?.token || ''}`, beforeResize);
   // Replace the matching tail preview while the provider request owns the form.
   const preview = group?.questions.map(q => [q.header !== q.question && q.header, q.question,
     ...q.options.map(option => '- ' + option.label)].filter(Boolean).join('\n')).join('\n\n');
@@ -209,6 +209,9 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
       ${form}
       ${permission && draft ? html`<${PermissionCard} key=${draft.key} permission=${permission.permission}
         draft=${draft} submit=${submit} stale=${stale || live.question_unavailable} />` : null}
+      ${onRespondInTerminal ? html`<div class="timeline-response">
+        <button type="button" class="button" onClick=${onRespondInTerminal}>Respond in terminal</button>
+      </div>` : null}
       <div class="timeline-response" role="status" aria-live="polite">${waitingForAgent ? html`
         <span class="timeline-spinner" aria-hidden="true"></span>Waiting for agent…
       ` : null}</div>
@@ -446,7 +449,10 @@ export function DetailView({ env, route, implicit, groupKey, reportRetarget, sto
   const candidate = controlTarget(live);
   const currentRef = candidate?.id === route.id ? candidate : null;
   const actions = route.bind && !!currentRef && !meta.agent_gone && !peerRejected;
-  const group = actions && live.run === store?.run ? pendingPrompt(live) : null;
+  const timelineLive = actions && live.run === store?.run ? live : null;
+  const group = pendingPrompt(timelineLive);
+  const needsTerminal = actions && currentRef.kind === 'claude' && live.state === 'waiting'
+    && live.wait_needs_a_person && !group;
   const questionKey = group ? promptIdentity(live) : null;
   useLayoutEffect(() => {
     setQuestionDraft(questionKey ? {
@@ -752,8 +758,9 @@ export function DetailView({ env, route, implicit, groupKey, reportRetarget, sto
     </div>
     <div class=${cx('detail-body', stale && 'is-stale')}>
       <div id=${`panel-${activeTab}`} role="tabpanel" aria-labelledby=${`tab-${activeTab}`} class="panel">
-        ${activeTab === 'timeline' ? html`<${Timeline} items=${items} stale=${stale} live=${actions && live.run === store?.run ? live : null} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!store || store.loaded || store.confirmed} waitingForAgent=${waitingForAgent} layoutKey=${informationOpen} beforeResize=${beforeResize}
+        ${activeTab === 'timeline' ? html`<${Timeline} items=${items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!store || store.loaded || store.confirmed} waitingForAgent=${waitingForAgent} layoutKey=${informationOpen} beforeResize=${beforeResize}
           earlier=${store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
+          onRespondInTerminal=${needsTerminal ? () => setTab('term') : null}
           onTools=${(item) => setSheet({ type: 'tools', item })} onEvent=${(item) => setSheet({ type: 'event', item })} />` : null}
         ${activeTab === 'term' ? (actions ? html`<${TermPanel} key=${JSON.stringify(currentRef)} env=${env}
           target=${currentRef} onTargetGone=${onTargetGone} />` : html`<p class="empty">No live agent to read.</p>`) : null}

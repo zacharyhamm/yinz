@@ -20,6 +20,7 @@ mod permissions;
 mod prompts;
 mod question;
 mod recovery;
+mod tool_calls;
 
 pub const OBSERVER_FLAG: &str = "--claude-turn-observer";
 
@@ -546,6 +547,11 @@ pub fn prepare_hook(hook: &mut HookEvent, local: bool) {
     if !local {
         hook.claude_permission = None;
     }
+}
+
+/// Preserve native tool identity before the local reporter bounds its broadcast.
+pub fn observe_tool_call(directory: &Path, reference: &str, hook: &HookEvent) -> Result<()> {
+    tool_calls::observe(directory, reference, hook, || agent_ancestor("claude"))
 }
 
 fn is_claude_process(process: &sysinfo::Process) -> bool {
@@ -1489,6 +1495,7 @@ pub fn answer_question(paths: &yinz_runtime::RuntimePaths, reference: &str) -> R
         .context("read Claude question hook")?;
     answer_question_from(
         paths.socket_dir(),
+        paths.tmp_dir(),
         reference,
         raw,
         || {
@@ -1506,12 +1513,14 @@ const QUESTION_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QuestionWait {
     MissingRegistry,
+    StalePicker,
     PartialTranscript,
     DeferredAnswer,
 }
 
 fn answer_question_from(
     sockets: &Path,
+    directory: &Path,
     reference: &str,
     raw: Value,
     owner: impl FnOnce() -> Option<((u32, u64), ClaudeStatusObservation)>,
@@ -1523,7 +1532,10 @@ fn answer_question_from(
     use tokio::io::AsyncWriteExt;
     let hook: HookEvent =
         serde_json::from_value(raw.clone()).context("decode Claude question hook")?;
-    if hook.is_worker() || hook.hook_event_name != "PermissionRequest" {
+    if hook.is_worker()
+        || hook.hook_event_name != "PermissionRequest"
+        || !raw["mcp_server"].is_null()
+    {
         return Ok(());
     }
     let Some(tool) = hook.tool_name.as_deref().filter(|tool| !tool.is_empty()) else {
@@ -1544,10 +1556,12 @@ fn answer_question_from(
             };
             Some(PermissionPrompt::Plan { plan: plan.into() })
         },
-        name => Some(PermissionPrompt::Tool {
-            name: name.into(),
+        "Bash" | "PowerShell" | "Read" | "Write" | "Edit" | "NotebookEdit" | "Glob" | "Grep"
+        | "WebFetch" | "WebSearch" => Some(PermissionPrompt::Tool {
+            name: tool.into(),
             input: input.clone(),
         }),
+        _ => return Ok(()),
     };
     if permission.as_ref().is_some_and(|prompt| !prompt.fits()) {
         return Ok(());
@@ -1570,6 +1584,7 @@ fn answer_question_from(
     let Some(mut request) = question::Request::open(&hook, tool, &raw["tool_input"]) else {
         return Ok(());
     };
+    request = request.with_evidence(directory, reference, identity, &hook, &tool_calls::now_ms);
     let generation = |record: &Value| {
         let reason = if tool == "AskUserQuestion" {
             "input needed"
@@ -1602,13 +1617,17 @@ fn answer_question_from(
                 if !incarnation_alive(&mut system, identity) {
                     break None;
                 }
-                let record = status.process_record(pid, since);
                 let Some(active) = request.current() else {
                     break None;
                 };
-                if let Some(record) = record {
+                if let Some(record) = status.process_record(pid, since) {
                     if let Some(opened) = generation(&record) {
                         if !active {
+                            continue;
+                        }
+                        // Claude may still be publishing the previous call's picker.
+                        if request.recorded_ms().is_some_and(|recorded| opened < recorded) {
+                            waiting(QuestionWait::StalePicker);
                             continue;
                         }
                         break Some(opened);
@@ -1642,11 +1661,11 @@ fn answer_question_from(
         // Claude can leave the losing hook alive after the TUI answers. A change
         // of picker generation retires it even when the next text is identical.
         let mut current = || {
-            if incarnation_alive(&mut system, identity) && picker() == Some(opened) {
-                request.current()
-            } else {
-                None
+            if !incarnation_alive(&mut system, identity) {
+                return None;
             }
+            let active = request.current()?;
+            (picker() == Some(opened)).then_some(active)
         };
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         let (answers, mut client) = loop {

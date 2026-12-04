@@ -1,8 +1,39 @@
 //! Translate native agent reports while retaining hook validation and input limits.
 use super::parse_pane_id;
 use std::path::PathBuf;
-use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
+use yinz_types::agent::{AgentInfo, AgentSource, AgentState, HookEvent};
+use yinz_types::data::PaneId;
 use yinz_types::input::actions::{hook_report_actions, Action};
+
+fn agent_kind(kind: Option<&str>) -> String {
+    kind.map(|kind| kind.trim().to_lowercase())
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or_else(|| "claude".to_owned())
+}
+
+/// Observe the native hook before its payload is bounded for the plugin broadcast.
+pub fn actions_from_hook_report(
+    pane_id: Option<&str>,
+    kind: Option<&str>,
+    observe: impl FnOnce(&str, PaneId, &HookEvent),
+) -> Result<Vec<Action>, String> {
+    use std::io::Read;
+    let pane_id =
+        parse_pane_id(pane_id.ok_or("No --pane-id provided and no resolved caller pane")?)?;
+    let kind = agent_kind(kind);
+    let mut json = String::new();
+    std::io::stdin()
+        .take(yinz_types::agent::NATIVE_HOOK_MAX_BYTES as u64 + 1)
+        .read_to_string(&mut json)
+        .map_err(|e| format!("failed to read the hook event from stdin: {e}"))?;
+    if json.len() > yinz_types::agent::NATIVE_HOOK_MAX_BYTES {
+        return Err("hook input exceeds 2097152 bytes".into());
+    }
+    let (event, json) = yinz_agent_runtime::hooks::parse_hook_event(&kind, json)
+        .map_err(|e| format!("the hook event is not valid agent hook JSON: {e}"))?;
+    observe(&kind, pane_id, &event);
+    Ok(hook_report_actions(&kind, pane_id, &event, json))
+}
 
 pub(super) fn agent_report(
     pane_id: Option<String>,
@@ -14,34 +45,15 @@ pub(super) fn agent_report(
     clear: bool,
     run_id: Option<String>,
 ) -> Result<Vec<Action>, String> {
+    if hook_json {
+        return actions_from_hook_report(pane_id.as_deref(), kind.as_deref(), |_, _, _| {});
+    }
     let pane_id_str = match pane_id {
         Some(id) => id,
         None => return Err("No --pane-id provided and no resolved caller pane".to_string()),
     };
     let pane_id = parse_pane_id(&pane_id_str)?;
-    let kind = kind
-        .map(|kind| kind.trim().to_lowercase())
-        .filter(|kind| !kind.is_empty())
-        .unwrap_or_else(|| "claude".to_owned());
-    // A hook event does two things, from the one process the hook may spend: it
-    // sets the pane's record, and it is broadcast whole to the plugins, because
-    // what a record holds is deliberately less than what an event carries. The
-    // agent's own last message, the user's prompt and the permission mode are
-    // read off the broadcast by whoever wants them - see `docs/AGENT_HOOKS.md`.
-    if hook_json {
-        use std::io::Read;
-        let mut json = String::new();
-        std::io::stdin()
-            .take(yinz_types::agent::NATIVE_HOOK_MAX_BYTES as u64 + 1)
-            .read_to_string(&mut json)
-            .map_err(|e| format!("failed to read the hook event from stdin: {e}"))?;
-        if json.len() > yinz_types::agent::NATIVE_HOOK_MAX_BYTES {
-            return Err("hook input exceeds 2097152 bytes".into());
-        }
-        let (event, json) = yinz_agent_runtime::hooks::parse_hook_event(&kind, json)
-            .map_err(|e| format!("the hook event is not valid agent hook JSON: {e}"))?;
-        return Ok(hook_report_actions(&kind, pane_id, &event, json));
-    }
+    let kind = agent_kind(kind.as_deref());
     let agent = if clear {
         None
     } else {

@@ -3098,7 +3098,7 @@ fn claude_question_discovery_and_retirement_follow_the_native_request() {
 
 #[test]
 fn claude_permission_responder_binds_tool_and_plan_decisions_to_live_requests() {
-    use crate::claude_turn::tests::run_permission_hook;
+    use crate::claude_turn::tests::{record_tool_hook, run_permission_hook};
     use crate::questions::{request_prompt, PromptSubmission};
     use serde_json::{json, Value};
 
@@ -3116,10 +3116,16 @@ fn claude_permission_responder_binds_tool_and_plan_decisions_to_live_requests() 
     let mut system = sysinfo::System::new();
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sys_pid]), true);
     let started = crate::process_start::start_token(system.process(sys_pid).unwrap()).unwrap();
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
     let mut waiting = json!({
         "pid":pid, "kind":"interactive", "sessionId":"conversation", "status":"waiting",
         "waitingFor":"permission prompt",
-        "statusUpdatedAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+        "statusUpdatedAt":now_ms()
     });
     let send = |conversation: &str, submission| {
         request_prompt(sockets, reference, "claude", conversation, submission).unwrap()
@@ -3135,8 +3141,16 @@ fn claude_permission_responder_binds_tool_and_plan_decisions_to_live_requests() 
         ("Bash", "drop-transcript"),
         ("Bash", "allow"),
         ("Bash", "deny"),
+        ("Bash", "stale-exact-allow"),
+        ("Bash", "stale-id-allow"),
+        ("Bash", "rewritten-allow"),
+        ("Bash", "rewritten-completed"),
+        ("Bash", "rewritten-denied"),
+        ("Bash", "rewritten-next-picker"),
         ("ExitPlanMode", "allow"),
         ("ExitPlanMode", "deny"),
+        ("mcp__fixture__interact", "native"),
+        ("FutureTool", "native"),
     ]
     .into_iter()
     .enumerate()
@@ -3148,6 +3162,8 @@ fn claude_permission_responder_binds_tool_and_plan_decisions_to_live_requests() 
         };
         let input = if tool == "ExitPlanMode" {
             json!({"plan":"# Fixture plan\n\nRun the checks.","planFilePath":"/fixture.md"})
+        } else if action.starts_with("rewritten-") {
+            json!({"command":"printf revised > fixture.txt"})
         } else {
             model_input.clone()
         };
@@ -3166,14 +3182,57 @@ fn claude_permission_responder_binds_tool_and_plan_decisions_to_live_requests() 
                 .unwrap()
                 .into_temp_path();
             let registry = transcript.with_extension("json");
-            std::fs::write(&transcript, format!("{}\n", json!({
-                "sessionId":"conversation","type":"assistant","message":{"content":[
-                    {"type":"tool_use","name":tool,"id":format!("tool-{index}"),"input":transcript_input}
-                ]}
-            }))).unwrap();
-            std::fs::write(&registry, waiting.to_string()).unwrap();
-            let input = input.clone();
+            let id = format!("tool-{index}");
+            std::fs::write(
+                &transcript,
+                format!(
+                    "{}\n",
+                    json!({
+                        "sessionId":"conversation","type":"assistant","message":{"content":[
+                            {"type":"tool_use","name":tool,"id":id,"input":transcript_input}
+                        ]}
+                    })
+                ),
+            )
+            .unwrap();
+            let original = yinz_types::agent::HookEvent {
+                hook_event_name: "PreToolUse".into(),
+                session_id: "conversation".into(),
+                transcript_path: Some(transcript.to_str().unwrap().into()),
+                tool_use_id: Some(id),
+                tool_name: Some(tool.into()),
+                tool_input: Some(model_input.clone()),
+                ..Default::default()
+            };
+            let stale = action.starts_with("stale-");
+            let explicit = action == "stale-id-allow";
+            let mut initial = waiting.clone();
+            if stale {
+                initial["statusUpdatedAt"] = json!(now_ms() - 1);
+            }
+            if explicit {
+                record_tool_hook(
+                    sockets,
+                    reference,
+                    (pid, started),
+                    &yinz_types::agent::HookEvent {
+                        tool_use_id: Some("other".into()),
+                        ..original.clone()
+                    },
+                );
+            }
+            if stale || action.starts_with("rewritten-") {
+                record_tool_hook(sockets, reference, (pid, started), &original);
+                waiting["statusUpdatedAt"] =
+                    json!(now_ms().max(waiting["statusUpdatedAt"].as_u64().unwrap()));
+            }
+            let record = if stale { &initial } else { &waiting };
+            std::fs::write(&registry, record.to_string()).unwrap();
             let responder_registry = registry.clone();
+            let responder_input = input.clone();
+            let explicit_id = explicit.then(|| original.tool_use_id.clone()).flatten();
+            let stale_picker = yinz_test_support::Watched::default();
+            let responder_stale_picker = stale_picker.clone();
             let run = scope.spawn(move || {
                 run_permission_hook(
                     sockets,
@@ -3181,9 +3240,23 @@ fn claude_permission_responder_binds_tool_and_plan_decisions_to_live_requests() 
                     (pid, started),
                     responder_registry,
                     tool,
-                    input,
+                    responder_input,
+                    explicit_id.as_deref(),
+                    &responder_stale_picker,
                 )
             });
+            if action == "native" {
+                assert!(run.join().unwrap().unwrap().is_empty());
+                assert!(send("conversation", None).is_null());
+                return;
+            }
+            if stale {
+                stale_picker.wait_until("the old picker to be rejected", TEST_TIMEOUT, |seen| {
+                    seen.then_some(())
+                });
+                assert!(send("conversation", None).is_null());
+                std::fs::write(&registry, waiting.to_string()).unwrap();
+            }
             let mut prompt = Value::Null;
             wait_until(
                 || {
@@ -3195,7 +3268,7 @@ fn claude_permission_responder_binds_tool_and_plan_decisions_to_live_requests() 
             if tool == "Bash" {
                 assert_eq!(
                     prompt["permission"],
-                    json!({"kind":"tool","name":tool,"input":model_input})
+                    json!({"kind":"tool","name":tool,"input":input})
                 );
             } else {
                 assert_eq!(
@@ -3208,8 +3281,30 @@ fn claude_permission_responder_binds_tool_and_plan_decisions_to_live_requests() 
                 send("other-conversation", Some(reply(&prompt["token"], "allow")))["error"]
                     .is_string()
             );
-            if matches!(action, "terminal" | "next-picker" | "drop-transcript") {
-                if action == "drop-transcript" {
+            let action = action
+                .strip_prefix("rewritten-")
+                .or_else(|| action.strip_prefix("stale-exact-"))
+                .or_else(|| action.strip_prefix("stale-id-"))
+                .unwrap_or(action);
+            if matches!(
+                action,
+                "terminal" | "next-picker" | "drop-transcript" | "completed" | "denied"
+            ) {
+                if matches!(action, "completed" | "denied") {
+                    record_tool_hook(
+                        sockets,
+                        reference,
+                        (pid, started),
+                        &yinz_types::agent::HookEvent {
+                            hook_event_name: if action == "completed" {
+                                "PostToolUseFailure".into()
+                            } else {
+                                "PermissionDenied".into()
+                            },
+                            ..original
+                        },
+                    );
+                } else if action == "drop-transcript" {
                     drop(transcript);
                 } else {
                     let mut replaced = waiting.clone();

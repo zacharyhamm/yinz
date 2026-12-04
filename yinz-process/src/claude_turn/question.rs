@@ -3,6 +3,48 @@ use super::*;
 use std::collections::HashSet;
 use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
+use tool_calls::{Call, DigestBytes};
+
+struct Evidence<'a> {
+    directory: &'a Path,
+    scope: DigestBytes,
+    prompt: Option<&'a str>,
+    original: Option<Call>,
+    clock: &'a dyn Fn() -> Result<u64>,
+}
+
+impl Evidence<'_> {
+    fn recorded_ms(&self, tool: &str, id: &str) -> Option<u64> {
+        let now = (self.clock)().ok()?;
+        if let Some(call) = &self.original
+            && call.id == id
+            && call.is_fresh(now)
+        {
+            return Some(call.recorded_ms);
+        }
+        tool_calls::by_id(self.directory, now, self.scope, tool, id, self.prompt)
+            .map(|call| call.recorded_ms)
+    }
+
+    fn fresh_call(&self, tool: &str) -> Option<Call> {
+        let now = (self.clock)().ok()?;
+        tool_calls::unique(self.directory, now, self.scope, tool)
+            .filter(|call| call.matches_prompt(self.prompt))
+    }
+
+    fn bound_is_live(&self) -> bool {
+        self.original.as_ref().is_some_and(|original| {
+            (self.clock)().is_ok_and(|now| tool_calls::bound_is_live(self.directory, now, original))
+        })
+    }
+}
+
+#[derive(Default)]
+struct Rewrite {
+    outstanding: HashSet<String>,
+    corroborated: bool,
+    bound: bool,
+}
 
 pub(super) struct Request<'a> {
     path: &'a Path,
@@ -16,6 +58,9 @@ pub(super) struct Request<'a> {
     offset: u64,
     line: Vec<u8>,
     active: bool,
+    evidence: Option<Evidence<'a>>,
+    recorded_ms: Option<u64>,
+    rewrite: Option<Rewrite>,
 }
 
 impl<'a> Request<'a> {
@@ -60,7 +105,44 @@ impl<'a> Request<'a> {
             offset,
             line: vec![],
             active: false,
+            evidence: None,
+            recorded_ms: None,
+            rewrite: None,
         })
+    }
+
+    pub fn with_evidence(
+        mut self,
+        directory: &'a Path,
+        reference: &str,
+        process: (u32, u64),
+        hook: &'a HookEvent,
+        clock: &'a dyn Fn() -> Result<u64>,
+    ) -> Self {
+        if let Ok(metadata) = self.reader.get_ref().metadata()
+            && let Some(scope) = tool_calls::scope(process, reference, hook, &metadata)
+        {
+            let prompt = hook.prompt_id.as_deref().filter(|id| !id.is_empty());
+            let mut evidence = Evidence {
+                directory,
+                scope,
+                prompt,
+                original: None,
+                clock,
+            };
+            if let Some(id) = &self.id {
+                self.recorded_ms = evidence.recorded_ms(self.tool, id);
+            } else {
+                evidence.original = evidence.fresh_call(self.tool);
+                self.rewrite = evidence.original.as_ref().map(|_| Rewrite::default());
+            }
+            self.evidence = Some(evidence);
+        }
+        self
+    }
+
+    pub fn recorded_ms(&self) -> Option<u64> {
+        self.recorded_ms
     }
 
     /// None permanently retires the hook. False waits for a complete tool-use record.
@@ -95,6 +177,7 @@ impl<'a> Request<'a> {
             self.observe(&row)?;
         }
         // Scan the whole available batch before binding: completed calls may have identical input.
+        let original = self.evidence.as_ref().and_then(|e| e.original.as_ref());
         if self.id.is_none() {
             if self.candidates.len() > 1 {
                 return None;
@@ -105,21 +188,71 @@ impl<'a> Request<'a> {
                     .as_ref()
                     .is_none_or(|picker| picker == call)
             {
+                if original.is_some_and(|original| original.id != *call) {
+                    return None;
+                }
+                self.recorded_ms = self
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.recorded_ms(self.tool, call));
                 self.id = Some(call.clone());
                 self.candidates.clear();
                 self.active = true;
+                self.rewrite = None;
+            } else if self.line.is_empty()
+                && let Some(rewrite) = self.rewrite.as_mut()
+                && let Some((evidence, original)) = self.evidence.as_ref().zip(original)
+            {
+                if rewrite.outstanding.len() > 1
+                    || evidence.fresh_call(self.tool).as_ref() != Some(original)
+                {
+                    self.rewrite = None;
+                } else if rewrite.corroborated
+                    && rewrite.outstanding.contains(&original.id)
+                    && self
+                        .question_picker
+                        .as_ref()
+                        .is_none_or(|picker| picker == &original.id)
+                {
+                    self.id = Some(original.id.clone());
+                    self.active = true;
+                    self.recorded_ms = Some(original.recorded_ms);
+                    rewrite.bound = true;
+                }
             }
+        } else if self.rewrite.is_some() && !self.evidence.as_ref()?.bound_is_live() {
+            return None;
         }
         Some(self.active && self.line.is_empty())
     }
 
     fn observe(&mut self, row: &Value) -> Option<()> {
+        let original = self.evidence.as_ref().and_then(|e| e.original.as_ref());
         for block in row["message"]["content"].as_array().into_iter().flatten() {
-            if row["type"] == "assistant"
-                && block["type"] == "tool_use"
-                && block["name"] == self.tool
-            {
+            if row["type"] == "assistant" && block["type"] == "tool_use" {
+                if self.rewrite.is_none() && block["name"] != self.tool {
+                    continue;
+                }
                 let call = block["id"].as_str().filter(|id| !id.is_empty())?;
+                if let Some((rewrite, original)) = self.rewrite.as_mut().zip(original) {
+                    let matches = call == original.id
+                        && block["name"] == self.tool
+                        && tool_calls::input_digest(&block["input"]) == original.input;
+                    if rewrite.bound && !matches {
+                        return None;
+                    }
+                    rewrite.outstanding.insert(call.to_owned());
+                    if call == original.id {
+                        if matches {
+                            rewrite.corroborated = true;
+                        } else {
+                            self.rewrite = None;
+                        }
+                    }
+                }
+                if block["name"] != self.tool {
+                    continue;
+                }
                 if let Some(id) = &self.id {
                     if call == id {
                         self.active = true;
@@ -146,6 +279,12 @@ impl<'a> Request<'a> {
                     return None;
                 }
                 self.candidates.remove(call);
+                if let Some((rewrite, original)) = self.rewrite.as_mut().zip(original) {
+                    rewrite.outstanding.remove(call);
+                    if call == original.id {
+                        self.rewrite = None;
+                    }
+                }
             }
         }
         Some(())

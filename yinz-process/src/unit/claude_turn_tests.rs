@@ -62,6 +62,7 @@ pub(crate) fn run_question_hook(
     let mut output = Vec::new();
     answer_question_from(
         sockets,
+        sockets,
         reference,
         raw,
         || Some((identity, status)),
@@ -69,6 +70,7 @@ pub(crate) fn run_question_hook(
         fixture.discovery,
         |state| match state {
             QuestionWait::MissingRegistry => *fixture.missing.lock() = Some(Instant::now()),
+            QuestionWait::StalePicker => {},
             QuestionWait::PartialTranscript => *fixture.partial.lock() = true,
             QuestionWait::DeferredAnswer => *fixture.deferred.lock() = true,
         },
@@ -83,13 +85,18 @@ pub(crate) fn run_permission_hook(
     registry: PathBuf,
     tool: &str,
     input: Value,
+    id: Option<&str>,
+    stale_picker: &yinz_test_support::Watched<bool>,
 ) -> Result<Vec<u8>> {
     let raw = json!({
         "session_id":"conversation", "hook_event_name":"PermissionRequest", "tool_name":tool,
-        "transcript_path":registry.with_extension("jsonl"), "tool_input":input
+        "transcript_path":registry.with_extension("jsonl"), "tool_input":input,
+        "tool_use_id":id,
+        "mcp_server":tool.starts_with("mcp__").then(|| json!({"name":"fixture"}))
     });
     let mut output = Vec::new();
     answer_question_from(
+        sockets,
         sockets,
         reference,
         raw,
@@ -104,9 +111,22 @@ pub(crate) fn run_permission_hook(
         },
         &mut output,
         QUESTION_DISCOVERY_TIMEOUT,
-        |_| {},
+        |state| {
+            if state == QuestionWait::StalePicker {
+                *stale_picker.lock() = true;
+            }
+        },
     )?;
     Ok(output)
+}
+
+pub(crate) fn record_tool_hook(
+    directory: &Path,
+    reference: &str,
+    process: (u32, u64),
+    hook: &HookEvent,
+) {
+    tool_calls::observe(directory, reference, hook, || Some(process)).unwrap();
 }
 
 #[test]
@@ -231,6 +251,165 @@ fn claude_permission_transcript_tracks_only_matching_unresolved_calls() {
     assert_eq!(bound.current(), Some(true));
     writeln!(file, "{}", call("third", &input)).unwrap();
     assert_eq!(bound.current(), None);
+}
+
+#[test]
+fn claude_permission_rewrite_requires_unique_scoped_and_corroborated_evidence() {
+    let original = json!({"command":"printf original"});
+    let revised = json!({"command":"printf revised"});
+    let identity = (123, 456);
+    let reference = "0123456789ab";
+    for case in [
+        "match",
+        "no-prompt",
+        "process",
+        "pane",
+        "session",
+        "transcript",
+        "replaced-file",
+        "prompt",
+        "input",
+        "call",
+        "tool",
+        "only-transcript-competition",
+        "conflicting-input-match",
+        "concurrent-hooks",
+        "completed",
+        "failed",
+        "appears-after-request",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("root.jsonl");
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mut before = HookEvent {
+            hook_event_name: "PreToolUse".into(),
+            transcript_path: Some(path.to_str().unwrap().into()),
+            tool_name: Some("Bash".into()),
+            tool_use_id: Some("call".into()),
+            tool_input: Some(original.clone()),
+            ..hook()
+        };
+        let request_hook = HookEvent {
+            hook_event_name: "PermissionRequest".into(),
+            tool_use_id: None,
+            tool_input: Some(revised.clone()),
+            ..before.clone()
+        };
+        let mut recorder = (reference, identity);
+        let mut row_tool = "Bash";
+        match case {
+            "process" => recorder.1 .1 += 1,
+            "pane" => recorder.0 = "ba9876543210",
+            "session" => before.session_id = "other".into(),
+            "transcript" => {
+                let other = dir.path().join("other.jsonl");
+                std::fs::hard_link(&path, &other).unwrap();
+                before.transcript_path = Some(other.to_str().unwrap().into());
+            },
+            "prompt" => before.prompt_id = Some("other".into()),
+            "no-prompt" => before.prompt_id = None,
+            "input" => before.tool_input = Some(json!({"command":"different"})),
+            "call" => before.tool_use_id = Some("other".into()),
+            "tool" => row_tool = "PowerShell",
+            _ => {},
+        }
+        let record = || record_tool_hook(dir.path(), recorder.0, recorder.1, &before);
+        if case == "concurrent-hooks" {
+            std::thread::scope(|scope| {
+                scope.spawn(record);
+                scope.spawn(|| {
+                    record_tool_hook(
+                        dir.path(),
+                        reference,
+                        identity,
+                        &HookEvent {
+                            tool_use_id: Some("competing".into()),
+                            ..before.clone()
+                        },
+                    )
+                });
+            });
+        } else if case != "appears-after-request" {
+            record();
+        }
+        if matches!(case, "completed" | "failed") {
+            let event = if case == "completed" {
+                "PostToolUse"
+            } else {
+                "PostToolUseFailure"
+            };
+            record_tool_hook(
+                dir.path(),
+                reference,
+                identity,
+                &HookEvent {
+                    hook_event_name: event.into(),
+                    ..before.clone()
+                },
+            );
+        }
+        if case == "replaced-file" {
+            std::fs::rename(&path, path.with_extension("old")).unwrap();
+            file = std::fs::File::create(&path).unwrap();
+        }
+        let mut request = question::Request::open(&request_hook, "Bash", &revised)
+            .unwrap()
+            .with_evidence(
+                dir.path(),
+                reference,
+                identity,
+                &request_hook,
+                &tool_calls::now_ms,
+            );
+        if case == "appears-after-request" {
+            record();
+        }
+        let append = |id, tool, input: &Value| {
+            writeln!(
+                &file,
+                "{}",
+                json!({"sessionId":"conversation","type":"assistant",
+                "message":{"content":[{"type":"tool_use","name":tool,"id":id,"input":input}]}})
+            )
+            .unwrap();
+        };
+        append("call", row_tool, &original);
+        if case == "conflicting-input-match" {
+            append("competing", "Bash", &revised);
+            assert_eq!(request.current(), None, "input must not override call ID");
+            continue;
+        }
+        if case == "only-transcript-competition" {
+            append("competing", "Bash", &original);
+        }
+        assert_eq!(
+            request.current(),
+            Some(matches!(case, "match" | "no-prompt")),
+            "{case}"
+        );
+        if case == "only-transcript-competition" {
+            writeln!(
+                &file,
+                "{}",
+                json!({"sessionId":"conversation","type":"user",
+                "message":{"content":[{"type":"tool_result","tool_use_id":"competing"}]}})
+            )
+            .unwrap();
+            assert_eq!(
+                request.current(),
+                Some(false),
+                "ambiguity must not switch the bound call"
+            );
+        }
+        if case == "match" {
+            append("competing", "Bash", &original);
+            assert_eq!(request.current(), None);
+        }
+    }
 }
 
 #[test]
