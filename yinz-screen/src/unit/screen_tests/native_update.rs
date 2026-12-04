@@ -14,15 +14,25 @@ fn native_update_provisional_frame_isolation() {
     let mut screen = create_fixed_size_screen();
     new_tab(&mut screen, 1, TabId::new(0));
     new_tab(&mut screen, 2, tab_id);
-    let saved = {
+    let (saved, locked_without_completed_text) = {
         let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
         let pane = tab.get_pane_with_id_mut(source).unwrap();
-        pane.terminal_mut().unwrap().handle_pty_bytes(
+        let terminal = pane.terminal_mut().unwrap();
+        terminal.handle_pty_bytes(
             "\x1b]10;#123456\x07\x1b]11;#abcdef\x07\x1b[1mPRE-界-END"
                 .as_bytes()
                 .to_vec(),
         );
-        pane.terminal().unwrap().migration_state().unwrap()
+        let saved = terminal.migration_state().unwrap();
+        terminal.handle_pty_bytes(b"\x1b[?2026h\x1b[HINHERITED".to_vec());
+        let mut locked = terminal.migration_state().unwrap();
+        assert_eq!(locked["grid"]["lock_renders"].as_bool(), Some(true));
+        locked["grid"]
+            .as_object_mut()
+            .unwrap()
+            .remove("completed_text")
+            .unwrap();
+        (saved, locked)
     };
     let assert_defaults = |cell: &WireCell| {
         assert_eq!(WireColor::unpack(cell.fg), WireColor::Rgb(0x12, 0x34, 0x56));
@@ -85,6 +95,7 @@ fn native_update_provisional_frame_isolation() {
     assert!(text.contains("UNFINISHED"), "{text:?}");
     assert_defaults(cells.iter().find(|cell| cell.character() == 'U').unwrap());
 
+    // Finish repair rearms capture during a lock that started while disarmed.
     let pane = tab.get_pane_with_id_mut(migrated).unwrap();
     pane.terminal_mut()
         .unwrap()
@@ -98,6 +109,21 @@ fn native_update_provisional_frame_isolation() {
     let result = tab.provisional_snapshot(migrated, &mapping, size);
     assert!(result
         .unwrap_err()
+        .to_string()
+        .contains("completed text is unavailable"));
+
+    // A genuinely inherited lock must also refuse projection when the saved
+    // snapshot omitted its completed text.
+    let pane = tab.get_pane_with_id_mut(migrated).unwrap();
+    let terminal = pane.terminal_mut().unwrap();
+    terminal
+        .restore_migration_state(locked_without_completed_text)
+        .unwrap();
+    terminal.set_provisional_text_budget(Some(ProvisionalTextBudget::default()));
+    assert!(pane.is_mid_frame());
+    let result = tab.provisional_snapshot(migrated, &mapping, size);
+    assert!(result
+        .expect_err("restored lock without completed text must refuse projection")
         .to_string()
         .contains("completed text is unavailable"));
 }

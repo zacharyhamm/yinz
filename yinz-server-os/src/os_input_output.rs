@@ -574,7 +574,7 @@ struct LiveWriters {
 #[cfg(feature = "native-update-test-support")]
 #[derive(Clone, Debug)]
 pub enum ProvisionalWriterEvent {
-    GrantWritten,
+    GrantWritten(yinz_types::update_client::NativeGrant),
     PrefixWritten,
     BeforeCompletion(yinz_bus::native_update::WriteResult),
     ShutdownDrain(bool),
@@ -805,8 +805,9 @@ impl ClientSender {
                         #[cfg(feature = "native-update-test-support")]
                         if let Some(observe) = observe
                             && work.slot == (0, 0) && !work.close_after && result == WriteResult::Written
+                            && let Some(grant) = &work.permit.grant
                         {
-                            observe(ProvisionalWriterEvent::GrantWritten);
+                            observe(ProvisionalWriterEvent::GrantWritten(grant.clone()));
                         }
                         if terminal {
                             break;

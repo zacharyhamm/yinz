@@ -778,7 +778,7 @@ done
     if let Some((second_source, _original_connection)) = second_source {
         let next_operation = uuid::Uuid::new_v4().to_string();
         let grant = issue().unwrap();
-        let held = writer.hold(|event| matches!(event, ProvisionalWriterEvent::GrantWritten));
+        let held = hold_grant_written(&writer, &grant);
         let mut queued = Peer::admitted(&endpoint, &grant);
         held.wait();
         queued.measure(&grant, 100);
@@ -1087,8 +1087,7 @@ done
     );
 
     let grant = issue().unwrap();
-    let hold_bulk_writer =
-        writer.hold(|event| matches!(event, ProvisionalWriterEvent::GrantWritten));
+    let hold_bulk_writer = hold_grant_written(&writer, &grant);
     let mut bulk = Peer::admitted(&endpoint, &grant);
     hold_bulk_writer.wait();
     bulk.measure(&grant, 110);
@@ -1176,6 +1175,13 @@ fn read_baseline_prefix(raw: &mut Stream) {
     assert!(u32::from_le_bytes(prefix) > 0);
 }
 
+fn hold_grant_written(writer: &Probe<ProvisionalWriterEvent>, grant: &NativeGrant) -> Barrier {
+    let grant = grant.clone();
+    writer.hold(move |event| {
+        matches!(event, ProvisionalWriterEvent::GrantWritten(written) if *written == grant)
+    })
+}
+
 fn verify_writer_races(
     endpoint: &Path,
     issue: impl Fn() -> NativeGrant,
@@ -1188,7 +1194,7 @@ fn verify_writer_races(
     active_id: ClientId,
 ) {
     let grant = issue();
-    let held_writer = writer.hold(|event| matches!(event, ProvisionalWriterEvent::GrantWritten));
+    let held_writer = hold_grant_written(writer, &grant);
     let mut peer = Peer::admitted(endpoint, &grant);
     held_writer.wait();
     peer.measure(&grant, 10);
@@ -1215,7 +1221,7 @@ fn verify_writer_races(
     drop(held_writer);
 
     let grant = issue();
-    let held_writer = writer.hold(|event| matches!(event, ProvisionalWriterEvent::GrantWritten));
+    let held_writer = hold_grant_written(writer, &grant);
     let mut peer = Peer::admitted(endpoint, &grant);
     held_writer.wait();
     peer.measure(&grant, 20);
