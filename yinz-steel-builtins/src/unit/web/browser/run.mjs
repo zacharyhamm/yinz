@@ -5270,7 +5270,7 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
       buttons: [...bar.querySelectorAll('button')].map((button) => {
         const r = button.getBoundingClientRect();
         return {
-          label: button.textContent, width: r.width, height: r.height,
+          label: button.innerText.trim(), width: r.width, height: r.height,
           fits: r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom &&
             Math.abs((r.top + r.bottom) / 2 - (box.top + box.bottom) / 2) < 1 && button.scrollWidth <= button.clientWidth,
         };
@@ -5283,7 +5283,9 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
     geometry.list.bottom === geometry.heightOfWindow && geometry.detail.bottom === geometry.heightOfWindow &&
     Math.abs(geometry.detail.right - width) < 0.1, `workbench row and body geometry at ${width}px: ${JSON.stringify(geometry)}`);
   check(geometry.fine !== coarse && geometry.coarse === coarse, 'Firefox did not emulate the requested pointer type');
-  const expected = ['Refresh', `${waiting} need you · Next`, '+ Start agent', 'Switch group', 'Siri ▾', 'Log out'];
+  const expected = enlarged === 26
+    ? ['Refresh', `${waiting} · Next`, '+ Start', 'Groups', 'Siri ▾', 'Log out']
+    : ['Refresh', `${waiting} need you · Next`, '+ Start agent', 'Switch group', 'Siri ▾', 'Log out'];
   expected.push(...(confirm ? ['Yes', 'Cancel'] : ['Log out all']));
   if (pushError) expected.push('!');
   const labels = geometry.buttons.map((item) => item.label);
@@ -5292,7 +5294,7 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
   `workbench buttons differ from expected: ${labels.join(', ')}`);
   check(geometry.buttons.every((button) => button.fits && button.width >= target && button.height === target),
     `a command clipped, wrapped or missed its target size: ${JSON.stringify(geometry.buttons)}`);
-  if (enlarged) check(geometry.refreshWidth >= 70, 'Firefox did not render the enlarged command text');
+  if (enlarged) check(geometry.refreshWidth >= (enlarged === 26 ? 95 : 70), 'Firefox did not render the enlarged command text');
 }
 
 async function workbenchCommands(open, coarse) {
@@ -5306,8 +5308,12 @@ async function workbenchCommands(open, coarse) {
   const filler = Array.from({ length: 18 }, (_, i) => row(fx, `live:peer:${20 + i}`, 'idle', peer));
   fx.rows = [first, ...filler, second, local];
   fx.counts = { waiting: 5 };
-  await page.addInitScript((title) => {
+  await page.addInitScript(({ title, coarse }) => {
     Object.defineProperty(window, 'PushManager', { value: undefined });
+    if (coarse) {
+      Object.defineProperty(navigator, 'platform', { value: 'MacIntel' });
+      Object.defineProperty(navigator, 'maxTouchPoints', { value: 5 });
+    }
     document.addEventListener('readystatechange', () => {
       const node = document.getElementById('yinz-config');
       if (document.readyState !== 'interactive' || !node) return;
@@ -5317,13 +5323,32 @@ async function workbenchCommands(open, coarse) {
       node.textContent = JSON.stringify({ ...config, title,
         poll: { list_ms: 600000, screen_ms: 600000, tail_ms: 600000, usage_ms: 600000 } });
     });
-  }, title);
+  }, { title, coarse });
   await openApp(page, groupRoute('reviews', 4));
   await expectSelection(page, first, 'term');
   check(await page.locator('.workbench-title').getAttribute('title') === title &&
     await textOf(page, '.workbench-session') === fx.session, 'command metadata lost the configured title or serving session');
-  await textUntil(page, '#workbench-push-status', 'does not support push', 'accessible unsupported Push feedback');
-  check(await page.locator('#workbench-push').isDisabled() && !await exists(page, '#list-header'), 'workbench exposes prior menu or unsupported Push action');
+  const guidance = coarse ? 'Share → Add to Home Screen' : 'does not support push';
+  await textUntil(page, '#workbench-push-status', guidance, 'accessible unsupported Push feedback');
+  const pushHelp = page.getByRole('button', { name: 'Push unavailable' });
+  const pushDetails = page.locator('#workbench-push-details');
+  await pushHelp.focus();
+  await page.keyboard.press('Enter');
+  await pushDetails.waitFor({ state: 'visible' });
+  check((await pushDetails.innerText()).includes(guidance) && await pushHelp.getAttribute('aria-expanded') === 'true',
+    'keyboard activation did not expose Push setup guidance');
+  await page.keyboard.press('Escape');
+  await pushDetails.waitFor({ state: 'detached' });
+  check(await activeId(page) === 'workbench-push', 'Escape did not return to Push setup');
+  if (coarse) {
+    await pushHelp.tap();
+    await pushDetails.waitFor({ state: 'visible' });
+    check((await pushDetails.innerText()).includes(guidance), 'tap did not expose the Home Screen instructions');
+    await page.tap('#list-refresh');
+    await pushDetails.waitFor({ state: 'detached' });
+  }
+  check(!await exists(page, '#list-header') && fx.count('/api/push', 'POST') === 0,
+    'unsupported Push guidance exposed the previous menu or sent a Push request');
 
   await workbenchGeometry(page, 1100, coarse);
   await page.click('#logout-all');
@@ -5491,12 +5516,17 @@ async function workbenchPush(open, enlarged = false) {
   check(await page.evaluate(() => pushStub.registrations === 1 && pushStub.gestures.length === 0), 'opening Menu duplicated work or asked permission');
   if (enlarged) {
     await page.setViewportSize({ width: 1100, height: 720 });
+    await page.locator('#workbench-bar').waitFor();
+    await workbenchGeometry(page, 1100, true, { waiting: 52, enlarged });
     await page.tap('#logout-all');
     await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, enlarged });
     await page.evaluate(() => pushStub.failRegistration());
     await textUntil(page, '#workbench-push', 'Retry Push', 'failed check while confirmation is open');
     await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, pushError: true, enlarged });
+    check(await page.getByRole('button', { name: 'Cancel' }).evaluate((button) => document.activeElement === button),
+      'Push failure moved focus away from Cancel');
     await page.getByRole('button', { name: 'Cancel' }).tap();
+    await workbenchGeometry(page, 1100, true, { waiting: 52, pushError: true, enlarged });
   } else {
     await page.evaluate(() => pushStub.failRegistration());
     await textUntil(page, '#sheet-menu [aria-label="Session notifications"] [role=status]', 'Registration interrupted.', 'registration failure');
@@ -5511,7 +5541,7 @@ async function workbenchPush(open, enlarged = false) {
   await push.tap();
   await textUntil(page, '#workbench-push-status', 'Notifications are blocked', 'denied Push permission');
   const errorButton = page.getByRole('button', { name: 'Push error details' });
-  const errorDetails = page.locator('#workbench-push-error');
+  const errorDetails = page.locator('#workbench-push-details');
   await errorButton.tap();
   await errorDetails.waitFor({ state: 'visible' });
   check((await errorDetails.innerText()).includes('Allow notifications for Yinz in your device settings.'),
@@ -5781,7 +5811,31 @@ async function workbenchLogout(open, transportError = false) {
     if (!transportError) {
       await until('native logout revoked the bearer before the response was delivered', () => responses.length === 1);
       check(responses[0] === 204, 'native logout-all did not confirm revocation');
-      await revoke.click();
+      const progress = page.locator('#workbench-logout-progress');
+      const liveStatus = page.locator('#toast[role="status"]');
+      await progress.waitFor({ state: 'visible' });
+      check((await progress.innerText()).includes('Signing out on all devices') &&
+        (await liveStatus.textContent()).includes('Signing out on all devices'),
+      'pending logout lacks visible or announced progress');
+      await until('sign-out progress receives focus', () => activeId(page).then((id) => id === 'workbench-logout-progress'));
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Enter');
+      check(!await confirmation.count() && !await exists(page, '#logout-all, #logout') && attempts === 1,
+        'submitted logout still offered a confirmation or repeated a request');
+      for (const width of [1099, 719]) {
+        await page.setViewportSize({ width, height: 720 });
+        await page.locator('#list-header').waitFor();
+        check(await liveStatus.evaluate((node) => node.classList.contains('toast-visible') &&
+          getComputedStyle(node).clipPath === 'none'), 'resizing hid sign-out progress');
+        await page.click('#menu-button');
+        await page.locator('#sheet-menu').waitFor();
+        check(!await exists(page, '#logout-all, #logout, #sheet-logout-all'), 'resizing re-enabled sign-out while pending');
+        await page.keyboard.press('Escape');
+      }
+      await page.setViewportSize({ width: 1100, height: 720 });
+      await progress.waitFor({ state: 'visible' });
+      check(!await confirmation.count() && !await exists(page, '#logout-all, #logout') && attempts === 1,
+        'returning to desktop restored an already submitted confirmation');
       const before = fx.count('/api/agents');
       const revoked = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/agents' && response.status() === 401);
       await page.click('#list-refresh');
@@ -5914,9 +5968,11 @@ async function main() {
   await scenario('workbench launch after destination group closes', (open) => manageClosedLaunchGroup(open, false, 1100));
   await scenario('workbench Push shares state and recovers from errors', workbenchPush);
   await scenario('workbench Push resume preserves endpoint ownership across sign-ins', workbenchPushOwnership);
-  await scenario('workbench command row and Push with enlarged text', (open) => workbenchPush(open, true), {
-    firefoxUserPrefs: { 'font.minimum-size.x-western': 20 },
-  });
+  for (const minimum of [20, 26]) {
+    await scenario(`workbench command row and Push with enlarged text (${minimum}px)`, (open) => workbenchPush(open, minimum), {
+      firefoxUserPrefs: { 'font.minimum-size.x-western': minimum },
+    });
+  }
   await scenario('workbench Siri disclosure, actions and keyboard access', workbenchSiri);
   await scenario('compact agent list 1024px desktop', (open) => compactAgentList(open, 1024, 'light'));
   await scenario('short phone viewport with a long retry and sparse cached card', cachedAgentList);

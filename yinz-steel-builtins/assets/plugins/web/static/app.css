@@ -153,6 +153,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   opacity: 0; pointer-events: none; transition: opacity 0.2s, transform 0.2s;
 }
 .toast-visible { opacity: 1; transform: translate(-50%, 0); }
+.desktop-workbench + .logout-progress { clip-path: inset(50%); }
 .connecting { padding: 48px 16px; display: grid; gap: 12px; text-align: center; }
 
 /* Agents list */
@@ -601,7 +602,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   box-shadow: inset 0 -1px var(--border);
   background: var(--surface);
   white-space: nowrap;
-  /* Keep full command labels in one row when the browser enlarges text. */
+  container-type: inline-size;
   font-family: system-ui, sans-serif;
   font-size: 13px;
   position: relative;
@@ -626,9 +627,15 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .workbench-session { max-width: 21ch; display: block; }
 .workbench-status { flex: 0 1 min(17ch, 11vw); }
 .workbench-bar .need-count { color: var(--waiting); font-size: inherit; }
+.workbench-short-label { display: none; }
+/* Use shorter labels when the available width is small relative to rendered text. */
+@container (inline-size < 92ch) {
+  .workbench-full-label { display: none; }
+  .workbench-short-label { display: inline; }
+}
 .workbench-push-error { color: var(--danger); border-color: var(--danger); font-weight: 700; }
 .workbench-confirm { display: flex; align-items: center; gap: inherit; }
-.workbench-disclosure { position: relative; flex: none; }
+.workbench-disclosure { position: relative; flex: none; display: flex; gap: inherit; }
 .workbench-popover {
   position: absolute;
   top: calc(100% + 5px);

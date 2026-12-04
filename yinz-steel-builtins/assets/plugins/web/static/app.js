@@ -269,6 +269,8 @@ function App({ initialNotice }) {
   const [route, setRoute] = useState(currentRoute);
   const [toast, setToast] = useState(null);
   const [notice, setNoticeText] = useState(initialNotice);
+  const [logoutAllPending, setLogoutAllPending] = useState(false);
+  const logoutProgress = logoutAllPending ? 'Signing out on all devices…' : '';
   const handleHash = useRef(null);
   const navigationVersion = useRef(0);
   useLayoutEffect(() => {
@@ -347,16 +349,19 @@ function App({ initialNotice }) {
     },
     canGoBack: () => !!window.history.state && window.history.state.yinzBack === true,
     navigationVersion: () => navigationVersion.current,
+    logoutProgress,
     async logout(all) {
       if (loggingOut || leaving) return;
       loggingOut = true;
+      if (all) setLogoutAllPending(true);
       const r = await api.logout({ all });
       toLogin(logoutNotice({ ...r, all }));
     },
   };
   return html`<div class="app">
     <${AgentPages} route=${route} env=${env} />
-    <div class=${cx('toast', toast && 'toast-visible')} id="toast" role="status" aria-live="polite">${toast ? toast.text : ''}</div>
+    <div class=${cx('toast', (toast || logoutProgress) && 'toast-visible', logoutProgress && 'logout-progress')}
+      id="toast" role="status" aria-live="polite">${logoutProgress || toast?.text || ''}</div>
   </div>`;
 }
 

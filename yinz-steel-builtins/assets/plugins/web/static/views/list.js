@@ -467,8 +467,10 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
       <div class="menu-list">
         <button type="button" class="button menu-item" onClick=${() => { setMenu(false); setSiri(true); }}>Add to Siri</button>
         <${Notifications} push=${env.push} />
-        <button type="button" class="button menu-item" id="logout" onClick=${() => { setMenu(false); env.logout(false); }}>Log out</button>
-        <button type="button" class="button menu-item" id="logout-all" onClick=${() => { setMenu(false); setConfirmAll(true); }}>Log out everywhere</button>
+        ${!env.logoutProgress ? html`
+          <button type="button" class="button menu-item" id="logout" onClick=${() => { setMenu(false); env.logout(false); }}>Log out</button>
+          <button type="button" class="button menu-item" id="logout-all" onClick=${() => { setMenu(false); setConfirmAll(true); }}>Log out everywhere</button>
+        ` : null}
       </div>
     <//>` : null}
     ${!desktop && siri ? html`<${SiriSetup} operation=${env.siri} onClose=${() => setSiri(false)} />` : null}

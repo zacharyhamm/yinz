@@ -562,13 +562,17 @@ page; authenticated pages, agent output and API responses are never cached.
 
 ### Push notifications on iPhone and iPad
 
-Open the HTTPS Serve URL in Safari, choose **Share → Add to Home Screen**, and
-open Yinz from that icon. Sign in, then choose **Menu → Enable notifications**
-and allow the system permission prompt. iOS/iPadOS 16.4 or later is required.
-Other browsers with Web Push support can enable notifications from the same menu
-or select **Push: Off** in the desktop command bar. Yinz requests permission when
-you choose to enable notifications. Choose **Disable notifications** or **Push: On**
-to turn off delivery for this device. Logging out revokes delivery for that sign-in.
+When your browser cannot enable Push, choose **Push unavailable** or
+**Push help** in the desktop command bar, or open **Menu** on a narrower screen
+to see setup guidance.
+On iPhone or iPad, open the HTTPS Serve URL in Safari, choose
+**Share → Add to Home Screen**, and open Yinz from that icon. iOS/iPadOS 16.4 or
+later is required.
+
+Sign in, then choose **Push: Off** in the desktop command bar or
+**Menu → Enable notifications** and allow the system permission prompt.
+Choose **Push: On** or **Disable notifications** to turn off delivery for this
+device. Logging out revokes delivery for that sign-in.
 
 Every unsuppressed session notification is sent, including toast-only and desktop
 notifications from detached sessions, across all local sessions using the same
