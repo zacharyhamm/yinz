@@ -826,6 +826,7 @@ fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_u
     use nix::poll::{poll, PollFd, PollFlags};
     use std::os::{fd::AsFd, unix::net::UnixListener};
     use yinz_process::{pty_host::protocol, questions::Submission};
+    use yinz_types::web::MAX_RESPONSE_BODY;
 
     #[derive(serde::Deserialize)]
     enum LegacyMessage {
@@ -852,6 +853,21 @@ fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_u
         "command": "printf fixture > fixture.txt",
         "nested": (0..80).fold(json!("leaf"), |value, _| Value::Array(vec![value])),
     });
+    let oversized_permission = json!({
+        "kind": "tool",
+        "name": "Bash",
+        "input": {
+            "command": "printf fixture",
+            "nested": (0..100).fold(json!(vec![0; 24_000]), |value, _| Value::Array(vec![value])),
+        },
+    });
+    assert!(oversized_permission.to_string().len() < 64 * 1024 - 256);
+    assert!(
+        serde_json::to_string_pretty(&oversized_permission["input"])
+            .unwrap()
+            .len()
+            > MAX_RESPONSE_BODY
+    );
     // Only the supervisor's successful null reply confirms closure.
     for (reference, supervisor_reply) in [
         (None, None),
@@ -876,6 +892,10 @@ fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_u
             Some(json!({"token":"third","permission":{
                 "kind":"plan","plan":"# Fixture plan"
             }})),
+        ),
+        (
+            Some(owner),
+            Some(json!({"token":"oversized","permission":oversized_permission})),
         ),
     ] {
         let permission = supervisor_reply
@@ -944,6 +964,7 @@ fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_u
             }
             let response = handle(&request.to_string(), ClientId::new(1), &senders, &data);
             let envelope = json!({"id":"history","reply":response}).to_string();
+            assert!(envelope.len() <= MAX_RESPONSE_BODY);
             let decoded = steel
                 .invoke("yinz-json-parse", vec![json!(envelope)])
                 .unwrap();
@@ -966,8 +987,13 @@ fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_u
                 assert_eq!(preview["name"], "Bash");
                 assert!(preview.get("input").is_none());
                 let preview = preview["input_preview"].as_str().unwrap();
-                assert!(preview.starts_with("{\n  \"command\": "));
-                assert_eq!(serde_json::from_str::<Value>(preview).unwrap(), input);
+                let original = &group["permission"]["input"];
+                if group["token"] == "oversized" {
+                    assert_eq!(preview, original.to_string());
+                } else {
+                    assert!(preview.starts_with("{\n  \"command\": "));
+                }
+                assert_eq!(&serde_json::from_str::<Value>(preview).unwrap(), original);
             } else {
                 assert_eq!(pending, supervisor_reply.as_ref());
             }

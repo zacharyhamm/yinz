@@ -30,6 +30,8 @@ use yinz_types::{
     internal_ids::ClientId,
 };
 
+const MAX_TOOL_PREVIEW_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WebLaunch {
@@ -1632,13 +1634,22 @@ fn execute(
                             && let Some(fields) = permission.as_object_mut()
                             && let Some(input) = fields.remove("input")
                         {
-                            // Tool arguments can exceed the Steel JSON bridge's nesting limit.
-                            let preview = serde_json::to_string_pretty(&input).map_err(|e| {
-                                error(
-                                    "failed",
-                                    format!("Cannot format tool permission input: {e}"),
-                                )
-                            })?;
+                            // Keep nested arguments in a string for the Steel JSON bridge.
+                            // Indentation can inflate a valid input beyond the web response limit.
+                            let preview = serde_json::to_string_pretty(&input)
+                                .and_then(|pretty| {
+                                    if pretty.len() <= MAX_TOOL_PREVIEW_BYTES {
+                                        Ok(pretty)
+                                    } else {
+                                        serde_json::to_string(&input)
+                                    }
+                                })
+                                .map_err(|e| {
+                                    error(
+                                        "failed",
+                                        format!("Cannot format tool permission input: {e}"),
+                                    )
+                                })?;
                             fields.insert("input_preview".into(), Value::String(preview));
                         }
                         page["live"]["pending_permission"] = group;
