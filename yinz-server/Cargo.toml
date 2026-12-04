@@ -42,6 +42,8 @@ libc = { workspace = true }
 nix = { workspace = true, features = ["fs", "hostname", "poll", "process", "signal", "socket", "term", "uio", "user"] }
 
 [dev-dependencies]
+yinz-bus = { path = "../yinz-bus", features = ["native-update-test-support"] }
+yinz-screen = { path = "../yinz-screen", features = ["native-update-test-support"] }
 yinz-server-os = { path = "../yinz-server-os" }
 yinz-client = { path = "../yinz-client", features = ["attachment-test-support"] }
 yinz-steel-builtins = { path = "../yinz-steel-builtins" }

@@ -13,12 +13,103 @@ pub const RESUME_ARG: &str = "--resume-client";
 /// Native replacement protocol and versioned record support. Kept separate from ANSI restart.
 pub const NATIVE_RESUME_REVISION: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeClaim {
     pub attempt: uuid::Uuid,
     pub generation: u32,
     pub destination: crate::session_update::ServerIdentity,
+}
+
+impl std::fmt::Debug for NativeClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeClaim")
+            .field("generation", &self.generation)
+            .field("destination", &self.destination)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeGrant {
+    pub revision: u32,
+    pub operation: String,
+    pub source_client: crate::data::ClientId,
+    pub claim: NativeClaim,
+}
+
+pub const NATIVE_BASELINE_CELL_LIMIT: usize = 262_144;
+pub const NATIVE_BASELINE_BYTE_LIMIT: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeMeasurement {
+    pub revision: u64,
+    pub cols: u32,
+    pub rows: u32,
+    pub window_pixels: Option<[u32; 2]>,
+    pub cell_pixels: Option<[u32; 2]>,
+}
+
+impl NativeMeasurement {
+    pub fn is_valid(self) -> bool {
+        let axis = |n| (1..=u32::from(u16::MAX)).contains(&n);
+        self.revision != 0
+            && axis(self.cols)
+            && axis(self.rows)
+            && self.cols as usize * self.rows as usize <= NATIVE_BASELINE_CELL_LIMIT
+            && [self.window_pixels, self.cell_pixels]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .all(|component| component != 0)
+            && self
+                .window_pixels
+                .zip(self.cell_pixels)
+                .is_none_or(|([width, height], [w, h])| {
+                    width / self.cols == w && height / self.rows == h
+                })
+    }
+
+    pub fn size(self) -> crate::pane_size::Size {
+        crate::pane_size::Size {
+            cols: self.cols as usize,
+            rows: self.rows as usize,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeControl {
+    pub grant: NativeGrant,
+    pub control: NativeControlKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum NativeControlKind {
+    Measure(NativeMeasurement),
+    Ack {
+        measurement: u64,
+        sequence: u64,
+        receipt: uuid::Uuid,
+    },
+    Cancel,
+}
+
+/// Each baseline is a complete standalone native snapshot. Reset the decoder
+/// before applying it. The outer sequence and receipt identify the ACK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeBaselineHeader {
+    pub grant: NativeGrant,
+    pub measurement: NativeMeasurement,
+    pub sequence: u64,
+    pub receipt: uuid::Uuid,
+    pub tab: crate::internal_ids::TabId,
+    pub pane: crate::pane_id::PaneId,
 }
 
 /// Immutable identity of one server-built archive.

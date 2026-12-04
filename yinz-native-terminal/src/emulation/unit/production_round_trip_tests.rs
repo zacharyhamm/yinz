@@ -1209,3 +1209,43 @@ mod shifts {
         assert_eq!(held.len(), 1);
     }
 }
+
+#[test]
+fn native_update_provisional_snapshot_decode() {
+    use crate::emulation::terminal::TerminalState;
+    use yinz_terminal::output::{provisional_agreement, serialize_provisional_snapshot};
+    use yinz_types::structured_render::{GeometryRecord, PaneRect, PANE_FOCUSED};
+
+    for (cols, rows, marker) in [(9, 3, 'A'), (5, 7, 'B')] {
+        let rect = PaneRect {
+            x: 1,
+            y: 0,
+            cols: cols - 1,
+            rows,
+            flags: PANE_FOCUSED,
+            ..Default::default()
+        };
+        let frame = serialize_provisional_snapshot(
+            Size {
+                cols: cols.into(),
+                rows: rows.into(),
+            },
+            GeometryRecord { panes: vec![rect] },
+            vec![CharacterChunk::new(
+                vec![TerminalCharacter::new_singlewidth(marker)],
+                1,
+                0,
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            yinz_types::structured_render::frame_sequence(&frame),
+            Some(1)
+        );
+        let mut viewer = TerminalState::new(rows.into(), cols.into());
+        viewer.negotiate(provisional_agreement(), None);
+        viewer.apply_frame(&frame).unwrap();
+        assert_eq!(viewer.geometry().panes, vec![rect]);
+        assert_eq!(viewer.screen().text_at(0, 1), marker.to_string());
+    }
+}

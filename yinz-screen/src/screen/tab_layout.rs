@@ -423,6 +423,7 @@ impl Screen {
         let layout_failed = applied.is_err();
         if let Err(error) = applied {
             if self.transfer.migration_tab_pending(tab_id) {
+                self.disarm_provisional_text();
                 self.transfer.fail_migration_adoption(format!(
                     "migration layout {tab_id} failed: {error:#}"
                 ));

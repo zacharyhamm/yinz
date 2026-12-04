@@ -437,6 +437,12 @@ pub trait RemotePanes: Send + Sync {
 /// Server-side client connections and ordered output delivery.
 pub trait ClientTransport: Send + Sync {
     fn send_to_client(&self, client_id: ClientId, msg: ServerToClientMsg) -> Result<()>;
+    fn classify_provisional(&self, _client: ClientId) -> Result<crate::native_update::Transport> {
+        Err(anyhow!("provisional transport is unavailable"))
+    }
+    fn write_provisional(&self, _work: crate::native_update::WriteWork) -> bool {
+        false
+    }
     fn set_native_refusal_wake(&self, _client: ClientId, _wake: RenderReady) {}
     fn native_drain(&self, _client: ClientId) -> Option<(u64, std::time::Instant)> {
         None

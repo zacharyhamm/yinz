@@ -179,6 +179,11 @@ const SEND_QUEUE_RENDER_BYTE_CAPACITY: usize = 1024;
 /// A pending pane render may be delivered after a `SubscribedPaneClosed` for
 /// the same pane; clients must tolerate that race anyway, since pane closure
 /// always races in-flight updates.
+enum QueuedWrite {
+    Ordinary(ServerToClientMsg),
+    Provisional(yinz_bus::native_update::WriteWork),
+}
+
 struct CoalescingSendQueue {
     state: Mutex<SendQueueState>,
     message_available: Condvar,
@@ -186,6 +191,8 @@ struct CoalescingSendQueue {
 
 #[derive(Default)]
 struct SendQueueState {
+    provisional: bool,
+    provisional_work: Option<yinz_bus::native_update::WriteWork>,
     control: VecDeque<ServerToClientMsg>,
     last_native: u64,
     writable_prefix: u64,
@@ -334,7 +341,7 @@ impl CoalescingSendQueue {
     /// Returns readiness work for the caller to run after releasing the sender registry.
     fn push_deferred(&self, msg: ServerToClientMsg) -> (SendQueuePush, Option<RenderReady>) {
         let mut state = self.recover_state(self.state.lock());
-        if state.drain.is_some() {
+        if state.provisional || state.drain.is_some() {
             return (SendQueuePush::NativeSealed, None);
         }
         if let ServerToClientMsg::RenderFrame { frame } = &msg
@@ -412,10 +419,26 @@ impl CoalescingSendQueue {
         notify(ready);
         outcome
     }
+    fn push_provisional(&self, work: yinz_bus::native_update::WriteWork) -> bool {
+        let permit = work.permit.clone();
+        permit.enqueue(work.slot, || {
+            let mut state = self.recover_state(self.state.lock());
+            if state.closed || !state.provisional || state.provisional_work.is_some() {
+                return false;
+            }
+            state.provisional_work = Some(work);
+            self.message_available.notify_one();
+            true
+        })
+    }
+
     /// Blocks until a message is available; `None` once closed and drained.
-    fn pop(&self) -> Option<ServerToClientMsg> {
+    fn next(&self) -> Option<QueuedWrite> {
         let mut state = self.recover_state(self.state.lock());
         loop {
+            if let Some(work) = state.provisional_work.take() {
+                return Some(QueuedWrite::Provisional(work));
+            }
             if let Some(msg) = state.control.pop_front() {
                 if matches!(
                     &msg,
@@ -434,7 +457,7 @@ impl CoalescingSendQueue {
                 let ready = state.take_render_ready();
                 drop(state);
                 notify(ready);
-                return Some(msg);
+                return Some(QueuedWrite::Ordinary(msg));
             }
             if let Some((_, msg)) = state.pending_pane_renders.pop_first() {
                 let (kind, render_bytes) = message_size_and_kind(&msg);
@@ -446,7 +469,7 @@ impl CoalescingSendQueue {
                 let ready = state.take_render_ready();
                 drop(state);
                 notify(ready);
-                return Some(msg);
+                return Some(QueuedWrite::Ordinary(msg));
             }
             if state.closed {
                 let ready = state.take_render_ready();
@@ -457,12 +480,24 @@ impl CoalescingSendQueue {
             state = self.recover_state(self.message_available.wait(state));
         }
     }
+    #[cfg(test)]
+    fn pop(&self) -> Option<ServerToClientMsg> {
+        match self.next()? {
+            QueuedWrite::Ordinary(message) => Some(message),
+            QueuedWrite::Provisional(_) => panic!("expected an ordinary queued message"),
+        }
+    }
     fn close(&self) {
         let mut state = self.recover_state(self.state.lock());
         state.closed = true;
         self.message_available.notify_all();
         let ready = state.take_render_ready();
+        let abandoned = state.provisional_work.take();
         drop(state);
+        if let Some(work) = abandoned {
+            work.completion
+                .finish(yinz_bus::native_update::WriteResult::Failed);
+        }
         notify(ready);
     }
     fn finish_send(&self) {
@@ -568,8 +603,23 @@ impl LiveWriters {
     }
 }
 
+#[derive(Default)]
+struct DrainRegistration {
+    active: std::sync::atomic::AtomicBool,
+    writers: Arc<LiveWriters>,
+}
+
+impl DrainRegistration {
+    fn finish(&self) {
+        if self.active.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            self.writers.deregister();
+        }
+    }
+}
+
 struct ClientSender {
     queue: Arc<CoalescingSendQueue>,
+    drain_registration: Arc<DrainRegistration>,
     /// The connection's socket, kept only so that `remove_client` can shut its
     /// read half down. See `shutdown_reads`.
     stream_fd: std::os::fd::OwnedFd,
@@ -628,11 +678,10 @@ impl ClientSender {
         // A failure means the peer already went away, which is the outcome we
         // wanted anyway.
         use std::os::fd::AsRawFd;
-        let abandoned = self
-            .queue
-            .recover_state(self.queue.state.lock())
-            .drain
-            .is_some();
+        let abandoned = {
+            let state = self.queue.recover_state(self.queue.state.lock());
+            state.provisional || state.drain.is_some()
+        };
         let how = if abandoned {
             libc::SHUT_RDWR
         } else {
@@ -673,7 +722,11 @@ impl ClientSender {
         // drain one complete IPC packet. Idle expiry is owned by the server loop.
         sender.set_send_timeout(Some(Duration::from_secs(1)))?;
         live_writers.register();
-        let finished_writers = live_writers.clone();
+        let drain_registration = Arc::new(DrainRegistration {
+            active: std::sync::atomic::AtomicBool::new(true),
+            writers: live_writers,
+        });
+        let writer_registration = drain_registration.clone();
         let worker = std::thread::Builder::new().name(format!("client-writer-{client_id}")).spawn(move || {
             let err_context = || format!("failed to send message to client {client_id}");
             let mut first_message = true;
@@ -683,7 +736,37 @@ impl ClientSender {
             let shutdown = |how| { unsafe { libc::shutdown(writer_fd.as_raw_fd(), how) }; };
             let mut written_prefix = 0;
             let mut broken = false;
-            while let Some(msg) = writer_queue.pop() {
+            while let Some(work) = writer_queue.next() {
+                let msg = match work {
+                    QueuedWrite::Ordinary(message) => message,
+                    QueuedWrite::Provisional(work) => {
+                        use yinz_bus::native_update::{SendStart, WriteResult};
+                        let mut gate = SendStart::Revoked;
+                        let result = sender.send_provisional_until(
+                            work.message,
+                            wire_limit.min(yinz_types::update_client::NATIVE_BASELINE_BYTE_LIMIT),
+                            work.permit.deadline,
+                            || {
+                                gate = work.permit.start(work.slot);
+                                gate == SendStart::Proceed
+                            },
+                        );
+                        let result = match result {
+                            Ok(true) if work.permit.live() => WriteResult::Written,
+                            Ok(false) if gate == SendStart::Superseded => WriteResult::SupersededBeforeWrite,
+                            _ => WriteResult::Failed,
+                        };
+                        let terminal = work.close_after || result == WriteResult::Failed;
+                        if terminal {
+                            work.permit.abort();
+                        }
+                        work.completion.finish(result);
+                        if terminal {
+                            break;
+                        }
+                        continue;
+                    },
+                };
                 let started_at = Instant::now();
                 let (message_kind, render_bytes) = message_size_and_kind(&msg);
                 let is_render = matches!(&msg, ServerToClientMsg::Render { .. } | ServerToClientMsg::RenderFrame { .. });
@@ -760,7 +843,8 @@ impl ClientSender {
                 if let Some(seq) = native_seq { written_prefix = seq; }
             }
             let started_at = Instant::now();
-            if !broken {
+            let provisional = writer_queue.recover_state(writer_queue.state.lock()).provisional;
+            if !broken && !provisional {
                 let reason = writer_queue.recover_state(writer_queue.state.lock()).terminal_reason.take();
                 let draining = reason.is_some();
                 let result = sender.send_server_msg_observing(ServerToClientMsg::Exit { exit_reason: reason.map_or(ExitReason::Disconnect, ExitReason::Error) }, yinz_ipc::MAX_IPC_FRAME_LEN, || {}, || {});
@@ -775,13 +859,17 @@ impl ClientSender {
             }
             // Last thing this thread does: from here on the socket has
             // everything it was ever going to get.
-            finished_writers.deregister();
+            writer_registration.finish();
         });
         if let Err(error) = worker {
-            live_writers.deregister();
+            drain_registration.finish();
             return Err(error);
         }
-        Ok(ClientSender { queue, stream_fd })
+        Ok(ClientSender {
+            queue,
+            stream_fd,
+            drain_registration,
+        })
     }
 }
 
@@ -1789,6 +1877,53 @@ impl ClientTransport for ServerOsInputOutput {
         }
         false
     }
+    fn classify_provisional(&self, client: ClientId) -> Result<yinz_bus::native_update::Transport> {
+        use std::os::fd::AsRawFd;
+        let senders = self.lock_client_senders();
+        let sender = senders.get(&client).context("no provisional writer")?;
+        let fd = sender.stream_fd.try_clone();
+        let queue = sender.queue.clone();
+        let mut state = queue.recover_state(queue.state.lock());
+        anyhow::ensure!(!state.provisional, "writer already classified");
+        let available = !state.closed
+            && state.drain.is_none()
+            && state.control.is_empty()
+            && state.pending_pane_renders.is_empty()
+            && state.in_flight.is_none();
+        state.provisional = true;
+        state.refusal_wake = None;
+        state.render_ready = None;
+        if !available {
+            state.control.clear();
+            state.pending_pane_renders.clear();
+            state.render_bytes = 0;
+            state.queued_renders = 0;
+            state.closed = true;
+            queue.message_available.notify_all();
+        }
+        drop(state);
+        sender.drain_registration.finish();
+        anyhow::ensure!(available, "writer has ordinary traffic");
+        let fd = fd.context("duplicate provisional socket")?;
+        Ok(yinz_bus::native_update::Transport::new(move || {
+            // The descriptor is owned by this transport and can never designate a retry.
+            unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
+            queue.close();
+        }))
+    }
+    fn write_provisional(&self, work: yinz_bus::native_update::WriteWork) -> bool {
+        let capacity = match &work.message {
+            ServerToClientMsg::NativeUpdateBaseline { frame, .. } => frame.capacity(),
+            _ => 0,
+        };
+        if capacity > yinz_types::update_client::NATIVE_BASELINE_BYTE_LIMIT {
+            return false;
+        }
+        let Some(queue) = self.client_queue(work.permit.owner) else {
+            return false;
+        };
+        queue.push_provisional(work)
+    }
     fn new_client(
         &mut self,
         client_id: ClientId,
@@ -1860,12 +1995,17 @@ impl ClientTransport for ServerOsInputOutput {
             .map(|queue| queue.render_backlog_and_notify(threshold, Some(ready)))
     }
     fn flush_client_writers(&self, deadline: Duration) {
-        // Closing each queue is what lets a writer thread finish: `pop` returns
-        // `None` once the queue is closed and drained. Closed after the registry is
-        // released, since closing runs any armed render-ready callback.
+        // Provisional writers are hard-aborted by their owner and do not
+        // participate in ordinary output drain.
         let queues: Vec<_> = self
             .lock_client_senders()
             .values()
+            .filter(|sender| {
+                !sender
+                    .queue
+                    .recover_state(sender.queue.state.lock())
+                    .provisional
+            })
             .map(|sender| sender.queue.clone())
             .collect();
         for queue in queues {

@@ -2212,6 +2212,7 @@ mod layout_watcher;
 mod lent_slots;
 mod mouse;
 mod native_scene;
+mod native_update;
 mod nested_sessions;
 mod new_pane_placement;
 mod notification_activation;

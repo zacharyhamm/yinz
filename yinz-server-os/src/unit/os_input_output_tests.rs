@@ -798,6 +798,7 @@ mod coalescing_send_queue {
         server.client_senders.lock().unwrap().insert(
             client,
             ClientSender {
+                drain_registration: Arc::default(),
                 queue: queue.clone(),
                 stream_fd: socket.into(),
             },
@@ -838,6 +839,7 @@ mod coalescing_send_queue {
                 let old = server.lock_client_senders().insert(
                     client,
                     ClientSender {
+                        drain_registration: Arc::default(),
                         queue: replacement,
                         stream_fd: socket.into(),
                     },
@@ -873,6 +875,7 @@ mod coalescing_send_queue {
         server.client_senders.lock().unwrap().insert(
             client,
             ClientSender {
+                drain_registration: Arc::default(),
                 queue: queue.clone(),
                 stream_fd: socket.into(),
             },
@@ -919,6 +922,7 @@ mod coalescing_send_queue {
             server.client_senders.lock().unwrap().insert(
                 client,
                 ClientSender {
+                    drain_registration: Arc::default(),
                     queue: queue.clone(),
                     stream_fd: socket.into(),
                 },
@@ -963,6 +967,7 @@ mod coalescing_send_queue {
         server.client_senders.lock().unwrap().insert(
             client,
             ClientSender {
+                drain_registration: Arc::default(),
                 queue: queue.clone(),
                 stream_fd: socket.into(),
             },
@@ -1649,7 +1654,7 @@ mod client_writer_flush {
         yinz_ipc::ipc::IpcSenderWithContext, yinz_ipc::ipc::ServerToClientMsg,
     };
 
-    fn socket_pair() -> (
+    pub(super) fn socket_pair() -> (
         tempfile::TempDir,
         interprocess::local_socket::Stream,
         interprocess::local_socket::Stream,
@@ -2979,4 +2984,200 @@ fn supervisor_theme_forwards_remote_event() {
     );
     connection.mark_transport_lost();
     assert!(server.retain_agent_theme(id, event).is_err());
+}
+
+#[test]
+fn native_update_provisional_writer_completion() {
+    use interprocess::local_socket::Stream;
+    use std::{
+        io::Read,
+        os::fd::{AsFd, AsRawFd},
+        time::{Duration, Instant},
+    };
+    use yinz_bus::native_update::{
+        Completion, ReceiptEpoch, Transport, WritePermit, WriteResult, WriteWork,
+    };
+    use yinz_ipc::ipc::{IpcReceiverWithContext, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
+    use yinz_types::{render_negotiation::AttachmentGeneration, update_client::*};
+
+    for (expected, stalled) in [
+        (WriteResult::Written, false),
+        (WriteResult::Failed, false),
+        (WriteResult::Failed, true),
+        (WriteResult::SupersededBeforeWrite, false),
+    ] {
+        let (_dir, server, mut peer) = client_writer_flush::socket_pair();
+        let Stream::UdSocket(socket) = &server;
+        nix::sys::socket::setsockopt(socket, nix::sys::socket::sockopt::SndBuf, &4096).unwrap();
+        let owner = crate::ClientId::for_attachment(19, AttachmentGeneration([5; 16]));
+        let grant = NativeGrant {
+            revision: NATIVE_RESUME_REVISION,
+            operation: "8a2328e7-6ecc-4ecb-9534-31228ac5a5ad".to_owned(),
+            source_client: crate::ClientId::new(3),
+            claim: NativeClaim {
+                attempt: "80b18ee3-2902-4134-98a2-80989dba2280".parse().unwrap(),
+                generation: 3,
+                destination: yinz_types::session_update::ServerIdentity {
+                    server_pid: std::process::id(),
+                    server_instance: "writer-test".to_owned(),
+                },
+            },
+        };
+        let measurement = NativeMeasurement {
+            revision: 1,
+            cols: 80,
+            rows: 24,
+            window_pixels: None,
+            cell_pixels: None,
+        };
+        let frame = vec![0x2a; 1024 * 1024];
+        let message = ServerToClientMsg::NativeUpdateBaseline {
+            frame,
+            header: NativeBaselineHeader {
+                grant: grant.clone(),
+                measurement,
+                sequence: 1,
+                receipt: "7fd3af5d-e624-4b43-98ae-0f39c2f0d92c".parse().unwrap(),
+                tab: yinz_types::internal_ids::TabId::new(9),
+                pane: yinz_types::pane_id::PaneId::Terminal(
+                    yinz_types::internal_ids::TerminalId::new(3),
+                ),
+            },
+        };
+        if expected == WriteResult::SupersededBeforeWrite {
+            let queue = Arc::new(CoalescingSendQueue::new());
+            queue.state.lock().unwrap().provisional = true;
+            let epoch = ReceiptEpoch::new();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let fd = socket.as_fd().try_clone_to_owned().unwrap();
+            let abort_fd = fd.try_clone().unwrap();
+            let abort_queue = queue.clone();
+            let permit = WritePermit::new(
+                epoch.clone(),
+                owner,
+                deadline,
+                Some(grant),
+                Transport::new(move || {
+                    let _ = nix::sys::socket::shutdown(
+                        abort_fd.as_raw_fd(),
+                        nix::sys::socket::Shutdown::Both,
+                    );
+                    abort_queue.close();
+                }),
+            )
+            .unwrap();
+            let (wake, notifications) = yinz_runtime::channels::bounded(1);
+            let completion = Completion::new(&wake);
+            assert!(permit.measure(1));
+            assert!(queue.push_provisional(WriteWork {
+                permit: permit.clone(),
+                slot: (1, 1),
+                message: message.clone(),
+                completion: completion.clone(),
+                close_after: false,
+            }));
+            // The queued envelope is still held when the same owner measures again.
+            assert!(permit.measure(2));
+            let _writer = ClientSender::with_queue(
+                owner,
+                IpcSenderWithContext::new(server),
+                Arc::default(),
+                fd,
+                queue.clone(),
+                yinz_ipc::MAX_IPC_FRAME_LEN,
+            )
+            .unwrap();
+            notifications.recv_deadline(deadline).unwrap();
+            assert_eq!(completion.take(), Some(WriteResult::SupersededBeforeWrite));
+            permit.release((1, 1));
+
+            let ServerToClientMsg::NativeUpdateBaseline { mut header, .. } = message else {
+                panic!("expected envelope");
+            };
+            header.measurement.revision = 2;
+            header.sequence = 2;
+            let newest = ServerToClientMsg::NativeUpdateBaseline {
+                header,
+                frame: vec![42],
+            };
+            assert!(queue.push_provisional(WriteWork {
+                permit: permit.clone(),
+                slot: (2, 2),
+                message: newest.clone(),
+                completion: completion.clone(),
+                close_after: false,
+            }));
+            let mut receiver = IpcReceiverWithContext::<ServerToClientMsg>::new(peer);
+            assert_eq!(
+                receiver.recv_server_msg_until(deadline).msg().unwrap().0,
+                newest
+            );
+            notifications.recv_deadline(deadline).unwrap();
+            assert_eq!(completion.take(), Some(WriteResult::Written));
+            epoch.revoke();
+            assert!(receiver.recv_server_msg_until(deadline).is_eof());
+            continue;
+        }
+        let mut os = super::get_server_os_input().unwrap();
+        let _incoming = os.new_client(owner, server).unwrap();
+        let transport = os.classify_provisional(owner).unwrap();
+        assert!(os.live_writers.wait_until_drained(Duration::ZERO));
+        let deadline = Instant::now() + Duration::from_secs(if stalled { 4 } else { 15 });
+        let epoch = ReceiptEpoch::new();
+        let permit = WritePermit::new(epoch, owner, deadline, Some(grant), transport).unwrap();
+        let (wake, notifications) = yinz_runtime::channels::bounded(1);
+        let completion = Completion::new(&wake);
+        assert!(permit.measure(1));
+        let work = WriteWork {
+            permit: permit.clone(),
+            slot: (1, 1),
+            message: message.clone(),
+            completion: completion.clone(),
+            close_after: false,
+        };
+        assert!(!os.write_provisional(WriteWork {
+            permit: permit.clone(),
+            slot: (0, 1),
+            message: message.clone(),
+            completion: completion.clone(),
+            close_after: false,
+        }));
+        assert!(os.write_provisional(work));
+        if expected == WriteResult::Written {
+            let mut receiver = IpcReceiverWithContext::<ServerToClientMsg>::new(peer);
+            assert_eq!(
+                receiver.recv_server_msg_until(deadline).msg().unwrap().0,
+                message
+            );
+            notifications.recv_deadline(deadline).unwrap();
+            assert_eq!(completion.take(), Some(expected));
+            permit.abort();
+            assert!(matches!(
+                receiver.recv_server_msg_until(deadline),
+                IpcRecv::Eof
+            ));
+        } else {
+            let mut prefix = [0; 4];
+            let Stream::UdSocket(socket) = &peer;
+            let fd = socket.as_fd().as_raw_fd();
+            use yinz_ipc::ipc::IpcStream;
+            peer.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            peer.read_exact(&mut prefix).unwrap();
+            assert!(u32::from_le_bytes(prefix) > 1024 * 1024);
+            assert!(completion.take().is_none());
+            assert!(permit.measure(2));
+            if !stalled {
+                nix::sys::socket::shutdown(fd, nix::sys::socket::Shutdown::Both).unwrap();
+            }
+            notifications
+                .recv_deadline(deadline + Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(completion.take(), Some(expected));
+            assert!(!permit.live());
+        }
+
+        os.remove_client(owner).unwrap();
+        assert!(completion.take().is_none());
+    }
 }

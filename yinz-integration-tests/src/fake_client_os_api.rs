@@ -20,43 +20,8 @@ use crate::client_screen::ClientScreen;
 type ServerSpawner = Box<dyn FnOnce(PathBuf) + Send>;
 
 fn server_message_name(msg: &ServerToClientMsg) -> String {
-    match msg {
-        ServerToClientMsg::UpdateRequest(_) => "UpdateRequest",
-        ServerToClientMsg::SessionUpdateReply(_) => "SessionUpdateReply",
-        ServerToClientMsg::WarpAdoptionFailed(_) => "WarpAdoptionFailed",
-        ServerToClientMsg::SessionRequest(_) => "SessionRequest",
-        ServerToClientMsg::AgentControl(_) => "AgentControl",
-        ServerToClientMsg::DataResponse { .. } => "DataResponse",
-        ServerToClientMsg::PluginResponse { .. } => "PluginResponse",
-        ServerToClientMsg::AgentReportAccepted { .. } => "AgentReportAccepted",
-        ServerToClientMsg::AgentReportRetry { .. } => "AgentReportRetry",
-        ServerToClientMsg::KillSessionComplete { .. } => "KillSessionComplete",
-        ServerToClientMsg::KillSessionProgress => "KillSessionProgress",
-        ServerToClientMsg::Render { .. } => "Render",
-        ServerToClientMsg::ClipboardUpdate { .. } => "ClipboardUpdate",
-        ServerToClientMsg::DesktopNotification { .. } => "DesktopNotification",
-        ServerToClientMsg::RepaintComplete => "RepaintComplete",
-        ServerToClientMsg::UnblockInputThread => "UnblockInputThread",
-        ServerToClientMsg::Exit { .. } => "Exit",
-        ServerToClientMsg::Connected { .. } => "Connected",
-        ServerToClientMsg::Log { .. } => "Log",
-        ServerToClientMsg::LogError { .. } => "LogError",
-        ServerToClientMsg::SwitchSession { .. } => "SwitchSession",
-        ServerToClientMsg::UnblockCliPipeInput { .. } => "UnblockCliPipeInput",
-        ServerToClientMsg::CliPipeOutput { .. } => "CliPipeOutput",
-        ServerToClientMsg::QueryTerminalSize => "QueryTerminalSize",
-        ServerToClientMsg::RenamedSession { .. } => "RenamedSession",
-        ServerToClientMsg::ConfigFileUpdated => "ConfigFileUpdated",
-        ServerToClientMsg::PaneRenderUpdate { .. } => "PaneRenderUpdate",
-        ServerToClientMsg::SubscribedPaneClosed { .. } => "SubscribedPaneClosed",
-        ServerToClientMsg::EventUpdate { .. } => "EventUpdate",
-        ServerToClientMsg::ForwardQueryToHost { .. } => "ForwardQueryToHost",
-        ServerToClientMsg::EmitNestedSessionFrame { .. } => "EmitNestedSessionFrame",
-        ServerToClientMsg::SetMouseMode { .. } => "SetMouseMode",
-        ServerToClientMsg::NativeRenderResult(_) => "NativeRenderResult",
-        ServerToClientMsg::RenderFrame { .. } => "RenderFrame",
-    }
-    .to_string()
+    let name: &'static str = msg.into();
+    name.to_owned()
 }
 
 pub struct FakeClientOsApi {

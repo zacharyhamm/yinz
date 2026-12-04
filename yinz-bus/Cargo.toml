@@ -8,6 +8,9 @@ description = "The yinz server's thread bus: instruction enums, senders, and the
 [lints]
 workspace = true
 
+[features]
+native-update-test-support = []
+
 [dependencies]
 yinz-config = { workspace = true }
 yinz-ipc = { workspace = true }

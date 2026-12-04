@@ -1000,3 +1000,142 @@ impl Tab {
             })
     }
 }
+
+impl Tab {
+    pub fn has_provisional_focus(&self, pane: PaneId) -> bool {
+        self.native_panes(ClientId::new(0), false)
+            .any(|(rect, entry)| {
+                entry.pane == pane
+                    && u16::from(rect.left) + u16::from(rect.right) < rect.cols
+                    && u16::from(rect.top) + u16::from(rect.bottom) < rect.rows
+            })
+    }
+
+    pub fn provisional_snapshot(
+        &self,
+        focus: PaneId,
+        mapping: &yinz_types::session_migration::SessionMigrationMap,
+        size: yinz_types::pane_size::Size,
+    ) -> Result<Vec<u8>> {
+        use yinz_types::structured_render::{GeometryRecord, PANE_FOCUSED};
+        use yinz_types::update_client::NATIVE_BASELINE_BYTE_LIMIT;
+
+        let mapped: HashSet<_> = mapping.panes.iter().map(|(_, to)| *to).collect();
+        let panes: Vec<_> = self
+            .native_panes(ClientId::new(0), false)
+            .filter(|(_, entry)| mapped.contains(&entry.pane))
+            .collect();
+        let (focused, _) = panes
+            .iter()
+            .find(|(rect, entry)| {
+                entry.pane == focus
+                    && u16::from(rect.left) + u16::from(rect.right) < rect.cols
+                    && u16::from(rect.top) + u16::from(rect.bottom) < rect.rows
+            })
+            .context("mapped native update focus is missing or invisible")?;
+        let content_x = usize::from(focused.x) + usize::from(focused.left);
+        let content_y = usize::from(focused.y) + usize::from(focused.top);
+        let origin_x = if content_x >= size.cols { content_x } else { 0 };
+        let origin_y = if content_y >= size.rows { content_y } else { 0 };
+        let mut geometry = GeometryRecord::default();
+        let mut chunks = Vec::new();
+        let mut remaining = NATIVE_BASELINE_BYTE_LIMIT;
+        for (mut rect, entry) in panes {
+            let (x, y) = (usize::from(rect.x), usize::from(rect.y));
+            let right = x + usize::from(rect.cols);
+            let bottom = y + usize::from(rect.rows);
+            let content_x = x + usize::from(rect.left);
+            let content_y = y + usize::from(rect.top);
+            let content_right = right - usize::from(rect.right);
+            let content_bottom = bottom - usize::from(rect.bottom);
+            let left = x.max(origin_x);
+            let top = y.max(origin_y);
+            let right = right.min(origin_x + size.cols);
+            let bottom = bottom.min(origin_y + size.rows);
+            if left >= right || top >= bottom {
+                continue;
+            }
+            rect.x = (left - origin_x) as u16;
+            rect.y = (top - origin_y) as u16;
+            rect.cols = (right - left) as u16;
+            rect.rows = (bottom - top) as u16;
+            rect.left = content_x.clamp(left, right).saturating_sub(left) as u8;
+            rect.top = content_y.clamp(top, bottom).saturating_sub(top) as u8;
+            rect.right = right
+                .saturating_sub(content_right.clamp(left + usize::from(rect.left), right))
+                as u8;
+            rect.bottom = bottom
+                .saturating_sub(content_bottom.clamp(top + usize::from(rect.top), bottom))
+                as u8;
+            rect.flags &= !PANE_FOCUSED;
+            if entry.pane == focus {
+                rect.flags |= PANE_FOCUSED;
+            }
+            geometry.panes.push(rect);
+
+            // Fill a pane's complete rectangle to cover lower layers, including
+            // blank plugin regions and clipped content with no saved cells.
+            let row_charge = (right - left)
+                * std::mem::size_of::<yinz_terminal::panes::terminal_character::TerminalCharacter>(
+                )
+                + std::mem::size_of::<CharacterChunk>();
+            remaining = remaining
+                .checked_sub((bottom - top) * row_charge)
+                .context("provisional pane layers exceed the snapshot budget")?;
+            for row in top..bottom {
+                chunks.push(CharacterChunk::new(
+                    vec![EMPTY_TERMINAL_CHARACTER; right - left],
+                    left - origin_x,
+                    row - origin_y,
+                ));
+            }
+
+            let view_right = right.min(content_right);
+            let view_bottom = bottom.min(content_bottom);
+            if left.max(content_x) >= view_right || top.max(content_y) >= view_bottom {
+                continue;
+            }
+            if let Some(terminal) = self.get_terminal(entry.pane) {
+                let text = terminal
+                    .provisional_text(
+                        view_right - content_x,
+                        view_bottom - content_y,
+                        &mut remaining,
+                    )
+                    .context("migrated pane completed text is unavailable")?;
+                for mut chunk in text {
+                    let y = content_y + chunk.y;
+                    if y < top {
+                        continue;
+                    }
+                    let x = content_x + chunk.x;
+                    if x < left {
+                        drop(chunk.drain_by_width(left - x));
+                        if chunk.terminal_characters.is_empty() {
+                            continue;
+                        }
+                    }
+                    chunk.x = x.max(left) - origin_x;
+                    chunk.y = y - origin_y;
+                    chunks.push(chunk);
+                }
+            }
+        }
+        let focus = geometry
+            .panes
+            .iter()
+            .find(|pane| pane.focused())
+            .context("mapped focus is outside the measured viewport")?;
+        let focus_visible = (focus.y..focus.y + focus.rows).any(|y| {
+            (focus.x..focus.x + focus.cols).any(|x| {
+                focus.content_contains(x, y)
+                    && geometry.pane_at(x, y).is_some_and(|pane| pane.focused())
+            })
+        });
+        anyhow::ensure!(
+            focus_visible,
+            "mapped focus is occluded in the measured viewport"
+        );
+        yinz_terminal::output::serialize_provisional_snapshot(size, geometry, chunks)
+    }
+}

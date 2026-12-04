@@ -486,6 +486,20 @@ impl TerminalPaneOps for TerminalPane {
     fn restore_migration_state(&mut self, state: serde_json::Value) -> Result<(), String> {
         self.apply_migration(state)
     }
+    fn set_provisional_text_budget(
+        &mut self,
+        budget: Option<yinz_terminal::panes::grid::ProvisionalTextBudget>,
+    ) {
+        self.grid.set_provisional_text_budget(budget);
+    }
+    fn provisional_text(
+        &self,
+        cols: usize,
+        rows: usize,
+        remaining: &mut usize,
+    ) -> Option<Vec<yinz_terminal::output::CharacterChunk>> {
+        self.grid.provisional_text(cols, rows, remaining)
+    }
     fn serialize(&self, scrollback_lines_to_serialize: Option<usize>) -> Option<String> {
         self.grid.serialize(scrollback_lines_to_serialize)
     }

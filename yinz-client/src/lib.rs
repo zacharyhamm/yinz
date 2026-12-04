@@ -117,6 +117,10 @@ impl From<ServerToClientMsg> for ClientInstruction {
     fn from(instruction: ServerToClientMsg) -> Self {
         match instruction {
             ServerToClientMsg::Exit { exit_reason } => ClientInstruction::Exit(exit_reason),
+            ServerToClientMsg::NativeUpdateGrant(_)
+            | ServerToClientMsg::NativeUpdateBaseline { .. } => ClientInstruction::Error(
+                "Unexpected provisional update message on an ANSI connection".into(),
+            ),
             ServerToClientMsg::NativeRenderResult(_) | ServerToClientMsg::RenderFrame { .. } => {
                 ClientInstruction::UnblockInputThread
             },

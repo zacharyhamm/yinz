@@ -19,6 +19,7 @@ pub type Reply<T> = crossbeam::channel::Sender<Result<T, String>>;
 
 #[derive(Clone, Debug)]
 pub enum ScreenRequest {
+    NativeUpdate(crate::native_update::ScreenWork),
     PrepareUpdate {
         operation: String,
         client: ClientId,

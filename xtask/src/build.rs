@@ -47,12 +47,8 @@ pub fn proto(sh: &Shell) -> anyhow::Result<()> {
 pub(crate) fn run_proto_codegen(sh: &Shell, force: bool) {
     let _pd = sh.push_dir(crate::project_root());
 
-    let specs: &[(&str, &str, &str)] = &[
-        (
-            "yinz-ipc/assets/prost_ipc",
-            "yinz-ipc/src/client_server_contract",
-            "generated_client_server_api.rs",
-        ),
+    let specs = &[
+        CLIENT_SERVER_PROTO,
         (
             "yinz-host-protocol/assets/prost_nested_session",
             "yinz-ipc/src/nested_session_contract",
@@ -92,12 +88,29 @@ pub(crate) fn run_proto_codegen(sh: &Shell, force: bool) {
         proto_files.sort();
 
         if needs_regeneration {
-            let mut prost = prost_build::Config::new();
-            prost.out_dir(&out_dir);
-            prost.include_file(include_file);
-            prost.compile_protos(&proto_files, &[src_dir]).unwrap();
+            generate_contract(&src_dir, &out_dir, include_file, &proto_files).unwrap();
         }
     }
+}
+
+const CLIENT_SERVER_PROTO: (&str, &str, &str) = (
+    "yinz-ipc/assets/prost_ipc",
+    "yinz-ipc/src/client_server_contract",
+    "generated_client_server_api.rs",
+);
+
+fn generate_contract(
+    source: &std::path::Path,
+    output: &std::path::Path,
+    include_file: &str,
+    files: &[String],
+) -> anyhow::Result<()> {
+    let mut prost = prost_build::Config::new();
+    prost.out_dir(output);
+    prost.include_file(include_file);
+    prost
+        .compile_protos(files, &[source])
+        .context("generate IPC protobuf contract")
 }
 
 #[cfg(test)]

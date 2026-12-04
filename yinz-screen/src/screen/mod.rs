@@ -133,6 +133,7 @@ mod host_query;
 mod input_modes;
 mod migration;
 mod mouse;
+pub(crate) mod native_update;
 mod nested;
 mod notification_browser;
 mod notification_policy;
@@ -671,6 +672,8 @@ struct WarpController {
 struct MigrationController {
     migration: Option<migration::MigrationState>,
     preparing_migration: Option<String>,
+    native_epoch: Option<std::sync::Arc<yinz_bus::native_update::ReceiptEpoch>>,
+    native_capture: Option<yinz_terminal::panes::grid::ProvisionalTextBudget>,
     completed_migration: Option<(
         String,
         yinz_types::session_migration::SessionMigrationInventory,
@@ -1514,6 +1517,8 @@ impl Screen {
             transfer: MigrationController {
                 migration: None,
                 preparing_migration: None,
+                native_epoch: None,
+                native_capture: None,
                 completed_migration: None,
                 migration_deferred: Default::default(),
                 pending_update_client_ready: HashMap::new(),

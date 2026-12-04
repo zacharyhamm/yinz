@@ -394,12 +394,21 @@ fn remove_client_and_flush_forwards(
     session_state: &Arc<RwLock<SessionState>>,
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
 ) -> Result<()> {
-    session_state
-        .read()
-        .to_anyhow()
-        .context("invalidate the departing attachment")?
-        .attachments
-        .retire_attachment(client_id);
+    {
+        let mut state = session_state
+            .write()
+            .to_anyhow()
+            .context("invalidate the departing attachment")?;
+        let provisional = state.provisional.remove(&client_id);
+        state.attachments.retire_attachment(client_id);
+        drop(state);
+        if let Some(transport) = provisional {
+            transport.abort();
+            return os_input
+                .remove_client(client_id)
+                .context("close provisional attachment");
+        }
+    }
     let _ = os_input.remove_client(client_id);
     let pipes: Vec<_> = session_state
         .read()
@@ -1036,6 +1045,8 @@ fn flush_pending_mouse_updates(
 #[derive(Clone, Debug)]
 pub(crate) struct SessionState {
     clients: HashSet<ClientId>,
+    provisional: HashMap<ClientId, yinz_bus::native_update::Transport>,
+    provisional_wake: Option<channels::Sender<()>>,
     attachments: envs::SessionState,
     /// The id the next connection gets, or `None` once `u32::MAX` has been handed out. Ids are
     /// never reused, so an instruction that names a departed connection can never act on a
@@ -1068,6 +1079,8 @@ impl SessionState {
     pub fn new() -> Self {
         SessionState {
             clients: HashSet::new(),
+            provisional: HashMap::new(),
+            provisional_wake: None,
             attachments: Default::default(),
             next_client_id: Some(1),
             interactive_clients: HashSet::new(),
@@ -1289,7 +1302,16 @@ pub fn start_server_with_selection(
     })
     .context("daemonize the server process")?;
 
-    run_server(paths, observer, os_input, socket_path, true, named);
+    run_server(
+        paths,
+        observer,
+        os_input,
+        socket_path,
+        true,
+        named,
+        #[cfg(test)]
+        None,
+    );
     Ok(())
 }
 
@@ -1309,7 +1331,16 @@ pub fn start_server_impl(
         socket_path,
         install_panic_hook,
         None,
+        #[cfg(test)]
+        None,
     );
+}
+
+#[cfg(test)]
+struct TestServerView {
+    server: SenderWithContext<ServerInstruction>,
+    owners: envs::SessionState,
+    session: Arc<RwLock<Option<SessionMetaData>>>,
 }
 
 fn run_server(
@@ -1319,6 +1350,7 @@ fn run_server(
     socket_path: PathBuf,
     install_panic_hook: bool,
     named: Option<yinz_runtime::session_checkpoint::NamedStartup>,
+    #[cfg(test)] test_server: Option<channels::Sender<TestServerView>>,
 ) {
     use yinz_runtime::logging::startup_stage;
     let session_identity = envs::SessionState::new(
@@ -1393,8 +1425,11 @@ fn run_server(
     let (to_panic, panic_receiver): ChannelWithContext<ServerInstruction> = channels::unbounded();
     let to_panic = shutdown.sender(to_panic);
     let session_data: Arc<RwLock<Option<SessionMetaData>>> = Arc::new(RwLock::new(None));
+    let (provisional_wake, provisional_receiver) = channels::bounded(1);
+    let mut provisional = update::native_attachment::Attachments::new(provisional_wake.clone());
     let session_state = Arc::new(RwLock::new(SessionState {
         attachments: session_identity.clone(),
+        provisional_wake: Some(provisional_wake),
         ..SessionState::new()
     }));
     let mut first_opening_client = None;
@@ -1562,6 +1597,15 @@ fn run_server(
         return;
     }
 
+    #[cfg(test)]
+    if let Some(test_server) = test_server {
+        let _ = test_server.try_send(TestServerView {
+            server: to_server.clone(),
+            owners: session_identity.clone(),
+            session: session_data.clone(),
+        });
+    }
+
     // Why the loop below stopped. Set at every break so that the reason a
     // session ended is written down: without it, a server shutdown leaves
     // nothing in the log at all, and "the session died" is indistinguishable
@@ -1588,11 +1632,21 @@ fn run_server(
         loop {
             flush_pending_mouse_updates(&mut os_input, &session_state, &session_data)
                 .context("flush pending client updates")?;
+            if provisional
+                .deadline()
+                .is_some_and(|deadline| deadline <= std::time::Instant::now())
+            {
+                provisional.maintain(&ownership, &mut os_input, &session_state, &session_data)?;
+            }
             let mut pending = channels::Select::new_biased();
             let panic_index = pending.recv(&panic_receiver);
+            let provisional_index = pending.recv(&provisional_receiver);
             pending.recv(&server_receiver);
             let drain_deadline =
-                native_drain_deadline(&mut draining, &*os_input, std::time::Instant::now());
+                native_drain_deadline(&mut draining, &*os_input, std::time::Instant::now())
+                    .into_iter()
+                    .chain(provisional.deadline())
+                    .min();
             let selected = if session_data
                 .read()
                 .to_anyhow()
@@ -1614,6 +1668,11 @@ fn run_server(
             } else {
                 pending.select()
             };
+            if selected.index() == provisional_index {
+                let _ = selected.recv(&provisional_receiver);
+                provisional.maintain(&ownership, &mut os_input, &session_state, &session_data)?;
+                continue;
+            }
             let recv = if selected.index() == panic_index {
                 selected.recv(&panic_receiver)
             } else {
@@ -2379,6 +2438,21 @@ fn run_server(
                         break;
                     }
                 },
+                ServerInstruction::NativeUpdate(request) => {
+                    provisional.handle(
+                        request,
+                        &ownership,
+                        &*os_input,
+                        &session_state,
+                        &session_data,
+                    )?;
+                    provisional.maintain(
+                        &ownership,
+                        &mut os_input,
+                        &session_state,
+                        &session_data,
+                    )?;
+                },
                 ServerInstruction::RemoveClient(client_id) => {
                     startup_traces_waiting_for_first_render.remove(&client_id);
                     // Check if this is a watcher
@@ -2452,6 +2526,9 @@ fn run_server(
                     );
                 },
                 ServerInstruction::DisconnectAllClientsExcept(client_id) => {
+                    if session_identity.owns_attachment(client_id) {
+                        update::native_attachment::Attachments::abort_peers(&session_state)?;
+                    }
                     let client_ids = session_state
                         .read()
                         .to_anyhow()
@@ -3246,6 +3323,7 @@ fn run_server(
         }
     }
     log::info!("Server exiting: {exit_reason}");
+    update::native_attachment::Attachments::abort_peers(&session_state).non_fatal();
     shutdown.begin();
     // No one drains this bounded channel now. Disconnect it before joining workers that
     // may still send to the server, so a full queue cannot hold up their shutdown.
@@ -4032,3 +4110,7 @@ pub(crate) fn test_context() -> Arc<RuntimeContext> {
 #[cfg(test)]
 #[path = "unit/native_startup_tabs_tests.rs"]
 mod native_startup_tabs_tests;
+
+#[cfg(test)]
+#[path = "unit/native_update.rs"]
+mod native_update_tests;

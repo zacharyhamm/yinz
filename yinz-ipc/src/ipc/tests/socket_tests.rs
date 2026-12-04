@@ -1663,3 +1663,120 @@ fn attachment_generation_invalid_offer_and_withdraw_diverge() {
         }
     }
 }
+
+#[test]
+fn native_update_provisional_wire() {
+    use crate::client_server_contract::client_server_contract as wire;
+    use prost::Message;
+    use yinz_types::{
+        data::ClientId, input::cli_assets::CliAssets, render_negotiation::AttachmentGeneration,
+        session_update::ServerIdentity, update_client::*,
+    };
+    let (_guard, name) = new_ipc();
+    let listener = bind_listener(&name);
+    let mut client = connect_stream(&name);
+    let mut server = IpcReceiverWithContext::<ClientToServerMsg>::new(listener.accept().unwrap());
+    server
+        .bind_server_attachment(AttachmentGeneration([7; 16]))
+        .unwrap();
+    let grant = NativeGrant {
+        revision: NATIVE_RESUME_REVISION,
+        operation: "8a2328e7-6ecc-4ecb-9534-31228ac5a5ad".to_owned(),
+        source_client: ClientId::new(4),
+        claim: NativeClaim {
+            attempt: "80b18ee3-2902-4134-98a2-80989dba2280".parse().unwrap(),
+            generation: 3,
+            destination: ServerIdentity {
+                server_pid: 19,
+                server_instance: "destination".into(),
+            },
+        },
+    };
+    let ordinary: wire::ClientToServerMsg = ClientToServerMsg::ConnStatus.try_into().unwrap();
+    let opening: wire::ClientToServerMsg = ClientToServerMsg::AttachClient {
+        cli_assets: CliAssets {
+            native_resume: Some(grant.claim.clone()),
+            native_update: Some(grant.revision),
+            update_resume: Some((grant.operation.clone(), grant.source_client)),
+            ..Default::default()
+        },
+        tab_number_to_focus: None,
+        pane_to_focus: None,
+    }
+    .try_into()
+    .unwrap();
+    let encoded = opening.encode_to_vec();
+    let mut tagged = opening;
+    tagged.attachment_generation = Some(vec![7; 16]);
+    let mut ordinary_then_native = ordinary.encode_to_vec();
+    ordinary_then_native.extend_from_slice(&encoded);
+    let mut native_then_ordinary = encoded.clone();
+    native_then_ordinary.extend(ordinary.encode_to_vec());
+    for malformed in [
+        ordinary_then_native,
+        native_then_ordinary,
+        tagged.encode_to_vec(),
+        vec![0x42, 5, 0x0a, 3, 0xd2, 1, 4], // truncated claim extent inside assets
+        vec![0x42, 2, 0x0a, 8],             // opaque truncated assets
+    ] {
+        write_raw_client_frame(&mut client, &malformed);
+        assert_eq!(
+            server
+                .recv_attachment_request(None)
+                .unwrap()
+                .msg()
+                .unwrap()
+                .0,
+            ClientToServerMsg::RefusedNativeUpdate
+        );
+    }
+    write_raw_client_frame(&mut client, &encoded);
+    assert!(matches!(
+        server.recv_attachment_request(None).unwrap(),
+        IpcRecv::Msg(ClientToServerMsg::AttachClient { .. }, _)
+    ));
+
+    let measurement = NativeMeasurement {
+        revision: 7,
+        cols: 80,
+        rows: 24,
+        window_pixels: Some([800, 480]),
+        cell_pixels: Some([10, 20]),
+    };
+    let control = ClientToServerMsg::NativeUpdateControl(NativeControl {
+        grant: grant.clone(),
+        control: NativeControlKind::Measure(measurement),
+    });
+    let proto: wire::ClientToServerMsg = control.clone().try_into().unwrap();
+    write_raw_client_frame(&mut client, &proto.encode_to_vec());
+    assert_eq!(
+        server
+            .recv_attachment_request(None)
+            .unwrap()
+            .msg()
+            .unwrap()
+            .0,
+        control
+    );
+    let mut sender = server.get_sender::<ServerToClientMsg>().unwrap();
+    let mut receiver = IpcReceiverWithContext::<ServerToClientMsg>::new(client);
+    for message in [
+        ServerToClientMsg::NativeUpdateGrant(grant.clone()),
+        ServerToClientMsg::NativeUpdateBaseline {
+            header: NativeBaselineHeader {
+                grant,
+                measurement,
+                sequence: 1,
+                receipt: "7fd3af5d-e624-4b43-98ae-0f39c2f0d92c".parse().unwrap(),
+                tab: yinz_types::internal_ids::TabId::new(8),
+                pane: yinz_types::pane_id::PaneId::Terminal(
+                    yinz_types::internal_ids::TerminalId::new(1),
+                ),
+            },
+            frame: vec![0, 1, 2],
+        },
+    ] {
+        sender.send_server_msg(message.clone()).unwrap();
+        assert_eq!(receiver.recv_server_msg().msg().unwrap().0, message);
+    }
+}

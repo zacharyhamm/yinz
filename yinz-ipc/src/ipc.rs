@@ -166,6 +166,9 @@ pub struct EventSubscription {
     strum_macros::VariantNames,
 )]
 pub enum ClientToServerMsg {
+    NativeUpdateControl(yinz_types::update_client::NativeControl),
+    /// Ingress-only disposition. The socket must leave ordinary routing.
+    RefusedNativeUpdate,
     NativeRenderRequest(yinz_types::render_negotiation::Request),
     StructuredRenderSupport {
         supported: bool,
@@ -303,6 +306,11 @@ pub enum ClientToServerMsg {
     strum_macros::VariantNames,
 )]
 pub enum ServerToClientMsg {
+    NativeUpdateGrant(yinz_types::update_client::NativeGrant),
+    NativeUpdateBaseline {
+        header: yinz_types::update_client::NativeBaselineHeader,
+        frame: Vec<u8>,
+    },
     NativeRenderResult(yinz_types::render_negotiation::Decision),
     RenderFrame {
         frame: Vec<u8>,
@@ -651,6 +659,49 @@ impl<T: Serialize> IpcSenderWithContext<T> {
         result
     }
 
+    /// Preflight the complete packet before the provisional writer's final gate.
+    /// A false gate result guarantees no bytes were submitted to the stream.
+    pub fn send_provisional_until(
+        &mut self,
+        msg: ServerToClientMsg,
+        limit: usize,
+        deadline: Instant,
+        start: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        anyhow::ensure!(!self.closed, "IPC sender is closed");
+        let proto = ProtoServerToClientMsg::from(msg);
+        let length = proto.encoded_len();
+        let limit = limit.min(MAX_IPC_FRAME_LEN);
+        if length.saturating_add(4) > limit {
+            return Err(NativeEnvelopeTooLarge {
+                length: length + 4,
+                limit,
+            }
+            .into());
+        }
+        let mut packet = Vec::with_capacity(length + 4);
+        packet.extend_from_slice(&(length as u32).to_le_bytes());
+        proto
+            .encode(&mut packet)
+            .context("encode provisional IPC message")?;
+        if !start() {
+            return Ok(false);
+        }
+        let mut writer = DeadlineWriter {
+            stream: &mut *self.sender,
+            deadline: Some(deadline),
+            progress: None,
+        };
+        let result = writer
+            .write_all(&packet)
+            .and_then(|()| writer.flush())
+            .and_then(|()| writer.bound());
+        self.closed |= result.is_err();
+        result
+            .context("write complete provisional IPC message")
+            .map(|()| true)
+    }
+
     fn send_message(&mut self, msg: &impl Message) -> Result<()> {
         self.send_message_with_deadline(msg, None)
     }
@@ -891,6 +942,32 @@ where
         let received = self.receive(
             deadline,
             |bytes| {
+                if let Some(unambiguous) = attachment_envelope::native_update_intent(bytes) {
+                    let decoded = (|| {
+                        anyhow::ensure!(unambiguous, "ambiguous provisional request");
+                        let envelope = Envelope::inspect(bytes, Direction::Client)?;
+                        anyhow::ensure!(envelope.owner.is_none(), "tagged provisional request");
+                        let message = convert_client_message(decode_protobuf(bytes)?, bytes)?;
+                        match &message {
+                            ClientToServerMsg::FirstClientConnected { cli_assets }
+                            | ClientToServerMsg::AttachClient { cli_assets, .. } => {
+                                anyhow::ensure!(
+                                    cli_assets.native_update
+                                        == Some(yinz_types::update_client::NATIVE_RESUME_REVISION)
+                                        && cli_assets.native_resume.is_some()
+                                        && cli_assets.update_resume.is_some(),
+                                    "incomplete provisional opening"
+                                );
+                            },
+                            ClientToServerMsg::NativeUpdateControl(_) => {},
+                            _ => bail!("invalid provisional request"),
+                        }
+                        Ok(message)
+                    })();
+                    return Ok(Some(
+                        decoded.unwrap_or(ClientToServerMsg::RefusedNativeUpdate),
+                    ));
+                }
                 let Some(owner) = negotiation.server_owner.get() else {
                     return convert_client_message(decode_protobuf(bytes)?, bytes).map(Some);
                 };

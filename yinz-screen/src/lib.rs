@@ -11,6 +11,10 @@ mod screen;
 
 pub use screen::screen_thread_main;
 
+#[cfg(feature = "native-update-test-support")]
+#[doc(hidden)]
+pub use screen::native_update::test_clock as native_update_test_clock;
+
 pub use yinz_agent_control::{RestoredAgentObserver, RestoredStatePublisher};
 
 // The moved files keep their `crate::` paths to shared items through these aliases, as the

@@ -597,6 +597,48 @@ struct KittyRowSnapshot {
     split_rows: u64,
 }
 
+#[derive(Clone, Default)]
+pub struct ProvisionalTextBudget {
+    used: Rc<std::cell::Cell<usize>>,
+    #[cfg(feature = "native-update-test-support")]
+    test_sync: Option<TestSyncOutput>,
+}
+
+#[cfg(feature = "native-update-test-support")]
+#[derive(Clone)]
+struct TestSyncOutput {
+    timeout: std::time::Duration,
+    observe: std::sync::Arc<dyn Fn(bool, bool) + Send + Sync>,
+}
+
+#[cfg(feature = "native-update-test-support")]
+impl ProvisionalTextBudget {
+    #[doc(hidden)]
+    pub fn with_test_sync_output(
+        timeout: std::time::Duration,
+        observe: std::sync::Arc<dyn Fn(bool, bool) + Send + Sync>,
+    ) -> Self {
+        Self {
+            test_sync: Some(TestSyncOutput { timeout, observe }),
+            ..Self::default()
+        }
+    }
+}
+
+struct ProvisionalText {
+    chunks: Vec<CharacterChunk>,
+    budget: ProvisionalTextBudget,
+    cost: usize,
+}
+
+impl Drop for ProvisionalText {
+    fn drop(&mut self) {
+        self.budget
+            .used
+            .set(self.budget.used.get().saturating_sub(self.cost));
+    }
+}
+
 pub struct Grid {
     pub(crate) lines_above: VecDeque<Row>,
     pub(crate) viewport: VecDeque<Row>,
@@ -629,6 +671,9 @@ pub struct Grid {
     render_lock_deadline: Option<std::time::Instant>,
     // Completed content: synchronized output may mutate the viewport before a forced repaint.
     completed_text: Vec<Vec<CharacterChunk>>,
+    provisional_budget: Option<ProvisionalTextBudget>,
+    provisional_text: Option<ProvisionalText>,
+    provisional_inherited: bool,
     completed_sixel: Vec<SixelImageChunk>,
     completed_kitty: Vec<KittyImageChunk>,
     repaint_completed_text: bool,
@@ -1117,6 +1162,9 @@ impl Grid {
             osc8_hyperlinks,
             render_lock_deadline: None,
             completed_text: vec![],
+            provisional_budget: None,
+            provisional_text: None,
+            provisional_inherited: false,
             completed_sixel: vec![],
             completed_kitty: vec![],
             repaint_completed_text: false,
@@ -3470,6 +3518,7 @@ impl Grid {
         // A reset ends any frame in progress: the application that began it is gone or has
         // started over, and would otherwise leave the pane showing its last completed frame.
         self.unlock_renders();
+        self.provisional_budget = None;
         self.repaint_completed_text = false;
         self.completed_text.clear();
         self.clear_completed_sixel();
@@ -3907,6 +3956,11 @@ impl Grid {
         if self.is_mid_frame_at(now) {
             return;
         }
+        self.provisional_text = None;
+        self.provisional_inherited = false;
+        if let Some(budget) = self.provisional_budget.clone() {
+            self.provisional_text = self.capture_provisional_text(budget);
+        }
         self.kitty_grid
             .protect_completed_frame(&self.completed_kitty);
         if let Some(alternate) = self.alternate_screen_state.as_mut() {
@@ -3914,10 +3968,159 @@ impl Grid {
                 .kitty_grid
                 .protect_completed_frame(&self.completed_kitty);
         }
+        #[cfg(feature = "native-update-test-support")]
+        if let Some(test) = self
+            .provisional_budget
+            .as_ref()
+            .and_then(|budget| budget.test_sync.as_ref())
+        {
+            self.render_lock_deadline = Some(now + test.timeout);
+            (test.observe)(true, !self.completed_text.is_empty());
+            return;
+        }
         self.render_lock_deadline = Some(now + SYNCHRONIZED_OUTPUT_TIMEOUT);
     }
     pub fn unlock_renders(&mut self) {
+        #[cfg(feature = "native-update-test-support")]
+        if self.render_lock_deadline.is_some()
+            && let Some(test) = self
+                .provisional_budget
+                .as_ref()
+                .and_then(|budget| budget.test_sync.as_ref())
+        {
+            (test.observe)(false, !self.completed_text.is_empty());
+        }
         self.render_lock_deadline = None;
+        self.provisional_text = None;
+        self.provisional_inherited = false;
+    }
+    pub fn set_provisional_text_budget(&mut self, budget: Option<ProvisionalTextBudget>) {
+        self.provisional_text = None;
+        self.provisional_inherited = budget.is_some() && self.is_mid_frame();
+        self.provisional_budget = budget;
+    }
+
+    fn capture_provisional_text(&self, budget: ProvisionalTextBudget) -> Option<ProvisionalText> {
+        const PANE_LIMIT: usize = 4 * 1024 * 1024;
+        let cost = self.provisional_cost(self.width, self.height)?;
+        let total = budget.used.get().checked_add(cost)?;
+        if cost > PANE_LIMIT || total > yinz_types::update_client::NATIVE_BASELINE_BYTE_LIMIT {
+            return None;
+        }
+        budget.used.set(total);
+        Some(ProvisionalText {
+            chunks: self.provisional_viewport(self.width, self.height),
+            budget,
+            cost,
+        })
+    }
+
+    fn provisional_cost(&self, cols: usize, rows: usize) -> Option<usize> {
+        let cells = cols.checked_mul(rows)?;
+        if cells > yinz_types::update_client::NATIVE_BASELINE_CELL_LIMIT {
+            return None;
+        }
+        let mut cost = cells * std::mem::size_of::<TerminalCharacter>();
+        let mut text = String::new();
+        for row in self.viewport.iter().take(rows) {
+            let chunks = if row.palettes.is_empty() { 1 } else { cols };
+            cost = cost.checked_add(chunks.checked_mul(std::mem::size_of::<CharacterChunk>())?)?;
+            for cell in row
+                .columns
+                .iter()
+                .take(cols)
+                .filter(|cell| cell.has_attached())
+            {
+                text.clear();
+                cell.push_attached_to(&mut text);
+                cost = cost.checked_add(text.len())?;
+                if cost > yinz_types::update_client::NATIVE_BASELINE_BYTE_LIMIT {
+                    return None;
+                }
+            }
+        }
+        let blank_rows = rows.saturating_sub(self.viewport.len());
+        cost.checked_add(blank_rows * std::mem::size_of::<CharacterChunk>())
+    }
+
+    fn provisional_viewport(&self, cols: usize, rows: usize) -> Vec<CharacterChunk> {
+        (0..rows)
+            .flat_map(|y| {
+                let row = self.viewport.get(y);
+                let characters = OutputBuffer::extract_viewport_row(row, cols);
+                let mut chunk = CharacterChunk::new(characters, 0, y);
+                chunk.changed_colors = self.effective_colors();
+                match row {
+                    Some(row) => row.split_palette_chunks(chunk),
+                    None => vec![chunk],
+                }
+            })
+            .collect()
+    }
+
+    pub fn provisional_text(
+        &self,
+        cols: usize,
+        rows: usize,
+        remaining: &mut usize,
+    ) -> Option<Vec<CharacterChunk>> {
+        let cols = cols.min(self.width);
+        let rows = rows.min(self.height);
+        if !self.is_mid_frame() {
+            *remaining = remaining.checked_sub(self.provisional_cost(cols, rows)?)?;
+            return Some(self.provisional_viewport(cols, rows));
+        }
+        let inherited;
+        let chunks = if let Some(text) = &self.provisional_text {
+            &text.chunks
+        } else {
+            if !self.provisional_inherited || self.completed_text.len() != self.height {
+                return None;
+            }
+            inherited = self.completed_text.iter().flatten().collect::<Vec<_>>();
+            // A missing/incomplete inherited row cannot be filled from live cells.
+            for row in &self.completed_text {
+                let mut end = 0;
+                for chunk in row {
+                    if chunk.x != end {
+                        return None;
+                    }
+                    end += chunk
+                        .terminal_characters
+                        .iter()
+                        .map(TerminalCharacter::width)
+                        .sum::<usize>();
+                }
+                if end != self.width {
+                    return None;
+                }
+            }
+            return Self::copy_provisional_chunks(inherited.into_iter(), cols, rows, remaining);
+        };
+        Self::copy_provisional_chunks(chunks.iter(), cols, rows, remaining)
+    }
+
+    fn copy_provisional_chunks<'a>(
+        chunks: impl Iterator<Item = &'a CharacterChunk>,
+        cols: usize,
+        rows: usize,
+        remaining: &mut usize,
+    ) -> Option<Vec<CharacterChunk>> {
+        let mut output = Vec::new();
+        let mut text = String::new();
+        for chunk in chunks.filter(|chunk| chunk.x < cols && chunk.y < rows) {
+            let mut cost = std::mem::size_of::<CharacterChunk>();
+            for cell in chunk.terminal_characters.iter().take(cols - chunk.x) {
+                text.clear();
+                cell.push_attached_to(&mut text);
+                cost = cost.checked_add(std::mem::size_of::<TerminalCharacter>() + text.len())?;
+            }
+            *remaining = remaining.checked_sub(cost)?;
+            let mut clipped = chunk.clone_prefix(cols - chunk.x);
+            clipped.row_shift = None;
+            output.push(clipped);
+        }
+        Some(output)
     }
     pub fn update_theme(&mut self, theme: Styling) {
         self.style.colors = theme;

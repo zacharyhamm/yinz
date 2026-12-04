@@ -8,6 +8,9 @@ description = "The yinz server's screen thread: tabs, focus, overlays and render
 [lints]
 workspace = true
 
+[features]
+native-update-test-support = ["yinz-terminal/native-update-test-support"]
+
 [dependencies]
 yinz-agent-control = { path = "../yinz-agent-control", version = "0.1.2-alpha.32" }
 yinz-bus = { path = "../yinz-bus", version = "0.1.2-alpha.32" }

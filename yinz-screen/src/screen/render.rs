@@ -115,6 +115,10 @@ impl Screen {
 
     /// Asks the client's writer how far behind it is, arming `ready` if it is behind.
     fn client_render_is_blocked(&self, client: ClientId, ready: &RenderReady) -> bool {
+        #[cfg(feature = "native-update-test-support")]
+        if super::native_update::test_clock::bootstrap_is_backlogged(client) {
+            return true;
+        }
         self.core
             .bus
             .os_input

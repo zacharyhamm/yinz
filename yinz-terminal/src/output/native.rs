@@ -2169,3 +2169,37 @@ fn withhold_placement(
 #[cfg(test)]
 #[path = "unit/native_media_tests.rs"]
 mod tests;
+
+/// Provisional snapshots carry cell text and pane geometry only.
+pub fn provisional_agreement() -> caps::Agreement {
+    caps::Agreement {
+        version: yinz_types::structured_render::WIRE_VERSION.into(),
+        features: caps::GEOMETRY,
+        media: caps::INLINE,
+        proof_response: Vec::new(),
+    }
+}
+
+pub fn serialize_provisional_snapshot(
+    size: Size,
+    geometry: GeometryRecord,
+    chunks: Vec<CharacterChunk>,
+) -> yinz_runtime::errors::prelude::Result<Vec<u8>> {
+    use yinz_runtime::errors::prelude::*;
+    let client = ClientId::new(0);
+    let mut output = Output::default();
+    output.client_character_chunks.insert(client, chunks);
+    output.set_native_geometry(client, geometry, vec![]);
+    let mut state = HashMap::from([(
+        client,
+        NativeRenderState::negotiated(provisional_agreement(), None, None),
+    )]);
+    let mut frames = output.serialize_native(
+        &mut state,
+        &HashMap::from([(client, size)]),
+        &HashMap::new(),
+    );
+    frames
+        .remove(&client)
+        .context("serialize provisional snapshot")
+}

@@ -1,5 +1,8 @@
 mod native;
-pub use native::{NativePaneScroll, NativeRenderState, Staging, TransferImage};
+pub use native::{
+    provisional_agreement, serialize_provisional_snapshot, NativePaneScroll, NativeRenderState,
+    Staging, TransferImage,
+};
 mod presentation;
 pub use presentation::Presentation;
 mod translucency;
@@ -2439,6 +2442,34 @@ impl CharacterChunk {
         }
         drained_part.into_iter()
     }
+    pub(crate) fn clone_prefix(&self, width: usize) -> Self {
+        let mut chunk = Self {
+            x: self.x,
+            y: self.y,
+            changed_colors: self.changed_colors,
+            pane_default_fg: self.pane_default_fg,
+            pane_default_bg: self.pane_default_bg,
+            theme_background: self.theme_background,
+            agent_theme: self.agent_theme.clone(),
+            ..Default::default()
+        };
+        let mut left = width;
+        for cell in &self.terminal_characters {
+            if left == 0 {
+                break;
+            }
+            if cell.width() > left {
+                chunk
+                    .terminal_characters
+                    .extend(std::iter::repeat_n(EMPTY_TERMINAL_CHARACTER, left));
+                break;
+            }
+            left -= cell.width();
+            chunk.terminal_characters.push(cell.clone());
+        }
+        chunk
+    }
+
     pub fn retain_by_width(&mut self, x: usize) {
         let part_to_retain = self.drain_by_width(x);
         self.terminal_characters = part_to_retain.collect();
@@ -2802,6 +2833,29 @@ impl OutputBuffer {
             changed_chunks
         }
     }
+    pub(crate) fn extract_viewport_row(
+        row: Option<&Row>,
+        viewport_width: usize,
+    ) -> Vec<TerminalCharacter> {
+        let mut characters = Vec::new();
+        let mut left = viewport_width;
+        let mut pad = EMPTY_TERMINAL_CHARACTER;
+        if let Some(row) = row {
+            if let Some(bg_color) = row.bg_color {
+                pad.styles
+                    .update(|styles| styles.background = Some(bg_color));
+            }
+            for cell in &row.columns {
+                if left == 0 || cell.width() > left {
+                    break;
+                }
+                left -= cell.width();
+                characters.push(cell.clone());
+            }
+        }
+        characters.extend(std::iter::repeat_n(pad, left));
+        characters
+    }
     fn extract_characters_from_row(
         &self,
         row: &Row,
@@ -2835,9 +2889,7 @@ impl OutputBuffer {
     ) -> Vec<TerminalCharacter> {
         match viewport.get(line_index) {
             Some(row) => self.extract_characters_from_row(row, viewport_width),
-            None => {
-                vec![EMPTY_TERMINAL_CHARACTER; viewport_width]
-            },
+            None => vec![EMPTY_TERMINAL_CHARACTER; viewport_width],
         }
     }
     pub fn changed_rects_in_viewport(&self, viewport_height: usize) -> HashMap<usize, usize> {

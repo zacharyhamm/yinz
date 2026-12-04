@@ -312,6 +312,114 @@ fn resolve_client_paste(
     }
 }
 
+fn provisional_opening(
+    instruction: &ClientToServerMsg,
+) -> Option<Option<yinz_types::update_client::NativeGrant>> {
+    use yinz_types::update_client::NativeGrant;
+    match instruction {
+        ClientToServerMsg::FirstClientConnected { cli_assets }
+        | ClientToServerMsg::AttachClient { cli_assets, .. }
+            if crate::update::unadmitted_native_resume(cli_assets) =>
+        {
+            Some((|| {
+                let (operation, source_client) = cli_assets.update_resume.as_ref()?;
+                Some(NativeGrant {
+                    revision: cli_assets.native_update?,
+                    operation: operation.clone(),
+                    source_client: *source_client,
+                    claim: cli_assets.native_resume.clone()?,
+                })
+            })())
+        },
+        ClientToServerMsg::NativeUpdateControl(_) | ClientToServerMsg::RefusedNativeUpdate => {
+            Some(None)
+        },
+        _ => None,
+    }
+}
+
+fn route_provisional(
+    owner: ClientId,
+    grant: Option<yinz_types::update_client::NativeGrant>,
+    state: &RwLock<SessionState>,
+    mut os: Box<dyn ServerOsApi>,
+    server: &SenderWithContext<ServerInstruction>,
+    receiver: &mut IpcReceiverWithContext<ClientToServerMsg>,
+) -> Result<()> {
+    use yinz_bus::native_update::Request;
+
+    let (transport, wake) = {
+        let mut state = state
+            .write()
+            .to_anyhow()
+            .context("classify provisional transport")?;
+        if !state.attachments.owns_attachment(owner) {
+            return Ok(());
+        }
+        let result = os.classify_provisional(owner);
+        // Even an unavailable writer must not take the ordinary detach path.
+        state.clients.remove(&owner);
+        match result {
+            Ok(transport) => {
+                state.provisional.insert(owner, transport.clone());
+                (transport, state.provisional_wake.clone())
+            },
+            Err(error) => {
+                state.attachments.retire_attachment(owner);
+                drop(state);
+                os.remove_client(owner)
+                    .context("close unavailable provisional writer")
+                    .non_fatal();
+                Err::<(), _>(error)
+                    .context("initialize provisional writer")
+                    .non_fatal();
+                return Ok(());
+            },
+        }
+    };
+    let result = (|| -> Result<()> {
+        receiver
+            .set_recv_timeout(None)
+            .context("clear provisional opening timeout")?;
+        let has_claim = grant.is_some();
+        server
+            .send_required(ServerInstruction::NativeUpdate(Request::Open {
+                owner,
+                grant,
+            }))
+            .context("request provisional admission")?;
+        loop {
+            match receiver.recv_attachment_request(None) {
+                Ok(IpcRecv::Msg(ClientToServerMsg::NativeUpdateControl(request), _))
+                    if has_claim =>
+                {
+                    server
+                        .send_required(ServerInstruction::NativeUpdate(Request::Control {
+                            owner,
+                            request,
+                        }))
+                        .context("route provisional control")?;
+                },
+                Ok(IpcRecv::Eof) | Err(_) => break,
+                Ok(IpcRecv::Msg(message, _))
+                    if has_claim && provisional_opening(&message).is_some() =>
+                {
+                    break
+                },
+                // Nothing else on this socket reaches the ordinary instruction dispatcher.
+                _ => {},
+            }
+        }
+        Ok(())
+    })();
+    transport.abort();
+    if let Some(wake) = wake {
+        let _ = wake.try_send(());
+    }
+    result.non_fatal();
+    Ok(())
+}
+
 pub(crate) fn route_thread_main(
     session_data: Arc<RwLock<Option<SessionMetaData>>>,
     session_state: Arc<RwLock<SessionState>>,
@@ -397,6 +505,20 @@ pub(crate) fn route_thread_main(
                 }
             },
             IpcRecv::Msg(instruction, err_ctx) => {
+                if let Some(grant) = provisional_opening(&instruction) {
+                    if !received_first_message {
+                        return route_provisional(
+                            client_id,
+                            grant,
+                            &session_state,
+                            os_input,
+                            &to_server,
+                            &mut receiver,
+                        );
+                    }
+                    // An already-classified socket retains its ordinary cleanup responsibility.
+                    break 'route_loop;
+                }
                 consecutive_malformed_messages_received = 0;
                 yinz_runtime::errors::update_thread_ctx(&err_ctx);
                 if !received_first_message {
@@ -587,6 +709,9 @@ pub(crate) fn route_thread_main(
                         return Ok(false);
                     }
                     match instruction {
+                        ClientToServerMsg::NativeUpdateControl(_) | ClientToServerMsg::RefusedNativeUpdate => {
+                            return Ok(true);
+                        },
                         ClientToServerMsg::UpdateReply(reply) => {
                             to_server.send(ServerInstruction::UpdateReply(client_id, reply)).context("route client update reply")?;
                         },

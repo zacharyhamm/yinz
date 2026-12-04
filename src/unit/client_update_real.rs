@@ -871,9 +871,6 @@ fn native_resume_server_rejects_unissued_claims_before_attach() {
                     );
                     break;
                 },
-                // The router acknowledges processing the request independently of the
-                // main loop's decision about whether to admit the attachment.
-                IpcRecv::Msg(ServerToClientMsg::UnblockInputThread, _) => {},
                 IpcRecv::Msg(message, _) => {
                     panic!("unexpected native resume response: {message:?}")
                 },

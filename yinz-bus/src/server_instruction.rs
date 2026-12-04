@@ -17,6 +17,7 @@ use yinz_types::pane_size::Size;
 /// Instructions related to server-side application
 #[derive(Debug, Clone, strum_macros::IntoStaticStr, strum_macros::VariantNames)]
 pub enum ServerInstruction {
+    NativeUpdate(crate::native_update::Request),
     NativeRenderRequest(ClientId, yinz_types::render_negotiation::Request),
     NativeRenderResult(ClientId, yinz_types::render_negotiation::Decision),
     NativeFrameAck(ClientId, u64),

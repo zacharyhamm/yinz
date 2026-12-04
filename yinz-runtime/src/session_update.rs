@@ -100,3 +100,80 @@ pub fn running_executable_digest() -> Result<String> {
         bail!("source-update image identity is supported only on Linux")
     }
 }
+
+/// Read the coordinator's existing durable role record without joining or locking its work.
+#[derive(serde::Deserialize)]
+pub struct ForwardUpdateEvidence {
+    format: u32,
+    operation: String,
+    pub source_socket: PathBuf,
+    pub replacement_socket: PathBuf,
+    source: yinz_types::session_update::ServerIdentity,
+    replacement_identity: yinz_types::session_update::ServerIdentity,
+    recovery_source_identity: Option<yinz_types::session_update::ServerIdentity>,
+    #[serde(default)]
+    source_restored: bool,
+    pub handoff_committed: bool,
+    migration: FrozenSource,
+    pub mapping: Option<yinz_types::session_migration::SessionMigrationMap>,
+}
+
+#[derive(serde::Deserialize)]
+struct FrozenSource {
+    instance_id: String,
+}
+
+impl ForwardUpdateEvidence {
+    pub fn read(
+        data_dir: &Path,
+        operation: &str,
+        identity: &yinz_types::session_update::ServerIdentity,
+        source_instance: &str,
+    ) -> Result<Self> {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        const MAX_ROLE_BYTES: u64 = 16 * 1024 * 1024;
+        uuid::Uuid::parse_str(operation).context("invalid update operation")?;
+        let directory = data_dir.join("updates").join(operation);
+        let metadata = std::fs::symlink_metadata(&directory).context("inspect update directory")?;
+        let uid = nix::unistd::geteuid().as_raw();
+        anyhow::ensure!(
+            metadata.is_dir()
+                && metadata.uid() == uid
+                && metadata.permissions().mode() & 0o077 == 0,
+            "update operation directory is not private"
+        );
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(directory.join("journal.json"))
+            .context("open update role record")?;
+        let metadata = file.metadata().context("inspect update role record")?;
+        anyhow::ensure!(
+            metadata.is_file() && metadata.uid() == uid && metadata.len() <= MAX_ROLE_BYTES,
+            "update role record is not a bounded private file"
+        );
+        let mut contents = Vec::new();
+        file.take(MAX_ROLE_BYTES + 1)
+            .read_to_end(&mut contents)
+            .context("read update role record")?;
+        anyhow::ensure!(
+            contents.len() as u64 <= MAX_ROLE_BYTES,
+            "update role record exceeded its limit"
+        );
+        let evidence: Self =
+            serde_json::from_slice(&contents).context("decode update role record")?;
+        anyhow::ensure!(
+            evidence.format == 1
+                && evidence.operation == operation
+                && &evidence.source != identity
+                && &evidence.replacement_identity == identity
+                && evidence.recovery_source_identity.as_ref() != Some(identity)
+                && !evidence.source_restored
+                && evidence.migration.instance_id == source_instance,
+            "update role record does not identify this forward destination"
+        );
+        Ok(evidence)
+    }
+}

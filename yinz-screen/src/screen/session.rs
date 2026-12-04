@@ -48,6 +48,7 @@ impl Screen {
         {
             let err_context = || "Failed to rename session".to_string();
             let old_session_name = self.core.session_name.clone();
+            let epoch = self.transfer.native_epoch.clone();
             let transaction = || -> Result<()> {
                 if !has_ownership
                     && (self.core.peer_sessions_cache.contains_key(&name)
@@ -79,6 +80,9 @@ impl Screen {
                     .session_checkpoint
                     .rename(&old_session_name, &name)
                     .and_then(|()| {
+                        if let Some(epoch) = &epoch {
+                            epoch.revoke();
+                        }
                         std::fs::rename(sockets.join(&old_session_name), sockets.join(&name))
                             .context("rename IPC socket")
                             .inspect_err(|_| {
@@ -127,6 +131,7 @@ impl Screen {
 
             // update state
             self.core.bus.senders.session.set(name.clone());
+            self.revoke_provisional_epoch();
             self.core.session_name = name.clone();
             self.core.default_mode_info.session_name = Some(name.clone());
             for mode_info in self.core.mode_info.values_mut() {

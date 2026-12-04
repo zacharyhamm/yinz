@@ -128,6 +128,11 @@ impl ThreadSenders {
     }
 
     pub fn send_to_screen(&self, instruction: ScreenInstruction) -> Result<()> {
+        #[cfg(feature = "native-update-test-support")]
+        native_update_test_observer::record(
+            self,
+            native_update_test_observer::Sent::Screen(&instruction),
+        );
         if self.should_silently_fail {
             let _ = self
                 .to_screen
@@ -178,6 +183,11 @@ impl ThreadSenders {
     }
 
     pub fn send_to_plugin(&self, instruction: PluginInstruction) -> Result<()> {
+        #[cfg(feature = "native-update-test-support")]
+        native_update_test_observer::record(
+            self,
+            native_update_test_observer::Sent::Plugin(&instruction),
+        );
         let instruction = if let PluginInstruction::PluginEvent(plugin, client, generation, event) =
             instruction
         {
@@ -536,6 +546,63 @@ impl<T> Bus<T> {
                     .map_err(|_| channels::RecvTimeoutError::Disconnected)
             },
             Err(_) => Err(channels::RecvTimeoutError::Timeout),
+        }
+    }
+}
+
+#[cfg(feature = "native-update-test-support")]
+#[doc(hidden)]
+pub mod native_update_test_observer {
+    use super::*;
+    use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+    pub enum Sent<'a> {
+        Screen(&'a ScreenInstruction),
+        Plugin(&'a PluginInstruction),
+    }
+
+    type Hook = dyn for<'a> Fn(Sent<'a>) + Send + Sync;
+    struct Observer {
+        owner: SenderWithContext<ScreenInstruction>,
+        hook: Box<Hook>,
+    }
+
+    static OBSERVERS: LazyLock<Mutex<Vec<Weak<Observer>>>> =
+        LazyLock::new(|| Mutex::new(Vec::new()));
+
+    pub struct Registration {
+        _observer: Arc<Observer>,
+    }
+
+    pub fn observe(
+        senders: &ThreadSenders,
+        hook: impl for<'a> Fn(Sent<'a>) + Send + Sync + 'static,
+    ) -> Option<Registration> {
+        let owner = senders.to_screen.clone()?;
+        let observer = Arc::new(Observer {
+            owner,
+            hook: Box::new(hook),
+        });
+        let mut observers = OBSERVERS.lock().ok()?;
+        observers.retain(|current| current.strong_count() != 0);
+        observers.push(Arc::downgrade(&observer));
+        Some(Registration {
+            _observer: observer,
+        })
+    }
+
+    pub(super) fn record(senders: &ThreadSenders, sent: Sent<'_>) {
+        let Some(owner) = &senders.to_screen else {
+            return;
+        };
+        let observer = OBSERVERS.lock().ok().and_then(|observers| {
+            observers
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|entry| entry.owner.same_channel(owner))
+        });
+        if let Some(observer) = observer {
+            (observer.hook)(sent);
         }
     }
 }

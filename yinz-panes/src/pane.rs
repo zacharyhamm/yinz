@@ -298,6 +298,16 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     fn validate_migration(&self) -> Result<(), String>;
     fn migration_state(&self) -> Result<serde_json::Value, String>;
     fn restore_migration_state(&mut self, state: serde_json::Value) -> Result<(), String>;
+    fn set_provisional_text_budget(
+        &mut self,
+        budget: Option<yinz_terminal::panes::grid::ProvisionalTextBudget>,
+    );
+    fn provisional_text(
+        &self,
+        cols: usize,
+        rows: usize,
+        remaining: &mut usize,
+    ) -> Option<Vec<yinz_terminal::output::CharacterChunk>>;
     fn serialize(&self, scrollback_lines_to_serialize: Option<usize>) -> Option<String>;
     fn serialize_handoff(
         &self,

@@ -3,7 +3,7 @@
 //! discriminate ownership or ambiguous declarations before decoding.
 use super::{generation, AttachmentGeneration};
 use anyhow::ensure;
-use prost::encoding::{decode_key, decode_varint, skip_field, DecodeContext, WireType};
+use prost::encoding::{decode_varint, skip_field, DecodeContext, WireType};
 use yinz_runtime::errors::prelude::*;
 
 pub(super) enum Direction {
@@ -22,35 +22,124 @@ impl Direction {
     fn message_wire_type(&self, field: u32) -> Option<WireType> {
         match (self, field) {
             (Self::Client, 38) | (Self::Server, 26 | 29) => Some(WireType::Varint),
-            (Self::Client, 1..=13 | 16..=20 | 22..=25 | 27..=45)
-            | (Self::Server, 1..=10 | 12..=16 | 18 | 20..=37) => Some(WireType::LengthDelimited),
+            (Self::Client, 1..=13 | 16..=20 | 22..=25 | 27..=45 | 47)
+            | (Self::Server, 1..=10 | 12..=16 | 18 | 20..=37 | 39..=40) => {
+                Some(WireType::LengthDelimited)
+            },
             _ => None,
         }
     }
 }
 
 fn fields<'a>(
-    mut bytes: &'a [u8],
+    bytes: &'a [u8],
     mut visit: impl FnMut(u32, WireType, &'a [u8]) -> Result<()>,
 ) -> Result<()> {
+    scan_fields(bytes, |field, wire, body| visit(field, wire, body?))
+}
+
+/// Observe a safely decoded key even when its extent is truncated. A caller
+/// may remember the indication, but never scans past an unknown extent.
+fn scan_fields<'a>(
+    mut bytes: &'a [u8],
+    mut visit: impl FnMut(u32, WireType, Result<&'a [u8]>) -> Result<()>,
+) -> Result<()> {
     while !bytes.is_empty() {
-        let (field, wire) = decode_key(&mut bytes).context("read attachment field key")?;
-        let body = if wire == WireType::LengthDelimited {
-            let len = usize::try_from(decode_varint(&mut bytes).context("read field length")?)
-                .context("oversized attachment field")?;
-            let (body, rest) = bytes
-                .split_at_checked(len)
-                .context("truncated attachment field")?;
-            bytes = rest;
-            body
-        } else {
-            skip_field(wire, field, &mut bytes, DecodeContext::default())
-                .context("skip attachment field")?;
-            &[]
+        let key = u32::try_from(decode_varint(&mut bytes).context("read attachment field key")?)
+            .context("attachment field key overflowed")?;
+        let field = key >> 3;
+        ensure!(field != 0, "invalid attachment field number");
+        let Ok(wire) = WireType::try_from(u64::from(key & 7)) else {
+            visit(
+                field,
+                WireType::LengthDelimited,
+                Err(anyhow!("invalid wire type")),
+            )?;
+            bail!("invalid attachment field wire type");
         };
-        visit(field, wire, body)?;
+        let extent = (|| {
+            let body = if wire == WireType::LengthDelimited {
+                let len = usize::try_from(decode_varint(&mut bytes).context("read field length")?)
+                    .context("oversized attachment field")?;
+                let (body, rest) = bytes
+                    .split_at_checked(len)
+                    .context("truncated attachment field")?;
+                bytes = rest;
+                body
+            } else {
+                skip_field(wire, field, &mut bytes, DecodeContext::default())
+                    .context("skip attachment field")?;
+                &[]
+            };
+            Ok(body)
+        })();
+        let known_extent = extent.is_ok();
+        visit(field, wire, extent)?;
+        if !known_extent {
+            bail!("unknown IPC field extent");
+        }
     }
     Ok(())
+}
+
+/// Find provisional intent before oneof or tag validation can erase it.
+/// Duplicated assets are examined together for intent, but never admitted.
+pub(super) fn native_update_intent(bytes: &[u8]) -> Option<bool> {
+    let mut intent = false;
+    let mut valid = true;
+    let scan = scan_fields(bytes, |field, wire, body| {
+        if field == 47 {
+            intent = true;
+        } else if matches!(field, 7 | 8) {
+            let mut revision = 0usize;
+            let mut resume = 0usize;
+            let mut claim_count = 0usize;
+            let mut assets_count = 0usize;
+            let scanned = body.and_then(|body| {
+                ensure!(wire == WireType::LengthDelimited, "invalid attachment arm");
+                fields(body, |field, wire, body| {
+                    if field != 1 {
+                        return Ok(());
+                    }
+                    assets_count += 1;
+                    let scanned = (|| {
+                        ensure!(wire == WireType::LengthDelimited, "invalid assets field");
+                        fields(body, |field, wire, _| {
+                            match field {
+                                18 => {
+                                    resume += 1;
+                                    valid &= wire == WireType::LengthDelimited;
+                                },
+                                25 => {
+                                    revision += 1;
+                                    valid &= wire == WireType::Varint;
+                                },
+                                26 => {
+                                    claim_count += 1;
+                                    valid &= wire == WireType::LengthDelimited;
+                                },
+                                _ => {},
+                            }
+                            Ok(())
+                        })
+                    })();
+                    if scanned.is_err() {
+                        intent = true;
+                        valid = false;
+                    }
+                    Ok(())
+                })
+            });
+            intent |= claim_count != 0 || revision != 0 && resume != 0 || scanned.is_err();
+            valid &= scanned.is_ok()
+                && assets_count == 1
+                && claim_count <= 1
+                && revision <= 1
+                && resume <= 1;
+        }
+        Ok(())
+    });
+    intent.then_some(valid && scan.is_ok())
 }
 
 pub(super) struct Envelope<'a> {

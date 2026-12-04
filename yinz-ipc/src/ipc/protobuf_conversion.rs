@@ -86,6 +86,14 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
 
     fn try_from(msg: ClientToServerMsg) -> Result<Self> {
         let message = match msg {
+            ClientToServerMsg::NativeUpdateControl(control) => {
+                client_to_server_msg::Message::NativeUpdateControlJson(
+                    serde_json::to_string(&control).context("encode provisional control")?,
+                )
+            },
+            ClientToServerMsg::RefusedNativeUpdate => {
+                return Err(anyhow!("provisional refusal is an ingress-only disposition"));
+            },
             ClientToServerMsg::UpdateReply(reply) => {
                 client_to_server_msg::Message::UpdateReplyJson(
                     serde_json::to_string(&reply).context("encode client update reply")?,
@@ -333,6 +341,11 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
 
     fn try_from(msg: ProtoClientToServerMsg) -> Result<Self> {
         match msg.message {
+            Some(client_to_server_msg::Message::NativeUpdateControlJson(json)) => {
+                Ok(ClientToServerMsg::NativeUpdateControl(
+                    serde_json::from_str(&json).context("decode provisional control")?,
+                ))
+            },
             Some(client_to_server_msg::Message::AgentControlJson(json)) => {
                 Ok(ClientToServerMsg::AgentControl(
                     serde_json::from_str(&json).context("decode agent request")?,
@@ -607,6 +620,17 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
 impl From<ServerToClientMsg> for ProtoServerToClientMsg {
     fn from(msg: ServerToClientMsg) -> Self {
         let message = match msg {
+            ServerToClientMsg::NativeUpdateGrant(grant) => {
+                server_to_client_msg::Message::NativeUpdateGrantJson(
+                    serde_json::to_string(&grant).unwrap_or_default(),
+                )
+            },
+            ServerToClientMsg::NativeUpdateBaseline { header, frame } => {
+                server_to_client_msg::Message::NativeUpdateBaseline(wire::NativeUpdateBaselineMsg {
+                    header_json: serde_json::to_string(&header).unwrap_or_default(),
+                    frame,
+                })
+            },
             ServerToClientMsg::UpdateRequest(request) => {
                 server_to_client_msg::Message::UpdateRequestJson(
                     serde_json::to_string(&request)
@@ -847,6 +871,18 @@ impl TryFrom<ProtoServerToClientMsg> for ServerToClientMsg {
 
     fn try_from(msg: ProtoServerToClientMsg) -> Result<Self> {
         match msg.message {
+            Some(server_to_client_msg::Message::NativeUpdateGrantJson(json)) => {
+                Ok(ServerToClientMsg::NativeUpdateGrant(
+                    serde_json::from_str(&json).context("decode provisional grant")?,
+                ))
+            },
+            Some(server_to_client_msg::Message::NativeUpdateBaseline(msg)) => {
+                Ok(ServerToClientMsg::NativeUpdateBaseline {
+                    header: serde_json::from_str(&msg.header_json)
+                        .context("decode provisional baseline")?,
+                    frame: msg.frame,
+                })
+            },
             Some(server_to_client_msg::Message::NativeRenderResult(msg)) => {
                 use wire::native_render_result_msg::Result as Reply;
                 Ok(ServerToClientMsg::NativeRenderResult(

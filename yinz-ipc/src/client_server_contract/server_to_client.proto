@@ -7,6 +7,8 @@ message ServerToClientMsg {
   reserved 11, 17, 19;
   optional bytes attachment_generation = 38;
   oneof message {
+    string native_update_grant_json = 39;
+    NativeUpdateBaselineMsg native_update_baseline = 40;
     NativeRenderResultMsg native_render_result = 36;
     RenderFrameMsg render_frame = 35;
     WarpAdoptionFailure warp_adoption_failed = 34;
@@ -42,6 +44,11 @@ message ServerToClientMsg {
     KillSessionProgressMsg kill_session_progress = 27;
     AgentReportRetryMsg agent_report_retry = 37;
   }
+}
+
+message NativeUpdateBaselineMsg {
+  string header_json = 1;
+  bytes frame = 2;
 }
 
 message RenderMsg {

@@ -1,5 +1,7 @@
 //! Capability checks and correlated routing for the external session-update coordinator.
 use super::*;
+pub(crate) mod native_attachment;
+use crate::thread_bus::ThreadSenders;
 use std::{collections::HashMap, sync::mpsc, time::Instant};
 use yinz_types::{session_update, update_client};
 

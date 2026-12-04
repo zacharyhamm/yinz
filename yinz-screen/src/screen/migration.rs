@@ -83,6 +83,7 @@ impl Screen {
                 .is_none_or(|active| active == operation),
             "another session migration is preparing"
         );
+        self.revoke_provisional_epoch();
         self.transfer.preparing_migration = Some(operation.into());
         // Stop accepting new routed actions and attachments, while admitting
         // completion events for work already dispatched to the other threads.
@@ -432,6 +433,7 @@ impl Screen {
 
     pub(super) fn session_migration(&mut self, request: ScreenRequest) {
         match request {
+            ScreenRequest::NativeUpdate(work) => self.native_update(work),
             ScreenRequest::PrepareUpdate {
                 operation,
                 client,
@@ -511,6 +513,7 @@ impl Screen {
                         ownership: vec![],
                     };
                     migration::save_snapshot(&snapshot, &document)?;
+                    self.revoke_provisional_epoch();
                     self.transfer.begin_release(
                         snapshot,
                         document,
@@ -731,6 +734,9 @@ impl Screen {
                             .validate_relationships()
                             .map_err(|e| anyhow!("{e}"))?;
                     }
+                    self.revoke_provisional_epoch();
+                    self.transfer.native_capture = self
+                        .provisional_adoption_budget(&operation, &document.inventory.instance_id);
                     for run in &document.inventory.paneless_plugins {
                         self.core
                             .bus
@@ -815,6 +821,14 @@ impl Screen {
                 }
             },
             ScreenRequest::Abort { operation, reply } => {
+                if self
+                    .transfer
+                    .migration
+                    .as_ref()
+                    .is_some_and(|state| state.operation == operation)
+                {
+                    self.disarm_provisional_text();
+                }
                 self.unseal_agent_reports(&operation);
                 self.transfer
                     .abort(&self.core.bus.senders, operation, reply)
@@ -989,6 +1003,9 @@ impl Screen {
                     return;
                 }
                 let replies = std::mem::take(&mut state.finish_replies);
+                if result.is_err() {
+                    self.disarm_provisional_text();
+                }
                 let activation = (|| -> Result<()> {
                     let state = self
                         .transfer
@@ -1043,6 +1060,8 @@ impl Screen {
                     Ok(()) => {
                         if result.is_ok() {
                             if let Some(state) = self.transfer.migration.take() {
+                                self.transfer.native_epoch =
+                                    Some(yinz_bus::native_update::ReceiptEpoch::new());
                                 self.transfer.completed_migration = Some((
                                     operation.clone(),
                                     state.snapshot.inventory,
@@ -1388,11 +1407,13 @@ impl Screen {
                             .iter()
                             .find(|(id, _)| id == source_id)
                             .with_context(|| format!("missing migration state for {source_id}"))?;
-                        self.core.tabs.get_mut(&tab_id)
+                        let terminal = self.core.tabs.get_mut(&tab_id)
                             .and_then(|tab| tab.get_terminal_mut(*destination_id))
-                            .with_context(|| format!("destination {destination_id} for {source_id} has no placed terminal"))?
+                            .with_context(|| format!("destination {destination_id} for {source_id} has no placed terminal"))?;
+                        terminal
                             .restore_migration_state(saved.clone())
                             .map_err(|e| anyhow!("restore {source_id}: {e}"))?;
+                        terminal.set_provisional_text_budget(self.transfer.native_capture.clone());
                     },
                     _ => {
                         return Err(anyhow!(
@@ -1417,6 +1438,7 @@ impl Screen {
         })();
         self.transfer.migration = Some(state);
         if let Err(error) = result {
+            self.disarm_provisional_text();
             self.transfer.fail_migration_adoption(format!("{error:#}"));
         }
     }

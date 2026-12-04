@@ -581,6 +581,7 @@ pub enum ClientContext {
     strum_macros::VariantNames,
 )]
 pub enum ServerContext {
+    NativeUpdate,
     NewClient,
     Render,
     UnblockInputThread,

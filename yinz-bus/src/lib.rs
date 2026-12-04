@@ -45,5 +45,6 @@ pub use yinz_types::pane_id::PaneId;
 pub mod command_palette;
 
 pub mod migration;
+pub mod native_update;
 
 pub mod agent_launch;

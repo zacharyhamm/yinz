@@ -8,6 +8,9 @@ description = "Terminal emulation and output serialization for Yinz"
 [lints]
 workspace = true
 
+[features]
+native-update-test-support = []
+
 [dependencies]
 anyhow = { workspace = true }
 yinz-host-protocol = { workspace = true }
