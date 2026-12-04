@@ -207,6 +207,16 @@ pub enum WebManageAction {
     Close,
 }
 
+#[derive(Debug)]
+pub enum WebManageResult {
+    Destinations(MoveDestinations),
+    Moved,
+    Closed {
+        session: SessionName,
+        group: Option<u32>,
+    },
+}
+
 impl WebAgentRef {
     pub fn matches_agent(&self, id: &str, agent: &AgentInfo) -> bool {
         [&self.id, &self.kind, &self.session_id]

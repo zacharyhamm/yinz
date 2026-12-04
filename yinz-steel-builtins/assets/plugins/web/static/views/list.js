@@ -268,10 +268,6 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const pickerLinkWasVisible = focusedGroup && hiddenGroupLinkOffset(focusedGroup, pickerBody) === 0;
 
   useLayoutEffect(() => {
-    if (!detail && groupKey === undefined && pageKey !== undefined) env.replaceHash(groupHash(pageKey));
-  }, [detail, groupKey, pageKey]);
-
-  useLayoutEffect(() => {
     previousData.current = data;
     restoreCardFocus(main.current, header.current, cardFocus);
     const active = document.activeElement;

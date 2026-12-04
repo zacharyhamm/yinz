@@ -4,7 +4,7 @@ import {
   saveReturn, setNotice, takeNotice, logoutNotice, createPoller,
 } from './api.js';
 import { createSubmissions } from './submission.js';
-import { cardDetail, detailCardRow, peerRow, parseHash, entryState } from './app-route.js';
+import { cardDetail, detailCardRow, peerRow, parseHash, entryState, groupHash } from './app-route.js';
 import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, usePoller, cx } from './views/ui.js';
 import { groupAgents, listScrollPort, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
@@ -64,6 +64,7 @@ window.addEventListener('storage', (event) => {
 const submissions = createSubmissions({ storage: session, api });
 // Keep the offsets per history entry so revisiting a group can have its own position.
 const listScroll = new Map();
+const documentId = crypto.getRandomValues(new Uint32Array(4)).join('-');
 let lastEntry = null;
 let lastHash = window.location.hash;
 function markEntry() {
@@ -111,7 +112,8 @@ function useDetailVisit(detail, entry, implicit, rejected) {
   };
 }
 
-function AgentPages({ route, env, entry }) {
+function AgentPages({ route, env }) {
+  const { entry } = route;
   const [wide, setWide] = useState(wideLayout.matches);
   const pendingScroll = useRef(null);
   useLayoutEffect(() => {
@@ -168,6 +170,13 @@ function AgentPages({ route, env, entry }) {
     : groups.find((group) => group.key === groupKey);
   if (showList && selected) previousGroup.current = selected.key;
 
+  useLayoutEffect(() => {
+    if (explicit || route.groupKey !== undefined || waitingForHomeRead) return;
+    if (window.history.state?.yinzIndex !== entry || window.location.hash !== route.hash) return;
+    if (selected) env.replaceHash(groupHash(selected.key));
+    else if (route.homeAfter !== undefined) env.replaceHash('#/');
+  }, [route, waitingForHomeRead, selected]);
+
   if (wide && !explicit && selected) {
     const previous = preview.current?.group === selected.key ? preview.current.route : null;
     const candidates = selected.rows.map((row) => ({ row, route: cardDetail(row, session) })).filter((item) => item.route);
@@ -217,7 +226,18 @@ function AgentPages({ route, env, entry }) {
 }
 
 function currentRoute() {
-  return { ...parseHash(window.location.hash), lineage: window.history.state?.yinzLineage };
+  const hash = window.location.hash;
+  const state = window.history.state;
+  const home = hash === '#/' ? state?.yinzHome : undefined;
+  return {
+    ...parseHash(hash),
+    hash,
+    entry: state?.yinzIndex,
+    lineage: state?.yinzLineage,
+    preferredGroupKey: home?.preferredGroupKey,
+    // Request IDs start over on reload. The first successful read can settle this entry.
+    homeAfter: home ? (home.documentId === documentId ? home.after : 0) : undefined,
+  };
 }
 
 function App({ initialNotice }) {
@@ -284,11 +304,14 @@ function App({ initialNotice }) {
       handleHash.current?.();
     },
     replaceHash: (hash, { homeAfter, preferredGroupKey } = {}) => {
-      if (window.location.hash === hash) return;
-      window.history.replaceState(window.history.state, '', hash);
+      const state = { ...window.history.state };
+      if (window.location.hash === hash && homeAfter === undefined && !state.yinzHome) return;
+      if (homeAfter === undefined) delete state.yinzHome;
+      else state.yinzHome = { documentId, after: homeAfter, preferredGroupKey };
+      window.history.replaceState(state, '', hash);
       lastHash = window.location.hash;
       navigationVersion.current += 1;
-      setRoute({ ...currentRoute(), homeAfter, preferredGroupKey });
+      setRoute(currentRoute());
     },
     canGoBack: () => !!window.history.state && window.history.state.yinzBack === true,
     navigationVersion: () => navigationVersion.current,
@@ -298,7 +321,7 @@ function App({ initialNotice }) {
     },
   };
   return html`<div class="app">
-    <${AgentPages} route=${route} env=${env} entry=${lastEntry} />
+    <${AgentPages} route=${route} env=${env} />
     <div class=${cx('toast', toast && 'toast-visible')} id="toast" role="status" aria-live="polite">${toast ? toast.text : ''}</div>
   </div>`;
 }

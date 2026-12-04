@@ -6,7 +6,7 @@ use std::time::Instant;
 use yinz_bus::command_palette::HistoryHeader;
 use yinz_bus::web::{
     MoveDestination, MoveDestinations, WebAgentRef, WebFocusError, WebGroup, WebLiveAgent,
-    WebLiveHeader, WebManageAction, WebTab,
+    WebLiveHeader, WebManageAction, WebManageResult, WebTab,
 };
 use yinz_runtime::errors::prelude::*;
 use yinz_types::agent::control::{peer_web_detail_id, valid_web_peer_instance};
@@ -131,7 +131,7 @@ impl Screen {
         action: WebManageAction,
         client: ClientId,
         deadline: Instant,
-    ) -> Result<Option<MoveDestinations>, WebFocusError> {
+    ) -> Result<WebManageResult, WebFocusError> {
         let mut matches = self
             .live_agents_with_tabs()
             .into_iter()
@@ -184,7 +184,7 @@ impl Screen {
                         })
                     })
                     .collect();
-                return Ok(Some(MoveDestinations {
+                return Ok(WebManageResult::Destinations(MoveDestinations {
                     groups,
                     current_group,
                     current_tab: source,
@@ -225,14 +225,20 @@ impl Screen {
                     .or_insert(previous);
             }
         }
-        if let Some(destination) = destination {
+        let result = if let Some(destination) = destination {
             self.web_move_agent(pane, source, destination, client)?;
+            WebManageResult::Moved
         } else {
+            let group = self.core.tab_group_ids.get(&source).copied();
             self.close_pane_explicitly(pane, None);
             self.log_and_report_session_state().map_err(web_failed)?;
-        }
+            WebManageResult::Closed {
+                session: self.core.session_name.clone(),
+                group,
+            }
+        };
         self.render().map_err(web_failed)?;
-        Ok(None)
+        Ok(result)
     }
 
     pub(super) fn reconcile_web_focus_after_settlement(&mut self) {

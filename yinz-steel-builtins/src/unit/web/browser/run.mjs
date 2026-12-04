@@ -374,9 +374,13 @@ function agentRoute(fx, entry) {
   }
   if (p === '/api/agent/close') {
     if (!validRef(body?.agent)) return invalid('agent');
-    fx.rows = agents(fx).agents.filter((a) => a.ref.id !== body.agent.id);
+    const { session, agents: rows } = agents(fx);
+    const agent = rows.find((a) => a.ref.id === body.agent.id);
+    fx.rows = rows.filter((a) => a !== agent);
     fx.gone = fx.rows.length === 0;
-    return [200, { ok: true }];
+    return [200, fx.legacyClose ? { ok: true } : {
+      ok: true, session: agent?.tab_group_session ?? agent?.session ?? session, group: agent?.tab_group?.id ?? null,
+    }];
   }
   if (p === '/api/agent/prompt') {
     if (!exactKeys(body, ['agent', 'submission_id', 'text']) || !validRef(body.agent)) return invalid('shape');
@@ -2467,6 +2471,7 @@ async function narrowCloseWithPendingList(open) {
 
 async function narrowCloseFromDirectLink(open) {
   const { page, fx } = await open({ viewport: { width: 390, height: 640 } });
+  fx.legacyClose = true;
   const review = { id: 4, name: 'Review' };
   fx.live.location = { group: review, tab: { id: 5, name: 'Shell' } };
   const agent = row(fx, AGENT_ID, 'busy', { tab_group: review });
@@ -2485,6 +2490,7 @@ async function narrowCloseFromDirectLink(open) {
 async function narrowCloseAfterMove(open) {
   const { page, fx } = await open({ viewport: { width: 390, height: 640 } });
   await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  fx.live.location = { group: { id: 0, name: 'Default' }, tab: { id: 1, name: 'Shell' } };
   const agent = row(fx, AGENT_ID, 'busy');
   const sourceNeighbor = row(fx, 'live:dev:8', 'busy');
   const destinationNeighbor = row(fx, 'live:dev:9', 'busy', { tab_group: { id: 4, name: 'Review' } });
@@ -2498,18 +2504,58 @@ async function narrowCloseAfterMove(open) {
   const move = page.locator('#sheet-move');
   await move.getByLabel('Group', { exact: true }).selectOption('4');
   await move.getByLabel('Tab', { exact: true }).selectOption('other');
+  await idle(page);
+  await holdResponse(page, '/api/history');
   await move.getByRole('button', { name: 'Move agent', exact: true }).click();
+  await waitForHeldResponse(page);
   await until('move form closed', async () => !await exists(page, '#sheet-move'));
 
   await page.click('#overflow-button');
   await page.click('#action-close');
-  await textUntil(page, '#sheet-close-agent', 'Review (#4)', 'close identifies the destination group');
+  await textUntil(page, '#sheet-close-agent', 'Default (#0)', 'close opens while the detail still shows the source group');
   check(fx.count('/api/agents') === listReads, 'Agents refreshed while the phone was on detail');
   await page.locator('#sheet-close-agent').getByRole('button', { name: 'Close agent', exact: true }).click();
   await until('Close returns to an Agents group', () => hashOf(page).startsWith('#/g/'));
   check(hashOf(page) === groupRoute('browser-check', 4), 'Close after Move returned to the wrong group');
   await page.locator(cardSelector(destinationNeighbor.id)).waitFor();
   check(!await exists(page, cardSelector(agent.id)), 'closed agent stayed in the destination group');
+  await releaseResponse(page);
+}
+
+async function narrowCloseWithPendingDestination(open, reload) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 640 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  const group = reload ? null : { id: 4, name: 'Review' };
+  const groupId = group?.id ?? null;
+  fx.live.location = { group: group ?? { id: 0, name: 'Default' }, tab: { id: 5, name: 'Shell' } };
+  const agent = row(fx, AGENT_ID, 'busy', { tab_group: group });
+  const neighbor = row(fx, 'live:dev:8', 'busy', { tab_group: group });
+  fx.rows = [agent, neighbor, row(fx, 'live:dev:9', 'busy')];
+  await openList(page);
+  await switchGroup(page, 'browser-check', groupId);
+  await page.locator(cardSelector(agent.id) + ' .agent-open-area').click();
+  await page.click('#overflow-button');
+  await page.click('#action-close');
+  await holdResponse(page, '/api/agents');
+  await page.locator('#sheet-close-agent').getByRole('button', { name: 'Close agent', exact: true }).click();
+  await waitForHeldResponse(page);
+  check(hashOf(page) === '#/', 'Close resolved before the first fresh Agents response');
+
+  if (reload) {
+    await page.reload();
+  } else {
+    await page.goBack();
+    await until('Back restores Review', () => hashOf(page) === groupRoute('browser-check', groupId));
+    await page.locator(cardSelector(agent.id)).waitFor();
+    await page.goForward();
+    await page.getByText('Loading agents…', { exact: true }).waitFor();
+    check(hashOf(page) === '#/', 'Forward resolved using the pre-close Agents response');
+    check(!await exists(page, cardSelector(agent.id)), 'Forward restored the closed agent');
+    await releaseResponse(page);
+  }
+  await page.locator(cardSelector(neighbor.id)).waitFor();
+  check(hashOf(page) === groupRoute('browser-check', groupId), 'Close lost the pending group destination');
+  check(!await exists(page, cardSelector(agent.id)), 'closed agent appeared after the pending destination resolved');
 }
 
 async function desktopSplitLatest(open) {
@@ -5016,6 +5062,8 @@ async function main() {
   await scenario('phone Close queues a fresh list read on resume', narrowCloseWithPendingList);
   await scenario('phone Close preserves the group from a direct detail link', narrowCloseFromDirectLink);
   await scenario('phone Close returns to the destination group after Move', narrowCloseAfterMove);
+  await scenario('phone Close waits for fresh Agents after Back and Forward', (open) => narrowCloseWithPendingDestination(open, false));
+  await scenario('phone Close keeps an ungrouped destination on reload', (open) => narrowCloseWithPendingDestination(open, true));
   await scenario('desktop split Latest preserves Back', desktopSplitLatest);
   await scenario('desktop split scrolling and live controls', desktopSplitControls);
   await scenario('compact agent list 1024px desktop', (open) => compactAgentList(open, 1024, 'light'));

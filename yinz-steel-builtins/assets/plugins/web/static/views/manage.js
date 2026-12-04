@@ -325,7 +325,7 @@ export function CloseSheet({ env, agent, live, onClose, onCloseSubmit }) {
     const onClosed = onCloseSubmit();
     const r = await env.api.post('/api/agent/close', { agent });
     if (r.ok && r.data?.ok !== true) return { kind: 'malformed' };
-    if (r.ok) onClosed();
+    if (r.ok) onClosed(r.data);
     return r;
   }
   return html`<${ActionForm} id="sheet-close-agent" title="Close agent?" label="Close agent" danger onClose=${onClose} submit=${close}>

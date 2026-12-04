@@ -16846,7 +16846,7 @@ fn manage_web_agent(
     screen: &mut Screen,
     reference: &yinz_bus::web::WebAgentRef,
     action: yinz_bus::web::WebManageAction,
-) -> Result<Option<yinz_bus::web::MoveDestinations>, yinz_bus::web::WebFocusError> {
+) -> Result<yinz_bus::web::WebManageResult, yinz_bus::web::WebFocusError> {
     screen.web_manage_agent(
         reference,
         action,
@@ -16868,7 +16868,7 @@ fn dispatch_web_mutation(
     state: &mut EventLoopState,
     agent: yinz_bus::web::WebAgentRef,
     action: yinz_bus::web::WebManageAction,
-) -> Result<Option<yinz_bus::web::MoveDestinations>, yinz_bus::web::WebFocusError> {
+) -> Result<yinz_bus::web::WebManageResult, yinz_bus::web::WebFocusError> {
     let (reply, result) = channels::bounded(1);
     assert!(process_instruction(
         screen,
@@ -17763,7 +17763,7 @@ fn web_agents_move_carries_the_inactive_terminals_queued_respawn() {
 
 #[test]
 fn web_agents_move_excludes_deferred_tab_closes() {
-    use yinz_bus::web::{MoveDestination, WebManageAction};
+    use yinz_bus::web::{MoveDestination, WebManageAction, WebManageResult};
 
     let (mut screen, _, _writes) = setup("codex");
     report(&mut screen, hook("SessionStart"));
@@ -17772,9 +17772,12 @@ fn web_agents_move_excludes_deferred_tab_closes() {
     let target = TabId::new(1);
     new_tab(&mut screen, 8, target);
     let inventory = |screen: &mut Screen| {
-        manage_web_agent(screen, &agent, WebManageAction::Destinations)
-            .unwrap()
-            .unwrap()
+        let WebManageResult::Destinations(inventory) =
+            manage_web_agent(screen, &agent, WebManageAction::Destinations).unwrap()
+        else {
+            panic!("expected move destinations");
+        };
+        inventory
     };
     let before = inventory(&mut screen);
     let group = &before.groups[0];
@@ -17824,7 +17827,7 @@ fn web_agents_move_excludes_deferred_tab_closes() {
 
 #[test]
 fn web_agents_manage_moves_same_pane_without_switching_clients_and_refuses_stale_targets() {
-    use yinz_bus::web::{MoveDestination, WebFocusError, WebManageAction};
+    use yinz_bus::web::{MoveDestination, WebFocusError, WebManageAction, WebManageResult};
 
     let (mut screen, _, _writes) = setup("codex");
     report(&mut screen, hook("SessionStart"));
@@ -17840,9 +17843,11 @@ fn web_agents_manage_moves_same_pane_without_switching_clients_and_refuses_stale
         .tab_projects
         .insert(original, "Web project".into());
     let focused = screen.core.active_tab_ids.clone();
-    let inventory = manage_web_agent(&mut screen, &agent, WebManageAction::Destinations)
-        .unwrap()
-        .unwrap();
+    let WebManageResult::Destinations(inventory) =
+        manage_web_agent(&mut screen, &agent, WebManageAction::Destinations).unwrap()
+    else {
+        panic!("expected move destinations");
+    };
     let names = screen.plugin_tab_names();
     assert_ne!(names[&original], screen.core.tabs[&original].name);
     for tab in inventory.groups.iter().flat_map(|group| &group.tabs) {
@@ -17956,7 +17961,13 @@ fn web_agents_manage_moves_same_pane_without_switching_clients_and_refuses_stale
         .tab_containing_pane_mut(PANE)
         .unwrap()
         .finish_pending_layout();
-    manage_web_agent(&mut screen, &agent, WebManageAction::Close).unwrap();
+    let WebManageResult::Closed { session, group } =
+        manage_web_agent(&mut screen, &agent, WebManageAction::Close).unwrap()
+    else {
+        panic!("expected a closed agent");
+    };
+    assert_eq!(session, screen.core.session_name);
+    assert_eq!(group, Some(id));
     assert!(screen.tab_containing_pane(PANE).is_none());
 }
 

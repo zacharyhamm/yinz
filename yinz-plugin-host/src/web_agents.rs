@@ -13,7 +13,9 @@ use yinz_bus::{
     command_palette::{self as palette, AgentAction, AgentReply, HistoryAction, HistoryReply},
     screen::ScreenInstruction,
     thread_bus::ThreadSenders,
-    web::{MoveDestination, WebAgentRef, WebFocusError, WebLiveAgent, WebManageAction},
+    web::{
+        MoveDestination, WebAgentRef, WebFocusError, WebLiveAgent, WebManageAction, WebManageResult,
+    },
 };
 use yinz_storage::data_access::DataAccess;
 use yinz_types::{
@@ -902,8 +904,11 @@ fn manage(
         })?
         .map_err(web_error)?
     {
-        Some(inventory) => Ok(json!(inventory)),
-        None => Ok(json!({"ok":true})),
+        WebManageResult::Destinations(inventory) => Ok(json!(inventory)),
+        WebManageResult::Moved => Ok(json!({"ok":true})),
+        WebManageResult::Closed { session, group } => {
+            Ok(json!({"ok":true, "session":session, "group":group}))
+        },
     }
 }
 

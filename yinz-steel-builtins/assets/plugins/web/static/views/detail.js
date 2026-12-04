@@ -609,13 +609,17 @@ export function DetailView({ env, route, implicit, groupKey, reportRetarget, sto
   function onCloseSubmit() {
     const stillHere = captureNavigation();
     const groupId = live.location?.group?.id;
-    const preferredGroupKey = typeof live.session === 'string' && live.session.trim() && validGroupId(groupId)
+    const capturedGroupKey = typeof live.session === 'string' && live.session.trim() && validGroupId(groupId)
       ? JSON.stringify([live.session, groupId]) : groupKey;
-    return () => {
+    return ({ session, group }) => {
       if (!visit.signal.aborted) setSheet((current) => current === sheet ? null : current);
       const beforeRefresh = agentsRequestId();
       refreshAgents({ afterInflight: true });
-      if (stillHere()) env.replaceHash('#/', { homeAfter: beforeRefresh, preferredGroupKey });
+      if (stillHere()) {
+        const preferredGroupKey = typeof session === 'string' && session.trim() && (group === null || validGroupId(group))
+          ? JSON.stringify([session, group]) : capturedGroupKey;
+        env.replaceHash('#/', { homeAfter: beforeRefresh, preferredGroupKey });
+      }
     };
   }
 

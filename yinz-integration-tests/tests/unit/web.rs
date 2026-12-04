@@ -2120,7 +2120,11 @@ fn web_builtin_manage_agent_routes() {
         serde_json::from_value(group.clone()).unwrap(),
     );
 
-    call_ok(addr, "POST", "/api/agent/close", &token, &target);
+    let closed = call_ok(addr, "POST", "/api/agent/close", &token, &target);
+    assert_eq!(
+        closed,
+        json!({"ok":true,"session":session.session_name(),"group":group})
+    );
     assert!(list()["agents"]
         .as_array()
         .unwrap()

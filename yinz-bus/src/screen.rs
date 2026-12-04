@@ -1091,7 +1091,7 @@ pub enum ScreenInstruction {
         client: ClientId,
         deadline: Instant,
         reply: crossbeam::channel::Sender<
-            Result<Option<crate::web::MoveDestinations>, crate::web::WebFocusError>,
+            Result<crate::web::WebManageResult, crate::web::WebFocusError>,
         >,
     },
     /// Focus a live agent for the first connected client, as the palette would.
