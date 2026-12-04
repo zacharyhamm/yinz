@@ -1,5 +1,5 @@
 import { describeError } from '../api.js';
-import { html, useState } from './ui.js';
+import { html, useState, useLayoutEffect, useRef } from './ui.js';
 import { Sheet } from './sheets.js';
 
 export function pairingLink(origin, code) {
@@ -8,28 +8,60 @@ export function pairingLink(origin, code) {
     + '&input=text&text=' + encodeURIComponent(setup);
 }
 
-export function SiriSetup({ api, onClose }) {
+// A dismissed view may still have a write in flight for this sign-in.
+export function useSiriOperation(api) {
+  const pending = useRef(false);
+  const [busy, setBusy] = useState(false);
+  return {
+    busy,
+    async configure(revoke) {
+      if (pending.current) return null;
+      pending.current = true;
+      setBusy(true);
+      try {
+        return await api.post(revoke ? '/api/siri/revoke' : '/api/siri/code', {});
+      } finally {
+        pending.current = false;
+        setBusy(false);
+      }
+    },
+  };
+}
+
+export function SiriContent({ operation }) {
   const [link, setLink] = useState('');
   const [message, setMessage] = useState('');
-  const [busy, setBusy] = useState(false);
+  const mounted = useRef(true);
+  useLayoutEffect(() => () => { mounted.current = false; }, []);
+
   async function configure(revoke) {
-    setBusy(true);
+    const result = operation.configure(revoke);
     setLink('');
     setMessage('');
-    try {
-      const r = await api.post(revoke ? '/api/siri/revoke' : '/api/siri/code', {});
-      if (!r.ok) { setMessage(describeError(r)); return; }
-      if (revoke) { setMessage('Siri access revoked for this sign-in.'); return; }
-      setLink(pairingLink(location.origin, r.data.code));
-    } finally { setBusy(false); }
+    const r = await result;
+    if (!mounted.current || !r) return;
+    if (!r.ok) { setMessage(describeError(r)); return; }
+    if (revoke) { setMessage('Siri access revoked for this sign-in.'); return; }
+    const code = r.data?.code;
+    if (typeof code !== 'string' || !code.trim()) {
+      setMessage(describeError({ kind: 'malformed' }));
+      return;
+    }
+    setLink(pairingLink(location.origin, code));
+    setMessage('Pairing link ready.');
   }
-  return html`<${Sheet} id="sheet-siri" title="Add to Siri" onClose=${onClose}>
-    <p>Add Talk to Yinz in Shortcuts, then return here to pair this phone.</p>
+
+  return html`<p>Add Talk to Yinz in Shortcuts, then return here to pair this phone.</p>
     <a class="button button-primary" href="/static/talk-to-yinz.shortcut">Install Talk to Yinz</a>
-    <button class="button" disabled=${busy} onClick=${() => configure(false)}>${link ? 'Renew pairing link' : 'Create pairing link'}</button>
+    <button type="button" class="button" disabled=${operation.busy} onClick=${() => configure(false)}>${link ? 'Renew pairing link' : 'Create pairing link'}</button>
     ${link ? html`<p><a class="button" href=${link}>Pair this phone</a> This link expires in five minutes.</p>` : null}
     <p>Say “Siri, Talk to Yinz,” then “Find the waiting agents.”</p>
-    <button class="link-button" disabled=${busy} onClick=${() => configure(true)}>Revoke Siri access</button>
-    <p role="status">${message}</p>
+    <button type="button" class="link-button" disabled=${operation.busy} onClick=${() => configure(true)}>Revoke Siri access</button>
+    <p role="status">${operation.busy ? 'Updating Siri access…' : message}</p>`;
+}
+
+export function SiriSetup({ operation, onClose }) {
+  return html`<${Sheet} id="sheet-siri" title="Add to Siri" onClose=${onClose}>
+    <${SiriContent} operation=${operation} />
   <//>`;
 }

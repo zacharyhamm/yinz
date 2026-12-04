@@ -11,7 +11,7 @@ function fixture() {
   const win = { isSecureContext: true, PushManager: {}, matchMedia: () => ({ matches: true }), Notification: { permission: 'granted', requestPermission() { calls.push('permission'); return Promise.resolve('granted'); } } };
   const nav = { userAgent: 'iPhone', standalone: true, serviceWorker: { ready: Promise.resolve(worker) } };
   const api = { async get() { calls.push('get'); return { ok: true, data: { public_key: 'BAUG' } }; }, async post(path, body) { calls.push(['save', path, body]); return { ok: true }; } };
-  return { calls, subscription, win, nav, api, registration: Promise.resolve(worker) };
+  return { calls, subscription, win, nav, api, register: async () => worker };
 }
 test('iOS requires HTTPS and Home Screen installation', () => {
   const f = fixture();

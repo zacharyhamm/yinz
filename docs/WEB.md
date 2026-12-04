@@ -322,9 +322,9 @@ plugin configuration or secrets.
   at most three lines. Blank replies take no space. Open the agent's timeline and
   message reader for longer content. Badges mark peer sessions, the
   desktop-focused agent, SSH hosts and Bubblewrap checkout roots. Waiting cards
-  have quick keys and an **Open** button. The header has icons for **Switch group**
-  and **Refresh**. The menu has **Log out** and **Log out everywhere**, which asks
-  for confirmation.
+  have quick keys and an **Open** button. Below 1100 CSS pixels the Agents
+  header has icons for **Switch group** and **Refresh**. Open **Menu** for
+  **Log out** and **Log out everywhere**, which asks for confirmation.
 - When a tracked Codex or Claude Code pane asks a multiple-choice question,
   open **Timeline**, select the answers, and choose **Submit answers**. The terminal
   picker stays available. Answering in either place closes the form on the next
@@ -346,7 +346,15 @@ plugin configuration or secrets.
   shows the first card with an Open link. The panes scroll independently.
   Opening a card or choosing a tab gives that detail its own URL. On a narrower
   screen, a group URL shows the list and a detail URL shows the selected tab.
-- The **+** button in the Agents header opens **Start agent**, even when the list is empty. Choose a provider,
+  Use **Back** in the phone detail header to return to Agents.
+- At 1100 CSS pixels and wider, the command bar stays in view as you scroll
+  either pane. It shows the configured title, serving Yinz session and Agents
+  freshness. Use **Refresh**, **Next** for the waiting-agent sequence, or
+  **Switch group** when another group is available. **Log out** signs out this
+  device. To revoke every sign-in, choose **Log out all**, then **Yes** next
+  to **Revoke all?**.
+- Choose **+ Start agent** in the command bar or **+** in the Agents header,
+  even when the list is empty. Choose a provider,
   a registered project, and a checkout by branch and path. A detached checkout
   appears as **Detached HEAD**. **Create new worktree** asks for a branch and
   uses the same directory and base as the command palette. Each agent opens in a fresh
@@ -376,7 +384,7 @@ plugin configuration or secrets.
   and location for confirmation, closes the pane, and returns to Agents. Its
   recorded history stays available. Yinz refuses a close that would also close other panes. Peer agents retain their existing controls.
 - **Agent detail** (`#/a/<id>?run=<run>&tab=timeline|term|details`): a compact
-  title and labelled live state, Back, **Agent information** (ⓘ), available
+  title and labelled live state, **Back** on phones, **Agent information** (ⓘ), available
   actions and three tabs. Agent information starts collapsed on phones and
   desktop. Open it for the command palette's agent details: the complete server
   header (by default the live identity line with provider, state, host and pane,
@@ -464,7 +472,7 @@ token, saves the current hash (never credentials) and returns to `/login`;
 after sign-in the hash is restored. When another tab removes a remembered
 token, open tabs of the app also return to `/login`.
 
-**Log out** and **Log out everywhere** call the native endpoints and clear the
+**Log out** and **Log out all** (called **Log out everywhere** in **Menu**) call the native endpoints and clear the
 local token even when the request fails. If revocation was not confirmed by an
 empty `204`, the notice says so. All keys use the
 `yinz.web.v1.` prefix.
@@ -557,9 +565,10 @@ page; authenticated pages, agent output and API responses are never cached.
 Open the HTTPS Serve URL in Safari, choose **Share → Add to Home Screen**, and
 open Yinz from that icon. Sign in, then choose **Menu → Enable notifications**
 and allow the system permission prompt. iOS/iPadOS 16.4 or later is required.
-Other browsers with Web Push support can enable notifications from the same menu.
-Permission is requested only after tapping Enable. The menu also disables pushes
-for this device; logging out revokes delivery for that sign-in.
+Other browsers with Web Push support can enable notifications from the same menu
+or select **Push: Off** in the desktop command bar. Yinz requests permission when
+you choose to enable notifications. Choose **Disable notifications** or **Push: On**
+to turn off delivery for this device. Logging out revokes delivery for that sign-in.
 
 Every unsuppressed session notification is sent, including toast-only and desktop
 notifications from detached sessions, across all local sessions using the same
@@ -581,13 +590,13 @@ Apple push delivery require verification on a physical iOS device.
 
 ## Talk to Yinz with Siri
 
-In the signed-in Agents menu, open **Add to Siri**, install **Talk to Yinz**,
-and confirm the import in Shortcuts. Return to the menu, choose **Create pairing
+Open **Siri ▾** in the desktop command bar or **Menu → Add to Siri**,
+install **Talk to Yinz**, and confirm the import in Shortcuts. Return to Yinz, choose **Create pairing
 link**, then **Pair this phone**. The link works once and expires after five
 minutes. Say “Siri, Talk to Yinz,” then give a command.
 
-If you installed an earlier version, reinstall **Talk to Yinz** from **Add to
-Siri** to receive the dictation fix. When Yinz rejects a command over 8,192
+If you installed an earlier version, reinstall **Talk to Yinz** to receive the
+dictation fix. When Yinz rejects a command over 8,192
 UTF-8 bytes, run the shortcut again and dictate a shorter command.
 
 - “Find the waiting Claude agents in swamp” searches live conversations across
@@ -613,7 +622,7 @@ before pairing so each uses its own credential and conversation selection.
 If a run sends a command after Yinz has moved on, for example from an overlapping
 run, Siri says the command was not sent. The next run finishes any command Yinz
 was still handling, then asks for a new one.
-**Revoke Siri access** in the menu disconnects that pairing. Expiring or revoking
+**Revoke Siri access** disconnects that pairing. Expiring or revoking
 the parent web sign-in also ends access. The server stores the credential hash
 and dialogue in its private web directory. Pair again after signing back in.
 

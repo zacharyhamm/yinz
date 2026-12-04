@@ -162,7 +162,7 @@ function row(fx, id, state, extra = {}) {
 
 function agents(fx) {
   if (fx.rows) return {
-    session: 'browser-check', now_ms: Date.now(),
+    session: fx.session ?? 'browser-check', now_ms: Date.now(),
     counts: fx.counts ?? Object.fromEntries(['waiting', 'busy', 'idle'].map((s) => [s, fx.rows.filter((r) => r.state === s).length])),
     agents: fx.rows,
   };
@@ -441,6 +441,9 @@ function fixtureReply(fx, entry) {
   const q = entry.query;
   switch (entry.path) {
     case '/api/agents': return [200, agents(fx)];
+    case '/api/push': return [200, entry.method === 'GET' ? { public_key: 'BAUG' } : {}];
+    case '/api/siri/code': return [200, { code: '0123456789abcdef0123456789abcdef' }];
+    case '/api/siri/revoke': return [200, {}];
     case '/api/history': return [200, history(fx, q)];
     case '/api/event':
       return [200, {
@@ -629,6 +632,7 @@ async function openContext(options = {}) {
     locale: 'en-US',
     timezoneId: 'UTC',
     storageState: options.storageState,
+    hasTouch: options.hasTouch,
   });
   contexts.add(context);
   const fx = new Fixture();
@@ -638,6 +642,10 @@ async function openContext(options = {}) {
   await context.route((u) => u.origin === ORIGIN && isPublicPageOrAsset(u.pathname), continuePublicRequest);
   await context.route((u) => u.origin === ORIGIN && intercepted(u.pathname)
     && !(options.liveHistory && u.pathname === '/api/history'), (route) => handle(context, route, fx));
+  if (options.systemFixtures) {
+    await context.route((u) => u.origin === ORIGIN && ['/api/push', '/api/siri/code', '/api/siri/revoke'].includes(u.pathname),
+      (route) => handle(context, route, fx));
+  }
   context.on('request', (req) => {
     const url = req.url();
     if (url.startsWith('data:') || url.startsWith('blob:') || url === 'about:blank') return;
@@ -1958,8 +1966,12 @@ async function compactAgentList(open, width, scheme) {
   await sheetReady(page, 'sheet-reader', 'focus inside full response reader');
   await page.keyboard.press('Escape');
   await until('reader closes', async () => !(await exists(page, '#sheet-reader')));
-  await domClick(page, '#detail-back');
-  await until('return to list', () => exists(page, cardSelector(AGENT_ID)));
+  if (width < 720) await domClick(page, '#detail-back');
+  else {
+    check(!await exists(page, '#detail-back'), 'split detail retained the phone Back button');
+    await page.goBack();
+  }
+  await until('return to list', async () => hashOf(page) === groupRoute('browser-check', 0) && await exists(page, cardSelector(AGENT_ID)));
 
   // Edge cases retain useful text, including long unbroken metadata, without empty rows.
   fx.rows = [
@@ -2026,12 +2038,58 @@ async function desktopSplitListPosition(open) {
   const pane = page.locator('.split-view > .list-page');
   await until('split list inherits document scroll', () => pane.evaluate((el) => Math.abs(el.scrollTop - 1250) <= 1));
   check(hashOf(page) === group, 'widening changed the group URL');
+  await expectSelection(page, fx.rows[0], 'timeline');
+
+  await pane.evaluate((el) => { window.workbenchList = el; });
+  for (const width of [1099, 1100, 1280, 1099]) {
+    await page.setViewportSize({ width, height: 720 });
+    await until(`list scroll at ${width}px`, () => pane.evaluate((el, desktop) =>
+      el === window.workbenchList && Math.abs(el.scrollTop - 1250) <= 1 &&
+      !!document.querySelector('#workbench-bar') === desktop, width >= 1100));
+    await expectSelection(page, fx.rows[0], 'timeline');
+  }
 
   await pane.evaluate((el) => { el.scrollTop = 800; });
   await page.setViewportSize({ width: 719, height: 720 });
   await until('phone list inherits pane scroll', () => page.evaluate(() =>
     !document.querySelector('.split-view') && Math.abs(window.scrollY - 800) <= 1));
   check(hashOf(page) === group, 'narrowing changed the group URL');
+
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await until('direct phone to workbench resize preserves list scroll', () => pane.evaluate((el) =>
+    !!document.querySelector('#workbench-bar') && Math.abs(el.scrollTop - 800) <= 1));
+  const href = await pane.locator('.agent-open-area').nth(8).getAttribute('href');
+  await page.evaluate((hash) => { location.hash = hash; }, href);
+  await expectSelection(page, fx.rows[8], 'timeline');
+  await pane.evaluate((el) => { el.scrollTop = 1750; });
+  await page.setViewportSize({ width: 719, height: 720 });
+  await page.locator('#detail-back').focus();
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await until('explicit entry restores its distinct list position and hands off Back focus', () => pane.evaluate((el) =>
+    Math.abs(el.scrollTop - 1750) <= 1 && !document.querySelector('#detail-back') && document.activeElement.id === 'main'));
+  await page.goBack();
+  await until('Back restores the group offset', () => pane.evaluate((el) => Math.abs(el.scrollTop - 800) <= 1));
+  await page.goForward();
+  await until('Forward restores the explicit detail offset', () => pane.evaluate((el) => Math.abs(el.scrollTop - 1750) <= 1));
+  check(hashOf(page) === href, 'Forward lost the explicit detail URL');
+  await page.goBack();
+  // Wider cards on the phone can wrap less text than the narrow desktop list.
+  fx.rows = fx.rows.map((agent) => ({
+    ...agent,
+    html: agent.html.replace('</strong>', ` ${'a longer agent title that wraps in the desktop list '.repeat(2)}</strong>`),
+  }));
+  await fixturePoll(page, fx, '/api/agents');
+  await textUntil(page, '.agent-card:first-child .agent-title', 'a longer agent title', 'cards with different scroll extents');
+  const bottom = await pane.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+    return el.scrollTop;
+  });
+  await page.setViewportSize({ width: 719, height: 720 });
+  await until('a shorter scroll extent clamps the restored list offset', () => page.evaluate((top) => {
+    const root = document.scrollingElement;
+    const max = root.scrollHeight - root.clientHeight;
+    return !document.querySelector('.split-view') && top > max && Math.abs(root.scrollTop - max) <= 1;
+  }, bottom));
 }
 
 async function desktopSplitNavigation(open) {
@@ -2077,6 +2135,7 @@ async function desktopSplitNavigation(open) {
   await page.setViewportSize({ width: 1440, height: 780 });
   await expectSelection(page, other, 'timeline');
   check((await page.locator('.list-page').boundingBox()).width === 420, 'wide list exceeded its upper bound');
+  check(!await exists(page, '#detail-back'), 'workbench retained the phone Back control');
   await page.click('#tab-details');
   await textUntil(page, '#details', 'run-8', 'selected agent details');
   const details = hashOf(page);
@@ -2084,6 +2143,7 @@ async function desktopSplitNavigation(open) {
   await until('explicit Details survives narrowing', async () => !await exists(page, '.list-page') && await exists(page, '#details'));
   await page.setViewportSize({ width: 720, height: 720 });
   await expectSelection(page, other, 'details');
+  check(!await exists(page, '#detail-back'), 'split retained the phone Back control');
   await page.reload();
   await expectSelection(page, other, 'details');
   await switchGroup(page, 'peer', 3);
@@ -2688,8 +2748,10 @@ async function desktopSplitControls(open) {
   const card = page.locator(`${cardSelector(waiting.id)} .agent-open-area`);
   check(await card.evaluate((el) => {
     const rect = el.getBoundingClientRect();
+    const pane = document.querySelector('.list-page');
+    const bottom = pane.getBoundingClientRect().top + pane.clientTop + pane.clientHeight;
     return document.activeElement === el && rect.top >= document.querySelector('.section-title').getBoundingClientRect().bottom - 1
-      && rect.bottom <= document.querySelector('.list-page').clientHeight + 1;
+      && rect.bottom <= bottom + 1;
   }), 'Next waiting agent did not reveal and focus the card in the list');
   const offset = await page.locator('.list-page').evaluate((el) => { window.testListNode = el; return el.scrollTop; });
   check(offset > 0, 'waiting card did not require a list scroll');
@@ -2721,6 +2783,25 @@ async function desktopSplitControls(open) {
   await textUntil(page, '#details', 'run-7', 'details remain usable beside the list');
   await listStayed();
   await page.click('#tab-term');
+  await disclosure(page, true);
+  await page.setViewportSize({ width: 1100, height: 480 });
+  await terminalFits(page);
+  check(await page.locator('.detail-page').evaluate((pane) => {
+    const bar = document.getElementById('workbench-bar').getBoundingClientRect();
+    const body = pane.getBoundingClientRect();
+    const term = pane.querySelector('.term-stage');
+    const keys = pane.querySelector('.screen-keys button');
+    const composer = pane.querySelector('#composer-input');
+    return bar.bottom === body.top && body.bottom === innerHeight && scrollY === 0 &&
+      term.clientHeight > 0 && keys.clientHeight >= 40 && composer.clientHeight > 0 &&
+      composer.getBoundingClientRect().bottom <= body.top + pane.scrollHeight;
+  }), 'short workbench lost access to Term or the composer');
+  await page.locator('#composer-input').scrollIntoViewIfNeeded();
+  check(await page.locator('#composer-input').evaluate((input) => {
+    const composer = input.getBoundingClientRect();
+    return composer.top >= 40 && composer.bottom <= innerHeight + 1 && scrollY === 0 &&
+      document.getElementById('workbench-bar').getBoundingClientRect().top === 0;
+  }), 'scrolling to the short pane composer hid it or moved the command bar');
   const before = await page.locator('.term-stage').boundingBox();
   await page.setViewportSize({ width: 980, height: 700 });
   await terminalFits(page);
@@ -3424,8 +3505,8 @@ async function releaseResponse(page) {
   await nextFrame(page);
 }
 
-async function manageClosedLaunchGroup(open, reopen) {
-  const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
+async function manageClosedLaunchGroup(open, reopen, width = 320) {
+  const { page, fx } = await open({ viewport: { width, height: 640 } });
   await useSlowPolling(page);
   const deleted = row(fx, AGENT_ID, 'idle', { tab_group: { id: 17, name: 'Old group' } });
   fx.rows = [deleted];
@@ -5139,6 +5220,407 @@ async function backThroughHistory(open) {
   check(replaced === deep, `deep-link back changed history length (${deep} -> ${replaced})`);
 }
 
+async function workbenchGeometry(page, width, coarse, confirm = false) {
+  const geometry = await page.evaluate(() => {
+    const bar = document.getElementById('workbench-bar');
+    const box = bar.getBoundingClientRect();
+    const pane = (selector) => {
+      const rect = document.querySelector(selector).getBoundingClientRect();
+      return { top: rect.top, right: rect.right, bottom: rect.bottom };
+    };
+    return {
+      y: box.y, width: box.width, height: box.height,
+      list: pane('.list-page'), detail: pane('.detail-page'), heightOfWindow: innerHeight,
+      fine: matchMedia('(pointer: fine)').matches, coarse: matchMedia('(pointer: coarse)').matches,
+      buttons: [...bar.querySelectorAll('button')].map((button) => {
+        const r = button.getBoundingClientRect();
+        return {
+          label: button.textContent, width: r.width, height: r.height,
+          fits: r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom &&
+            Math.abs((r.top + r.bottom) / 2 - (box.top + box.bottom) / 2) < 1 && button.scrollWidth <= button.clientWidth,
+        };
+      }),
+    };
+  });
+  const target = coarse ? 44 : 30;
+  check(geometry.y === 0 && geometry.width === width && geometry.height === (coarse ? 54 : 40) &&
+    geometry.list.top === geometry.height && geometry.detail.top === geometry.height &&
+    geometry.list.bottom === geometry.heightOfWindow && geometry.detail.bottom === geometry.heightOfWindow &&
+    Math.abs(geometry.detail.right - width) < 0.1, `workbench row and body geometry at ${width}px: ${JSON.stringify(geometry)}`);
+  check(geometry.fine !== coarse && geometry.coarse === coarse, 'Firefox did not emulate the requested pointer type');
+  const expected = ['Refresh', '5 need you · Next', '+ Start agent', 'Switch group', 'Siri ▾', 'Log out', 'Log out all'];
+  if (confirm) expected.push('Yes', 'Cancel');
+  const labels = geometry.buttons.map((item) => item.label);
+  check(expected.every((label) => labels.includes(label)) &&
+    geometry.buttons.length === expected.length + 1 && labels.some((label) => label.includes('Push')),
+  `workbench buttons differ from expected: ${labels.join(', ')}`);
+  check(geometry.buttons.every((button) => button.fits && button.width >= target && button.height === target),
+    `a command clipped, wrapped or missed its target size: ${JSON.stringify(geometry.buttons)}`);
+}
+
+async function workbenchCommands(open, coarse) {
+  const { context, page, fx } = await open({ viewport: { width: 1100, height: 720 }, hasTouch: coarse, clock: true });
+  const title = 'Workbench for a very long configured application title'.padEnd(64, '!');
+  fx.session = 'Serving session with a long identifier '.repeat(4);
+  const peer = { session: 'reviews', current_session: false, tab_group: { id: 4, name: 'Reviews' } };
+  const first = row(fx, 'live:peer:1', 'waiting', { ...peer, detail_id: peerSelector('a') });
+  const second = row(fx, 'live:peer:2', 'waiting', { ...peer, detail_id: peerSelector('b') });
+  const local = row(fx, AGENT_ID, 'waiting', { session: fx.session });
+  const filler = Array.from({ length: 18 }, (_, i) => row(fx, `live:peer:${20 + i}`, 'idle', peer));
+  fx.rows = [first, ...filler, second, local];
+  fx.counts = { waiting: 5 };
+  await page.addInitScript((title) => {
+    Object.defineProperty(window, 'PushManager', { value: undefined });
+    document.addEventListener('readystatechange', () => {
+      const node = document.getElementById('yinz-config');
+      if (document.readyState !== 'interactive' || !node) return;
+      const config = JSON.parse(node.textContent);
+      // Advancing the clock for Agents backoff should not also burst Term and
+      // history reads against the fixture's native bearer check.
+      node.textContent = JSON.stringify({ ...config, title,
+        poll: { list_ms: 600000, screen_ms: 600000, tail_ms: 600000, usage_ms: 600000 } });
+    });
+  }, title);
+  await openApp(page, groupRoute('reviews', 4));
+  await expectSelection(page, first, 'term');
+  check(await page.locator('.workbench-title').getAttribute('title') === title &&
+    await textOf(page, '.workbench-session') === fx.session, 'command metadata lost the configured title or serving session');
+  await textUntil(page, '#workbench-push-status', 'does not support push', 'accessible unsupported Push feedback');
+  check(await page.locator('#workbench-push').isDisabled() && !await exists(page, '#list-header'), 'workbench exposes prior menu or unsupported Push action');
+
+  await workbenchGeometry(page, 1100, coarse);
+  await page.click('#logout-all');
+  await until('confirmation focuses Cancel', () => page.locator('.workbench-confirm button:last-child').evaluate((el) => el === document.activeElement));
+  await workbenchGeometry(page, 1100, coarse, true);
+  await page.keyboard.press('Escape');
+  await until('Cancel returns focus', () => activeId(page).then((id) => id === 'logout-all'));
+  check(await fetchCount(page, '/api/logout-all', 'POST') === 0, 'opening and closing confirmation revoked a sign-in');
+
+  if (coarse) return;
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await workbenchGeometry(page, 1280, false);
+  await page.click('#logout-all');
+  await workbenchGeometry(page, 1280, false, true);
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  const next = page.locator('#list-next-waiting');
+  for (const target of [first, second, local]) {
+    await next.focus();
+    await page.keyboard.press('Enter');
+    await until(`global Next reveals ${target.id}`, () => page.locator(`${cardSelector(target.id)} .agent-open-area`).evaluate((el) => {
+      const card = el.getBoundingClientRect();
+      const pane = el.closest('.list-page').getBoundingClientRect();
+      const heading = document.getElementById('agent-group-title').getBoundingClientRect();
+      return el === document.activeElement && card.top >= Math.max(pane.top, heading.bottom) - 1 && card.bottom <= pane.bottom + 1;
+    }));
+  }
+  check(hashOf(page) === groupRoute(fx.session, 0), 'global Next did not switch to the local group');
+  await switchGroup(page, 'reviews', 4);
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await pauseClock(context, page);
+  await idle(page);
+  const before = fx.count('/api/agents');
+  fx.fail.set('/api/agents', { mode: 'reply', times: 1, status: 503, headers: { 'retry-after': '20' },
+    body: { error: { code: 'busy', message: 'Agents retry fixture: ' + 'extended server explanation '.repeat(8) } } });
+  await domClick(page, '#list-refresh');
+  await textUntil(page, '#workbench-connection', 'Retrying in 20s', 'compact Retry-After countdown');
+  await textUntil(page, '#list-offline', 'extended server explanation', 'full error visible in the list');
+  await domClick(page, '#logout-all');
+  await workbenchGeometry(page, 1100, false, true);
+  await context.clock.runFor(5000);
+  await textUntil(page, '#workbench-connection', 'Retrying in 15s', 'command countdown updates');
+  check(fx.count('/api/agents') === before + 1, 'status or resize issued a second Agents read');
+  await context.clock.runFor(15000);
+  await textUntil(page, '#workbench-connection', 'updated', 'shared Agents poll recovers');
+  check(fx.count('/api/agents') === before + 2, 'retry issued more than one shared read');
+  await page.keyboard.press('Escape');
+  await context.clock.resume();
+  fx.fail.set('/api/agents', { mode: 'reply', times: 1, status: 500,
+    body: { error: { code: 'failed', message: 'Agents read failed in the fixture.' } } });
+  await domClick(page, '#list-refresh');
+  await textUntil(page, '#workbench-connection', 'Agents error', 'non-retry error in the command row');
+  await textUntil(page, '#list-offline', 'Agents read failed in the fixture.', 'detailed error at pane level');
+  fx.fail.set('/api/agents', { mode: 'hold', times: 1 });
+  const recovery = fx.count('/api/agents');
+  await domClick(page, '#list-refresh');
+  await until('manual recovery read in flight', () => fx.held.length === 1);
+  await domClick(page, '#list-refresh');
+  await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
+  await textUntil(page, '#workbench-connection', 'updated', 'manual refresh recovers the command row');
+  check(fx.count('/api/agents') === recovery + 1, 'Refresh duplicated the active Agents read');
+  fx.rows = filler;
+  await refreshFixture(page, fx, '/api/agents');
+  check(!await next.count() && await textOf(page, '#workbench-bar .need-count') === '5 need you', 'unopenable waiting agents lost their passive count');
+  fx.counts = { waiting: 0 };
+  await refreshFixture(page, fx, '/api/agents');
+  await until('no count for empty attention', async () => !await exists(page, '#workbench-bar .need-count'));
+}
+
+async function workbenchSharedSheets(open) {
+  const { page } = await open({ viewport: { width: 1100, height: 720 } });
+  await openList(page);
+  await page.focus('#start-agent');
+  await page.keyboard.press('Enter');
+  const sheet = page.locator('#sheet-start');
+  const provider = sheet.getByLabel('Provider');
+  await provider.selectOption('codex');
+  await sheet.getByLabel('Project').selectOption('Review');
+  await sheet.getByLabel('Worktree').selectOption('new');
+  const branch = sheet.getByLabel('Branch name');
+  await branch.fill('keep-on-resize');
+  await branch.focus();
+  await page.setViewportSize({ width: 719, height: 720 });
+  await page.locator('#list-header').waitFor();
+  check(await branch.inputValue() === 'keep-on-resize' && await branch.evaluate((el) => el === document.activeElement),
+    'resize discarded the start form or its keyboard focus');
+  await page.keyboard.press('Escape');
+  await until('start-sheet focus returns to the list', () => activeId(page).then((id) => id === 'main'));
+  await page.click('#switch-group');
+  const peer = page.locator('#sheet-groups').getByRole('link', { name: /Session peer/ });
+  await peer.focus();
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await page.locator('#workbench-bar').waitFor();
+  check(await peer.evaluate((el) => el === document.activeElement), 'resize lost the focused group picker choice');
+  await page.keyboard.press('Escape');
+  await until('group-picker focus returns to the list', () => activeId(page).then((id) => id === 'main'));
+}
+
+async function workbenchPush(open) {
+  const { context, page, fx } = await open({ viewport: { width: 1100, height: 720 }, clock: true, systemFixtures: true });
+  await page.addInitScript(() => {
+    let rejectRegistration, finishActivation;
+    const stub = window.pushStub = { registrations: 0, denied: false, gestures: [], current: null };
+    const subscription = {
+      endpoint: 'https://example.invalid/push',
+      options: {},
+      toJSON() { return { endpoint: this.endpoint, keys: {} }; },
+      async unsubscribe() { stub.current = null; },
+    };
+    const worker = { pushManager: {
+      async getSubscription() { return stub.current; },
+      async subscribe() { return (stub.current = subscription); },
+    } };
+    Object.defineProperty(navigator, 'serviceWorker', { value: {
+      register() {
+        stub.registrations += 1;
+        return stub.registrations === 1 ? new Promise((_, reject) => { rejectRegistration = reject; }) : Promise.resolve(worker);
+      },
+      ready: new Promise((resolve) => { finishActivation = () => resolve(worker); }),
+    } });
+    Object.defineProperty(window, 'PushManager', { value: function PushManager() {} });
+    Object.defineProperty(window, 'Notification', { value: {
+      permission: 'default',
+      async requestPermission() {
+        stub.gestures.push(navigator.userActivation.isActive);
+        return (this.permission = stub.denied ? 'denied' : 'granted');
+      },
+    } });
+    stub.failRegistration = () => rejectRegistration(new Error('Registration interrupted.'));
+    stub.activate = finishActivation;
+  });
+  await openList(page);
+  const push = page.locator('#workbench-push');
+  await textUntil(page, '#workbench-push', 'Checking Push', 'initial Push check in progress');
+  check(await push.isDisabled(), 'initial Push check is actionable');
+  await page.setViewportSize({ width: 719, height: 720 });
+  await page.click('#menu-button');
+  await textUntil(page, '#sheet-menu [aria-label="Session notifications"]', 'Checking notifications', 'same initial check in Menu');
+  check(await page.evaluate(() => pushStub.registrations === 1 && pushStub.gestures.length === 0), 'opening Menu duplicated work or asked permission');
+  await page.evaluate(() => pushStub.failRegistration());
+  await textUntil(page, '#sheet-menu [aria-label="Session notifications"] [role=status]', 'Registration interrupted.', 'registration failure');
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await textUntil(page, '#workbench-push', 'Retry Push check', 'failed check is actionable across resize');
+  await push.click();
+  await textUntil(page, '#workbench-push', 'Push: Off', 'registration retry');
+  check(await page.evaluate(() => pushStub.registrations === 2 && pushStub.gestures.length === 0), 'registration retry tried to enable Push');
+  await page.evaluate(() => { pushStub.denied = true; });
+  await push.click();
+  await textUntil(page, '#workbench-push-status', 'Notifications are blocked', 'denied Push permission');
+  await page.evaluate(() => { pushStub.denied = false; });
+  await push.click();
+  await until('activation wait started', () => page.evaluate(() => pushStub.gestures.length === 2));
+  await context.clock.fastForward(11000);
+  await textUntil(page, '#workbench-push-status', 'worker did not start', 'activation timeout releases the toggle');
+  await page.evaluate(() => pushStub.activate());
+  fx.fail.set('/api/push', { mode: 'hold', times: 1, matches: (request) => request.method === 'POST' });
+  await push.click();
+  await until('Push registration write in flight', () => fx.held.length === 1);
+  await page.setViewportSize({ width: 719, height: 720 });
+  await page.click('#menu-button');
+  await textUntil(page, '#sheet-menu [aria-label="Session notifications"]', 'Checking notifications', 'menu reuses pending mutation');
+  await fx.held.shift().fulfill({ status: 200, json: {} });
+  const notifications = page.locator('#sheet-menu [aria-label="Session notifications"]');
+  await notifications.getByRole('button', { name: 'Disable notifications' }).waitFor();
+  check(fx.count('/api/push', 'POST') === 1 && await page.evaluate(() =>
+    pushStub.gestures.length === 3 && pushStub.gestures.every(Boolean)), 'Push duplicated work or lost its initiating gesture');
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => { pushStub.current = null; });
+  await page.click('#menu-button');
+  await notifications.getByRole('button', { name: 'Enable notifications' }).waitFor();
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await textUntil(page, '#workbench-push', 'Push: Off', 'menu reopen picked up external unsubscribe');
+  fx.fail.set('/api/push', { mode: 'reply', times: 1, status: 500, matches: (request) => request.method === 'POST',
+    body: { error: { code: 'failed' } } });
+  await push.click();
+  await textUntil(page, '#workbench-push-status', 'Could not save', 'Push mutation failure');
+  check(await push.textContent() === 'Push: Off', 'failed mutation changed the confirmed state');
+  await push.click();
+  await textUntil(page, '#workbench-push', 'Push: On', 'Push mutation retry succeeds');
+  await push.click();
+  await textUntil(page, '#workbench-push', 'Push: Off', 'desktop Push can be disabled');
+}
+
+async function workbenchSiri(open) {
+  const { page, fx } = await open({ viewport: { width: 1100, height: 720 }, systemFixtures: true });
+  fx.rows = [row(fx, AGENT_ID, 'busy'), ...Array.from({ length: 15 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'idle'))];
+  await openList(page);
+  await textUntil(page, '#timeline', 'Message 45', 'implicit timeline');
+  const siri = page.locator('#workbench-siri');
+  const panel = page.locator('#workbench-siri-panel');
+  const install = panel.getByRole('link', { name: 'Install Talk to Yinz' });
+  const create = panel.getByRole('button', { name: 'Create pairing link' });
+  const renew = panel.getByRole('button', { name: 'Renew pairing link' });
+  const revoke = panel.getByRole('button', { name: 'Revoke Siri access' });
+  await siri.focus();
+  await page.keyboard.press('Enter');
+  check(await siri.getAttribute('aria-expanded') === 'true' &&
+    await install.getAttribute('href') === '/static/talk-to-yinz.shortcut' &&
+    await install.evaluate((el) => el === document.activeElement), 'Siri disclosure or keyboard entry is missing');
+  check(!await exists(page, '.sheet-backdrop, body.scroll-locked'), 'Siri locked or darkened the workbench');
+  const scrolled = await page.evaluate(() => {
+    const list = document.querySelector('.list-page');
+    const timeline = document.getElementById('timeline');
+    const oldTimeline = timeline.scrollTop;
+    list.scrollTop = 640;
+    timeline.scrollTop = 0;
+    return list.scrollTop === 640 && oldTimeline > 0 && timeline.scrollTop === 0 &&
+      document.getElementById('workbench-bar').getBoundingClientRect().top === 0;
+  });
+  check(scrolled, 'Siri prevented independent pane scrolling or moved the bar');
+
+  await create.click();
+  const pairing = panel.getByRole('link', { name: 'Pair this phone' });
+  const link = new URL(await pairing.getAttribute('href'));
+  check(link.protocol === 'shortcuts:' &&
+    JSON.parse(link.searchParams.get('text')).origin === ORIGIN &&
+    JSON.parse(link.searchParams.get('text')).code === '0123456789abcdef0123456789abcdef', 'Siri pairing link is malformed');
+  fx.fail.set('/api/siri/code', { mode: 'reply', times: 1, status: 200, body: {} });
+  await renew.click();
+  await textUntil(page, '#workbench-siri-panel [role=status]', /response|reply/i, 'malformed pairing response shown in place');
+  check(!await pairing.count(), 'malformed Siri code produced a link');
+
+  fx.fail.set('/api/siri/revoke', { mode: 'hold', times: 1 });
+  await revoke.click();
+  await until('revoke mutation is in flight', () => fx.held.length === 1);
+  await page.keyboard.press('Escape');
+  await until('Escape closes Siri and restores the trigger', async () => !await panel.count() && await activeId(page) === 'workbench-siri');
+  await page.keyboard.press('Enter');
+  check(await create.isDisabled(), 'reopening allowed a second concurrent Siri mutation');
+  await fx.held.shift().fulfill({ status: 200, json: {} });
+  await until('Siri unlocks after the earlier write', async () => !await create.isDisabled());
+  check(!await textOf(page, '#workbench-siri-panel [role=status]'), 'dismissed Siri operation wrote into a new disclosure');
+  await revoke.click();
+  await textUntil(page, '#workbench-siri-panel [role=status]', 'Siri access revoked', 'revoke success feedback');
+  await revoke.focus();
+  await page.keyboard.press('Tab');
+  check(await activeId(page) === 'logout', 'Tab from Siri could not reach the next command');
+  await tabUntil(page, 'start-agent', { shift: true });
+  await page.keyboard.press('Enter');
+  await page.locator('#sheet-start').waitFor();
+  check(!await panel.count(), 'keyboard opening a modal left an active Siri disclosure');
+  await page.keyboard.press('Escape');
+  await until('one Escape dismissed the Start sheet', async () => !await exists(page, '#sheet-start') && await activeId(page) === 'start-agent');
+  await siri.click();
+  await page.click('#tab-details');
+  await until('outside click closes Siri and opens the clicked detail tab', async () => !await panel.count() && await exists(page, '#details'));
+  check(await activeId(page) === 'tab-details', 'Siri dismissal stole the outside click focus');
+  await siri.click();
+  await page.setViewportSize({ width: 719, height: 720 });
+  await page.locator('#detail-back').waitFor();
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await siri.waitFor();
+  check(!await panel.count(), 'desktop Siri disclosure survived leaving its tier');
+}
+
+async function workbenchLogout(open, transportError = false) {
+  const { page, fx } = await open({ viewport: { width: 1100, height: 720 } });
+  const other = transportError ? null : await open();
+  if (other) await openList(other.page);
+  await openApp(page, groupRoute('peer', 0), { remember: true });
+  await page.locator(cardSelector('live:peer:9')).waitFor();
+  const revoke = page.locator('#logout-all-confirm');
+  const confirmation = page.locator('.workbench-confirm');
+  let attempts = 0;
+  const responses = [];
+  let releaseResponse;
+  const hold = new Promise((resolve) => { releaseResponse = resolve; });
+  await page.route('**/api/logout-all', async (route) => {
+    attempts += 1;
+    if (transportError) {
+      await route.abort('failed');
+      return;
+    }
+    const response = await route.fetch();
+    responses.push(response.status());
+    await hold;
+    await route.fulfill({ response });
+  });
+  try {
+    if (!transportError) {
+      for (const surface of ['#sheet-menu', '#sheet-siri', '#sheet-logout-all']) {
+        await page.setViewportSize({ width: 719, height: 720 });
+        await page.click('#menu-button');
+        if (surface === '#sheet-siri') await page.getByRole('button', { name: 'Add to Siri' }).click();
+        if (surface === '#sheet-logout-all') await page.click('#logout-all');
+        await page.locator(surface).waitFor();
+        await page.setViewportSize({ width: 1100, height: 720 });
+        await until(`desktop releases ${surface}`, async () => !await exists(page, '.sheet-layer, body.scroll-locked'));
+      }
+      await page.click('#logout-all');
+      await confirmation.getByRole('button', { name: 'Cancel' }).click();
+      await page.click('#logout-all');
+      await page.setViewportSize({ width: 1099, height: 720 });
+      await page.locator('#list-header').waitFor();
+      await page.setViewportSize({ width: 1100, height: 720 });
+      await page.locator('#workbench-bar').waitFor();
+      check(!await confirmation.count(), 'desktop confirmation returned after being abandoned');
+      await page.click('#logout-all');
+      await switchGroup(page, 'browser-check', 0);
+      check(!await confirmation.count(), 'navigation kept a stale logout confirmation');
+    }
+    await page.click('#logout-all');
+    check(attempts === 0, 'opening, cancelling or abandoning logout confirmation issued a POST');
+    await revoke.click();
+    if (!transportError) {
+      await until('native logout revoked the bearer before the response was delivered', () => responses.length === 1);
+      check(responses[0] === 204, 'native logout-all did not confirm revocation');
+      await revoke.click();
+      const before = fx.count('/api/agents');
+      const revoked = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/agents' && response.status() === 401);
+      await page.click('#list-refresh');
+      await revoked;
+      await until('revoked Agents read completes during logout', () => fx.count('/api/agents') > before);
+      check(pathOf(page) === '/', 'a polling 401 stole the explicit logout result');
+      releaseResponse();
+    }
+    await waitLogin(page);
+    await textUntil(page, '#login-status', transportError ? 'server revocation is unconfirmed' : 'every device', 'explicit logout outcome');
+    check(attempts === 1, 'explicit logout did not send exactly one request');
+    const cleared = await tokenStores(page);
+    check(!cleared.local && !cleared.session, 'desktop logout retained credentials');
+    if (other) {
+      await other.page.reload();
+      await waitLogin(other.page);
+      await signIn(page);
+      await until('sign-in restores the group after desktop logout', () => hashOf(page) === groupRoute('browser-check', 0));
+      await page.click('#logout');
+      await waitLogin(page);
+      await textUntil(page, '#login-status', 'Signed out.', 'desktop direct logout');
+    }
+  } finally {
+    releaseResponse();
+  }
+}
+
 async function logoutFlows(open) {
   const other = await open();
   await openList(other.page);
@@ -5209,6 +5691,12 @@ async function main() {
   await scenario('phone Close keeps an ungrouped destination on reload', (open) => narrowCloseWithPendingDestination(open, true));
   await scenario('desktop split Latest preserves Back', desktopSplitLatest);
   await scenario('desktop split scrolling and live controls', desktopSplitControls);
+  await scenario('workbench command row, shared Agents status and Next', (open) => workbenchCommands(open, false));
+  await scenario('workbench command row with coarse targets', (open) => workbenchCommands(open, true));
+  await scenario('workbench preserves shared sheets during resize', workbenchSharedSheets);
+  await scenario('workbench launch after destination group closes', (open) => manageClosedLaunchGroup(open, false, 1100));
+  await scenario('workbench Push shares state and recovers from errors', workbenchPush);
+  await scenario('workbench Siri disclosure, actions and keyboard access', workbenchSiri);
   await scenario('compact agent list 1024px desktop', (open) => compactAgentList(open, 1024, 'light'));
   await scenario('short phone viewport with a long retry and sparse cached card', cachedAgentList);
   await scenario('Agents group membership, fallback and poll updates', groupedAgentList);
@@ -5279,6 +5767,8 @@ async function main() {
   await scenario('agent gone, retarget and stored-run browsing', goneRetargetStored);
   await scenario('back returns through history', backThroughHistory);
   await scenario('live logout and logout everywhere', logoutFlows);
+  await scenario('workbench native logout and logout all', workbenchLogout);
+  await scenario('workbench logout clears credentials on transport error', (open) => workbenchLogout(open, true));
 }
 
 let exitCode = 1;

@@ -44,7 +44,7 @@ function LoadStatus({ reply, retry }) {
   return html`<p class="error-text" role="alert">${describeError(reply)} <button type="button" class="link-button" onClick=${retry}>Retry</button></p>`;
 }
 
-function ActionForm({ id, title, onClose, submit, label, disabled, danger, autoSubmit, children }) {
+function ActionForm({ id, title, onClose, submit, label, disabled, danger, autoSubmit, fallbackFocusRef, children }) {
   const lock = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -65,7 +65,7 @@ function ActionForm({ id, title, onClose, submit, label, disabled, danger, autoS
     }
   }
   const dismiss = () => { if (!lock.current) onClose(); };
-  return html`<${Sheet} id=${id} title=${title} onClose=${dismiss}>
+  return html`<${Sheet} id=${id} title=${title} onClose=${dismiss} fallbackFocusRef=${fallbackFocusRef}>
     <form ref=${form} class="agent-form" onSubmit=${onSubmit}>
       <fieldset disabled=${busy}>${children}</fieldset>
       ${error ? html`<p class="error-text" role="alert">${error}</p>` : null}
@@ -91,7 +91,7 @@ function savedLaunch(storage) {
   return null;
 }
 
-export function StartSheet({ env, groupKey, operation = 'launch', agent, onUseActiveGroup, onClose, onLaunched }) {
+export function StartSheet({ env, groupKey, operation = 'launch', agent, onUseActiveGroup, onClose, onLaunched, fallbackFocusRef }) {
   const mounted = useRef(true);
   useLayoutEffect(() => () => { mounted.current = false; }, []);
   const [pending, setPending] = useState(() => savedLaunch(env.session));
@@ -164,7 +164,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, onUseAc
   if (confirmForget) return html`<${ConfirmSheet} id="sheet-forget-launch" title="Forget launch?"
     message="The original agent may already be running. Starting again could create a second agent."
     confirmLabel="Forget launch" danger onConfirm=${forget} onClose=${() => setConfirmForget(false)} />`;
-  if (pending) return html`<${ActionForm} id="sheet-start" title="Start agent" label="Check launch" submit=${launch} onClose=${onClose}>
+  if (pending) return html`<${ActionForm} id="sheet-start" title="Start agent" label="Check launch" submit=${launch} onClose=${onClose} fallbackFocusRef=${fallbackFocusRef}>
     <p>${pending.operation === 'launch'
       ? `${pending.body.kind} in ${pending.body.project} · ${pending.body.checkout.branch ?? pending.body.checkout.path}`
       : `${pending.operation === 'fork' ? 'Fork' : 'Dupe'} agent · ${pending.body.kind ?? pending.body.agent.kind}`}</p>
@@ -184,7 +184,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, onUseAc
       <${LoadStatus} reply=${choices} retry=${retry} />
     <//>`;
   }
-  return html`<${ActionForm} id="sheet-start" title="Start agent" label="Start agent" disabled=${!ready} submit=${launch} onClose=${onClose}>
+  return html`<${ActionForm} id="sheet-start" title="Start agent" label="Start agent" disabled=${!ready} submit=${launch} onClose=${onClose} fallbackFocusRef=${fallbackFocusRef}>
     <label>Provider<select required value=${provider} onChange=${(e) => setProvider(e.target.value)}>
       <option value="">Choose a provider</option>${providers.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
     </select></label>

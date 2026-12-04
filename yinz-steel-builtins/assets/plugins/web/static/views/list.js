@@ -6,6 +6,8 @@ import { cardDetail, controlTarget, detailHash, groupHash, isScopedPeer, validGr
 import { StartSheet, LaunchWait } from './manage.js';
 import { SiriSetup } from './siri.js';
 import { Notifications } from './notifications.js';
+import { WorkbenchBar } from './topbar.js';
+import { Fragment } from '../vendor/preact.module.js';
 
 function nonblank(value) {
   return typeof value === 'string' && value.trim() !== '';
@@ -82,20 +84,19 @@ const CARD_CONTROLS = {
   key: ':scope > .card-actions > .quick-keys > button.quick-key',
 };
 
-// The lowest edge of the pinned chrome: the Agents bar, or the group heading once it sticks under it.
-function obscuredTop(header) {
-  const bottom = header.getBoundingClientRect().bottom;
-  const heading = header.parentElement?.querySelector(':scope > .list-main > .agent-section > .section-title');
-  const rect = heading?.getBoundingClientRect();
-  return rect && rect.height && rect.top <= bottom + 1 ? Math.max(bottom, rect.bottom) : bottom;
-}
-
 function revealOffset(control, header) {
   const rect = control.getBoundingClientRect();
+  const pane = control.closest('.split-view > .list-page');
+  const paneTop = pane ? pane.getBoundingClientRect().top + pane.clientTop : 0;
+  const paneBottom = pane ? paneTop + pane.clientHeight : window.innerHeight;
+  const chromeBottom = Math.max(paneTop, header?.getBoundingClientRect().bottom ?? 0);
+  const heading = control.closest('.agent-section')?.querySelector(':scope > .section-title');
+  const headingRect = heading?.getBoundingClientRect();
+  const pinnedBottom = headingRect?.top <= chromeBottom + 1 ? headingRect.bottom : chromeBottom;
   const viewport = window.visualViewport;
   const viewportTop = viewport?.offsetTop ?? 0;
-  const top = Math.max(viewportTop, obscuredTop(header));
-  const bottom = viewportTop + (viewport?.height ?? window.innerHeight);
+  const top = Math.max(viewportTop, chromeBottom, pinnedBottom);
+  const bottom = Math.min(paneBottom, viewportTop + (viewport?.height ?? window.innerHeight));
   if (!rect.height || top >= bottom) return null;
   if (rect.top < top - 1) return rect.top - top;
   if (rect.height > bottom - top) return rect.top >= bottom ? rect.top - top : 0;
@@ -105,6 +106,11 @@ function revealOffset(control, header) {
 // The desktop list owns its scrollport. On phones the document scrolls.
 export function listScrollPort() {
   return document.querySelector('.split-view > .list-page') ?? document.scrollingElement;
+}
+
+export function visibleListPosition() {
+  const pane = document.querySelector('.list-page');
+  return pane ? { top: listScrollPort().scrollTop, group: pane.dataset.listGroup } : null;
 }
 
 function revealControl(control, header) {
@@ -188,7 +194,7 @@ function AgentCard({ row, session, href, identity, current, env, onKeys, onNext,
   </li>`;
 }
 
-export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, peerStatus, rejectPeer, reopenPeer }) {
+export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, desktop, resizePosition, peerStatus, rejectPeer, reopenPeer }) {
   const { groupKey, navigation } = route;
   const detail = route.view === 'detail' ? route : null;
   const now = useNow(1000);
@@ -196,6 +202,12 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const [menu, setMenu] = useState(false);
   const [picker, setPicker] = useState(false);
   const [confirmAll, setConfirmAll] = useState(false);
+  useLayoutEffect(() => {
+    if (!desktop) return;
+    setMenu(false);
+    setSiri(false);
+    setConfirmAll(false);
+  }, [desktop]);
   const [busyKeys, setBusyKeys] = useState({});
   const [launcher, setLauncher] = useState(null);
   const launch = launcher?.entry === entry ? launcher?.launch : null;
@@ -205,6 +217,8 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const waiting = data && data.counts && Number.isInteger(data.counts.waiting) ? data.counts.waiting : agents.filter((a) => a.state === 'waiting').length;
   const markers = sessionMarkers(groups);
   const pageKey = groupKey ?? selected?.key;
+  const resizeTop = resizePosition?.group === pageKey ? resizePosition?.top : undefined;
+  const historyTop = navigation?.position?.group === pageKey ? navigation?.position?.top : undefined;
   const cards = new Map();
   const bindings = new Map();
   for (const row of agents) {
@@ -235,19 +249,19 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     const sheet = new CSSStyleSheet();
     document.adoptedStyleSheets.push(sheet);
     const measure = () => {
-      const bar = header.current.getBoundingClientRect().height;
+      const bar = header.current?.getBoundingClientRect().height ?? 0;
       const sticky = bar + (heading?.getBoundingClientRect().height ?? 0);
       sheet.replaceSync(`.list-page { --list-header-height: ${bar}px; --list-sticky-height: ${sticky}px; }`);
     };
     const observer = new ResizeObserver(measure);
-    observer.observe(header.current, { box: 'border-box' });
+    if (header.current) observer.observe(header.current, { box: 'border-box' });
     if (heading) observer.observe(heading, { box: 'border-box' });
     measure();
     return () => {
       observer.disconnect();
       document.adoptedStyleSheets = document.adoptedStyleSheets.filter((candidate) => candidate !== sheet);
     };
-  }, [pageKey, !!selected]);
+  }, [desktop, pageKey, !!selected]);
   useLayoutEffect(() => {
     if (launch) focusAndReveal(launchBanner.current, header.current);
   }, [launch]);
@@ -288,14 +302,17 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   useLayoutEffect(() => {
     const previous = previousPage.current;
     previousPage.current = pageKey;
-    if (groupKey === undefined || !navigation || handledNavigation.current === navigation) return;
-    const { pushed, scrollTop } = navigation;
+    if (!navigation || handledNavigation.current === navigation) return;
+    const { pushed, position } = navigation;
     // Back from Detail may remount the list and need a fresh response before it can scroll.
-    if (scrollTop !== undefined && !hasData) return;
+    if (position && !hasData) return;
     handledNavigation.current = navigation;
     const jump = pendingJump.current;
     pendingJump.current = null;
-    if (pushed || scrollTop !== undefined) listScrollPort().scrollTo({ top: pushed ? 0 : scrollTop, behavior: 'instant' });
+    if (historyTop !== undefined || (pushed && !detail)) {
+      listScrollPort().scrollTo({ top: historyTop ?? 0, behavior: 'instant' });
+    }
+    if (detail || groupKey === undefined) return;
     if (pageKey === previous || picker || menu || confirmAll) return;
     if (pushed && jump?.key === pageKey) {
       const matching = pageWaiting.filter((agent) => agent.identity === jump.identity);
@@ -304,14 +321,19 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
       if (candidate && revealWaiting(candidate)) return;
     }
     main.current.focus({ preventScroll: true });
-  }, [pageKey, groupKey, navigation, hasData]);
+  }, [pageKey, groupKey, navigation, historyTop, hasData]);
 
   // Direct links can open a card farther down the list. Changing tabs or polling
   // the same selection leaves the reader's list position alone.
   useLayoutEffect(() => {
+    if (resizeTop !== undefined || historyTop !== undefined) return;
     const link = detail && main.current.querySelector('.agent-open-area[aria-current="page"]');
     if (link) revealControl(link, header.current);
   }, [detail?.id, detail?.bind, !!currentRow, pageKey]);
+
+  useLayoutEffect(() => {
+    if (resizeTop !== undefined && hasData) listScrollPort().scrollTo({ top: resizeTop, behavior: 'instant' });
+  }, [resizePosition, resizeTop, hasData]);
 
   useEffect(() => {
     if (!detail) document.title = waiting > 0 ? `(${waiting}) ${env.config.title}` : env.config.title;
@@ -384,17 +406,20 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     </section>`;
   }
 
-  return html`<div class="page list-page">
-    <header class="app-header" id="list-header" ref=${header}>
+  const start = !launch ? () => setLauncher({ entry, groupKey: pageKey }) : null;
+  const switchGroup = groups.length > (selected ? 1 : 0) ? () => setPicker(true) : null;
+  const stale = state && ['offline', 'retrying', 'error'].includes(state.status);
+  const pane = html`<div class="page list-page" data-list-group=${pageKey}>
+    ${!desktop ? html`<header class="app-header" id="list-header" ref=${header}>
       <div class="header-row">
         <h1 class="header-title">Agents</h1>
         ${waitingAgents.length ? html`<button type="button" class="link-button need-count" id="list-next-waiting"
           title="Next waiting agent" aria-label=${`${waiting} need you. Next waiting agent`} onClick=${() => nextWaiting()}>${waiting} need you</button>`
           : waiting > 0 ? html`<span class="need-count">${waiting} need you</span>` : null}
-        ${!launch ? html`<button type="button" class="icon-button" id="start-agent" aria-label="Start agent"
-          title="Start agent" aria-haspopup="dialog" onClick=${() => setLauncher({ entry, groupKey: pageKey })}>+</button>` : null}
-        ${groups.length > (selected ? 1 : 0) ? html`<button type="button" class="icon-button" id="switch-group"
-          aria-label="Switch group" title="Switch group" aria-haspopup="dialog" onClick=${() => setPicker(true)}>
+        ${start ? html`<button type="button" class="icon-button" id="start-agent" aria-label="Start agent"
+          title="Start agent" aria-haspopup="dialog" onClick=${start}>+</button>` : null}
+        ${switchGroup ? html`<button type="button" class="icon-button" id="switch-group"
+          aria-label="Switch group" title="Switch group" aria-haspopup="dialog" onClick=${switchGroup}>
           <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">
             <rect x="3" y="8" width="14" height="12" rx="2"/><path d="M7 4h12a2 2 0 0 1 2 2v10"/>
           </svg>
@@ -404,19 +429,20 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
             <path d="M20 4v6h-6M20 10a8 8 0 1 0 0 5"/>
           </svg>
         </button>
-        <button type="button" class="icon-button" id="menu-button" aria-label="Menu" aria-haspopup="dialog" onClick=${() => setMenu(true)}>⋯</button>
+        <button type="button" class="icon-button" id="menu-button" aria-label="Menu" aria-haspopup="dialog"
+          onClick=${() => { env.push.check(); setMenu(true); }}>⋯</button>
       </div>
-    </header>
+    </header>` : null}
     ${env.notice ? html`<${Banner} id="banner-notice" tone="info" actions=${html`<button type="button" class="link-button" onClick=${env.clearNotice}>Dismiss</button>`}>${env.notice}<//>` : null}
-    <main class=${cx('list-main', state && ['offline', 'retrying', 'error'].includes(state.status) && 'is-stale')} id="main" aria-label="Agent list" tabindex="-1" ref=${main}>
-      ${state && state.error && ['offline', 'retrying', 'error'].includes(state.status) ? html`<${Banner} id="list-offline" tone="warn">${freshnessText(state, now)}<//>` : null}
+    <main class=${cx('list-main', stale && 'is-stale')} id="main" aria-label="Agent list" tabindex="-1" ref=${main}>
+      ${stale && state.error ? html`<${Banner} id="list-offline" tone="warn">${freshnessText(state, now)}<//>` : null}
       ${!data && (!state || state.loading) ? html`<p class="empty">Loading agents…</p>` : null}
       ${data && !selected ? html`<p class="empty" id="list-empty">${groupKey === undefined ? 'No agents are running.' : 'No agents in this group.'}</p>` : null}
       ${launch ? html`<${LaunchWait} env=${env} launched=${launch} data=${data} bannerRef=${launchBanner}
         setWaiting=${setWaitingForLaunch} onDone=${() => setLauncher(null)} />` : null}
       ${selected ? renderGroup(selected) : null}
     </main>
-    ${launcher && launcher.entry === entry && !launch ? html`<${StartSheet} key=${launcher.activeGroup} env=${env} groupKey=${launcher.groupKey} onClose=${() => setLauncher(null)}
+    ${launcher && launcher.entry === entry && !launch ? html`<${StartSheet} key=${launcher.activeGroup} env=${env} groupKey=${launcher.groupKey} fallbackFocusRef=${main} onClose=${() => setLauncher(null)}
       onUseActiveGroup=${(closedGroup) => {
         setLauncher({ entry, activeGroup: true });
         if (groupKey === JSON.stringify([data?.session, closedGroup])) {
@@ -434,7 +460,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
         </a>`)}
       </nav>
     <//>` : null}
-    ${menu ? html`<${Sheet} id="sheet-menu" title="Menu" onClose=${() => setMenu(false)}>
+    ${!desktop && menu ? html`<${Sheet} id="sheet-menu" title="Menu" onClose=${() => setMenu(false)}>
       <div class="menu-list">
         <button type="button" class="button menu-item" onClick=${() => { setMenu(false); setSiri(true); }}>Add to Siri</button>
         <${Notifications} push=${env.push} />
@@ -442,9 +468,15 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
         <button type="button" class="button menu-item" id="logout-all" onClick=${() => { setMenu(false); setConfirmAll(true); }}>Log out everywhere</button>
       </div>
     <//>` : null}
-    ${siri ? html`<${SiriSetup} api=${env.api} onClose=${() => setSiri(false)} />` : null}
-    ${confirmAll ? html`<${ConfirmSheet} id="sheet-logout-all" title="Log out everywhere?" danger=${true}
+    ${!desktop && siri ? html`<${SiriSetup} operation=${env.siri} onClose=${() => setSiri(false)} />` : null}
+    ${!desktop && confirmAll ? html`<${ConfirmSheet} id="sheet-logout-all" title="Log out everywhere?" danger=${true}
       message="Every signed-in device, including this one, will need the password again."
       confirmLabel="Log out everywhere" confirmId="logout-all-confirm" onClose=${() => setConfirmAll(false)} onConfirm=${() => env.logout(true)} />` : null}
   </div>`;
+  return html`<${Fragment}>
+    ${desktop ? html`<${WorkbenchBar} env=${env} route=${route} state=${state} now=${now} stale=${stale}
+      waiting=${waiting} nextWaiting=${waitingAgents.length ? () => nextWaiting() : null}
+      start=${start} switchGroup=${switchGroup} refresh=${refresh} />` : null}
+    ${pane}
+  <//>`;
 }

@@ -1,31 +1,51 @@
-import { html, useState, useEffect } from './ui.js';
-import { pushSupport } from '../push.js';
+import { html, useState, useLayoutEffect, useRef } from './ui.js';
+import { createPush, pushSupport } from '../push.js';
+
+export function useNotifications(api) {
+  const [client] = useState(() => createPush({ api }));
+  const support = pushSupport();
+  const [enabled, setEnabled] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState(null);
+  const pending = useRef(false);
+
+  async function run(action) {
+    if (pending.current || support) return;
+    pending.current = true;
+    setBusy(true);
+    setFailure(null);
+    try {
+      if (action === 'sync') setEnabled(await client.sync());
+      else {
+        await client[action]();
+        setEnabled(action === 'enable');
+      }
+    } catch (error) {
+      setFailure({ action, message: error.message });
+    } finally {
+      pending.current = false;
+      setBusy(false);
+    }
+  }
+  const check = () => run('sync');
+  useLayoutEffect(() => {
+    if (!support) check();
+    // Keep the app worker registered even when this browser cannot use Push.
+    else if (navigator.serviceWorker && window.isSecureContext) client.register().catch(() => {});
+  }, []);
+  const needsCheck = enabled === null || failure?.action === 'sync';
+  return {
+    enabled, busy, support, needsCheck, message: failure?.message,
+    check, toggle: () => run(needsCheck ? 'sync' : enabled ? 'disable' : 'enable'),
+  };
+}
 
 export function Notifications({ push }) {
-  const [enabled, setEnabled] = useState(false);
-  const [busy, setBusy] = useState(true);
-  const [message, setMessage] = useState('');
-  const support = pushSupport();
-  useEffect(() => {
-    let live = true;
-    push.sync().then((value) => { if (live) setEnabled(value); })
-      .catch((error) => { if (live) setMessage(error.message); })
-      .finally(() => { if (live) setBusy(false); });
-    return () => { live = false; };
-  }, []);
-  async function toggle() {
-    setBusy(true);
-    setMessage('');
-    try {
-      if (enabled) await push.disable();
-      else await push.enable();
-      setEnabled(!enabled);
-    } catch (error) { setMessage(error.message); }
-    finally { setBusy(false); }
-  }
+  const { enabled, busy, support, needsCheck, message, toggle } = push;
   return html`<section aria-label="Session notifications">
     <p>${support || 'Receive notifications from all local Yinz sessions, including when this app is closed.'}</p>
-    ${!support ? html`<button type="button" class="button" disabled=${busy} onClick=${toggle}>${busy ? 'Checking notifications…' : enabled ? 'Disable notifications' : 'Enable notifications'}</button>` : null}
+    ${!support ? html`<button type="button" class="button" disabled=${busy} onClick=${toggle}>${busy ? 'Checking notifications…'
+      : needsCheck ? 'Retry notification check' : enabled ? 'Disable notifications' : 'Enable notifications'}</button>` : null}
     <p role="status">${message || (enabled ? 'Notifications enabled for this device.' : '')}</p>
   </section>`;
 }

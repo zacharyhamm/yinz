@@ -340,7 +340,7 @@ function chooseTab(route, live) {
   return live && live.state === 'waiting' ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route, implicit, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch }) {
+export function DetailView({ env, route, implicit, showBack, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch }) {
   const peerRejected = peerStatus === 'rejected';
   const pane = useRef(null);
   useLayoutEffect(() => {
@@ -753,7 +753,7 @@ export function DetailView({ env, route, implicit, groupKey, reportRetarget, sto
     aria-label="Agent detail" tabindex="-1" ref=${pane}>
     <header class="app-header detail-header" id="detail-header">
       <div class="header-row detail-summary">
-        ${!implicit && html`<button type="button" class="icon-button" id="detail-back" aria-label="Back" onClick=${back}>‹</button>`}
+        ${showBack && html`<button type="button" class="icon-button" id="detail-back" aria-label="Back" onClick=${back}>‹</button>`}
         <div class="header-main">
           <h1 class="header-title" title=${title}>${title}</h1>
           ${live ? html`<${StateBadge} row=${live} />` : null}

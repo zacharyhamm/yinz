@@ -6,9 +6,10 @@ import {
 import { createSubmissions } from './submission.js';
 import { cardDetail, detailCardRow, peerRow, parseHash, entryState, groupHash } from './app-route.js';
 import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, usePoller, cx } from './views/ui.js';
-import { groupAgents, listScrollPort, ListView } from './views/list.js';
+import { groupAgents, visibleListPosition, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
-import { createPush, registerWorker } from './push.js';
+import { useNotifications } from './views/notifications.js';
+import { useSiriOperation } from './views/siri.js';
 import { TimelineCache } from './timeline.js';
 
 const config = readBootstrapConfig(document);
@@ -17,6 +18,7 @@ const session = safeStorage(() => window.sessionStorage);
 const tokens = createTokenStore({ local, session });
 const timelines = new TimelineCache();
 let leaving = false;
+let loggingOut = false;
 
 /** Keep the route (drafts are already persisted) and go to /login. */
 function toLogin(notice) {
@@ -33,12 +35,10 @@ const api = createApi({
   fetch: (url, init) => window.fetch(url, init),
   tokens,
   config,
-  onUnauthenticated: () => toLogin('Your sign-in expired or was revoked. Sign in again.'),
+  onUnauthenticated: () => {
+    if (!loggingOut) toLogin('Your sign-in expired or was revoked. Sign in again.');
+  },
 });
-const registration = navigator.serviceWorker && window.isSecureContext ? registerWorker() : Promise.resolve(null);
-// Keep registration failures handled even before the menu is opened.
-registration.catch(() => {});
-const push = createPush({ api, registration });
 
 const visibilityListeners = new Set();
 document.addEventListener('visibilitychange', () => {
@@ -55,7 +55,7 @@ const visibility = {
 // Another tab logged out: leave without touching pending submission records.
 window.addEventListener('storage', (event) => {
   if (event.key !== KEYS.token && event.key !== null) return;
-  if (!tokens.get()) {
+  if (!tokens.get() && !loggingOut) {
     api.bumpAuthGeneration();
     toLogin('You were signed out in another tab.');
   }
@@ -83,6 +83,8 @@ function markEntry() {
 markEntry();
 
 const wideLayout = window.matchMedia('(min-width: 720px)');
+const desktopLayout = window.matchMedia('(min-width: 1100px)');
+const currentTier = () => desktopLayout.matches ? 'desktop' : wideLayout.matches ? 'split' : 'phone';
 
 // Promoting a preview to its detail URL keeps the mounted controls. A change
 // of run keeps the controls only when the mounted store has already retargeted.
@@ -114,27 +116,43 @@ function useDetailVisit(detail, entry, implicit, rejected) {
 
 function AgentPages({ route, env }) {
   const { entry } = route;
-  const [wide, setWide] = useState(wideLayout.matches);
-  const pendingScroll = useRef(null);
-  useLayoutEffect(() => {
-    const position = pendingScroll.current;
-    pendingScroll.current = null;
-    if (position && position.route === route && position.entry === entry) {
-      listScrollPort().scrollTo({ top: position.top, behavior: 'instant' });
-    }
-    const resize = () => {
-      if (wideLayout.matches === wide) return;
-      // The rendered split-view class still owns the outgoing scrollport.
-      if (route.view === 'list') pendingScroll.current = { route, entry, top: listScrollPort().scrollTop };
-      setWide(wideLayout.matches);
-    };
-    wideLayout.addEventListener('change', resize);
-    resize();
-    return () => wideLayout.removeEventListener('change', resize);
-  }, [wide, route, entry]);
-
+  const [{ tier, position }, setLayout] = useState(() => ({ tier: currentTier() }));
+  const pendingFocus = useRef(null);
+  const wide = tier !== 'phone';
+  const desktop = tier === 'desktop';
   const explicit = route.view === 'detail';
   const showList = wide || !explicit;
+  useLayoutEffect(() => {
+    const focus = pendingFocus.current;
+    pendingFocus.current = null;
+    if (focus && document.activeElement === document.body) {
+      const previous = document.getElementById(focus.id);
+      const target = previous ?? document.querySelector(showList ? '.list-main' : '.detail-page');
+      target?.focus({ preventScroll: true });
+    }
+    const resize = () => {
+      const next = currentTier();
+      if (next === tier) return;
+      // The committed layout still owns the outgoing scrollport.
+      const outgoing = visibleListPosition();
+      if (outgoing) listScroll.set(entry, outgoing);
+      const active = document.activeElement;
+      if (active?.closest('#detail-back, #workbench-bar, #list-header, #sheet-menu, #sheet-siri, #sheet-logout-all')
+        || (explicit && next === 'phone' && active?.closest('.list-page'))) {
+        pendingFocus.current = { id: active.id };
+      }
+      const saved = listScroll.get(entry);
+      setLayout({ tier: next, position: saved ? { ...saved, route } : null });
+    };
+    wideLayout.addEventListener('change', resize);
+    desktopLayout.addEventListener('change', resize);
+    resize();
+    return () => {
+      wideLayout.removeEventListener('change', resize);
+      desktopLayout.removeEventListener('change', resize);
+    };
+  }, [tier, route, entry, showList]);
+
   const [listWait, setListWait] = useState(false);
   const [detailWait, setDetailWait] = useState(false);
   const [state, refresh, agentsRequestId] = usePoller({
@@ -213,11 +231,13 @@ function AgentPages({ route, env }) {
   const storedRow = detail && !detail.bind && (explicit ? currentRow : detailCardRow(agents, detail, session));
   const storedSource = storedRow && peerRow(storedRow, session) && detail.id === storedRow.id
     ? { id: storedRow.id, run: storedRow.run, storedPeer: true } : null;
-  return html`<div class=${wide ? 'split-view' : null}>
+  return html`<div class=${cx(wide && 'split-view', desktop && 'desktop-workbench')}>
     ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} agentsRequestId=${agentsRequestId} setWaitingForLaunch=${setListWait}
       agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
+      desktop=${desktop} resizePosition=${position?.route === route ? position : null}
       peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer} />`}
     ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit}
+      showBack=${!wide}
       groupKey=${wide ? selected?.key : detailGroupKey}
       setWaitingForLaunch=${setDetailWait} reportRetarget=${visit.retarget}
       storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}
@@ -241,7 +261,8 @@ function currentRoute() {
 }
 
 function App({ initialNotice }) {
-  useEffect(() => { push.sync().catch(() => {}); }, []);
+  const push = useNotifications(api);
+  const siri = useSiriOperation(api);
   const [route, setRoute] = useState(currentRoute);
   const [toast, setToast] = useState(null);
   const [notice, setNoticeText] = useState(initialNotice);
@@ -260,14 +281,14 @@ function App({ initialNotice }) {
       navigationVersion.current += 1;
       const previousEntry = lastEntry;
       const pushed = markEntry();
-      const top = capturedScroll ?? (pushed ? listScrollPort().scrollTop : undefined);
-      if (top !== undefined && parseHash(lastHash).view === 'list') listScroll.set(previousEntry, top);
+      const position = capturedScroll ?? (pushed ? visibleListPosition() : null);
+      if (position) listScroll.set(previousEntry, position);
       lastHash = hash;
-      setRoute({ ...currentRoute(), navigation: { pushed, scrollTop: listScroll.get(lastEntry) } });
+      setRoute({ ...currentRoute(), navigation: { pushed, position: listScroll.get(lastEntry) } });
     }
     function onPop() {
       // Native restoration runs after popstate, while the outgoing group is still rendered.
-      outgoingScroll = listScrollPort().scrollTop;
+      outgoingScroll = visibleListPosition();
       // Traversing multiple entries can land on the same URL without a hashchange.
       if (window.location.hash === lastHash) sameHashFrame = window.requestAnimationFrame(onHash);
     }
@@ -288,6 +309,7 @@ function App({ initialNotice }) {
   }, [toast]);
   const env = {
     push,
+    siri,
     api,
     config,
     local,
@@ -306,6 +328,13 @@ function App({ initialNotice }) {
     replaceHash: (hash, { homeAfter, preferredGroupKey } = {}) => {
       const state = { ...window.history.state };
       if (window.location.hash === hash && homeAfter === undefined && !state.yinzHome) return;
+      if (window.location.hash !== hash) {
+        const before = parseHash(window.location.hash);
+        const after = parseHash(hash);
+        const sameDetail = before.view === 'detail' && after.view === 'detail' &&
+          before.id === after.id && before.bind === after.bind;
+        if (!sameDetail) listScroll.delete(lastEntry);
+      }
       if (homeAfter === undefined) delete state.yinzHome;
       else state.yinzHome = { documentId, after: homeAfter, preferredGroupKey };
       window.history.replaceState(state, '', hash);
@@ -316,6 +345,8 @@ function App({ initialNotice }) {
     canGoBack: () => !!window.history.state && window.history.state.yinzBack === true,
     navigationVersion: () => navigationVersion.current,
     async logout(all) {
+      if (loggingOut || leaving) return;
+      loggingOut = true;
       const r = await api.logout({ all });
       toLogin(logoutNotice({ ...r, all }));
     },

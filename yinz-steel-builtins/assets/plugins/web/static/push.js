@@ -15,16 +15,38 @@ export function publicKeyBytes(value) {
 export function registerWorker(nav = navigator) {
   return nav.serviceWorker.register('/static/sw.js', { scope: '/', updateViaCache: 'none' });
 }
-export function createPush({ api, nav = navigator, win = window, registration }) {
+export function createPush({ api, nav = navigator, win = window, register = () => registerWorker(nav) }) {
+  let registration;
+  function worker() {
+    registration ??= Promise.resolve().then(register).catch((error) => {
+      registration = null;
+      throw error;
+    });
+    return registration;
+  }
+  async function activeWorker() {
+    let timer;
+    try {
+      return await Promise.race([
+        nav.serviceWorker.ready,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('The notification worker did not start. Try again.')), 10000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   async function save(subscription) {
     const result = await api.post('/api/push', subscription.toJSON());
     if (!result.ok) throw new Error('Could not save notifications on the server. Try again.');
   }
   return {
+    register: worker,
     async sync() {
       if (pushSupport(win, nav)) return false;
-      const worker = await registration;
-      const subscription = await worker.pushManager.getSubscription();
+      const registered = await worker();
+      const subscription = await registered.pushManager.getSubscription();
       if (!subscription || win.Notification.permission !== 'granted') return false;
       await save(subscription);
       return true;
@@ -34,23 +56,23 @@ export function createPush({ api, nav = navigator, win = window, registration })
       if (unsupported) throw new Error(unsupported);
       const permission = await win.Notification.requestPermission();
       if (permission !== 'granted') throw new Error('Notifications are blocked. Allow notifications for Yinz in your device settings.');
-      await registration;
-      const worker = await nav.serviceWorker.ready;
+      await worker();
+      const active = await activeWorker();
       const result = await api.get('/api/push');
       if (!result.ok || !result.data.public_key) throw new Error('Could not prepare notifications on the server. Try again.');
       const key = publicKeyBytes(result.data.public_key);
-      let subscription = await worker.pushManager.getSubscription();
+      let subscription = await active.pushManager.getSubscription();
       if (subscription && subscription.options.applicationServerKey
           && Array.from(new Uint8Array(subscription.options.applicationServerKey)).join() !== Array.from(key).join()) {
         await subscription.unsubscribe();
         subscription = null;
       }
-      subscription ||= await worker.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+      subscription ||= await active.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
       await save(subscription);
     },
     async disable() {
-      const worker = await registration;
-      const subscription = await worker.pushManager.getSubscription();
+      const registered = await worker();
+      const subscription = await registered.pushManager.getSubscription();
       if (!subscription) return;
       const result = await api.post('/api/push', { endpoint: subscription.endpoint });
       if (!result.ok) throw new Error('Could not disable notifications on the server. Try again.');
