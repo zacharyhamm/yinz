@@ -1093,9 +1093,10 @@ fn capture_private(
     app: &mut App,
     id: capture::CaptureIdentity,
     bounds: &resume::Bounds,
-    mode: bool,
+    maximized: bool,
+    fullscreen: bool,
 ) -> serde_json::Value {
-    app.begin_capture_observed(id, bounds.clone(), mode, mode)
+    app.begin_capture_observed(id, bounds.clone(), maximized, fullscreen)
         .unwrap();
     let record = until("private capture", || {
         app.poll_capture(Instant::now()).unwrap()
@@ -1218,7 +1219,7 @@ fn native_capture_private_selection_uses_display_units_across_mouse_mode_changes
             app.selection.text(app.state.screen()).unwrap(),
             units.concat()
         );
-        let record = capture_private(&mut app, id, &bounds, false);
+        let record = capture_private(&mut app, id, &bounds, false, false);
         let selection = &record["selection"];
         assert_eq!(selection["source"]["terminal"], 4);
         assert_eq!(selection["reverse"], anchor > head);
@@ -1230,7 +1231,7 @@ fn native_capture_private_selection_uses_display_units_across_mouse_mode_changes
         );
     }
 
-    let before = capture_private(&mut app, id, &bounds, false);
+    let before = capture_private(&mut app, id, &bounds, false, false);
     let mut update = FrameBuilder::new(18, 2, 2);
     update.push_geometry(&geometry(PANE_WANTS_MOUSE));
     update.push_pane_associations(&associations);
@@ -1241,7 +1242,7 @@ fn native_capture_private_selection_uses_display_units_across_mouse_mode_changes
         },
     );
     assert_eq!(peer.receive(), ClientToServerMsg::RenderFrameAck { seq: 2 });
-    let after = capture_private(&mut app, id, &bounds, false);
+    let after = capture_private(&mut app, id, &bounds, false, false);
     assert_eq!(
         after.get("selection").unwrap(),
         before.get("selection").unwrap()
@@ -1261,7 +1262,11 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     };
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path().join("config.kdl");
-    fs::write(&config, "terminal { system_fonts false; font_size 12; }").unwrap();
+    fs::write(
+        &config,
+        "theme \"dracula\"\nterminal { system_fonts false; font_size 12; }",
+    )
+    .unwrap();
     let (mut app, mut source) = open_local(
         CliArgs {
             config: Some(config),
@@ -1337,7 +1342,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         scale: 1.25,
     };
     let current: Bounds = serde_json::from_value(serde_json::json!({"inner":[9000,4500],"outer":[3,5],"monitor":{"name":"display","origin":[0,0],"size":[9000,4500]},"scale":1.25})).unwrap();
-    let first = capture_private(&mut app, id, &normal, false);
+    let first = capture_private(&mut app, id, &normal, false, false);
     assert!(first["window"]["normal"].is_null());
     assert!(first["window"]["current"]["monitor"].is_null());
     app.event(WindowEvent::Focused(false), || panic!()).unwrap();
@@ -1372,7 +1377,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         None,
         app.focused,
     );
-    let saved = capture_private(&mut app, id, &current, true);
+    let saved = capture_private(&mut app, id, &current, true, false);
     assert_eq!(saved["target"]["name"], "local");
     assert_eq!(saved["operation"], id.operation.to_string());
     assert_eq!(saved["source_client"], 7);
@@ -1390,7 +1395,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         saved["window"]["current"],
         serde_json::to_value(&current).unwrap()
     );
-    assert_eq!(saved["window"]["fullscreen"], true);
+    assert_eq!(saved["window"]["fullscreen"], false);
     assert_eq!(saved["window"]["maximized"], true);
     assert_eq!(saved["clipboard"]["regular"]["text"], "regular 🦀");
     assert_eq!(saved["clipboard"]["primary"]["text"], "primary α");
@@ -1398,7 +1403,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     assert_eq!(saved["selection"]["source"]["terminal"], 4);
     assert_eq!(
         saved["paints"]["foreground"],
-        serde_json::json!([229, 229, 229])
+        serde_json::json!([248, 248, 242])
     );
     let pane = PaneRect {
         cols: 18,
@@ -1437,7 +1442,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     ));
     app.mouse_mode = false;
     left_button(&mut app, ElementState::Released);
-    assert!(capture_private(&mut app, id, &current, true)
+    assert!(capture_private(&mut app, id, &current, true, false)
         .get("selection")
         .is_none());
 
@@ -1458,7 +1463,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     );
     source.message(&mut app, ServerToClientMsg::SetMouseMode { enabled: true });
     left_button(&mut app, ElementState::Released);
-    let changed_during_drag = capture_private(&mut app, id, &current, true);
+    let changed_during_drag = capture_private(&mut app, id, &current, true, false);
     assert!(changed_during_drag.get("selection").is_none());
     assert_eq!(changed_during_drag["window"], saved["window"]);
     assert_eq!(changed_during_drag["clipboard"], saved["clipboard"]);
@@ -1501,7 +1506,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         source.receive(),
         ClientToServerMsg::RenderFrameAck { seq: 4 }
     );
-    let ambiguous = capture_private(&mut app, id, &current, true);
+    let ambiguous = capture_private(&mut app, id, &current, true, false);
     assert!(ambiguous.get("selection").is_none());
     assert_eq!(ambiguous["clipboard"], saved["clipboard"]);
     let mut unmapped = FrameBuilder::new(18, 2, 5);
@@ -1516,7 +1521,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         source.receive(),
         ClientToServerMsg::RenderFrameAck { seq: 5 }
     );
-    let stale = capture_private(&mut app, id, &current, true);
+    let stale = capture_private(&mut app, id, &current, true, false);
     assert!(stale.get("selection").is_none());
     assert_eq!(stale["window"], saved["window"]);
     assert_eq!(stale["clipboard"], saved["clipboard"]);
@@ -1548,10 +1553,68 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     app.selection.start(&app.state, 0, 0);
     app.selection.extend(0, 2048);
     app.selection.finalize_selection(&app.state);
-    let oversized = capture_private(&mut app, id, &current, true);
+    let oversized = capture_private(&mut app, id, &current, true, false);
     assert!(oversized.get("selection").is_none());
     assert_eq!(oversized["window"], saved["window"]);
     assert_eq!(oversized["clipboard"], saved["clipboard"]);
+    // A pinned terminal above a selection-capable tiled plugin. With the floating
+    // layer hidden, the underlying plugin has neither an association nor an
+    // under-floating flag. Its wider rectangle also contains the drag.
+    let mut pinned = FrameBuilder::new(18, 2, 7);
+    pinned.set_full_repaint(true);
+    pinned.push_geometry(&GeometryRecord {
+        panes: vec![
+            pane,
+            PaneRect {
+                x: 4,
+                cols: 7,
+                rows: 1,
+                left: 1,
+                right: 1,
+                flags: PANE_SELECTABLE | yinz_types::structured_render::PANE_FLOATING,
+                ..Default::default()
+            },
+        ],
+    });
+    pinned.push_pane_associations(&[PaneAssociation {
+        pane: 1,
+        terminal: TerminalId::new(5),
+        supervisor: *b"abcdef012345",
+    }]);
+    pinned.push_row(
+        0,
+        0,
+        &"tile|float|plugin"
+            .chars()
+            .map(|ch| WireCell {
+                ch: ch as u32,
+                ..WireCell::BLANK
+            })
+            .collect::<Vec<_>>(),
+    );
+    source.message(
+        &mut app,
+        ServerToClientMsg::RenderFrame {
+            frame: pinned.finish(),
+        },
+    );
+    assert_eq!(
+        source.receive(),
+        ClientToServerMsg::RenderFrameAck { seq: 7 }
+    );
+    app.modifiers = ModifiersState::SHIFT;
+    point_at(&mut app, 0, 5);
+    left_button(&mut app, ElementState::Pressed);
+    point_at(&mut app, 0, 7);
+    left_button(&mut app, ElementState::Released);
+    assert_eq!(
+        app.selection.text(app.state.screen()).as_deref(),
+        Some("flo")
+    );
+    let pinned = capture_private(&mut app, id, &current, true, false);
+    assert!(pinned.get("selection").is_none());
+    assert_eq!(pinned["clipboard"], saved["clipboard"]);
+    assert_eq!(pinned["window"], saved["window"]);
     let rename = |name: &str| ServerToClientMsg::RenamedSession { name: name.into() };
     let renamed = "active\tsource";
     for fail in [false, true] {
@@ -1574,7 +1637,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         }
         app.receive_switch(staged, Instant::now()).unwrap();
         assert_eq!(app.connection_id, id.connection);
-        let saved = capture_private(&mut app, id, &current, true);
+        let saved = capture_private(&mut app, id, &current, true, false);
         assert_eq!(saved["target"]["name"], renamed);
         assert_eq!(saved["source_client"], 7);
     }
@@ -1597,7 +1660,9 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     until("retired clipboard reader released", || {
         app.capture_worker.upgrade().is_none().then_some(())
     });
-    let saved = capture_private(&mut app, promoted, &normal, false);
+    let saved = capture_private(&mut app, promoted, &current, false, true);
+    assert_eq!(saved["window"]["maximized"], false);
+    assert_eq!(saved["window"]["fullscreen"], true);
     assert_eq!(
         saved["target"],
         serde_json::to_value(SessionConnection {

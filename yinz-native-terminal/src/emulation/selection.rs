@@ -360,7 +360,13 @@ impl LocalSelection {
         {
             return;
         }
-        let capture = CapturedSelection::capture(state, range, true);
+        // The association indexes wire geometry, while captures index the scene
+        // without popups. Keep that exact pane even when rectangles overlap.
+        let pane_index = state.geometry().panes[..usize::from(pane.source.pane)]
+            .iter()
+            .filter(|pane| !pane.popup())
+            .count();
+        let capture = CapturedSelection::capture(state, range, Some(pane_index), true);
         if capture.mappable
             && capture.pattern.len() <= SourceSelection::MAX_UNITS
             && capture.pattern.iter().map(String::len).sum::<usize>() <= SourceSelection::MAX_BYTES
@@ -506,10 +512,19 @@ impl LocalSelection {
 
 impl CapturedSelection {
     fn new(state: &crate::emulation::terminal::TerminalState, range: Selection) -> Self {
-        Self::capture(state, range, false)
+        let pane_index = scene_panes(state).position(|pane| {
+            pane.content_contains(range.anchor.1 as u16, range.anchor.0 as u16)
+                && pane.content_contains(range.head.1 as u16, range.head.0 as u16)
+        });
+        Self::capture(state, range, pane_index, false)
     }
 
-    fn capture(state: &TerminalState, range: Selection, bounded: bool) -> Self {
+    fn capture(
+        state: &TerminalState,
+        range: Selection,
+        pane_index: Option<usize>,
+        bounded: bool,
+    ) -> Self {
         const CONTEXT: usize = 8;
         let mut capture = Self {
             text: if bounded {
@@ -522,10 +537,7 @@ impl CapturedSelection {
             selected: 0,
             reverse: range.anchor > range.head,
             panes: scene_panes(state).copied().collect(),
-            pane_index: scene_panes(state).position(|pane| {
-                pane.content_contains(range.anchor.1 as u16, range.anchor.0 as u16)
-                    && pane.content_contains(range.head.1 as u16, range.head.0 as u16)
-            }),
+            pane_index,
             mappable: false,
             location: None,
         };

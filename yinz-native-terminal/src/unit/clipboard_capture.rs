@@ -24,25 +24,28 @@ fn native_resume_clipboard_reader_bounds_partial_and_completed_offers() {
     drop(stalled);
 }
 
+fn property_reply(type_: Atom, format: u8, bytes: &[u8]) -> xproto::GetPropertyReply {
+    xproto::GetPropertyReply {
+        type_,
+        format,
+        sequence: 1,
+        length: bytes.len().div_ceil(4) as u32,
+        bytes_after: 0,
+        value_len: (bytes.len() * 8 / usize::from(format)) as u32,
+        value: bytes.to_vec(),
+    }
+}
+
 #[test]
 fn native_capture_x11_text_uses_returned_type_for_immediate_and_incremental_text() {
     let latin = u32::from(AtomEnum::STRING);
     let utf8 = [88];
-    let reply = |type_, format, bytes: &[u8]| xproto::GetPropertyReply {
-        type_,
-        format,
-        sequence: 1,
-        length: 1,
-        bytes_after: 0,
-        value_len: bytes.len() as u32,
-        value: bytes.to_vec(),
-    };
     for incremental in [false, true] {
         let mut transfer = PropertyText::default();
-        let mut result = transfer.accept(reply(latin, 8, &[0xe9]), &utf8, !incremental);
+        let mut result = transfer.accept(property_reply(latin, 8, &[0xe9]), &utf8, !incremental);
         if incremental {
             assert!(result.is_none());
-            result = transfer.accept(reply(latin, 8, &[]), &utf8, true);
+            result = transfer.accept(property_reply(latin, 8, &[]), &utf8, true);
         }
         assert!(matches!(result, Some(ClipboardText::Text(text)) if text == "é"));
     }
@@ -52,16 +55,40 @@ fn native_capture_x11_text_uses_returned_type_for_immediate_and_incremental_text
         (88, 8, &[0xff][..]),
     ] {
         assert!(matches!(
-            PropertyText::default().accept(reply(type_, format, data), &utf8, true),
+            PropertyText::default().accept(property_reply(type_, format, data), &utf8, true),
             Some(ClipboardText::Indeterminate)
         ));
     }
     let mut mixed = PropertyText::default();
-    assert!(mixed.accept(reply(latin, 8, b"a"), &utf8, false).is_none());
+    assert!(mixed
+        .accept(property_reply(latin, 8, b"a"), &utf8, false)
+        .is_none());
     assert!(matches!(
-        mixed.accept(reply(88, 8, b"b"), &utf8, false),
+        mixed.accept(property_reply(88, 8, b"b"), &utf8, false),
         Some(ClipboardText::Indeterminate)
     ));
+}
+
+#[test]
+fn native_capture_x11_incr_enforces_announced_raw_byte_minimum() {
+    let incr = 90;
+    let latin = u32::from(AtomEnum::STRING);
+    for minimum in [4_u32, 3, 2] {
+        let mut transfer = PropertyText::default();
+        let header = property_reply(incr, 32, &minimum.to_ne_bytes());
+        assert!(transfer.start(header, incr, &[]).is_none());
+        for chunk in [&b"ab"[..], &[0xe9]] {
+            assert!(transfer
+                .accept(property_reply(latin, 8, chunk), &[], false)
+                .is_none());
+        }
+        let result = transfer.accept(property_reply(latin, 8, &[]), &[], true);
+        if minimum > 3 {
+            assert!(matches!(result, Some(ClipboardText::Indeterminate)));
+        } else {
+            assert!(matches!(result, Some(ClipboardText::Text(text)) if text == "abé"));
+        }
+    }
 }
 
 #[test]

@@ -358,7 +358,6 @@ impl X11 {
         self.connection
             .flush()
             .context("flush X11 clipboard request")?;
-        let mut incremental = false;
         let mut transfer = PropertyText::default();
         loop {
             let remaining = remaining(deadline)?;
@@ -368,7 +367,7 @@ impl X11 {
                 .context("poll X11 clipboard events")?
             {
                 Some(Event::SelectionNotify(event))
-                    if !incremental
+                    if transfer.minimum_bytes.is_none()
                         && event.requestor == self.window
                         && event.selection == selection
                         && event.target == target =>
@@ -381,25 +380,12 @@ impl X11 {
                         "unexpected X11 clipboard property"
                     );
                     let reply = self.property(MAX_RESUME_BYTES)?;
-                    incremental = reply.type_ == self.incr;
-                    if incremental {
-                        let announced = reply.value32().and_then(|mut values| values.next());
-                        anyhow::ensure!(
-                            reply.format == 32
-                                && reply.value.len() == 4
-                                && reply.bytes_after == 0
-                                && announced.is_some(),
-                            "malformed X11 INCR header"
-                        );
-                        if announced.is_some_and(|size| size as usize > MAX_RESUME_BYTES) {
-                            return Ok(Some(ClipboardText::TooLarge));
-                        }
-                    } else {
-                        return Ok(transfer.accept(reply, &self.targets[..3], true));
+                    if let Some(text) = transfer.start(reply, self.incr, &self.targets[..3]) {
+                        return Ok(Some(text));
                     }
                 },
                 Some(Event::PropertyNotify(event))
-                    if incremental
+                    if transfer.minimum_bytes.is_some()
                         && event.window == self.window
                         && event.atom == self.property
                         && event.state == Property::NEW_VALUE =>
@@ -433,9 +419,32 @@ impl X11 {
 struct PropertyText {
     bytes: Vec<u8>,
     encoding: Option<Atom>,
+    minimum_bytes: Option<usize>,
 }
 
 impl PropertyText {
+    fn start(
+        &mut self,
+        reply: xproto::GetPropertyReply,
+        incr: Atom,
+        utf8: &[Atom],
+    ) -> Option<ClipboardText> {
+        if reply.type_ != incr {
+            return self.accept(reply, utf8, true);
+        }
+        let Some(minimum) = reply.value32().and_then(|mut values| values.next()) else {
+            return Some(ClipboardText::Indeterminate);
+        };
+        if reply.value.len() != 4 || reply.bytes_after != 0 {
+            return Some(ClipboardText::Indeterminate);
+        }
+        if minimum as usize > MAX_RESUME_BYTES {
+            return Some(ClipboardText::TooLarge);
+        }
+        self.minimum_bytes = Some(minimum as usize);
+        None
+    }
+
     fn accept(
         &mut self,
         reply: xproto::GetPropertyReply,
@@ -454,7 +463,13 @@ impl PropertyText {
         }
         self.encoding = Some(encoding);
         self.bytes.extend(reply.value);
-        finished.then(|| decode_x11(std::mem::take(&mut self.bytes), encoding))
+        finished.then(|| {
+            if self.minimum_bytes.is_some_and(|min| self.bytes.len() < min) {
+                ClipboardText::Indeterminate
+            } else {
+                decode_x11(std::mem::take(&mut self.bytes), encoding)
+            }
+        })
     }
 }
 
