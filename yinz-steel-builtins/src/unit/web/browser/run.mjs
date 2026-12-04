@@ -5449,7 +5449,18 @@ async function workbenchPush(open, enlarged = false) {
       async unsubscribe() { stub.current = null; },
     };
     const worker = { pushManager: {
-      async getSubscription() { stub.reads += 1; return stub.current; },
+      async getSubscription() {
+        stub.reads += 1;
+        if (stub.failNextRead) {
+          stub.failNextRead = false;
+          throw new DOMException('Subscription read interrupted.', 'AbortError');
+        }
+        if (stub.holdNextRead) {
+          stub.holdNextRead = false;
+          await new Promise((resolve) => { stub.finishRead = resolve; });
+        }
+        return stub.current;
+      },
       async subscribe() { return (stub.current = subscription); },
     } };
     Object.defineProperty(navigator, 'serviceWorker', { value: {
@@ -5560,16 +5571,50 @@ async function workbenchPush(open, enlarged = false) {
   check(await push.textContent() === 'Push: Off', 'failed mutation changed the confirmed state');
   await push.click();
   await textUntil(page, '#workbench-push', 'Push: On', 'Push mutation retry succeeds');
+
+  async function recoverSubscriptionRead(subscribed) {
+    const posts = fx.count('/api/push', 'POST');
+    const gestures = await page.evaluate(() => pushStub.gestures.length);
+    await setDocumentHidden(page, true);
+    await page.evaluate(() => { pushStub.failNextRead = true; });
+    await setDocumentHidden(page, false);
+    await textUntil(page, '#workbench-push-status', 'Subscription read interrupted.', 'desktop resume read failed');
+    await errorButton.focus();
+    await setDocumentHidden(page, true);
+    await page.evaluate((subscribed) => {
+      if (!subscribed) pushStub.current = null;
+      pushStub.holdNextRead = true;
+      pushStub.finishRead = null;
+    }, subscribed);
+    await setDocumentHidden(page, false);
+    await until('the next desktop resume read is held', () => page.evaluate(() => !!pushStub.finishRead));
+    check(await push.isDisabled() && await errorButton.isVisible(), 'pending recovery lost the Push error or allowed a toggle');
+    await page.evaluate(() => pushStub.finishRead());
+    const label = subscribed ? 'Push: On' : 'Push: Off';
+    await textUntil(page, '#workbench-push', label, 'desktop resume reconciles browser subscription');
+    check(!await errorButton.count() && await push.getAttribute('aria-label') === null &&
+      !(await textOf(page, '#workbench-push-status')), 'successful desktop resume retained the read error or retry action');
+    check(await activeId(page) === 'workbench-push', 'recovering from a read error lost keyboard focus');
+    check(fx.count('/api/push', 'POST') === posts && await page.evaluate(() => pushStub.gestures.length) === gestures,
+      'passive recovery wrote a subscription or asked for permission');
+  }
+
+  await recoverSubscriptionRead(true);
+  const beforeDisable = fx.count('/api/push', 'POST');
+  await push.click();
+  await textUntil(page, '#workbench-push', 'Push: Off', 'first click after read recovery disables Push');
+  check(fx.count('/api/push', 'POST') === beforeDisable + 1 &&
+    JSON.stringify(fx.bodies('/api/push').at(-1)) === JSON.stringify({ endpoint: 'https://example.invalid/push' }),
+    'first click after read recovery did not remove the subscription');
+  await push.click();
+  await textUntil(page, '#workbench-push', 'Push: On', 'explicitly re-enable Push');
+
   const gestures = await page.evaluate(() => pushStub.gestures.length);
-  await setDocumentHidden(page, true);
-  // Another tab removed the origin's subscription while this tab was hidden.
-  await page.evaluate(() => { pushStub.current = null; });
-  await setDocumentHidden(page, false);
-  await textUntil(page, '#workbench-push', 'Push: Off', 'desktop resume picked up external unsubscribe');
-  check(await page.evaluate(() => pushStub.gestures.length) === gestures, 'resuming asked for permission');
+  await recoverSubscriptionRead(false);
   await push.tap();
-  await textUntil(page, '#workbench-push', 'Push: On', 'first tap after resume enables Push');
-  check(await page.evaluate(() => !!pushStub.current && pushStub.gestures.at(-1)), 'Push did not resubscribe from the tap');
+  await textUntil(page, '#workbench-push', 'Push: On', 'first tap after read recovery enables Push');
+  check(await page.evaluate((gestures) => !!pushStub.current && pushStub.gestures.length === gestures + 1 &&
+    pushStub.gestures.at(-1), gestures), 'Push did not resubscribe from the tap');
   await push.click();
   await textUntil(page, '#workbench-push', 'Push: Off', 'desktop Push can be disabled');
 }

@@ -20,14 +20,18 @@ export function useNotifications(api, visibility, desktopLayout) {
         // Browser state can invalidate a confirmed subscription. Only a server
         // write can confirm it for this sign-in.
         if (!subscribed || permission !== 'granted') setEnabled((previous) => previous === true ? false : previous);
-        if (permission === 'granted') setFailure((previous) => previous?.error instanceof PushPermissionError ? null : previous);
+        setFailure((previous) => {
+          if (previous?.action === 'resume') return null;
+          if (permission === 'granted' && previous?.error instanceof PushPermissionError) return null;
+          return previous;
+        });
       } else if (action === 'sync') setEnabled(await client.sync());
       else {
         await client[action]();
         setEnabled(action === 'enable');
       }
     } catch (error) {
-      if (action === 'resume') setFailure((previous) => previous ?? { action: 'sync', error });
+      if (action === 'resume') setFailure((previous) => previous ?? { action, error });
       else setFailure({ action, error });
     } finally {
       pending.current = false;
@@ -46,7 +50,7 @@ export function useNotifications(api, visibility, desktopLayout) {
     if (navigator.serviceWorker && window.isSecureContext) client.register().catch(() => {});
     return undefined;
   }, []);
-  const needsCheck = enabled === null || failure?.action === 'sync';
+  const needsCheck = enabled === null || failure?.action === 'sync' || failure?.action === 'resume';
   return {
     enabled, busy, support, needsCheck, message: failure?.error.message,
     check, toggle: () => run(needsCheck ? 'sync' : enabled ? 'disable' : 'enable'),
