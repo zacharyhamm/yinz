@@ -454,8 +454,16 @@ impl LocalSelection {
     {
         let old_size = state.size();
         let mut candidate = None;
+        let mut source_scrolled = false;
         let applied = state.apply_frame_with(frame, |old, view| {
             observe(old, view);
+            if view.has_scroll_record()
+                && let Some(saved) = &self.finalized
+            {
+                // The release coordinates belong to the old viewport. Even a unique
+                // match at those coordinates can be on a different scrollback line.
+                source_scrolled = view.scroll().lines_for(saved.pane.source.pane).is_some();
+            }
             let header = view.header();
             if (header.rows as usize, header.cols as usize) != (old_size.rows, old_size.cols)
                 && self.captured.is_none()
@@ -499,6 +507,7 @@ impl LocalSelection {
             self.drag_source = None;
         }
         if applied.cleared
+            || source_scrolled
             || self
                 .finalized
                 .as_ref()

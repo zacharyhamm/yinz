@@ -1124,8 +1124,8 @@ fn native_capture_private_selection_survives_mouse_mode_and_pane_focus_changes()
         data::ClientId,
         internal_ids::TerminalId,
         structured_render::{
-            FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, WireCell, ATTR_GROUP_CONTINUE,
-            PANE_FOCUSED, PANE_SELECTABLE, PANE_WANTS_MOUSE,
+            FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, ScrollEntry, ScrollRecord,
+            WireCell, ATTR_GROUP_CONTINUE, PANE_FOCUSED, PANE_SELECTABLE, PANE_WANTS_MOUSE,
         },
     };
     let directory = tempfile::tempdir().unwrap();
@@ -1245,11 +1245,21 @@ fn native_capture_private_selection_survives_mouse_mode_and_pane_focus_changes()
         );
     }
 
-    let before = capture_private(&mut app, id, &bounds, false, false);
-    let repaint = |app: &mut App, peer: &mut Peer, seq, first_flags, second_flags| {
+    {
+        let mut clipboard = app.clipboard.lock().unwrap();
+        clipboard.set("regular");
+        clipboard.set_primary("primary");
+    }
+    let mut before = capture_private(&mut app, id, &bounds, false, false);
+    let repaint = |app: &mut App, peer: &mut Peer, seq, first_flags, second_flags, scroll| {
         let mut update = FrameBuilder::new(18, 2, seq);
         update.push_geometry(&geometry(first_flags, second_flags));
         update.push_pane_associations(&associations);
+        if let Some(entry) = scroll {
+            update.push_scroll(&ScrollRecord {
+                entries: vec![entry],
+            });
+        }
         peer.message(
             app,
             ServerToClientMsg::RenderFrame {
@@ -1257,14 +1267,12 @@ fn native_capture_private_selection_survives_mouse_mode_and_pane_focus_changes()
             },
         );
         assert_eq!(peer.receive(), ClientToServerMsg::RenderFrameAck { seq });
-        let after = capture_private(app, id, &bounds, false, false);
-        assert_eq!(
-            after.get("selection"),
-            Some(&before["selection"]),
-            "selection after frame {seq}"
-        );
+        capture_private(app, id, &bounds, false, false)
     };
-    repaint(&mut app, &mut peer, 2, PANE_FOCUSED, PANE_WANTS_MOUSE);
+    assert_eq!(
+        repaint(&mut app, &mut peer, 2, PANE_FOCUSED, PANE_WANTS_MOUSE, None),
+        before
+    );
 
     // A plain click is forwarded to the second pane. Only focus moves in the
     // resulting frame, so the private record still identifies the first pane.
@@ -1289,7 +1297,29 @@ fn native_capture_private_selection_survives_mouse_mode_and_pane_focus_changes()
         assert!(!event.shift);
         assert_eq!(event.left, kind != MouseEventType::Motion);
     }
-    repaint(&mut app, &mut peer, 3, 0, PANE_FOCUSED | PANE_WANTS_MOUSE);
+    let focused = PANE_FOCUSED | PANE_WANTS_MOUSE;
+    assert_eq!(repaint(&mut app, &mut peer, 3, 0, focused, None), before);
+
+    // Each pane scrolls down by its full height. Both pages display identical cells,
+    // so the scroll entry alone distinguishes the old occurrence from the new one.
+    let page_down = |pane| Some(ScrollEntry { pane, lines: -2 });
+    assert_eq!(
+        repaint(&mut app, &mut peer, 4, 0, focused, page_down(1)),
+        before
+    );
+    assert!(before
+        .as_object_mut()
+        .unwrap()
+        .remove("selection")
+        .is_some());
+    assert_eq!(
+        repaint(&mut app, &mut peer, 5, 0, focused, page_down(0)),
+        before
+    );
+    assert_eq!(
+        app.selection.text(app.state.screen()).as_deref(),
+        Some("👩‍👧")
+    );
 }
 
 #[test]
