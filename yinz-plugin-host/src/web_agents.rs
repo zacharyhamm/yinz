@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
+    io,
     sync::{atomic::AtomicBool, Arc},
     time::{Duration, Instant},
 };
@@ -31,6 +32,37 @@ use yinz_types::{
 };
 
 const MAX_TOOL_PREVIEW_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct ToolPreviewWriter(Vec<u8>);
+
+impl io::Write for ToolPreviewWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_TOOL_PREVIEW_BYTES - self.0.len() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn tool_input_preview(input: &Value) -> serde_json::Result<String> {
+    let mut pretty = ToolPreviewWriter::default();
+    match serde_json::to_writer_pretty(&mut pretty, input) {
+        Ok(()) => String::from_utf8(pretty.0).map_err(|error| {
+            serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, error))
+        }),
+        Err(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) => {
+            drop(pretty);
+            serde_json::to_string(input)
+        },
+        Err(error) => Err(error),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1636,20 +1668,12 @@ fn execute(
                         {
                             // Keep nested arguments in a string for the Steel JSON bridge.
                             // Indentation can inflate a valid input beyond the web response limit.
-                            let preview = serde_json::to_string_pretty(&input)
-                                .and_then(|pretty| {
-                                    if pretty.len() <= MAX_TOOL_PREVIEW_BYTES {
-                                        Ok(pretty)
-                                    } else {
-                                        serde_json::to_string(&input)
-                                    }
-                                })
-                                .map_err(|e| {
-                                    error(
-                                        "failed",
-                                        format!("Cannot format tool permission input: {e}"),
-                                    )
-                                })?;
+                            let preview = tool_input_preview(&input).map_err(|e| {
+                                error(
+                                    "failed",
+                                    format!("Cannot format tool permission input: {e}"),
+                                )
+                            })?;
                             fields.insert("input_preview".into(), Value::String(preview));
                         }
                         page["live"]["pending_permission"] = group;

@@ -126,7 +126,10 @@ pub(crate) fn record_tool_hook(
     process: (u32, u64),
     hook: &HookEvent,
 ) {
-    tool_calls::observe(directory, reference, hook, || Some(process)).unwrap();
+    tool_calls::observe(directory, reference, hook, SystemTime::now(), || {
+        Some(process)
+    })
+    .unwrap();
 }
 
 #[test]
@@ -385,6 +388,10 @@ fn claude_permission_rewrite_requires_unique_scoped_and_corroborated_evidence() 
         }
         if case == "only-transcript-competition" {
             append("competing", "Bash", &original);
+        }
+        if case == "concurrent-hooks" {
+            assert_eq!(request.current(), None);
+            continue;
         }
         assert_eq!(
             request.current(),

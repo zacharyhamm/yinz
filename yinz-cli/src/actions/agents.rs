@@ -11,11 +11,11 @@ fn agent_kind(kind: Option<&str>) -> String {
         .unwrap_or_else(|| "claude".to_owned())
 }
 
-/// Observe the native hook before its payload is bounded for the plugin broadcast.
+/// Build the bounded broadcast and hand off the original parsed hook.
 pub fn actions_from_hook_report(
     pane_id: Option<&str>,
     kind: Option<&str>,
-    observe: impl FnOnce(&str, PaneId, &HookEvent),
+    observe: impl FnOnce(&str, PaneId, HookEvent),
 ) -> Result<Vec<Action>, String> {
     use std::io::Read;
     let pane_id =
@@ -31,8 +31,9 @@ pub fn actions_from_hook_report(
     }
     let (event, json) = yinz_agent_runtime::hooks::parse_hook_event(&kind, json)
         .map_err(|e| format!("the hook event is not valid agent hook JSON: {e}"))?;
-    observe(&kind, pane_id, &event);
-    Ok(hook_report_actions(&kind, pane_id, &event, json))
+    let actions = hook_report_actions(&kind, pane_id, &event, json);
+    observe(&kind, pane_id, event);
+    Ok(actions)
 }
 
 pub(super) fn agent_report(

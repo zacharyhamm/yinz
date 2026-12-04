@@ -549,9 +549,16 @@ pub fn prepare_hook(hook: &mut HookEvent, local: bool) {
     }
 }
 
-/// Preserve native tool identity before the local reporter bounds its broadcast.
-pub fn observe_tool_call(directory: &Path, reference: &str, hook: &HookEvent) -> Result<()> {
-    tool_calls::observe(directory, reference, hook, || agent_ancestor("claude"))
+/// Record evidence from the native tool hook after sending the report.
+pub fn observe_tool_call(
+    directory: &Path,
+    reference: &str,
+    hook: &HookEvent,
+    received_at: SystemTime,
+) -> Result<()> {
+    tool_calls::observe(directory, reference, hook, received_at, || {
+        agent_ancestor("claude")
+    })
 }
 
 fn is_claude_process(process: &sysinfo::Process) -> bool {

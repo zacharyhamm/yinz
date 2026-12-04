@@ -1,7 +1,7 @@
 //! The short-lived local reporter deliberately bypasses configuration and CLI action dispatch.
 use std::{
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 use yinz_runtime::errors::prelude::*;
 use {
@@ -39,6 +39,7 @@ pub fn run(
     if !remote {
         reporting_watchdog(trace.clone())?;
     }
+    let mut tool_call = None;
     let result = (|| {
         let explicit_target = session.is_some();
         let explicit_pane = match &action {
@@ -83,13 +84,7 @@ pub fn run(
                         && let Ok(reference) =
                             std::env::var(yinz_process::pty_host::PANE_REF_ENV_KEY)
                     {
-                        yinz_process::claude_turn::observe_tool_call(
-                            paths.tmp_dir(),
-                            &reference,
-                            hook,
-                        )
-                        .context("record local Claude tool call")
-                        .non_fatal();
+                        tool_call = Some((reference, hook, SystemTime::now()));
                     }
                 },
             ),
@@ -297,6 +292,18 @@ pub fn run(
         && t.claim_finish()
     {
         t.finish(result.is_ok());
+    }
+    // Publish while the hook is still running. The watchdog can interrupt a contended write
+    // after the report has already had its chance to reach the session.
+    if let Some((reference, hook, received_at)) = tool_call {
+        yinz_process::claude_turn::observe_tool_call(
+            paths.tmp_dir(),
+            &reference,
+            &hook,
+            received_at,
+        )
+        .context("record local Claude tool call")
+        .non_fatal();
     }
     result
 }

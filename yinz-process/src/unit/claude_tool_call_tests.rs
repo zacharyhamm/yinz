@@ -34,7 +34,12 @@ fn write_call(path: &Path, id: &str, input: &Value) {
             {"type":"tool_use", "name":"Bash", "id":id, "input":input}
         ]}
     });
-    std::fs::write(path, format!("{row}\n")).unwrap();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(file, "{row}").unwrap();
 }
 
 #[test]
@@ -48,19 +53,29 @@ fn claude_permission_evidence_expires_and_keeps_only_the_input_digest() {
         dir.path(),
         PANE,
         &before,
+        RECORDED_MS,
         || Some(PROCESS),
-        || Ok(RECORDED_MS),
+        || Ok(RECORDED_MS + 100),
     )
     .unwrap();
     let scope = scope(PROCESS, PANE, &before, &file.metadata().unwrap()).unwrap();
-    let call = unique(dir.path(), RECORDED_MS, scope, "Bash").unwrap();
+    let ScopedCall::Unique(call) = scoped(dir.path(), RECORDED_MS, scope) else {
+        panic!("expected the recorded call");
+    };
     assert_eq!(call.input, input_digest(&input));
+    assert_eq!(call.recorded_ms, RECORDED_MS);
     assert!(!std::fs::read_to_string(dir.path().join(FILE))
         .unwrap()
         .contains("private-fixture"));
     let fresh_until = RECORDED_MS + DISCOVERY_AGE_MS;
-    assert!(unique(dir.path(), fresh_until - 1, scope, "Bash").is_some());
-    assert!(unique(dir.path(), fresh_until, scope, "Bash").is_none());
+    assert!(matches!(
+        scoped(dir.path(), fresh_until - 1, scope),
+        ScopedCall::Unique(_)
+    ));
+    assert!(matches!(
+        scoped(dir.path(), fresh_until, scope),
+        ScopedCall::Absent
+    ));
     let retained_until = RECORDED_MS + RETENTION_AGE_MS;
     assert!(bound_is_live(dir.path(), retained_until - 1, &call));
     assert!(!bound_is_live(dir.path(), retained_until, &call));
@@ -84,7 +99,7 @@ fn claude_permission_bound_rewrite_outlives_discovery() {
         let now = Cell::new(RECORDED_MS);
         let clock = || Ok(now.get());
         let record = |pane, hook: &HookEvent| {
-            observe_with_clock(dir.path(), pane, hook, || Some(PROCESS), clock).unwrap();
+            observe_with_clock(dir.path(), pane, hook, now.get(), || Some(PROCESS), clock).unwrap();
         };
         record(PANE, &before);
         let open = |hook, input| {
@@ -133,7 +148,7 @@ fn claude_permission_denial_clears_only_the_identified_call_and_unblocks_rewrite
     let pending = before(&path, "pending", input);
     let clock = || Ok(RECORDED_MS);
     let record = |pane, hook: &HookEvent| {
-        observe_with_clock(dir.path(), pane, hook, || Some(PROCESS), clock).unwrap();
+        observe_with_clock(dir.path(), pane, hook, RECORDED_MS, || Some(PROCESS), clock).unwrap();
     };
     let other_pane = "ba9876543210";
     record(PANE, &denied);
@@ -147,7 +162,7 @@ fn claude_permission_denial_clears_only_the_identified_call_and_unblocks_rewrite
             .with_evidence(dir.path(), PANE, PROCESS, &hook, &clock)
             .current()
     };
-    assert_eq!(current(), Some(false));
+    assert_eq!(current(), None);
     let denial = HookEvent {
         hook_event_name: "PermissionDenied".into(),
         tool_name: None,
@@ -177,9 +192,230 @@ fn claude_permission_denial_clears_only_the_identified_call_and_unblocks_rewrite
     let metadata = std::fs::metadata(&path).unwrap();
     let other_scope = scope(PROCESS, other_pane, &denial, &metadata).unwrap();
     assert_eq!(
-        unique(dir.path(), RECORDED_MS, other_scope, "Bash")
+        by_id(dir.path(), RECORDED_MS, other_scope, "Bash", "denied", None)
             .unwrap()
             .id,
         "denied"
     );
+}
+
+#[test]
+fn claude_permission_idless_input_match_cannot_override_ambiguous_hooks() {
+    let matching = json!({"command":"printf matching"});
+    let original = json!({"command":"printf original"});
+    for competitor_at_open in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        write_call(&path, "matching", &matching);
+        write_call(&path, "rewritten", &original);
+        let matching_call = before(&path, "matching", matching.clone());
+        let rewritten_call = before(&path, "rewritten", original.clone());
+        let hook = permission(&rewritten_call, &matching);
+        let clock = || Ok(RECORDED_MS);
+        let record = |hook: &HookEvent| {
+            observe_with_clock(dir.path(), PANE, hook, RECORDED_MS, || Some(PROCESS), clock)
+                .unwrap();
+        };
+        record(&matching_call);
+        if competitor_at_open {
+            record(&rewritten_call);
+        }
+        let open = || {
+            question::Request::open(&hook, "Bash", &matching)
+                .unwrap()
+                .with_evidence(dir.path(), PANE, PROCESS, &hook, &clock)
+        };
+        let mut request = open();
+        if !competitor_at_open {
+            record(&rewritten_call);
+        }
+        assert_eq!(request.current(), None);
+        assert_eq!(request.recorded_ms(), None);
+
+        let mut opened_ambiguous = open();
+        record(&HookEvent {
+            hook_event_name: "PostToolUse".into(),
+            ..rewritten_call
+        });
+        assert_eq!(opened_ambiguous.current(), None);
+        assert_eq!(opened_ambiguous.recorded_ms(), None);
+    }
+}
+
+#[test]
+fn claude_permission_cache_and_clock_failures_are_ambiguous() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("transcript.jsonl");
+    let input = json!({"command":"printf original"});
+    write_call(&path, "call", &input);
+    let hook = permission(&before(&path, "call", input.clone()), &input);
+    let clock_failed = Cell::new(false);
+    let clock = || {
+        ensure!(!clock_failed.get(), "test clock failure");
+        Ok(RECORDED_MS)
+    };
+    let open = || {
+        question::Request::open(&hook, "Bash", &input)
+            .unwrap()
+            .with_evidence(dir.path(), PANE, PROCESS, &hook, &clock)
+    };
+    assert_eq!(open().current(), Some(true));
+    let mut bad_clock_at_bind = open();
+    clock_failed.set(true);
+    let mut bad_clock_at_open = open();
+    assert_eq!(bad_clock_at_bind.current(), None);
+    clock_failed.set(false);
+    assert_eq!(bad_clock_at_open.current(), None);
+
+    let mut bad_cache_at_bind = open();
+    let cache = dir.path().join(FILE);
+    std::fs::write(&cache, b"invalid snapshot").unwrap();
+    let mut bad_cache_at_open = open();
+    assert_eq!(bad_cache_at_bind.current(), None);
+    std::fs::remove_file(cache).unwrap();
+    assert_eq!(bad_cache_at_open.current(), None);
+}
+
+#[test]
+fn claude_permission_overflow_fences_discovery_and_rewritten_liveness_by_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("transcript.jsonl");
+    let input = json!({"command":"printf original"});
+    let revised = json!({"command":"printf revised"});
+    write_call(&path, "call", &input);
+    let original = before(&path, "call", input.clone());
+    let competitor = before(&path, "competing", revised.clone());
+    let rewritten = permission(&original, &revised);
+    let exact = permission(&original, &input);
+    let explicit = HookEvent {
+        tool_use_id: original.tool_use_id.clone(),
+        ..exact.clone()
+    };
+    let now = Cell::new(RECORDED_MS);
+    let clock = || Ok(now.get());
+    let record = |pane: &str, hook: &HookEvent| {
+        observe_with_clock(dir.path(), pane, hook, now.get(), || Some(PROCESS), clock).unwrap();
+    };
+    let open = |pane, hook, input| {
+        question::Request::open(hook, "Bash", input)
+            .unwrap()
+            .with_evidence(dir.path(), pane, PROCESS, hook, &clock)
+    };
+    let other_pane = "ba9876543210";
+    record(PANE, &original);
+    record(other_pane, &original);
+    for i in 2..CALL_LIMIT {
+        record(&format!("other-pane-{i}"), &original);
+    }
+    assert_eq!(read(dir.path(), now.get()).unwrap().calls.len(), CALL_LIMIT);
+
+    record(PANE, &original);
+    let mut bound = open(PANE, &rewritten, &revised);
+    assert_eq!(
+        bound.current(),
+        Some(true),
+        "duplicate must not fence the scope"
+    );
+    let mut open_exact = open(PANE, &exact, &input);
+
+    now.set(RECORDED_MS + 1);
+    record(PANE, &competitor);
+    assert_eq!(bound.current(), None);
+    assert_eq!(open_exact.current(), None);
+    assert_eq!(open_exact.recorded_ms(), None);
+    assert_eq!(open(PANE, &exact, &input).current(), None);
+    assert_eq!(open(PANE, &rewritten, &revised).current(), None);
+    assert_eq!(open(other_pane, &rewritten, &revised).current(), Some(true));
+    let mut direct = open(PANE, &explicit, &input);
+    assert_eq!(direct.current(), Some(true));
+    assert_eq!(direct.recorded_ms(), Some(RECORDED_MS));
+
+    now.set(RECORDED_MS + 2);
+    record(PANE, &competitor);
+    record(
+        PANE,
+        &HookEvent {
+            hook_event_name: "PostToolUse".into(),
+            ..competitor
+        },
+    );
+    now.set(RECORDED_MS + RETENTION_AGE_MS + 1);
+    assert_eq!(open(PANE, &exact, &input).current(), None);
+    now.set(now.get() + 1);
+    let mut expired = open(PANE, &exact, &input);
+    assert_eq!(expired.current(), Some(true));
+    assert_eq!(expired.recorded_ms(), None);
+}
+
+#[test]
+fn claude_permission_scoped_fence_limit_uses_a_bounded_global_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut snapshot = Snapshot::default();
+    let dropped_scope = |index| input_digest(&json!({"index":index}));
+    for i in 0..CALL_LIMIT {
+        snapshot.record_drop(dropped_scope(i), RECORDED_MS);
+    }
+    assert_eq!(snapshot.fences.len(), CALL_LIMIT);
+    assert!(snapshot.global_fence_ms.is_none());
+    let overflow_ms = RECORDED_MS + 1;
+    snapshot.record_drop(dropped_scope(CALL_LIMIT), overflow_ms);
+    assert!(snapshot.fences.is_empty());
+    let recent = dropped_scope(CALL_LIMIT + 1);
+    snapshot.record_drop(recent, overflow_ms + 1);
+    let file = File::create(dir.path().join(FILE)).unwrap();
+    serde_json::to_writer(file, &snapshot).unwrap();
+    let unaffected = dropped_scope(CALL_LIMIT + 2);
+    let expires = overflow_ms + RETENTION_AGE_MS;
+    assert!(matches!(
+        scoped(dir.path(), expires - 1, unaffected),
+        ScopedCall::Ambiguous
+    ));
+    assert!(matches!(
+        scoped(dir.path(), expires, unaffected),
+        ScopedCall::Absent
+    ));
+    assert!(matches!(
+        scoped(dir.path(), expires, recent),
+        ScopedCall::Ambiguous
+    ));
+}
+
+#[test]
+fn claude_permission_reads_legacy_call_array_without_fences() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("transcript.jsonl");
+    let input = json!({"command":"printf original"});
+    write_call(&path, "call", &input);
+    let original = before(&path, "call", input.clone());
+    let clock = || Ok(RECORDED_MS);
+    let record = |pane| {
+        observe_with_clock(
+            dir.path(),
+            pane,
+            &original,
+            RECORDED_MS,
+            || Some(PROCESS),
+            clock,
+        )
+        .unwrap();
+    };
+    record(PANE);
+    let snapshot = read(dir.path(), RECORDED_MS).unwrap();
+    let cache = File::create(dir.path().join(FILE)).unwrap();
+    serde_json::to_writer(cache, &snapshot.calls).unwrap();
+
+    let hook = permission(&original, &input);
+    let open = || {
+        question::Request::open(&hook, "Bash", &input)
+            .unwrap()
+            .with_evidence(dir.path(), PANE, PROCESS, &hook, &clock)
+    };
+    let mut legacy = open();
+    assert_eq!(legacy.current(), Some(true));
+    assert_eq!(legacy.recorded_ms(), Some(RECORDED_MS));
+    record("ba9876543210");
+    let updated = read(dir.path(), RECORDED_MS).unwrap();
+    assert_eq!(updated.calls.len(), 2);
+    assert!(updated.fences.is_empty());
+    assert!(updated.global_fence_ms.is_none());
 }

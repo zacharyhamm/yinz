@@ -55,39 +55,90 @@ pub(super) struct Call {
 }
 
 impl Call {
-    pub fn matches_prompt(&self, prompt: Option<&str>) -> bool {
-        prompt
-            .zip(self.prompt.as_deref())
-            .is_none_or(|(request, original)| request == original)
+    pub fn matches_request(&self, tool: &str, prompt: Option<&str>) -> bool {
+        self.tool == tool
+            && prompt
+                .zip(self.prompt.as_deref())
+                .is_none_or(|(request, original)| request == original)
     }
 
     pub fn is_fresh(&self, now: u64) -> bool {
-        self.younger_than(now, DISCOVERY_AGE_MS)
+        now.checked_sub(self.recorded_ms)
+            .is_some_and(|age| age < DISCOVERY_AGE_MS)
     }
 
-    fn younger_than(&self, now: u64, max_age: u64) -> bool {
-        now.checked_sub(self.recorded_ms)
-            .is_some_and(|age| age < max_age)
+    fn could_be_fresh(&self, now: u64) -> bool {
+        now.saturating_sub(self.recorded_ms) < DISCOVERY_AGE_MS
+    }
+}
+
+pub(super) enum ScopedCall {
+    Absent,
+    Unique(Call),
+    Ambiguous,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Snapshot {
+    calls: Vec<Call>,
+    fences: Vec<Fence>,
+    global_fence_ms: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Fence {
+    scope: DigestBytes,
+    dropped_ms: u64,
+}
+
+impl Snapshot {
+    fn is_fenced(&self, scope: DigestBytes) -> bool {
+        self.global_fence_ms.is_some() || self.fences.iter().any(|fence| fence.scope == scope)
+    }
+
+    fn record_drop(&mut self, scope: DigestBytes, now: u64) {
+        if let Some(fence) = self.fences.iter_mut().find(|fence| fence.scope == scope) {
+            fence.dropped_ms = fence.dropped_ms.max(now);
+        } else if self.fences.len() < CALL_LIMIT {
+            self.fences.push(Fence {
+                scope,
+                dropped_ms: now,
+            });
+        } else {
+            // The global fence covers every discarded scope through its original expiry.
+            self.global_fence_ms = self
+                .fences
+                .drain(..)
+                .map(|fence| fence.dropped_ms)
+                .chain(self.global_fence_ms)
+                .chain([now])
+                .max();
+        }
     }
 }
 
 pub(super) fn now_ms() -> Result<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    unix_ms(SystemTime::now())
+}
+
+fn unix_ms(time: SystemTime) -> Result<u64> {
+    time.duration_since(UNIX_EPOCH)
         .context("read Claude hook clock")?
         .as_millis()
         .try_into()
         .context("convert Claude hook time")
 }
 
-fn read(directory: &Path, now: u64) -> Result<Vec<Call>> {
+fn read(directory: &Path, now: u64) -> Result<Snapshot> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(directory.join(FILE))
     {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Snapshot::default())
+        },
         Err(error) => return Err(error).context("open Claude call evidence"),
     };
     ensure!(
@@ -104,23 +155,47 @@ fn read(directory: &Path, now: u64) -> Result<Vec<Call>> {
         bytes.len() as u64 <= FILE_LIMIT,
         "Claude call evidence exceeds size limit"
     );
-    let mut calls: Vec<Call> =
-        serde_json::from_slice(&bytes).context("parse Claude call evidence")?;
-    calls.retain(|call| call.younger_than(now, RETENTION_AGE_MS));
-    Ok(calls)
+    let first = bytes
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace());
+    let mut snapshot: Snapshot = if first == Some(b'[') {
+        serde_json::from_slice(&bytes).map(|calls| Snapshot {
+            calls,
+            ..Snapshot::default()
+        })
+    } else {
+        serde_json::from_slice(&bytes)
+    }
+    .context("parse Claude call evidence")?;
+    ensure!(
+        snapshot.calls.len() <= CALL_LIMIT && snapshot.fences.len() <= CALL_LIMIT,
+        "Claude call evidence exceeds record limit"
+    );
+    // A clock rollback must leave evidence and fences available through their retention window.
+    let retained = |at| now.saturating_sub(at) < RETENTION_AGE_MS;
+    snapshot.calls.retain(|call| retained(call.recorded_ms));
+    snapshot.fences.retain(|fence| retained(fence.dropped_ms));
+    snapshot.global_fence_ms = snapshot.global_fence_ms.filter(|&at| retained(at));
+    Ok(snapshot)
 }
 
-fn find_unique(directory: &Path, now: u64, matches: impl Fn(&Call) -> bool) -> Option<Call> {
-    let mut calls = read(directory, now)
-        .ok()?
+pub(super) fn scoped(directory: &Path, now: u64, scope: DigestBytes) -> ScopedCall {
+    let Ok(snapshot) = read(directory, now) else {
+        return ScopedCall::Ambiguous;
+    };
+    if snapshot.is_fenced(scope) {
+        return ScopedCall::Ambiguous;
+    }
+    let mut calls = snapshot
+        .calls
         .into_iter()
-        .filter(|call| call.is_fresh(now) && matches(call));
-    let call = calls.next()?;
-    calls.next().is_none().then_some(call)
-}
-
-pub(super) fn unique(directory: &Path, now: u64, scope: DigestBytes, tool: &str) -> Option<Call> {
-    find_unique(directory, now, |call| call.scope == scope).filter(|call| call.tool == tool)
+        .filter(|call| call.scope == scope && call.could_be_fresh(now));
+    match (calls.next(), calls.next()) {
+        (None, _) => ScopedCall::Absent,
+        (Some(call), None) if call.is_fresh(now) => ScopedCall::Unique(call),
+        _ => ScopedCall::Ambiguous,
+    }
 }
 
 pub(super) fn by_id(
@@ -131,34 +206,50 @@ pub(super) fn by_id(
     id: &str,
     prompt: Option<&str>,
 ) -> Option<Call> {
-    find_unique(directory, now, |call| {
-        call.scope == scope && call.tool == tool && call.id == id && call.matches_prompt(prompt)
-    })
+    let mut calls = read(directory, now).ok()?.calls.into_iter().filter(|call| {
+        call.scope == scope
+            && call.id == id
+            && call.matches_request(tool, prompt)
+            && call.is_fresh(now)
+    });
+    let call = calls.next()?;
+    calls.next().is_none().then_some(call)
 }
 
 pub(super) fn bound_is_live(directory: &Path, now: u64, original: &Call) -> bool {
-    let Ok(calls) = read(directory, now) else {
+    let Ok(snapshot) = read(directory, now) else {
         return false;
     };
-    calls.contains(original)
-        && !calls
-            .iter()
-            .any(|call| call.scope == original.scope && call != original && call.is_fresh(now))
+    !snapshot.is_fenced(original.scope)
+        && original.recorded_ms <= now
+        && snapshot.calls.contains(original)
+        && !snapshot.calls.iter().any(|call| {
+            call.scope == original.scope && call != original && call.could_be_fresh(now)
+        })
 }
 
 pub(super) fn observe(
     directory: &Path,
     reference: &str,
     hook: &HookEvent,
+    received_at: SystemTime,
     process: impl FnOnce() -> Option<(u32, u64)>,
 ) -> Result<()> {
-    observe_with_clock(directory, reference, hook, process, now_ms)
+    observe_with_clock(
+        directory,
+        reference,
+        hook,
+        unix_ms(received_at)?,
+        process,
+        now_ms,
+    )
 }
 
 pub(super) fn observe_with_clock(
     directory: &Path,
     reference: &str,
     hook: &HookEvent,
+    recorded_ms: u64,
     process: impl FnOnce() -> Option<(u32, u64)>,
     clock: impl Fn() -> Result<u64>,
 ) -> Result<()> {
@@ -203,7 +294,7 @@ pub(super) fn observe_with_clock(
             tool: tool.to_owned(),
             input: input_digest(input),
             prompt,
-            recorded_ms: clock()?,
+            recorded_ms,
         })
     } else {
         None
@@ -221,25 +312,31 @@ pub(super) fn observe_with_clock(
         .open(directory.join("claude-tool-calls.lock"))
         .context("open Claude call evidence lock")?;
     lock.lock().context("lock Claude call evidence")?;
-    let mut calls = read(directory, clock()?)?;
+    let now = clock()?;
+    let mut snapshot = read(directory, now)?;
     if let Some(call) = new {
-        if calls.len() < CALL_LIMIT
-            && !calls.iter().any(|other| {
-                other.scope == scope
-                    && other.id == id
-                    && other.tool == call.tool
-                    && other.input == call.input
-                    && other.prompt == call.prompt
-            })
-        {
-            calls.push(call);
+        if snapshot.calls.iter().any(|other| {
+            other.scope == scope
+                && other.id == id
+                && other.tool == call.tool
+                && other.input == call.input
+                && other.prompt == call.prompt
+        }) {
+            return Ok(());
+        }
+        if snapshot.calls.len() < CALL_LIMIT {
+            snapshot.calls.push(call);
+        } else {
+            snapshot.record_drop(scope, now);
         }
     } else {
-        calls.retain(|call| call.scope != scope || call.id != id);
+        snapshot
+            .calls
+            .retain(|call| call.scope != scope || call.id != id);
     }
     let mut file =
         tempfile::NamedTempFile::new_in(directory).context("stage Claude call evidence")?;
-    serde_json::to_writer(file.as_file_mut(), &calls).context("write Claude call evidence")?;
+    serde_json::to_writer(file.as_file_mut(), &snapshot).context("write Claude call evidence")?;
     file.persist(directory.join(FILE))
         .context("publish Claude call evidence")?;
     Ok(())

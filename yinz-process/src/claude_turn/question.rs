@@ -3,37 +3,26 @@ use super::*;
 use std::collections::HashSet;
 use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
-use tool_calls::{Call, DigestBytes};
+use tool_calls::{Call, DigestBytes, ScopedCall};
 
 struct Evidence<'a> {
     directory: &'a Path,
     scope: DigestBytes,
     prompt: Option<&'a str>,
-    original: Option<Call>,
+    opened: ScopedCall,
     clock: &'a dyn Fn() -> Result<u64>,
 }
 
 impl Evidence<'_> {
-    fn recorded_ms(&self, tool: &str, id: &str) -> Option<u64> {
-        let now = (self.clock)().ok()?;
-        if let Some(call) = &self.original
-            && call.id == id
-            && call.is_fresh(now)
-        {
-            return Some(call.recorded_ms);
+    fn original(&self, tool: &str) -> Option<&Call> {
+        match &self.opened {
+            ScopedCall::Unique(call) if call.matches_request(tool, self.prompt) => Some(call),
+            _ => None,
         }
-        tool_calls::by_id(self.directory, now, self.scope, tool, id, self.prompt)
-            .map(|call| call.recorded_ms)
     }
 
-    fn fresh_call(&self, tool: &str) -> Option<Call> {
-        let now = (self.clock)().ok()?;
-        tool_calls::unique(self.directory, now, self.scope, tool)
-            .filter(|call| call.matches_prompt(self.prompt))
-    }
-
-    fn bound_is_live(&self) -> bool {
-        self.original.as_ref().is_some_and(|original| {
+    fn bound_is_live(&self, tool: &str) -> bool {
+        self.original(tool).is_some_and(|original| {
             (self.clock)().is_ok_and(|now| tool_calls::bound_is_live(self.directory, now, original))
         })
     }
@@ -127,14 +116,19 @@ impl<'a> Request<'a> {
                 directory,
                 scope,
                 prompt,
-                original: None,
+                opened: ScopedCall::Absent,
                 clock,
             };
             if let Some(id) = &self.id {
-                self.recorded_ms = evidence.recorded_ms(self.tool, id);
+                self.recorded_ms = clock()
+                    .ok()
+                    .and_then(|now| tool_calls::by_id(directory, now, scope, self.tool, id, prompt))
+                    .map(|call| call.recorded_ms);
             } else {
-                evidence.original = evidence.fresh_call(self.tool);
-                self.rewrite = evidence.original.as_ref().map(|_| Rewrite::default());
+                evidence.opened = clock().map_or(ScopedCall::Ambiguous, |now| {
+                    tool_calls::scoped(directory, now, scope)
+                });
+                self.rewrite = evidence.original(self.tool).map(|_| Rewrite::default());
             }
             self.evidence = Some(evidence);
         }
@@ -147,6 +141,13 @@ impl<'a> Request<'a> {
 
     /// None permanently retires the hook. False waits for a complete tool-use record.
     pub fn current(&mut self) -> Option<bool> {
+        if self
+            .evidence
+            .as_ref()
+            .is_some_and(|evidence| matches!(evidence.opened, ScopedCall::Ambiguous))
+        {
+            return None;
+        }
         let file = self.reader.get_ref().metadata().ok()?;
         let path = std::fs::metadata(self.path).ok()?;
         if (path.dev(), path.ino()) != (file.dev(), file.ino()) || path.len() < self.offset {
@@ -177,35 +178,54 @@ impl<'a> Request<'a> {
             self.observe(&row)?;
         }
         // Scan the whole available batch before binding: completed calls may have identical input.
-        let original = self.evidence.as_ref().and_then(|e| e.original.as_ref());
         if self.id.is_none() {
             if self.candidates.len() > 1 {
                 return None;
             }
+            let evidence = self.evidence.as_ref();
+            let original = evidence.and_then(|e| e.original(self.tool));
+            // A matching transcript row can belong to a different call after a hook rewrites input.
+            let (fresh, original_ms) = if let Some(evidence) = evidence {
+                let now = (evidence.clock)().ok()?;
+                let fresh = match tool_calls::scoped(evidence.directory, now, evidence.scope) {
+                    ScopedCall::Ambiguous => return None,
+                    ScopedCall::Unique(call)
+                        if call.matches_request(self.tool, evidence.prompt) =>
+                    {
+                        Some(call)
+                    },
+                    _ => None,
+                };
+                let original_ms = original
+                    .filter(|call| call.is_fresh(now))
+                    .map(|call| call.recorded_ms);
+                (fresh, original_ms)
+            } else {
+                (None, None)
+            };
             if let Some(call) = self.candidates.iter().next()
                 && self
                     .question_picker
                     .as_ref()
                     .is_none_or(|picker| picker == call)
             {
-                if original.is_some_and(|original| original.id != *call) {
+                if original
+                    .into_iter()
+                    .chain(fresh.as_ref())
+                    .any(|known| known.id != *call)
+                {
                     return None;
                 }
-                self.recorded_ms = self
-                    .evidence
-                    .as_ref()
-                    .and_then(|e| e.recorded_ms(self.tool, call));
+                self.recorded_ms = original_ms.or_else(|| fresh.map(|call| call.recorded_ms));
                 self.id = Some(call.clone());
                 self.candidates.clear();
                 self.active = true;
                 self.rewrite = None;
             } else if self.line.is_empty()
                 && let Some(rewrite) = self.rewrite.as_mut()
-                && let Some((evidence, original)) = self.evidence.as_ref().zip(original)
+                && let Some(original) = original
             {
-                if rewrite.outstanding.len() > 1
-                    || evidence.fresh_call(self.tool).as_ref() != Some(original)
-                {
+                if rewrite.outstanding.len() > 1 || fresh.as_ref() != Some(original) {
                     self.rewrite = None;
                 } else if rewrite.corroborated
                     && rewrite.outstanding.contains(&original.id)
@@ -220,14 +240,14 @@ impl<'a> Request<'a> {
                     rewrite.bound = true;
                 }
             }
-        } else if self.rewrite.is_some() && !self.evidence.as_ref()?.bound_is_live() {
+        } else if self.rewrite.is_some() && !self.evidence.as_ref()?.bound_is_live(self.tool) {
             return None;
         }
         Some(self.active && self.line.is_empty())
     }
 
     fn observe(&mut self, row: &Value) -> Option<()> {
-        let original = self.evidence.as_ref().and_then(|e| e.original.as_ref());
+        let original = self.evidence.as_ref().and_then(|e| e.original(self.tool));
         for block in row["message"]["content"].as_array().into_iter().flatten() {
             if row["type"] == "assistant" && block["type"] == "tool_use" {
                 if self.rewrite.is_none() && block["name"] != self.tool {

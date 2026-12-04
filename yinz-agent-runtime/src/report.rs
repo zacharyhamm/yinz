@@ -267,7 +267,11 @@ pub fn reporting_watchdog(trace: Arc<Mutex<ReportTrace>>) -> Result<()> {
                 (deadline - REPORT_DEADLINE + SLOW_REPORT)
                     .saturating_duration_since(Instant::now()),
             );
-            let snapshot = trace.try_lock().ok().map(|t| t.clone());
+            let snapshot = trace
+                .try_lock()
+                .ok()
+                .filter(|t| !t.finished)
+                .map(|t| t.clone());
             if let Some(t) = snapshot {
                 t.record(t.stage, t.stage_started.elapsed(), "in_progress");
             }

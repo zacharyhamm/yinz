@@ -1343,6 +1343,9 @@ fn agy_observer_reports_only_after_api_idle() {
 #[path = "../unit/pane_routing.rs"]
 mod pane_routing;
 
+#[path = "../unit/claude_tool_report.rs"]
+mod claude_tool_report;
+
 #[path = "../unit/hooks_status.rs"]
 mod hooks_status;
 

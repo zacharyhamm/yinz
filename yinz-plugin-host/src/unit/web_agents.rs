@@ -821,6 +821,25 @@ fn web_agents_controls_keep_complete_guard_and_uncertain_submission_and_sanitize
     }
 }
 #[test]
+fn web_agents_tool_preview_writer_rejects_overflow_without_growing() {
+    use std::io::Write;
+
+    let mut writer = ToolPreviewWriter::default();
+    writer
+        .write_all(&vec![b' '; MAX_TOOL_PREVIEW_BYTES - 1])
+        .unwrap();
+    let capacity = writer.0.capacity();
+    let error = writer.write_all(b"ab").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    assert_eq!(writer.0.len(), MAX_TOOL_PREVIEW_BYTES - 1);
+    assert_eq!(writer.0.capacity(), capacity);
+
+    writer.write_all(b"a").unwrap();
+    assert_eq!(writer.0.len(), MAX_TOOL_PREVIEW_BYTES);
+    assert_eq!(writer.0.last(), Some(&b'a'));
+}
+
+#[test]
 fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_unavailable_lookups()
 {
     use nix::poll::{poll, PollFd, PollFlags};
