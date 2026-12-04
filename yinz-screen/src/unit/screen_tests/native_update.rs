@@ -95,8 +95,26 @@ fn native_update_provisional_frame_isolation() {
     assert!(text.contains("UNFINISHED"), "{text:?}");
     assert_defaults(cells.iter().find(|cell| cell.character() == 'U').unwrap());
 
+    let pane = tab.get_pane_with_id_mut(migrated).unwrap();
+    pane.terminal_mut()
+        .unwrap()
+        .handle_pty_bytes(b"\x1b[?2026h\x1bcRESET-TEXT".to_vec());
+    assert!(!pane.is_mid_frame());
+    pane.terminal_mut()
+        .unwrap()
+        .handle_pty_bytes(b"\x1b[?2026h\x1b[HREWRITING".to_vec());
+    assert!(pane.is_mid_frame());
+    let cells = inspect(tab, Size { cols: 20, rows: 8 });
+    let text: String = cells.iter().map(WireCell::character).collect();
+    assert!(text.contains("RESET-TEXT"), "{text:?}");
+    assert!(!text.contains("REWRITING"), "{text:?}");
+    assert!(!text.contains("UNFINISHED"), "{text:?}");
+
     // Finish repair rearms capture during a lock that started while disarmed.
     let pane = tab.get_pane_with_id_mut(migrated).unwrap();
+    pane.terminal_mut()
+        .unwrap()
+        .handle_pty_bytes(b"\x1b[?2026l".to_vec());
     pane.terminal_mut()
         .unwrap()
         .set_provisional_text_budget(None);

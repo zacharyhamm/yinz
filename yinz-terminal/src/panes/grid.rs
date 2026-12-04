@@ -3515,10 +3515,9 @@ impl Grid {
         let kitty_image_store = self.kitty_grid.kitty_image_store.clone();
         self.kitty_grid = KittyGrid::new(self.character_cell_size.clone(), kitty_image_store);
         self.kitty_parser.abort_pending();
-        // A reset ends any frame in progress: the application that began it is gone or has
-        // started over, and would otherwise leave the pane showing its last completed frame.
+        // A reset ends any frame in progress but keeps the capture budget set by
+        // migration for the next synchronized frame.
         self.unlock_renders();
-        self.provisional_budget = None;
         self.repaint_completed_text = false;
         self.completed_text.clear();
         self.clear_completed_sixel();

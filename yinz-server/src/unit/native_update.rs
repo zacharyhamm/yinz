@@ -414,7 +414,8 @@ fn verify_native_admission(scenario: Scenario) {
     let script = root.join("pane");
     let begin = root.join("pane-begin");
     let finish = root.join("pane-finish");
-    for signal in [&begin, &finish] {
+    let reset = root.join("pane-reset");
+    for signal in [&begin, &finish, &reset] {
         nix::unistd::mkfifo(signal, nix::sys::stat::Mode::S_IRWXU).unwrap();
     }
     yinz_test_support::write_warm_script(
@@ -425,6 +426,10 @@ printf '%s\n' "$1"
 if [ "$1" = MIGRATED-BASELINE ]; then
     read -r signal < "$0-begin"
     printf '\033[?2026h\033[HUNFINISHED'
+    read -r signal < "$0-finish"
+    printf '\033[?2026l'
+    read -r signal < "$0-reset"
+    printf '\033cRESET-TEXT\033[?2026h\033[HREWRITING'
     read -r signal < "$0-finish"
     printf '\033[?2026l'
 fi
@@ -956,7 +961,11 @@ done
         peer.receive(),
         ServerToClientMsg::NativeUpdateGrant(grant.clone())
     );
-    for (revision, cols, rows) in [(1, 30, 10), (2, 43, 12), (3, 43, 12)] {
+    for (revision, cols, rows, marker) in [
+        (1, 30, 10, MARKER),
+        (2, 43, 12, "UNFINISHED"),
+        (3, 43, 12, "RESET-TEXT"),
+    ] {
         if revision == 2 {
             trigger_pane(&finish);
             synchronized.wait_until("adopted synchronized output unlock", WAIT, |events| {
@@ -964,6 +973,14 @@ done
             });
         }
         if revision == 3 {
+            trigger_pane(&reset);
+            synchronized.wait_until(
+                "fresh synchronized output lock after reset",
+                WAIT,
+                |events| {
+                    matches!(events.as_slice(), [(true, _), (false, _), (true, _)]).then_some(())
+                },
+            );
             peer.control(
                 &grant,
                 NativeControlKind::Measure(NativeMeasurement {
@@ -1016,8 +1033,12 @@ done
             .iter()
             .filter_map(|cell| char::from_u32(cell.ch))
             .collect();
-        assert_eq!(text.contains(MARKER), revision == 1, "{text:?}");
-        assert_eq!(text.contains("UNFINISHED"), revision >= 2, "{text:?}");
+        assert!(text.contains(marker), "{text:?}");
+        for other in [MARKER, "UNFINISHED", "RESET-TEXT", "REWRITING"] {
+            if other != marker {
+                assert!(!text.contains(other), "{text:?}");
+            }
+        }
         assert!(!frame.cursor().visible);
         peer.control(
             &grant,
@@ -1028,6 +1049,14 @@ done
             },
         );
     }
+    trigger_pane(&finish);
+    synchronized.wait_until("post-reset synchronized output unlock", WAIT, |events| {
+        matches!(
+            events.as_slice(),
+            [(true, _), (false, _), (true, _), (false, _)]
+        )
+        .then_some(())
+    });
     active.write_to_pane("after");
     active.wait_for_render("ECHO:ACTIVE-CLIENT:after");
     assert_eq!(tty_extent(), extent);
