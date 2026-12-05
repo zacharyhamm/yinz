@@ -145,15 +145,22 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .banner-text { flex: 1; min-width: 12em; }
 .banner-warn { background: var(--waiting-bg); border-color: var(--waiting); }
 .banner-error { background: var(--danger-bg); border-color: var(--danger); }
-.toast {
+.toast-stack {
   position: fixed; left: 50%; bottom: calc(96px + var(--safe-bottom)); z-index: 30;
-  max-width: min(92vw, 520px); transform: translate(-50%, 16px);
+  width: max-content; max-width: min(92vw, 520px); transform: translateX(-50%);
+  display: grid; justify-items: center; gap: 4px;
+  pointer-events: none;
+}
+.toast {
+  transform: translateY(16px);
   padding: 10px 16px;
   background: var(--text); color: var(--bg);
   opacity: 0; pointer-events: none; transition: opacity 0.2s, transform 0.2s;
 }
-.toast-visible { opacity: 1; transform: translate(-50%, 0); }
-.desktop-workbench + .logout-progress { clip-path: inset(50%); }
+.toast-visible { opacity: 1; transform: none; }
+.toast:not(.toast-visible), .desktop-workbench + .toast-stack .logout-progress {
+  position: absolute; clip-path: inset(50%);
+}
 .connecting { padding: 48px 16px; display: grid; gap: 12px; text-align: center; }
 
 /* Agents list */
@@ -618,20 +625,29 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   min-height: var(--ctrl);
   padding: 0 2px;
 }
-.workbench-title, .workbench-session, .workbench-status {
+.workbench-title, .workbench-session {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .workbench-title { flex: 1 1 18ch; font-size: 15px; }
 .workbench-session { max-width: 21ch; display: block; }
-.workbench-status { flex: 0 1 min(17ch, 11vw); }
+.workbench-status { max-width: 24ch; }
+.workbench-status > .workbench-full-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .workbench-bar .need-count { color: var(--waiting); font-size: inherit; }
 .workbench-short-label { display: none; }
 /* Use shorter labels when the available width is small relative to rendered text. */
 @container (inline-size < 92ch) {
   .workbench-full-label { display: none; }
   .workbench-short-label { display: inline; }
+}
+/* Reserve room for a readable status before shortening the agent commands. */
+@container (inline-size < 110ch) {
+  :is(.workbench-status, .workbench-refresh, #workbench-siri) > .workbench-full-label { display: none; }
+  :is(.workbench-status, .workbench-refresh, #workbench-siri) > .workbench-short-label { display: inline; }
 }
 .workbench-push-error { color: var(--danger); border-color: var(--danger); font-weight: 700; }
 .workbench-confirm { display: flex; align-items: center; gap: inherit; }
@@ -653,3 +669,10 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   border: 1px solid var(--border);
   box-shadow: 0 6px 20px rgb(0 0 0 / 0.25);
 }
+.workbench-metadata {
+  top: calc(100% + 4px);
+  left: calc(8px + var(--safe-left));
+  right: auto;
+  overflow-wrap: anywhere;
+}
+[aria-disabled="true"].workbench-siri-action { opacity: 0.5; cursor: not-allowed; }

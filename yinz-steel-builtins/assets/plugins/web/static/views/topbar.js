@@ -1,16 +1,19 @@
-import { freshnessText } from '../api.js';
+import { ageText, describeError, freshnessText } from '../api.js';
 import { SiriContent } from './siri.js';
 import { cx, html, useLayoutEffect, useRef, useState } from './ui.js';
 
-function statusLabel(state, now, stale) {
-  if (!state || (!state.data && state.loading && !stale)) return 'Connecting…';
+function statusLabels(state, now) {
+  if (!state || (state.loading && !state.data && !state.error)) return ['Connecting…', 'Connecting'];
+  if (state.loading) return state.status === 'retrying' || state.status === 'offline'
+    ? ['Retrying…', 'Retry…'] : ['Refreshing…', 'Sync…'];
   if (state.status === 'retrying') {
     const seconds = state.retryAfterAt ? Math.max(0, Math.ceil((state.retryAfterAt - now) / 1000)) : null;
-    return seconds === null ? 'Retrying…' : `Retrying in ${seconds}s`;
+    return [seconds ? `Retrying in ${seconds}s` : 'Retrying…', 'Retry'];
   }
-  if (state.status === 'offline') return 'Offline';
-  if (state.status === 'error') return 'Agents error';
-  return freshnessText(state, now);
+  if (state.status === 'offline') return ['Offline', 'Offline'];
+  if (state.status === 'error') return ['Agents error', 'Error'];
+  if (state.paused) return [freshnessText(state, now), 'Paused'];
+  return [freshnessText(state, now), 'OK'];
 }
 
 export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, nextWaiting, start, switchGroup }) {
@@ -19,68 +22,87 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
     ? `Push was last confirmed ${enabled ? 'on' : 'off'}. ${message}` : message);
   const { logoutProgress } = env;
   const [disclosure, setDisclosure] = useState(null);
+  const [confirmRoute, setConfirmRoute] = useState(null);
   const open = disclosure?.route === route &&
-    (disclosure.name !== 'push' || pushDetails) &&
-    (disclosure.name !== 'logout' || !logoutProgress) ? disclosure.name : null;
+    (disclosure.name !== 'push' || pushDetails) ? disclosure.name : null;
+  const confirm = confirmRoute === route && !logoutProgress;
+  const metadata = useRef(null);
+  const metadataButton = useRef(null);
   const siri = useRef(null);
   const siriButton = useRef(null);
   const pushPanel = useRef(null);
   const pushErrorButton = useRef(null);
   const pushButton = useRef(null);
   const refreshButton = useRef(null);
+  const logoutButton = useRef(null);
   const logoutAll = useRef(null);
+  const confirmBox = useRef(null);
   const cancel = useRef(null);
   const progress = useRef(null);
   const returnFocus = useRef(null);
   const active = document.activeElement;
-  const atPushDetails = (support ? pushButton.current : pushErrorButton.current) === active || pushPanel.current?.contains(active);
+  const pushOpener = support ? pushButton : pushErrorButton;
+  const panels = { metadata, siri, push: pushPanel };
+  const openers = { metadata: metadataButton, siri: siriButton, push: pushOpener };
+  const atPushDetails = pushOpener.current === active || pushPanel.current?.contains(active);
   const abandoned = !!disclosure && !open;
-  const restoreAbandonedFocus = abandoned &&
-    (siri.current?.contains(active) || cancel.current?.parentElement?.contains(active) || atPushDetails);
+  const abandonConfirm = !!confirmRoute && !confirm;
+  const restoreLogoutFocus = (abandonConfirm && confirmBox.current?.contains(active)) ||
+    (logoutProgress && logoutButton.current === active);
+  const restoreAbandonedFocus = abandoned && panels[disclosure.name].current?.contains(active);
   const restorePushFocus = !pushDetails && atPushDetails;
 
   useLayoutEffect(() => {
     if (abandoned) setDisclosure(null);
-    if ((restoreAbandonedFocus || restorePushFocus) && document.activeElement === document.body) {
-      const name = restorePushFocus ? 'push' : disclosure.name;
-      const target = name === 'push'
-        ? pushErrorButton.current ?? (pushButton.current.disabled ? refreshButton.current : pushButton.current)
-        : name === 'siri' ? siriButton.current : progress.current ?? logoutAll.current;
-      target?.focus({ preventScroll: true });
-    }
-  }, [route, open, pushDetails, logoutProgress]);
+    if (abandonConfirm) setConfirmRoute(null);
+    if (document.activeElement !== document.body) return;
+    const target = restoreLogoutFocus ? progress.current ?? logoutAll.current
+      : restorePushFocus ? (pushButton.current.disabled ? refreshButton.current : pushButton.current)
+      : restoreAbandonedFocus ? openers[disclosure.name].current : null;
+    target?.focus({ preventScroll: true });
+  }, [route, open, pushDetails, confirm, logoutProgress]);
 
-  const pushOpener = support ? pushButton : pushErrorButton;
   function dismiss(restoreFocus) {
-    if (restoreFocus) returnFocus.current = open === 'siri' ? siriButton : open === 'push' ? pushOpener : logoutAll;
+    if (restoreFocus) returnFocus.current = openers[open];
     setDisclosure(null);
   }
   function toggle(name) {
+    if (name !== 'metadata') setConfirmRoute(null);
     if (open === name) dismiss(true);
     else setDisclosure({ route, name });
   }
+  function cancelConfirm(restoreFocus) {
+    if (restoreFocus) returnFocus.current = logoutAll;
+    setConfirmRoute(null);
+  }
   useLayoutEffect(() => {
-    if (!open) {
-      returnFocus.current?.current?.focus({ preventScroll: true });
-      returnFocus.current = null;
-      return undefined;
-    }
-    const popover = open === 'siri' ? siri.current : pushPanel.current;
-    const opener = open === 'siri' ? siriButton.current : pushOpener.current;
+    returnFocus.current?.current?.focus({ preventScroll: true });
+    returnFocus.current = null;
+  }, [open, confirm]);
+  useLayoutEffect(() => {
     if (open === 'siri') siri.current.querySelector('a').focus({ preventScroll: true });
-    if (open === 'logout') cancel.current.focus({ preventScroll: true });
+  }, [open]);
+  useLayoutEffect(() => {
+    if (confirm) cancel.current.focus({ preventScroll: true });
+  }, [confirm]);
+  useLayoutEffect(() => {
+    if (!open && !confirm) return undefined;
+    const popover = panels[open]?.current;
+    const opener = openers[open]?.current;
     const onKey = (event) => {
       if (event.key !== 'Escape' || event.defaultPrevented || document.body.classList.contains('scroll-locked')) return;
       const active = document.activeElement;
-      const inside = active === document.body || (popover ?? cancel.current.parentElement).contains(active);
       event.preventDefault();
-      dismiss(inside);
+      if (open) dismiss(active === document.body || popover.contains(active) || opener === active);
+      else cancelConfirm(active === document.body || confirmBox.current.contains(active));
     };
     const onPointer = (event) => {
       if (popover && !popover.contains(event.target) && !opener.contains(event.target)) dismiss(false);
     };
     const onFocus = (event) => {
-      if (event.target.closest('.sheet')) dismiss(false);
+      if (!event.target.closest('.sheet')) return;
+      dismiss(false);
+      cancelConfirm(false);
     };
     document.addEventListener('keydown', onKey);
     document.addEventListener('pointerdown', onPointer);
@@ -90,18 +112,33 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
       document.removeEventListener('pointerdown', onPointer);
       document.removeEventListener('focusin', onFocus);
     };
-  }, [open]);
+  }, [open, confirm]);
 
   const session = state?.data?.session;
+  const [status, shortStatus] = statusLabels(state, now);
+  const age = state?.updatedAt == null ? 'Never updated' : `Last updated ${ageText(state.updatedAt, now)}`;
+  const reason = state?.error && describeError(state.error).replace(/ Try again in \d+ s\.$/, '');
   const pushLabel = support ? 'Push unavailable' : busy ? 'Push…'
     : needsCheck ? 'Retry Push' : enabled ? 'Push: On' : 'Push: Off';
   const pushFeedback = pushDetails || (busy ? 'Checking notifications…' : '');
   return html`<header id="workbench-bar" class="workbench-bar" aria-label="Yinz commands">
     <h1 class="workbench-title" title=${env.config.title}>${env.config.title}</h1>
     ${session ? html`<span class="badge workbench-session" title=${session} aria-label=${`Serving session: ${session}`}>${session}</span>` : null}
-    <span class=${cx('workbench-status', stale && 'freshness-stale')} id="workbench-connection"
-      title=${freshnessText(state, now)} aria-describedby=${stale && state.error ? 'list-offline' : undefined}>${statusLabel(state, now, stale)}</span>
-    <button type="button" class="button" id="list-refresh" ref=${refreshButton} onClick=${() => refresh()}>Refresh</button>
+    <button type="button" class=${cx('button workbench-status', stale && 'freshness-stale')} id="workbench-connection" ref=${metadataButton}
+      aria-expanded=${String(open === 'metadata')}
+      aria-controls=${open === 'metadata' ? 'workbench-metadata' : undefined} onClick=${() => toggle('metadata')}>
+      <span class="workbench-full-label">${status}</span><span class="workbench-short-label">${shortStatus}</span><span class="visually-hidden"> · Agents status details</span>
+    </button>
+    ${open === 'metadata' ? html`<section id="workbench-metadata" class="workbench-popover workbench-metadata"
+      aria-label="Agents status details" tabindex="0" ref=${metadata}>
+      <p><strong>${env.config.title}</strong></p>
+      ${session ? html`<p>Serving session: ${session}</p>` : null}
+      <p>${status} · ${age}</p>
+      ${reason ? html`<p>${reason}</p>` : null}
+    </section>` : null}
+    <button type="button" class="button workbench-refresh" id="list-refresh" ref=${refreshButton} aria-label="Refresh" title="Refresh" onClick=${() => refresh()}>
+      <span class="workbench-full-label">Refresh</span><span class="workbench-short-label" aria-hidden="true">↻</span>
+    </button>
     ${nextWaiting ? html`<button type="button" class="button need-count" id="list-next-waiting"
       aria-label=${`${waiting} need you. Next waiting agent`} onClick=${nextWaiting}>
       <span class="workbench-full-label">${waiting} need you · Next</span><span class="workbench-short-label">${waiting} · Next</span></button>`
@@ -126,19 +163,21 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
     <span id="workbench-push-status" role="status" class="visually-hidden">${pushFeedback}</span>
     <div class="workbench-disclosure">
       <button type="button" class="button" id="workbench-siri" ref=${siriButton} aria-expanded=${String(open === 'siri')}
-        aria-controls="workbench-siri-panel" onClick=${() => toggle('siri')}>Siri ▾</button>
+        aria-controls="workbench-siri-panel" onClick=${() => toggle('siri')}>
+        <span class="workbench-full-label">Siri ▾</span><span class="workbench-short-label">Siri</span>
+      </button>
       ${open === 'siri' ? html`<section id="workbench-siri-panel" class="workbench-popover" aria-label="Add to Siri" ref=${siri}>
-        <${SiriContent} operation=${env.siri} />
+        <${SiriContent} operation=${env.siri} keepFocus=${true} />
       </section>` : null}
     </div>
     ${logoutProgress
       ? html`<span id="workbench-logout-progress" ref=${progress} tabindex="-1">${logoutProgress}</span>`
-      : html`<button type="button" class="button" id="logout" onClick=${() => env.logout(false)}>Log out</button>
-        ${open === 'logout' ? html`<div class="workbench-confirm" role="group" aria-label="Revoke all?">
+      : html`<button type="button" class="button" id="logout" ref=${logoutButton} onClick=${() => env.logout(false)}>Log out</button>
+        ${confirm ? html`<div class="workbench-confirm" role="group" aria-label="Revoke all?" ref=${confirmBox}>
           <span>Revoke all?</span>
           <button type="button" class="button button-danger" id="logout-all-confirm" onClick=${() => env.logout(true)}>Yes</button>
-          <button type="button" class="button" ref=${cancel} onClick=${() => dismiss(true)}>Cancel</button>
+          <button type="button" class="button" ref=${cancel} onClick=${() => cancelConfirm(true)}>Cancel</button>
         </div>` : html`<button type="button" class="button" id="logout-all" ref=${logoutAll}
-          onClick=${() => toggle('logout')}>Log out all</button>`}`}
+          onClick=${() => { dismiss(false); setConfirmRoute(route); }}>Log out all</button>`}`}
   </header>`;
 }

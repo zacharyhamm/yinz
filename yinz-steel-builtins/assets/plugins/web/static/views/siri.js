@@ -28,13 +28,15 @@ export function useSiriOperation(api) {
   };
 }
 
-export function SiriContent({ operation }) {
+export function SiriContent({ operation, keepFocus = false }) {
   const [link, setLink] = useState('');
   const [message, setMessage] = useState('');
   const mounted = useRef(true);
   useLayoutEffect(() => () => { mounted.current = false; }, []);
 
   async function configure(revoke) {
+    // The workbench keeps pending actions in the tab order via aria-disabled.
+    if (operation.busy) return;
     const result = operation.configure(revoke);
     setLink('');
     setMessage('');
@@ -53,10 +55,12 @@ export function SiriContent({ operation }) {
 
   return html`<p>Add Talk to Yinz in Shortcuts, then return here to pair this phone.</p>
     <a class="button button-primary" href="/static/talk-to-yinz.shortcut">Install Talk to Yinz</a>
-    <button type="button" class="button" disabled=${operation.busy} onClick=${() => configure(false)}>${link ? 'Renew pairing link' : 'Create pairing link'}</button>
+    <button type="button" class="button workbench-siri-action" disabled=${!keepFocus && operation.busy}
+      aria-disabled=${keepFocus && operation.busy ? 'true' : undefined} onClick=${() => configure(false)}>${link ? 'Renew pairing link' : 'Create pairing link'}</button>
     ${link ? html`<p><a class="button" href=${link}>Pair this phone</a> This link expires in five minutes.</p>` : null}
     <p>Say “Siri, Talk to Yinz,” then “Find the waiting agents.”</p>
-    <button type="button" class="link-button" disabled=${operation.busy} onClick=${() => configure(true)}>Revoke Siri access</button>
+    <button type="button" class="link-button workbench-siri-action" disabled=${!keepFocus && operation.busy}
+      aria-disabled=${keepFocus && operation.busy ? 'true' : undefined} onClick=${() => configure(true)}>Revoke Siri access</button>
     <p role="status">${operation.busy ? 'Updating Siri access…' : message}</p>`;
 }
 

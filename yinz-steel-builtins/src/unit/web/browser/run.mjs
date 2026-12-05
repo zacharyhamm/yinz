@@ -5286,13 +5286,13 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
     return {
       y: box.y, width: box.width, height: box.height,
       documentWidth: document.documentElement.scrollWidth,
-      refreshWidth: bar.querySelector('#list-refresh').getBoundingClientRect().width,
+      cancelWidth: bar.querySelector('.workbench-confirm button:last-child')?.getBoundingClientRect().width,
       list: pane('.list-page'), detail: pane('.detail-page'), heightOfWindow: innerHeight,
       fine: matchMedia('(pointer: fine)').matches, coarse: matchMedia('(pointer: coarse)').matches,
       buttons: [...bar.querySelectorAll('button')].map((button) => {
         const r = button.getBoundingClientRect();
         return {
-          label: button.innerText.trim(), width: r.width, height: r.height,
+          id: button.id, label: button.innerText.trim(), width: r.width, height: r.height,
           fits: r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom &&
             Math.abs((r.top + r.bottom) / 2 - (box.top + box.bottom) / 2) < 1 && button.scrollWidth <= button.clientWidth,
         };
@@ -5306,17 +5306,19 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
     Math.abs(geometry.detail.right - width) < 0.1, `workbench row and body geometry at ${width}px: ${JSON.stringify(geometry)}`);
   check(geometry.fine !== coarse && geometry.coarse === coarse, 'Firefox did not emulate the requested pointer type');
   const expected = enlarged === 26
-    ? ['Refresh', `${waiting} · Next`, '+ Start', 'Groups', 'Siri ▾', 'Log out']
-    : ['Refresh', `${waiting} need you · Next`, '+ Start agent', 'Switch group', 'Siri ▾', 'Log out'];
+    ? ['↻', `${waiting} · Next`, '+ Start', 'Groups', 'Siri', 'Log out']
+    : [enlarged ? '↻' : 'Refresh', `${waiting} need you · Next`, '+ Start agent', 'Switch group', enlarged ? 'Siri' : 'Siri ▾', 'Log out'];
   expected.push(...(confirm ? ['Yes', 'Cancel'] : ['Log out all']));
   if (pushError) expected.push('!');
   const labels = geometry.buttons.map((item) => item.label);
   check(expected.every((label) => labels.includes(label)) &&
-    geometry.buttons.length === expected.length + 1 && labels.some((label) => label.includes('Push')),
+    geometry.buttons.length === expected.length + 2 && labels.some((label) => label.includes('Push')) &&
+    geometry.buttons.some((button) => button.id === 'workbench-connection'),
   `workbench buttons differ from expected: ${labels.join(', ')}`);
   check(geometry.buttons.every((button) => button.fits && button.width >= target && button.height === target),
     `a command clipped, wrapped or missed its target size: ${JSON.stringify(geometry.buttons)}`);
-  if (enlarged) check(geometry.refreshWidth >= (enlarged === 26 ? 95 : 70), 'Firefox did not render the enlarged command text');
+  if (enlarged && confirm) check(geometry.cancelWidth >= (enlarged === 26 ? 80 : 60),
+    `Firefox did not render the enlarged command text (Cancel: ${geometry.cancelWidth}px)`);
 }
 
 async function workbenchCommands(open, coarse) {
@@ -5413,7 +5415,16 @@ async function workbenchCommands(open, coarse) {
   await context.clock.runFor(5000);
   await textUntil(page, '#workbench-connection', 'Retrying in 15s', 'command countdown updates');
   check(fx.count('/api/agents') === before + 1, 'status or resize issued a second Agents read');
+  fx.fail.set('/api/agents', { mode: 'hold', times: 1 });
   await context.clock.runFor(15000);
+  await until('automatic retry is in flight', () => fx.held.length === 1);
+  await textUntil(page, '#workbench-connection', 'Retrying…', 'active retry replaces the countdown');
+  await domClick(page, '#workbench-connection');
+  await textUntil(page, '#workbench-metadata', 'extended server explanation', 'error retained during the retry');
+  await textUntil(page, '#workbench-metadata', 'Last updated', 'last update retained during the retry');
+  await domClick(page, '#workbench-connection');
+  await domClick(page, '#list-refresh');
+  await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
   await textUntil(page, '#workbench-connection', 'updated', 'shared Agents poll recovers');
   check(fx.count('/api/agents') === before + 2, 'retry issued more than one shared read');
   await page.keyboard.press('Escape');
@@ -5427,10 +5438,17 @@ async function workbenchCommands(open, coarse) {
   const recovery = fx.count('/api/agents');
   await domClick(page, '#list-refresh');
   await until('manual recovery read in flight', () => fx.held.length === 1);
+  await textUntil(page, '#workbench-connection', 'Refreshing…', 'manual recovery progress');
   await domClick(page, '#list-refresh');
   await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
   await textUntil(page, '#workbench-connection', 'updated', 'manual refresh recovers the command row');
   check(fx.count('/api/agents') === recovery + 1, 'Refresh duplicated the active Agents read');
+  fx.fail.set('/api/agents', { mode: 'hold', times: 1 });
+  await domClick(page, '#list-refresh');
+  await until('manual read with fresh cached data is in flight', () => fx.held.length === 1);
+  await textUntil(page, '#workbench-connection', 'Refreshing…', 'manual refresh acknowledges a read with cached data');
+  await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
+  await textUntil(page, '#workbench-connection', 'updated', 'manual refresh with cached data completes');
   fx.rows = filler;
   await refreshFixture(page, fx, '/api/agents');
   check(!await next.count() && await textOf(page, '#workbench-bar .need-count') === '5 need you', 'unopenable waiting agents lost their passive count');
@@ -5471,6 +5489,9 @@ async function workbenchSharedSheets(open) {
 async function workbenchPush(open, enlarged = false) {
   const { context, page, fx } = await open({
     viewport: { width: 1100, height: 720 }, hasTouch: true, clock: true, systemFixtures: true,
+  });
+  if (enlarged === 26) await useSlowPolling(page, {
+    list_ms: 600000, screen_ms: 600000, tail_ms: 600000, usage_ms: 600000,
   });
   if (enlarged) {
     fx.session = 'Serving session with a long identifier '.repeat(4);
@@ -5555,6 +5576,40 @@ async function workbenchPush(open, enlarged = false) {
     await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, pushError: true, enlarged });
     check(await page.getByRole('button', { name: 'Cancel' }).evaluate((button) => document.activeElement === button),
       'Push failure moved focus away from Cancel');
+    if (enlarged === 26) {
+      await pauseClock(context, page);
+      await idle(page);
+      fx.fail.set('/api/agents', { mode: 'reply', times: 1, status: 503, headers: { 'retry-after': '20' },
+        body: { error: { code: 'busy', message: 'Agents unavailable in the enlarged workbench fixture.' } } });
+      await page.locator('#workbench-bar').getByRole('button', { name: 'Refresh', exact: true }).tap();
+      const status = page.getByRole('button', { name: 'Retry · Agents status details' });
+      await status.waitFor({ state: 'visible' });
+      await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, pushError: true, enlarged });
+      await status.tap();
+      const metadata = page.locator('#workbench-metadata');
+      await metadata.waitFor({ state: 'visible' });
+      const full = await metadata.innerText();
+      check(full.includes('Workbench for a very long configured application title'.padEnd(64, '!')) &&
+        full.includes(fx.session.trim()) && full.includes('Retrying in 20s') && full.includes('Last updated') &&
+        full.includes('Agents unavailable in the enlarged workbench fixture.'), 'touch disclosure did not expose full metadata');
+      await status.focus();
+      await page.keyboard.press('Tab');
+      check(await activeId(page) === 'workbench-metadata', 'the status details were outside the keyboard tab order');
+      await page.keyboard.press('Escape');
+      await metadata.waitFor({ state: 'detached' });
+      check(await activeId(page) === 'workbench-connection' && await exists(page, '.workbench-confirm'),
+        'dismissing metadata lost focus or the pending confirmation');
+      await page.keyboard.press('Enter');
+      await metadata.waitFor({ state: 'visible' });
+      fx.fail.set('/api/agents', { mode: 'hold', times: 1 });
+      await context.clock.runFor(20000);
+      await until('automatic retry at the enlarged font size', () => fx.held.length === 1);
+      await page.getByRole('button', { name: 'Retry… · Agents status details' }).waitFor({ state: 'visible' });
+      await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, pushError: true, enlarged });
+      await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
+      await textUntil(page, '#workbench-metadata', 'Last updated', 'status details remain open after recovery');
+      await context.clock.resume();
+    }
     await page.getByRole('button', { name: 'Cancel' }).tap();
     await workbenchGeometry(page, 1100, true, { waiting: 52, pushError: true, enlarged });
   } else {
@@ -5769,6 +5824,33 @@ async function workbenchSiri(open) {
   await textUntil(page, '#workbench-siri-panel [role=status]', /response|reply/i, 'malformed pairing response shown in place');
   check(!await pairing.count(), 'malformed Siri code produced a link');
 
+  fx.fail.set('/api/siri/code', { mode: 'hold', times: 1 });
+  const codesBefore = fx.count('/api/siri/code', 'POST');
+  await create.focus();
+  await page.keyboard.press('Enter');
+  await until('pairing request is waiting for a reply', () => fx.held.length === 1);
+  check(await create.isDisabled() && await create.evaluate((el) => el === document.activeElement),
+    'the pending pairing action lost keyboard focus');
+  await page.keyboard.press('Enter');
+  await fx.held.shift().fulfill({ status: 503, json: { error: { code: 'busy', message: 'Pairing unavailable.' } } });
+  await textUntil(page, '#workbench-siri-panel [role=status]', 'Pairing unavailable.', 'pairing error shown in place');
+  check(fx.count('/api/siri/code', 'POST') === codesBefore + 1 &&
+    await create.evaluate((el) => el === document.activeElement), 'pairing failure prevented a focused retry or duplicated a request');
+  await page.keyboard.press('Enter');
+  await pairing.waitFor();
+
+  fx.fail.set('/api/siri/revoke', { mode: 'hold', times: 1 });
+  await revoke.focus();
+  await page.keyboard.press('Enter');
+  await until('revoke is waiting for a reply', () => fx.held.length === 1);
+  check(await revoke.isDisabled() && await revoke.evaluate((el) => el === document.activeElement),
+    'the pending revoke action lost keyboard focus');
+  await page.keyboard.press('Tab');
+  check(await activeId(page) === 'logout', 'a pending Siri request trapped Tab');
+  await fx.held.shift().fulfill({ status: 503, json: { error: { code: 'busy', message: 'Revoke unavailable.' } } });
+  await textUntil(page, '#workbench-siri-panel [role=status]', 'Revoke unavailable.', 'revoke error shown in place');
+  check(await activeId(page) === 'logout', 'the revoke error stole focus after Tab left Siri');
+
   fx.fail.set('/api/siri/revoke', { mode: 'hold', times: 1 });
   await revoke.click();
   await until('revoke mutation is in flight', () => fx.held.length === 1);
@@ -5803,7 +5885,7 @@ async function workbenchSiri(open) {
 }
 
 async function workbenchLogout(open, transportError = false) {
-  const { page, fx } = await open({ viewport: { width: 1100, height: 720 } });
+  const { context, page, fx } = await open({ viewport: { width: 1100, height: 720 }, clock: !transportError });
   const other = transportError ? null : await open();
   if (other) await openList(other.page);
   await openApp(page, groupRoute('peer', 0), { remember: true });
@@ -5814,6 +5896,8 @@ async function workbenchLogout(open, transportError = false) {
   const responses = [];
   let releaseResponse;
   const hold = new Promise((resolve) => { releaseResponse = resolve; });
+  let releaseDirect;
+  const holdDirect = new Promise((resolve) => { releaseDirect = resolve; });
   await page.route('**/api/logout-all', async (route) => {
     attempts += 1;
     if (transportError) {
@@ -5847,6 +5931,9 @@ async function workbenchLogout(open, transportError = false) {
       await page.click('#logout-all');
       await switchGroup(page, 'browser-check', 0);
       check(!await confirmation.count(), 'navigation kept a stale logout confirmation');
+      fx.fail.set('/api/agent/keys', { mode: 'hold', times: 1 });
+      await page.locator(cardSelector(AGENT_ID)).getByRole('button', { name: 'Key 1', exact: true }).click();
+      await until('quick-key response held before sign-out', () => fx.held.length === 1);
     }
     await page.click('#logout-all');
     check(attempts === 0, 'opening, cancelling or abandoning logout confirmation issued a POST');
@@ -5855,11 +5942,16 @@ async function workbenchLogout(open, transportError = false) {
       await until('native logout revoked the bearer before the response was delivered', () => responses.length === 1);
       check(responses[0] === 204, 'native logout-all did not confirm revocation');
       const progress = page.locator('#workbench-logout-progress');
-      const liveStatus = page.locator('#toast[role="status"]');
+      const liveStatus = page.locator('#logout-progress[role="status"]');
       await progress.waitFor({ state: 'visible' });
       check((await progress.innerText()).includes('Signing out on all devices') &&
         (await liveStatus.textContent()).includes('Signing out on all devices'),
       'pending logout lacks visible or announced progress');
+      await fx.held.shift().fulfill({ status: 503, json: { error: { code: 'busy', message: 'Key reply unavailable.' } } });
+      await textUntil(page, '#toast', 'Check the screen before trying again.', 'quick-key outcome remains visible during sign-out');
+      await context.clock.fastForward(7000);
+      check(await page.locator('#toast').evaluate((node) => node.classList.contains('toast-visible') &&
+        getComputedStyle(node).clipPath === 'none') && await progress.isVisible(), 'sign-out hid agent action feedback');
       await until('sign-out progress receives focus', () => activeId(page).then((id) => id === 'workbench-logout-progress'));
       await page.keyboard.press('Escape');
       await page.keyboard.press('Enter');
@@ -5893,16 +5985,42 @@ async function workbenchLogout(open, transportError = false) {
     const cleared = await tokenStores(page);
     check(!cleared.local && !cleared.session, 'desktop logout retained credentials');
     if (other) {
-      await other.page.reload();
+      // Ask the still-open session to check its bearer without racing a reload
+      // against its own automatic redirect.
+      await until('the other sign-in checks its bearer or reaches login', async () =>
+        pathOf(other.page) === '/login' || domClick(other.page, '#list-refresh'));
       await waitLogin(other.page);
+      await textUntil(other.page, '#login-status', 'revoked', 'the other sign-in received its revocation notice');
       await signIn(page);
       await until('sign-in restores the group after desktop logout', () => hashOf(page) === groupRoute('browser-check', 0));
-      await page.click('#logout');
+      await waitForAppFont(page);
+      let directAttempts = 0;
+      const directResponses = [];
+      await page.route('**/api/logout', async (route) => {
+        directAttempts += 1;
+        const response = await route.fetch();
+        directResponses.push(response.status());
+        await holdDirect;
+        await route.fulfill({ response });
+      });
+      await page.focus('#logout');
+      await page.keyboard.press('Enter');
+      await until('native direct logout replied', () => directResponses.length === 1);
+      check(directResponses[0] === 204, 'native direct logout did not revoke the current device');
+      await textUntil(page, '#workbench-logout-progress', 'Signing out…', 'visible direct sign-out progress');
+      await textUntil(page, '#logout-progress[role="status"]', 'Signing out…', 'announced direct sign-out progress');
+      await until('direct sign-out progress receives focus', () => activeId(page).then((id) => id === 'workbench-logout-progress'));
+      await page.keyboard.press('Enter');
+      check(!await confirmation.count() && !await exists(page, '#logout-all, #logout') &&
+        directAttempts === 1 && attempts === 1, 'direct logout exposed or submitted a competing command');
+      releaseDirect();
       await waitLogin(page);
       await textUntil(page, '#login-status', 'Signed out.', 'desktop direct logout');
+      await page.waitForLoadState('load');
     }
   } finally {
     releaseResponse();
+    releaseDirect();
   }
 }
 

@@ -269,8 +269,7 @@ function App({ initialNotice }) {
   const [route, setRoute] = useState(currentRoute);
   const [toast, setToast] = useState(null);
   const [notice, setNoticeText] = useState(initialNotice);
-  const [logoutAllPending, setLogoutAllPending] = useState(false);
-  const logoutProgress = logoutAllPending ? 'Signing out on all devices…' : '';
+  const [logoutProgress, setLogoutProgress] = useState('');
   const handleHash = useRef(null);
   const navigationVersion = useRef(0);
   useLayoutEffect(() => {
@@ -308,10 +307,10 @@ function App({ initialNotice }) {
     };
   }, []);
   useEffect(() => {
-    if (!toast) return undefined;
+    if (!toast || logoutProgress) return undefined;
     const t = window.setTimeout(() => setToast(null), 6000);
     return () => window.clearTimeout(t);
-  }, [toast]);
+  }, [toast, logoutProgress]);
   const env = {
     push,
     siri,
@@ -353,15 +352,17 @@ function App({ initialNotice }) {
     async logout(all) {
       if (loggingOut || leaving) return;
       loggingOut = true;
-      if (all) setLogoutAllPending(true);
+      setLogoutProgress(all ? 'Signing out on all devices…' : 'Signing out…');
       const r = await api.logout({ all });
       toLogin(logoutNotice({ ...r, all }));
     },
   };
   return html`<div class="app">
     <${AgentPages} route=${route} env=${env} />
-    <div class=${cx('toast', (toast || logoutProgress) && 'toast-visible', logoutProgress && 'logout-progress')}
-      id="toast" role="status" aria-live="polite">${logoutProgress || toast?.text || ''}</div>
+    <div class="toast-stack">
+      <div class=${cx('toast', toast && 'toast-visible')} id="toast" role="status">${toast?.text || ''}</div>
+      <div class=${cx('toast logout-progress', logoutProgress && 'toast-visible')} id="logout-progress" role="status">${logoutProgress}</div>
+    </div>
   </div>`;
 }
 

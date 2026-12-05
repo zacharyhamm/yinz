@@ -349,10 +349,11 @@ plugin configuration or secrets.
   Use **Back** in the phone detail header to return to Agents.
 - At 1100 CSS pixels and wider, the command bar stays in view as you scroll
   either pane. It shows the configured title, serving Yinz session and Agents
-  freshness. Use **Refresh**, **Next** for the waiting-agent sequence, or
-  **Switch group** when another group is available. **Log out** signs out this
-  device. To revoke every sign-in, choose **Log out all**, then **Yes** next
-  to **Revoke all?**.
+  freshness. Select the Agents status to read the full title, serving session
+  and connection details when the bar is compact. Use **Refresh**, **Next** for
+  the waiting-agent sequence, or **Switch group** when another group is available.
+  **Log out** signs out this device. To revoke every sign-in, choose **Log out all**,
+  then **Yes** next to **Revoke all?**.
 - Choose **+ Start agent** in the command bar or **+** in the Agents header,
   even when the list is empty. Choose a provider,
   a registered project, and a checkout by branch and path. A detached checkout
