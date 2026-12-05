@@ -675,4 +675,4 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   right: auto;
   overflow-wrap: anywhere;
 }
-[aria-disabled="true"].workbench-siri-action { opacity: 0.5; cursor: not-allowed; }
+[aria-disabled="true"].workbench-siri-action, #workbench-push[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }

@@ -5679,12 +5679,22 @@ async function workbenchPush(open, enlarged = false) {
   await notifications.getByRole('button', { name: 'Enable notifications' }).waitFor();
   await page.setViewportSize({ width: 1100, height: 720 });
   await textUntil(page, '#workbench-push', 'Push: Off', 'menu reopen picked up external unsubscribe');
-  fx.fail.set('/api/push', { mode: 'reply', times: 1, status: 500, matches: (request) => request.method === 'POST',
-    body: { error: { code: 'failed' } } });
-  await push.click();
+  const writesBeforeFailure = fx.count('/api/push', 'POST');
+  fx.fail.set('/api/push', { mode: 'hold', times: 1, matches: (request) => request.method === 'POST' });
+  await push.focus();
+  await page.keyboard.press('Enter');
+  await until('Push save is waiting for a reply', () => fx.held.length === 1);
+  check(await push.isDisabled() && await activeId(page) === 'workbench-push', 'pending Push save lost keyboard focus');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  check(await activeId(page) === 'workbench-siri', 'pending Push save trapped Tab');
+  await page.keyboard.press('Shift+Tab');
+  check(await activeId(page) === 'workbench-push', 'pending Push was removed from the tab order');
+  await fx.held.shift().fulfill({ status: 503, json: { error: { code: 'failed' } } });
   await textUntil(page, '#workbench-push-status', 'Could not save', 'Push mutation failure');
-  check(await push.textContent() === 'Push: Off', 'failed mutation changed the confirmed state');
-  await push.click();
+  check(await push.textContent() === 'Push: Off' && await activeId(page) === 'workbench-push' &&
+    fx.count('/api/push', 'POST') === writesBeforeFailure + 1, 'failed Push save changed state, lost focus or duplicated a write');
+  await page.keyboard.press('Enter');
   await textUntil(page, '#workbench-push', 'Push: On', 'Push mutation retry succeeds');
 
   async function recoverSubscriptionRead(subscribed, { manualRetry = false } = {}) {
@@ -5743,6 +5753,50 @@ async function workbenchPush(open, enlarged = false) {
   await textUntil(page, '#workbench-push', 'Push: On', 'first tap after read recovery enables Push');
   check(await page.evaluate((gestures) => !!pushStub.current && pushStub.gestures.length === gestures + 1 &&
     pushStub.gestures.at(-1), gestures), 'Push did not resubscribe from the tap');
+  if (!enlarged) {
+    await page.setViewportSize({ width: 1099, height: 720 });
+    await page.locator('#list-header').waitFor();
+    await setDocumentHidden(page, true);
+    const beforeEntry = await page.evaluate(() => {
+      pushStub.current = null;
+      return { reads: pushStub.reads, gestures: pushStub.gestures.length };
+    });
+    const posts = fx.count('/api/push', 'POST');
+    await setDocumentHidden(page, false);
+    check(await page.evaluate(() => pushStub.reads) === beforeEntry.reads, 'visibility in split started a desktop read');
+    await page.evaluate(() => { pushStub.holdNextRead = true; pushStub.finishRead = null; });
+    await page.setViewportSize({ width: 1100, height: 720 });
+    await until('desktop entry checks the current subscription', () => page.evaluate(() => !!pushStub.finishRead));
+    check(await push.isDisabled(), 'desktop showed a stale actionable Push state during reconciliation');
+    await page.evaluate(() => pushStub.finishRead());
+    await textUntil(page, '#workbench-push', 'Push: Off', 'desktop entry notices the unsubscribe in split');
+    check(fx.count('/api/push', 'POST') === posts && await page.evaluate(() => pushStub.gestures.length) === beforeEntry.gestures,
+      'desktop entry wrote a subscription or asked for permission');
+    await push.tap();
+    await textUntil(page, '#workbench-push', 'Push: On', 'first tap after desktop entry enables Push');
+    check(fx.count('/api/push', 'POST') === posts + 1 && await page.evaluate(() => !!pushStub.current && pushStub.gestures.at(-1)),
+      'desktop toggle did not resubscribe on its first activation');
+
+    // Reenter while a disable is pending. If the write fails after the browser
+    // subscription has gone away, the queued read still needs to correct On.
+    fx.fail.set('/api/push', { mode: 'hold', times: 1, matches: (request) => request.method === 'POST' });
+    await push.click();
+    await until('Push disable is waiting for a reply', () => fx.held.length === 1);
+    await page.setViewportSize({ width: 1099, height: 720 });
+    await page.locator('#list-header').waitFor();
+    const readsBeforeWriteSettles = await page.evaluate(() => { pushStub.current = null; return pushStub.reads; });
+    await page.setViewportSize({ width: 1100, height: 720 });
+    await push.waitFor();
+    check(await push.isDisabled() && await page.evaluate(() => pushStub.reads) === readsBeforeWriteSettles,
+      'desktop entry overlapped the pending Push write');
+    await fx.held.shift().fulfill({ status: 503, json: { error: { code: 'failed' } } });
+    await textUntil(page, '#workbench-push', 'Push: Off', 'desktop entry checks after the write settles');
+    await textUntil(page, '#workbench-push-status', 'Could not disable', 'the queued read preserves the mutation error');
+    check(await page.evaluate(() => pushStub.reads) === readsBeforeWriteSettles + 1 && fx.count('/api/push', 'POST') === posts + 2,
+      'the queued entry check did more than read the subscription once');
+    await push.click();
+    await textUntil(page, '#workbench-push', 'Push: On', 'Push can be enabled after a failed disable and desktop entry');
+  }
   await push.click();
   await textUntil(page, '#workbench-push', 'Push: Off', 'desktop Push can be disabled');
 }
@@ -5922,6 +5976,20 @@ async function workbenchLogout(open, transportError = false) {
       }
       await page.click('#logout-all');
       await confirmation.getByRole('button', { name: 'Cancel' }).click();
+      await page.click('#logout-all');
+      await page.focus('#workbench-connection');
+      await page.keyboard.press('Enter');
+      const metadata = page.locator('#workbench-metadata');
+      await metadata.waitFor();
+      await tabUntil(page, 'logout-all-confirm');
+      await page.keyboard.press('Escape');
+      await until('Escape on Yes cancels and restores Log out all', async () =>
+        !await confirmation.count() && await activeId(page) === 'logout-all');
+      check(await metadata.isVisible(), 'Escape from confirmation dismissed the Agents status details');
+      await page.keyboard.press('Enter');
+      await confirmation.waitFor();
+      check(attempts === 0, 'Enter after cancelling with Escape submitted logout');
+      await page.keyboard.press('Escape');
       await page.click('#logout-all');
       await page.setViewportSize({ width: 1099, height: 720 });
       await page.locator('#list-header').waitFor();

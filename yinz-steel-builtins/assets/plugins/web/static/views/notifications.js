@@ -8,6 +8,8 @@ export function useNotifications(api, visibility, desktopLayout) {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState(null);
   const pending = useRef(false);
+  const resumePending = useRef(false);
+  const desktopVisible = () => desktopLayout.matches && !visibility.isHidden();
 
   async function run(action) {
     if (pending.current || support) return;
@@ -35,7 +37,10 @@ export function useNotifications(api, visibility, desktopLayout) {
       else setFailure({ action, error });
     } finally {
       pending.current = false;
-      setBusy(false);
+      const resume = resumePending.current;
+      resumePending.current = false;
+      if (resume && desktopVisible()) run('resume');
+      else setBusy(false);
     }
   }
   const checkAction = failure?.action === 'resume' ? 'resume'
@@ -44,9 +49,21 @@ export function useNotifications(api, visibility, desktopLayout) {
   useLayoutEffect(() => {
     if (!support) {
       check();
-      return visibility.subscribe(() => {
-        if (desktopLayout.matches && !visibility.isHidden()) run('resume');
-      });
+      const resume = () => {
+        if (desktopVisible()) run('resume');
+      };
+      const enterDesktop = () => {
+        if (!desktopVisible()) return;
+        // A check or mutation may have started in another tier. Re-read once it settles.
+        if (pending.current) resumePending.current = true;
+        else run('resume');
+      };
+      const unsubscribe = visibility.subscribe(resume);
+      desktopLayout.addEventListener('change', enterDesktop);
+      return () => {
+        desktopLayout.removeEventListener('change', enterDesktop);
+        unsubscribe();
+      };
     }
     // Keep the app worker registered even when this browser cannot use Push.
     if (navigator.serviceWorker && window.isSecureContext) client.register().catch(() => {});

@@ -57,7 +57,7 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
     if (abandonConfirm) setConfirmRoute(null);
     if (document.activeElement !== document.body) return;
     const target = restoreLogoutFocus ? progress.current ?? logoutAll.current
-      : restorePushFocus ? (pushButton.current.disabled ? refreshButton.current : pushButton.current)
+      : restorePushFocus ? (busy ? refreshButton.current : pushButton.current)
       : restoreAbandonedFocus ? openers[disclosure.name].current : null;
     target?.focus({ preventScroll: true });
   }, [route, open, pushDetails, confirm, logoutProgress]);
@@ -93,8 +93,9 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
       if (event.key !== 'Escape' || event.defaultPrevented || document.body.classList.contains('scroll-locked')) return;
       const active = document.activeElement;
       event.preventDefault();
-      if (open) dismiss(active === document.body || popover.contains(active) || opener === active);
-      else cancelConfirm(active === document.body || confirmBox.current.contains(active));
+      if (confirm && confirmBox.current.contains(active)) cancelConfirm(true);
+      else if (open) dismiss(active === document.body || popover.contains(active) || opener === active);
+      else cancelConfirm(active === document.body);
     };
     const onPointer = (event) => {
       if (popover && !popover.contains(event.target) && !opener.contains(event.target)) dismiss(false);
@@ -148,7 +149,7 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
     ${switchGroup ? html`<button type="button" class="button" id="switch-group"
       aria-haspopup="dialog" onClick=${switchGroup}><span class="workbench-full-label">Switch group</span><span class="workbench-short-label">Groups</span></button>` : null}
     <div class="workbench-disclosure">
-      <button type="button" class="button" id="workbench-push" ref=${pushButton} disabled=${busy}
+      <button type="button" class="button" id="workbench-push" ref=${pushButton} aria-disabled=${busy ? 'true' : undefined}
         aria-label=${busy ? 'Checking Push…' : undefined} aria-expanded=${support ? String(open === 'push') : undefined}
         aria-controls=${support && open === 'push' ? 'workbench-push-details' : undefined}
         aria-describedby="workbench-push-status" title=${pushFeedback}
