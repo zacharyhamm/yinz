@@ -723,7 +723,8 @@ async function waitForAppFont(page, range = 'U+0-FF') {
   const status = await until(`Terminess subset ${range}`, () => page.evaluate((range) => {
     const face = [...document.fonts].find((f) => f.family.includes('Terminess Nerd Font Mono')
       && f.unicodeRange.toUpperCase() === range);
-    if (!face) return 'missing';
+    // The URL and title can change before the new document's stylesheet arrives.
+    if (!face) return document.readyState === 'complete' ? 'missing' : false;
     return ['loaded', 'error'].includes(face.status) && face.status;
   }, range));
   check(status === 'loaded', `Terminess subset ${range} is ${status}`);
@@ -1690,10 +1691,12 @@ async function terminalInteraction(open, width, scheme) {
   await until('Shift+Enter has the same physical identity after a legacy frame', () =>
     JSON.stringify(fx.bodies(inputPath)[beforeShiftEnter]?.data) === JSON.stringify(ordered[1]));
 
-  fx.fail.set(inputPath, { mode: 'hold', times: 1 });
+  // The fixture records Shift+Enter before checking its bearer. Only the byte
+  // request, which follows the key reply, should consume this hold.
+  fx.fail.set(inputPath, { mode: 'hold', times: 1, matches: (entry) => keyboardBytes(entry.body) });
   await pasteText(atLimit);
-  await until('paste request before navigation', () => fx.held.length === 1);
-  check(inputText(fx.bodies(inputPath).at(-1)) === framed, 'navigation can discard a paste suffix');
+  const heldPaste = await until('paste request before navigation', () => fx.held[0]);
+  check(inputText(heldPaste.request().postDataJSON()) === framed, 'navigation can discard a paste suffix');
   await page.click('#tab-details');
   await fx.held.shift().abort();
 }
