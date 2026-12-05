@@ -447,6 +447,18 @@ owned by that controller. The active layout places the stack in one slot.
 Revisions, repairs and restarts follow the control pane's current tab. Existing
 workers stay in their tabs. Stack spawning preserves keyboard focus.
 
+The launch also tags each worker pane with a `yinz.lifecycle.worker`
+[pane metadata](PLUGIN_SDK.md#pane-metadata) entry naming its controller,
+issue, role, task ID and `@yinz/agent` behavior. It is written by the same
+`agent spawn` request (`--metadata`), so the worker is never placed untagged.
+The entry follows the pane across moves and restore and shows in
+`yinz action list-panes --json`. `prepareTask` derives the entry and saves it as
+the task's `config.paneMetadata`, so a resumed or recovered launch sends the
+same bytes. A restart or repair is a new task with its own entry. The tag is
+not an agent setting: `drive` ignores it when comparing resumed settings, and
+`agent` inputs cannot supply it. Launches require a server that advertises
+`pane-metadata`. A worker saved before tagging keeps its untagged configuration.
+
 Direct lifecycle callers must supply control identity. `drive` accepts it
 alongside `agent`. Outside a pane environment, saved or explicit identity is
 used. Missing panes, lookup failure or session mismatch block new launches;
@@ -739,7 +751,14 @@ optional model, effort, permission and timeout settings described above. Omitted
 or empty optional model, effort and permission strings preserve provider
 defaults. Standalone behavior callers may optionally pass
 `control: {session, paneId}` to use the same tab resolution; lifecycle workers
-require it. A behavior represents one original task; use a new behavior name for a new task.
+require it. Optional `paneMetadata` maps keys to JSON values within the
+[pane limits](PLUGIN_SDK.md#pane-metadata); keys cannot be empty, contain `=` or
+NUL, or start with `-`, and keys and strings must be well-formed Unicode (no
+unpaired surrogates). Invalid maps fail validation before any launch intent
+is saved. Each entry is sent as `agent spawn --metadata KEY=JSON`, sorted by
+key. With entries, a server whose `launch-support` lacks `pane-metadata` is
+refused before the launch intent is saved.
+A behavior represents one original task; use a new behavior name for a new task.
 `continue` is for a retained conversation, including a submission-only supplement.
 Its ID and prompt are durable before delivery; identical calls retrieve that
 continuation rather than sending again. Original configuration, prompt and digest
@@ -1216,6 +1235,7 @@ rewrite). When a handoff, status or blocker names one of these states:
 | Origin without `workerWorktree` | Resume and repeated `start` do not invent an origin. Workers use the recorded implementation worktree when present, otherwise the control checkout; `prepare_worktree` asks for `implement` with an explicit `worktree` and `branch`, and legacy preparation may create or adopt a worktree. |
 | Legacy explicit agent flow (no saved `workerAgent`) | `drive` needs explicit `{agent: {session, kind, model?, effort?, ...}}` provider settings. |
 | Older driver without control identity | Supply `control: {session, paneId}` (with or without `agent`) before new launches; it is added without replacing provider settings. No automatic-tab fallback. |
+| Task saved before worker tagging (no `config.paneMetadata`) | Its launch, recovery and resume proceed untagged with the original configuration; the next new task is tagged. |
 | Unlaunched legacy task | Needs an explicit `restart-agent` with control identity and the user's request. |
 | Legacy pending task without a typed submission | `continue-agent` with the user's request asks the original worker for a typed submission supplement without changing its prompt or configuration. Legacy implementation-only reports need one because their commit binding was stored only in chat. A legacy `applying` task with a saved state-changing `next` projection reconciles directly. An unavailable original conversation blocks supplementation and never launches another investigation. |
 | Legacy structured rejection | A resource-free structured `launch_rejected` without a version-two receipt stays readable and discard-eligible; legacy ID-less launches remain uncertain. |

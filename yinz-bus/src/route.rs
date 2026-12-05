@@ -52,6 +52,8 @@ pub struct NotificationEnd {
     /// Direct agent control waits for both placement and process startup.
     pub wait_for_agent_start: bool,
     pub launch: Option<std::sync::Arc<crate::agent_launch::LaunchGate>>,
+    /// Entries a managed launch writes to its pane when Screen places it.
+    pub pane_metadata: yinz_types::data::PaneMetadataMap,
     placement_pending: bool,
     /// Reported as the error when the handle drops before an owner confirms: see
     /// `require_confirmation`.
@@ -96,6 +98,7 @@ impl Clone for NotificationEnd {
             channel: None,
             wait_for_agent_start: self.wait_for_agent_start,
             launch: self.launch.clone(),
+            pane_metadata: self.pane_metadata.clone(),
             placement_pending: self.placement_pending,
             unconfirmed_failure: self.unconfirmed_failure.clone(),
             switch_source_retained: self.switch_source_retained,
@@ -119,6 +122,7 @@ impl NotificationEnd {
             channel: Some(sender),
             wait_for_agent_start: false,
             launch: None,
+            pane_metadata: Default::default(),
             placement_pending: false,
             unconfirmed_failure: None,
             switch_source_retained: false,
@@ -239,6 +243,7 @@ impl NotificationEnd {
             channel: Some(sender),
             wait_for_agent_start: false,
             launch: None,
+            pane_metadata: Default::default(),
             placement_pending: false,
             unconfirmed_failure: None,
             switch_source_retained: false,

@@ -68,6 +68,9 @@ omit them for provider defaults. Settings persist; ordinary resume is `drive`
 with no input. Pending workers and saved revision assignments keep their original
 configuration. New workers resolve the control pane's current tab and join its
 controller-owned stack. The active layout places the stack in one slot.
+Each worker pane carries a `yinz.lifecycle.worker` metadata entry, written at
+launch, naming its controller, issue, role and task; read it with
+`yinz action list-panes --json`.
 Existing workers keep their tabs and submissions. Sessions must
 match. Outside the pane environment use saved identity or
 `control: {session, paneId}` alongside `agent` (role options for

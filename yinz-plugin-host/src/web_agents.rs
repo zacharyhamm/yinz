@@ -1086,6 +1086,7 @@ fn launch(
         cwd: path.clone(),
         remote_host: None,
         new_project: None,
+        metadata: Default::default(),
     };
     let project = palette::AgentProject::Registered(project);
     let resolve =
@@ -1240,6 +1241,7 @@ fn launch_from_agent(
             cwd: None,
             remote_host: None,
             new_project: None,
+            metadata: Default::default(),
         },
         client,
         senders,

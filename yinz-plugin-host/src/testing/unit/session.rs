@@ -337,6 +337,7 @@ fn test_agent_requests_reject_remote_spawn_and_launch_before_forwarding() {
         project: None,
         remote_host: Some("outside-owned-session".into()),
         new_project: None,
+        metadata: Default::default(),
     };
     for remote in [
         AgentRequest::Spawn {

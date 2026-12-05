@@ -12,6 +12,7 @@ fn launch_transaction_legacy_request_digests_are_stable() {
         project: None,
         remote_host: None,
         new_project: None,
+        metadata: Default::default(),
     };
     assert_eq!(
         request.digest().unwrap(),
@@ -21,6 +22,81 @@ fn launch_transaction_legacy_request_digests_are_stable() {
         request.web_digest().unwrap(),
         "139b0a5255aa002a849f4449e7529891602ab72e88401234cb6cd96fb59a4277"
     );
+}
+
+#[test]
+fn launch_transaction_pane_metadata_is_bound_and_validated_before_intent() {
+    let mut request = LaunchRequest {
+        placement: AgentPlacement::NewTab(None),
+        spec: Default::default(),
+        cwd: Some("/work".into()),
+        project: None,
+        remote_host: None,
+        new_project: None,
+        metadata: Default::default(),
+    };
+    let untagged = request.digest().unwrap();
+    request.metadata.insert(
+        "yinz.lifecycle.worker".into(),
+        serde_json::json!({"role": "implement"}),
+    );
+    assert_ne!(request.digest().unwrap(), untagged);
+    assert!(request.validate_metadata().is_ok());
+    // Object key order is not part of an entry's meaning; its values are.
+    let digest_of = |value: &str| {
+        let mut tagged = request.clone();
+        tagged.metadata.insert(
+            "order".into(),
+            serde_json::from_str(value).expect("metadata JSON"),
+        );
+        (tagged.digest().unwrap(), tagged.web_digest().unwrap())
+    };
+    assert_eq!(
+        digest_of(r#"{"a":1,"b":{"c":[{"d":2,"e":3}]}}"#),
+        digest_of(r#"{"b":{"c":[{"e":3,"d":2}]},"a":1}"#)
+    );
+    assert_ne!(digest_of(r#"{"a":1,"b":2}"#), digest_of(r#"{"a":2,"b":1}"#));
+
+    let directory = tempfile::tempdir().unwrap();
+    let data = DataAccess::sqlite(directory.path());
+    let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
+        ..Default::default()
+    };
+    let id = format!("{}.metadata", server_instance());
+    for (key, value, message) in [
+        ("", serde_json::json!(1), "keys must not be empty"),
+        (
+            "big",
+            serde_json::json!("x".repeat(yinz_types::data::MAX_PANE_METADATA_BYTES)),
+            "exceeds 64 KiB",
+        ),
+    ] {
+        let mut invalid = request.clone();
+        invalid.metadata = [(key.to_owned(), value)].into();
+        let response = launch(
+            id.clone(),
+            invalid,
+            crate::ClientId::new(1),
+            &senders,
+            &data,
+        );
+        assert!(
+            response
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains(message),
+            "{response:?}"
+        );
+        let receipt = response.launch.unwrap();
+        assert_eq!(receipt.outcome, LaunchOutcome::Rejected);
+        assert_eq!(receipt.reason, Some(LaunchReason::InvalidRequest));
+    }
+    let journal = Journal::new(&data, &senders, &id).unwrap();
+    journal.ensure().unwrap();
+    assert!(journal.read().unwrap().is_none());
+    assert!(senders.launches.operations.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -74,6 +150,7 @@ fn launch_transaction_restart_and_conflict_never_replay_preparation() {
         project: None,
         remote_host: None,
         new_project: None,
+        metadata: Default::default(),
     };
     let journal = Journal::new(&data, &senders, "old.intent").unwrap();
     journal.ensure().unwrap();
@@ -114,6 +191,37 @@ fn launch_transaction_restart_and_conflict_never_replay_preparation() {
         conflicting_web.launch.unwrap().outcome,
         LaunchOutcome::Conflict
     );
+    let mut tagged = request.clone();
+    tagged.metadata.insert(
+        "yinz.lifecycle.worker".into(),
+        serde_json::json!({"taskId": "t"}),
+    );
+    let tagged_conflict = launch(
+        "old.intent".into(),
+        tagged,
+        crate::ClientId::new(1),
+        &senders,
+        &data,
+    )
+    .launch
+    .unwrap();
+    assert_eq!(tagged_conflict.outcome, LaunchOutcome::Conflict);
+    // A malformed retry of a recorded ID is answered from that ID's history, not as a fresh
+    // rejection that would claim no process started.
+    let mut malformed = request.clone();
+    malformed
+        .metadata
+        .insert(String::new(), serde_json::json!(1));
+    let malformed_conflict = launch(
+        "old.intent".into(),
+        malformed,
+        crate::ClientId::new(1),
+        &senders,
+        &data,
+    )
+    .launch
+    .unwrap();
+    assert_eq!(malformed_conflict.outcome, LaunchOutcome::Conflict);
     let mut different = request;
     different.cwd = Some("/different".into());
     let conflict = launch(
@@ -605,6 +713,7 @@ pub(crate) fn repository() -> (tempfile::TempDir, DataAccess, LaunchRequest) {
         project: None,
         remote_host: None,
         new_project: None,
+        metadata: Default::default(),
     };
     (root, data, request)
 }

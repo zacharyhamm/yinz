@@ -722,6 +722,7 @@ fn launch_transaction_capability_fails_closed_and_lost_reply_preserves_exact_ide
             project: None,
             remote_host: None,
             new_project: None,
+            metadata: Default::default(),
         };
         // Pinned SHA-256 returned by v2 launch-status for this default request.
         let expected_digest = "6bee052ce2d0b8fd7c7e51a2fb017f389c4c70fbefc3ca8753bcaebf2d65405d";

@@ -101,7 +101,7 @@ assert args[:2] == ["--session", "smoke"], args
 assert args[-1] == "--json", args
 operation = args[3]
 if operation == "launch-support":
-    print(json.dumps({"outcome":"ok", "output":"agent-launch-transaction-v2", "server_instance":"smoke-server"}))
+    print(json.dumps({"outcome":"ok", "output":"agent-launch-transaction-v2", "server_instance":"smoke-server", "launch_features":["pane-metadata"]}))
     sys.exit(0)
 stdin = sys.stdin.read() if operation == "prompt" else None
 with pathlib.Path(os.environ["YINZ_SMOKE_AGENT_LOG"]).open("a") as log:
@@ -121,6 +121,11 @@ if operation == "spawn":
     assert "--allow-outside-worktree" in args
     assert args[args.index("--stack-for")+1] == "terminal_0"
     assert "--tab" not in args
+    key, marker = args[args.index("--metadata")+1].split("=", 1)
+    marker = json.loads(marker)
+    assert key == "yinz.lifecycle.worker", key
+    assert marker["controller"] == {"session":"smoke","paneId":"terminal_0"}, marker
+    assert marker["issue"]["itemId"] == 1 and marker["taskId"] and marker["behavior"].startswith("issue-agent-"), marker
     state = {"cwd":args[args.index("--cwd")+1]}
     state_file.write_text(json.dumps(state))
     response["spawned"] = {"pane_id":"terminal_17","tab_id":3,"branch":None,"cwd":state["cwd"]}

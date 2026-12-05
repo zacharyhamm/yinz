@@ -322,6 +322,10 @@ impl super::AgentController {
                 response.output = Some(yinz_types::agent::launch::CAPABILITY.to_owned());
                 response.server_instance =
                     Some(yinz_bus::agent_launch::server_instance().to_owned());
+                response.launch_features = yinz_types::agent::launch::LAUNCH_FEATURES
+                    .iter()
+                    .map(|feature| (*feature).to_owned())
+                    .collect();
                 self.agent_reply(host, &client, response);
                 return None;
             },

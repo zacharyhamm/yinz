@@ -159,6 +159,19 @@ yinz agent spawn --launch-id SERVER_INSTANCE.my-task --kind codex --cwd /work/is
 yinz agent launch-status SERVER_INSTANCE.my-task --json
 ```
 
+`--metadata KEY=JSON` writes an entry to the new pane's
+[metadata](PLUGIN_SDK.md#pane-metadata) when Screen places it. The pane is
+never visible untagged. The key ends at the first `=`. Repeat the flag for more
+keys; a repeated key, an empty key, invalid JSON or a map over the pane limits
+is rejected before sending. Entries are part of the request digest, so the same
+launch ID with different metadata is a `conflict`; object key order does not
+count. The server also answers `rejected` for a map over the pane limits from
+other callers, and refuses before placement a map that would overflow the
+session budget. Servers that accept metadata list `pane-metadata` in
+`launch-support`'s `launch_features`. The CLI refuses to send metadata to a
+server that does not, because an older server would drop the entries. Read the
+entries back from `yinz action list-panes --json`.
+
 Receipts live in the session's host-scoped persistent plugin-data journal and
 include request digest, server incarnation, phase, reason, process state,
 placement identity, resource ownership, and independent `cleanup_pending`.

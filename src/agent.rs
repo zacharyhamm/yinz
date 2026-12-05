@@ -324,8 +324,10 @@ fn request(mut command: Agent, stdin: &mut impl Read) -> Result<(AgentRequest, b
             allow_outside_worktree,
             bubblewrap,
             allow_yinz,
+            metadata,
             json,
         } => {
+            let metadata = parse_pane_metadata(&metadata).context("parse spawn metadata")?;
             let mut input = if let Some(file) = file {
                 let mut source = String::new();
                 if file == Path::new("-") {
@@ -469,6 +471,7 @@ fn request(mut command: Agent, stdin: &mut impl Read) -> Result<(AgentRequest, b
                             cwd: None,
                             project: None,
                             remote_host: None,
+                            metadata,
                         },
                     },
                     json,
@@ -498,6 +501,7 @@ fn request(mut command: Agent, stdin: &mut impl Read) -> Result<(AgentRequest, b
                         project,
                         remote_host,
                         new_project: None,
+                        metadata,
                     },
                 },
                 json,
@@ -675,6 +679,28 @@ fn check_remote_spawn_directory(
     }
 }
 
+/// Parse repeated `--metadata KEY=JSON` values. The key ends at the first `=`; qualified keys
+/// such as `yinz.lifecycle.worker` contain dots but no `=`.
+fn parse_pane_metadata(entries: &[String]) -> Result<yinz_types::data::PaneMetadataMap> {
+    let mut metadata = yinz_types::data::PaneMetadataMap::new();
+    for entry in entries {
+        let (key, value) = entry
+            .split_once('=')
+            .with_context(|| format!("--metadata {entry:?} must be KEY=JSON"))?;
+        anyhow::ensure!(!key.is_empty(), "--metadata key must not be empty");
+        let value: serde_json::Value = serde_json::from_str(value)
+            .with_context(|| format!("--metadata {key} value must be JSON"))?;
+        anyhow::ensure!(
+            metadata.insert(key.to_owned(), value).is_none(),
+            "--metadata {key} given more than once"
+        );
+    }
+    yinz_types::data::pane_metadata_bytes(&metadata)
+        .map_err(|e| anyhow!(e))
+        .context("--metadata exceeds the pane metadata limits")?;
+    Ok(metadata)
+}
+
 fn timeout_millis(timeout: Duration) -> Result<u64> {
     let millis = timeout
         .as_millis()
@@ -758,7 +784,11 @@ fn exchange_on_socket(
         .get_receiver::<ServerToClientMsg>()
         .context("cannot set up agent reply")?;
     let mut request = request;
-    if let AgentRequest::Launch { launch_id, .. } = &mut request {
+    if let AgentRequest::Launch {
+        launch_id,
+        request: launch,
+    } = &mut request
+    {
         sender
             .send_client_msg(ClientToServerMsg::AgentControl(AgentRequest::LaunchSupport))
             .context("server must support agent-launch-transaction-v2; launch was not sent")?;
@@ -768,6 +798,15 @@ fn exchange_on_socket(
             support.outcome == AgentOutcome::Ok
                 && support.output.as_deref() == Some(yinz_types::agent::launch::CAPABILITY),
             "server does not support agent-launch-transaction-v2; launch was not sent"
+        );
+        // An older server would accept the request and silently drop the metadata.
+        anyhow::ensure!(
+            launch.metadata.is_empty()
+                || support
+                    .launch_features
+                    .iter()
+                    .any(|feature| feature == yinz_types::agent::launch::PANE_METADATA_FEATURE),
+            "server does not support pane-metadata launches; launch was not sent"
         );
         if launch_id.is_empty() {
             let server = support

@@ -512,6 +512,10 @@ impl Screen {
             .and_then(|c| c.agent_tab.as_ref())
             .and_then(|target| target.stack_controller);
         let managed_gate = completion_tx.as_ref().and_then(|c| c.launch.clone());
+        let launch_metadata = completion_tx
+            .as_mut()
+            .map(|c| std::mem::take(&mut c.pane_metadata))
+            .unwrap_or_default();
         let empty_launch_tab = completion_tx
             .as_ref()
             .and_then(|c| c.agent_tab.as_ref())
@@ -521,6 +525,18 @@ impl Screen {
             .map(|tab| tab.id);
         let mut placed_in: Option<TabId> = None;
         let insertion = (|| -> Result<()> {
+            // The new pane starts empty, so the launch's entries are its whole contribution to
+            // the session budget. Refuse before placing rather than retain an untagged worker.
+            if !launch_metadata.is_empty()
+                && let Err(error) = yinz_types::data::pane_metadata_bytes(&launch_metadata)
+                    .map_err(|e| anyhow!(e))
+                    .and_then(|bytes| self.check_metadata_capacity(bytes))
+            {
+                if let Some(gate) = &managed_gate {
+                    gate.revoke(yinz_types::agent::launch::LaunchReason::InvalidRequest);
+                }
+                return Err(error.context("agent placement rejected"));
+            }
             match client_or_tab_index {
                 ClientTabIndexOrPaneId::ClientId(client_id)
                 | ClientTabIndexOrPaneId::ClientIdNoFocus(client_id) => {
@@ -735,6 +751,9 @@ impl Screen {
         }
         if let Some(metadata) = self.warp.staged_metadata.remove(&pid) {
             self.with_pane(pid, |pane| *pane.metadata_mut() = metadata);
+        }
+        if !launch_metadata.is_empty() {
+            self.with_pane(pid, |pane| pane.metadata_mut().extend(launch_metadata));
         }
         if let Some(tab) = empty_launch_tab.and_then(|id| self.core.tabs.get_mut(&id))
             && tab.get_all_pane_ids() == vec![pid]

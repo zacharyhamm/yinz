@@ -572,6 +572,9 @@ pub struct AgentResponse {
     pub launch: Option<super::launch::LaunchReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_instance: Option<String>,
+    /// Optional launch extensions, reported by `LaunchSupport`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_features: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_submission: Option<RetainedSubmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

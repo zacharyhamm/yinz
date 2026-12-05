@@ -144,6 +144,7 @@ Use `--reuse` only when the existing branch or worktree is the intended target.
 Otherwise collisions produce a fresh branch and worktree. Spawn then reports `requested_branch` beside the actual `branch`.
 A reused worktree reports `reused: true`, and `occupied_by` lists live agents already working there; two agents in one checkout can overwrite each other.
 Yinz adds a nested worktree folder such as `.worktrees/` to the repository's local `.git/info/exclude`. Project defaults supply worktree directories.
+`--metadata KEY=JSON` (repeatable) tags the new pane as it is placed; `action list-panes --json` shows the entries.
 Read `agent spawn --help` for model, effort, permissions and resume options.
 For SSH, provide an absolute `--cwd` and `--remote-host`. Verify the remote worktree and explicitly use `--allow-outside-worktree`.
 SSH launches cannot use local project, branch, or worktree options. General pane creation owns arbitrary programs.

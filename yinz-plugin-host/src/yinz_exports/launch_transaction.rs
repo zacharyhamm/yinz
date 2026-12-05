@@ -431,6 +431,15 @@ pub(super) fn launch_with_preflight<'a>(
             }
             return status(&id, senders, data);
         }
+        // A recorded ID answers from its own history above, so a malformed retry is a conflict
+        // rather than a fresh rejection that contradicts a launch already under way. A new
+        // intent is never recorded for metadata a pane could not retain.
+        if let Err(error) = request.validate_metadata() {
+            let mut receipt = initial;
+            receipt.outcome = LaunchOutcome::Rejected;
+            receipt.reason = Some(LaunchReason::InvalidRequest);
+            return answer(receipt, Some(error));
+        }
         // IDs are caller-chosen but incarnation-qualified. Losing the journal or restarting
         // cannot turn an old ID's absence into permission to execute it again.
         if !id.starts_with(&format!("{}.", server_instance())) {
@@ -492,6 +501,7 @@ pub(super) fn launch_with_preflight<'a>(
             origin,
             title,
             placeholder,
+            request.metadata,
             |spec| {
                 publish(LaunchPhase::Prepares, None)?;
                 if let Some(prepare) = prepare {

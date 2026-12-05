@@ -28,6 +28,11 @@ fn support(session: &Session) -> String {
     let output = session.success(&["--session", NAME, "agent", "launch-support", "--json"]);
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["output"], "agent-launch-transaction-v2");
+    assert_eq!(
+        value["launch_features"],
+        json!(["pane-metadata"]),
+        "{value}"
+    );
     value["server_instance"].as_str().unwrap().to_owned()
 }
 fn spawn(session: &Session, launch_id: &str, file: &std::path::Path, extra: &[&str]) -> Value {
@@ -82,6 +87,76 @@ fn launch_transaction_real_capacity_rejection_has_zero_execs_and_no_checkout() {
     let repeated = spawn(&session, &id, &file, &["--branch", "must-not-be-created"]);
     assert_eq!(repeated["launch"]["outcome"], "rejected");
     assert!(!marker.exists());
+}
+
+#[test]
+fn launch_transaction_real_metadata_tags_the_worker_pane_and_binds_the_identity() {
+    let session = session(None);
+    let (file, _) = provider(&session);
+    let id = format!("{}.tagged", support(&session));
+    let marker =
+        r#"yinz.lifecycle.worker={"controller":{"paneId":"terminal_0"},"role":"implement"}"#;
+    let first = spawn(&session, &id, &file, &["--metadata", marker]);
+    assert_eq!(first["launch"]["outcome"], "started", "{first}");
+    let pane = first["spawned"]["pane_id"].as_str().unwrap().to_owned();
+    let output = session.success(&["--session", NAME, "action", "list-panes", "--json"]);
+    let panes: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let metadata = |id: &str| {
+        panes
+            .iter()
+            .find(|entry| entry["is_plugin"] == false && format!("terminal_{}", entry["id"]) == id)
+            .unwrap_or_else(|| panic!("{id} missing from {panes:?}"))["metadata"]
+            .clone()
+    };
+    assert_eq!(
+        metadata(&pane),
+        json!({"yinz.lifecycle.worker": {"controller": {"paneId": "terminal_0"}, "role": "implement"}})
+    );
+    assert_eq!(metadata("terminal_0"), json!({}));
+    let conflict = spawn(
+        &session,
+        &id,
+        &file,
+        &[
+            "--metadata",
+            r#"yinz.lifecycle.worker={"role":"review_code"}"#,
+        ],
+    );
+    assert_eq!(conflict["launch"]["outcome"], "conflict", "{conflict}");
+    for (value, message) in [
+        ("missing-separator", "must be KEY=JSON"),
+        ("=1", "key must not be empty"),
+        ("key=not json", "value must be JSON"),
+    ] {
+        let output = session.run(&[
+            "--session",
+            NAME,
+            "agent",
+            "spawn",
+            "--file",
+            file.to_str().unwrap(),
+            "--allow-outside-worktree",
+            "--metadata",
+            value,
+        ]);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{value}: {stderr}");
+    }
+    let output = session.run(&[
+        "--session",
+        NAME,
+        "agent",
+        "spawn",
+        "--file",
+        file.to_str().unwrap(),
+        "--allow-outside-worktree",
+        "--metadata",
+        "key=1",
+        "--metadata",
+        "key=2",
+    ]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("given more than once"));
 }
 
 #[test]

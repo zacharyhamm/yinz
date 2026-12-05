@@ -1042,6 +1042,11 @@ pub enum Agent {
         /// connections unless it has network access, so this also allows the internet.
         #[clap(long)]
         allow_yinz: bool,
+        /// Write KEY=JSON to the new pane's metadata when it is placed. Repeatable; keys
+        /// must be distinct. Requires a server that advertises the pane-metadata launch feature.
+        #[clap(long = "metadata", value_name = "KEY=JSON")]
+        #[serde(default)]
+        metadata: Vec<String>,
         /// Print the launch outcome, actual pane, directory and branch as JSON.
         #[clap(long)]
         json: bool,

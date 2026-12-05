@@ -63,6 +63,49 @@ fn provider_usage_requires_agent_control_permission() {
 }
 
 #[test]
+fn tagged_agent_launch_also_requires_pane_metadata_permission() {
+    let env = crate::test_env::test_env();
+    let launch = |metadata: yinz_types::data::PaneMetadataMap| PluginCommand::AgentControl {
+        id: "launch".into(),
+        request: serde_json::to_string(&yinz_types::agent::control::AgentRequest::Launch {
+            launch_id: String::new(),
+            request: yinz_types::agent::launch::LaunchRequest {
+                placement: yinz_types::agent::control::AgentPlacement::Automatic,
+                spec: Default::default(),
+                cwd: None,
+                project: None,
+                remote_host: None,
+                new_project: None,
+                metadata,
+            },
+        })
+        .unwrap(),
+    };
+    let untagged = launch(Default::default());
+    let tagged = launch([("plugin.tag".to_owned(), serde_json::json!(1))].into());
+    *env.permissions.lock().unwrap() = Some(HashSet::from([PermissionType::RunCommands]));
+    assert_eq!(
+        check_command_permission(&env, &untagged),
+        (PermissionStatus::Granted, None)
+    );
+    assert_eq!(
+        check_command_permission(&env, &tagged),
+        (
+            PermissionStatus::Denied,
+            Some(PermissionType::ChangeApplicationState)
+        )
+    );
+    *env.permissions.lock().unwrap() = Some(HashSet::from([
+        PermissionType::RunCommands,
+        PermissionType::ChangeApplicationState,
+    ]));
+    assert_eq!(
+        check_command_permission(&env, &tagged),
+        (PermissionStatus::Granted, None)
+    );
+}
+
+#[test]
 fn plugin_info_self_inspection_needs_no_permission() {
     let env = crate::test_env::test_env();
     for id in [None, Some(env.plugin_id)] {

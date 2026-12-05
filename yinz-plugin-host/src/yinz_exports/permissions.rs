@@ -170,6 +170,25 @@ pub(crate) fn check_command_permission(
     {
         return (PermissionStatus::Denied, Some(permission));
     }
+    // A launch that tags its pane writes pane metadata, which `SetPaneMetadata` gates behind
+    // `ChangeApplicationState`, on top of the `RunCommands` every agent request needs below.
+    if let PluginCommand::AgentControl { request, .. } = command
+        && serde_json::from_str::<yinz_types::agent::control::AgentRequest>(request).is_ok_and(
+            |request| {
+                matches!(
+                    request,
+                    yinz_types::agent::control::AgentRequest::Launch { request, .. }
+                        if !request.metadata.is_empty()
+                )
+            },
+        )
+        && !has_permission(plugin_env, PermissionType::ChangeApplicationState)
+    {
+        return (
+            PermissionStatus::Denied,
+            Some(PermissionType::ChangeApplicationState),
+        );
+    }
     let children: &[yinz_types::multipane::MultipaneChild] = match command {
         PluginCommand::CreateMultipane(request) => &request.children,
         PluginCommand::ReplaceMultipaneChild(request) => std::slice::from_ref(&request.child),

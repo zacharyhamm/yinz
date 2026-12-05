@@ -8,6 +8,57 @@ export const ControlIdentitySchema = z.object({
   session: Text,
   paneId: Pane,
 }).strict();
+// Yinz's pane limits (`pane_metadata_bytes`): values nest at most 32 levels below the map
+// and the map's compact JSON fits in 64 KiB.
+const MAX_PANE_METADATA_BYTES = 64 * 1024;
+const MAX_PANE_METADATA_DEPTH = 32;
+function paneMetadataDepthFits(value: unknown, depth: number): boolean {
+  if (depth > MAX_PANE_METADATA_DEPTH) return false;
+  if (Array.isArray(value)) {
+    return value.every((item) => paneMetadataDepthFits(item, depth + 1));
+  }
+  if (value !== null && typeof value === "object") {
+    return Object.values(value).every((item) =>
+      paneMetadataDepthFits(item, depth + 1)
+    );
+  }
+  return true;
+}
+// JSON.stringify escapes an unpaired surrogate as `\udXXX`, which Yinz's JSON parser
+// rejects, and an argument key holding one is not valid UTF-8.
+function paneMetadataWellFormed(value: unknown): boolean {
+  if (typeof value === "string") return value.isWellFormed();
+  if (Array.isArray(value)) return value.every(paneMetadataWellFormed);
+  if (value !== null && typeof value === "object") {
+    return Object.entries(value).every(([key, item]) =>
+      key.isWellFormed() && paneMetadataWellFormed(item)
+    );
+  }
+  return true;
+}
+// Entries Yinz writes to the worker pane at launch (`agent spawn --metadata`). The CLI
+// rejects these before sending, which is after the launch intent is saved, so they fail
+// here instead: KEY=JSON splits at the first `=`, a leading `-` reads as an option, an
+// argument cannot hold NUL, text must be well-formed Unicode, and a map over the pane
+// limits is refused.
+const PaneMetadataSchema = z.record(
+  z.string().min(1)
+    .refine((key) => !key.includes("="), "key cannot contain =")
+    .refine((key) => !key.startsWith("-"), "key cannot start with -")
+    .refine((key) => !key.includes("\0"), "key cannot contain NUL"),
+  z.json(),
+).refine(
+  (map) => Object.values(map).every((value) => paneMetadataDepthFits(value, 1)),
+  "pane metadata exceeds 32 levels of nesting",
+).refine(
+  (map) => paneMetadataWellFormed(map),
+  "pane metadata must be well-formed Unicode",
+).refine(
+  (map) =>
+    new TextEncoder().encode(JSON.stringify(map)).length <=
+      MAX_PANE_METADATA_BYTES,
+  "pane metadata exceeds 64 KiB",
+);
 export const AgentConfigSchema = z.object({
   session: Text,
   control: ControlIdentitySchema.optional(),
@@ -17,6 +68,7 @@ export const AgentConfigSchema = z.object({
   model: z.string().trim().optional(),
   effort: z.string().trim().optional(),
   permissionMode: z.string().trim().optional(),
+  paneMetadata: PaneMetadataSchema.optional(),
   startupTimeoutSeconds: z.number().int().min(1).max(3600).default(120),
   timeoutSeconds: z.number().int().min(1).max(86400).default(600),
 }).strict();
@@ -111,6 +163,7 @@ export const AgentResponseSchema = z.object({
   retained_submission: RetainedSubmissionSchema.optional(),
   output: z.string().nullable().optional(),
   server_instance: Text.optional(),
+  launch_features: z.array(z.string()).default([]),
   agents: z.array(AgentStatusSchema).default([]),
   spawned: z.object({
     pane_id: Pane,
@@ -1299,6 +1352,23 @@ async function launch(
     throw new Error(
       "agent-launch-transaction-v2 is required; launch was not sent",
     );
+  }
+  // Sorted keys keep the spawn arguments deterministic. The launch digest binds the
+  // entries themselves, independent of their key order.
+  const metadata = Object.entries(state.config.paneMetadata ?? {}).sort((
+    [a],
+    [b],
+  ) => a < b ? -1 : a > b ? 1 : 0);
+  if (metadata.length > 0) {
+    // An older server would accept the launch and drop the entries.
+    if (!support.launch_features.includes("pane-metadata")) {
+      throw new Error(
+        "pane-metadata launch support is required; launch was not sent",
+      );
+    }
+    for (const [key, value] of metadata) {
+      args.push("--metadata", `${key}=${JSON.stringify(value)}`);
+    }
   }
   state.launchVersion = 2;
   state.launchServer = support.server_instance;

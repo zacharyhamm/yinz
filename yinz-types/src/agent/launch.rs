@@ -6,6 +6,10 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 pub const CAPABILITY: &str = "agent-launch-transaction-v2";
+/// Advertised in `AgentResponse::launch_features` when launches accept `LaunchRequest::metadata`.
+/// Older servers ignore the field, so callers must not send metadata without this feature.
+pub const PANE_METADATA_FEATURE: &str = "pane-metadata";
+pub const LAUNCH_FEATURES: &[&str] = &[PANE_METADATA_FEATURE];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LaunchRequest {
@@ -16,18 +20,63 @@ pub struct LaunchRequest {
     pub remote_host: Option<String>,
     #[serde(default)]
     pub new_project: Option<(String, PathBuf)>,
+    /// Entries written to the new pane when it is placed. An empty map is not serialized, so
+    /// the digests of requests without metadata are unchanged.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub metadata: crate::data::PaneMetadataMap,
 }
 
 impl LaunchRequest {
     /// Struct fields and environment maps have deterministic serialization order. Never store
     /// the serialized request: environment values can contain credentials.
     pub fn digest(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_vec(self).map(hash_request)
+        serde_json::to_vec(&*self.digest_form()).map(hash_request)
     }
 
     /// Web checkout preparation differs from the CLI even for the same effective placement.
     pub fn web_digest(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_vec(&("web-launch-v1", self)).map(hash_request)
+        serde_json::to_vec(&("web-launch-v1", &*self.digest_form())).map(hash_request)
+    }
+
+    /// Metadata objects keep the caller's key order (serde_json `preserve_order`), which is not
+    /// part of their meaning, so equal entries bind one digest whatever order they arrived in.
+    fn digest_form(&self) -> std::borrow::Cow<'_, Self> {
+        fn canonical(value: &serde_json::Value) -> serde_json::Value {
+            match value {
+                serde_json::Value::Array(items) => {
+                    serde_json::Value::Array(items.iter().map(canonical).collect())
+                },
+                serde_json::Value::Object(entries) => {
+                    let mut sorted: Vec<_> = entries.iter().collect();
+                    sorted.sort_unstable_by_key(|(key, _)| *key);
+                    serde_json::Value::Object(
+                        sorted
+                            .into_iter()
+                            .map(|(key, value)| (key.clone(), canonical(value)))
+                            .collect(),
+                    )
+                },
+                other => other.clone(),
+            }
+        }
+        if self.metadata.is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut request = self.clone();
+        for value in request.metadata.values_mut() {
+            *value = canonical(value);
+        }
+        std::borrow::Cow::Owned(request)
+    }
+
+    /// Reject metadata a pane could never retain, before anything is allocated.
+    pub fn validate_metadata(&self) -> Result<(), String> {
+        if self.metadata.keys().any(String::is_empty) {
+            return Err("pane metadata keys must not be empty".into());
+        }
+        crate::data::pane_metadata_bytes(&self.metadata)
+            .map(drop)
+            .map_err(str::to_owned)
     }
 }
 

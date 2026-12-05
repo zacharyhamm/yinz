@@ -2,6 +2,7 @@ export const launchSupport = {
   outcome: "ok",
   output: "agent-launch-transaction-v2",
   server_instance: "server-test",
+  launch_features: ["pane-metadata"],
 };
 export function receipt(
   launchId: string,

@@ -13800,6 +13800,19 @@ fn launch_transaction_worker_after_resolve(
     std::sync::Arc<yinz_bus::agent_launch::LaunchGate>,
     crate::route::ActionCompletionResult,
 ) {
+    launch_transaction_tagged_worker(screen, controller, id, Default::default(), before_admission)
+}
+
+fn launch_transaction_tagged_worker(
+    screen: &mut Screen,
+    controller: PaneId,
+    id: u32,
+    pane_metadata: yinz_types::data::PaneMetadataMap,
+    before_admission: impl FnOnce(&mut Screen),
+) -> (
+    std::sync::Arc<yinz_bus::agent_launch::LaunchGate>,
+    crate::route::ActionCompletionResult,
+) {
     let terminal = TerminalId::new(id);
     let gate = std::sync::Arc::new(yinz_bus::agent_launch::LaunchGate::new(
         format!("test.{id}"),
@@ -13828,6 +13841,7 @@ fn launch_transaction_worker_after_resolve(
     let mut completion = crate::route::NotificationEnd::new(tx);
     completion.agent_tab = Some(destination);
     completion.launch = Some(gate.clone());
+    completion.pane_metadata = pane_metadata;
     let _ = screen.place_new_pane(
         PaneId::Terminal(terminal),
         None,
@@ -13841,6 +13855,60 @@ fn launch_transaction_worker_after_resolve(
         &mut Default::default(),
     );
     (gate, rx.try_recv().unwrap())
+}
+
+#[test]
+fn launch_transaction_writes_pane_metadata_on_placement() {
+    let marker = serde_json::json!({
+        "controller": {"session": "s", "paneId": "terminal_0"},
+        "role": "implement",
+        "taskId": "task",
+    });
+    let metadata: yinz_types::data::PaneMetadataMap =
+        [("yinz.lifecycle.worker".to_owned(), marker.clone())].into();
+    let worker = PaneId::Terminal(TerminalId::new(88));
+
+    let (mut screen, _, _) = setup_with_size(
+        "bash",
+        PaneTarget::Local,
+        Size {
+            cols: 105,
+            rows: 59,
+        },
+    );
+    let (gate, result) =
+        launch_transaction_tagged_worker(&mut screen, PANE, 88, metadata.clone(), |_| {});
+    assert!(result.error_message.is_none(), "{result:?}");
+    assert!(gate.snapshot().slot.is_some());
+    assert_eq!(screen.get_pane_info(worker).unwrap().metadata, metadata);
+    assert!(screen.get_pane_info(PANE).unwrap().metadata.is_empty());
+
+    // A launch that would overflow the session budget is refused before it is placed, rather
+    // than leaving an untagged worker behind.
+    let (mut screen, _, _) = setup_with_size(
+        "bash",
+        PaneTarget::Local,
+        Size {
+            cols: 105,
+            rows: 59,
+        },
+    );
+    screen
+        .warp
+        .released_metadata_bytes
+        .insert(1, yinz_types::data::MAX_SESSION_METADATA_BYTES);
+    let (gate, result) = launch_transaction_tagged_worker(&mut screen, PANE, 88, metadata, |_| {});
+    let error = result.error_message.unwrap_or_default();
+    assert!(
+        error.contains("session pane metadata exceeds 4 MiB"),
+        "{error}"
+    );
+    assert_eq!(
+        gate.snapshot().revoked,
+        Some(yinz_types::agent::launch::LaunchReason::InvalidRequest)
+    );
+    assert!(gate.snapshot().slot.is_none());
+    assert!(screen.get_pane_info(worker).is_none());
 }
 
 #[test]

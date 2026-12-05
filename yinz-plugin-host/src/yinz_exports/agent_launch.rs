@@ -76,6 +76,7 @@ pub(super) fn spawn_agent(
             project: None,
             remote_host: None,
             new_project: None,
+            metadata: Default::default(),
         };
         let paths = env.paths.clone();
         let response = super::launch_transaction::launch_with_prepare(
@@ -415,6 +416,7 @@ pub(super) fn spawn_agent_prepared(
         project: None,
         remote_host: None,
         new_project: None,
+        metadata: Default::default(),
     };
     let response = super::launch_transaction::launch_with_prepare(
         format!(
@@ -460,6 +462,7 @@ pub(super) fn spawn_agent_prepared_with_gate(
     origin: Option<yinz_types::data::OriginatingPlugin>,
     title: Option<String>,
     placeholder: Option<CommandToRun>,
+    pane_metadata: yinz_types::data::PaneMetadataMap,
     prepare: impl FnOnce(&mut AgentSpawnSpec) -> Result<PreparedAgent, AgentSpawnError>,
     before_start: impl FnOnce(
         &AgentLaunchResources,
@@ -527,6 +530,7 @@ pub(super) fn spawn_agent_prepared_with_gate(
     let (tx, rx) = oneshot::channel();
     let mut completion = NotificationEnd::new(tx);
     completion.launch = Some(gate.clone());
+    completion.pane_metadata = pane_metadata;
     completion.agent_tab = destination.clone();
     completion.created_tab_id = resources.created_tab_id;
     senders

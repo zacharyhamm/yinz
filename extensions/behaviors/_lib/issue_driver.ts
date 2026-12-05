@@ -1227,6 +1227,7 @@ async function drive(
           cwd: _cwd,
           control: _control,
           stackWorkers: _stackWorkers,
+          paneMetadata: _paneMetadata,
           ...original
         } = currentTask.config;
         const { control: _inputControl, ...requested } = requestedAgent;
@@ -1257,8 +1258,12 @@ async function drive(
       !(driver.assignmentId === driver.automaticRevision?.assignment.id &&
         currentTask.id === driver.automaticRevision?.previousAssignmentId)
     ) {
-      const { cwd: _cwd, stackWorkers: _stackWorkers, ...original } =
-        currentTask.config;
+      const {
+        cwd: _cwd,
+        stackWorkers: _stackWorkers,
+        paneMetadata: _paneMetadata,
+        ...original
+      } = currentTask.config;
       driver.agent = Settings.parse(original);
       driver.assignmentId = currentTask.id;
     }

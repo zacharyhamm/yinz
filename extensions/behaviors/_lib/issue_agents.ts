@@ -1067,6 +1067,34 @@ async function applyResult(
   return handles;
 }
 
+/** Pane metadata key that marks a worker pane launched by the issue lifecycle. */
+export const LIFECYCLE_WORKER_METADATA_KEY = "yinz.lifecycle.worker";
+
+/**
+ * Written to the worker pane by the launch itself, so the pane names its
+ * controller and task for as long as it exists, including after moves.
+ */
+export function lifecycleWorkerMetadata(worker: {
+  control: z.infer<typeof ControlIdentitySchema>;
+  issue: { workspace: string; itemId: number; name: string };
+  role: string;
+  taskId: string;
+  behaviorName: string;
+}) {
+  return {
+    [LIFECYCLE_WORKER_METADATA_KEY]: {
+      controller: {
+        session: worker.control.session,
+        paneId: worker.control.paneId,
+      },
+      issue: worker.issue,
+      role: worker.role,
+      taskId: worker.taskId,
+      behavior: worker.behaviorName,
+    },
+  };
+}
+
 /**
  * A new assignment for the current state. The returned task carries `before`
  * in memory for dispatch; it persists only the snapshot's digest.
@@ -1198,14 +1226,27 @@ export async function prepareTask(
   );
   await dependencies.submissionPreflight(context);
   const { role: _role, request: _request, ...options } = args;
+  const taskId = dependencies.id();
+  const behaviorName = `issue-agent-${dependencies.id()}`;
   const config = AgentConfigSchema.parse({
     ...options,
     cwd,
     stackWorkers: true,
+    paneMetadata: lifecycleWorkerMetadata({
+      control: args.control,
+      issue: {
+        workspace: state.issue.workspace,
+        itemId: state.issue.itemId,
+        name: context.definition.name,
+      },
+      role: args.role,
+      taskId,
+      behaviorName,
+    }),
   });
   const identity = {
-    id: dependencies.id(),
-    behaviorName: `issue-agent-${dependencies.id()}`,
+    id: taskId,
+    behaviorName,
     role: args.role,
     ...(args.request ? { request: args.request } : {}),
     config,

@@ -4870,6 +4870,8 @@ Deno.test("driver survives controller interruption and resumes its saved assignm
   const saved = AgentTaskSchema.parse(h.resources.get("agent-task"));
   equal(saved.role, "triage");
   equal(saved.status, "running");
+  // The launch tag is assignment identity, not a provider setting to compare on resume.
+  assert(saved.config.paneMetadata?.["yinz.lifecycle.worker"]);
   equal(h.calls.length, 0);
   h.context.signal = new AbortController().signal;
   h.context.runModel = run;
@@ -5336,6 +5338,23 @@ Deno.test("every lifecycle role, plan revision, repair and restart resolves the 
     if (args[3] === "spawn") {
       equal(task.config.control, options.control);
       equal(args[args.indexOf("--stack-for") + 1], options.control.paneId);
+      // Each worker is tagged with its own controller, issue, role and task.
+      const marker = {
+        controller: options.control,
+        issue: {
+          workspace: task.before.issue.workspace,
+          itemId: task.before.issue.itemId,
+          name: h.context.definition.name,
+        },
+        role: task.role,
+        taskId: task.id,
+        behavior: task.behaviorName,
+      };
+      equal(task.config.paneMetadata, { "yinz.lifecycle.worker": marker });
+      equal(
+        args.filter((_, index) => args[index - 1] === "--metadata"),
+        [`yinz.lifecycle.worker=${JSON.stringify(marker)}`],
+      );
       const tab = String(h.controls.controlTab);
       launched.push({ role: task.role, tab });
       value = {

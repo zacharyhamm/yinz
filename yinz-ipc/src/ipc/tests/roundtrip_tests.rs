@@ -5082,6 +5082,7 @@ fn test_server_messages() {
         test_server_roundtrip!(ServerToClientMsg::AgentControl(AgentResponse {
             launch: None,
             server_instance: None,
+            launch_features: vec!["pane-metadata".into()],
             retained_submission: None,
             closeout_target: None,
             outcome,
@@ -6597,6 +6598,11 @@ fn agent_launch_transaction_v2_contract_roundtrip() {
             project: None,
             remote_host: None,
             new_project: None,
+            metadata: [(
+                "yinz.lifecycle.worker".to_owned(),
+                serde_json::json!({"role": "implement", "taskId": "task"}),
+            )]
+            .into(),
         }
     }));
     for outcome in [

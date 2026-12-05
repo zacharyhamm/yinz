@@ -1357,6 +1357,72 @@ Deno.test("controller stack launch uses the owner rather than a tab snapshot", a
   assert(!args.includes("--tab"));
 });
 
+Deno.test("pane metadata is sent as sorted launch arguments", async () => {
+  const h = harness([spawned, ready(), completed()], {
+    paneMetadata: {
+      "z.last": [1, null],
+      "yinz.lifecycle.worker": { taskId: "t", role: "implement" },
+    },
+  });
+  await runAgent({ prompt: "Fix it" }, h.context, h.dependencies);
+  const args = h.calls.find((c) => c.args.includes("spawn"))!.args;
+  const metadata = args.flatMap((arg, index) =>
+    args[index - 1] === "--metadata" ? [arg] : []
+  );
+  equal(metadata, [
+    'yinz.lifecycle.worker={"taskId":"t","role":"implement"}',
+    "z.last=[1,null]",
+  ]);
+  assert(args.indexOf("--metadata") < args.indexOf("--launch-id"));
+});
+
+Deno.test("pane metadata is never sent to a server without the launch feature", async () => {
+  const h = harness([spawned], {
+    paneMetadata: { "yinz.lifecycle.worker": { taskId: "t" } },
+  });
+  const run = h.dependencies.run;
+  h.dependencies.run = (args, stdin, signal) =>
+    args[3] === "launch-support"
+      ? Promise.resolve({
+        code: 0,
+        stdout: JSON.stringify({ ...launchSupport, launch_features: [] }),
+        stderr: "",
+      })
+      : run(args, stdin, signal);
+  await rejects(
+    () => runAgent({ prompt: "Fix it" }, h.context, h.dependencies),
+    "pane-metadata launch support is required; launch was not sent",
+  );
+  assert(h.calls.every((call) => !call.args.includes("spawn")));
+  const state = AgentStateSchema.parse(h.records.get("state"));
+  equal(state.phase, "preflight");
+  equal(state.launchId, undefined);
+
+  // The CLI refuses these before sending, after the launch intent would be saved.
+  const accepts = (paneMetadata: Record<string, unknown>) =>
+    AgentConfigSchema.safeParse({
+      session: "dev",
+      kind: "claude",
+      cwd: "/work/issue",
+      paneMetadata,
+    }).success;
+  for (const key of ["", "has=equals", "-dash", "nul\0key", "lone\ud800"]) {
+    assert(!accepts({ [key]: 1 }), JSON.stringify(key));
+  }
+  // Yinz's JSON parser rejects the `\udXXX` escape JSON.stringify gives an unpaired surrogate.
+  assert(!accepts({ key: "lone\udc00" }));
+  assert(!accepts({ key: { nested: ["\ud800"] } }));
+  assert(!accepts({ key: { ["lone\ud800"]: 1 } }));
+  assert(accepts({ key: "paired 😀" }));
+  const nested = (levels: number): unknown =>
+    levels === 0 ? 1 : [nested(levels - 1)];
+  assert(accepts({ deep: nested(31) }));
+  assert(!accepts({ deep: nested(32) }));
+  // `{"big":"…"}` is 10 bytes of envelope around the value.
+  assert(accepts({ big: "x".repeat(64 * 1024 - 10) }));
+  assert(!accepts({ big: "x".repeat(64 * 1024 - 9) }));
+});
+
 Deno.test("cleanup preserves evidence and retries guarded close failures", async () => {
   const h = harness([spawned, ready(), completed()]);
   await runAgent({ prompt: "Fix it" }, h.context, h.dependencies);

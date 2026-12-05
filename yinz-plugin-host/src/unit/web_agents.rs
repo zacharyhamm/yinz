@@ -328,6 +328,7 @@ fn web_agents_launch_conflicts_with_cli_in_either_order_and_recovers_its_own_rec
                         cwd: None,
                         remote_host: None,
                         new_project: None,
+                        metadata: Default::default(),
                     },
                     client,
                     &host.senders,

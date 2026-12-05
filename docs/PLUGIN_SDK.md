@@ -437,8 +437,9 @@ their report. Cancellation sends a host cancellation request. See
 
 Terminal and plugin panes each carry a shared string-keyed hash of JSON values.
 Read the `"metadata"` field of a pane from `GetPaneInfo` or `PaneUpdate` with
-`ReadApplicationState`. A newly created pane has an empty hash. Its entries
-follow it across moves and session restore.
+`ReadApplicationState`. A newly created pane has an empty hash, unless a
+managed agent launch tags it (below). Its entries follow it across moves and
+session restore.
 
 Plugins with `ChangeApplicationState` can set or remove any entry. Choose a
 qualified key so multiple plugins can annotate the same pane independently.
@@ -461,6 +462,24 @@ its own entries in `metadata`.
 Both operations return `#t` when the entry changes and `#f` when it already
 has the requested value or the removed key was absent. A missing pane raises
 an error. Setting `json-null` keeps the key with a null value.
+
+A managed agent launch can also write entries as it places the pane
+(`yinz agent spawn --metadata KEY=JSON`; see [the agent CLI](AGENT_CLI.md)).
+A plugin agent `Launch` request that carries metadata needs `ChangeApplicationState`
+as well as `RunCommands`. The [issue lifecycle](ISSUE_LIFECYCLE.md#pane-tasks) tags each worker it
+launches under `yinz.lifecycle.worker`:
+
+```json
+{"controller": {"session": "dev", "paneId": "terminal_3"},
+ "issue": {"workspace": "yinz", "itemId": 42, "name": "issue-lifecycle-yinz-42"},
+ "role": "implement", "taskId": "…", "behavior": "issue-agent-…"}
+```
+
+`controller` is the lifecycle's control identity: the pane that ran `drive`, or
+the `control` pane a caller supplied. `role`, `taskId` and `behavior`
+identify the lifecycle assignment and its `@yinz/agent` behavior. The entry
+describes the launch: it is not updated when the task finishes or the
+controller closes.
 
 ## Panes and agents
 
