@@ -632,7 +632,7 @@ impl PluginUserConfiguration {
     }
     /// This configuration with the per-launch caller context taken out of it.
     ///
-    /// `caller_cwd` and `caller_terminal_pane_id` are stamped onto a launch by whoever asked for
+    /// The caller cwd, terminal ID, and pane reference are stamped onto a launch by whoever asked for
     /// it (`Pty::spawn_plugin`, `yinz_exports::message_to_plugin`) rather than written by the
     /// user, so two launches of the same plugin from two different places carry different values
     /// for them. They are therefore *not* part of a plugin's identity, and every comparison that
@@ -647,6 +647,7 @@ impl PluginUserConfiguration {
         let mut configuration = self.0.clone();
         configuration.remove("caller_cwd");
         configuration.remove("caller_terminal_pane_id");
+        configuration.remove("caller_terminal_pane_ref");
         configuration
     }
     pub fn insert(&mut self, config_key: impl Into<String>, config_value: impl Into<String>) {

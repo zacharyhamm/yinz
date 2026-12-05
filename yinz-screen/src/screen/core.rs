@@ -26,6 +26,24 @@ impl ScreenCore {
         }
         None
     }
+
+    pub(super) fn terminal_source(
+        &self,
+        pane_id: PaneId,
+    ) -> Option<yinz_bus::os_input_output::TerminalSource> {
+        let PaneId::Terminal(terminal_id) = pane_id else {
+            return None;
+        };
+        let reference = self
+            .bus
+            .os_input
+            .as_ref()?
+            .terminal_source_ref(terminal_id)?;
+        Some(yinz_bus::os_input_output::TerminalSource {
+            terminal_id,
+            reference,
+        })
+    }
 }
 
 impl AgentHost for ScreenCore {

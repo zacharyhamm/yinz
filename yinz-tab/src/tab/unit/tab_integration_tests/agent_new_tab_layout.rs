@@ -63,9 +63,7 @@ fn agent_run() -> Run {
     })
 }
 
-/// The two runs an agent tab's layout ignores: `None` from an explicit new tab
-/// (`resolve_agent_tab`), and the placeholder command from an automatic re-route out of a
-/// crowded tab (`agent_pane_target`).
+/// A reserved slot can stand in for the default shell or for a command named by the layout.
 fn ignored_run_shapes() -> [Option<Run>; 2] {
     [None, Some(agent_run())]
 }

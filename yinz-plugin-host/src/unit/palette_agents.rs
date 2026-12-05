@@ -158,6 +158,10 @@ fn request(root: &Path, action: AgentAction) -> AgentRequest {
             cwd: Some(root.to_string_lossy().into_owned()),
             ..Default::default()
         },
+        terminal_source: Some(yinz_bus::os_input_output::TerminalSource {
+            terminal_id: TerminalId::new(1),
+            reference: yinz_bus::os_input_output::TerminalSourceRef::new_opaque(),
+        }),
         action,
         values: vec![],
         active: Arc::new(AtomicBool::new(true)),
@@ -204,6 +208,14 @@ fn run(request: &AgentRequest, data: &DataAccess) -> (Result<AgentReply, String>
                 }
             }
         });
+        let expected_target = if matches!(request.action, AgentAction::Duplicate { .. }) {
+            ClientTabIndexOrPaneId::PaneId(request.source.id)
+        } else {
+            ClientTabIndexOrPaneId::ClientIdNoFocus(request.client)
+        };
+        let expected_source = matches!(request.action, AgentAction::Duplicate { .. })
+            .then(|| request.terminal_source.clone())
+            .flatten();
         let runtime = senders.launches.clone();
         let worker = scope.spawn(move || {
             let mut commands = Vec::new();
@@ -236,10 +248,8 @@ fn run(request: &AgentRequest, data: &DataAccess) -> (Result<AgentReply, String>
                 else {
                     panic!("unexpected pty instruction");
                 };
-                assert_eq!(
-                    target,
-                    ClientTabIndexOrPaneId::ClientIdNoFocus(ClientId::new(1))
-                );
+                assert_eq!(target, expected_target);
+                assert_eq!(completion.agent_source, expected_source);
                 assert_eq!(placement, TILED);
                 assert!(command.hold_on_start);
                 let terminal = TerminalId::new(42);
@@ -887,6 +897,24 @@ fn palette_current_directory_and_fresh_duplicate_targets() {
             !target.is_remote()
         );
     }
+    let mut fork = request(repo.path(), AgentAction::Fork);
+    fork.source.agent = Some(
+        serde_json::from_value(serde_json::json!({"kind": "codex", "state": "Idle"})).unwrap(),
+    );
+    let (reply, commands) = run(&fork, &data);
+    let AgentReply::Choices { choices, .. } = reply.unwrap() else {
+        panic!("fork should offer providers");
+    };
+    assert!(commands.is_empty());
+    fork.action = choices
+        .iter()
+        .find(|choice| choice.label == "claude")
+        .unwrap()
+        .action
+        .clone();
+    let (reply, commands) = run(&fork, &data);
+    assert_eq!(commands.len(), 1, "{reply:?}");
+    assert_eq!(commands[0].cwd.as_deref(), Some(repo.path()));
     let cancelled = request(
         repo.path(),
         AgentAction::Current {

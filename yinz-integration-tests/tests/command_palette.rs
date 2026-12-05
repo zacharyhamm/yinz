@@ -1036,6 +1036,69 @@ fn command_palette_launches_agent_in_selected_worktree_and_focuses_it() {
 }
 
 #[test]
+fn command_palette_duplicates_and_forks_into_the_source_tab() {
+    let cwd = tempfile::tempdir().unwrap();
+    for (action, kind) in [
+        ("Duplicate focused agent", "codex"),
+        ("Fork focused agent", "cursor"),
+    ] {
+        let mut yinz = TestRunner::new(TERMINAL_SIZE)
+            .with_config("load_plugins clear-defaults=true {}\npane_animations false")
+            .with_layout(LayoutInfo::Stringified(format!(
+                "layout {{ tab name=\"source\" focus=true {{ pane command=\"codex\" cwd={:?}; }}; tab name=\"spare\" {{ pane; }}; }}",
+                cwd.path().to_str().unwrap()
+            )))
+            .start();
+        let source = yinz.expect_pty_spawn_for(TerminalId::new(0));
+        yinz.expect_pty_spawn_for(TerminalId::new(1)).output(PROMPT);
+        source.output(b"SOURCE AGENT\r\n");
+        yinz.wait_until("source agent is visible", |s| s.contains("SOURCE AGENT"));
+        assert_eq!(
+            yinz.run_cli_action(CliAction::AgentReport {
+                pane_id: Some(format!("terminal_{}", source.terminal_id())),
+                kind: Some("codex".into()),
+                state: Some("idle".into()),
+                detail: None,
+                cwd: Some(cwd.path().to_owned()),
+                hook_json: false,
+                clear: false,
+                run_id: None,
+            }),
+            0
+        );
+        palette_query(&yinz, action);
+        if kind == "cursor" {
+            yinz.wait_until("fork offers providers", |s| s.contains("Choose agent"));
+            yinz.send_stdin(b"cursor");
+            yinz.wait_until("cursor is selected", |s| s.contains("› cursor"));
+            yinz.send_stdin(&keys::ENTER);
+        }
+        let child = yinz.expect_pty_spawn();
+        let command = child.run_command();
+        assert_eq!(command.cwd.as_deref(), Some(cwd.path()));
+        let executable = if kind == "cursor" {
+            "cursor-agent"
+        } else {
+            kind
+        };
+        assert_eq!(
+            yinz_types::agent::agent_kind_of(&command.command, &command.args).as_deref(),
+            Some(executable)
+        );
+        child.output(b"CHILD AGENT\r\n");
+        yinz.wait_until("both agents share the source tab", |s| {
+            s.contains("SOURCE AGENT") && s.contains("CHILD AGENT") && !s.contains("Esc Close")
+        });
+        yinz.send_stdin(b"child-input");
+        child.wait_for_stdin("new agent is focused", |bytes| {
+            bytes.ends_with(b"child-input")
+        });
+        assert!(!source.stdin_bytes().ends_with(b"child-input"));
+        yinz.quit();
+    }
+}
+
+#[test]
 fn command_palette_creates_a_project_and_focuses_its_agent() {
     use agent_proto::store;
     use yinz_storage::data_access::DataAccess;

@@ -243,63 +243,6 @@ macro_rules! active_tab_and_connected_client_id {
 }
 pub(crate) use active_tab_and_connected_client_id;
 
-macro_rules! active_tab_and_connected_client_id_with_first_tab_fallback {
-    ($screen:ident, $client_id:ident, $closure:expr_2021) => {
-        match $screen.get_active_tab_mut($client_id) {
-            Ok(active_tab) => {
-                $closure(active_tab, Some($client_id));
-            },
-            Err(_) => {
-                if let Some(client_id) = $screen.get_first_client_id() {
-                    match $screen.get_active_tab_mut(client_id) {
-                        Ok(active_tab) => {
-                            $closure(active_tab, Some(client_id));
-                        },
-                        Err(err) => Err::<(), _>(err).non_fatal(),
-                    }
-                } else {
-                    match $screen.first_tab_mut() {
-                        Some(first_tab) => {
-                            $closure(first_tab, None);
-                        },
-                        None => {
-                            log::error!("Not tabs found!");
-                        },
-                    }
-                };
-            },
-        }
-    };
-    // Same as above, but with an added `?` for when the closure returns a `Result` type.
-    ($screen:ident, $client_id:ident, $closure:expr_2021, ?) => {
-        match $screen.get_active_tab_mut($client_id) {
-            Ok(active_tab) => {
-                $closure(active_tab, Some($client_id)).non_fatal();
-            },
-            Err(_) => {
-                if let Some(client_id) = $screen.get_first_client_id() {
-                    match $screen.get_active_tab_mut(client_id) {
-                        Ok(active_tab) => {
-                            $closure(active_tab, Some(client_id))?;
-                        },
-                        Err(err) => Err::<(), _>(err).non_fatal(),
-                    }
-                } else {
-                    match $screen.first_tab_mut() {
-                        Some(first_tab) => {
-                            $closure(first_tab, None)?;
-                        },
-                        None => {
-                            log::error!("Not tabs found!");
-                        },
-                    }
-                };
-            },
-        }
-    };
-}
-pub(crate) use active_tab_and_connected_client_id_with_first_tab_fallback;
-
 // We use this to delay rendering when a new tab opens so that we make sure all plugins
 // (representing portions of the UI) have been fully loaded before the tab is first rendered (with
 // a sensible timeout of 100ms)
@@ -752,12 +695,17 @@ pub(crate) struct Screen {
     core: ScreenCore,
 }
 
+struct ManagedReservation {
+    placement: yinz_bus::route::AgentTabPlacement,
+    source: Option<yinz_bus::os_input_output::TerminalSource>,
+}
+
 struct ScreenCore {
     #[cfg(test)]
     worktree_scans: std::cell::Cell<usize>,
     restored_observer: Option<crate::RestoredAgentObserver>,
     instance_id: uuid::Uuid,
-    managed_reservations: HashMap<TerminalId, yinz_bus::route::AgentTabPlacement>,
+    managed_reservations: HashMap<TerminalId, ManagedReservation>,
     overlay_tab_plugins: Vec<yinz_types::pane_tabs::PaneTabDescriptor>,
     plugin_aliases: yinz_types::input::plugins::PluginAliases,
     pending_overlay_tabs: Option<plugins::PendingOverlayTabs>,
@@ -869,9 +817,6 @@ struct ScreenCore {
     style: Style,
     pane_frame_style: PaneFrameStyle,
     max_agent_width: usize,
-    /// The floor a spawned agent pane's equal share of a tab must clear, columns by rows;
-    /// zero in either turns the rule off. See `agent_placement`.
-    agent_pane_min_size: Size,
     auto_layout: bool,
     session_serialization: bool,
     /// `Options::agent_double_escape`, pushed to every tab at the top of each screen-thread
@@ -1443,7 +1388,6 @@ impl Screen {
             auto_layout,
             stacked_resize,
             stacked_pane_list,
-            agent_pane_min_size,
             agent_double_escape,
             advanced_mouse_actions,
             mouse_scroll_resize,
@@ -1641,7 +1585,6 @@ impl Screen {
                 default_mode_info: mode_info,
                 pane_frame_style,
                 max_agent_width,
-                agent_pane_min_size,
                 auto_layout,
                 session_is_mirrored,
                 copy_options,
@@ -5169,8 +5112,15 @@ fn replay_pending_plugin_events(
                 cwd,
                 caller_cwd,
                 caller_terminal_pane_id,
+                caller_terminal_pane_ref,
             } => {
-                screen.overlay_tab_cwd(id, cwd, caller_cwd, caller_terminal_pane_id)?;
+                screen.overlay_tab_cwd(
+                    id,
+                    cwd,
+                    caller_cwd,
+                    caller_terminal_pane_id,
+                    caller_terminal_pane_ref,
+                )?;
             },
             ScreenInstruction::PaneTabLoaded {
                 id,

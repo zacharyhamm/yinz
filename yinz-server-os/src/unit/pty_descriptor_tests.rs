@@ -15,7 +15,10 @@ fn reserved_transport_backpressures_input_until_registration_and_fails_after_clo
     backend
         .register_transport(
             terminal,
-            PaneTransport::Local(Arc::new(OwnedFd::from(socket))),
+            PaneTransport::Local(
+                Arc::new(OwnedFd::from(socket)),
+                TerminalSourceRef::new_opaque(),
+            ),
         )
         .unwrap();
     assert_eq!(
@@ -38,11 +41,10 @@ fn local_transport_and_inflight_writes_survive_reader_teardown() {
     let reader = RawFdAsyncReader::new(master.clone()).unwrap();
     let backend = UnixPtyBackend::with_termios(None).unwrap();
     let terminal = TerminalId::new(0);
-    backend
-        .terminal_id_to_transport
-        .lock()
-        .unwrap()
-        .insert(terminal, PaneTransport::Local(master));
+    backend.terminal_id_to_transport.lock().unwrap().insert(
+        terminal,
+        PaneTransport::Local(master, TerminalSourceRef::new_opaque()),
+    );
 
     drop(reader);
     assert_eq!(backend.write_to_tty_stdin(terminal, b"first").unwrap(), 5);

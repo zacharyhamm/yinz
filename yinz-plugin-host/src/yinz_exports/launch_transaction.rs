@@ -307,7 +307,7 @@ type Preparation<'a> = Box<
 >;
 #[derive(Default)]
 pub(super) struct LaunchPreflight<'a> {
-    pub(super) group: Option<u32>,
+    pub(super) source_pane: Option<yinz_bus::os_input_output::TerminalSource>,
     pub(super) placeholder: Option<CommandToRun>,
     pub(super) prepare: Option<Preparation<'a>>,
 }
@@ -487,12 +487,13 @@ pub(super) fn launch_with_preflight<'a>(
     let preflight = preflight(&request.spec);
     let result = preflight.and_then(|preflight| {
         let LaunchPreflight {
-            group,
+            source_pane,
             placeholder,
             prepare,
         } = preflight;
         spawn_agent_prepared_with_gate(
-            group.map_or(placement, AgentPlacement::NewTabInGroup),
+            placement,
+            source_pane,
             request.spec,
             client,
             senders,

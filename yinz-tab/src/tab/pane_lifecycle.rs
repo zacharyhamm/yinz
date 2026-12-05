@@ -23,12 +23,14 @@ use yinz_panes::layout_applier::LayoutPane;
 use yinz_panes::pane::Pane;
 use yinz_panes::resize_pty;
 use yinz_runtime::errors::prelude::*;
+use yinz_types::agent::launch::LaunchReason;
 use yinz_types::data::Event;
 use yinz_types::data::OverlayPlacement;
 use yinz_types::geometry::FloatingPaneCoordinates;
 use yinz_types::geometry::PercentOrFixed;
 use yinz_types::geometry::SplitDirection;
 use yinz_types::input::command::RunCommand;
+use yinz_types::input::layout::Run;
 use yinz_types::internal_ids::TerminalId;
 use yinz_types::pane_size::Offset;
 use yinz_types::pane_size::PaneGeom;
@@ -981,6 +983,87 @@ impl Tab {
     ) -> Result<()> {
         self.add_tiled_pane_with_policy(pane, pane_id, without_relayout, client_id, false)
     }
+
+    pub fn new_tiled_agent_pane(
+        &mut self,
+        id: PaneId,
+        title: Option<String>,
+        run: Option<Run>,
+        should_focus: bool,
+        client: Option<ClientId>,
+        blocking_notification: &mut Option<NotificationEnd>,
+        borderless: Option<bool>,
+        explicit_tiling: bool,
+        replace_at_limit: bool,
+    ) -> Result<(), LaunchReason> {
+        use yinz_panes::pane::{MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
+
+        if self.ensure_worker_pane_capacity().is_err() {
+            if !replace_at_limit {
+                return Err(LaunchReason::PaneLimit);
+            }
+            self.close_down_to_max_terminals()
+                .context("make room for a direct agent pane")
+                .map_err(|error| {
+                    Err::<(), _>(error).non_fatal();
+                    LaunchReason::PlacementRevoked
+                })?;
+        }
+        let run = self.normalize_invoked_with_for_default_shell(run);
+        let incoming = LayoutPane::new_pane(id, run.clone());
+        let placement = if self.reserved_layout_slot && !self.is_pending {
+            TiledPlacement::Reserved
+        } else if self.auto_layout
+            && !self.is_pending
+            && let Some(prepared) = self.prepare_tiled_swap(Some(&incoming), None, true, false)
+        {
+            TiledPlacement::Swap(prepared)
+        } else if self.tiled_panes.has_no_content_in_viewport() {
+            let viewport = self.get_viewport();
+            if viewport.rows < MIN_TERMINAL_HEIGHT || viewport.cols < MIN_TERMINAL_WIDTH {
+                return Err(LaunchReason::InsufficientRoom);
+            }
+            TiledPlacement::Grid { auto_layout: false }
+        } else {
+            let (anchor, direction) = self.worker_split(1).ok_or(LaunchReason::InsufficientRoom)?;
+            TiledPlacement::Split(anchor, direction)
+        };
+        let mut pane = self
+            .build_pane(id, title, run, None)
+            .map_err(|_| LaunchReason::InvalidRequest)?;
+        if let Some(borderless) = borderless {
+            pane.set_borderless(borderless);
+        }
+        let focus = if !should_focus {
+            None
+        } else if explicit_tiling {
+            self.hide_floating_panes();
+            client
+        } else {
+            client.filter(|&client| self.defocus_overlay_pane(client, true))
+        };
+        match self.apply_tiled_placement(pane, id, placement, focus, false) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(LaunchReason::InsufficientRoom),
+            Err(error) if self.tiled_panes.panes_contain(&id) => {
+                Err::<(), _>(error)
+                    .context("finish tiled agent placement")
+                    .non_fatal();
+                Ok(())
+            },
+            Err(error) => {
+                Err::<(), _>(error)
+                    .context("place tiled agent pane")
+                    .non_fatal();
+                Err(LaunchReason::PlacementRevoked)
+            },
+        }?;
+        if let Some(terminal) = self.get_terminal_mut(id) {
+            terminal.set_notification_end(blocking_notification.take());
+        }
+        Ok(())
+    }
+
     pub(super) fn add_tiled_pane_with_policy(
         &mut self,
         pane: Box<dyn Pane>,

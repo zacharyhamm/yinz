@@ -406,6 +406,7 @@ fn context_menu_deno_steel_runtime_parity() {
             pair.event(json!(Event::ContextMenuRequested(Box::new(
                 ContextMenuContext {
                     request_id: ContextMenuRequestId::new(73),
+                    pane_ref: Some(super::reference_trace::FIXTURE_PANE_REF.into()),
                     pane_id: PaneId::Terminal(crate::TerminalId::new(7)),
                     items: vec![
                         ContextMenuItem::separator(),

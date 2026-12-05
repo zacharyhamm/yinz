@@ -13,7 +13,7 @@ use yinz_types::pane_size::Size;
 
 pub(super) fn new_tiled_plugin_pane(
     screen: &mut Screen,
-    run_plugin: RunPluginOrAlias,
+    mut run_plugin: RunPluginOrAlias,
     pane_title: Option<String>,
     skip_cache: bool,
     cwd: Option<PathBuf>,
@@ -45,6 +45,8 @@ pub(super) fn new_tiled_plugin_pane(
     let should_float = Some(false);
     let should_be_opened_in_place = false;
     let should_focus_plugin = if no_focus { Some(false) } else { None };
+    // The PTY thread recognizes a new-agent alias, which needs a paired source, only when resolved.
+    run_plugin.populate_run_plugin_if_needed(&screen.core.plugin_aliases);
     screen
         .core
         .bus
@@ -72,7 +74,7 @@ pub(super) fn new_tiled_plugin_pane(
 
 pub(super) fn new_in_place_plugin_pane(
     screen: &mut Screen,
-    run_plugin: RunPluginOrAlias,
+    mut run_plugin: RunPluginOrAlias,
     pane_title: Option<String>,
     pane_id_to_replace: PaneId,
     skip_cache: bool,
@@ -94,6 +96,7 @@ pub(super) fn new_in_place_plugin_pane(
     let should_float = None;
     let should_be_in_place = true;
     let should_focus_plugin = if no_focus { Some(false) } else { None };
+    run_plugin.populate_run_plugin_if_needed(&screen.core.plugin_aliases);
     screen
         .core
         .bus

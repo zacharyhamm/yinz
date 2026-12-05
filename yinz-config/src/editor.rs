@@ -131,7 +131,7 @@ pub fn catalog() -> Vec<Setting> {
                     vec![],
                     Some(0),
                     None,
-                    "Set the minimum pane area for placing agents, using columns times rows. Zero in either setting disables this rule.",
+                    "Legacy setting accepted for compatibility. It no longer affects agent pane placement.",
                 ),
                 "default_mode" => (
                     "choice",
@@ -525,10 +525,10 @@ pub fn effective_document(config: &Config) -> Result<Vec<Node>, String> {
         .get_or_insert(screen.notification_timeout_secs);
     options
         .agent_pane_min_columns
-        .get_or_insert(screen.agent_pane_min_size.cols);
+        .get_or_insert(yinz_types::input::options::DEFAULT_AGENT_PANE_MIN_COLUMNS);
     options
         .agent_pane_min_rows
-        .get_or_insert(screen.agent_pane_min_size.rows);
+        .get_or_insert(yinz_types::input::options::DEFAULT_AGENT_PANE_MIN_ROWS);
     options
         .word_separators
         .get_or_insert(screen.word_separators);

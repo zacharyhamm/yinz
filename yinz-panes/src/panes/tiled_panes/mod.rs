@@ -992,9 +992,6 @@ impl TiledPanes {
         incoming_members: usize,
     ) -> Option<SplitDirection> {
         let geom = self.worker_region_geometry(anchor)?;
-        if geom.rows.is_fixed() || geom.cols.is_fixed() {
-            return None;
-        }
         [SplitDirection::Vertical, SplitDirection::Horizontal]
             .into_iter()
             .find(|direction| {

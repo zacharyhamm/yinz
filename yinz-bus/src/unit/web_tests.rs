@@ -69,6 +69,7 @@ fn live(kind: &str, session_id: Option<&str>) -> WebLiveAgent {
         current_session: true,
         peer_instance: None,
         pane,
+        terminal_source: None,
         metadata: BTreeMap::new(),
         run: None,
         label_source: AgentLabelSource {

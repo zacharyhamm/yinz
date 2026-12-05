@@ -994,6 +994,7 @@ pub enum ScreenInstruction {
         cwd: Option<PathBuf>,
         caller_cwd: Option<PathBuf>,
         caller_terminal_pane_id: Option<TerminalId>,
+        caller_terminal_pane_ref: Option<String>,
     },
     PaneTabLoaded {
         id: yinz_types::pane_tabs::PaneTabsId,

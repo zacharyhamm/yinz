@@ -145,6 +145,8 @@ pub struct AgentRequest {
     pub opening: u64,
     pub step: u64,
     pub source: yinz_types::data::PaneInfo,
+    /// Captured when the palette opens, for duplicate and fork.
+    pub terminal_source: Option<crate::os_input_output::TerminalSource>,
     pub action: AgentAction,
     pub values: Vec<String>,
     pub active: Arc<AtomicBool>,

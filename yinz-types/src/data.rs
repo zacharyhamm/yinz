@@ -755,6 +755,9 @@ pub struct ContextMenuLink {
 ///   wants it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextMenuContext {
+    /// Source reference captured for the clicked terminal's registered transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_ref: Option<String>,
     /// Correlates the plugin's answer with the menu that asked. An answer naming a menu that has
     /// since closed is dropped.
     pub request_id: ContextMenuRequestId,

@@ -172,7 +172,7 @@ impl Screen {
                 selection: PaletteSelection::default(),
                 suspended: false,
                 plugins: plugins::State::default(),
-                agents: agents::State::new(source),
+                agents: agents::State::new(source, self.core.terminal_source(pane_id)),
                 context: PaletteContext {
                     tab_id,
                     pane_id,

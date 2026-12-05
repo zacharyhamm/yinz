@@ -7,10 +7,8 @@ use yinz_types::data::InputMode;
 use yinz_types::input::context_menu::ContextMenu;
 use yinz_types::input::options::{
     Clipboard, HostNotificationProtocol, NestedSessionHandling, NotificationPosition, Options,
-    PaneFrameStyle, DEFAULT_AGENT_PANE_MIN_COLUMNS, DEFAULT_AGENT_PANE_MIN_ROWS,
-    DEFAULT_NOTIFICATION_TIMEOUT_SECS, DEFAULT_WORD_SEPARATORS,
+    PaneFrameStyle, DEFAULT_NOTIFICATION_TIMEOUT_SECS, DEFAULT_WORD_SEPARATORS,
 };
-use yinz_types::pane_size::Size;
 use yinz_types::style::{default_palette, Styling, TerminalTheme, ThemeHue};
 use yinz_types::units::ElapsedSeconds;
 
@@ -119,9 +117,6 @@ pub struct ScreenConfig {
     pub auto_layout: bool,
     pub stacked_resize: bool,
     pub stacked_pane_list: bool,
-    /// The floor a spawned agent pane's equal share of a tab must clear, columns by rows; zero
-    /// in either turns the rule off.
-    pub agent_pane_min_size: Size,
     pub agent_double_escape: bool,
     // mouse, selection and the context menu
     pub advanced_mouse_actions: bool,
@@ -226,14 +221,6 @@ impl ScreenConfig {
             auto_layout: options.auto_layout.unwrap_or(true),
             stacked_resize: options.stacked_resize.unwrap_or(true),
             stacked_pane_list: options.stacked_pane_list.unwrap_or(true),
-            agent_pane_min_size: Size {
-                cols: options
-                    .agent_pane_min_columns
-                    .unwrap_or(DEFAULT_AGENT_PANE_MIN_COLUMNS),
-                rows: options
-                    .agent_pane_min_rows
-                    .unwrap_or(DEFAULT_AGENT_PANE_MIN_ROWS),
-            },
             agent_double_escape: options.agent_double_escape.unwrap_or(false),
             advanced_mouse_actions: options.advanced_mouse_actions.unwrap_or(true),
             mouse_scroll_resize: options.mouse_scroll_resize.unwrap_or(true),

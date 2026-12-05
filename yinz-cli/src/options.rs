@@ -240,18 +240,12 @@ pub struct CliOptions {
     #[serde(default)]
     pub stacked_resize: Option<bool>,
 
-    /// The smallest tiled pane worth giving a newly spawned coding agent, in columns.
-    /// With `agent_pane_min_rows` it names an area: before an agent pane joins a tab, the
-    /// tab's tiled panes and the newcomer are imagined sharing the viewport equally, and a
-    /// tab whose share would fall below columns x rows sends the agent to the roomiest other
-    /// tab that clears it, or to a new tab. 0 in either disables the rule.
-    /// default is 80
+    /// Legacy column setting. It no longer affects agent pane placement.
     #[clap(long, value_parser)]
     #[serde(default)]
     pub agent_pane_min_columns: Option<usize>,
 
-    /// The rows half of `agent_pane_min_columns`
-    /// default is 24
+    /// Legacy row setting. It no longer affects agent pane placement.
     #[clap(long, value_parser)]
     #[serde(default)]
     pub agent_pane_min_rows: Option<usize>,

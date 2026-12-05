@@ -279,6 +279,7 @@ type RenderReadyCallbacks = Arc<Mutex<HashMap<ClientId, RenderReady>>>;
 
 #[derive(Clone, Default)]
 struct FakeInputOutput {
+    pane_source: Arc<Mutex<Option<yinz_bus::os_input_output::TerminalSource>>>,
     fake_filesystem: Arc<Mutex<HashMap<String, String>>>,
     server_to_client_messages: CapturedClientMessages,
     tty_stdin_bytes: TtyStdinBytes,
@@ -351,7 +352,19 @@ impl TerminalProcesses for FakeInputOutput {
     }
 }
 
-impl TerminalSupervision for FakeInputOutput {}
+impl TerminalSupervision for FakeInputOutput {
+    fn terminal_source_ref(
+        &self,
+        terminal_id: TerminalId,
+    ) -> Option<yinz_bus::os_input_output::TerminalSourceRef> {
+        self.pane_source
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|source| source.terminal_id == terminal_id)
+            .map(|source| source.reference.clone())
+    }
+}
 
 impl RemotePanes for FakeInputOutput {}
 
@@ -461,12 +474,11 @@ fn create_new_screen_with_kitty_graphics(
 /// each pane's stdin and what it sends to the server thread.
 /// The screen configuration the direct constructors use: the config defaults, with no pane
 /// frames (the snapshots are drawn without them), no configured shell, the stacked pane list
-/// off, and agent placement off - a test that wants it sets the floor.
+/// off.
 fn test_screen_config() -> ScreenConfig {
     let mut screen_config = ScreenConfig::from_config(&Config::default());
     screen_config.pane_frame_style = PaneFrameStyle::None;
     screen_config.stacked_pane_list = false;
-    screen_config.agent_pane_min_size = Size { rows: 0, cols: 0 };
     screen_config
 }
 
@@ -612,11 +624,6 @@ impl MockScreen {
         std::thread::sleep(std::time::Duration::from_millis(100)); // give time for the async render
         let mut config = self.config.clone();
         config.options.advanced_mouse_actions = Some(self.advanced_mouse_actions);
-        // Off unless a test turns it on: a `MockScreen` has no plugin thread to apply a new
-        // tab's layout, so an agent pane sent to a tab of its own would sit in a pending tab
-        // for the rest of the test, its held command and bytes buffered and never replayed.
-        config.options.agent_pane_min_columns.get_or_insert(0);
-        config.options.agent_pane_min_rows.get_or_insert(0);
         let client_attributes = self.client_attributes.clone();
         let default_layout = self.default_layout.clone();
         let mut screen_bus = Bus::new(

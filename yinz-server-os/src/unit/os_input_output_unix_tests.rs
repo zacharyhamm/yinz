@@ -395,7 +395,7 @@ async fn original_termios_reaches_both_local_pane_paths() {
             .get(&id)
             .unwrap()
         {
-            PaneTransport::Local(fd) => fd.clone(),
+            PaneTransport::Local(fd, _) => fd.clone(),
             _ => panic!("expected local PTY"),
         };
         let applied = termios::tcgetattr(master).unwrap();
@@ -587,11 +587,10 @@ fn releasing_a_remote_pane_does_not_deadlock_on_the_transport_table() {
         None,
     )
     .expect("a remote connection");
-    backend
-        .terminal_id_to_transport
-        .lock()
-        .unwrap()
-        .insert(TerminalId::new(7), PaneTransport::Remote(Arc::new(conn)));
+    backend.terminal_id_to_transport.lock().unwrap().insert(
+        TerminalId::new(7),
+        PaneTransport::Remote(Arc::new(conn), TerminalSourceRef::new_opaque()),
+    );
 
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let releasing = backend.clone();
@@ -614,6 +613,77 @@ fn releasing_a_remote_pane_does_not_deadlock_on_the_transport_table() {
             .contains_key(&TerminalId::new(7)),
         "a released pane leaves the transport table whether or not the broker confirmed"
     );
+    assert!(backend.terminal_source_ref(TerminalId::new(7)).is_none());
+}
+
+#[tokio::test]
+async fn remote_source_reference_survives_reconnect_and_changes_on_replacement() {
+    use crate::pty_host::remote::conn::{Reconnected, Reconnector};
+    use std::os::unix::net::UnixStream;
+
+    struct ReconnectOnce(Mutex<Option<Reconnected>>);
+    impl Reconnector for ReconnectOnce {
+        fn reconnect(&self, host: &str, token: &str, _received: u64) -> Result<Reconnected> {
+            assert_eq!(host, "build-box");
+            assert_eq!(token, "broker-token");
+            self.0
+                .lock()
+                .unwrap()
+                .take()
+                .context("reconnect fixture was already used")
+        }
+    }
+
+    let backend = UnixPtyBackend::with_termios(None).unwrap();
+    let id = TerminalId::new(7);
+    backend.reserve_terminal_id(id);
+    assert!(backend.terminal_source_ref(id).is_none());
+    let (reconnected, _reconnected_peer) = UnixStream::pair().unwrap();
+    let reconnector = Arc::new(ReconnectOnce(Mutex::new(Some(Reconnected {
+        write_socket: reconnected.try_clone().unwrap(),
+        read_socket: reconnected,
+        dropped: 0,
+    }))));
+    let register = |socket: UnixStream, reconnector: Option<Arc<dyn Reconnector>>| {
+        let conn = Arc::new(
+            RemoteConn::new(
+                socket.try_clone().unwrap(),
+                "build-box".into(),
+                "broker-token".into(),
+                RunCommand::default(),
+                reconnector,
+            )
+            .unwrap(),
+        );
+        let reader = backend
+            .register_remote_terminal(
+                id,
+                conn.clone(),
+                socket,
+                Box::new(|_, _, _| {}),
+                RunCommand::default(),
+            )
+            .unwrap();
+        (conn, reader)
+    };
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let (connection, _reader) = register(socket, Some(reconnector));
+    let source = backend.terminal_source_ref(id).unwrap();
+    assert!(matches!(source, TerminalSourceRef::Opaque(_)));
+    assert_eq!(backend.question_supervisor(id), None);
+    let _reconnected_reader = connection.reconnect().unwrap();
+    assert_eq!(backend.terminal_source_ref(id).as_ref(), Some(&source));
+
+    backend.reset_terminal_id(id).unwrap();
+    assert!(backend.terminal_source_ref(id).is_none());
+    let (socket, _replacement_peer) = UnixStream::pair().unwrap();
+    let (_replacement, _reader) = register(socket, None);
+    let replacement = backend.terminal_source_ref(id).unwrap();
+    assert!(matches!(replacement, TerminalSourceRef::Opaque(_)));
+    assert_ne!(replacement, source);
+
+    backend.clear_terminal_id(id).unwrap();
+    assert!(backend.terminal_source_ref(id).is_none());
 }
 
 /// Re-executed as the pane command. Its first action is one TIOCGWINSZ;
@@ -715,7 +785,10 @@ fn transport_registration_applies_the_latest_resize_and_close_forgets_it() {
         .unwrap();
     let pty = openpty(None, None).unwrap();
     backend
-        .register_transport(id, PaneTransport::Local(Arc::new(pty.master)))
+        .register_transport(
+            id,
+            PaneTransport::Local(Arc::new(pty.master), TerminalSourceRef::new_opaque()),
+        )
         .unwrap();
     let mut actual: Winsize = unsafe { std::mem::zeroed() };
     assert_eq!(

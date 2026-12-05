@@ -65,7 +65,6 @@ fn every_field_changed() -> ScreenConfig {
         auto_layout: false,
         stacked_resize: false,
         stacked_pane_list: true,
-        agent_pane_min_size: Size { cols: 10, rows: 5 },
         agent_double_escape: true,
         advanced_mouse_actions: false,
         mouse_scroll_resize: false,
@@ -171,7 +170,6 @@ fn a_reload_applies_every_field_of_the_screen_config() {
         auto_layout,
         stacked_resize,
         stacked_pane_list,
-        agent_pane_min_size,
         agent_double_escape,
         advanced_mouse_actions,
         mouse_scroll_resize,
@@ -268,7 +266,6 @@ fn a_reload_applies_every_field_of_the_screen_config() {
     assert_eq!(screen.core.auto_layout, auto_layout);
     assert_eq!(*screen.core.stacked_resize.borrow(), stacked_resize);
     assert_eq!(*screen.core.stacked_pane_list.borrow(), stacked_pane_list);
-    assert_eq!(screen.core.agent_pane_min_size, agent_pane_min_size);
     assert_eq!(screen.core.agent_double_escape, agent_double_escape);
     assert_eq!(screen.core.advanced_mouse_actions, advanced_mouse_actions);
     assert_eq!(screen.core.mouse_scroll_resize, mouse_scroll_resize);

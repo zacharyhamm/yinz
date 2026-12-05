@@ -11,7 +11,7 @@ use crate::ServerInstruction;
 use std::time::Duration;
 use yinz_bus::os_input_output::{
     ClientTransport, RemotePanes, ServerEnvironment, SupervisorThemeHooks, TerminalIo,
-    TerminalProcesses, TerminalSupervision,
+    TerminalProcesses, TerminalSourceRef, TerminalSupervision,
 };
 use yinz_types::data::GetPaneCwdResponse;
 use yinz_types::data::GetPaneGitProbeResponse;
@@ -68,6 +68,7 @@ type ScreenReceiver = channels::Receiver<(ScreenInstruction, ErrorContext)>;
 #[derive(Clone)]
 struct MockOsApi {
     cwds: Arc<Mutex<HashMap<ProcessId, PathBuf>>>,
+    terminal_source_refs: Arc<Mutex<HashMap<TerminalId, TerminalSourceRef>>>,
     cmds: Arc<Mutex<HashMap<ProcessId, Vec<String>>>>,
     cmds_by_ppid: Arc<Mutex<HashMap<String, Vec<String>>>>,
     /// Every pid-addressed signal, recorded so a test can assert one was never
@@ -132,6 +133,7 @@ impl MockOsApi {
     fn new() -> Self {
         MockOsApi {
             cwds: Arc::new(Mutex::new(HashMap::new())),
+            terminal_source_refs: Default::default(),
             migration_owned: Default::default(),
             migration_reservations: Default::default(),
             cmds: Arc::new(Mutex::new(HashMap::new())),
@@ -451,6 +453,14 @@ impl TerminalProcesses for MockOsApi {
 }
 
 impl TerminalSupervision for MockOsApi {
+    fn terminal_source_ref(&self, terminal_id: TerminalId) -> Option<TerminalSourceRef> {
+        self.terminal_source_refs
+            .lock()
+            .unwrap()
+            .get(&terminal_id)
+            .cloned()
+    }
+
     fn owns_terminal_for_migration(&self, terminal_id: TerminalId) -> Result<bool> {
         Ok(self.migration_owned.lock().unwrap().contains(&terminal_id))
     }
@@ -4885,6 +4895,86 @@ fn overlay_launch_resolves_caller_metadata_separately_from_plugin_cwd() {
     };
     assert_eq!(caller_cwd, Some(PathBuf::from("/caller-plugin")));
     assert_eq!(caller_terminal_pane_id, None);
+}
+
+#[test]
+fn new_agent_alias_preserves_explicit_source_or_captures_the_focused_pair() {
+    use std::collections::BTreeMap;
+    use yinz_types::input::layout::{PluginAlias, RunPlugin, RunPluginLocation};
+    use yinz_types::input::plugins::{PluginAliases, PluginTag};
+    use yinz_types::pane_size::Size;
+
+    const ID: &str = "caller_terminal_pane_id";
+    const REFERENCE: &str = "caller_terminal_pane_ref";
+    let os = MockOsApi::new();
+    let explicit_reference = TerminalSourceRef::new_opaque();
+    let focused_reference = TerminalSourceRef::new_opaque();
+    os.terminal_source_refs.lock().unwrap().extend([
+        (TERMINAL_3, explicit_reference.clone()),
+        (TERMINAL_41, focused_reference.clone()),
+    ]);
+    let (mut pty, plugin_rx) = make_pty_with_plugin_receiver(os.clone());
+    pty.set_active_pane(Some(PaneId::Terminal(TERMINAL_41)), CLIENT_1);
+
+    let no_source = BTreeMap::new();
+    let id_only = BTreeMap::from([(ID.to_owned(), TERMINAL_3.to_string())]);
+    let reference_only = BTreeMap::from([(REFERENCE.to_owned(), explicit_reference.to_string())]);
+    let explicit_pair = BTreeMap::from([
+        (ID.to_owned(), TERMINAL_3.to_string()),
+        (REFERENCE.to_owned(), explicit_reference.to_string()),
+    ]);
+    let focused_pair = BTreeMap::from([
+        (ID.to_owned(), TERMINAL_41.to_string()),
+        (REFERENCE.to_owned(), focused_reference.to_string()),
+    ]);
+    for (definition, launch, expected, focused_has_reference) in [
+        (&explicit_pair, &no_source, &explicit_pair, true),
+        (&no_source, &explicit_pair, &explicit_pair, true),
+        (&id_only, &no_source, &id_only, true),
+        (&reference_only, &no_source, &reference_only, true),
+        (&no_source, &no_source, &focused_pair, true),
+        (&no_source, &no_source, &no_source, false),
+    ] {
+        if !focused_has_reference {
+            os.terminal_source_refs.lock().unwrap().remove(&TERMINAL_41);
+        }
+        let name = "agent-shortcut";
+        let aliases = PluginAliases::from_data(BTreeMap::from([(
+            name.into(),
+            RunPlugin {
+                location: RunPluginLocation::Yinz(PluginTag::new("new-agent")),
+                ..Default::default()
+            }
+            .with_configuration(definition.clone()),
+        )]));
+        let mut run = RunPluginOrAlias::Alias(PluginAlias::new(name, &Some(launch.clone()), None));
+        run.populate_run_plugin_if_needed(&aliases);
+        pty.fill_plugin_cwd(
+            None,
+            false,
+            false,
+            None,
+            run,
+            TabId::new(0),
+            None,
+            CLIENT_1,
+            Size::default(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let (PluginInstruction::Load(_, _, _, _, mut run, ..), _) = plugin_rx.try_recv().unwrap()
+        else {
+            panic!("expected a plugin load");
+        };
+        // The plugin loader resolves the alias again using the configuration sent by PTY.
+        run.populate_run_plugin_if_needed(&aliases);
+        assert_eq!(run.get_configuration().unwrap().inner(), expected);
+    }
 }
 
 #[test]

@@ -1,12 +1,6 @@
 #![cfg(unix)]
 //! Where a spawned agent pane lands, seen from a real session.
 //!
-//! `Screen::agent_pane_target` is unit-tested against the method, and once through the screen
-//! thread; what neither can say is that the tab bar shows the tab the agent was sent to and that
-//! the keyboard followed it there. On the harness's 120x24 terminal the viewport is 120x21, and
-//! one pane's share of it (1260 cells) already sits under the default 80x24 floor, so the first
-//! agent spawned is enough.
-
 use yinz_cli::args::CliAction;
 use yinz_integration_tests::{
     claim_first_terminal_and_wait_for_prompt, start_yinz, TestRunner, PROMPT, TERMINAL_SIZE,
@@ -24,8 +18,8 @@ fn cli_agent_spawn_preserves_keyboard_focus_in_current_existing_and_new_tabs() {
     let cases = [
         ("", "layout { tab name=\"original\" { pane; }; }", 1, 0, AgentPlacement::ControllerStack(yinz_types::pane_id::PaneId::Terminal(TerminalId::new(0))), false),
         ("agent_pane_min_columns 0", "layout { tab name=\"original\" { pane; } }", 1, 0, AgentPlacement::Automatic, false),
-        ("agent_pane_min_columns 50\nagent_pane_min_rows 20", "layout { tab name=\"original\" focus=true { pane; pane; }; tab name=\"spare\" { pane; }; }", 3, 1, AgentPlacement::Automatic, false),
-        ("", "layout { tab name=\"original\" { pane; } }", 1, 1, AgentPlacement::Automatic, true),
+        ("agent_pane_min_columns 50\nagent_pane_min_rows 20", "layout { tab name=\"original\" focus=true { pane; pane; }; tab name=\"spare\" { pane; }; }", 3, 0, AgentPlacement::Automatic, false),
+        ("", "layout { tab name=\"original\" { pane; } }", 1, 0, AgentPlacement::Automatic, false),
         ("", "layout { tab name=\"original\" { pane; }; }", 1, 0, AgentPlacement::Tab(TabId::new(0)), false),
         ("", "layout { tab name=\"original\" focus=true { pane; }; tab name=\"spare\" { pane; }; }", 2, 1, AgentPlacement::Tab(TabId::new(1)), false),
         ("agent_pane_min_columns 0", "layout { tab name=\"original\" { pane; }; }", 1, 1, AgentPlacement::NewTab(None), true),
@@ -197,10 +191,9 @@ fn new_pane_action(command: &[&str]) -> CliAction {
 }
 
 #[test]
-fn an_agent_spawned_into_a_tab_too_small_to_share_gets_a_tab_of_its_own_and_the_keyboard() {
+fn a_direct_agent_stays_in_the_default_layout_tab_and_gets_the_keyboard() {
     let mut yinz = start_yinz();
     let shell = claim_first_terminal_and_wait_for_prompt(&yinz);
-    // Something only the shell's tab shows, so its absence later proves that tab is off screen.
     shell.output(b"shellmarker");
     yinz.wait_until("the shell's marker is on screen", |grid_snapshot| {
         grid_snapshot.text.contains("shellmarker")
@@ -208,19 +201,10 @@ fn an_agent_spawned_into_a_tab_too_small_to_share_gets_a_tab_of_its_own_and_the_
 
     yinz.run_cli_action(new_pane_action(&["claude"]));
     let agent = yinz.expect_pty_spawn();
-    agent.output(PROMPT);
-    // The agent's title on the bar is not enough: until its pending layout lands,
-    // the shell's tab bar already lists it while the client still sees the shell.
-    // The shell's marker disappearing proves the client moved. A lone pane shows
-    // its title in the tab bar; its prompt must also be visible.
-    yinz.wait_until(
-        "the client is on the agent's tab and sees its prompt",
-        |grid_snapshot| {
-            grid_snapshot.text.contains("claude")
-                && !grid_snapshot.text.contains("shellmarker")
-                && grid_snapshot.text.contains("$ ")
-        },
-    );
+    agent.output(b"agentmarker$ ");
+    yinz.wait_until("the agent and shell are visible together", |snapshot| {
+        snapshot.text.contains("shellmarker") && snapshot.text.contains("agentmarker")
+    });
 
     let probe = b"agentprobe";
     yinz.send_stdin(probe);
@@ -233,9 +217,12 @@ fn an_agent_spawned_into_a_tab_too_small_to_share_gets_a_tab_of_its_own_and_the_
 }
 
 #[test]
-fn a_zero_floor_keeps_the_agent_in_the_tab_it_was_asked_for() {
+fn legacy_agent_minimum_settings_are_accepted() {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
-        .with_config("agent_pane_min_columns 0")
+        .with_config(
+            "agent_pane_min_columns 999
+agent_pane_min_rows 999",
+        )
         .start();
     let _shell = claim_first_terminal_and_wait_for_prompt(&yinz);
 
@@ -247,7 +234,7 @@ fn a_zero_floor_keeps_the_agent_in_the_tab_it_was_asked_for() {
     });
     assert!(
         !screen.text.contains("Tab #2"),
-        "the rule is off, so no tab was made:\n{}",
+        "the agent stayed in the original tab:\n{}",
         screen.text
     );
     yinz.quit();

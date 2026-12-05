@@ -3172,7 +3172,7 @@ pub fn apply_events_to_plugin(
 /// The instances running at one location whose configuration is the one asked for.
 ///
 /// **Compared without the caller context, not looked up by key.** The map is keyed on the whole
-/// `PluginUserConfiguration`, and `caller_cwd` / `caller_terminal_pane_id` are stamped onto that
+/// `PluginUserConfiguration`, and caller cwd and pane context are stamped onto that
 /// map by whoever asked for the launch rather than written by the user: the keybinding path writes
 /// both (`Pty::spawn_plugin`), a plugin asking for another plugin by url writes only the first
 /// (`yinz_exports::message_to_plugin`). An exact key lookup therefore failed to see a plugin

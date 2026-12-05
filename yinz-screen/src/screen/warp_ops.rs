@@ -1674,10 +1674,6 @@ impl Screen {
                 NewPanePlacement::Floating(None),
                 ClientTabIndexOrPaneId::ClientId(client_id),
             ),
-            // The tab is named rather than left as "wherever the client is": a warp's
-            // placement is the user's explicit choice, and `agent_pane_target` re-routes a
-            // client-relative agent pane out of a crowded tab while it honours a named one.
-            // Resolved now, on the screen thread, it is still the tab the client is looking at.
             WarpPlacement::FocusedTab => (
                 NewPanePlacement::Tiled {
                     direction: None,

@@ -868,6 +868,7 @@ impl Screen {
                     opening: state.agents.opening,
                     step: view,
                     source: live.pane.clone(),
+                    terminal_source: None,
                     action: AgentAction::Usage { provider },
                     values: vec![],
                     active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),

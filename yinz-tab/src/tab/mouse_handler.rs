@@ -1268,6 +1268,13 @@ impl MouseHandler {
             _ => None,
         };
         let context = ContextMenuContext {
+            pane_ref: match pane_id {
+                PaneId::Terminal(id) => tab
+                    .os_api
+                    .terminal_source_ref(id)
+                    .map(|reference| reference.to_string()),
+                PaneId::Plugin(_) => None,
+            },
             // Filled in by `Screen::open_context_menu`, which owns the counter.
             request_id: ContextMenuRequestId::new(0),
             client_id,

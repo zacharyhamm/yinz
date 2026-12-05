@@ -7960,6 +7960,7 @@ fn next_overlay_load(
                     cwd.or_else(|| Some(std::path::PathBuf::from("/focused"))),
                     Some(std::path::PathBuf::from("/focused")),
                     Some(yinz_types::internal_ids::TerminalId::new(7)),
+                    Some("abcdef012345".into()),
                 )
                 .unwrap();
         }
@@ -8729,6 +8730,9 @@ fn configured_overlay_initial_configuration_and_caller_metadata_survive_loading(
         assert_eq!(descriptor.configuration["unchanged"], "yes");
         assert_eq!(descriptor.configuration["caller_cwd"], "/explicit-caller");
         assert_eq!(descriptor.configuration["caller_terminal_pane_id"], "42");
+        assert!(!descriptor
+            .configuration
+            .contains_key("caller_terminal_pane_ref"));
         assert_eq!(descriptor.initial_cwd, Some("/plugin".into()));
         screen
             .pane_tab_loaded(id, index, generation, Ok((PluginId::new(100), request)))
@@ -8751,6 +8755,10 @@ fn configured_overlay_initial_configuration_and_caller_metadata_survive_loading(
         let (_, _, _, companion) = next_overlay_load(&mut screen, &ptys, &events);
         assert_eq!(companion.configuration["caller_cwd"], "/focused");
         assert_eq!(companion.configuration["caller_terminal_pane_id"], "7");
+        assert_eq!(
+            companion.configuration["caller_terminal_pane_ref"],
+            "abcdef012345"
+        );
         assert!(!companion.configuration.contains_key("width"));
     }
 }
@@ -8879,6 +8887,7 @@ fn configured_overlay_coalesced_loads_keep_originating_clients() {
                                 Some("/client-a".into()),
                                 Some("/client-a".into()),
                                 Some(TerminalId::new(7)),
+                                None,
                             )
                             .unwrap();
                     }
@@ -8891,6 +8900,7 @@ fn configured_overlay_coalesced_loads_keep_originating_clients() {
                         Some("/client-a".into()),
                         Some("/client-a".into()),
                         Some(TerminalId::new(7)),
+                        None,
                     )
                     .unwrap();
             }

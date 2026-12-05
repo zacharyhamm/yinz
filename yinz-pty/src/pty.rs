@@ -14,6 +14,7 @@ use std::time::Instant;
 use tokio::task::JoinHandle;
 use yinz_bus::pty_writer::PtyWriteInstruction;
 use yinz_runtime::errors::prelude::*;
+use yinz_types::agent::launch::LaunchReason;
 use yinz_types::command::PaneTarget;
 use yinz_types::data::{Event, NewPanePlacement, OriginatingPlugin};
 use yinz_types::input::command::{OpenFilePayload, RunCommand, TerminalAction};
@@ -1877,7 +1878,7 @@ impl Pty {
                 self.pending_terminal_spawns.remove(&id);
                 let launch_gate = self.bus.senders.launches.gate(id);
                 if let Some(gate) = &launch_gate {
-                    gate.revoke(yinz_types::agent::launch::LaunchReason::PlacementRevoked);
+                    gate.revoke(LaunchReason::PlacementRevoked);
                 }
 
                 self.pending_write_cancellations.remove(&id);
@@ -1887,7 +1888,16 @@ impl Pty {
                         .store(true, std::sync::atomic::Ordering::Release);
                 }
                 if let Some(mut completion) = self.pending_start_completions.remove(&id) {
-                    completion.set_error_message("pane closed during command startup".into());
+                    let message = match launch_gate
+                        .as_ref()
+                        .and_then(|gate| gate.snapshot().revoked)
+                    {
+                        Some(LaunchReason::SourceChanged) => {
+                            "source pane changed or is no longer available in this session"
+                        },
+                        _ => "pane closed during command startup",
+                    };
+                    completion.set_error_message(message.into());
                 }
                 // Dropping a queued rerun's completion notifies its waiter; the
                 // pane it asked about is gone.

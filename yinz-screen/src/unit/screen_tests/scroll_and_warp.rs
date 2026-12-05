@@ -680,9 +680,6 @@ fn an_adopted_focused_tab_pane_gets_focus_and_leaves_scroll_mode() {
             let mut mock_screen = MockScreen::new(size);
             let client_id = mock_screen.main_client_id;
             mock_screen.config.options.default_mode = Some(default_mode);
-            // Two panes would each get 800 cells, below this 1600-cell floor.
-            mock_screen.config.options.agent_pane_min_columns = Some(80);
-            mock_screen.config.options.agent_pane_min_rows = Some(20);
             let receiver = mock_screen.plugin_receiver.take().unwrap();
             let screen_thread = mock_screen.run(None, vec![]);
             let updates = Watched::new(vec![]);
@@ -930,12 +927,8 @@ fn an_adopted_pane_that_already_exited_is_held_or_closed_as_its_command_says() {
 
 #[test]
 fn an_adopted_agent_pane_lands_in_the_focused_tab_however_crowded_it_is() {
-    // The user asked for the focused tab. `agent_pane_target` moves a
-    // client-relative agent pane out of a tab whose share would fall below the
-    // floor; a warp's placement is not its to change.
     let client_id = ClientId::new(1);
     let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 20 });
-    screen.core.agent_pane_min_size = Size { cols: 40, rows: 10 };
     new_tab(&mut screen, 1, TabId::new(0));
     for pid in 2..5 {
         add_pane_to_tab(
@@ -948,7 +941,7 @@ fn an_adopted_agent_pane_lands_in_the_focused_tab_however_crowded_it_is() {
     let (to_plugin, plugin_receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
 
-    let (invoked_with, mut placement, target) = adopted_pane_new_pane(
+    let (_, _, target) = adopted_pane_new_pane(
         &mut screen,
         yinz_types::data::WarpPlacement::FocusedTab,
         client_id,
@@ -958,12 +951,6 @@ fn an_adopted_agent_pane_lands_in_the_focused_tab_however_crowded_it_is() {
         },
     );
     assert_eq!(target, ClientTabIndexOrPaneId::TabIndex(TabId::new(0)));
-    let placed = screen.agent_pane_target(invoked_with.as_ref(), &mut placement, false, target);
-    assert_eq!(
-        placed.target,
-        ClientTabIndexOrPaneId::TabIndex(TabId::new(0))
-    );
-    assert_eq!(placed.focus_after_placing, None);
     assert!(
         !plugin_receiver
             .try_iter()

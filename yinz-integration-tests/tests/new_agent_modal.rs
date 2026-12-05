@@ -71,8 +71,8 @@ fn duplicate_of_a_shell_notifies_without_showing_the_spawn_form() {
 
 fn duplicate_agent_shortcut(is_agent: bool) {
     const CONFIG: &str = r#"
-agent_pane_min_columns 0
-agent_pane_min_rows 0
+agent_pane_min_columns 80
+agent_pane_min_rows 24
 keybinds {
   normal {
     bind "Ctrl d" {
@@ -444,8 +444,8 @@ fn normal_agent_shortcut(action: &str, kind: &str) {
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(&format!(
             r#"
-agent_pane_min_columns 0
-agent_pane_min_rows 0
+agent_pane_min_columns 80
+agent_pane_min_rows 24
 keybinds {{
   normal {{
     bind "Ctrl b" {{
@@ -511,9 +511,10 @@ load_plugins clear-defaults=true {{ "yinz:agent-service"; }}
     );
     assert!(!original.is_exited());
     new.output(b"NEW AGENT\r\n");
-    yinz.wait_until("the picker closes onto the new pane", |s| {
-        s.contains("NEW AGENT") && !s.contains("Fork agent")
-    });
+    yinz.wait_until(
+        "the picker closes and both agent panes are visible in the source tab",
+        |s| s.contains("ORIGINAL AGENT") && s.contains("NEW AGENT") && !s.contains("Fork agent"),
+    );
     yinz.send_stdin(b"NEW INPUT");
     new.wait_for_stdin("the new pane receives focus", |s| s.ends_with(b"NEW INPUT"));
     assert!(!original.stdin_bytes().ends_with(b"NEW INPUT"));
@@ -529,8 +530,8 @@ fn context_menu_agent_actions_keep_each_clients_source_and_tab() {
             r#"
 mouse_mode true
 mirror_session false
-agent_pane_min_columns 0
-agent_pane_min_rows 0
+agent_pane_min_columns 80
+agent_pane_min_rows 24
 keybinds { normal { bind "Ctrl b" { GoToTab 2; }; }; }
 hooks { context_menu "yinz:context-menu"; }
 load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
@@ -687,5 +688,52 @@ load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
         s.contains("forking claude in alpha") && !s.contains("B DUPLICATE READY")
     });
     other.quit();
+    yinz.quit();
+}
+
+#[test]
+fn fork_refuses_a_foreign_source_reference_even_when_the_terminal_id_exists() {
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(
+            r#"
+keybinds {
+  normal {
+    bind "Ctrl b" {
+      LaunchOrFocusPlugin "new-agent" {
+        floating true
+        fork_focused true
+        caller_terminal_pane_id "0"
+        caller_terminal_pane_ref "ffffffffffff"
+      }
+    }
+  }
+}
+plugins { new-agent location="yinz:new-agent"; }
+load_plugins clear-defaults=true { "yinz:agent-service"; }
+"#,
+        )
+        .with_layout(LayoutInfo::Stringified(
+            r#"layout { pane command="claude" cwd="/host/topic"; }"#.into(),
+        ))
+        .start();
+    let source = yinz.expect_pty_spawn();
+    assert_eq!(source.terminal_id().get(), 0);
+    source.output(b"LOCAL AGENT\r\n");
+    yinz.wait_until("the local agent is visible", |s| s.contains("LOCAL AGENT"));
+    yinz.send_stdin(&keys::ctrl('b'));
+    yinz.wait_until("the fork picker opens", |s| {
+        s.contains("forking claude in topic")
+    });
+    yinz.send_stdin(&keys::TAB);
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("the fork picker reports the stale source", |s| {
+        s.contains("no longer available")
+    });
+    let terminals: Vec<_> = list_panes(&yinz)
+        .into_iter()
+        .filter(|entry| !entry.pane_info.is_plugin())
+        .collect();
+    assert_eq!(terminals.len(), 1, "{terminals:#?}");
+    assert!(!source.is_exited());
     yinz.quit();
 }

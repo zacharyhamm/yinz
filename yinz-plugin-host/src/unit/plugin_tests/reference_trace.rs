@@ -1,5 +1,7 @@
 //! Checked transcripts captured from the original guest engines before their removal.
 //! Replay executes typed host calls against the test's independent backend.
+pub(super) const FIXTURE_PANE_REF: &str = "abcdef012345";
+
 use crate::response::DecodedResponse;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -178,8 +180,16 @@ impl Trace {
         assert_eq!(transcript.version, 1);
         assert_eq!(transcript.engine, engine);
         assert_eq!(transcript.plugin, plugin);
+        let mut expected_configuration = transcript.configuration.clone();
+        if plugin == "new-agent"
+            && expected_configuration
+                .get("caller_terminal_pane_id")
+                .is_some()
+        {
+            expected_configuration["caller_terminal_pane_ref"] = json!(FIXTURE_PANE_REF);
+        }
         assert_eq!(
-            transcript.configuration,
+            expected_configuration,
             replace(configuration, &root, "<fixture-root>"),
             "reference configuration {}:",
             path.display()
@@ -219,6 +229,12 @@ impl Trace {
         legacy_project_fields(&mut input);
         legacy_duplicate_binding(&mut input);
         let mut expected_input = step.input.clone();
+        if self.transcript.plugin == "context-menu"
+            && let Some(context) =
+                expected_input.pointer_mut("/operation/update/ContextMenuRequested")
+        {
+            context["pane_ref"] = json!(FIXTURE_PANE_REF);
+        }
         default_recorded_pane_metadata(&mut expected_input);
         remove_retired_tab_binding(&mut expected_input);
         assert!(
@@ -238,7 +254,7 @@ impl Trace {
                 assert_eq!(call.reply, json!({"absent":true}));
                 continue;
             }
-            let recorded = match headless_adaptation(&self.transcript, &call.command) {
+            let recorded = match recorded_command_adaptation(&self.transcript, &call.command) {
                 Adapt::Keep => call.command.clone(),
                 Adapt::Skip => {
                     assert_eq!(call.reply, json!({"absent":true}));
@@ -325,9 +341,8 @@ enum Adapt {
     Skip,
     Rewrite(Value),
 }
-/// Plugins that declare no pane run headless, so their ports dropped the calls that only
-/// managed that pane. None of these calls had a reply.
-fn headless_adaptation(transcript: &Transcript, command: &Value) -> Adapt {
+/// Adapt recorded calls for headless plugins and the source pane carried by agent launches.
+fn recorded_command_adaptation(transcript: &Transcript, command: &Value) -> Adapt {
     let named = |name: &str| command.get(name).is_some() || command == &json!(name);
     match transcript.plugin.as_str() {
         "file-finder" if named("HideSelf") => Adapt::Skip,
@@ -336,6 +351,17 @@ fn headless_adaptation(transcript: &Transcript, command: &Value) -> Adapt {
             if let Some(events) = command.get_mut("Subscribe").and_then(Value::as_array_mut) {
                 events.retain(|event| event != "PaneUpdate");
             }
+            Adapt::Rewrite(command)
+        },
+        "new-agent" if named("OpenCommandPaneNearPlugin") => {
+            let mut command = command.clone();
+            let source = transcript.configuration["caller_terminal_pane_id"]
+                .as_str()
+                .unwrap();
+            command["OpenCommandPaneNearPlugin"][1]["agent_source_pane"] =
+                json!(format!("terminal_{source}"));
+            command["OpenCommandPaneNearPlugin"][1]["agent_source_pane_ref"] =
+                json!(FIXTURE_PANE_REF);
             Adapt::Rewrite(command)
         },
         "new-agent" if named("HideSelf") => Adapt::Skip,
@@ -466,7 +492,7 @@ fn reference_trace_rejects_changed_inputs_and_unconsumed_steps() {
 }
 
 #[test]
-fn reference_trace_drops_only_the_pane_calls_of_headless_ports() {
+fn reference_trace_adapts_headless_panes_and_agent_sources() {
     let transcript = |plugin: &str, configuration: Value| Transcript {
         version: 1,
         engine: "wasm".into(),
@@ -477,10 +503,10 @@ fn reference_trace_drops_only_the_pane_calls_of_headless_ports() {
     };
     let finder = transcript("file-finder", json!({}));
     assert!(matches!(
-        headless_adaptation(&finder, &json!("HideSelf")),
+        recorded_command_adaptation(&finder, &json!("HideSelf")),
         Adapt::Skip
     ));
-    let Adapt::Rewrite(subscribe) = headless_adaptation(
+    let Adapt::Rewrite(subscribe) = recorded_command_adaptation(
         &finder,
         &json!({"Subscribe":["PaneClosed","PaneUpdate","PluginConfigurationChanged"]}),
     ) else {
@@ -495,26 +521,28 @@ fn reference_trace_drops_only_the_pane_calls_of_headless_ports() {
     let duplicate = transcript("new-agent", json!({"duplicate_focused":"true"}));
     for command in [json!("HideSelf"), selectable.clone(), rename.clone()] {
         assert!(matches!(
-            headless_adaptation(&duplicate, &command),
+            recorded_command_adaptation(&duplicate, &command),
             Adapt::Skip
         ));
     }
     let modal = transcript("new-agent", json!({}));
     assert!(matches!(
-        headless_adaptation(&modal, &json!("HideSelf")),
+        recorded_command_adaptation(&modal, &json!("HideSelf")),
         Adapt::Skip
     ));
     for command in [selectable.clone(), rename] {
-        assert!(matches!(headless_adaptation(&modal, &command), Adapt::Keep));
-    }
-    for plugin in ["strider", "agent-service"] {
         assert!(matches!(
-            headless_adaptation(&transcript(plugin, json!({})), &json!("HideSelf")),
+            recorded_command_adaptation(&modal, &command),
             Adapt::Keep
         ));
     }
-    // The checked fixtures this adaptation touches: every file-finder trace and five
-    // new-agent traces. A new or missing match means the adaptation drifted.
+    for plugin in ["strider", "agent-service"] {
+        assert!(matches!(
+            recorded_command_adaptation(&transcript(plugin, json!({})), &json!("HideSelf")),
+            Adapt::Keep
+        ));
+    }
+    // Every file-finder trace and seven new-agent traces use these adaptations.
     let directory =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/unit/plugin_tests/fixtures/reference/wasm");
     let mut adapted = vec![];
@@ -522,7 +550,7 @@ fn reference_trace_drops_only_the_pane_calls_of_headless_ports() {
         let path = entry.unwrap().path();
         let transcript: Transcript =
             serde_json::from_reader(GzDecoder::new(std::fs::File::open(&path).unwrap())).unwrap();
-        let changes = |command: &Value| match headless_adaptation(&transcript, command) {
+        let changes = |command: &Value| match recorded_command_adaptation(&transcript, command) {
             Adapt::Keep => false,
             Adapt::Skip => true,
             Adapt::Rewrite(rewritten) => rewritten != *command,
@@ -536,8 +564,8 @@ fn reference_trace_drops_only_the_pane_calls_of_headless_ports() {
         }
     }
     assert_eq!(adapted.iter().filter(|p| *p == "file-finder").count(), 20);
-    assert_eq!(adapted.iter().filter(|p| *p == "new-agent").count(), 5);
-    assert_eq!(adapted.len(), 25);
+    assert_eq!(adapted.iter().filter(|p| *p == "new-agent").count(), 7);
+    assert_eq!(adapted.len(), 27);
 }
 
 #[test]

@@ -2168,9 +2168,7 @@ fn recompute_tab_size_instruction_survives_resize_failure_and_schedules_recovery
     bus.senders.session = mock.session_metadata.senders.session.clone();
     bus.senders.context = Some(test_context());
     let attributes = mock.client_attributes.clone();
-    let mut config = mock.config.clone();
-    config.options.agent_pane_min_columns = Some(0);
-    config.options.agent_pane_min_rows = Some(0);
+    let config = mock.config.clone();
     let thread = std::thread::spawn(move || {
         screen_thread_main(
             None,

@@ -43,7 +43,6 @@ pub(super) fn environment(command: &mut Command, root: &Path) {
         .env("TMPDIR", root.join("tmp"))
         .env("YINZ_SOCKET_DIR", root.join("sockets"))
         .env("YINZ_SESSION_NAME", "plugin-test")
-        .env("YINZ_DISABLE_PTY_HOST", "1")
         .env("PS1", "yinz-test> ")
         .env("SHELL", "/bin/sh")
         .env("TERM", "xterm-256color");
@@ -590,7 +589,10 @@ impl Controller {
                 self.size = dimensions(&arg, self.size)?;
                 self.grid.change_size(self.size.rows, self.size.cols);
                 // Disposable sessions never recover metadata; do not schedule durable checkpoints.
-                let mut config = "mouse_mode true\ndetachable_panes false\nsession_serialization false\ndisable_session_metadata true\ndefault_shell \"/bin/sh\"\n".to_owned();
+                let detachable_panes = arg["detachablePanes"] == true;
+                let mut config = format!(
+                    "mouse_mode true\ndetachable_panes {detachable_panes}\nsession_serialization false\ndisable_session_metadata true\ndefault_shell \"/bin/sh\"\n"
+                );
                 let entry = loader.entry_path()?;
                 config.push_str(&format!(
                     "user_plugin_dir {}\n",

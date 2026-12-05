@@ -150,7 +150,7 @@ pub(super) fn plugin_with_source(
 
 fn source() -> Value {
     json!({
-        "request_id": 10, "pane_id": {"Terminal": 7},
+        "request_id": 10, "pane_id": {"Terminal": 7}, "pane_ref": "abcdef012345",
         "items": [{"id": 1, "label": "Custom action"}],
         "selected_text": null, "link": null,
     })
@@ -292,7 +292,7 @@ fn context_menu_agent_selection_rechecks_the_clicked_pane() {
             assert_eq!(
                 launch["plugin"]["RunPlugin"]["configuration"],
                 json!({
-                    "caller_terminal_pane_id": "7", flag: "true", "overlay": "true", "modal": "true",
+                    "caller_terminal_pane_id": "7", "caller_terminal_pane_ref": "abcdef012345", flag: "true", "overlay": "true", "modal": "true",
                 })
             );
         }

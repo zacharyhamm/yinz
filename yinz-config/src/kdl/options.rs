@@ -1002,16 +1002,10 @@ pub fn to_kdl(value: &Options, add_comments: bool) -> Vec<KdlNode> {
         Some((DEFAULT_AGENT_PANE_MIN_COLUMNS as i64).into()),
         if value.agent_pane_min_columns.is_none() {
             concat!(
-            " \n",
-            "// The smallest tiled pane worth giving a newly spawned coding agent, as a terminal\n",
-            "// size. Before an agent pane joins a tab, yinz projects the area each tiled pane\n",
-            "// would have if the tab's tiled panes (floating ones aside) shared the viewport\n",
-            "// equally, and compares it with columns x rows. A tab that would fall below it\n",
-            "// sends the agent to the roomiest other tab that stays above it, or to a new tab.\n",
-            "// Set either to 0 to always open agents where they were asked for.\n",
-            "// Default: 80 and 24\n",
-            "// \n",
-        )
+                " \n",
+                "// Legacy settings accepted for compatibility. They no longer affect agent pane placement.\n",
+                "//\n",
+            )
         } else {
             ""
         },

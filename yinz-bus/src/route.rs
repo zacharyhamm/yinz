@@ -54,6 +54,8 @@ pub struct NotificationEnd {
     pub launch: Option<std::sync::Arc<crate::agent_launch::LaunchGate>>,
     /// Entries a managed launch writes to its pane when Screen places it.
     pub pane_metadata: yinz_types::data::PaneMetadataMap,
+    /// The source of a duplicate or fork, checked by Screen before placement.
+    pub agent_source: Option<crate::os_input_output::TerminalSource>,
     placement_pending: bool,
     /// Reported as the error when the handle drops before an owner confirms: see
     /// `require_confirmation`.
@@ -99,6 +101,7 @@ impl Clone for NotificationEnd {
             wait_for_agent_start: self.wait_for_agent_start,
             launch: self.launch.clone(),
             pane_metadata: self.pane_metadata.clone(),
+            agent_source: self.agent_source.clone(),
             placement_pending: self.placement_pending,
             unconfirmed_failure: self.unconfirmed_failure.clone(),
             switch_source_retained: self.switch_source_retained,
@@ -123,6 +126,7 @@ impl NotificationEnd {
             wait_for_agent_start: false,
             launch: None,
             pane_metadata: Default::default(),
+            agent_source: None,
             placement_pending: false,
             unconfirmed_failure: None,
             switch_source_retained: false,
@@ -188,7 +192,7 @@ impl NotificationEnd {
         completions
     }
 
-    /// Keep Screen's placement result (including automatic tab selection) and
+    /// Keep Screen's placement result and
     /// acknowledge only after the process has started as well. Each owner gets
     /// its own handle, so neither can complete the caller on its own.
     pub fn split_for_startup(mut self) -> (Self, Self) {
@@ -244,6 +248,7 @@ impl NotificationEnd {
             wait_for_agent_start: false,
             launch: None,
             pane_metadata: Default::default(),
+            agent_source: None,
             placement_pending: false,
             unconfirmed_failure: None,
             switch_source_retained: false,

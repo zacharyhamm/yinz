@@ -27,6 +27,25 @@ impl Screen {
         terminal: TerminalId,
         command: RunCommand,
     ) -> Option<TerminalSize> {
+        if let Some(source) = self
+            .core
+            .managed_reservations
+            .get(&terminal)
+            .and_then(|reservation| reservation.source.as_ref())
+        {
+            let source_pane = source.pane_id();
+            if self.core.tab_containing_pane(source_pane).is_none()
+                || self.core.terminal_source(source_pane).as_ref() != Some(source)
+            {
+                self.core
+                    .bus
+                    .senders
+                    .launches
+                    .gate(terminal)?
+                    .revoke(LaunchReason::SourceChanged);
+                return None;
+            }
+        }
         let size = self.validate_launch_slot(terminal).ok()?;
         let pane_id = PaneId::Terminal(terminal);
         let pane = self

@@ -399,10 +399,10 @@ pub(super) const TILED: NewPanePlacement = NewPanePlacement::Tiled {
     borderless: None,
 };
 
-/// `placement` picks the tab. A tiled pane may
-/// be redirected to a roomier tab (`Screen::agent_pane_target`).
+/// Explicit placement picks the destination. An automatic source-based launch follows its pane.
 pub(super) fn spawn_agent_prepared(
     placement: yinz_types::agent::control::AgentPlacement,
+    source_pane: Option<yinz_bus::os_input_output::TerminalSource>,
     spec: AgentSpawnSpec,
     client_id: crate::ClientId,
     senders: &ThreadSenders,
@@ -418,7 +418,7 @@ pub(super) fn spawn_agent_prepared(
         new_project: None,
         metadata: Default::default(),
     };
-    let response = super::launch_transaction::launch_with_prepare(
+    let response = super::launch_transaction::launch_with_preflight(
         format!(
             "{}.{}",
             yinz_bus::agent_launch::server_instance(),
@@ -431,7 +431,14 @@ pub(super) fn spawn_agent_prepared(
         OpeningPromptPolicy::Reject,
         None,
         None,
-        Some(Box::new(prepare)),
+        super::launch_transaction::LaunchSource::Cli,
+        |_| {
+            Ok(super::launch_transaction::LaunchPreflight {
+                source_pane,
+                prepare: Some(Box::new(prepare)),
+                ..Default::default()
+            })
+        },
     );
     if response.outcome == AgentOutcome::Ok {
         response
@@ -454,6 +461,7 @@ pub(super) enum OpeningPromptPolicy {
 
 pub(super) fn spawn_agent_prepared_with_gate(
     placement: yinz_types::agent::control::AgentPlacement,
+    source_pane: Option<yinz_bus::os_input_output::TerminalSource>,
     mut spec: AgentSpawnSpec,
     client_id: crate::ClientId,
     senders: &ThreadSenders,
@@ -516,6 +524,9 @@ pub(super) fn spawn_agent_prepared_with_gate(
             )
         },
     );
+    let preferred = source_pane.as_ref().map_or(preferred, |source| {
+        ClientTabIndexOrPaneId::PaneId(source.pane_id())
+    });
     let target = destination.as_ref().map_or(preferred, |p| {
         ClientTabIndexOrPaneId::TabIndexNoFocus(p.tab_id)
     });
@@ -531,6 +542,7 @@ pub(super) fn spawn_agent_prepared_with_gate(
     let mut completion = NotificationEnd::new(tx);
     completion.launch = Some(gate.clone());
     completion.pane_metadata = pane_metadata;
+    completion.agent_source = source_pane;
     completion.agent_tab = destination.clone();
     completion.created_tab_id = resources.created_tab_id;
     senders

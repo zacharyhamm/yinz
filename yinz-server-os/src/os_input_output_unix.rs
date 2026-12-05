@@ -1,6 +1,6 @@
 use crate::os_input_output::command_exists;
 use crate::PaneId;
-use yinz_bus::os_input_output::{AdoptedTerminal, AsyncReader};
+use yinz_bus::os_input_output::{AdoptedTerminal, AsyncReader, TerminalSourceRef};
 use yinz_types::internal_ids::ProcessId;
 use yinz_types::internal_ids::TerminalId;
 use yinz_types::pane_size::TerminalSize;
@@ -293,10 +293,10 @@ pub(crate) enum PaneTransport {
     /// in-process `openpty` or over `SCM_RIGHTS` from a local supervisor.
     /// Shared with the reader and in-flight writes so aborting a reader cannot
     /// leave a recycled descriptor number in the transport table.
-    Local(Arc<OwnedFd>),
+    Local(Arc<OwnedFd>, TerminalSourceRef),
     /// A pty owned by a broker on another machine. There is no descriptor and no
     /// usable pid on this side; every operation is a frame on the connection.
-    Remote(Arc<RemoteConn>),
+    Remote(Arc<RemoteConn>, TerminalSourceRef),
 }
 
 impl PaneTransport {
@@ -307,15 +307,22 @@ impl PaneTransport {
     /// own answer rather than "no fd".
     fn local_fd(&self) -> Option<Arc<OwnedFd>> {
         match self {
-            PaneTransport::Reserved | PaneTransport::Remote(_) => None,
-            PaneTransport::Local(fd) => Some(fd.clone()),
+            PaneTransport::Reserved | PaneTransport::Remote(..) => None,
+            PaneTransport::Local(fd, _) => Some(fd.clone()),
         }
     }
 
     fn remote(&self) -> Option<&Arc<RemoteConn>> {
         match self {
-            PaneTransport::Reserved | PaneTransport::Local(_) => None,
-            PaneTransport::Remote(conn) => Some(conn),
+            PaneTransport::Reserved | PaneTransport::Local(..) => None,
+            PaneTransport::Remote(conn, _) => Some(conn),
+        }
+    }
+
+    fn source_ref(&self) -> Option<&TerminalSourceRef> {
+        match self {
+            Self::Reserved => None,
+            Self::Local(_, reference) | Self::Remote(_, reference) => Some(reference),
         }
     }
 }
@@ -538,16 +545,26 @@ impl UnixPtyBackend {
         )
     }
 
+    pub fn terminal_source_ref(&self, id: TerminalId) -> Option<TerminalSourceRef> {
+        self.terminal_id_to_transport
+            .lock()
+            .ok()?
+            .get(&id)?
+            .source_ref()
+            .cloned()
+    }
+
     /// Terminate every supervisor this server still owns after pane teardown.
     pub fn shutdown_pty_hosts(&self) {
         let Ok(_ownership) = self.ownership.lock() else {
             return;
         };
-        let handles: Vec<PtyHostHandle> = match self.terminal_id_to_host.lock() {
-            Ok(mut hosts) => std::mem::take(&mut *hosts).into_values().collect(),
+        let handles = match self.terminal_id_to_host.lock() {
+            Ok(mut hosts) => std::mem::take(&mut *hosts),
             Err(_) => return,
         };
-        for mut handle in handles {
+        for (id, mut handle) in handles {
+            self.forget_reserved_terminal_id(id);
             self.record_shutdown_processes(&handle).non_fatal();
             handle.terminate();
         }
@@ -660,6 +677,11 @@ impl UnixPtyBackend {
         let _ownership = self.ownership.lock().to_anyhow()?;
         // A re-run reuses the terminal_id, so an earlier supervisor for it would
         // otherwise be orphaned with nobody left holding its control channel.
+        self.terminal_id_to_transport
+            .lock()
+            .to_anyhow()
+            .context("reserve terminal transport for spawn")?
+            .insert(terminal_id, PaneTransport::Reserved);
         self.terminate_host(terminal_id);
         let initial_size = self.terminal_size(terminal_id)?.or(initial_size);
         if let Some(size) = initial_size {
@@ -681,7 +703,11 @@ impl UnixPtyBackend {
                         RawFdAsyncReader::new(master_fd.clone())
                             .map_err(|e| anyhow!("failed to create async reader: {}", e))?,
                     ) as Box<dyn AsyncReader>;
-                    self.register_transport(terminal_id, PaneTransport::Local(master_fd))?;
+                    let reference = TerminalSourceRef::Supervisor(spawned.handle.host_id.clone());
+                    self.register_transport(
+                        terminal_id,
+                        PaneTransport::Local(master_fd, reference),
+                    )?;
                     self.terminal_id_to_host
                         .lock()
                         .to_anyhow()?
@@ -724,7 +750,10 @@ impl UnixPtyBackend {
             RawFdAsyncReader::new(pid_primary.clone())
                 .map_err(|e| anyhow::anyhow!("failed to create async reader: {}", e))?,
         ) as Box<dyn AsyncReader>;
-        self.register_transport(terminal_id, PaneTransport::Local(pid_primary))?;
+        self.register_transport(
+            terminal_id,
+            PaneTransport::Local(pid_primary, TerminalSourceRef::new_opaque()),
+        )?;
         Ok((async_reader, child_pid))
     }
 
@@ -762,11 +791,12 @@ impl UnixPtyBackend {
                 .lock()
                 .to_anyhow()?
                 .insert(terminal_id, size);
-            if let PaneTransport::Remote(conn) = transport {
+            if let PaneTransport::Remote(conn, _) = transport {
                 let conn = conn.clone();
                 // Sending over a slow link must not hold every other pane's I/O.
                 drop(transports);
-                Self::resize_transport(&PaneTransport::Remote(conn), size)
+                conn.resize(size.into())
+                    .context("resize remote terminal")
                     .with_context(err_context)?;
             } else {
                 Self::resize_transport(transport, size).with_context(err_context)?;
@@ -787,7 +817,7 @@ impl UnixPtyBackend {
     fn resize_transport(transport: &PaneTransport, size: TerminalSize) -> Result<()> {
         match transport {
             PaneTransport::Reserved => Ok(()),
-            PaneTransport::Local(fd) => crate::pty_host::terminal::resize(
+            PaneTransport::Local(fd, _) => crate::pty_host::terminal::resize(
                 fd.as_raw_fd(),
                 &Winsize {
                     ws_col: size.cols,
@@ -797,7 +827,7 @@ impl UnixPtyBackend {
                 },
             )
             .context("resize local terminal"),
-            PaneTransport::Remote(conn) => {
+            PaneTransport::Remote(conn, _) => {
                 conn.resize(size.into()).context("resize remote terminal")
             },
         }
@@ -859,8 +889,8 @@ impl UnixPtyBackend {
             .with_context(err_context)?
             .get(&terminal_id)
         {
-            Some(PaneTransport::Local(fd)) => Target::Local(fd.clone()),
-            Some(PaneTransport::Remote(conn)) => Target::Remote(conn.clone()),
+            Some(PaneTransport::Local(fd, _)) => Target::Local(fd.clone()),
+            Some(PaneTransport::Remote(conn, _)) => Target::Remote(conn.clone()),
             // Local and remote panes can receive input before startup finishes.
             // Apply backpressure so the PTY writer retains it until registration.
             Some(PaneTransport::Reserved) => return Ok(0),
@@ -885,14 +915,14 @@ impl UnixPtyBackend {
             .with_context(err_context)?
             .get(&terminal_id)
         {
-            Some(PaneTransport::Local(fd)) => termios::tcdrain(fd).with_context(err_context),
+            Some(PaneTransport::Local(fd, _)) => termios::tcdrain(fd).with_context(err_context),
             // "Wait until the kernel has handed every queued byte to the
             // terminal" does not survive the trip: the queue that matters is on
             // the far side, and answering would cost a round trip on the pty
             // thread to tell the caller something it cannot act on. Nothing
             // calls this today; a remote pane says "drained" rather than
             // pretending to a synchronisation it cannot provide.
-            Some(PaneTransport::Remote(_)) => Ok(()),
+            Some(PaneTransport::Remote(..)) => Ok(()),
             Some(PaneTransport::Reserved) => Ok(()),
             None => Err(anyhow!("could not find raw file descriptor")).with_context(err_context),
         }
@@ -955,7 +985,16 @@ impl UnixPtyBackend {
             reader = reader.on_agent_report(cb);
         }
         let reader = Box::new(reader) as Box<dyn AsyncReader>;
-        self.register_transport(terminal_id, PaneTransport::Remote(conn))?;
+        // Reconnect replaces the sockets inside this connection, leaving this reference intact.
+        let _ownership = self
+            .ownership
+            .lock()
+            .to_anyhow()
+            .context("lock remote pane registration")?;
+        self.register_transport(
+            terminal_id,
+            PaneTransport::Remote(conn, TerminalSourceRef::new_opaque()),
+        )?;
         Ok(reader)
     }
 
@@ -1090,8 +1129,12 @@ impl UnixPtyBackend {
     pub fn forget_reserved_terminal_id(&self, terminal_id: TerminalId) {
         self.terminal_id_to_transport
             .lock()
-            .unwrap()
-            .remove(&terminal_id);
+            .to_anyhow()
+            .map(|mut transports| {
+                transports.remove(&terminal_id);
+            })
+            .context("forget terminal transport")
+            .non_fatal();
         self.terminal_sizes
             .lock()
             .to_anyhow()
@@ -1160,7 +1203,6 @@ impl UnixPtyBackend {
         // every path that closes a pane — ClosePane, CloseTab, spawn failures,
         // `Drop for Pty` at session shutdown — goes through it. Terminating here
         // means no changes are needed in pty.rs or screen.rs.
-        self.terminate_host(terminal_id);
         let removed = {
             let mut transports = self.terminal_id_to_transport.lock().to_anyhow()?;
             if rerun {
@@ -1170,10 +1212,11 @@ impl UnixPtyBackend {
                 transports.remove(&terminal_id)
             }
         };
+        self.terminate_host(terminal_id);
         // A remote pane's supervisor is on the far machine, so `terminate_host`
         // above cannot reach it. Without this the pane would leave a live
         // process and a live broker behind on every ordinary close.
-        if let Some(PaneTransport::Remote(conn)) = removed {
+        if let Some(PaneTransport::Remote(conn, _)) = removed {
             conn.terminate()
                 .with_context(|| format!("failed to terminate remote pane {terminal_id}"))?;
         }
@@ -1197,6 +1240,7 @@ impl UnixPtyBackend {
         terminal_id: TerminalId,
         budget: Duration,
     ) -> Result<ReleasedPane> {
+        let ownership = self.ownership.lock().to_anyhow()?;
         // A remote pane is asked about first, because the miss below is not the
         // truth about one: its supervisor exists, it is simply on the far side
         // of a broker and was never going to be in this map.
@@ -1216,10 +1260,11 @@ impl UnixPtyBackend {
             .and_then(|transport| transport.remote())
             .cloned();
         if let Some(conn) = remote {
+            self.forget_reserved_terminal_id(terminal_id);
+            drop(ownership);
             return self.release_remote_terminal_for_warp(terminal_id, conn, budget);
         }
 
-        let _ownership = self.ownership.lock().to_anyhow()?;
         let handle = self
             .terminal_id_to_host
             .lock()
@@ -1230,9 +1275,8 @@ impl UnixPtyBackend {
                     "terminal_{terminal_id} has no transferable pty-host supervisor; its process cannot be safely moved"
                 )
             })?;
-        let released = handle.release();
         self.forget_reserved_terminal_id(terminal_id);
-        Ok(ReleasedPane::Local(released))
+        Ok(ReleasedPane::Local(handle.release()))
     }
 
     /// Whether [`Self::release_terminal_for_warp`] would work, asked while the
@@ -1387,11 +1431,8 @@ impl UnixPtyBackend {
         // to a broker should ever need; the budget is what the caller is still
         // prepared to wait. Spending longer than the second would answer a
         // question nobody is listening for any more.
-        let released = conn
-            .release_for_warp(budget.min(REMOTE_RELEASE_TIMEOUT))
-            .with_context(|| format!("failed to hand remote pane {terminal_id} over"));
-        self.forget_reserved_terminal_id(terminal_id);
-        released?;
+        conn.release_for_warp(budget.min(REMOTE_RELEASE_TIMEOUT))
+            .with_context(|| format!("failed to hand remote pane {terminal_id} over"))?;
         Ok(ReleasedPane::Remote(ReleasedRemotePane {
             host: conn.host().to_owned(),
             pane_token: conn.pane_token().to_owned(),
@@ -1458,10 +1499,11 @@ impl UnixPtyBackend {
             RawFdAsyncReader::new(master_fd.clone())
                 .map_err(|e| anyhow!("failed to create async reader: {}", e))?,
         ) as Box<dyn AsyncReader>;
+        let reference = TerminalSourceRef::Supervisor(attached.handle.host_id.clone());
         self.terminal_id_to_transport
             .lock()
             .to_anyhow()?
-            .insert(terminal_id, PaneTransport::Local(master_fd));
+            .insert(terminal_id, PaneTransport::Local(master_fd, reference));
         self.terminal_id_to_host
             .lock()
             .to_anyhow()?

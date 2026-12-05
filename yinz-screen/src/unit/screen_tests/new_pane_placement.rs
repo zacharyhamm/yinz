@@ -255,7 +255,8 @@ fn new_pane_after_initial_layout_completes_immediately() {
 #[test]
 fn deferred_startup_pane_is_closed_if_initial_destination_closes_or_fails() {
     use crate::screen::thread_main::{replay_pending_pane_event, PendingEvents};
-    for failed in [false, true] {
+    use yinz_types::agent::launch::LaunchReason;
+    for (failed, managed) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
         let (tx, instructions) = yinz_runtime::channels::unbounded();
         screen.core.bus.senders.to_pty = Some(yinz_runtime::channels::SenderWithContext::new(tx));
@@ -264,6 +265,14 @@ fn deferred_startup_pane_is_closed_if_initial_destination_closes_or_fails() {
         let pane = PaneId::Terminal(TerminalId::new(9));
         let mut pending = PendingEvents::default();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut completion = crate::route::NotificationEnd::new(tx);
+        let gate = managed.then(|| {
+            std::sync::Arc::new(yinz_bus::agent_launch::LaunchGate::new(
+                "startup".into(),
+                false,
+            ))
+        });
+        completion.launch = gate.clone();
         screen
             .place_new_pane(
                 pane,
@@ -273,11 +282,12 @@ fn deferred_startup_pane_is_closed_if_initial_destination_closes_or_fails() {
                 NewPanePlacement::default(),
                 false,
                 ClientTabIndexOrPaneId::ClientId(client),
-                Some(crate::route::NotificationEnd::new(tx)),
+                Some(completion),
                 false,
                 &mut pending,
             )
             .unwrap();
+        pending.waiting_for_pane.insert(pane, vec![]);
         screen
             .new_tab(tab, (vec![], vec![]), None, Some(client))
             .unwrap();
@@ -289,12 +299,25 @@ fn deferred_startup_pane_is_closed_if_initial_destination_closes_or_fails() {
         for event in std::mem::take(&mut pending.waiting_for_tab) {
             replay_pending_pane_event(&mut screen, event, &mut pending).unwrap();
         }
-        assert!(rx.try_recv().unwrap().error_message.is_some());
+        assert!(rx
+            .try_recv()
+            .unwrap()
+            .error_message
+            .unwrap()
+            .contains("destination tab no longer exists"));
+        if let Some(gate) = gate {
+            assert_eq!(
+                gate.snapshot().revoked,
+                Some(LaunchReason::DestinationClosed)
+            );
+            assert!(gate.snapshot().slot.is_none());
+        }
         assert!(
             pending.waiting_for_tab.is_empty(),
             "closed destinations are not startup"
         );
         assert!(screen.tab_containing_pane(pane).is_none());
+        assert!(!pending.waiting_for_pane.contains_key(&pane));
         assert!(instructions.try_iter().any(|(instruction, _)| matches!(instruction, PtyInstruction::ClosePane(id, _) if id == pane)), "rejected startup process must be closed");
     }
 }

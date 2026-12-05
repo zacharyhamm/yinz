@@ -3,7 +3,7 @@
 
 use crate::{ClientId, PaneId};
 use yinz_types::internal_ids::TerminalId;
-use yinz_types::internal_ids::{ProcessId, SessionName};
+use yinz_types::internal_ids::{ProcessId, SessionName, SupervisorId};
 
 use interprocess::local_socket::Stream as LocalSocketStream;
 
@@ -185,8 +185,58 @@ pub trait TerminalProcesses: Send + Sync {
     }
 }
 
+/// The identity of a registered pane transport for source-based agent launches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalSourceRef {
+    Supervisor(SupervisorId),
+    Opaque(uuid::Uuid),
+}
+
+impl TerminalSourceRef {
+    pub fn new_opaque() -> Self {
+        Self::Opaque(uuid::Uuid::new_v4())
+    }
+
+    /// Decode the reference carried in builtin plugin configuration.
+    pub fn parse(reference: &str) -> Option<Self> {
+        if reference.len() == 12 && reference.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            // Supervisor IDs are lowercase; compare a hand-written reference the same way.
+            Some(Self::Supervisor(SupervisorId::new(
+                reference.to_ascii_lowercase(),
+            )))
+        } else {
+            uuid::Uuid::parse_str(reference).ok().map(Self::Opaque)
+        }
+    }
+}
+
+impl std::fmt::Display for TerminalSourceRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Supervisor(id) => id.fmt(f),
+            Self::Opaque(id) => id.fmt(f),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalSource {
+    pub terminal_id: TerminalId,
+    pub reference: TerminalSourceRef,
+}
+
+impl TerminalSource {
+    pub fn pane_id(&self) -> PaneId {
+        PaneId::Terminal(self.terminal_id)
+    }
+}
+
 /// Supervised terminal lifecycle, callbacks, and ownership transfers.
 pub trait TerminalSupervision: Send + Sync {
+    /// The source reference for the transport currently registered to this terminal.
+    fn terminal_source_ref(&self, _terminal_id: TerminalId) -> Option<TerminalSourceRef> {
+        None
+    }
     /// The terminal this server currently owns for an exact local pane reference.
     fn terminal_for_pane_ref(
         &self,

@@ -162,7 +162,7 @@ propagates rejection, and applies its deadline while the deferred is pending.
 | Operation | Argument and result |
 |---|---|
 | `"fixture"` | `{"files": {...}, "commands": {...}}`; create files and executable shell stubs before startup, return the fixture home path |
-| `"start"` | Optional `"rows"`, `"columns"`, `"hooks"`, `"backgroundPlugins"`, and `"autoGrantPermissions"` |
+| `"start"` | Optional `"rows"`, `"columns"`, `"hooks"`, `"backgroundPlugins"`, `"autoGrantPermissions"`, and `"detachablePanes"` |
 | `"load"` | `"path"`, optional string-valued `"configuration"`, `"headless"`, and `"autoGrantPermissions"`; `"headless" #t` starts the plugin in the background |
 | `"reload"`, `"stop"`, `"status"` | Plugin `"path"` and optional `"configuration"`; return lifecycle results |
 | `"key"` | A key string such as `"Enter"`, `"Esc"`, or `"Ctrl Alt p"` |

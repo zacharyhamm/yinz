@@ -466,9 +466,8 @@ pub fn kind_from_command(command: &str) -> Option<String> {
 ///
 /// Reads the *program* and nothing else: the `env(1)`-unwrapped program word, or, behind an
 /// interpreter, the script the interpreter runs. [`kind_from_command`] scans every word behind
-/// an interpreter, and that is fine for the label `agent-service` puts on a pane, but this
-/// decides where the pane *goes*, and a `python3 gemini_test.py --api gemini` moved to another
-/// tab costs the user a layout, where a wrong label costs nothing.
+/// an interpreter for labeling. Use the narrower check when opening a pane, where identifying
+/// the command as an agent affects how it joins the tab's layout.
 ///
 /// `env` is looked through the way [`agent_kind_of`] does, because that is how a plugin hands
 /// an agent its environment, and `env` is not an interpreter in the sense above: its program

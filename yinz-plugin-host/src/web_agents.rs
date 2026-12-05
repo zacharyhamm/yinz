@@ -788,6 +788,7 @@ fn read(
         opening: 0,
         step: 0,
         source: Default::default(),
+        terminal_source: None,
         action: AgentAction::History(action),
         values: vec![],
         active: Arc::new(AtomicBool::new(true)),
@@ -1108,7 +1109,7 @@ fn launch(
             let original = CheckoutIdentity::open(&cwd)?;
             let paths = agent_control::session_paths(senders)?;
             Ok(LaunchPreflight {
-                group: None,
+                source_pane: None,
                 placeholder: Some(placeholder),
                 prepare: Some(Box::new(move |spec| {
                     let (current, cwd) = resolve()?;
@@ -1222,17 +1223,20 @@ fn launch_from_agent(
                     .with_reason(LaunchReason::SourceChanged),
             );
         }
-        let group = live.tab_group.ok_or("Source group closed")?.id;
+        let source = live.terminal_source.ok_or_else(|| {
+            AgentSpawnError::from("Source pane changed or is unavailable")
+                .with_reason(LaunchReason::SourceChanged)
+        })?;
         let cwd = palette_agents::source_directory(
             live.pane.agent.as_ref().ok_or("Source agent closed")?,
             live.pane.cwd.as_deref(),
         )?;
-        Ok((group, cwd.to_owned(), live.pane.target))
+        Ok((source, cwd.to_owned(), live.pane.target))
     };
     let response = super::launch_transaction::launch_with_preflight(
         id,
         LaunchRequest {
-            placement: AgentPlacement::NewTab(None),
+            placement: AgentPlacement::Automatic,
             spec: AgentSpawnSpec {
                 kind: Some(kind.clone()),
                 ..Default::default()
@@ -1264,7 +1268,7 @@ fn launch_from_agent(
             }
             .ok_or("Provider is unavailable")?;
             let pinned = resolve()?;
-            let (group, cwd, target) = &pinned;
+            let (source_pane, cwd, target) = &pinned;
             let paths = agent_control::session_paths(senders)?;
             let (mut command, _) = provider.plan(&AgentSpawnSpec {
                 hooks: Some(!target.is_remote()),
@@ -1285,7 +1289,7 @@ fn launch_from_agent(
                 )
             };
             Ok(LaunchPreflight {
-                group: Some(*group),
+                source_pane: Some(source_pane.clone()),
                 placeholder: Some(prepared.command.clone()),
                 prepare: Some(Box::new(move |_| {
                     if resolve()? != pinned {

@@ -33,9 +33,8 @@ use yinz_types::internal_ids::TerminalId;
 use yinz_types::pane_size::Offset;
 use yinz_types::pane_size::PaneGeom;
 
-/// What [`Tab::admit_agent_pane_into_layout`] did with an agent pane.
-#[derive(Debug)]
-pub enum LayoutAdmission {
+/// Whether the selected layout admitted a new controller worker region.
+enum LayoutAdmission {
     /// The selected swap layout placed the pane in the tab.
     Placed,
     /// The layout does not apply. Nothing changed, and the pane is yet to be built from these.
@@ -46,7 +45,10 @@ pub enum LayoutAdmission {
 }
 
 impl Tab {
-    fn normalize_invoked_with_for_default_shell(&self, invoked_with: Option<Run>) -> Option<Run> {
+    pub(super) fn normalize_invoked_with_for_default_shell(
+        &self,
+        invoked_with: Option<Run>,
+    ) -> Option<Run> {
         let default_shell_run_command = Run::Command(RunCommand {
             command: self.default_shell.clone(),
             use_terminal_title: true,
@@ -387,7 +389,7 @@ impl Tab {
         if let Some(&anchor) = self.owned_workers(controller).first() {
             self.admit_worker_pane(pid, title, run, anchor, true)?;
         } else if let LayoutAdmission::Declined { title, run } =
-            self.admit_pane_into_layout(pid, title, run, true)?
+            self.admit_worker_into_layout(pid, title, run)?
         {
             let anchor = if self.can_anchor_tiled_stack(controller)
                 || self.get_tiled_pane_ids().is_empty()
@@ -498,28 +500,11 @@ impl Tab {
         Ok(())
     }
 
-    /// Place a managed agent pane through the tab's selected swap layout, as a new tiled pane
-    /// would be, so that the layout stays active and a later close re-applies it.
-    ///
-    /// Declines, handing the pane's title and command back with nothing changed, when the
-    /// layout does not apply: automatic layout is off, the layout is dirty (eg. the user resized
-    /// a pane), the tab is pending or fullscreen, or no swap layout holds one
-    /// more pane. The caller then places the pane by splitting a region instead.
-    pub fn admit_agent_pane_into_layout(
+    fn admit_worker_into_layout(
         &mut self,
         pid: PaneId,
         title: Option<String>,
         run: Option<Run>,
-    ) -> Result<LayoutAdmission, yinz_types::agent::launch::LaunchReason> {
-        self.admit_pane_into_layout(pid, title, run, false)
-    }
-
-    fn admit_pane_into_layout(
-        &mut self,
-        pid: PaneId,
-        title: Option<String>,
-        run: Option<Run>,
-        new_worker_slot: bool,
     ) -> Result<LayoutAdmission, yinz_types::agent::launch::LaunchReason> {
         use yinz_types::agent::launch::LaunchReason;
         if !self.auto_layout
@@ -529,14 +514,9 @@ impl Tab {
         {
             return Ok(LayoutAdmission::Declined { title, run });
         }
-        self.ensure_worker_pane_capacity()
-            .map_err(|_| LaunchReason::PaneLimit)?;
-        if !new_worker_slot && !self.tiled_panes.has_room_for_new_pane() {
-            return Ok(LayoutAdmission::Declined { title, run });
-        }
         let Some(prepared) = self.prepare_tiled_swap(
             Some(&LayoutPane::new_pane(pid, run.clone())),
-            new_worker_slot.then_some(1),
+            Some(1),
             true,
             false,
         ) else {

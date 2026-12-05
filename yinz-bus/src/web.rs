@@ -118,6 +118,8 @@ pub struct WebLiveAgent {
     pub current_session: bool,
     pub peer_instance: Option<String>,
     pub pane: PaneInfo,
+    /// The serving session's transport reference for duplicate and fork.
+    pub terminal_source: Option<crate::os_input_output::TerminalSource>,
     pub metadata: BTreeMap<String, String>,
     /// `LiveAgent::run()`.
     pub run: Option<String>,

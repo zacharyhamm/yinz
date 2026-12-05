@@ -1,7 +1,7 @@
 use crate::{ClientId, PaneId, TerminalId};
 use yinz_bus::os_input_output::{
     ClientTransport, RemotePanes, ServerEnvironment, SupervisorThemeHooks, TerminalIo,
-    TerminalProcesses, TerminalSupervision,
+    TerminalProcesses, TerminalSourceRef, TerminalSupervision,
 };
 use yinz_types::internal_ids::{ProcessId, SessionName};
 use yinz_types::style::default_palette;
@@ -1521,6 +1521,9 @@ impl TerminalProcesses for ServerOsInputOutput {
 }
 
 impl TerminalSupervision for ServerOsInputOutput {
+    fn terminal_source_ref(&self, id: TerminalId) -> Option<TerminalSourceRef> {
+        self.pty_backend.terminal_source_ref(id)
+    }
     fn terminal_for_pane_ref(
         &self,
         reference: &yinz_types::internal_ids::SupervisorId,

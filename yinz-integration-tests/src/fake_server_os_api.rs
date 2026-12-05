@@ -7,7 +7,8 @@ use interprocess::local_socket::Stream as LocalSocketStream;
 use yinz_runtime::errors::prelude::*;
 use yinz_server::os_input_output::{
     AdoptedTerminal, AsyncReader, ClientTransport, RemoteEndpoint, RemotePanes, ResolvedSpawn,
-    ServerEnvironment, SupervisorThemeHooks, TerminalIo, TerminalProcesses, TerminalSupervision,
+    ServerEnvironment, SupervisorThemeHooks, TerminalIo, TerminalProcesses, TerminalSourceRef,
+    TerminalSupervision,
 };
 use yinz_server::panes::PaneId;
 use yinz_server::pty_host::client::{ReleasedPane, ReleasedPtyHost, ReleasedRemotePane};
@@ -305,6 +306,30 @@ impl TerminalProcesses for FakeServerOsApi {
 }
 
 impl TerminalSupervision for FakeServerOsApi {
+    fn terminal_source_ref(&self, id: TerminalId) -> Option<TerminalSourceRef> {
+        self.shared_ptys
+            .read(|registry| registry.fake_pty_states.get(&id)?.pane_ref.clone())
+    }
+
+    fn question_supervisor(&self, id: TerminalId) -> Option<String> {
+        match self.terminal_source_ref(id)? {
+            TerminalSourceRef::Supervisor(reference) => Some(reference.to_string()),
+            TerminalSourceRef::Opaque(_) => None,
+        }
+    }
+
+    fn terminal_for_pane_ref(
+        &self,
+        reference: &yinz_types::internal_ids::SupervisorId,
+    ) -> Result<Option<TerminalId>> {
+        let reference = TerminalSourceRef::Supervisor(reference.clone());
+        Ok(self.shared_ptys.read(|registry| {
+            registry
+                .fake_pty_states
+                .iter()
+                .find_map(|(id, pane)| (pane.pane_ref.as_ref() == Some(&reference)).then_some(*id))
+        }))
+    }
     #[cfg(test)]
     fn set_agent_report_callback(&self, callback: yinz_server::pty_host::client::AgentReportCb) {
         *self.agent_report.lock().unwrap() = Some(callback);

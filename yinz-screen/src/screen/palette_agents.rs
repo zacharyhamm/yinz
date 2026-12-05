@@ -12,6 +12,7 @@ use yinz_bus::command_palette::{
     AgentAction, AgentLabelSource, AgentLabels, AgentLabelsRequest, AgentReply, AgentRequest,
     Instruction, PromptRecord,
 };
+use yinz_bus::os_input_output::TerminalSource;
 use yinz_bus::plugins::PluginInstruction;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{agent::control::AgentOutcome, data::PaneInfo, internal_ids::ClientId};
@@ -92,6 +93,7 @@ pub(super) struct State {
     pub(super) opening: u64,
     pub(super) step: u64,
     source: PaneInfo,
+    terminal_source: Option<TerminalSource>,
     pending: Option<(u64, Arc<AtomicBool>, AgentAction)>,
     pub(super) actions: HashMap<String, AgentAction>,
     pub(super) browsers: HashMap<u64, super::history::Browser>,
@@ -106,11 +108,12 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn new(source: PaneInfo) -> Self {
+    pub(super) fn new(source: PaneInfo, terminal_source: Option<TerminalSource>) -> Self {
         Self {
             opening: OPENING.fetch_add(1, Ordering::Relaxed),
             step: 0,
             source,
+            terminal_source,
             pending: None,
             actions: HashMap::new(),
             browsers: HashMap::new(),
@@ -273,6 +276,7 @@ impl Screen {
             opening: state.agents.opening,
             step: view,
             source: state.agents.source.clone(),
+            terminal_source: state.agents.terminal_source.clone(),
             action: AgentAction::PromptLibrary,
             values: vec![],
             active: Arc::new(AtomicBool::new(true)),
@@ -458,6 +462,7 @@ impl Screen {
             opening: state.agents.opening,
             step: state.agents.step,
             source: state.agents.source.clone(),
+            terminal_source: state.agents.terminal_source.clone(),
             action,
             values,
             active,

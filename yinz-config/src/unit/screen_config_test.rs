@@ -6,10 +6,8 @@ use yinz_types::input::actions::Action;
 use yinz_types::input::context_menu::ContextMenu;
 use yinz_types::input::options::{
     Clipboard, HostNotificationProtocol, NestedSessionHandling, NotificationPosition, Options,
-    PaneFrameStyle, DEFAULT_AGENT_PANE_MIN_COLUMNS, DEFAULT_AGENT_PANE_MIN_ROWS,
-    DEFAULT_NOTIFICATION_TIMEOUT_SECS, DEFAULT_WORD_SEPARATORS,
+    PaneFrameStyle, DEFAULT_NOTIFICATION_TIMEOUT_SECS, DEFAULT_WORD_SEPARATORS,
 };
-use yinz_types::pane_size::Size;
 use yinz_types::style::{default_palette, Styling, ThemeHue};
 use yinz_types::units::ElapsedSeconds;
 
@@ -72,8 +70,6 @@ fn every_option_set() -> Config {
             support_kitty_keyboard_protocol: Some(false),
             support_kitty_graphics_protocol: Some(false),
             stacked_resize: Some(false),
-            agent_pane_min_columns: Some(10),
-            agent_pane_min_rows: Some(5),
             stacked_pane_list: Some(false),
             advanced_mouse_actions: Some(false),
             mouse_scroll_resize: Some(false),
@@ -142,7 +138,6 @@ fn defaults_match_the_documented_fallbacks() {
         auto_layout,
         stacked_resize,
         stacked_pane_list,
-        agent_pane_min_size,
         agent_double_escape,
         advanced_mouse_actions,
         mouse_scroll_resize,
@@ -203,13 +198,6 @@ fn defaults_match_the_documented_fallbacks() {
     assert!(auto_layout);
     assert!(stacked_resize);
     assert!(stacked_pane_list);
-    assert_eq!(
-        agent_pane_min_size,
-        Size {
-            cols: DEFAULT_AGENT_PANE_MIN_COLUMNS,
-            rows: DEFAULT_AGENT_PANE_MIN_ROWS,
-        }
-    );
     assert!(!agent_double_escape);
     assert!(advanced_mouse_actions);
     assert!(mouse_scroll_resize);
@@ -281,7 +269,6 @@ fn every_option_reaches_its_field() {
         auto_layout,
         stacked_resize,
         stacked_pane_list,
-        agent_pane_min_size,
         agent_double_escape,
         advanced_mouse_actions,
         mouse_scroll_resize,
@@ -342,7 +329,6 @@ fn every_option_reaches_its_field() {
     assert!(!auto_layout);
     assert!(!stacked_resize);
     assert!(!stacked_pane_list);
-    assert_eq!(agent_pane_min_size, Size { cols: 10, rows: 5 });
     assert!(agent_double_escape);
     assert!(!advanced_mouse_actions);
     assert!(!mouse_scroll_resize);

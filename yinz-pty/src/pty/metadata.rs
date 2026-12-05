@@ -17,7 +17,7 @@ use yinz_types::data::{
 };
 use yinz_types::geometry::FloatingPaneCoordinates;
 use yinz_types::input::command::TerminalAction;
-use yinz_types::input::layout::RunPluginOrAlias;
+use yinz_types::input::layout::{PluginUserConfiguration, RunPluginLocation, RunPluginOrAlias};
 use yinz_types::internal_ids::{ProcessId, TabId, TerminalId};
 use yinz_types::pane_id::PaneId;
 use yinz_types::pane_size::Size;
@@ -209,6 +209,14 @@ impl Pty {
         }
     }
 
+    fn terminal_source_ref(&self, pane_id: TerminalId) -> Option<String> {
+        self.bus
+            .os_input
+            .as_ref()?
+            .terminal_source_ref(pane_id)
+            .map(|reference| reference.to_string())
+    }
+
     pub(super) fn resolve_overlay_tab_cwd(
         &self,
         id: yinz_types::pane_tabs::PaneTabsId,
@@ -216,13 +224,17 @@ impl Pty {
         cwd: Option<PathBuf>,
     ) -> Result<()> {
         let caller_cwd = self.focused_plugin_launch_cwd(client_id);
+        let caller_terminal_pane_id = self.focused_terminal_pane_id(client_id);
+        let caller_terminal_pane_ref =
+            caller_terminal_pane_id.and_then(|id| self.terminal_source_ref(id));
         self.bus
             .senders
             .send_to_screen(ScreenInstruction::OverlayTabCwd {
                 id,
                 cwd: cwd.or_else(|| caller_cwd.clone()),
                 caller_cwd,
-                caller_terminal_pane_id: self.focused_terminal_pane_id(client_id),
+                caller_terminal_pane_id,
+                caller_terminal_pane_ref,
             })
             .context("failed to resolve overlay tab cwd")
     }
@@ -254,11 +266,45 @@ impl Pty {
                 _ => None,
             });
 
-        if let RunPluginOrAlias::Alias(alias) = &mut run {
-            let cwd = self.focused_plugin_launch_cwd(client_id);
-            alias.set_caller_cwd_if_not_set(cwd);
-            let pane_id = self.focused_terminal_pane_id(client_id);
-            alias.set_caller_terminal_pane_id_if_not_set(pane_id);
+        let caller = self.focused_terminal_pane_id(client_id);
+        let has_agent_source = |configuration: &PluginUserConfiguration| {
+            configuration
+                .inner()
+                .contains_key("caller_terminal_pane_id")
+                || configuration
+                    .inner()
+                    .contains_key("caller_terminal_pane_ref")
+        };
+        let stamp_agent_source = |configuration: &mut PluginUserConfiguration| {
+            if let Some(id) = caller
+                && !has_agent_source(configuration)
+                && let Some(reference) = self.terminal_source_ref(id)
+            {
+                configuration.insert("caller_terminal_pane_id", id.to_string());
+                configuration.insert("caller_terminal_pane_ref", reference);
+            }
+        };
+        let is_new_agent = |location: &RunPluginLocation| matches!(location, RunPluginLocation::Yinz(tag) if tag.as_str() == "new-agent");
+        match &mut run {
+            RunPluginOrAlias::Alias(alias) => {
+                alias.set_caller_cwd_if_not_set(self.focused_plugin_launch_cwd(client_id));
+                if let Some(plugin) = &alias.run_plugin
+                    && is_new_agent(&plugin.location)
+                {
+                    if !has_agent_source(&plugin.configuration) {
+                        // The loader merges per-launch configuration over the alias definition.
+                        stamp_agent_source(
+                            alias.configuration.get_or_insert_with(Default::default),
+                        );
+                    }
+                } else {
+                    alias.set_caller_terminal_pane_id_if_not_set(caller);
+                }
+            },
+            RunPluginOrAlias::RunPlugin(plugin) if is_new_agent(&plugin.location) => {
+                stamp_agent_source(&mut plugin.configuration);
+            },
+            _ => {},
         }
         self.bus.senders.send_to_plugin(PluginInstruction::Load(
             should_float,

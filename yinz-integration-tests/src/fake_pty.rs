@@ -5,16 +5,25 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use yinz_server::os_input_output::AsyncReader;
+use yinz_server::os_input_output::{AsyncReader, TerminalSourceRef};
 use yinz_server::panes::PaneId;
-use yinz_types::internal_ids::TerminalId;
+use yinz_types::internal_ids::{SupervisorId, TerminalId};
 use {yinz_types::input::command::RunCommand, yinz_types::input::command::TerminalAction};
 
 pub(crate) type QuitCb = Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>;
 
 pub(crate) const FAKE_PID_BASE: u32 = 100_000;
 
+fn next_pane_ref() -> SupervisorId {
+    static NEXT_PANE_REF: AtomicUsize = AtomicUsize::new(1);
+    SupervisorId::new(format!(
+        "{:012x}",
+        NEXT_PANE_REF.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 pub(crate) struct FakePtyState {
+    pub pane_ref: Option<TerminalSourceRef>,
     warp_socket: Option<PathBuf>,
     refuse_next_adoption: bool,
     pub terminal_action: Option<TerminalAction>,
@@ -206,6 +215,12 @@ impl SharedPtys {
             _ => None,
         };
         let spawned = terminal_action.is_some();
+        let pane_ref = terminal_action.as_ref().map(|action| match action {
+            TerminalAction::RunCommand(command) if command.target.is_remote() => {
+                TerminalSourceRef::new_opaque()
+            },
+            _ => TerminalSourceRef::Supervisor(next_pane_ref()),
+        });
         self.mutate(|fake_pty_registry| {
             let previous = fake_pty_registry.fake_pty_states.remove(&terminal_id);
             let size = previous.as_ref().and_then(|state| state.size);
@@ -214,6 +229,7 @@ impl SharedPtys {
             fake_pty_registry.fake_pty_states.insert(
                 terminal_id,
                 FakePtyState {
+                    pane_ref,
                     warp_socket: None,
                     refuse_next_adoption: false,
                     terminal_action,
@@ -398,6 +414,9 @@ impl SharedPtys {
         };
         let (output_tx, output_rx) = tokio::sync::mpsc::unbounded_channel();
         let run_command = fake_pty_state.run_command();
+        if run_command.target.is_remote() {
+            fake_pty_state.pane_ref = Some(TerminalSourceRef::new_opaque());
+        }
         let child_exit_status = if fake_pty_state.exited {
             Some(None)
         } else {
@@ -467,6 +486,11 @@ impl SharedPtys {
             );
             fake_pty_state.foreground_command = None;
             fake_pty_state.detected_theme = None;
+            fake_pty_state.pane_ref = Some(if run_command.target.is_remote() {
+                TerminalSourceRef::new_opaque()
+            } else {
+                TerminalSourceRef::Supervisor(next_pane_ref())
+            });
             fake_pty_state.terminal_action = Some(TerminalAction::RunCommand(run_command));
             fake_pty_state.output_tx = Some(output_tx);
             fake_pty_state.quit_cb = Some(quit_cb);

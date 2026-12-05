@@ -440,14 +440,6 @@ impl Screen {
         self.core.tabs.values_mut().find(|t| t.position == position)
     }
 
-    /// Gets any one tab, for operations that need *a* tab rather than a specific one.
-    ///
-    /// This is the lowest-id tab, which is not necessarily the leftmost one. Callers
-    /// that want the leftmost tab want `get_tab_by_position_mut(0)`.
-    pub fn first_tab_mut(&mut self) -> Option<&mut Tab> {
-        self.core.tabs.values_mut().next()
-    }
-
     /// Gets the stable ID of the tab at the given display position.
     ///
     /// Use this to convert position → ID for BTreeMap lookups.
@@ -1531,9 +1523,9 @@ impl Screen {
         let mut tab_to_close = self.core.tabs.remove(&tab_id).with_context(err_context)?;
         // Revoke tab-bound reservations before PTY cleanup can record a generic pane closure.
         // Controller stacks are revalidated against the controller after pane relocation.
-        for (terminal, target) in &self.core.managed_reservations {
-            if target.tab_id == tab_id
-                && target.stack_controller.is_none()
+        for (terminal, reservation) in &self.core.managed_reservations {
+            if reservation.placement.tab_id == tab_id
+                && reservation.placement.stack_controller.is_none()
                 && let Some(gate) = self.core.bus.senders.launches.gate(*terminal)
             {
                 gate.revoke(yinz_types::agent::launch::LaunchReason::DestinationClosed);

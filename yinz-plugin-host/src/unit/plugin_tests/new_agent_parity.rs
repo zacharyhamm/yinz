@@ -161,6 +161,10 @@ fn new_agent_actual_runtimes_match_fork_waiting_ready_missing_and_duplicate() {
                 "true".into(),
             ),
             ("caller_terminal_pane_id".into(), "7".into()),
+            (
+                "caller_terminal_pane_ref".into(),
+                super::reference_trace::FIXTURE_PANE_REF.into(),
+            ),
         ]));
         pair.viewports();
         if !duplicate {
@@ -344,6 +348,10 @@ fn new_agent_actual_runtimes_match_failed_fork_and_duplicate_open() {
                     "true".into(),
                 ),
                 ("caller_terminal_pane_id".into(), "7".into()),
+                (
+                    "caller_terminal_pane_ref".into(),
+                    super::reference_trace::FIXTURE_PANE_REF.into(),
+                ),
             ]),
             configured_responder(false, true),
             configured_responder(false, true),
@@ -436,6 +444,10 @@ fn new_agent_actual_runtimes_duplicate_explicit_hidden_sandbox_source() {
         BTreeMap::from([
             ("duplicate_focused".into(), "true".into()),
             ("caller_terminal_pane_id".into(), "7".into()),
+            (
+                "caller_terminal_pane_ref".into(),
+                super::reference_trace::FIXTURE_PANE_REF.into(),
+            ),
         ]),
         lookup(),
         lookup(),

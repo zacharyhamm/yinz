@@ -1,10 +1,7 @@
-//! A managed agent spawn into a tab whose swap layout is active is placed by that layout, and the
-//! layout stays active so that closing a pane re-applies it. A dirty layout keeps the user's
-//! arrangement: the spawn is declined and the caller splits a region instead.
+//! Tiled agent and controller worker placement through swap layouts and split fallback.
 
 use super::*;
 use crate::tab::swap_layouts::SwapLayouts;
-use crate::tab::LayoutAdmission;
 use yinz_panes::layout_applier::LayoutPane;
 use yinz_types::agent::launch::LaunchReason;
 use yinz_types::input::layout::{Layout, Run, RunPluginOrAlias};
@@ -111,8 +108,18 @@ fn select_swap_layout(tab: &mut Tab, name: &str) {
     panic!("swap layout {name} never became current");
 }
 
-fn admit(tab: &mut Tab, id: PaneId) -> Result<LayoutAdmission, LaunchReason> {
-    tab.admit_agent_pane_into_layout(id, None, agent_run())
+fn admit(tab: &mut Tab, id: PaneId) -> Result<(), LaunchReason> {
+    tab.new_tiled_agent_pane(
+        id,
+        None,
+        agent_run(),
+        false,
+        None,
+        &mut None,
+        None,
+        true,
+        false,
+    )
 }
 
 /// The distinct left edges of the content panes: one per column of a columnar layout.
@@ -142,10 +149,7 @@ fn agents_follow_the_selected_layout_and_a_close_reapplies_it() {
     assert_eq!(content_columns(&tab).len(), 1);
 
     for (id, columns) in [(2, 2), (3, 3), (4, 3)] {
-        assert!(matches!(
-            admit(&mut tab, agent(id)),
-            Ok(LayoutAdmission::Placed)
-        ));
+        assert!(matches!(admit(&mut tab, agent(id)), Ok(())));
         assert!(tab.tiled_panes.panes_contain(&agent(id)));
         assert_active_layout(&tab, "three-columns");
         assert_eq!(content_columns(&tab).len(), columns, "after agent {id}");
@@ -164,67 +168,82 @@ fn an_agent_does_not_take_focus() {
     let mut tab = default_tab();
     let client_id = ClientId::new(1);
     let focused = tab.get_active_pane_id(client_id);
-    assert!(matches!(
-        admit(&mut tab, agent(2)),
-        Ok(LayoutAdmission::Placed)
-    ));
+    assert!(matches!(admit(&mut tab, agent(2)), Ok(())));
     assert_eq!(tab.get_active_pane_id(client_id), focused);
 }
 
 #[test]
-fn a_dirty_layout_keeps_the_users_arrangement() {
+fn a_manual_resize_is_replaced_by_the_selected_layout() {
     let mut tab = default_tab();
     select_swap_layout(&mut tab, "three-columns");
-    assert!(matches!(
-        admit(&mut tab, agent(2)),
-        Ok(LayoutAdmission::Placed)
-    ));
+    admit(&mut tab, agent(2)).unwrap();
+    admit(&mut tab, agent(3)).unwrap();
+    let expected_columns = content_columns(&tab);
+    assert_eq!(expected_columns.len(), 3);
+    tab.close_pane(agent(3), false, None);
     tab.resize(
         ClientId::new(1),
         ResizeStrategy::new(Resize::Increase, Some(Direction::Right)),
     )
     .unwrap();
     assert!(tab.swap_layouts.is_tiled_damaged());
-    let geoms: Vec<_> = tab
-        .get_tiled_panes()
-        .map(|(id, pane)| (*id, pane.position_and_size()))
-        .collect();
 
-    let declined = admit(&mut tab, agent(3));
-    assert!(
-        matches!(&declined, Ok(LayoutAdmission::Declined { run, .. }) if *run == agent_run()),
-        "{declined:?}"
-    );
-    assert!(tab.get_pane_with_id(agent(3)).is_none());
-    let after: Vec<_> = tab
-        .get_tiled_panes()
-        .map(|(id, pane)| (*id, pane.position_and_size()))
-        .collect();
-    assert_eq!(after, geoms);
-
-    // Nor does a close re-apply a dirty layout.
-    tab.close_pane(agent(2), false, None);
-    assert!(tab.swap_layouts.is_tiled_damaged());
+    admit(&mut tab, agent(3)).unwrap();
+    assert_active_layout(&tab, "three-columns");
+    assert_eq!(content_columns(&tab), expected_columns);
 }
 
 #[test]
-fn without_auto_layout_an_agent_is_declined() {
+fn without_auto_layout_an_agent_splits_in_the_same_tab() {
     let mut tab = default_tab();
+    select_swap_layout(&mut tab, "three-columns");
+    admit(&mut tab, agent(2)).unwrap();
     tab.update_auto_layout(false);
-    assert!(matches!(
-        admit(&mut tab, agent(2)),
-        Ok(LayoutAdmission::Declined { .. })
-    ));
-    assert!(tab.get_pane_with_id(agent(2)).is_none());
+    admit(&mut tab, agent(3)).unwrap();
+    assert!(tab.tiled_panes.panes_contain(&agent(3)));
+    assert_eq!(tab.swap_layout_info(), (Some("three-columns".into()), true));
+    assert!(
+        content_columns(&tab).len() < 3
+            || region(&mut tab, agent(2)).2 != region(&mut tab, agent(3)).2
+    );
 }
 
 #[test]
-fn an_agent_no_swap_layout_can_hold_is_declined_without_moving_the_selection() {
-    // Only the base layout, which holds exactly the panes it was created with.
+fn agent_uses_the_next_layout_when_the_selected_variant_cannot_fit() {
+    let mut tab = tab_from_worker_layout(
+        r#"layout {
+            pane
+            swap_tiled_layout name="selected" {
+                tab exact_panes=1 { pane; }
+                tab exact_panes=2 split_direction="vertical" { pane size=1000; pane; }
+            }
+            swap_tiled_layout name="rows" {
+                tab exact_panes=2 { pane; pane; }
+            }
+        }"#,
+        1,
+    );
+    select_swap_layout(&mut tab, "selected");
+    admit(&mut tab, agent(2)).unwrap();
+    assert_active_layout(&tab, "rows");
+    assert_eq!(content_columns(&tab).len(), 1);
+}
+
+#[test]
+fn an_agent_splits_when_no_swap_layout_can_hold_it() {
+    let mut tab = tab_from_worker_layout("layout { pane; }", 1);
+    assert_active_layout(&tab, "BASE");
+    admit(&mut tab, agent(2)).unwrap();
+    assert!(tab.tiled_panes.panes_contain(&agent(2)));
+    assert_eq!(tab.swap_layout_info(), (Some("BASE".into()), true));
+}
+
+#[test]
+fn an_agent_is_rejected_when_the_tab_cannot_fit_a_split() {
     let mut tab = create_new_tab_with_swap_layouts(
         Size {
-            cols: 121,
-            rows: 20,
+            cols: yinz_panes::pane::MIN_TERMINAL_WIDTH,
+            rows: yinz_panes::pane::MIN_TERMINAL_HEIGHT,
         },
         ModeInfo::default(),
         (vec![], vec![]),
@@ -232,13 +251,43 @@ fn an_agent_no_swap_layout_can_hold_is_declined_without_moving_the_selection() {
         true,
         true,
     );
-    let before = tab.swap_layout_info();
-    assert!(matches!(
+    let before = tab.get_pane_with_id(SHELL).unwrap().position_and_size();
+    assert_eq!(
         admit(&mut tab, agent(2)),
-        Ok(LayoutAdmission::Declined { .. })
-    ));
+        Err(LaunchReason::InsufficientRoom)
+    );
     assert!(tab.get_pane_with_id(agent(2)).is_none());
-    assert_eq!(tab.swap_layout_info(), before);
+    assert_eq!(
+        tab.get_pane_with_id(SHELL).unwrap().position_and_size(),
+        before
+    );
+}
+
+#[test]
+fn an_agent_splits_only_the_flexible_axis_of_a_fixed_size_pane() {
+    for fixed_height in [true, false] {
+        let mut tab = tab_from_worker_layout("layout { pane; }", 1);
+        tab.auto_layout = false;
+        let pane = tab.get_pane_with_id_mut(SHELL).unwrap();
+        let mut geom = pane.position_and_size();
+        if fixed_height {
+            geom.rows = yinz_types::pane_size::Dimension::fixed(geom.rows.as_usize());
+        } else {
+            geom.cols = yinz_types::pane_size::Dimension::fixed(geom.cols.as_usize());
+        }
+        pane.set_geom(geom);
+
+        admit(&mut tab, agent(2)).unwrap();
+        let old = tab.get_pane_with_id(SHELL).unwrap().position_and_size();
+        let new = tab.get_pane_with_id(agent(2)).unwrap().position_and_size();
+        if fixed_height {
+            assert_eq!((old.rows, new.rows), (geom.rows, geom.rows));
+            assert_eq!(old.x + old.cols.as_usize(), new.x);
+        } else {
+            assert_eq!((old.cols, new.cols), (geom.cols, geom.cols));
+            assert_eq!(old.y + old.rows.as_usize(), new.y);
+        }
+    }
 }
 
 #[test]
@@ -966,15 +1015,8 @@ fn background_placement_preserves_two_clients_focus() {
     tab.add_client(second, None).unwrap();
     tab.tiled_panes.focus_pane(SHELL, first);
     tab.tiled_panes.focus_pane(agent(2), second);
-    assert!(matches!(
-        admit(&mut tab, agent(3)).unwrap(),
-        LayoutAdmission::Declined { .. }
-    ));
-    let pane = tab.build_pane(agent(3), None, agent_run(), None).unwrap();
-    assert!(matches!(
-        tab.accept_extracted_pane(pane, crate::tab::ExtractedPanePlacement::Tiled),
-        crate::tab::AcceptedPane::Accepted
-    ));
+    admit(&mut tab, agent(3)).unwrap();
+    assert_eq!(tab.swap_layout_info(), (Some("BASE".into()), true));
     for (client, id) in [(first, SHELL), (second, agent(2))] {
         assert_eq!(tab.get_active_pane_id(client), Some(id));
         assert!(!tab

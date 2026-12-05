@@ -1827,8 +1827,15 @@ pub(super) fn dispatch(
             cwd,
             caller_cwd,
             caller_terminal_pane_id,
+            caller_terminal_pane_ref,
         } => {
-            screen.overlay_tab_cwd(id, cwd, caller_cwd, caller_terminal_pane_id)?;
+            screen.overlay_tab_cwd(
+                id,
+                cwd,
+                caller_cwd,
+                caller_terminal_pane_id,
+                caller_terminal_pane_ref,
+            )?;
         },
         ScreenInstruction::PaneTabLoaded {
             id,

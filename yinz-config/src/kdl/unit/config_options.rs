@@ -108,7 +108,7 @@ fn locked_escape_timeout_options_round_trip() {
 }
 
 #[test]
-fn agent_pane_floor_options_round_trip() {
+fn legacy_agent_pane_size_options_round_trip() {
     let document: KdlDocument = r#"
         agent_pane_min_columns 100
         agent_pane_min_rows 0
@@ -117,11 +117,7 @@ fn agent_pane_floor_options_round_trip() {
     .unwrap();
     let options = crate::kdl::options::from_kdl(&document).unwrap();
     assert_eq!(options.agent_pane_min_columns, Some(100));
-    assert_eq!(
-        options.agent_pane_min_rows,
-        Some(0),
-        "zero is how the rule is turned off"
-    );
+    assert_eq!(options.agent_pane_min_rows, Some(0));
 
     let mut serialized = KdlDocument::new();
     serialized

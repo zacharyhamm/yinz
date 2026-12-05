@@ -1,26 +1,15 @@
-//! Where a spawned agent pane goes - `Screen::agent_pane_target` and the arithmetic under it.
-//!
-//! The surface is 80x20 and the floor 40x10 throughout, so a tab clears the floor with up to
-//! three tiled panes (1600 / 4 = 400) and fails it with four (1600 / 5 = 320). A synchronous
-//! `Screen` has no dispatcher for `NewPane`, so these ask the method the handler asks; the
-//! last two go through the screen thread to see the whole thing, with the floor set from the
-//! config the way a session sets it.
+//! Agent placement and lifecycle in tabs.
 
 use super::*;
-use crate::route::{wait_for_action_completion, NotificationEnd};
-use crate::screen::agent_placement::{choose_tab, floor_of, projected_share, Candidate};
+use crate::route::NotificationEnd;
 use crate::screen::thread_main::PendingEvents;
-use crate::tab::Tab;
 use std::collections::BTreeMap;
 use yinz_types::geometry::{Resize, ResizeStrategy};
 use yinz_types::internal_ids::TabId;
-use yinz_types::internal_ids::TabNumber;
 use yinz_types::internal_ids::TabPosition;
-use yinz_types::pane_size::Viewport;
 use {yinz_types::data::OriginatingPlugin, yinz_types::data::AGENT_PANE_CONTEXT};
 
 const SURFACE: Size = Size { cols: 80, rows: 20 };
-const FLOOR: Size = Size { cols: 40, rows: 10 };
 const CLIENT: ClientId = crate::ClientId::new(1);
 
 fn run(command: &str) -> Run {
@@ -50,10 +39,8 @@ fn tiled() -> NewPanePlacement {
     }
 }
 
-fn screen_with_floor() -> Screen {
-    let mut screen = create_new_screen(SURFACE, false, false);
-    screen.core.agent_pane_min_size = FLOOR;
-    screen
+fn small_screen() -> Screen {
+    create_new_screen(SURFACE, false, false)
 }
 
 /// A tab holding `count` tiled panes, numbered from `first_pid`.
@@ -69,17 +56,6 @@ fn tab_with_panes(screen: &mut Screen, tab_id: TabId, first_pid: u32, count: u32
     }
 }
 
-fn target_of(
-    screen: &mut Screen,
-    invoked_with: Option<Run>,
-    placement: NewPanePlacement,
-    target: ClientTabIndexOrPaneId,
-) -> (ClientTabIndexOrPaneId, Option<ClientId>, NewPanePlacement) {
-    let mut placement = placement;
-    let placed = screen.agent_pane_target(invoked_with.as_ref(), &mut placement, false, target);
-    (placed.target, placed.focus_after_placing, placement)
-}
-
 pub(super) fn plugin_capture(screen: &mut Screen) -> Receiver<(PluginInstruction, ErrorContext)> {
     let (to_plugin, plugin_receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
@@ -91,21 +67,11 @@ pub(super) fn plugin_capture(screen: &mut Screen) -> Receiver<(PluginInstruction
 pub(super) fn new_tabs_asked_for(
     receiver: &Receiver<(PluginInstruction, ErrorContext)>,
 ) -> Vec<(TabId, bool, Vec<Option<Run>>)> {
-    new_tabs_asked_for_by_client(receiver)
-        .into_iter()
-        .map(|(tab_id, focus, _, ignored)| (tab_id, focus, ignored))
-        .collect()
-}
-
-/// As `new_tabs_asked_for`, with the client the tab was made for.
-fn new_tabs_asked_for_by_client(
-    receiver: &Receiver<(PluginInstruction, ErrorContext)>,
-) -> Vec<(TabId, bool, ClientId, Vec<Option<Run>>)> {
     receiver
         .try_iter()
         .filter_map(|(instruction, _)| match instruction {
-            PluginInstruction::NewTab(_, _, Some(layout), _, tab_id, _, _, focus, client, _) => {
-                Some((tab_id, focus, client, layout.run_instructions_to_ignore))
+            PluginInstruction::NewTab(_, _, Some(layout), _, tab_id, _, _, focus, _, _) => {
+                Some((tab_id, focus, layout.run_instructions_to_ignore))
             },
             _ => None,
         })
@@ -113,643 +79,10 @@ fn new_tabs_asked_for_by_client(
 }
 
 #[test]
-fn a_share_is_the_viewport_split_among_the_tiled_panes_and_the_newcomer() {
-    let viewport = Viewport {
-        x: 0,
-        y: 1,
-        rows: 20,
-        cols: 80,
-    };
-    assert_eq!(projected_share(viewport, 0), 1600);
-    assert_eq!(projected_share(viewport, 1), 800);
-    assert_eq!(projected_share(viewport, 3), 400);
-    assert_eq!(projected_share(viewport, 4), 320);
-}
-
-#[test]
-fn projected_areas_saturate() {
-    assert_eq!(
-        projected_share(
-            Viewport {
-                x: 0,
-                y: 0,
-                rows: usize::MAX,
-                cols: 2,
-            },
-            0,
-        ),
-        usize::MAX
-    );
-    assert_eq!(
-        floor_of(Size {
-            cols: usize::MAX,
-            rows: 2,
-        }),
-        Some(usize::MAX)
-    );
-}
-
-#[test]
-fn the_roomiest_qualifying_tab_wins_and_a_tie_goes_to_the_lower_position() {
-    let candidates = [
-        Candidate {
-            tab_id: TabId::new(7),
-            position: TabPosition::new(2),
-            share: 800,
-        },
-        Candidate {
-            tab_id: TabId::new(3),
-            position: TabPosition::new(1),
-            share: 800,
-        },
-        Candidate {
-            tab_id: TabId::new(5),
-            position: TabPosition::new(0),
-            share: 533,
-        },
-    ];
-    assert_eq!(choose_tab(&candidates, 400), Some(TabId::new(3)));
-    assert_eq!(choose_tab(&candidates, 600), Some(TabId::new(3)));
-    assert_eq!(choose_tab(&candidates, 801), None);
-    assert_eq!(choose_tab(&[], 1), None);
-}
-
-#[test]
-fn an_agent_stays_in_the_focused_tab_while_its_share_clears_the_floor() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 3);
-    let target = ClientTabIndexOrPaneId::ClientId(CLIENT);
-    let (placed, focus, _) = target_of(&mut screen, Some(run("claude")), tiled(), target);
-    assert_eq!(placed, target);
-    assert_eq!(focus, None);
-    assert_eq!(screen.core.tabs.len(), 1, "no tab was made");
-}
-
-#[test]
-fn an_agent_moves_to_the_roomiest_other_tab_when_the_focused_tab_is_crowded() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-    tab_with_panes(&mut screen, TabId::new(1), 10, 2);
-    tab_with_panes(&mut screen, TabId::new(2), 20, 1);
-    screen.go_to_tab(TabNumber::new(1), CLIENT).expect("TEST");
-    let (placed, focus, _) = target_of(
-        &mut screen,
-        Some(run("codex")),
-        tiled(),
-        ClientTabIndexOrPaneId::ClientId(CLIENT),
-    );
-    assert_eq!(placed, ClientTabIndexOrPaneId::TabIndex(TabId::new(2)));
-    assert_eq!(
-        focus,
-        Some(CLIENT),
-        "the spawn wanted focus, and a tab index places without a client"
-    );
-    assert_eq!(screen.core.tabs.len(), 3, "no tab was made");
-}
-
-#[test]
-fn a_spawn_that_did_not_want_focus_is_moved_without_it() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-    tab_with_panes(&mut screen, TabId::new(1), 10, 1);
-    screen.go_to_tab(TabNumber::new(1), CLIENT).expect("TEST");
-    let (placed, focus, _) = target_of(
-        &mut screen,
-        Some(run("codex")),
-        tiled(),
-        ClientTabIndexOrPaneId::ClientIdNoFocus(CLIENT),
-    );
-    assert_eq!(
-        placed,
-        ClientTabIndexOrPaneId::TabIndexNoFocus(TabId::new(1))
-    );
-    assert_eq!(focus, None);
-}
-
-#[test]
-fn an_agent_opens_a_new_tab_when_every_tab_is_crowded() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-    tab_with_panes(&mut screen, TabId::new(1), 10, 4);
-    screen.go_to_tab(TabNumber::new(1), CLIENT).expect("TEST");
-    let plugin_receiver = plugin_capture(&mut screen);
-    let invoked_with = Some(run("claude"));
-    let (placed, focus, _) = target_of(
-        &mut screen,
-        invoked_with.clone(),
-        tiled(),
-        ClientTabIndexOrPaneId::ClientId(CLIENT),
-    );
-    assert_eq!(placed, ClientTabIndexOrPaneId::TabIndex(TabId::new(2)));
-    assert_eq!(focus, None, "the layout landing moves the client");
-    assert!(
-        screen
-            .core
-            .tabs
-            .get(&TabId::new(2))
-            .is_some_and(|tab| tab.is_pending()),
-        "the tab exists and waits for its layout"
-    );
-    assert!(
-        screen
-            .core
-            .tabs
-            .get(&TabId::new(2))
-            .is_some_and(|tab| !tab.has_no_connected_clients()),
-        "the client is seated in the tab it follows the pane to"
-    );
-    assert_eq!(
-        new_tabs_asked_for(&plugin_receiver),
-        vec![(TabId::new(2), true, vec![invoked_with])],
-        "one tab, the client following, and a layout that will not add a shell for the pane"
-    );
-}
-
-#[test]
-fn a_tab_made_for_an_unfocused_spawn_does_not_take_the_client_along() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-    let plugin_receiver = plugin_capture(&mut screen);
-    let (placed, focus, _) = target_of(
-        &mut screen,
-        Some(marked_run("some-wrapper")),
-        tiled(),
-        ClientTabIndexOrPaneId::PaneId(PaneId::Terminal(crate::TerminalId::new(1))),
-    );
-    assert_eq!(
-        placed,
-        ClientTabIndexOrPaneId::TabIndexNoFocus(TabId::new(1))
-    );
-    assert_eq!(focus, None);
-    assert_eq!(
-        new_tabs_asked_for(&plugin_receiver)
-            .into_iter()
-            .map(|(tab_id, follows, _)| (tab_id, follows))
-            .collect::<Vec<_>>(),
-        vec![(TabId::new(1), false)]
-    );
-    // The client stays where it was, and only there: `apply_layout` moves a client out of
-    // its tab on a focus change alone, so seating it in the new tab as well would leave it
-    // connected to both.
-    assert!(
-        screen
-            .core
-            .tabs
-            .get(&TabId::new(1))
-            .is_some_and(|tab| tab.has_no_connected_clients()),
-        "the new tab has no client in it"
-    );
-    assert!(
-        screen
-            .core
-            .tabs
-            .get(&TabId::new(0))
-            .is_some_and(|tab| !tab.has_no_connected_clients()),
-        "the client is still in the tab it was looking at"
-    );
-    assert_eq!(
-        screen.core.active_tab_ids.get(&CLIENT),
-        Some(&TabId::new(0))
-    );
-}
-
-/// `yinz run -- claude` is a client of its own with no screen. The tab it is crowding, and
-/// the client who follows the pane, are the attached client's - the way the `ClientId` arm
-/// acts for the first attached client when the one named is not.
-#[test]
-fn a_spawn_from_a_client_with_no_screen_acts_for_the_attached_one() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-    tab_with_panes(&mut screen, TabId::new(1), 10, 1);
-    screen.go_to_tab(TabNumber::new(1), CLIENT).expect("TEST");
-    let cli_client: ClientId = crate::ClientId::new(42);
-    assert!(!screen.core.active_tab_ids.contains_key(&cli_client));
-    let (placed, focus, _) = target_of(
-        &mut screen,
-        Some(run("claude")),
-        tiled(),
-        ClientTabIndexOrPaneId::ClientId(cli_client),
-    );
-    assert_eq!(placed, ClientTabIndexOrPaneId::TabIndex(TabId::new(1)));
-    assert_eq!(
-        focus,
-        Some(CLIENT),
-        "the attached client is brought to the pane"
-    );
-
-    // And a tab made for the pane is made for the attached client too.
-    tab_with_panes(&mut screen, TabId::new(2), 20, 4);
-    screen.go_to_tab(TabNumber::new(1), CLIENT).expect("TEST");
-    add_pane_to_tab(
-        &mut screen,
-        TabId::new(1),
-        PaneId::Terminal(crate::TerminalId::new(11)),
-        false,
-    );
-    add_pane_to_tab(
-        &mut screen,
-        TabId::new(1),
-        PaneId::Terminal(crate::TerminalId::new(12)),
-        false,
-    );
-    add_pane_to_tab(
-        &mut screen,
-        TabId::new(1),
-        PaneId::Terminal(crate::TerminalId::new(13)),
-        false,
-    );
-    let plugin_receiver = plugin_capture(&mut screen);
-    let (placed, focus, _) = target_of(
-        &mut screen,
-        Some(run("claude")),
-        tiled(),
-        ClientTabIndexOrPaneId::ClientId(cli_client),
-    );
-    assert_eq!(placed, ClientTabIndexOrPaneId::TabIndex(TabId::new(3)));
-    assert_eq!(focus, None);
-    assert_eq!(
-        new_tabs_asked_for_by_client(&plugin_receiver)
-            .into_iter()
-            .map(|(tab_id, follows, client, _)| (tab_id, follows, client))
-            .collect::<Vec<_>>(),
-        vec![(TabId::new(3), true, CLIENT)]
-    );
-}
-
-#[test]
-fn a_pending_tab_is_not_a_candidate() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-    // A tab whose layout has not landed: empty, and not to be trusted about it.
-    screen
-        .new_tab(TabId::new(1), (vec![], vec![]), None, Some(CLIENT))
-        .expect("TEST");
-    let _plugin_receiver = plugin_capture(&mut screen);
-    let (placed, _, _) = target_of(
-        &mut screen,
-        Some(run("claude")),
-        tiled(),
-        ClientTabIndexOrPaneId::ClientId(CLIENT),
-    );
-    assert_eq!(
-        placed,
-        ClientTabIndexOrPaneId::TabIndex(TabId::new(2)),
-        "a tab of its own, not the pending one"
-    );
-}
-
-#[test]
-fn a_fullscreen_tab_is_not_a_candidate() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-    tab_with_panes(&mut screen, TabId::new(1), 10, 2);
-    tab_with_panes(&mut screen, TabId::new(2), 20, 3);
-    screen.go_to_tab(TabNumber::new(1), CLIENT).expect("TEST");
-    screen
-        .core
-        .tabs
-        .get_mut(&TabId::new(1))
-        .expect("TEST")
-        .toggle_pane_fullscreen(PaneId::Terminal(crate::TerminalId::new(10)));
-    assert!(screen.core.tabs[&TabId::new(1)].is_fullscreen_active());
-    screen.go_to_tab(TabNumber::new(0), CLIENT).expect("TEST");
-    let (placed, _, _) = target_of(
-        &mut screen,
-        Some(run("claude")),
-        tiled(),
-        ClientTabIndexOrPaneId::ClientId(CLIENT),
-    );
-    assert_eq!(placed, ClientTabIndexOrPaneId::TabIndex(TabId::new(2)));
-}
-
-#[test]
-fn a_plain_shell_is_never_moved() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-    for invoked_with in [None, Some(run("zsh")), Some(run("git"))] {
-        let target = ClientTabIndexOrPaneId::ClientId(CLIENT);
-        let (placed, _, _) = target_of(&mut screen, invoked_with, tiled(), target);
-        assert_eq!(placed, target);
-    }
-    assert_eq!(screen.core.tabs.len(), 1);
-}
-
-/// Behind an interpreter only the script names the agent - an argument that happens to
-/// look like one must not move the pane.
-#[test]
-fn an_agent_name_among_an_interpreters_arguments_does_not_move_the_pane() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-    for (command, args) in [
-        ("python3", &["gemini_test.py", "--api", "gemini"][..]),
-        ("uv", &["--directory", "/work/claude", "run", "pytest"]),
-    ] {
-        let invoked_with = Run::Command(RunCommand {
-            command: PathBuf::from(command),
-            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-            ..Default::default()
-        });
-        let target = ClientTabIndexOrPaneId::ClientId(CLIENT);
-        let (placed, _, _) = target_of(&mut screen, Some(invoked_with), tiled(), target);
-        assert_eq!(placed, target, "{command} {args:?}");
-    }
-    assert_eq!(screen.core.tabs.len(), 1);
-}
-
-#[test]
-fn an_explicit_tab_direction_or_layer_is_honoured() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-    tab_with_panes(&mut screen, TabId::new(1), 10, 1);
-    screen.go_to_tab(TabNumber::new(1), CLIENT).expect("TEST");
-    let by_tab = ClientTabIndexOrPaneId::TabIndex(TabId::new(0));
-    let (placed, _, _) = target_of(&mut screen, Some(run("claude")), tiled(), by_tab);
-    assert_eq!(placed, by_tab, "--tab-id names the tab");
-
-    let focused = ClientTabIndexOrPaneId::ClientId(CLIENT);
-    for placement in [
-        NewPanePlacement::Tiled {
-            direction: Some(Direction::Right),
-            borderless: None,
-        },
-        NewPanePlacement::Floating(None),
-        NewPanePlacement::InPlace {
-            pane_id_to_replace: None,
-            close_replaced_pane: false,
-            borderless: None,
-        },
-    ] {
-        let (placed, _, kept) =
-            target_of(&mut screen, Some(run("claude")), placement.clone(), focused);
-        assert_eq!(placed, focused, "{placement:?}");
-        assert_eq!(kept, placement);
-    }
-}
-
-#[test]
-fn a_pane_with_no_preference_tiles_where_it_is_sent_unless_the_floating_layer_is_up() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-    tab_with_panes(&mut screen, TabId::new(1), 10, 1);
-    screen.go_to_tab(TabNumber::new(1), CLIENT).expect("TEST");
-    let no_preference = NewPanePlacement::NoPreference { borderless: None };
-    let focused = ClientTabIndexOrPaneId::ClientId(CLIENT);
-    let (placed, _, rewritten) = target_of(
-        &mut screen,
-        Some(run("claude")),
-        no_preference.clone(),
-        focused,
-    );
-    assert_eq!(placed, ClientTabIndexOrPaneId::TabIndex(TabId::new(1)));
-    assert_eq!(
-        rewritten,
-        tiled(),
-        "no preference in the source tab meant tiled, so the destination is told so"
-    );
-
-    add_pane_to_tab(
-        &mut screen,
-        TabId::new(0),
-        PaneId::Terminal(crate::TerminalId::new(50)),
-        true,
-    );
-    screen
-        .core
-        .tabs
-        .get_mut(&TabId::new(0))
-        .expect("TEST")
-        .show_floating_panes();
-    assert!(screen.core.tabs[&TabId::new(0)].are_floating_panes_visible());
-    let (placed, _, kept) = target_of(
-        &mut screen,
-        Some(run("claude")),
-        no_preference.clone(),
-        focused,
-    );
-    assert_eq!(
-        placed, focused,
-        "with the floating layer up, no preference means a floating pane"
-    );
-    assert_eq!(kept, no_preference);
-}
-
-#[test]
-fn floating_panes_do_not_count_toward_the_share() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 3);
-    add_pane_to_tab(
-        &mut screen,
-        TabId::new(0),
-        PaneId::Terminal(crate::TerminalId::new(50)),
-        true,
-    );
-    add_pane_to_tab(
-        &mut screen,
-        TabId::new(0),
-        PaneId::Terminal(crate::TerminalId::new(51)),
-        true,
-    );
-    let target = ClientTabIndexOrPaneId::ClientId(CLIENT);
-    let (placed, _, _) = target_of(&mut screen, Some(run("claude")), tiled(), target);
-    assert_eq!(
-        placed, target,
-        "three tiled panes clear the floor whatever floats over them"
-    );
-}
-
-#[test]
-fn a_zero_floor_disables_the_rule() {
-    for floor in [
-        Size { rows: 0, cols: 40 },
-        Size { rows: 10, cols: 0 },
-        Size { rows: 0, cols: 0 },
-    ] {
-        let mut screen = screen_with_floor();
-        screen.core.agent_pane_min_size = floor;
-        tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-        let target = ClientTabIndexOrPaneId::ClientId(CLIENT);
-        let (placed, _, _) = target_of(&mut screen, Some(run("claude")), tiled(), target);
-        assert_eq!(placed, target, "{floor:?}");
-        assert_eq!(screen.core.tabs.len(), 1);
-    }
-}
-
-#[test]
-fn a_pane_a_plugin_marked_as_an_agent_is_placed_like_a_named_agent() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-    tab_with_panes(&mut screen, TabId::new(1), 10, 1);
-    let near_plugin_pane =
-        ClientTabIndexOrPaneId::PaneId(PaneId::Terminal(crate::TerminalId::new(1)));
-    let (placed, focus, _) = target_of(
-        &mut screen,
-        Some(marked_run("some-wrapper")),
-        tiled(),
-        near_plugin_pane,
-    );
-    assert_eq!(
-        placed,
-        ClientTabIndexOrPaneId::TabIndexNoFocus(TabId::new(1))
-    );
-    assert_eq!(focus, None, "the plugin focuses its pane itself");
-
-    let (placed, _, _) = target_of(
-        &mut screen,
-        Some(run("some-wrapper")),
-        tiled(),
-        near_plugin_pane,
-    );
-    assert_eq!(
-        placed, near_plugin_pane,
-        "unmarked, the wrapper is not an agent"
-    );
-
-    let nowhere = ClientTabIndexOrPaneId::PaneId(PaneId::Terminal(crate::TerminalId::new(99)));
-    let (placed, _, _) = target_of(&mut screen, Some(marked_run("claude")), tiled(), nowhere);
-    assert_eq!(
-        placed, nowhere,
-        "a pane no tab holds gives nothing to reason from"
-    );
-}
-
-#[test]
-fn a_suppressed_pane_is_parked_where_it_was_asked_for() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-    let target = ClientTabIndexOrPaneId::ClientId(CLIENT);
-    let mut placement = tiled();
-    let placed =
-        screen.agent_pane_target(Some(run("claude")).as_ref(), &mut placement, true, target);
-    assert_eq!(placed.target, target);
-}
-
-fn new_pane_instruction(
-    pid: u32,
-    invoked_with: Option<Run>,
-    target: ClientTabIndexOrPaneId,
-) -> ScreenInstruction {
-    ScreenInstruction::NewPane(
-        PaneId::Terminal(crate::TerminalId::new(pid)),
-        Some("claude".to_string()),
-        None,
-        invoked_with,
-        NewPanePlacement::default(),
-        false,
-        target,
-        None,
-        false,
-    )
-}
-
-/// The screen thread with the floor a session would read from its config: 80x24, which one
-/// pane on an 80x20 surface already fails.
-fn mock_screen_with_floor(columns: usize, rows: usize) -> MockScreen {
-    let mut mock_screen = MockScreen::new(SURFACE);
-    mock_screen.config.options.agent_pane_min_columns = Some(columns);
-    mock_screen.config.options.agent_pane_min_rows = Some(rows);
-    mock_screen
-}
-
-#[test]
-fn through_the_screen_thread_an_agent_spawn_gets_a_tab_of_its_own_from_the_config() {
-    let mut mock_screen = mock_screen_with_floor(80, 24);
-    let plugin_receiver = mock_screen.plugin_receiver.take().unwrap();
-    let screen_thread = mock_screen.run(None, vec![]);
-    let invoked_with = Some(run("claude"));
-    let client = ClientTabIndexOrPaneId::ClientId(mock_screen.main_client_id);
-    mock_screen
-        .to_screen
-        .send(new_pane_instruction(2, invoked_with.clone(), client))
-        .unwrap();
-    mock_screen.teardown(vec![screen_thread]);
-    let made: Vec<_> = new_tabs_asked_for(&plugin_receiver)
-        .into_iter()
-        .filter(|(tab_id, _, _)| *tab_id == TabId::new(1))
-        .collect();
-    assert_eq!(made, vec![(TabId::new(1), true, vec![invoked_with])]);
-}
-
-#[test]
-fn through_the_screen_thread_a_zero_floor_leaves_the_spawn_where_it_was_asked_for() {
-    let mut mock_screen = mock_screen_with_floor(0, 24);
-    let plugin_receiver = mock_screen.plugin_receiver.take().unwrap();
-    let screen_thread = mock_screen.run(None, vec![]);
-    let client = ClientTabIndexOrPaneId::ClientId(mock_screen.main_client_id);
-    mock_screen
-        .to_screen
-        .send(new_pane_instruction(2, Some(run("claude")), client))
-        .unwrap();
-    mock_screen.teardown(vec![screen_thread]);
-    assert!(
-        new_tabs_asked_for(&plugin_receiver)
-            .iter()
-            .all(|(tab_id, _, _)| *tab_id == TabId::new(0)),
-        "only the tab the test started with"
-    );
-}
-
-#[test]
-fn through_the_screen_thread_a_pane_opened_near_a_plugin_gets_its_tab_without_the_client() {
-    let mut mock_screen = mock_screen_with_floor(80, 24);
-    let plugin_receiver = mock_screen.plugin_receiver.take().unwrap();
-    let screen_thread = mock_screen.run(None, vec![]);
-    mock_screen.new_tab_with_plugins(vec![crate::PluginId::new(7)]);
-    let near_plugin = ClientTabIndexOrPaneId::PaneId(PaneId::Plugin(crate::PluginId::new(7)));
-    mock_screen
-        .to_screen
-        .send(new_pane_instruction(
-            2,
-            Some(marked_run("codex")),
-            near_plugin,
-        ))
-        .unwrap();
-    mock_screen.teardown(vec![screen_thread]);
-    let made: Vec<_> = new_tabs_asked_for(&plugin_receiver)
-        .into_iter()
-        .filter(|(tab_id, _, _)| *tab_id == TabId::new(2))
-        .map(|(tab_id, follows, _)| (tab_id, follows))
-        .collect();
-    assert_eq!(made, vec![(TabId::new(2), false)]);
-}
-
-/// A tab made for an agent pane is pending until its layout lands, and the screen knows it
-/// without the screen thread having to be told: `has_pending_tabs` reads the tabs themselves,
-/// so instructions the thread defers while a tab is pending defer for this tab too.
-#[test]
-fn a_tab_made_for_an_agent_pane_is_pending_until_its_layout_lands() {
-    let mut screen = screen_with_floor();
-    tab_with_panes(&mut screen, TabId::new(0), 1, 4);
-    assert!(!screen.has_pending_tabs());
-    let _plugin_receiver = plugin_capture(&mut screen);
-    let (placed, _, _) = target_of(
-        &mut screen,
-        Some(run("claude")),
-        tiled(),
-        ClientTabIndexOrPaneId::ClientId(CLIENT),
-    );
-    assert_eq!(placed, ClientTabIndexOrPaneId::TabIndex(TabId::new(1)));
-    assert!(screen.has_pending_tabs(), "the tab waits for its layout");
-    screen
-        .apply_layout(
-            TiledPaneLayout::default(),
-            vec![],
-            vec![],
-            vec![],
-            HashMap::new(),
-            TabId::new(1),
-            true,
-            CLIENT,
-            None,
-        )
-        .expect("TEST");
-    assert!(!screen.has_pending_tabs(), "the layout landed");
-}
-
-#[test]
 fn a_failed_layout_override_preserves_pending_state_for_caller_cleanup() {
     use yinz_types::geometry::SplitSize;
 
-    let mut screen = screen_with_floor();
+    let mut screen = small_screen();
     tab_with_panes(&mut screen, TabId::new(0), 1, 1);
     screen
         .new_tab(TabId::new(1), (vec![], vec![]), None, Some(CLIENT))
@@ -794,78 +127,6 @@ fn a_failed_layout_override_preserves_pending_state_for_caller_cleanup() {
     );
 }
 
-/// The plugin that spawned the pane focuses it in the same breath as the spawn response. The
-/// focus waits for the tab's layout: its completion is answered only once the layout lands.
-#[test]
-fn through_the_screen_thread_a_focus_on_the_new_pane_waits_for_the_tab_layout() {
-    let mut mock_screen = mock_screen_with_floor(80, 24);
-    let _plugin_receiver = mock_screen.plugin_receiver.take().unwrap();
-    let server_receiver = mock_screen.server_receiver.take().unwrap();
-    let screen_thread = mock_screen.run(None, vec![]);
-    mock_screen.new_tab_with_plugins(vec![crate::PluginId::new(7)]);
-    let near_plugin = ClientTabIndexOrPaneId::PaneId(PaneId::Plugin(crate::PluginId::new(7)));
-    mock_screen
-        .to_screen
-        .send(new_pane_instruction(
-            2,
-            Some(marked_run("codex")),
-            near_plugin,
-        ))
-        .unwrap();
-    let (completion_tx, mut completion_rx) = tokio::sync::oneshot::channel();
-    mock_screen
-        .to_screen
-        .send(ScreenInstruction::FocusPaneWithId(
-            PaneId::Terminal(crate::TerminalId::new(2)),
-            false,
-            false,
-            mock_screen.main_client_id,
-            Some(NotificationEnd::new(completion_tx)),
-        ))
-        .unwrap();
-    // A query answered after the two above proves they were handled; the focus has not been.
-    mock_screen
-        .to_screen
-        .send(ScreenInstruction::QueryTabNames(
-            mock_screen.main_client_id,
-            None,
-        ))
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match server_receiver
-            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-        {
-            Ok((ServerInstruction::Log(..), _)) => break,
-            Ok(_) => continue,
-            Err(error) => panic!("the screen thread did not answer the probe: {error}"),
-        }
-    }
-    assert!(
-        completion_rx.try_recv().is_err(),
-        "the focus is deferred while the tab made for the pane is pending"
-    );
-    mock_screen
-        .to_screen
-        .send(ScreenInstruction::ApplyLayout(
-            TiledPaneLayout::default(),
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-            HashMap::new(),
-            TabId::new(2),
-            false,
-            mock_screen.main_client_id,
-            None,
-            None,
-        ))
-        .unwrap();
-    let completed = wait_for_action_completion(completion_rx, "focus", false);
-    assert_eq!(completed.exit_status, None, "{completed:?}");
-    mock_screen.teardown(vec![screen_thread]);
-}
-
 fn place_reserved_agent(
     screen: &mut Screen,
     pid: u32,
@@ -897,7 +158,7 @@ fn place_reserved_agent(
 #[test]
 fn explicit_agent_tab_survives_reordering_but_not_close_and_id_reuse() {
     use yinz_types::agent::control::AgentPlacement;
-    let mut screen = screen_with_floor();
+    let mut screen = small_screen();
     tab_with_panes(&mut screen, TabId::new(0), 1, 1);
     tab_with_panes(&mut screen, TabId::new(1), 10, 4);
     let first = screen
@@ -934,7 +195,7 @@ fn web_agent_tabs_use_the_requested_group_or_the_acting_clients_group() {
     use yinz_bus::agent_launch::LaunchGate;
     use yinz_types::agent::{control::AgentPlacement, launch::LaunchReason};
 
-    let mut screen = screen_with_floor();
+    let mut screen = small_screen();
     let plugins = plugin_capture(&mut screen);
     tab_with_panes(&mut screen, TabId::new(0), 1, 1);
     tab_with_panes(&mut screen, TabId::new(1), 2, 1);
@@ -979,7 +240,7 @@ fn web_agent_layout_does_not_register_client_before_initial_layout_lands() {
     use yinz_bus::agent_launch::LaunchGate;
     use yinz_types::agent::control::AgentPlacement;
 
-    let mut screen = screen_with_floor();
+    let mut screen = small_screen();
     let _plugins = plugin_capture(&mut screen);
     screen.core.bus.senders.session.register_attachment(CLIENT);
     let initial = TabId::new(0);
@@ -1023,7 +284,7 @@ fn web_agent_launch_requires_a_group_member_that_is_not_closing() {
     use yinz_bus::agent_launch::LaunchGate;
     use yinz_types::agent::{control::AgentPlacement, launch::LaunchReason};
 
-    let mut screen = screen_with_floor();
+    let mut screen = small_screen();
     let plugins = plugin_capture(&mut screen);
     let closing = TabId::new(0);
     let pending = TabId::new(1);
@@ -1069,7 +330,7 @@ fn web_agent_launch_requires_a_group_member_that_is_not_closing() {
 #[test]
 fn new_agent_tab_completion_waits_for_layout_and_does_not_change_focus() {
     use yinz_types::agent::control::AgentPlacement;
-    let mut screen = screen_with_floor();
+    let mut screen = small_screen();
     tab_with_panes(&mut screen, TabId::new(0), 1, 1);
     let _plugins = plugin_capture(&mut screen);
     let focus = screen.core.active_tab_ids.clone();
@@ -1112,7 +373,7 @@ fn new_agent_tab_completion_waits_for_layout_and_does_not_change_focus() {
 fn launch_transaction_empty_created_tab_cleanup_requires_exclusive_activity() {
     use yinz_types::agent::control::AgentPlacement;
     for shared in [false, true] {
-        let mut screen = screen_with_floor();
+        let mut screen = small_screen();
         tab_with_panes(&mut screen, TabId::new(0), 1, 1);
         let _plugins = plugin_capture(&mut screen);
         let target = screen
@@ -1158,7 +419,7 @@ fn launch_transaction_empty_created_tab_cleanup_requires_exclusive_activity() {
 #[test]
 fn closing_pending_agent_destination_fails_all_launches_and_cleanup_cannot_delete_replacement() {
     use yinz_types::agent::control::AgentPlacement;
-    let mut screen = screen_with_floor();
+    let mut screen = small_screen();
     tab_with_panes(&mut screen, TabId::new(0), 1, 1);
     let _plugins = plugin_capture(&mut screen);
     let target = screen
@@ -1183,7 +444,7 @@ fn closing_pending_agent_destination_fails_all_launches_and_cleanup_cannot_delet
 #[test]
 fn only_drained_empty_launch_created_tabs_are_cleaned_up() {
     use yinz_types::agent::control::AgentPlacement;
-    let mut screen = screen_with_floor();
+    let mut screen = small_screen();
     tab_with_panes(&mut screen, TabId::new(0), 1, 1);
     let _plugins = plugin_capture(&mut screen);
     let target = screen
@@ -1207,7 +468,7 @@ fn only_drained_empty_launch_created_tabs_are_cleaned_up() {
 #[test]
 fn late_agent_layout_cannot_land_in_recreated_tab() {
     use yinz_types::agent::control::AgentPlacement;
-    let mut screen = screen_with_floor();
+    let mut screen = small_screen();
     tab_with_panes(&mut screen, TabId::new(0), 1, 1);
     let _plugins = plugin_capture(&mut screen);
     let target = screen
@@ -1238,7 +499,7 @@ fn late_agent_layout_cannot_land_in_recreated_tab() {
 #[test]
 fn failed_pending_agent_layout_reports_failure_without_deleting_the_pane() {
     use yinz_types::agent::control::AgentPlacement;
-    let mut screen = screen_with_floor();
+    let mut screen = small_screen();
     tab_with_panes(&mut screen, TabId::new(0), 1, 1);
     let _plugins = plugin_capture(&mut screen);
     let target = screen
@@ -1257,7 +518,7 @@ fn failed_pending_agent_layout_reports_failure_without_deleting_the_pane() {
 #[test]
 fn empty_new_agent_tab_survives_layout_before_delayed_startup() {
     use yinz_types::agent::control::AgentPlacement;
-    let mut screen = screen_with_floor();
+    let mut screen = small_screen();
     tab_with_panes(&mut screen, TabId::new(0), 1, 1);
     let _plugins = plugin_capture(&mut screen);
     let target = screen
@@ -1297,7 +558,7 @@ fn empty_new_agent_tab_survives_layout_before_delayed_startup() {
 #[test]
 fn a_deferred_tab_close_already_rejects_agent_arrivals() {
     use yinz_types::agent::control::AgentPlacement;
-    let mut screen = screen_with_floor();
+    let mut screen = small_screen();
     tab_with_panes(&mut screen, TabId::new(0), 1, 1);
     let target = screen
         .resolve_agent_tab(AgentPlacement::Tab(TabId::new(0)), None, CLIENT)
@@ -1325,7 +586,7 @@ fn suppressed_launch_resolution_prefers_the_originating_plugins_current_tab() {
     use yinz_bus::agent_launch::LaunchGate;
     use yinz_types::agent::{control::AgentPlacement, launch::LaunchReason};
 
-    let mut screen = screen_with_floor();
+    let mut screen = small_screen();
     let _plugins = plugin_capture(&mut screen);
     tab_with_panes(&mut screen, TabId::new(0), 1, 1);
     let plugin = PaneId::Plugin(yinz_types::internal_ids::PluginId::new(42));
@@ -1401,7 +662,7 @@ fn suppressed_launch_resolution_prefers_the_originating_plugins_current_tab() {
 fn suppressed_agent_launch_completes_in_the_reserved_tab_without_layout_or_focus_changes() {
     use yinz_types::agent::control::AgentPlacement;
     for requested in [None, Some(TabId::new(0)), Some(TabId::new(1))] {
-        let mut screen = screen_with_floor();
+        let mut screen = small_screen();
         tab_with_panes(&mut screen, TabId::new(0), 1, 4);
         tab_with_panes(&mut screen, TabId::new(1), 10, 1);
         let active_tabs = screen.core.active_tab_ids.clone();
@@ -1500,10 +761,10 @@ fn ui_plugin_ids() -> yinz_bus::plugins::LayoutPlugins {
         .collect()
 }
 
-fn screen_with_default_layout(crowded: bool) -> Screen {
-    let mut screen = screen_with_floor();
+fn screen_with_default_layout() -> Screen {
+    let mut screen = small_screen();
     screen.core.default_layout = Box::new(shipped_default_layout());
-    tab_with_panes(&mut screen, TabId::new(0), 1, if crowded { 4 } else { 1 });
+    tab_with_panes(&mut screen, TabId::new(0), 1, 1);
     screen
 }
 
@@ -1688,7 +949,7 @@ fn an_explicit_new_agent_tab_gives_its_pane_the_default_layouts_content_slot() {
         Arrival::AfterPluginsLoadAndResize,
     ] {
         let case = format!("{arrival:?}");
-        let mut screen = screen_with_default_layout(false);
+        let mut screen = screen_with_default_layout();
         let plugins = plugin_capture(&mut screen);
         let target = screen
             .resolve_agent_tab(AgentPlacement::NewTab(None), None, CLIENT)
@@ -1744,57 +1005,10 @@ fn an_explicit_new_agent_tab_gives_its_pane_the_default_layouts_content_slot() {
 }
 
 #[test]
-fn an_agent_rerouted_out_of_a_crowded_tab_gets_the_default_layouts_content_slot() {
-    for delayed_replay in [false, true] {
-        let case = format!("delayed replay: {delayed_replay}");
-        let mut screen = screen_with_default_layout(true);
-        let plugins = plugin_capture(&mut screen);
-        let mut held = PendingEvents::default();
-        // The target the launcher sends for `AgentPlacement::Automatic`.
-        let (completion, gate) = place_managed_agent(
-            &mut screen,
-            20,
-            ClientTabIndexOrPaneId::ClientIdNoFocus(CLIENT),
-            None,
-            &mut held,
-        );
-        let mut asked = layouts_asked_for(&plugins);
-        assert_eq!(asked.len(), 1, "{case}");
-        let asked = asked.remove(0);
-        let tab_id = asked.tab_id;
-        assert_ne!(tab_id, TabId::new(0), "{case}");
-        assert_eq!(
-            asked.layout.run_instructions_to_ignore,
-            vec![Some(run("claude"))],
-            "{case}"
-        );
-        assert_eq!(held.waiting_for_tab.len(), 1, "{case}: queued");
-
-        let mut rows = SURFACE.rows;
-        if delayed_replay {
-            land_asked_layout(&mut screen, asked, &mut PendingEvents::default());
-            assert!(
-                screen.core.tabs[&tab_id].has_reserved_layout_slot(),
-                "{case}"
-            );
-            rows = 30;
-            resize_tab(&mut screen, tab_id, rows);
-            load_ui_plugins(&mut screen, tab_id);
-            screen.replay_events_waiting_for_layout(&mut held);
-        } else {
-            land_asked_layout(&mut screen, asked, &mut held);
-            load_ui_plugins(&mut screen, tab_id);
-        }
-        assert!(held.waiting_for_tab.is_empty(), "{case}: replayed");
-        assert_agent_fills_default_layout(&screen, tab_id, 20, rows, completion, &gate, &case);
-    }
-}
-
-#[test]
 fn only_tabs_opened_for_an_agent_hold_a_layout_slot() {
     use yinz_types::agent::control::AgentPlacement;
     // A warp's new tab is opened the same way, but its pane is not an agent launch.
-    let mut screen = screen_with_default_layout(false);
+    let mut screen = screen_with_default_layout();
     let plugins = plugin_capture(&mut screen);
     let tab_id = screen
         .new_tab_for_adopted_pane(Some(run("claude")), CLIENT, false, true)
@@ -1805,7 +1019,7 @@ fn only_tabs_opened_for_an_agent_hold_a_layout_slot() {
     assert!(!screen.core.tabs[&tab_id].has_reserved_layout_slot());
 
     // A populated ordinary tab admits an agent beside its existing pane.
-    let mut screen = screen_with_default_layout(false);
+    let mut screen = screen_with_default_layout();
     let _plugins = plugin_capture(&mut screen);
     let tab_id = screen.get_new_tab_id();
     screen
@@ -1894,9 +1108,9 @@ fn assert_managed_agent_placed(
 }
 
 #[test]
-fn managed_agents_follow_an_active_swap_layout_and_a_dirty_one_keeps_its_sizes() {
+fn managed_and_direct_agents_restore_the_selected_three_columns_after_resize() {
     use yinz_types::agent::control::AgentPlacement;
-    let mut screen = screen_with_default_layout(false);
+    let mut screen = screen_with_default_layout();
     let plugins = plugin_capture(&mut screen);
     let target = screen
         .resolve_agent_tab(AgentPlacement::NewTab(None), None, CLIENT)
@@ -1960,8 +1174,6 @@ fn managed_agents_follow_an_active_swap_layout_and_a_dirty_one_keeps_its_sizes()
     );
     assert_eq!(content_columns(&screen, tab_id).len(), 2, "close");
 
-    // A manual resize makes the layout dirty: the next agent splits a region beside the others
-    // and the user's sizes stay.
     let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
     tab.resize_pane_with_id(
         ResizeStrategy::new(Resize::Increase, Some(Direction::Right)),
@@ -1969,35 +1181,327 @@ fn managed_agents_follow_an_active_swap_layout_and_a_dirty_one_keeps_its_sizes()
     )
     .unwrap();
     assert!(tab.swap_layout_info().1, "resized");
-    let geoms = |tab: &Tab| -> Vec<(PaneId, (usize, usize, usize, usize))> {
-        tab.get_tiled_pane_ids()
-            .into_iter()
-            .map(|id| {
-                let g = tab.get_pane_with_id(id).unwrap().position_and_size();
-                (id, (g.x, g.y, g.cols.as_usize(), g.rows.as_usize()))
-            })
-            .collect()
-    };
-    let before = geoms(tab);
-    let (completion, gate) =
-        place_managed_agent(&mut screen, 23, to_tab, Some(later), &mut pending);
-    assert_managed_agent_placed(completion, &gate, tab_id, "dirty");
-    let tab = &screen.core.tabs[&tab_id];
-    assert!(tab
-        .get_tiled_pane_ids()
-        .contains(&PaneId::Terminal(crate::TerminalId::new(23))));
-    assert!(tab.swap_layout_info().1, "dirty");
-    let after = geoms(tab);
-    let changed: Vec<_> = before
-        .iter()
-        .filter(|(id, geom)| {
-            after.iter().find(|(other, _)| other == id).map(|(_, g)| g) != Some(geom)
-        })
-        .map(|(id, _)| *id)
-        .collect();
+    let direct_agent = PaneId::Terminal(crate::TerminalId::new(23));
+    screen
+        .place_new_pane(
+            direct_agent,
+            None,
+            None,
+            Some(marked_run("env")),
+            tiled(),
+            false,
+            ClientTabIndexOrPaneId::PaneId(PaneId::Terminal(crate::TerminalId::new(20))),
+            None,
+            false,
+            &mut pending,
+        )
+        .unwrap();
+    assert_eq!(screen.tab_id_containing_pane(direct_agent), Some(tab_id));
     assert_eq!(
-        changed.len(),
-        1,
-        "only the split pane gives up room: {changed:?}"
+        screen.core.tabs[&tab_id].swap_layout_info(),
+        (Some("three-columns".into()), false)
     );
+    assert_eq!(content_columns(&screen, tab_id).len(), 3);
+    assert_eq!(
+        screen.core.active_tab_ids.get(&CLIENT),
+        Some(&TabId::new(0))
+    );
+}
+
+#[test]
+fn source_based_launches_follow_the_source_and_clean_up_if_it_disappears() {
+    use yinz_bus::os_input_output::{TerminalSource, TerminalSourceRef};
+
+    for managed in [false, true] {
+        for source_state in ["live", "moved", "closed", "foreign", "rerun", "missing"] {
+            if source_state == "missing" && !managed {
+                continue;
+            }
+            let source_unavailable = !matches!(source_state, "live" | "moved");
+            let mut screen = small_screen();
+            let source_tab = TabId::new(0);
+            let moved_tab = TabId::new(1);
+            let active_tab = TabId::new(2);
+            tab_with_panes(&mut screen, source_tab, 1, 3);
+            tab_with_panes(&mut screen, moved_tab, 10, 1);
+            tab_with_panes(&mut screen, active_tab, 11, 1);
+            assert_eq!(screen.core.active_tab_ids[&CLIENT], active_tab);
+            let terminal_id = crate::TerminalId::new(1);
+            let source = PaneId::Terminal(terminal_id);
+            let pane_source = Arc::new(Mutex::new(Some(TerminalSource {
+                terminal_id,
+                reference: TerminalSourceRef::new_opaque(),
+            })));
+            screen.core.bus.os_input = Some(Box::new(FakeInputOutput {
+                pane_source: pane_source.clone(),
+                ..Default::default()
+            }));
+            let mut captured = screen.core.terminal_source(source);
+            let target = ClientTabIndexOrPaneId::PaneId(source);
+            if source_state == "moved" {
+                screen
+                    .break_multiple_panes_to_tab_with_id(vec![source], moved_tab, false, CLIENT)
+                    .unwrap();
+                assert_eq!(screen.tab_id_containing_pane(source), Some(moved_tab));
+            }
+            if source_state == "closed" {
+                screen
+                    .core
+                    .tabs
+                    .get_mut(&source_tab)
+                    .unwrap()
+                    .close_pane(source, false, None);
+                *pane_source.lock().unwrap() = None;
+            }
+            if source_state == "rerun" {
+                pane_source.lock().unwrap().as_mut().unwrap().reference =
+                    TerminalSourceRef::new_opaque();
+                assert_ne!(screen.core.terminal_source(source), captured);
+            }
+            if source_state == "foreign" {
+                captured.as_mut().unwrap().reference =
+                    TerminalSourceRef::Supervisor("012345abcdef".into());
+            }
+            if source_state == "missing" {
+                captured = None;
+            }
+            let pane_layout = |screen: &Screen| {
+                screen
+                    .core
+                    .tabs
+                    .values()
+                    .map(|tab| {
+                        let mut panes = tab.pane_infos();
+                        panes.sort_by_key(|pane| pane.id);
+                        panes
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let before = pane_layout(&screen);
+            let focused_before = screen.get_active_pane_id(&CLIENT);
+            let (to_pty, pty): ChannelWithContext<PtyInstruction> = channels::unbounded();
+            screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let gate = Arc::new(yinz_bus::agent_launch::LaunchGate::new(
+                "source".into(),
+                false,
+            ));
+            let mut completion = NotificationEnd::new(tx);
+            completion.launch = managed.then_some(gate.clone());
+            completion.agent_source = captured;
+            let newcomer = PaneId::Terminal(crate::TerminalId::new(20));
+            let mut pending = PendingEvents::default();
+            if source_unavailable {
+                pending.waiting_for_pane.insert(newcomer, vec![]);
+            }
+            screen
+                .place_new_pane(
+                    newcomer,
+                    None,
+                    None,
+                    Some(marked_run("env")),
+                    tiled(),
+                    false,
+                    target,
+                    Some(completion),
+                    false,
+                    &mut pending,
+                )
+                .unwrap();
+            let completion = rx.blocking_recv().unwrap();
+            if source_unavailable {
+                assert!(completion.error_message.unwrap().contains("source pane"));
+                assert_eq!(pane_layout(&screen), before);
+                assert_eq!(screen.get_active_pane_id(&CLIENT), focused_before);
+                assert_eq!(screen.tab_id_containing_pane(newcomer), None);
+                assert!(!pending.waiting_for_pane.contains_key(&newcomer));
+                assert!(pty.try_iter().any(|(instruction, _)| {
+                    matches!(instruction, PtyInstruction::ClosePane(id, _) if id == newcomer)
+                }));
+                if managed {
+                    assert!(gate.snapshot().slot.is_none());
+                    assert_eq!(
+                        gate.snapshot().revoked,
+                        Some(yinz_types::agent::launch::LaunchReason::SourceChanged)
+                    );
+                }
+            } else {
+                assert!(completion.error_message.is_none());
+                let expected_tab = if source_state == "moved" {
+                    moved_tab
+                } else {
+                    source_tab
+                };
+                assert_eq!(screen.tab_id_containing_pane(newcomer), Some(expected_tab));
+            }
+            assert_eq!(screen.core.tabs.len(), 3);
+            assert_eq!(screen.core.active_tab_ids[&CLIENT], active_tab);
+        }
+    }
+}
+
+#[test]
+fn managed_launch_claim_requires_the_admitted_source_reference() {
+    use yinz_bus::agent_launch::LaunchGate;
+    use yinz_bus::os_input_output::{TerminalSource, TerminalSourceRef};
+    use yinz_types::agent::launch::LaunchReason;
+
+    for source_state in ["matching", "changed", "missing"] {
+        let mut screen = small_screen();
+        let tab = TabId::new(0);
+        tab_with_panes(&mut screen, tab, 1, 1);
+        let source = TerminalSource {
+            terminal_id: TerminalId::new(1),
+            reference: TerminalSourceRef::new_opaque(),
+        };
+        let pane_source = Arc::new(Mutex::new(Some(source.clone())));
+        screen.core.bus.os_input = Some(Box::new(FakeInputOutput {
+            pane_source: pane_source.clone(),
+            ..Default::default()
+        }));
+        let terminal = TerminalId::new(20);
+        let worker = PaneId::Terminal(terminal);
+        let gate = Arc::new(LaunchGate::new("source".into(), false));
+        screen
+            .core
+            .bus
+            .senders
+            .launches
+            .gates
+            .lock()
+            .unwrap()
+            .insert(terminal, gate.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut completion = NotificationEnd::new(tx);
+        completion.launch = Some(gate.clone());
+        completion.agent_source = Some(source.clone());
+        let placeholder = marked_run("env");
+        screen
+            .place_new_pane(
+                worker,
+                None,
+                None,
+                Some(placeholder.clone()),
+                tiled(),
+                false,
+                ClientTabIndexOrPaneId::PaneId(source.pane_id()),
+                Some(completion),
+                false,
+                &mut PendingEvents::default(),
+            )
+            .unwrap();
+        assert!(rx.blocking_recv().unwrap().error_message.is_none());
+        assert_eq!(gate.snapshot().slot.unwrap().pane_id, worker);
+
+        *pane_source.lock().unwrap() = match source_state {
+            "changed" => Some(TerminalSource {
+                reference: TerminalSourceRef::new_opaque(),
+                ..source
+            }),
+            "missing" => None,
+            _ => Some(source),
+        };
+        let Run::Command(command) = run("claude") else {
+            unreachable!()
+        };
+        let size = screen.claim_agent_launch(terminal, command.clone());
+        let invoked_with = screen.core.tabs[&tab]
+            .get_pane_with_id(worker)
+            .unwrap()
+            .invoked_with();
+        if source_state == "matching" {
+            assert!(size.is_some_and(|size| size.is_positive()));
+            assert_eq!(gate.snapshot().revoked, None);
+            assert!(gate.claim());
+            assert_eq!(invoked_with, &Some(Run::Command(command)));
+        } else {
+            assert_eq!(size, None, "{source_state}");
+            assert_eq!(gate.snapshot().revoked, Some(LaunchReason::SourceChanged));
+            assert!(!gate.claim());
+            assert_eq!(invoked_with, &Some(placeholder));
+        }
+    }
+}
+
+#[test]
+fn rejected_blocking_held_agent_reports_the_error_and_closes_its_reservation() {
+    let size = Size {
+        cols: yinz_types::pane_size::MIN_TERMINAL_WIDTH,
+        rows: yinz_types::pane_size::MIN_TERMINAL_HEIGHT,
+    };
+    let mut screen = create_new_screen(size, false, false);
+    tab_with_panes(&mut screen, TabId::new(0), 1, 1);
+    let (to_pty, pty): ChannelWithContext<PtyInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
+
+    let Run::Command(mut command) = run("claude") else {
+        unreachable!()
+    };
+    command.hold_on_start = true;
+    let pid = PaneId::Terminal(TerminalId::new(2));
+    let mut pending = PendingEvents::default();
+    pending.waiting_for_pane.insert(pid, vec![]);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let error = screen
+        .place_new_pane(
+            pid,
+            None,
+            Some(command.clone()),
+            Some(Run::Command(command)),
+            tiled(),
+            false,
+            ClientTabIndexOrPaneId::ClientId(CLIENT),
+            Some(NotificationEnd::new(tx)),
+            true,
+            &mut pending,
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("InsufficientRoom"));
+    assert!(rx
+        .blocking_recv()
+        .unwrap()
+        .error_message
+        .unwrap()
+        .contains("InsufficientRoom"));
+    assert!(screen.tab_id_containing_pane(pid).is_none());
+    assert!(!pending.waiting_for_pane.contains_key(&pid));
+    assert!(pty.try_iter().any(|(instruction, _)| {
+        matches!(instruction, PtyInstruction::ClosePane(id, _) if id == pid)
+    }));
+}
+
+#[test]
+fn direct_agent_replaces_a_pane_at_the_limit_in_the_requested_tab() {
+    let mut screen = small_screen();
+    screen.core.max_panes = Some(1);
+    let target = TabId::new(0);
+    let active = TabId::new(1);
+    let (to_pty, pty): ChannelWithContext<PtyInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
+    tab_with_panes(&mut screen, target, 1, 1);
+    tab_with_panes(&mut screen, active, 2, 1);
+
+    let pid = PaneId::Terminal(TerminalId::new(3));
+    let replaced = PaneId::Terminal(TerminalId::new(1));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    screen
+        .place_new_pane(
+            pid,
+            None,
+            None,
+            Some(run("claude")),
+            tiled(),
+            false,
+            ClientTabIndexOrPaneId::TabIndexNoFocus(target),
+            Some(NotificationEnd::new(tx)),
+            false,
+            &mut PendingEvents::default(),
+        )
+        .unwrap();
+    assert!(rx.blocking_recv().unwrap().error_message.is_none());
+    assert_eq!(screen.core.tabs[&target].get_all_pane_ids(), vec![pid]);
+    assert_eq!(screen.core.active_tab_ids[&CLIENT], active);
+    assert!(pty.try_iter().any(|(instruction, _)| {
+        matches!(instruction, PtyInstruction::ClosePane(id, _) if id == replaced)
+    }));
 }

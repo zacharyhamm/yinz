@@ -53,7 +53,7 @@
   (define selected (get event "selected_text" 'json-null))
   (define matched (get (get event "link" #f) "matched" #f))
   (define agent-items
-    (if (agent-pane? pane)
+    (if (and (present? (get event "pane_ref" #f)) (agent-pane? pane))
       (list (hash "label" "Duplicate agent" "context" (hash "action" "duplicate_agent"))
         (hash "label" "Fork agent" "context" (hash "action" "fork_agent"))
         (hash "separator" #t))
@@ -86,10 +86,13 @@
   (when (and (equal? action "open_link") (get context "url" #f))
     (open-link (hash-ref context "url")))
   (when (or (equal? action "duplicate_agent") (equal? action "fork_agent"))
-    (define pane (hash-ref (hash-ref event "context") "pane_id"))
-    (when (agent-pane? pane)
+    (define source (hash-ref event "context"))
+    (define pane (hash-ref source "pane_id"))
+    (define reference (get source "pane_ref" #f))
+    (when (and (present? reference) (agent-pane? pane))
       (define configuration
         (hash "caller_terminal_pane_id" (number->string (hash-ref pane "Terminal"))
+          "caller_terminal_pane_ref" reference
           (if (equal? action "fork_agent") "fork_focused" "duplicate_focused") "true"
           "overlay" "true" "modal" "true"))
       (yinz-command

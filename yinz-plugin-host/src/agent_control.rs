@@ -60,17 +60,25 @@ pub(super) fn spawn_agent_for_control(
     senders: &ThreadSenders,
     data_access: &DataAccess,
 ) -> Result<SpawnedAgent, AgentSpawnError> {
-    spawn_agent_prepared(placement, spec, client_id, senders, data_access, |spec| {
-        prepare_automation_agent(
-            &*session_paths(senders)?,
-            spec,
-            cwd,
-            project,
-            remote_host,
-            data_access,
-            &senders.session.current(),
-        )
-    })
+    spawn_agent_prepared(
+        placement,
+        None,
+        spec,
+        client_id,
+        senders,
+        data_access,
+        |spec| {
+            prepare_automation_agent(
+                &*session_paths(senders)?,
+                spec,
+                cwd,
+                project,
+                remote_host,
+                data_access,
+                &senders.session.current(),
+            )
+        },
+    )
 }
 
 pub(super) fn web_control_timeout(action: &WebAgentAction) -> Duration {

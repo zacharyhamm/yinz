@@ -1741,7 +1741,8 @@ IFS= read -r line < release-checkout"#,
 #[test]
 fn web_builtin_manage_agent_routes() {
     use agent_proto::{projects, store};
-    use serde_json::json;
+    use serde_json::{json, Value};
+    use yinz_cli::args::CliAction;
     use yinz_integration_tests::test_env::write_git_repository;
 
     let root = write_git_repository("web-launch", "trunk")
@@ -1992,7 +1993,7 @@ fn web_builtin_manage_agent_routes() {
         if operation == "fork" {
             source_body["kind"] = json!("cursor");
         }
-        call_ok(
+        let child_launch = call_ok(
             addr,
             "POST",
             &format!("/api/agent/{operation}"),
@@ -2001,6 +2002,25 @@ fn web_builtin_manage_agent_routes() {
         );
         let child = session.expect_pty_spawn();
         assert_eq!(child.run_command().cwd.as_deref(), Some(root.as_path()));
+        assert_eq!(
+            child_launch["pane_id"],
+            format!("terminal_{}", child.terminal_id())
+        );
+        let (code, panes) = session.run_cli_action_reporting(CliAction::ListPanes {
+            tab: true,
+            command: false,
+            state: false,
+            geometry: false,
+            all: true,
+            json: true,
+        });
+        assert_eq!(code, 0, "{panes}");
+        let panes: Vec<Value> = serde_json::from_str(&panes).unwrap();
+        let child = panes
+            .iter()
+            .find(|pane| pane["is_plugin"] == false && pane["id"] == child.terminal_id().get())
+            .unwrap();
+        assert_eq!(&child["tab_id"], tab);
         request["group"] = inventory["current_group"].clone();
         assert_eq!(
             call(
@@ -2061,8 +2081,7 @@ fn web_builtin_manage_agent_routes() {
             .find(|r| r["pane_id"] == reply["pane_id"])
             .unwrap();
         assert_eq!(&child["location"]["group"]["id"], group);
-        assert!(!tabs.contains(&child["location"]["tab"]["id"]));
-        tabs.push(child["location"]["tab"]["id"].clone());
+        assert_eq!(child["location"]["tab"]["id"], moved_tab["id"]);
         if op == "fork" {
             request["kind"] = json!("claude");
             assert_eq!(
@@ -2199,7 +2218,14 @@ fn web_builtin_manage_agent_routes() {
     for (endpoint, body, reply) in recovered {
         assert_eq!(call_ok(addr, "POST", &endpoint, &token, &body), reply);
     }
-    let archived = history(None);
+    // The launch sequence uses the first viewer's request budget.
+    let archived = call_ok(
+        addr,
+        "GET",
+        &query("/api/history", &[("run", &run.id)]),
+        &login(addr),
+        "",
+    );
     assert_eq!(archived["run"], run.id, "{archived}");
     assert_eq!(archived["events"][0]["markdown"], run.entries[0].text);
     session.quit();

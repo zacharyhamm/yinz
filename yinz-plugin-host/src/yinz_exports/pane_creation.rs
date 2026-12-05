@@ -981,25 +981,58 @@ pub(super) fn open_command_pane(
     value(pane_id)
 }
 
+const AGENT_SOURCE_PANE: &str = "agent_source_pane";
+const AGENT_SOURCE_PANE_REF: &str = "agent_source_pane_ref";
+
 pub(super) fn open_command_pane_near_plugin(
     env: &mut PluginEnv,
     command_to_run: CommandToRun,
     context: BTreeMap<String, String>,
 ) -> Result<DecodedResponse> {
-    let pane_id =
-        spawn_command_pane_near_plugin(env, command_to_run, context, None, false, false).ok();
-    value(pane_id)
+    let source_based = env.plugin_config.is_builtin()
+        && (context.contains_key(AGENT_SOURCE_PANE) || context.contains_key(AGENT_SOURCE_PANE_REF));
+    match spawn_command_pane_near_plugin(env, command_to_run, context, None, false, false) {
+        Ok(pane) => value(Some(pane)),
+        Err(error) if source_based => Err(crate::response::guest_error(error)),
+        Err(_) => value(None::<PaneId>),
+    }
 }
 
 pub(super) fn spawn_command_pane_near_plugin(
     env: &PluginEnv,
     command_to_run: CommandToRun,
-    context: BTreeMap<String, String>,
+    mut context: BTreeMap<String, String>,
     name: Option<String>,
     cwd_already_resolved: bool,
     start_suppressed: bool,
 ) -> Result<PaneId, String> {
+    use yinz_bus::os_input_output::{TerminalSource, TerminalSourceRef};
+
     let agent = context.contains_key(AGENT_PANE_CONTEXT);
+    let mut target =
+        ClientTabIndexOrPaneId::PaneIdOrClient(PaneId::Plugin(env.plugin_id), env.client_id);
+    let mut agent_source = None;
+    if agent && env.plugin_config.is_builtin() {
+        let reference = context.remove(AGENT_SOURCE_PANE_REF);
+        let source = context.remove(AGENT_SOURCE_PANE);
+        if reference.is_some() || source.is_some() {
+            let reference = reference
+                .as_deref()
+                .and_then(TerminalSourceRef::parse)
+                .ok_or_else(|| "agent source requires a valid pane reference".to_owned())?;
+            let Some(PaneId::Terminal(terminal_id)) =
+                source.and_then(|source| source.parse::<PaneId>().ok())
+            else {
+                return Err("agent source must be a terminal pane".to_owned());
+            };
+            let source = TerminalSource {
+                terminal_id,
+                reference,
+            };
+            target = ClientTabIndexOrPaneId::PaneId(source.pane_id());
+            agent_source = Some(source);
+        }
+    }
     let preserve_cwd = cwd_already_resolved && !command_to_run.target.is_remote();
     // Checkout launchers already resolved host paths, including names like /tmp and /host.
     let run_command_action = if preserve_cwd {
@@ -1014,6 +1047,7 @@ pub(super) fn spawn_command_pane_near_plugin(
     let (completion_tx, completion_rx) = oneshot::channel();
     let mut completion = NotificationEnd::new(completion_tx);
     completion.wait_for_agent_start = agent;
+    completion.agent_source = agent_source;
     env.senders
         .send_to_pty(PtyInstruction::SpawnTerminal(
             Some(run_cmd),
@@ -1023,7 +1057,7 @@ pub(super) fn spawn_command_pane_near_plugin(
                 borderless: None,
             },
             start_suppressed,
-            ClientTabIndexOrPaneId::PaneIdOrClient(PaneId::Plugin(env.plugin_id), env.client_id),
+            target,
             Some(completion),
             false, // set_blocking
         ))

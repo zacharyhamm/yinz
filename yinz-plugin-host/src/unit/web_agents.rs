@@ -361,9 +361,14 @@ fn web_agents_source_launch_replays_lookup_errors() {
     use crate::yinz_exports::launch_transaction::tests::Host;
 
     for op in ["dupe", "fork"] {
-        for expected in ["target_changed", "unavailable"] {
+        for (expected, missing_reference) in [
+            ("target_changed", false),
+            ("target_changed", true),
+            ("unavailable", false),
+        ] {
             let (_dir, data) = data();
             let host = Host::new(false, true, false);
+            host.senders.session.set("source-session".into());
             let mut senders = host.senders.clone();
             let (tx, rx) = channels::unbounded();
             senders.to_screen = Some(SenderWithContext::new(tx));
@@ -382,7 +387,13 @@ fn web_agents_source_launch_replays_lookup_errors() {
                     panic!("expected a source lookup");
                 };
                 if expected == "target_changed" {
-                    reply.send(Vec::new()).unwrap();
+                    reply
+                        .send(if missing_reference {
+                            vec![source]
+                        } else {
+                            vec![]
+                        })
+                        .unwrap();
                 }
                 // Holding the sender open without a snapshot exercises the real timeout.
                 assert_eq!(first.join().unwrap()["error"]["code"], expected);
@@ -398,66 +409,57 @@ fn web_agents_source_launch_replays_lookup_errors() {
 }
 
 #[test]
-fn web_agents_source_launch_requires_the_pinned_group_and_live_source() {
+fn web_agents_source_launch_revalidates_the_transport_and_replays_the_change() {
     use crate::yinz_exports::launch_transaction::tests::Host;
-    use yinz_types::agent::{control::AgentPlacement, launch::LaunchReason};
-    for closed_group in [false, true] {
+    use yinz_bus::os_input_output::{TerminalSource, TerminalSourceRef};
+
+    for op in ["dupe", "fork"] {
         let (dir, data) = data();
         let host = Host::new(false, true, false);
         host.senders.session.set("source-session".into());
         let mut source = live("source-session", AgentState::Idle, true);
         source.pane.cwd = Some(dir.path().to_str().unwrap().into());
-        let group = 21;
-        source.tab_group.as_mut().unwrap().id = group;
-        let mut request = json!({"op":"dupe","submission_id":format!("{}.changed", yinz_bus::agent_launch::server_instance()),
+        let PaneId::Terminal(terminal_id) = source.pane.id else {
+            panic!("expected a terminal source");
+        };
+        source.terminal_source = Some(TerminalSource {
+            terminal_id,
+            reference: TerminalSourceRef::new_opaque(),
+        });
+        let mut replacement = source.clone();
+        replacement.terminal_source.as_mut().unwrap().reference = TerminalSourceRef::new_opaque();
+        let mut request = json!({"op":op,"submission_id":format!("{}.changed", yinz_bus::agent_launch::server_instance()),
             "agent":{"id":source.id,"kind":"codex","session_id":"conversation"}});
-        if closed_group {
-            request["op"] = json!("fork");
+        if op == "fork" {
             request["kind"] = json!("cursor");
         }
-        let mut moved = source.clone();
-        moved.tab_group.as_mut().unwrap().id += 1;
+        let request = request.to_string();
         let (tx, rx) = channels::unbounded();
         thread::scope(|scope| {
-            // Interleave the source change with real host admission at the screen boundary.
             let destination = &host.senders;
             scope.spawn(move || {
-                let mut snapshots = [source, moved].into_iter();
+                let mut snapshots = [vec![source], vec![replacement]].into_iter();
                 while let Ok((instruction, _)) = rx.recv() {
                     match instruction {
                         ScreenInstruction::WebLiveAgents { reply } => {
-                            reply.send(vec![snapshots.next().unwrap()]).unwrap();
+                            reply.send(snapshots.next().unwrap()).unwrap();
                         },
-                        ScreenInstruction::ResolveAgentTab {
-                            placement,
-                            launch,
-                            reply,
-                            ..
-                        } if closed_group => {
-                            assert_eq!(placement, AgentPlacement::NewTabInGroup(group));
-                            launch.revoke(LaunchReason::RequestedGroupClosed);
-                            reply.send(Err("Source group closed".into())).unwrap();
+                        ScreenInstruction::ResolveAgentTab { .. } => {
+                            panic!(
+                                "a source launch must resolve its pane directly during placement"
+                            );
                         },
                         other => destination.send_to_screen(other).unwrap(),
                     }
                 }
-                assert_eq!(snapshots.len(), usize::from(closed_group));
+                assert_eq!(snapshots.len(), 0);
             });
             let mut senders = host.senders.clone();
             senders.to_screen = Some(SenderWithContext::new(tx));
-            let response = handle(&request.to_string(), ClientId::new(1), &senders, &data);
-            if closed_group {
-                assert_eq!(
-                    response["error"]["code"], "destination_closed",
-                    "{response}"
-                );
-            } else {
-                assert_eq!(response["error"]["code"], "target_changed", "{response}");
-                assert!(response["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Source agent changed"));
-            }
+            let first = handle(&request, ClientId::new(1), &senders, &data);
+            assert_eq!(first["error"]["code"], "target_changed", "{first}");
+            let replay = handle(&request, ClientId::new(1), &senders, &data);
+            assert_eq!(replay["error"]["code"], "target_changed", "{replay}");
         });
         assert!(host.commands.lock().is_empty());
     }
@@ -555,6 +557,7 @@ fn live(session: &str, state: AgentState, current_session: bool) -> WebLiveAgent
         current_session,
         peer_instance: (!current_session).then(|| uuid::Uuid::new_v4().to_string()),
         pane,
+        terminal_source: None,
         metadata: BTreeMap::from([("state".into(), state.to_string().to_lowercase())]),
         run: Some("run".into()),
         label_source: palette::AgentLabelSource {

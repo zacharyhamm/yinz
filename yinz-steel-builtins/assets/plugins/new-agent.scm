@@ -37,7 +37,7 @@
   (yinz-ui-set-status! widget json-null) widget)
 (define dialog (new-dialog))
 (define state (hash "duplicate" #f "source" "." "projects" (hash) "plugin-id" 0 "panel" #f
-    "job" "new" "caller" #f "fork-source" "waiting" "context" #f "context-kind" #f
+    "job" "new" "caller" #f "caller-ref" #f "fork-source" "waiting" "context" #f "context-kind" #f
     "path-edited" #f "error" #f "note" #f "requested-size" #f "probe" 0))
 (define (get key) (hash-ref state key))
 (define (put key value) (set! state (hash-insert state key value)))
@@ -105,7 +105,10 @@
   (put "duplicate" (equal? (at configuration "duplicate_focused" "") "true"))
   (define fork (equal? (at configuration "fork_focused" "") "true"))
   (define caller (string->number (at configuration "caller_terminal_pane_id" "")))
-  (put "caller" (and caller (integer? caller) (>= caller 0) (<= caller 4294967295) caller))
+  (define caller-ref (at configuration "caller_terminal_pane_ref" ""))
+  (put "caller" (and caller (integer? caller) (>= caller 0) (<= caller 4294967295)
+      (string? caller-ref) (not (equal? caller-ref "")) caller))
+  (put "caller-ref" caller-ref)
   (cond [(and (get "caller") (get "duplicate")) (put "job" "duplicate")]
     [(and (get "caller") fork) (put "job" "fork")]
     [(get "duplicate") (put "note" "duplicate needs a focused agent pane")]
@@ -156,7 +159,8 @@
 (define (context-command pane kind)
   (launch "CommandInContext" kind (agent-cwd pane) (ok (launch "Target" (at pane "host" json-null) (at pane "bubblewrap" json-null)))))
 (define (start command)
-  (define pane (yinz-command (hash "OpenCommandPaneNearPlugin" (list command (hash "agent_pane" "true" "agent_agent_host_cwd" "true")))))
+  (define source (string-append "terminal_" (number->string (get "caller"))))
+  (define pane (yinz-command (hash "OpenCommandPaneNearPlugin" (list command (hash "agent_pane" "true" "agent_agent_host_cwd" "true" "agent_source_pane" source "agent_source_pane_ref" (get "caller-ref"))))))
   (if (present pane) pane (error "could not open a pane")))
 (define (fork)
   (cond [(equal? (get "fork-source") "waiting") (put "error" "still reading the focused pane") #t]

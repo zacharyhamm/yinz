@@ -76,7 +76,7 @@ impl Screen {
         should_float: bool,
         should_open_in_place: bool,
         close_replaced_pane: bool,
-        run_plugin: RunPluginOrAlias,
+        mut run_plugin: RunPluginOrAlias,
         tab_index: TabId,
         pane_id_to_replace: Option<PaneId>,
         client_id: ClientId,
@@ -86,6 +86,7 @@ impl Screen {
         completion_tx: Option<NotificationEnd>,
         overlay_placement: Option<OverlayPlacement>,
     ) -> Result<()> {
+        run_plugin.populate_run_plugin_if_needed(&self.core.plugin_aliases);
         self.core
             .bus
             .senders
@@ -559,7 +560,7 @@ impl Screen {
     /// (or as the overlay `placement` names) in the given tab or the acting client's tab.
     pub(super) fn new_floating_plugin_pane(
         &mut self,
-        run_plugin: RunPluginOrAlias,
+        mut run_plugin: RunPluginOrAlias,
         pane_title: Option<String>,
         skip_cache: bool,
         cwd: Option<PathBuf>,
@@ -594,6 +595,8 @@ impl Screen {
             NewPanePlacement::Overlay(overlay) => Some(overlay.clone()),
             _ => None,
         };
+        // The PTY thread recognizes a new-agent alias, which needs a paired source, only when resolved.
+        run_plugin.populate_run_plugin_if_needed(&self.core.plugin_aliases);
         self.core
             .bus
             .senders
@@ -768,6 +771,7 @@ impl Screen {
         cwd: Option<PathBuf>,
         caller_cwd: Option<PathBuf>,
         caller_terminal_pane_id: Option<yinz_types::internal_ids::TerminalId>,
+        caller_terminal_pane_ref: Option<String>,
     ) -> Result<()> {
         let Some(pending) = self
             .core
@@ -788,6 +792,18 @@ impl Screen {
                     .or_insert_with(|| caller_cwd.display().to_string());
             }
             if let Some(pane_id) = caller_terminal_pane_id {
+                if !descriptor
+                    .configuration
+                    .contains_key("caller_terminal_pane_id")
+                    && !descriptor
+                        .configuration
+                        .contains_key("caller_terminal_pane_ref")
+                    && let Some(reference) = &caller_terminal_pane_ref
+                {
+                    descriptor
+                        .configuration
+                        .insert("caller_terminal_pane_ref".into(), reference.clone());
+                }
                 descriptor
                     .configuration
                     .entry("caller_terminal_pane_id".into())

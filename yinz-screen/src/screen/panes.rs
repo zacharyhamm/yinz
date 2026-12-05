@@ -4,21 +4,19 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::TabId;
 use yinz_types::internal_ids::TerminalId;
 
-use super::agent_placement::AgentPlacement;
+use super::agent_placement::is_agent_spawn;
 use super::thread_main::{replay_pending_pane_event, PendingEvents};
-use super::{
-    active_tab_and_connected_client_id, active_tab_and_connected_client_id_with_first_tab_fallback,
-    Screen, ScreenInstruction,
-};
+use super::{active_tab_and_connected_client_id, Screen, ScreenInstruction};
 use crate::panes::PaneId;
 use crate::plugins::PluginInstruction;
 use crate::pty::{ClientTabIndexOrPaneId, PtyInstruction};
 use crate::route::NotificationEnd;
-use crate::tab::{LayoutAdmission, Tab};
+use crate::tab::Tab;
 use crate::{ClientId, ServerInstruction};
 use std::time::Instant;
 use yinz_bus::pty::VteBytes;
 use yinz_bus::screen::{HoldForCommand, InitialTitle};
+use yinz_types::agent::launch::LaunchReason;
 use yinz_types::data::{Event, NewPanePlacement};
 use yinz_types::geometry::Direction;
 use yinz_types::input::layout::Run;
@@ -319,16 +317,13 @@ impl Screen {
     /// The pty thread has opened a terminal (or a plugin has been placed): put its pane where
     /// the instruction says - beside a client's active pane, in a given tab, or split off a named
     /// pane - holding it for its command if asked, then replay what was waiting for the pane.
-    ///
-    /// An agent's pane may be redirected to a roomier tab or one of its own; see
-    /// `agent_pane_target`.
     pub(super) fn place_new_pane(
         &mut self,
         pid: PaneId,
         initial_pane_title: Option<InitialTitle>,
         hold_for_command: HoldForCommand,
         invoked_with: Option<Run>,
-        mut new_pane_placement: NewPanePlacement,
+        new_pane_placement: NewPanePlacement,
         start_suppressed: bool,
         client_or_tab_index: ClientTabIndexOrPaneId,
         mut completion_tx: Option<NotificationEnd>,
@@ -339,7 +334,65 @@ impl Screen {
             c.set_affected_pane_id(pid)
         }
 
-        let mut client_or_tab_index = self.resolve_pane_placement(client_or_tab_index);
+        let original_target = client_or_tab_index;
+        let managed_gate = completion_tx.as_ref().and_then(|c| c.launch.clone());
+        let captured_source = completion_tx.as_ref().and_then(|c| c.agent_source.as_ref());
+        let agent = captured_source.is_some()
+            || managed_gate.is_some()
+            || (is_agent_spawn(invoked_with.as_ref())
+                && !self.agents.staged_transfers().any(|pane| pane == pid));
+        let mut client_or_tab_index = self.resolve_pane_placement(original_target);
+        // A strict pane target follows the source even if it moved after launch began.
+        let source = captured_source.map(|source| source.pane_id()).or(
+            match (original_target, &new_pane_placement) {
+                (
+                    ClientTabIndexOrPaneId::PaneId(source @ PaneId::Terminal(_)),
+                    NewPanePlacement::Tiled {
+                        direction: None, ..
+                    },
+                ) if agent && !start_suppressed => Some(source),
+                _ => None,
+            },
+        );
+        if let Some(source) = source {
+            let source_is_current = match captured_source {
+                Some(captured) => self.core.terminal_source(source).as_ref() == Some(captured),
+                None => managed_gate.is_none(),
+            };
+            let destination = source_is_current
+                .then(|| self.tab_id_containing_pane(source))
+                .flatten()
+                .filter(|tab| !self.core.deferred_tab_closes.contains(tab));
+            let Some(destination) = destination else {
+                let message = format!(
+                    "source pane {source} changed or is no longer available in this session"
+                );
+                if let Some(c) = completion_tx.as_mut() {
+                    c.set_error_message(message.clone());
+                }
+                if let Some(gate) = &managed_gate {
+                    gate.revoke(LaunchReason::SourceChanged);
+                }
+                pending.waiting_for_pane.remove(&pid);
+                self.forget_unplaced_pane(pid, message);
+                return Ok(());
+            };
+            if self.core.tabs[&destination].is_pending() {
+                pending.waiting_for_tab.push(ScreenInstruction::NewPane(
+                    pid,
+                    initial_pane_title,
+                    hold_for_command,
+                    invoked_with,
+                    new_pane_placement,
+                    start_suppressed,
+                    original_target,
+                    completion_tx,
+                    set_blocking,
+                ));
+                return Ok(());
+            }
+            client_or_tab_index = ClientTabIndexOrPaneId::TabIndexNoFocus(destination);
+        }
 
         if let Some(c) = completion_tx.as_mut().filter(|_| !set_blocking) {
             c.wait_for_placement();
@@ -421,49 +474,56 @@ impl Screen {
             return Ok(());
         }
 
-        let blocking_notification = if set_blocking {
+        let client_destination = match client_or_tab_index {
+            ClientTabIndexOrPaneId::ClientId(client_id)
+            | ClientTabIndexOrPaneId::ClientIdNoFocus(client_id) => {
+                let connected_client = self.connected_client_to_act_for(client_id);
+                let tab_id = match connected_client {
+                    Some(client) => self.core.active_tab_ids.get(&client).copied(),
+                    None => self.core.tabs.keys().next().copied(),
+                };
+                let Some(tab_id) = tab_id.filter(|tab| {
+                    self.core.tabs.contains_key(tab) && !self.core.deferred_tab_closes.contains(tab)
+                }) else {
+                    let message = "cannot place pane: destination tab no longer exists";
+                    if let Some(c) = completion_tx.as_mut() {
+                        c.set_error_message(message.into());
+                    }
+                    if let Some(gate) = &managed_gate {
+                        gate.revoke(LaunchReason::DestinationClosed);
+                    }
+                    pending.waiting_for_pane.remove(&pid);
+                    self.forget_unplaced_pane(pid, message.into());
+                    return Ok(());
+                };
+                Some((connected_client, tab_id))
+            },
+            _ => None,
+        };
+
+        let mut blocking_notification = if set_blocking {
             completion_tx.take()
         } else {
             None
         };
 
-        // An agent's pane may be sent to a roomier tab than the one it was asked for,
-        // or to a tab of its own - `agent_pane_target` says when. Every other pane
-        // keeps the target it came with.
-        let AgentPlacement {
-            target: mut client_or_tab_index,
-            focus_after_placing,
-            created_tab_id,
-        } = if let Some(target) = completion_tx
+        if let Some(target) = completion_tx
             .as_ref()
             .and_then(|c| c.agent_tab.as_ref())
             .filter(|t| t.stack_controller.is_some())
         {
-            AgentPlacement {
-                target: ClientTabIndexOrPaneId::TabIndexNoFocus(target.tab_id),
-                focus_after_placing: None,
-                created_tab_id: None,
-            }
-        } else {
-            self.agent_pane_target(
-                invoked_with.as_ref(),
-                &mut new_pane_placement,
-                start_suppressed,
-                client_or_tab_index,
-            )
-        };
-        // The tab the pane went into, so that holding it for its command below reaches the
-        // same tab whichever way it was chosen - including a tab whose layout has not landed,
-        // which queues both the placement and the hold.
+            client_or_tab_index = ClientTabIndexOrPaneId::TabIndexNoFocus(target.tab_id);
+        }
+        // Keep the tab incarnation with the completion so managed launches and the
+        // held command both refer to the tab that accepted the pane.
         if let Some(c) = completion_tx.as_mut() {
-            c.created_tab_id = c.created_tab_id.or(created_tab_id);
             let tab_id = match client_or_tab_index {
                 ClientTabIndexOrPaneId::TabIndex(id)
                 | ClientTabIndexOrPaneId::TabIndexNoFocus(id)
                 | ClientTabIndexOrPaneId::TabIndexForClient(id, _) => Some(id),
-                ClientTabIndexOrPaneId::ClientId(id)
-                | ClientTabIndexOrPaneId::ClientIdNoFocus(id) => {
-                    self.tab_a_client_is_looking_at(id)
+                ClientTabIndexOrPaneId::ClientId(_)
+                | ClientTabIndexOrPaneId::ClientIdNoFocus(_) => {
+                    client_destination.map(|(_, tab)| tab)
                 },
                 ClientTabIndexOrPaneId::PaneId(id)
                 | ClientTabIndexOrPaneId::PaneIdOrClient(id, _) => self.tab_id_containing_pane(id),
@@ -511,7 +571,6 @@ impl Screen {
             .as_ref()
             .and_then(|c| c.agent_tab.as_ref())
             .and_then(|target| target.stack_controller);
-        let managed_gate = completion_tx.as_ref().and_then(|c| c.launch.clone());
         let launch_metadata = completion_tx
             .as_mut()
             .map(|c| std::mem::take(&mut c.pane_metadata))
@@ -542,23 +601,30 @@ impl Screen {
                 | ClientTabIndexOrPaneId::ClientIdNoFocus(client_id) => {
                     let should_focus_pane =
                         matches!(client_or_tab_index, ClientTabIndexOrPaneId::ClientId(_));
-                    active_tab_and_connected_client_id_with_first_tab_fallback!(self, client_id, |tab: &mut Tab, client_id: Option<ClientId>| {
-                placed_in = Some(tab.id);
-                tab.new_pane(pid,
-                   initial_pane_title,
-                   invoked_with,
-                   start_suppressed,
-                   should_focus_pane,
-                   new_pane_placement,
-                   client_id,
-                   blocking_notification
-               )
-            }, ?);
+                    let (connected_client, tab_id) =
+                        client_destination.context("resolve client pane destination")?;
+                    let tab = self
+                        .core
+                        .tabs
+                        .get_mut(&tab_id)
+                        .context("client pane destination disappeared before insertion")?;
+                    insert_new_pane(
+                        tab,
+                        pid,
+                        initial_pane_title,
+                        invoked_with,
+                        start_suppressed,
+                        should_focus_pane,
+                        new_pane_placement,
+                        connected_client,
+                        &mut blocking_notification,
+                        agent,
+                        managed_gate.as_deref(),
+                    )
+                    .context("insert pane into the client's tab")?;
+                    placed_in = Some(tab.id);
                     if should_focus_pane {
                         self.sync_scroll_mode_on_focus(client_id)?;
-                    }
-                    if placed_in.is_none() {
-                        self.forget_unplaced_pane(pid, "destination tab no longer exists".into());
                     }
                 },
                 ClientTabIndexOrPaneId::TabIndex(tab_index)
@@ -610,53 +676,9 @@ impl Screen {
                                 }
                                 anyhow::bail!("worker placement rejected: {reason:?}");
                             }
-                        } else if managed_gate.is_some()
-                            && !start_suppressed
-                            // Only content panes are split. A tab holding its UI panes alone, or
-                            // whose layout holds a slot for this pane, places it as a new pane.
-                            && active_tab.tiled_content_pane_count() > 0
-                            && !active_tab.has_reserved_layout_slot()
-                        {
-                            // An active swap layout places the agent like any new tiled pane and
-                            // stays active, so a later close re-applies it. Otherwise (a dirty
-                            // layout keeps the user's sizes) the agent splits a region.
-                            let (initial_pane_title, invoked_with) = match active_tab
-                                .admit_agent_pane_into_layout(pid, initial_pane_title, invoked_with)
-                            {
-                                Ok(LayoutAdmission::Placed) => {
-                                    placed_in = Some(tab_index);
-                                    return Ok(());
-                                },
-                                Ok(LayoutAdmission::Declined { title, run }) => (title, run),
-                                Err(reason) => {
-                                    if let Some(gate) = &managed_gate {
-                                        gate.revoke(reason);
-                                    }
-                                    anyhow::bail!("agent placement rejected: {reason:?}");
-                                },
-                            };
-                            let anchor = active_tab.worker_split_anchor().ok_or_else(|| {
-                                if let Some(gate) = &managed_gate {
-                                    gate.revoke(
-                                        yinz_types::agent::launch::LaunchReason::InsufficientRoom,
-                                    );
-                                }
-                                anyhow!("agent placement rejected: insufficient_room")
-                            })?;
-                            if let Err(reason) = active_tab.admit_worker_pane(
-                                pid,
-                                initial_pane_title,
-                                invoked_with,
-                                anchor,
-                                false,
-                            ) {
-                                if let Some(gate) = &managed_gate {
-                                    gate.revoke(reason);
-                                }
-                                anyhow::bail!("agent placement rejected: {reason:?}");
-                            }
                         } else {
-                            active_tab.new_pane(
+                            insert_new_pane(
+                                active_tab,
                                 pid,
                                 initial_pane_title,
                                 invoked_with,
@@ -664,15 +686,15 @@ impl Screen {
                                 should_focus_pane,
                                 new_pane_placement,
                                 client_id,
-                                blocking_notification,
-                            )?;
+                                &mut blocking_notification,
+                                agent,
+                                managed_gate.as_deref(),
+                            )
+                            .context("insert pane into the requested tab")?;
                         }
                         placed_in = Some(tab_index);
                     } else {
-                        self.forget_unplaced_pane(
-                            pid,
-                            format!("tab index {tab_index:?} not found"),
-                        );
+                        anyhow::bail!("tab index {tab_index:?} not found");
                     }
                 },
                 ClientTabIndexOrPaneId::PaneId(pane_id)
@@ -696,7 +718,7 @@ impl Screen {
                                             initial_pane_title,
                                             invoked_with,
                                             pane_id,
-                                            blocking_notification,
+                                            blocking_notification.take(),
                                             borderless,
                                         )?;
                                     } else {
@@ -705,13 +727,14 @@ impl Screen {
                                             initial_pane_title,
                                             invoked_with,
                                             pane_id,
-                                            blocking_notification,
+                                            blocking_notification.take(),
                                             borderless,
                                         )?;
                                     }
                                 },
                                 _ => {
-                                    tab.new_pane(
+                                    insert_new_pane(
+                                        tab,
                                         pid,
                                         initial_pane_title,
                                         invoked_with,
@@ -719,8 +742,11 @@ impl Screen {
                                         should_focus_pane,
                                         new_pane_placement,
                                         None,
-                                        blocking_notification,
-                                    )?;
+                                        &mut blocking_notification,
+                                        agent,
+                                        managed_gate.as_deref(),
+                                    )
+                                    .context("insert pane beside its target pane")?;
                                 },
                             }
                             placed_in = Some(tab.id);
@@ -729,15 +755,15 @@ impl Screen {
                         }
                     }
                     if !found {
-                        self.forget_unplaced_pane(pid, format!("no tab contains pane {pane_id:?}"));
+                        anyhow::bail!("no tab contains pane {pane_id:?}");
                     }
                 },
             };
             Ok(())
         })();
         if let Err(error) = insertion {
-            if let Some(completion) = completion_tx.as_mut() {
-                completion.set_error_message(format!("cannot place agent pane: {error:#}"));
+            if let Some(completion) = completion_tx.as_mut().or(blocking_notification.as_mut()) {
+                completion.set_error_message(format!("cannot place pane: {error:#}"));
             }
             if !self
                 .core
@@ -745,6 +771,7 @@ impl Screen {
                 .values()
                 .any(|tab| tab.has_pane_with_pid(&pid))
             {
+                pending.waiting_for_pane.remove(&pid);
                 self.forget_unplaced_pane(pid, format!("cannot place pane: {error:#}"));
             }
             return Err(error);
@@ -787,8 +814,16 @@ impl Screen {
                     .and_then(|controller| tab.worker_region_id(controller).map(str::to_owned)),
                 placement_generation: terminal.get() as u64,
             });
-            if let Some(target) = completion_tx.as_ref().and_then(|c| c.agent_tab.clone()) {
-                self.core.managed_reservations.insert(terminal, target);
+            if let Some(completion) = &completion_tx
+                && let Some(placement) = &completion.agent_tab
+            {
+                self.core.managed_reservations.insert(
+                    terminal,
+                    super::ManagedReservation {
+                        placement: placement.clone(),
+                        source: completion.agent_source.clone(),
+                    },
+                );
             }
         }
         if let Some(completion) = completion_tx.take()
@@ -805,19 +840,6 @@ impl Screen {
         {
             let is_first_run = true;
             tab.hold_pane(pid, None, is_first_run, hold_for_command);
-        }
-        // A `TabIndex` target places without a client, so a pane redirected to a tab
-        // that already exists is brought to its client here. A tab made for the pane
-        // needs nothing: `apply_layout` moves the client when the layout lands.
-        if let Some(client_id) = focus_after_placing {
-            // The pane is placed by now; a focus that misses is not a reason to skip
-            // the hooks, the report and the render below.
-            self.focus_pane_with_id(pid, false, false, client_id)
-                .context("failed to focus agent pane after placing it in another tab")
-                .non_fatal();
-            self.sync_scroll_mode_on_focus(client_id)
-                .context("failed to synchronize scroll mode after focusing an agent pane")
-                .non_fatal();
         }
         // Before the replay: a pane that exited before the screen created it starts,
         // and then exits, in that order.
@@ -891,4 +913,70 @@ impl Screen {
         }
         Ok(())
     }
+}
+
+fn insert_new_pane(
+    tab: &mut Tab,
+    pid: PaneId,
+    title: Option<InitialTitle>,
+    run: Option<Run>,
+    start_suppressed: bool,
+    should_focus: bool,
+    placement: NewPanePlacement,
+    client: Option<ClientId>,
+    blocking: &mut Option<NotificationEnd>,
+    agent: bool,
+    gate: Option<&yinz_bus::agent_launch::LaunchGate>,
+) -> Result<()> {
+    if agent && !start_suppressed {
+        let tiled = match placement {
+            NewPanePlacement::Tiled {
+                direction: None,
+                borderless,
+            } => Some((borderless, true)),
+            NewPanePlacement::NoPreference { borderless }
+                if !tab.are_floating_panes_visible()
+                    && !client
+                        .and_then(|id| tab.get_active_pane_id(id))
+                        .is_some_and(|id| tab.pane_id_is_floating(&id)) =>
+            {
+                Some((borderless, false))
+            },
+            _ => None,
+        };
+        if let Some((borderless, explicit_tiling)) = tiled {
+            let replace_at_limit = gate.is_none()
+                && !matches!(&run, Some(Run::Command(command)) if command
+                    .originating_plugin.as_ref().is_some_and(|origin| origin.context
+                        .contains_key(yinz_types::data::AGENT_PANE_CONTEXT)));
+            return tab
+                .new_tiled_agent_pane(
+                    pid,
+                    title,
+                    run,
+                    should_focus,
+                    client,
+                    blocking,
+                    borderless,
+                    explicit_tiling,
+                    replace_at_limit,
+                )
+                .map_err(|reason| {
+                    if let Some(gate) = gate {
+                        gate.revoke(reason);
+                    }
+                    anyhow!("agent placement rejected: {reason:?}")
+                });
+        }
+    }
+    tab.new_pane(
+        pid,
+        title,
+        run,
+        start_suppressed,
+        should_focus,
+        placement,
+        client,
+        blocking.take(),
+    )
 }

@@ -100,7 +100,6 @@ impl Screen {
             auto_layout,
             stacked_resize,
             stacked_pane_list,
-            agent_pane_min_size,
             agent_double_escape,
             advanced_mouse_actions,
             mouse_scroll_resize,
@@ -216,7 +215,6 @@ impl Screen {
         {
             *self.core.stacked_pane_list.borrow_mut() = stacked_pane_list;
         }
-        self.core.agent_pane_min_size = agent_pane_min_size;
         if let Some(copy_clipboard) = copy_clipboard {
             self.core.copy_options.clipboard = copy_clipboard;
         }

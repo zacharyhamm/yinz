@@ -637,14 +637,38 @@ fn launch(
     spec: AgentSpawnSpec,
     prepare: impl FnOnce(&mut AgentSpawnSpec) -> Result<PreparedAgent, AgentSpawnError>,
 ) -> Result<AgentReply, String> {
-    Ok(AgentReply::Launched(launch_prepared(
+    let source_pane = if matches!(request.action, AgentAction::Duplicate { .. }) {
+        Some(
+            request
+                .terminal_source
+                .clone()
+                .ok_or("Source pane changed or is unavailable; reopen the palette")?,
+        )
+    } else {
+        None
+    };
+    let still_valid = || current_source(request, senders).map(drop);
+    still_valid()?;
+    let prepare = |spec: &mut AgentSpawnSpec| {
+        let mut prepared = prepare(spec)?;
+        still_valid()
+            .map_err(|error| AgentSpawnError::failed(error, Some(prepared.resources())))?;
+        mark_agent_command(&mut prepared.command);
+        Ok(prepared)
+    };
+    let response = match spawn_agent_prepared(
+        AgentPlacement::Automatic,
+        source_pane,
+        spec,
         request.client,
         senders,
         data,
-        spec,
         prepare,
-        || current_source(request, senders).map(drop),
-    )?))
+    ) {
+        Ok(spawned) => agent_control::register_spawned_agent(senders, spawned),
+        Err(error) => error.into_response(),
+    };
+    Ok(AgentReply::Launched(response))
 }
 
 pub(super) fn mark_agent_command(command: &mut yinz_types::command::CommandToRun) {
@@ -657,36 +681,6 @@ pub(super) fn mark_agent_command(command: &mut yinz_types::command::CommandToRun
     command
         .args
         .insert(0, format!("{}=1", yinz_types::agent::AGENT_PANE_ENV));
-}
-
-pub(super) fn launch_prepared(
-    client: yinz_types::internal_ids::ClientId,
-    senders: &ThreadSenders,
-    data: &DataAccess,
-    spec: AgentSpawnSpec,
-    prepare: impl FnOnce(&mut AgentSpawnSpec) -> Result<PreparedAgent, AgentSpawnError>,
-    still_valid: impl Fn() -> Result<(), String>,
-) -> Result<yinz_types::agent::control::AgentResponse, String> {
-    still_valid()?;
-    let prepare = |spec: &mut AgentSpawnSpec| {
-        let mut prepared = prepare(spec)?;
-        still_valid()
-            .map_err(|error| AgentSpawnError::failed(error, Some(prepared.resources())))?;
-        mark_agent_command(&mut prepared.command);
-        Ok(prepared)
-    };
-    let response = match spawn_agent_prepared(
-        AgentPlacement::Automatic,
-        spec,
-        client,
-        senders,
-        data,
-        prepare,
-    ) {
-        Ok(spawned) => agent_control::register_spawned_agent(senders, spawned),
-        Err(error) => error.into_response(),
-    };
-    Ok(response)
 }
 
 // A peer pane id is meaningful only inside its owning session. Send one guarded request

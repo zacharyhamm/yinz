@@ -97,6 +97,9 @@ impl Screen {
                                 .get("agent-session")
                                 .map(|id| format!("session {id}")),
                         },
+                        terminal_source: current_session
+                            .then(|| self.core.terminal_source(live.pane.id))
+                            .flatten(),
                         pane: live.pane,
                         metadata: live.metadata,
                     })
