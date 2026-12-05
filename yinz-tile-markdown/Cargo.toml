@@ -16,4 +16,5 @@ workspace = true
 yinz-tile = { path = "../yinz-tile" }
 # `html` for `html::render_safe`, the web interface's sanitized Markdown renderer.
 pulldown-cmark = { version = "0.13.4", default-features = false, features = ["html"] }
+percent-encoding = "2"
 unicode-width = { workspace = true }

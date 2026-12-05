@@ -7,6 +7,7 @@
 //
 // LIVE (real server): /login and / pages, /static/** assets and module graph,
 // POST /api/login, GET /api/session, POST /api/logout and /api/logout-all.
+// The phone file preview scenario also uses live /api/history and /api/file.
 // INTERCEPTED (page.route fixtures, labelled `intercepted` below): the agent-data routes
 // /api/agents, /api/history, /api/hit, /api/event, /api/tools, /api/usage, /api/prompts and
 // /api/agent/*. Each intercepted request first replays its Authorization header against the
@@ -109,6 +110,7 @@ class Fixture {
     this.screenTick = 0;
     this.rows = null; // optional successful list payload, including [] for the empty state
     this.fullReply = null;
+    this.readerHtml = null;
     this.header = 'short'; // short | long | absent | wrapped | custom
     this.live = {};
     this.usage = null;
@@ -441,7 +443,10 @@ function fixtureReply(fx, entry) {
     case '/api/agents': return [200, agents(fx)];
     case '/api/history': return [200, history(fx, q)];
     case '/api/event':
-      return [200, { header: 'Agent · 12:44', markdown: fx.fullReply || 'full', tool: '', html: `<p>${esc(fx.fullReply || 'The complete message text for revision 44.')}</p>` }];
+      return [200, {
+        header: 'Agent · 12:44', markdown: fx.fullReply || 'full', tool: '',
+        html: fx.readerHtml ?? `<p>${esc(fx.fullReply || 'The complete message text for revision 44.')}</p>`,
+      }];
     case '/api/tools':
       if (q.has('before')) return [200, { header: 'Tools (older)', markdown: '', tool: '', html: '<pre>older tool record</pre>', page: { events: [], navigation: {} } }];
       return [200, {
@@ -631,7 +636,8 @@ async function openContext(options = {}) {
   await context.exposeBinding('__yinzCheckReport', (_source, kind, detail) => guard.add(`${kind}: ${detail}`));
   await context.addInitScript(INIT);
   await context.route((u) => u.origin === ORIGIN && isPublicPageOrAsset(u.pathname), continuePublicRequest);
-  await context.route((u) => u.origin === ORIGIN && intercepted(u.pathname), (route) => handle(context, route, fx));
+  await context.route((u) => u.origin === ORIGIN && intercepted(u.pathname)
+    && !(options.liveHistory && u.pathname === '/api/history'), (route) => handle(context, route, fx));
   context.on('request', (req) => {
     const url = req.url();
     if (url.startsWith('data:') || url.startsWith('blob:') || url === 'about:blank') return;
@@ -745,6 +751,68 @@ async function openApp(page, hash, { remember = false } = {}) {
 async function openDetail(page, hash = detailHash()) {
   await openApp(page, hash);
   await until('timeline events', () => exists(page, '#timeline .event'));
+}
+
+async function chatFilePreview(open) {
+  const { page } = await open({ liveHistory: true, viewport: { width: 320, height: 700 } });
+  const hash = detailHash('codex:web-native') + '&bind=0';
+  await openDetail(page, hash);
+  const guide = page.getByRole('link', { name: 'the guide', exact: true });
+  await guide.focus();
+  await guide.press('Enter');
+  const preview = '#sheet-file';
+  await textUntil(page, `${preview} pre`, /^First line\n<b>File contents<\/b>\n$/, 'literal file contents');
+  check(await textOf(page, `${preview} h2`) === 'docs/guide & notes.md', 'decoded path as modal title');
+  check(!await exists(page, `${preview} pre b`), 'file contents became markup');
+  await noHorizontalOverflow(page, 'file preview');
+  await page.keyboard.press('Escape');
+  await until('file preview closes with Escape', async () => !await exists(page, preview));
+  check(await guide.evaluate((link) => document.activeElement === link), 'focus did not return to the file link');
+  check(hashOf(page) === hash, 'file preview navigated away from the chat');
+  await page.getByRole('link', { name: 'docs/missing.md', exact: true }).click();
+  await textUntil(page, `${preview} [role="alert"]`, 'Could not open the file', 'missing file message');
+  await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).click();
+  await until('file preview closes with Close', async () => !await exists(page, preview));
+}
+
+async function readerFilePreview(open) {
+  const { page, fx } = await open();
+  fx.readerHtml = `<p>${esc(FILLER)}</p>`.repeat(30)
+    + '<p><a href="#" data-file-path="docs/guide.md">Reader guide</a></p>';
+  const requests = [];
+  await page.route((url) => url.origin === ORIGIN && url.pathname === '/api/file', (route) => {
+    const request = route.request();
+    const body = request.postDataJSON();
+    requests.push({ method: request.method(), query: new URL(request.url()).search, body });
+    return route.fulfill({ status: 200, json: { text: `File from ${body?.run}`, truncated: false } });
+  });
+
+  await openDetail(page);
+  await domClick(page, '.event-read');
+  const readerBody = page.locator('#sheet-reader .sheet-body');
+  const link = readerBody.getByRole('link', { name: 'Reader guide' });
+  await link.scrollIntoViewIfNeeded();
+  const position = await readerBody.evaluate((node) => node.scrollTop);
+  check(position > 0, 'reader did not scroll before preview');
+  check(fx.count('/api/event', 'GET') === 1, 'reader did not fetch exactly once');
+
+  await link.click();
+  await textUntil(page, '#sheet-file pre', 'File from run-7', 'preview from the initial run');
+  check(await readerBody.evaluate((node) => !!node.closest('[inert]')), 'reader remained interactive');
+  fx.retarget = true;
+  await textUntil(page, '#timeline', 'Retargeted run message 3', 'live timeline switched runs', 15000);
+  check(await exists(page, '#sheet-file'), 'retarget closed the reader preview');
+  await page.keyboard.press('Escape');
+  await until('preview closes and focus returns to the reader link', async () =>
+    !await exists(page, '#sheet-file') && await link.evaluate((node) => document.activeElement === node));
+  check(await readerBody.evaluate((node) => node.scrollTop) === position, 'preview changed reader scroll position');
+  check(fx.count('/api/event', 'GET') === 1, 'reader fetched again after closing the preview');
+
+  await link.press('Enter');
+  await textUntil(page, '#sheet-file pre', 'File from run-7', 'preview still uses the reader run after retarget');
+  check(requests.length === 2 && requests.every(({ method, query, body }) =>
+    method === 'POST' && query === '' && body?.run === 'run-7' && body?.path === 'docs/guide.md'),
+  'preview requests did not use the reader run and JSON path');
 }
 
 async function openList(page) {
@@ -5198,6 +5266,8 @@ async function main() {
   await scenario('Timeline response spinner for a peer without a recorded run', (open) => peerTimelineHandoff(open, false));
   await scenario('Timeline response spinner confirmation while hidden', hiddenTimelineConfirmation);
   await scenario('readers and prepend keeps the reading anchor', readerPrepend);
+  await scenario('chat file preview on a phone', chatFilePreview);
+  await scenario('chat file preview from a reader across retargets', readerFilePreview);
   await scenario('cached timeline renders while a reopened chat catches up', cachedTimelineRevisit);
   await scenario('delayed font swap preserves timeline position', delayedTimelineFont);
   await scenario('new-message anchoring (pinned vs reading)', newMessages);

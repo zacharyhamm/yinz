@@ -8,6 +8,154 @@ use yinz_types::{
     pane_id::PaneId,
 };
 
+#[test]
+fn file_preview_reads_bounded_text_inside_the_run_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("work");
+    std::fs::create_dir(&cwd).unwrap();
+    let file = cwd.join("notes.txt");
+    std::fs::write(&file, "<b>plain text</b>\n").unwrap();
+    for path in [Path::new("./notes.txt"), file.as_path()] {
+        assert_eq!(
+            file_preview(&cwd, path).unwrap(),
+            json!({"text": "<b>plain text</b>\n", "truncated": false})
+        );
+    }
+    let other = temp.path().join("outside.txt");
+    std::fs::write(&other, "outside").unwrap();
+    std::os::unix::fs::symlink(&other, cwd.join("link.txt")).unwrap();
+    std::os::unix::fs::symlink(temp.path(), cwd.join("outside")).unwrap();
+    for path in [
+        Path::new("../outside.txt"),
+        Path::new("link.txt"),
+        Path::new("outside/outside.txt"),
+        Path::new("."),
+        other.as_path(),
+    ] {
+        assert_eq!(file_preview(&cwd, path).unwrap_err().code, "not_found");
+    }
+    std::fs::write(&file, [0, 255]).unwrap();
+    assert_eq!(file_preview(&cwd, &file).unwrap_err().code, "invalid");
+
+    let prefix = "a".repeat(MAX_FILE_PREVIEW_BYTES - 1);
+    std::fs::write(&file, format!("{prefix}émore")).unwrap();
+    assert_eq!(
+        file_preview(&cwd, &file).unwrap(),
+        json!({"text": prefix, "truncated": true})
+    );
+}
+
+#[test]
+fn file_preview_rejects_symlinks_in_the_recorded_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let original = root.join("original");
+    let moved = root.join("moved");
+    let nested = original.join("work");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(original.join("notes.txt"), "original").unwrap();
+    std::fs::write(nested.join("notes.txt"), "nested").unwrap();
+
+    std::fs::rename(&original, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &original).unwrap();
+    for cwd in [&original, &nested] {
+        for path in [Path::new("notes.txt"), &cwd.join("notes.txt")] {
+            assert_eq!(file_preview(cwd, path).unwrap_err().code, "not_found");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn file_preview_accepts_macos_aliases_in_roots_and_references() {
+    for alias in ["/tmp", "/var/tmp"] {
+        let temp = tempfile::tempdir_in(alias).unwrap();
+        let aliased = Path::new(alias).join(temp.path().file_name().unwrap());
+        let cwd = aliased.canonicalize().unwrap();
+        assert_ne!(aliased, cwd);
+        let file = cwd.join("notes.txt");
+        std::fs::write(&file, "notes").unwrap();
+        for root in [&cwd, &aliased] {
+            for path in [Path::new("notes.txt"), &file, &aliased.join("notes.txt")] {
+                assert_eq!(
+                    file_preview(root, path).unwrap(),
+                    json!({"text": "notes", "truncated": false})
+                );
+            }
+        }
+        std::os::unix::fs::symlink(&file, cwd.join("link.txt")).unwrap();
+        assert_eq!(
+            file_preview(&cwd, &aliased.join("link.txt"))
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+    }
+}
+
+#[test]
+fn run_file_preview_requires_a_checkout_directory_for_bubblewrap() {
+    use agent_proto::{
+        agents::{rows, AgentRun, RunOutcome},
+        store,
+    };
+    use yinz_types::plugin_data::REV_ABSENT;
+
+    let (temp, data) = data();
+    let root = temp.path().canonicalize().unwrap();
+    let checkout = root.join("checkout");
+    let inside = checkout.join("work");
+    let outside = root.join("checkout-private");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(inside.join("notes.txt"), "checkout notes").unwrap();
+    std::fs::write(outside.join("notes.txt"), "unrelated host notes").unwrap();
+    let context = crate::test_env::test_context();
+    let senders = ThreadSenders {
+        context: Some(context.clone()),
+        ..Default::default()
+    };
+    for (id, cwd, environment) in [
+        ("inside", &inside, checkout.to_str().unwrap()),
+        ("outside", &outside, checkout.to_str().unwrap()),
+        ("invalid-environment", &inside, "/"),
+        ("empty-environment", &inside, ""),
+    ] {
+        let run = AgentRun {
+            id: id.into(),
+            pane_id: 7,
+            yinz_session_name: "stored".into(),
+            host_id: context.host_id().clone(),
+            origin_run_id: None,
+            previous_run_id: None,
+            session_id: id.into(),
+            kind: "codex".into(),
+            cwd: Some(cwd.to_str().unwrap().into()),
+            host: None,
+            bubblewrap: Some(environment.into()),
+            started_at_ms: 100,
+            ended_at_ms: Some(200),
+            outcome: RunOutcome::Completed,
+            revision: 1,
+            summarized_revision: 0,
+            summary: None,
+            omitted_entries: 0,
+            entries: vec![],
+        };
+        data.plugin_data()
+            .apply(store::SHARED, &rows::run_mutations(&run, REV_ABSENT))
+            .unwrap();
+    }
+    let preview = |id| run_file(&senders, &data, id, "notes.txt");
+    assert_eq!(
+        preview("inside").unwrap(),
+        json!({"text": "checkout notes", "truncated": false})
+    );
+    for id in ["outside", "invalid-environment", "empty-environment"] {
+        assert_eq!(preview(id).unwrap_err().code, "not_found", "{id}");
+    }
+}
+
 fn data() -> (tempfile::TempDir, DataAccess) {
     let directory = tempfile::tempdir().unwrap();
     let data = DataAccess::sqlite(directory.path());

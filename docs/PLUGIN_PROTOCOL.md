@@ -950,6 +950,7 @@ handler that survives terminal detach. Operations reject unknown fields. No nati
 | `hit` | `run`, `revision`, optional `tz` | History page with context/latest navigation |
 | `event` | `run`, `revision`, optional `tz` | `{header:string, markdown:string, tool:string}` |
 | `tools` | `run`, either `revisions` (1–30) or `range` with optional `before`, optional `tz` | Reader; range mode also includes `page` |
+| `file` | `run`, `path` (relative to the run's directory, or absolute beneath it; at most 4096 bytes) | `{text, truncated}`: up to 256 KiB of UTF-8 text from a regular file. Local runs on this host only; symlinks are refused and Bubblewrap runs must be inside their checkout. Otherwise `not_found`; non-text files are `invalid` |
 | `usage` | `agent` (live lookup) | `{usage:ProviderUsage, display}`; `display` holds the command palette's quota labels (`weekly_label`, `value`, `remaining`, `stale`, `short`, `other`, `compact`, `reset`), with percentages as remaining share |
 | `prompts` | none | `{prompts:[{text,description}]}` (at most 500) |
 | `assistant_reply` | `agent:AgentRef`, `run` (the live agent's current run), `filter` with optional `main_only`, `query` (at most 1024 bytes), `revision`, `after`, `turn` | `{reply:{revision,text}}`, or a null `reply` |

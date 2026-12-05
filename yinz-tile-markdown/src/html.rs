@@ -1,7 +1,10 @@
 //! HTML for untrusted Markdown. Raw markup is text; images never fetch resources.
 use std::fmt;
 
-use pulldown_cmark::{html, Alignment, CowStr, Event, Options, Parser, Tag, TagEnd};
+use percent_encoding::percent_decode_str;
+use pulldown_cmark::{
+    html, Alignment, CowStr, Event, Options, Parser, Tag, TagEnd, TextMergeStream,
+};
 
 /// Conservative browser URL policy. Entity-looking input, controls, whitespace,
 /// backslashes and authority-relative URLs are refused rather than normalized twice.
@@ -25,6 +28,152 @@ pub fn safe_link(url: &str) -> bool {
         ),
         None => true,
     }
+}
+
+fn without_file_location(mut path: &str) -> &str {
+    // Agents commonly append :line or :line:column to a source path.
+    for _ in 0..2 {
+        if let Some((before, suffix)) = path.rsplit_once(':')
+            && line_number(suffix)
+        {
+            path = before;
+        }
+    }
+    path
+}
+
+fn line_number(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn line_fragment(value: &str) -> bool {
+    let Some(lines) = value.strip_prefix('L') else {
+        return false;
+    };
+    if let Some((start, end)) = lines.split_once('-') {
+        line_number(start) && line_number(end.strip_prefix('L').unwrap_or(end))
+    } else {
+        line_number(lines)
+    }
+}
+
+fn chat_file_path(reference: &str, destination: bool) -> Option<CowStr<'_>> {
+    let file_url = reference
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"));
+    let (before_fragment, fragment) = if destination || file_url {
+        reference.split_once('#')
+    } else {
+        // A filename mentioned in text or code can itself contain a hash.
+        reference.rsplit_once('#')
+    }
+    .unwrap_or((reference, ""));
+    let has_line_fragment = line_fragment(fragment);
+    let reference = if destination || file_url {
+        if file_url {
+            let local = before_fragment.get(7..)?;
+            let local = local.strip_prefix("localhost").unwrap_or(local);
+            if !local.starts_with('/') {
+                return None;
+            }
+            local
+        } else {
+            before_fragment
+        }
+    } else if has_line_fragment {
+        before_fragment
+    } else {
+        reference
+    };
+    let path = without_file_location(reference);
+    // Ordinary Markdown destinations may be same-origin browser links.
+    if destination && !file_url && !has_line_fragment && (path == reference || !fragment.is_empty())
+    {
+        return None;
+    }
+    if path.is_empty()
+        || path.starts_with("//")
+        || path.ends_with('/')
+        || path.contains(['?', '\\'])
+        || path.split('/').next()?.contains(':')
+        || (path != reference && !path.contains(['/', '.']))
+        // A stripped suffix after a numeric host such as `127.0.0.1:8080` is a port.
+        || (path != reference && !path.contains('/') && path.split('.').all(line_number))
+    {
+        return None;
+    }
+    let path = if destination || file_url {
+        percent_decode_str(path).decode_utf8().ok()?
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    let basename = path.rsplit('/').next()?;
+    if path.len() > 4096
+        || path.chars().any(char::is_control)
+        || matches!(basename, "" | "." | "..")
+        || (!destination && path.chars().any(char::is_whitespace))
+        || (!destination && !path.contains('/') && !basename.contains('.'))
+    {
+        return None;
+    }
+    Some(path.into())
+}
+
+fn chat_inline_file_path(text: &str) -> Option<CowStr<'_>> {
+    let path = chat_file_path(text, false)?;
+    // The parser strips explicit locations and local file URL prefixes. Without
+    // either, require path syntax that distinguishes filenames from code tokens.
+    if &*path != text
+        || path.starts_with('/')
+        || path.starts_with("./")
+        || path.starts_with("../")
+        || path
+            .rsplit_once('/')
+            .is_some_and(|(_, name)| name.contains('.'))
+    {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn push_file_link(output: &mut String, path: &str) {
+    output.push_str("<a href=\"#\" data-file-path=\"");
+    escape(output, path);
+    output.push_str("\">");
+}
+
+fn linked_chat_text(text: &str) -> Option<String> {
+    let mut output = String::new();
+    let mut offset = 0;
+    let mut written = 0;
+    for word in text.split_inclusive(char::is_whitespace) {
+        let trimmed = word.trim_start_matches(['(', '[', '{', '"', '\'']);
+        let token = trimmed.trim_end_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ')' | ']' | '}' | '"' | '\'' | '.' | ',' | ';' | '!' | '?' | ':'
+                )
+        });
+        if token.contains('/')
+            && (token.starts_with(['/', '.']) || token.rsplit('/').next()?.contains('.'))
+            && let Some(path) = chat_file_path(token, false)
+        {
+            let start = offset + word.len() - trimmed.len();
+            escape(&mut output, &text[written..start]);
+            push_file_link(&mut output, &path);
+            escape(&mut output, token);
+            output.push_str("</a>");
+            written = start + token.len();
+        }
+        offset += word.len();
+    }
+    if output.is_empty() {
+        return None;
+    }
+    escape(&mut output, &text[written..]);
+    Some(output)
 }
 
 struct TableState {
@@ -339,15 +488,19 @@ struct SafeEvents<I> {
     image_depth: usize,
     links: Vec<bool>,
     tables: Vec<TableState>,
+    chat: bool,
+    code_block: bool,
 }
 
 impl<I> SafeEvents<I> {
-    fn new(inner: I) -> Self {
+    fn new(inner: I, chat: bool) -> Self {
         Self {
             inner,
             image_depth: 0,
             links: Vec::new(),
             tables: Vec::new(),
+            chat,
+            code_block: false,
         }
     }
 }
@@ -378,6 +531,14 @@ impl<'a, I: Iterator<Item = Event<'a>>> Iterator for SafeEvents<I> {
                 Event::Start(Tag::Link {
                     dest_url, title, ..
                 }) => {
+                    if self.chat
+                        && let Some(path) = chat_file_path(&dest_url, true)
+                    {
+                        self.links.push(true);
+                        let mut opening = String::new();
+                        push_file_link(&mut opening, &path);
+                        return Some(Event::InlineHtml(CowStr::from(opening)));
+                    }
                     let safe = safe_link(&dest_url);
                     self.links.push(safe);
                     if safe {
@@ -393,6 +554,31 @@ impl<'a, I: Iterator<Item = Event<'a>>> Iterator for SafeEvents<I> {
                     if self.links.pop() == Some(true) {
                         return Some(Event::InlineHtml("</a>".into()));
                     }
+                },
+                Event::Start(Tag::CodeBlock(_)) => {
+                    self.code_block = true;
+                    return Some(event);
+                },
+                Event::End(TagEnd::CodeBlock) => {
+                    self.code_block = false;
+                    return Some(event);
+                },
+                Event::Code(ref text) if self.chat && self.links.is_empty() => {
+                    if let Some(path) = chat_inline_file_path(text) {
+                        let mut output = String::new();
+                        push_file_link(&mut output, &path);
+                        output.push_str("<code>");
+                        escape(&mut output, text);
+                        output.push_str("</code></a>");
+                        return Some(Event::InlineHtml(output.into()));
+                    }
+                    return Some(event);
+                },
+                Event::Text(ref text) if self.chat && self.links.is_empty() && !self.code_block => {
+                    if let Some(output) = linked_chat_text(text) {
+                        return Some(Event::InlineHtml(output.into()));
+                    }
+                    return Some(event);
                 },
                 Event::Start(Tag::Table(alignments)) => {
                     self.tables.push(TableState {
@@ -495,7 +681,7 @@ pub fn render_safe(source: &str) -> String {
     let mut output = String::new();
     html::push_html(
         &mut output,
-        SafeEvents::new(Parser::new_ext(source, MARKDOWN_OPTIONS)),
+        SafeEvents::new(Parser::new_ext(source, MARKDOWN_OPTIONS), false),
     );
     output
 }
@@ -504,6 +690,15 @@ pub fn render_safe(source: &str) -> String {
 /// of UTF-8 HTML, returning `None` if table expansion or streamed output would
 /// exceed the budget.
 pub fn render_safe_bounded(source: &str, max_bytes: usize) -> Option<String> {
+    render_bounded(source, max_bytes, false)
+}
+
+/// Render agent chat with local file references marked for the web app.
+pub fn render_chat_bounded(source: &str, max_bytes: usize) -> Option<String> {
+    render_bounded(source, max_bytes, true)
+}
+
+fn render_bounded(source: &str, max_bytes: usize, chat: bool) -> Option<String> {
     if !table_html_within_budget(source, max_bytes) {
         return None;
     }
@@ -511,10 +706,15 @@ pub fn render_safe_bounded(source: &str, max_bytes: usize) -> Option<String> {
         buf: String::new(),
         limit: max_bytes,
     };
-    html::write_html_fmt(
-        &mut writer,
-        SafeEvents::new(Parser::new_ext(source, MARKDOWN_OPTIONS)),
-    )
+    let parser = Parser::new_ext(source, MARKDOWN_OPTIONS);
+    if chat {
+        html::write_html_fmt(
+            &mut writer,
+            SafeEvents::new(TextMergeStream::new(parser), true),
+        )
+    } else {
+        html::write_html_fmt(&mut writer, SafeEvents::new(parser, false))
+    }
     .ok()?;
     Some(writer.buf)
 }

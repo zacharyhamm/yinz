@@ -166,17 +166,33 @@ fn hooks_pass_next_arguments_republish_and_preserve_wrappers_on_default_change()
           (and (equal? (vector-ref route 0) "POST")
                (equal? (vector-ref route 1) "/api/agent/launch-status")))
           %web-routes))
+      (define (file-route-count method)
+        (length (filter (lambda (route)
+          (and (equal? (vector-ref route 0) method)
+               (equal? (vector-ref route 1) "/api/file")))
+          %web-routes)))
+      (define file-post-count (file-route-count "POST"))
+      (define file-fallback-count (file-route-count "*"))
     "#,
     );
     assert_eq!(h.value("launch-status-registered"), true);
+    assert_eq!(h.value("file-post-count"), 1);
+    assert_eq!(h.value("file-fallback-count"), 1);
     let commands = h.commands.lock().unwrap().len();
     h.eval(r#"(yinz-web-agent-app (hash "title" "replacement"))"#);
     h.eval(
-        "(define same-routes (eq? routes %web-routes)) (define hooks-again (yinz-web-hook-names))",
+        r#"
+      (define same-routes (eq? routes %web-routes))
+      (define hooks-again (yinz-web-hook-names))
+      (define file-post-count-again (file-route-count "POST"))
+      (define file-fallback-count-again (file-route-count "*"))
+    "#,
     );
     assert_eq!(h.commands.lock().unwrap().len(), commands);
     assert_eq!(h.value("same-routes"), true);
-    assert_eq!(h.value("route-count"), 48); // Each endpoint also registers a method fallback.
+    assert_eq!(h.value("route-count"), 50); // Each endpoint also registers a method fallback.
+    assert_eq!(h.value("file-post-count-again"), 1);
+    assert_eq!(h.value("file-fallback-count-again"), 1);
     assert_eq!(h.value("hooks"), h.value("hooks-again"));
 }
 

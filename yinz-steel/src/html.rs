@@ -538,7 +538,7 @@ pub(crate) fn register(engine: &mut Engine) {
             if s.len() > 1024 * 1024 || limit == 0 {
                 return Ok(SteelVal::BoolV(false));
             }
-            match yinz_tile_markdown::html::render_safe_bounded(s, limit) {
+            match yinz_tile_markdown::html::render_chat_bounded(s, limit) {
                 Some(html) => TrustedHtml(html).into_steelval(),
                 None => Ok(SteelVal::BoolV(false)),
             }

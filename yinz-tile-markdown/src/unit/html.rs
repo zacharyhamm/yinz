@@ -38,6 +38,92 @@ fn links_refuse_browser_normalization_tricks() {
 }
 
 #[test]
+fn chat_marks_local_file_references_without_changing_web_links_or_code_blocks() {
+    let source = "\
+See docs/intro.md, `src/main.rs:12:3`, `docs/draft#2.md#L7`, [guide](docs/guide%20%26%20notes.md#L4-L6),
+[file](file:///tmp/report.txt), [web](https://example.org/docs/readme.md), [hash](#part),
+[help](/help), [ordinary guide](docs/guide.md), [page](../guide.html?lang=en#part),
+[heading](docs/index.md#License), [source](src/lib.rs:24:3), [absolute source](/tmp/code.rs#L12),
+[unsafe](javascript:42), [remote](file://other-host/tmp/report.txt), and [`src/lib.rs`](https://example.org).
+
+```text
+/tmp/just-an-example.txt
+```";
+    let rendered = render_chat_bounded(source, 4096).unwrap();
+    for path in [
+        "docs/intro.md",
+        "src/main.rs",
+        "docs/draft#2.md",
+        "docs/guide &amp; notes.md",
+        "/tmp/report.txt",
+        "src/lib.rs",
+        "/tmp/code.rs",
+    ] {
+        assert!(
+            rendered.contains(&format!(r#"data-file-path="{path}""#)),
+            "{rendered}"
+        );
+    }
+    assert_eq!(rendered.matches("data-file-path=").count(), 7, "{rendered}");
+    for href in [
+        "https://example.org/docs/readme.md",
+        "#part",
+        "/help",
+        "docs/guide.md",
+        "../guide.html?lang=en#part",
+        "docs/index.md#License",
+    ] {
+        assert!(
+            rendered.contains(&format!(r#"href="{href}""#)),
+            "{rendered}"
+        );
+    }
+    assert!(!rendered.contains("javascript:"));
+    assert!(rendered.contains("<code class=\"language-text\">/tmp/just-an-example.txt"));
+    assert!(!render_safe(source).contains("data-file-path="));
+    assert!(render_chat_bounded(source, 30).is_none());
+}
+
+#[test]
+fn chat_links_complete_file_paths_across_text_events() {
+    let rendered =
+        render_chat_bounded(r"See docs/guide.md&#46;bak and docs/other.md\#draft.", 4096).unwrap();
+    assert_eq!(
+        rendered,
+        "<p>See <a href=\"#\" data-file-path=\"docs/guide.md.bak\">docs/guide.md.bak</a> \
+         and <a href=\"#\" data-file-path=\"docs/other.md#draft\">docs/other.md#draft</a>.</p>\n"
+    );
+}
+
+#[test]
+fn chat_requires_path_evidence_in_inline_code() {
+    let rendered = render_chat_bounded(
+        "`console.log`, `1.5`, `true/false`, `127.0.0.1:8080`, `docs/guide.md`, `./Makefile`, \
+         `../README`, `/tmp/report`, `guide.md:3`, `file:///tmp/notes.txt`",
+        4096,
+    )
+    .unwrap();
+    assert!(rendered.contains(
+        "<code>console.log</code>, <code>1.5</code>, <code>true/false</code>, \
+         <code>127.0.0.1:8080</code>,"
+    ));
+    for path in [
+        "docs/guide.md",
+        "./Makefile",
+        "../README",
+        "/tmp/report",
+        "guide.md",
+        "/tmp/notes.txt",
+    ] {
+        assert!(
+            rendered.contains(&format!(r#"data-file-path="{path}">"#)),
+            "{rendered}"
+        );
+    }
+    assert_eq!(rendered.matches("data-file-path=").count(), 6, "{rendered}");
+}
+
+#[test]
 fn safe_markdown_renders_tables_with_csp_safe_alignment_classes() {
     let source = "\
 | Default | Left | Center | Right |

@@ -5,8 +5,10 @@ use palette_agents::history;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
-    io,
+    io::{self, Read},
+    path::Path,
     sync::{atomic::AtomicBool, Arc},
     time::{Duration, Instant},
 };
@@ -18,6 +20,7 @@ use yinz_bus::{
         MoveDestination, WebAgentRef, WebFocusError, WebLiveAgent, WebManageAction, WebManageResult,
     },
 };
+use yinz_runtime::fs_beneath::{open_beneath, open_root};
 use yinz_storage::data_access::DataAccess;
 use yinz_types::{
     agent::{
@@ -125,6 +128,10 @@ enum Operation {
         run: String,
         revision: u64,
         tz: Option<String>,
+    },
+    File {
+        run: String,
+        path: String,
     },
     Tools {
         run: String,
@@ -315,6 +322,13 @@ impl Operation {
             } => {
                 identifier(run)?;
                 revision(*rev, false)?;
+            },
+            Self::File { run, path } => {
+                identifier(run)?;
+                if path.trim().is_empty() || path.len() > 4096 || path.chars().any(char::is_control)
+                {
+                    return Err(invalid("Invalid file path."));
+                }
             },
             Self::Tools {
                 run,
@@ -788,6 +802,95 @@ fn event(data: &DataAccess, run: &str, rev: u64) -> Result<HistoryReply> {
         history::RetainedEventError::NotFound => error("not_found", e.to_string()),
         history::RetainedEventError::Failed(message) => error("failed", message),
     })
+}
+
+const MAX_FILE_PREVIEW_BYTES: usize = 256 * 1024;
+
+fn preview_path_alias(path: &Path) -> Cow<'_, Path> {
+    if cfg!(target_os = "macos") {
+        // Only these system aliases are trusted. Leave every remaining component
+        // for the descriptor-relative walk to check.
+        for (alias, target) in [("/tmp", "/private/tmp"), ("/var", "/private/var")] {
+            if let Ok(suffix) = path.strip_prefix(alias) {
+                return Cow::Owned(Path::new(target).join(suffix));
+            }
+        }
+    }
+    Cow::Borrowed(path)
+}
+
+fn file_preview(cwd: &Path, path: &Path) -> Result<Value> {
+    let missing = || {
+        error(
+            "not_found",
+            "Could not open the file in this run’s working directory.",
+        )
+    };
+    let root = preview_path_alias(cwd);
+    let path = preview_path_alias(path);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(&root).map_err(|_| missing())?
+    } else {
+        path.strip_prefix(".").unwrap_or(&path)
+    };
+    let filesystem = Path::new("/");
+    let root_path = root.strip_prefix(filesystem).map_err(|_| missing())?;
+    if root_path.as_os_str().is_empty() {
+        return Err(missing());
+    }
+    let directory = open_root(filesystem)
+        .and_then(|filesystem| open_beneath(&filesystem, root_path))
+        .map_err(|_| missing())?;
+    if !directory.metadata().map_err(|_| missing())?.is_dir() {
+        return Err(missing());
+    }
+    let file = open_beneath(&directory, relative).map_err(|_| missing())?;
+    if !file.metadata().map_err(|_| missing())?.is_file() {
+        return Err(missing());
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_FILE_PREVIEW_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| missing())?;
+    let truncated = bytes.len() > MAX_FILE_PREVIEW_BYTES;
+    bytes.truncate(MAX_FILE_PREVIEW_BYTES);
+    let unsupported = || invalid("This file cannot be previewed as UTF-8 text.");
+    if bytes.contains(&0) {
+        return Err(unsupported());
+    }
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(e) if truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).map_err(|_| unsupported())?
+        },
+        Err(_) => return Err(unsupported()),
+    };
+    Ok(json!({"text": text, "truncated": truncated}))
+}
+
+fn run_file(senders: &ThreadSenders, data: &DataAccess, run: &str, path: &str) -> Result<Value> {
+    let context = senders
+        .context()
+        .map_err(|_| error("unavailable", "This server cannot resolve the run’s files."))?;
+    let missing = || error("not_found", "This run has no local working directory.");
+    let header = history::retained_run_header(data, run)
+        .map_err(|_| error("failed", "Could not read the run’s working directory."))?
+        .ok_or_else(missing)?;
+    let cwd = Path::new(header.cwd.as_deref().ok_or_else(missing)?);
+    if header.host.as_deref().is_some_and(|host| !host.is_empty())
+        || (!header.host_id.as_str().is_empty() && &header.host_id != context.host_id())
+    {
+        return Err(missing());
+    }
+    if let Some(checkout) = header.bubblewrap.as_deref() {
+        let checkout = Path::new(checkout);
+        // The recorded checkout is mounted at the same path inside the sandbox.
+        // Other paths can name different files in the run and on the host.
+        if !checkout.is_absolute() || checkout == Path::new("/") || !cwd.starts_with(checkout) {
+            return Err(missing());
+        }
+    }
+    file_preview(cwd, Path::new(path))
 }
 
 /// Navigation is a closed adapter, never serialized native actions (in particular Resume).
@@ -1559,6 +1662,7 @@ fn execute(
                 false,
             )
         },
+        Operation::File { run, path } => run_file(senders, data, &run, &path),
         Operation::Hit { run, revision, tz } => {
             event(data, &run, revision)?;
             adapt(

@@ -1247,6 +1247,7 @@ as JSON, with only the listed `*html` fields added.
 | `GET /api/hit` | `run`, `revision` (both required), `tz` | `hit` | as history |
 | `GET /api/event` | `run`, `revision` (both required), `tz` | `event` | `html` |
 | `GET /api/tools` | `run` (required), exactly one of `revisions` or `range`, `before` (range only), `tz` | `tools` | `html`; range mode keeps `page` unchanged |
+| `POST /api/file` | `run`, `path` (nonblank, at most 4096 bytes) | `file` | none |
 | `GET /api/usage` | `agent` (required) | `usage` | none |
 | `GET /api/prompts` | none | `prompts` | none |
 | `POST /api/agent/assistant-reply` | `agent`, `run`, `filter` | `assistant_reply` | none |

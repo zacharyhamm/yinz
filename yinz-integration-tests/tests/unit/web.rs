@@ -550,6 +550,22 @@ fn seed_retained_run(
     session_name: &str,
     pane_id: u32,
 ) -> agent_proto::agents::AgentRun {
+    seed_run(
+        dir,
+        session_name,
+        pane_id,
+        None,
+        "Native web retained conversation",
+    )
+}
+
+fn seed_run(
+    dir: &Path,
+    session_name: &str,
+    pane_id: u32,
+    cwd: Option<&Path>,
+    message: &str,
+) -> agent_proto::agents::AgentRun {
     use agent_proto::{
         agents::{rows, AgentRun, RunEntry, RunEntryKind, RunOutcome},
         store,
@@ -570,7 +586,7 @@ fn seed_retained_run(
         previous_run_id: Some("previous".into()),
         session_id: "web-native".into(),
         kind: "codex".into(),
-        cwd: None,
+        cwd: cwd.map(|path| path.to_str().unwrap().to_owned()),
         host: None,
         bubblewrap: None,
         started_at_ms: 100,
@@ -586,7 +602,7 @@ fn seed_retained_run(
             revision: 1,
             event_id: None,
             kind: RunEntryKind::Message,
-            text: "Native web retained conversation".into(),
+            text: message.into(),
             created_at_ms: Some(150),
             tool: None,
         }],
@@ -945,7 +961,21 @@ fn web_builtin_production_http() {
     yinz_integration_tests::test_env::init();
     let dir = private_data();
     set(dir.path());
-    let run = seed_retained_run(dir.path(), "retained-session", 1);
+    let checkout = tempfile::tempdir().unwrap();
+    // Each component stays within filesystem limits. Percent encoding expands
+    // each to 480 bytes, exceeding the previous query budget in total.
+    let component = "é".repeat(80);
+    let nested = [component.as_str(); 5].join("/");
+    std::fs::create_dir_all(checkout.path().join(&nested)).unwrap();
+    let preview_path = format!("{nested}/notes.txt");
+    std::fs::write(checkout.path().join(&preview_path), "Preview text").unwrap();
+    let run = seed_run(
+        dir.path(),
+        "retained-session",
+        1,
+        Some(checkout.path()),
+        "Native web retained conversation",
+    );
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())
@@ -1076,6 +1106,24 @@ fn web_builtin_production_http() {
         assert!(!published.text().contains("yzw1_"), "{path}");
     }
     assert!(call_ok(addr, "GET", "/api/session", &token, "")["session"]["id"].is_string());
+    let preview_body = json!({"run": run.id, "path": preview_path}).to_string();
+    assert_eq!(
+        call(addr, "POST", "/api/file", None, &preview_body).error_code(401),
+        "unauthenticated"
+    );
+    assert_eq!(
+        call_ok(addr, "POST", "/api/file", &token, &preview_body),
+        json!({"text": "Preview text", "truncated": false})
+    );
+    for body in [
+        json!({"run": run.id}),
+        json!({"run": run.id, "path": "é".repeat(2049)}),
+    ] {
+        assert_eq!(
+            call(addr, "POST", "/api/file", Some(&token), &body.to_string()).error_code(400),
+            "invalid"
+        );
+    }
     let empty = call_ok(addr, "GET", "/api/agents", &token, "");
     assert_eq!(empty["session"], session.session_name());
     assert!(empty["agents"].is_array(), "{empty}");
@@ -2201,6 +2249,21 @@ fn web_builtin_browser_phone_flows() {
     yinz_integration_tests::test_env::init();
     let dir = private_data();
     set(dir.path());
+    let checkout = tempfile::tempdir().unwrap();
+    let docs = checkout.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(
+        docs.join("guide & notes.md"),
+        "First line\n<b>File contents</b>\n",
+    )
+    .unwrap();
+    seed_run(
+        dir.path(),
+        "retained-session",
+        1,
+        Some(checkout.path()),
+        "See [the guide](docs/guide%20%26%20notes.md#L2) and docs/missing.md.",
+    );
     let records = Records::new(dir.path().to_owned());
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.path().to_owned())

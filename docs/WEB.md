@@ -397,7 +397,11 @@ plugin configuration or secrets.
   - **Timeline** keeps the newest message at the bottom unless you scroll up,
     in which case a **New messages** button appears. **Load earlier** follows
     the native `earlier` navigation. Tapping a message opens its reader; tool
-    groups open the tools reader, which pages through older records.
+    groups open the tools reader, which pages through older records. Local file
+    references in agent messages, such as `src/main.rs:12` or Markdown links
+    with a `#L12` fragment, open a read-only text preview of the run's file.
+    Previews show the first 256 KiB of UTF-8 text beneath the run's local
+    working directory and refuse symlinks.
   - **Term** opens an interactive xterm.js view of the live pane. Tap the
     terminal to type or paste, or use the quick keys below it. The grid scales
     to the available width and keeps the pane's original columns and rows.

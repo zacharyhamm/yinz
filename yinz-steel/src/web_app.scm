@@ -300,6 +300,10 @@
     %web-app-history %web-app-page)
   (%web-app-get "/api/hit" "hit" reader (%web-app-require "run" "revision") %web-app-page)
   (%web-app-get "/api/event" "event" reader (%web-app-require "run" "revision") %web-app-reader)
+  (%web-app-post "/api/file" "file"
+    (hash "run" %web-app-identity
+      "path" (%web-app-keep (lambda (path) (and (%web-app-text? path 4096 '()) (not (%web-app-blank? path))))))
+    (%web-app-require "run" "path") %web-app-same)
   (%web-app-get "/api/tools" "tools"
     (hash "run" %web-app-identity "revisions" %web-app-revisions "range" (%web-app-json %web-app-range?)
       "before" (%web-app-json %web-app-cursor?) "tz" %web-app-zone)

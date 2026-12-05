@@ -230,7 +230,7 @@ function ReaderBody({ reader, error, loading }) {
   </div>`;
 }
 
-function EventReaderSheet({ env, item, tz, onClose }) {
+function EventReaderSheet({ env, item, tz, onClose, inactive }) {
   const [state, setState] = useState({ loading: true, reader: null, error: null });
   useEffect(() => {
     const controller = new AbortController();
@@ -240,12 +240,33 @@ function EventReaderSheet({ env, item, tz, onClose }) {
     });
     return () => controller.abort();
   }, []);
-  return html`<${Sheet} id="sheet-reader" title=${`${kindLabel(item.kind)}${item.time ? ` · ${item.time}` : ''}`} onClose=${onClose} wide=${true}>
+  return html`<${Sheet} id="sheet-reader" title=${`${kindLabel(item.kind)}${item.time ? ` · ${item.time}` : ''}`}
+    onClose=${onClose} wide=${true} inactive=${inactive}>
     <${ReaderBody} ...${state} />
   <//>`;
 }
 
-function ToolsReaderSheet({ env, item, tz, onClose }) {
+function FilePreviewSheet({ env, run, path, onClose, opener, fallbackFocusRef }) {
+  const [result, setResult] = useState(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    env.api.post('/api/file', { run, path }, { signal: controller.signal }).then((response) => {
+      if (!controller.signal.aborted) setResult(response);
+    });
+    return () => controller.abort();
+  }, [run, path]);
+  const text = result?.data?.text;
+  return html`<${Sheet} id="sheet-file" title=${escapeBidiControls(path)} onClose=${onClose} wide=${true}
+    opener=${opener} fallbackFocusRef=${fallbackFocusRef}>
+    ${!result ? html`<p class="empty" role="status">Loading file…</p>`
+      : typeof text !== 'string' ? html`<p class="error-text" role="alert">${describeError(result.ok ? { kind: 'malformed' } : result)}</p>`
+      : text === '' ? html`<p class="empty">This file is empty.</p>`
+      : html`<pre class="file-preview" tabindex="0">${text}</pre>`}
+    ${result?.data?.truncated ? html`<p class="hint">Showing the first 256 KiB.</p>` : null}
+  <//>`;
+}
+
+function ToolsReaderSheet({ env, item, tz, onClose, inactive }) {
   const reader = useMemo(() => new ToolsReader(item.request), []);
   const [, setVersion] = useState(0);
   const [state, setState] = useState({ loading: false, error: null });
@@ -271,7 +292,8 @@ function ToolsReaderSheet({ env, item, tz, onClose }) {
     };
   }, []);
   const next = reader.nextRequest();
-  return html`<${Sheet} id="sheet-reader" title=${`Tools ×${item.tool_calls || 0}`} onClose=${onClose} wide=${true}>
+  return html`<${Sheet} id="sheet-reader" title=${`Tools ×${item.tool_calls || 0}`}
+    onClose=${onClose} wide=${true} inactive=${inactive}>
     ${next ? html`<button type="button" class="button" id="reader-more" disabled=${state.loading} onClick=${() => load(next)}>
       ${state.loading ? 'Loading…' : 'Load older records'}</button>` : null}
     ${reader.pages.map((page, i) => html`<${ReaderBody} key=${i} reader=${page} />`)}
@@ -346,7 +368,8 @@ export function DetailView({ env, route, implicit, groupKey, reportRetarget, sto
   const entry = window.history.state?.yinzIndex;
   useLayoutEffect(() => {
     if (pendingLaunch && pendingLaunch.entry !== entry) setPendingLaunch(null);
-    if (sheet && Object.hasOwn(sheet, 'entry') && sheet.entry !== entry) setSheet(null);
+    // A reader under a file preview has no entry and survives, as it does alone.
+    if (sheet && Object.hasOwn(sheet, 'entry') && sheet.entry !== entry) setSheet(sheet.type === 'file' ? sheet.returnTo : null);
   }, [entry]);
   const [informationOpen, setInformationOpen] = useState(false);
   const beforeResize = useRef(null);
@@ -533,6 +556,7 @@ export function DetailView({ env, route, implicit, groupKey, reportRetarget, sto
       env.submissions.markIncompatible(targetOf(previousRef), { reason: 'The agent moved to a new run. This prompt was not sent to it.' });
     }
     if (earlierController.current) earlierController.current.abort();
+    setSheet((current) => current?.type === 'file' && !current.returnTo ? null : current);
     if (!currentPage.current.implicit) {
       env.replaceHash(detailHash({ id: route.id, run: store.run, tab: currentPage.current.tab, bind: route.bind }));
     }
@@ -559,6 +583,20 @@ export function DetailView({ env, route, implicit, groupKey, reportRetarget, sto
     if (!tab && known) setDefaultTab(chooseTab(route, live));
   }, [known, tab]);
   const activeTab = tab || 'timeline';
+  function openFile(event) {
+    const opener = event.target.closest?.('a[data-file-path]');
+    if (!opener) return;
+    // File links have no navigable target: never let `href="#"` leave the chat.
+    event.preventDefault();
+    const path = opener.dataset.filePath;
+    // Resolve the reader on screen, which stays under an open preview.
+    const shown = sheet?.type === 'file' ? sheet.returnTo : sheet;
+    const returnTo = opener.closest('#sheet-reader') ? shown : null;
+    const run = returnTo ? returnTo.item?.request?.run : store?.run;
+    if (!path || typeof run !== 'string' || !run) return;
+    setSheet({ type: 'file', run, path, entry, returnTo, opener });
+  }
+
   function setTab(next) {
     const navigate = implicit ? env.pushHash : env.replaceHash;
     navigate(detailHash({ id: route.id, run: store ? store.run : route.run, tab: next, bind: route.bind }));
@@ -708,7 +746,10 @@ export function DetailView({ env, route, implicit, groupKey, reportRetarget, sto
     else env.replaceHash('#/');
   };
 
+  const preview = sheet?.type === 'file' && sheet.entry === entry ? sheet : null;
+  const reader = preview ? preview.returnTo : sheet;
   return html`<main class=${cx('page', 'detail-page', activeTab === 'term' && 'detail-term')}
+    onClick=${openFile}
     aria-label="Agent detail" tabindex="-1" ref=${pane}>
     <header class="app-header detail-header" id="detail-header">
       <div class="header-row detail-summary">
@@ -795,7 +836,12 @@ export function DetailView({ env, route, implicit, groupKey, reportRetarget, sto
       message="This sends a single Esc key to the agent's terminal. It is not retried automatically."
       confirmLabel="Send Esc" confirmId="action-interrupt-confirm" onClose=${() => setSheet(null)} onConfirm=${interrupt} />` : null}
     ${actions && sheet?.type === 'keys' ? html`<${KeysSheet} env=${env} target=${currentRef} onClose=${() => setSheet(null)} onTargetGone=${onTargetGone} />` : null}
-    ${sheet && sheet.type === 'tools' ? html`<${ToolsReaderSheet} env=${env} item=${sheet.item} tz=${tz} onClose=${() => setSheet(null)} />` : null}
-    ${sheet && sheet.type === 'event' ? html`<${EventReaderSheet} env=${env} item=${sheet.item} tz=${tz} onClose=${() => setSheet(null)} />` : null}
+    ${reader?.type === 'tools' ? html`<${ToolsReaderSheet} env=${env} item=${reader.item} tz=${tz}
+      onClose=${() => setSheet(null)} inactive=${!!preview} />` : null}
+    ${reader?.type === 'event' ? html`<${EventReaderSheet} env=${env} item=${reader.item} tz=${tz}
+      onClose=${() => setSheet(null)} inactive=${!!preview} />` : null}
+    ${preview ? html`<${FilePreviewSheet} env=${env}
+      key=${JSON.stringify([preview.run, preview.path])} run=${preview.run} path=${preview.path}
+      opener=${preview.opener} fallbackFocusRef=${pane} onClose=${() => setSheet(preview.returnTo)} />` : null}
   </main>`;
 }

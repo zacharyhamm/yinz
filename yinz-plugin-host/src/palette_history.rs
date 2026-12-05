@@ -49,6 +49,13 @@ impl store::Backend for Reader<'_> {
     }
 }
 
+pub(crate) fn retained_run_header(
+    data: &DataAccess,
+    id: &str,
+) -> Result<Option<AgentRunHeader>, String> {
+    history::run_header(&Reader(data), id)
+}
+
 fn row(
     id: String,
     label: impl Into<String>,

@@ -30,20 +30,21 @@ function releaseScroll() {
   if (openCount === 0) document.body.classList.remove('scroll-locked');
 }
 
-export function Sheet({ id, title, onClose, children, footer, wide = false, fallbackFocusRef }) {
+export function Sheet({ id, title, onClose, children, footer, wide = false, inactive = false, opener, fallbackFocusRef }) {
   const panel = useRef(null);
   const titleId = `${id}-title`;
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   useLayoutEffect(() => {
     const active = document.activeElement;
-    const opener = active && active !== document.body ? active : lastActivated;
+    const returnFocus = opener || (active && active !== document.body ? active : lastActivated);
     lockScroll();
     const node = panel.current;
     const first = node && (node.querySelector('[data-autofocus]') || node.querySelector(FOCUSABLE));
     if (first) first.focus();
     else if (node) node.focus();
     const onKey = (e) => {
+      if (node?.closest('[inert]')) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -71,13 +72,24 @@ export function Sheet({ id, title, onClose, children, footer, wide = false, fall
     return () => {
       document.removeEventListener('keydown', onKey, true);
       releaseScroll();
-      const target = opener?.isConnected && typeof opener.focus === 'function' ? opener : fallbackFocusRef?.current;
-      if (target?.isConnected) target.focus({ preventScroll: true });
+      const restoreFocus = () => {
+        const target = returnFocus?.isConnected && typeof returnFocus.focus === 'function'
+          ? returnFocus : fallbackFocusRef?.current;
+        if (target?.isConnected) target.focus({ preventScroll: true });
+      };
+      if (opener) {
+        // The reader may still be inert during preview unmount.
+        queueMicrotask(() => {
+          if (document.activeElement === document.body) restoreFocus();
+        });
+      } else {
+        restoreFocus();
+      }
     };
   }, []);
-  return html`<div class="sheet-layer">
+  return html`<div class="sheet-layer" inert=${inactive}>
     <div class="sheet-backdrop" data-testid="sheet-backdrop" onClick=${() => closeRef.current()}></div>
-    <div class=${cx('sheet', wide && 'sheet-wide')} id=${id} role="dialog" aria-modal="true" aria-labelledby=${titleId} tabindex="-1" ref=${panel}>
+    <div class=${cx('sheet', wide && 'sheet-wide')} id=${id} role="dialog" aria-modal=${inactive ? null : 'true'} aria-labelledby=${titleId} tabindex="-1" ref=${panel}>
       <div class="sheet-head">
         <h2 class="sheet-title" id=${titleId}>${title}</h2>
         <button type="button" class="sheet-close icon-button" aria-label="Close" onClick=${() => closeRef.current()}>✕</button>
