@@ -4061,6 +4061,7 @@ impl Grid {
                 let row = self.viewport.get(y);
                 let characters = OutputBuffer::extract_viewport_row(row, cols);
                 let mut chunk = CharacterChunk::new(characters, 0, y);
+                chunk.theme_background = self.theme_background();
                 chunk.changed_colors = self.effective_colors();
                 chunk.add_pane_defaults(
                     self.effective_foreground().map(AnsiCode::RgbCode),

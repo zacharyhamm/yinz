@@ -44,6 +44,7 @@ uuid = { workspace = true }
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
 yinz-cli = { workspace = true }
+yinz-terminal = { path = "../yinz-terminal", version = "0.1.2-alpha.31", features = ["native-update-test-support"] }
 yinz-test-support = { path = "../yinz-test-support" }
 hegeltest = "0.29.3"
 insta = "1.48"

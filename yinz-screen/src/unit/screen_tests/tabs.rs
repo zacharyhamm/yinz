@@ -1490,7 +1490,7 @@ fn rename_session_rejects_unlisted_socket_cache_and_lookup_errors_without_mutati
     std::fs::remove_file(&old_socket).unwrap();
     let epoch = yinz_bus::native_update::ReceiptEpoch::new();
     screen.transfer.native_epoch = Some(epoch.clone());
-    let budget = yinz_terminal::panes::grid::ProvisionalTextBudget::default();
+    let budget = provisional_test_budget();
     screen.transfer.native_capture = Some(budget.clone());
     let pane = PaneId::Terminal(TerminalId::new(1));
     let terminal = screen

@@ -33,6 +33,19 @@ impl CellRect {
         self.y + self.rows
     }
 
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right = self.right().min(other.right());
+        let bottom = self.bottom().min(other.bottom());
+        (x < right && y < bottom).then(|| Self {
+            x,
+            y,
+            cols: right - x,
+            rows: bottom - y,
+        })
+    }
+
     /// Whether this rect overlaps `geom`. Touching edges are not an overlap - a pane whose last
     /// column is the one before this rect's first shares no cell with it and has nothing to
     /// repaint.

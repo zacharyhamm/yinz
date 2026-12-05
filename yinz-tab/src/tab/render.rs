@@ -16,6 +16,7 @@ use std::time::Instant;
 use yinz_panes::resize_pty;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::pane_size::PaneGeom;
+use yinz_types::structured_render::PaneRect;
 
 impl Tab {
     /// Draw this tab: its tiled panes and chrome, then the floating layer and the overlays above
@@ -1005,9 +1006,7 @@ impl Tab {
     pub fn has_provisional_focus(&self, pane: PaneId) -> bool {
         self.native_panes(ClientId::new(0), false)
             .any(|(rect, entry)| {
-                entry.pane == pane
-                    && u16::from(rect.left) + u16::from(rect.right) < rect.cols
-                    && u16::from(rect.top) + u16::from(rect.bottom) < rect.rows
+                entry.pane == pane && rect.content_cols() > 0 && rect.content_rows() > 0
             })
     }
 
@@ -1022,150 +1021,148 @@ impl Tab {
             NativeProjectionRefusalReason, NATIVE_BASELINE_BYTE_LIMIT,
         };
 
+        anyhow::ensure!(size.cols > 0 && size.rows > 0, "empty measured viewport");
         let mapped: HashSet<_> = mapping.panes.iter().map(|(_, to)| *to).collect();
         let panes: Vec<_> = self
             .native_panes(ClientId::new(0), false)
-            .filter(|(_, entry)| mapped.contains(&entry.pane))
+            .filter(|(rect, entry)| rect.cols > 0 && rect.rows > 0 && mapped.contains(&entry.pane))
+            .map(|(rect, entry)| (rect, entry.pane))
             .collect();
-        let (focused, _) = panes
+        let (focus_index, (focused, _)) = panes
             .iter()
-            .find(|(rect, entry)| {
-                entry.pane == focus
-                    && u16::from(rect.left) + u16::from(rect.right) < rect.cols
-                    && u16::from(rect.top) + u16::from(rect.bottom) < rect.rows
+            .enumerate()
+            .find(|(_, (rect, pane))| {
+                *pane == focus && rect.content_cols() > 0 && rect.content_rows() > 0
             })
             .context("mapped native update focus is missing or invisible")?;
-        let content_x = usize::from(focused.x) + usize::from(focused.left);
-        let content_y = usize::from(focused.y) + usize::from(focused.top);
-        let origin_x = if content_x >= size.cols { content_x } else { 0 };
-        let origin_y = if content_y >= size.rows { content_y } else { 0 };
-        let mut geometry = GeometryRecord::default();
-        let mut visible = Vec::new();
-        for (mut rect, entry) in panes {
-            let (x, y) = (usize::from(rect.x), usize::from(rect.y));
-            let right = x + usize::from(rect.cols);
-            let bottom = y + usize::from(rect.rows);
-            let content_x = x + usize::from(rect.left);
-            let content_y = y + usize::from(rect.top);
-            let content_right = right - usize::from(rect.right);
-            let content_bottom = bottom - usize::from(rect.bottom);
-            let left = x.max(origin_x);
-            let top = y.max(origin_y);
-            let right = right.min(origin_x + size.cols);
-            let bottom = bottom.min(origin_y + size.rows);
-            if left >= right || top >= bottom {
-                continue;
+        let occlusion = crate::output::FloatingPanesStack::occluding(
+            panes.iter().map(|(rect, _)| pane_bounds(*rect)),
+        );
+        let focused_content = pane_content_bounds(*focused);
+        let anchor = |x, y| CellRect {
+            x: if x >= size.cols { x } else { 0 },
+            y: if y >= size.rows { y } else { 0 },
+            cols: size.cols,
+            rows: size.rows,
+        };
+        let mut viewport = anchor(focused_content.x, focused_content.y);
+        if focused_content
+            .intersection(viewport)
+            .and_then(|region| occlusion.first_uncovered_cell(region, focus_index + 1))
+            .is_none()
+        {
+            let (x, y) = occlusion
+                .first_uncovered_cell(focused_content, focus_index + 1)
+                .context("mapped focus is occluded")?;
+            if x >= viewport.x + viewport.cols {
+                viewport.x = x;
             }
-            visible.push((rect, entry.pane));
-            rect.x = (left - origin_x) as u16;
-            rect.y = (top - origin_y) as u16;
-            rect.cols = (right - left) as u16;
-            rect.rows = (bottom - top) as u16;
-            rect.left = content_x.clamp(left, right).saturating_sub(left) as u8;
-            rect.top = content_y.clamp(top, bottom).saturating_sub(top) as u8;
-            rect.right = right
-                .saturating_sub(content_right.clamp(left + usize::from(rect.left), right))
+            if y >= viewport.y + viewport.rows {
+                viewport.y = y;
+            }
+        }
+
+        let mut geometry = GeometryRecord::default();
+        let mut chunks = Vec::new();
+        let mut remaining = NATIVE_BASELINE_BYTE_LIMIT;
+        for (index, (mut rect, pane)) in panes.into_iter().enumerate() {
+            let Some(clipped) = pane_bounds(rect).intersection(viewport) else {
+                continue;
+            };
+            let content = pane_content_bounds(rect);
+            let right = clipped.x + clipped.cols;
+            let bottom = clipped.y + clipped.rows;
+            rect.x = (clipped.x - viewport.x) as u16;
+            rect.y = (clipped.y - viewport.y) as u16;
+            rect.cols = clipped.cols as u16;
+            rect.rows = clipped.rows as u16;
+            rect.left = (content.x.clamp(clipped.x, right) - clipped.x) as u8;
+            rect.top = (content.y.clamp(clipped.y, bottom) - clipped.y) as u8;
+            rect.right = (right
+                - (content.x + content.cols).clamp(clipped.x + usize::from(rect.left), right))
                 as u8;
-            rect.bottom = bottom
-                .saturating_sub(content_bottom.clamp(top + usize::from(rect.top), bottom))
+            rect.bottom = (bottom
+                - (content.y + content.rows).clamp(clipped.y + usize::from(rect.top), bottom))
                 as u8;
             rect.flags &= !PANE_FOCUSED;
-            if entry.pane == focus {
+            if pane == focus {
                 rect.flags |= PANE_FOCUSED;
             }
             geometry.panes.push(rect);
-        }
-        let focus = geometry
-            .panes
-            .iter()
-            .find(|pane| pane.focused())
-            .context("mapped focus is outside the measured viewport")?;
-        let focus_visible = (focus.y..focus.y + focus.rows).any(|y| {
-            (focus.x..focus.x + focus.cols).any(|x| {
-                focus.content_contains(x, y)
-                    && geometry.pane_at(x, y).is_some_and(|pane| pane.focused())
-            })
-        });
-        anyhow::ensure!(
-            focus_visible,
-            "mapped focus is occluded in the measured viewport"
-        );
 
-        let occlusion =
-            crate::output::FloatingPanesStack::occluding(geometry.panes.iter().map(|pane| {
-                CellRect {
-                    x: usize::from(pane.x),
-                    y: usize::from(pane.y),
-                    cols: usize::from(pane.cols),
-                    rows: usize::from(pane.rows),
-                }
-            }));
-        let mut chunks = Vec::new();
-        let mut remaining = NATIVE_BASELINE_BYTE_LIMIT;
-        for (depth, ((original, pane), clipped)) in
-            visible.into_iter().zip(&geometry.panes).enumerate()
-        {
-            let left = origin_x + usize::from(clipped.x);
-            let top = origin_y + usize::from(clipped.y);
-            let right = left + usize::from(clipped.cols);
-            let bottom = top + usize::from(clipped.rows);
             // Fill a pane's complete rectangle to cover lower layers, including
             // blank plugin regions and clipped content with no saved cells.
-            let row_charge = (right - left)
+            let row_charge = clipped.cols
                 * std::mem::size_of::<yinz_terminal::panes::terminal_character::TerminalCharacter>(
                 )
                 + std::mem::size_of::<CharacterChunk>();
             remaining = remaining
-                .checked_sub((bottom - top) * row_charge)
+                .checked_sub(clipped.rows * row_charge)
                 .context("provisional pane layers exceed the snapshot budget")?;
-            for row in top..bottom {
+            for row in clipped.y..bottom {
                 chunks.push(CharacterChunk::new(
-                    vec![EMPTY_TERMINAL_CHARACTER; right - left],
-                    left - origin_x,
-                    row - origin_y,
+                    vec![EMPTY_TERMINAL_CHARACTER; clipped.cols],
+                    clipped.x - viewport.x,
+                    row - viewport.y,
                 ));
             }
 
-            let content_x = usize::from(original.x) + usize::from(original.left);
-            let content_y = usize::from(original.y) + usize::from(original.top);
-            let view_right = right.min(
-                usize::from(original.x) + usize::from(original.cols) - usize::from(original.right),
-            );
-            let view_bottom = bottom.min(
-                usize::from(original.y) + usize::from(original.rows) - usize::from(original.bottom),
-            );
-            if left.max(content_x) >= view_right || top.max(content_y) >= view_bottom {
-                continue;
-            }
-            if let Some(terminal) = self.get_terminal(pane) {
+            let depth = index + 1;
+            if let Some(region) = content.intersection(clipped)
+                && let Some(terminal) = self.get_terminal(pane)
+                && occlusion.first_uncovered_cell(region, depth).is_some()
+            {
                 let mut text = terminal
                     .provisional_text(
-                        view_right - content_x,
-                        view_bottom - content_y,
+                        region.x + region.cols - content.x,
+                        region.y + region.rows - content.y,
                         &mut remaining,
                     )
                     .context(NativeProjectionRefusalReason::PaneTextUnavailable)?;
                 text.retain_mut(|chunk| {
-                    let y = content_y + chunk.y;
-                    if y < top {
+                    let y = content.y + chunk.y;
+                    if y < clipped.y {
                         return false;
                     }
-                    let x = content_x + chunk.x;
-                    if x < left {
-                        drop(chunk.drain_by_width(left - x));
+                    let x = content.x + chunk.x;
+                    if x < clipped.x {
+                        drop(chunk.drain_by_width(clipped.x - x));
                         if chunk.terminal_characters.is_empty() {
                             return false;
                         }
                     }
-                    chunk.x = x.max(left) - origin_x;
-                    chunk.y = y - origin_y;
+                    chunk.x = x.max(clipped.x);
+                    chunk.y = y;
                     true
                 });
                 // Remove lower glyphs that straddle a higher pane's boundary
                 // before the higher pane paints over their continuation cells.
-                chunks.extend(occlusion.clip_snapshot_text(text, depth + 1, &mut remaining)?);
+                let mut text = occlusion.clip_snapshot_text(text, depth, &mut remaining)?;
+                for chunk in &mut text {
+                    chunk.x -= viewport.x;
+                    chunk.y -= viewport.y;
+                }
+                chunks.extend(text);
             }
         }
         yinz_terminal::output::serialize_provisional_snapshot(size, geometry, chunks)
+    }
+}
+
+fn pane_bounds(rect: PaneRect) -> CellRect {
+    CellRect {
+        x: usize::from(rect.x),
+        y: usize::from(rect.y),
+        cols: usize::from(rect.cols),
+        rows: usize::from(rect.rows),
+    }
+}
+
+fn pane_content_bounds(rect: PaneRect) -> CellRect {
+    CellRect {
+        x: usize::from(rect.x) + usize::from(rect.left),
+        y: usize::from(rect.y) + usize::from(rect.top),
+        cols: usize::from(rect.content_cols()),
+        rows: usize::from(rect.content_rows()),
     }
 }

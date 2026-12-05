@@ -1170,6 +1170,13 @@ fn create_fixed_size_screen() -> Screen {
     )
 }
 
+fn provisional_test_budget() -> yinz_terminal::panes::grid::ProvisionalTextBudget {
+    yinz_terminal::panes::grid::ProvisionalTextBudget::with_test_sync_output(
+        yinz_test_support::default_timeout(),
+        std::sync::Arc::new(|_, _| {}),
+    )
+}
+
 fn create_new_screen_with_message_capture(size: Size) -> (Screen, CapturedClientMessages) {
     let mut bus: Bus<ScreenInstruction> = Bus::empty();
     bus.senders.context = Some(test_context());

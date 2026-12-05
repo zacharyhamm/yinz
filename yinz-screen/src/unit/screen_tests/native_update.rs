@@ -1,11 +1,10 @@
 use super::*;
 use yinz_tab::tab::Tab;
-use yinz_terminal::panes::grid::ProvisionalTextBudget;
 use yinz_types::{
     session_migration::{
         ClientFocus, SessionMigrationInventory, SessionMigrationMap, SESSION_MIGRATION_FORMAT,
     },
-    structured_render::{decode, WireCell, WireColor, ATTR_BOLD},
+    structured_render::{decode, WireCell, WireColor, ATTR_BOLD, ATTR_THEME_BACKGROUND},
     update_client::{
         NativeClaim, NativeGrant, NativeMeasurement, NativeProjectionRefusalReason,
         NativeProjectionRefusalReason::PaneTextUnavailable, NATIVE_RESUME_REVISION,
@@ -57,7 +56,7 @@ fn native_update_provisional_frame_isolation() {
     let pane = tab.get_pane_with_id_mut(migrated).unwrap();
     let terminal = pane.terminal_mut().unwrap();
     terminal.restore_migration_state(saved).unwrap();
-    terminal.set_provisional_text_budget(Some(ProvisionalTextBudget::default()));
+    terminal.set_provisional_text_budget(Some(provisional_test_budget()));
     // No paint between restoration and the first begin. The second begin must
     // keep the completed text from the first while pending terminal work stays queued.
     pane.terminal_mut().unwrap().handle_pty_bytes(
@@ -143,13 +142,13 @@ fn native_update_provisional_frame_isolation() {
         .handle_pty_bytes(b"\x1b[?2026h".to_vec());
     pane.terminal_mut()
         .unwrap()
-        .set_provisional_text_budget(Some(ProvisionalTextBudget::default()));
+        .set_provisional_text_budget(Some(provisional_test_budget()));
     assert_text_unavailable(tab.provisional_snapshot(migrated, &mapping, size));
 
     let pane = tab.get_pane_with_id_mut(migrated).unwrap();
     let terminal = pane.terminal_mut().unwrap();
     terminal.restore_migration_state(inherited).unwrap();
-    terminal.set_provisional_text_budget(Some(ProvisionalTextBudget::default()));
+    terminal.set_provisional_text_budget(Some(provisional_test_budget()));
     assert!(pane.is_mid_frame());
     let cells = inspect(tab, size);
     let text: String = cells.iter().map(WireCell::character).collect();
@@ -163,7 +162,7 @@ fn native_update_provisional_frame_isolation() {
     terminal
         .restore_migration_state(locked_without_completed_text)
         .unwrap();
-    terminal.set_provisional_text_budget(Some(ProvisionalTextBudget::default()));
+    terminal.set_provisional_text_budget(Some(provisional_test_budget()));
     assert!(pane.is_mid_frame());
     assert_text_unavailable(tab.provisional_snapshot(migrated, &mapping, size));
 
@@ -284,8 +283,8 @@ fn native_update_provisional_frame_isolation() {
         .unwrap();
     assert!(pending.waiting_for_client.is_empty());
 
-    // A floating pane covers the measured crop of the unavailable terminal.
-    // The same lock now causes a hard focus failure rather than a typed retry.
+    // Complete occlusion still causes a hard focus failure. Focusing the pane
+    // above it succeeds even though the covered terminal still has no safe text.
     use yinz_types::geometry::{FloatingPaneCoordinates, PercentOrFixed::Fixed};
     let floating = PaneId::Terminal(TerminalId::new(1));
     let pane = screen
@@ -297,14 +296,16 @@ fn native_update_provisional_frame_isolation() {
         .pop()
         .unwrap();
     let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
+    let covered = tab.get_pane_with_id(migrated).unwrap().render_geom();
     tab.add_floating_pane(
         pane,
         floating,
         Some(FloatingPaneCoordinates {
-            x: Some(Fixed(0)),
-            y: Some(Fixed(0)),
-            width: Some(Fixed(20)),
-            height: Some(Fixed(10)),
+            x: Some(Fixed(covered.x)),
+            y: Some(Fixed(covered.y)),
+            width: Some(Fixed(covered.cols.as_usize())),
+            height: Some(Fixed(covered.rows.as_usize())),
+            borderless: Some(true),
             ..Default::default()
         }),
         true,
@@ -312,6 +313,9 @@ fn native_update_provisional_frame_isolation() {
     )
     .unwrap();
     tab.show_floating_panes();
+    tab.get_terminal_mut(floating)
+        .unwrap()
+        .handle_pty_bytes(b"\x1b[?2026l\x1b[2J\x1b[HUPPER".to_vec());
     let mut mapping = mapping;
     mapping.panes.push((floating, floating));
     let error = tab
@@ -321,6 +325,127 @@ fn native_update_provisional_frame_isolation() {
         .downcast_ref::<NativeProjectionRefusalReason>()
         .is_none());
     assert!(error.to_string().contains("mapped focus is occluded"));
+    assert!(tab.get_pane_with_id(migrated).unwrap().is_mid_frame());
+    let snapshot = tab.provisional_snapshot(floating, &mapping, size).unwrap();
+    let frame = decode(&snapshot).unwrap();
+    assert!(frame.geometry().unwrap().panes.last().unwrap().focused());
+    let mut cells = vec![WireCell::BLANK; size.rows * size.cols];
+    frame.apply(&mut cells, size.cols, size.rows);
+    let text: String = cells.iter().map(WireCell::character).collect();
+    assert!(text.contains("UPPER"), "{text:?}");
+}
+
+#[test]
+fn native_update_provisional_frame_crops_to_exposed_focus() {
+    use yinz_types::geometry::{FloatingPaneCoordinates, PercentOrFixed::Fixed};
+
+    let mut screen = create_fixed_size_screen();
+    let tab_id = TabId::new(0);
+    let float_tab = TabId::new(1);
+    let lower = PaneId::Terminal(TerminalId::new(1));
+    let pinned = PaneId::Terminal(TerminalId::new(2));
+    new_tab(&mut screen, 1, tab_id);
+    new_tab(&mut screen, 2, float_tab);
+    let pane = screen
+        .core
+        .tabs
+        .get_mut(&float_tab)
+        .unwrap()
+        .extract_warp_panes(&[pinned])
+        .pop()
+        .unwrap();
+    let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
+    let client = ClientId::new(1);
+    tab.add_floating_pane(
+        pane,
+        pinned,
+        Some(FloatingPaneCoordinates {
+            x: Some(Fixed(0)),
+            y: Some(Fixed(0)),
+            width: Some(Fixed(40)),
+            height: Some(Fixed(12)),
+            borderless: Some(true),
+            pinned: Some(true),
+        }),
+        false,
+        Some(client),
+    )
+    .unwrap();
+    tab.show_floating_panes();
+    tab.hide_floating_panes();
+    let geometry = tab.native_geometry(client);
+    let [lower_rect, pinned_rect] = geometry.panes.as_slice() else {
+        panic!("expected a tile with a visible pinned float: {geometry:?}");
+    };
+    let size = Size { cols: 32, rows: 10 };
+    assert!(pinned_rect.floating());
+    assert!(pinned_rect.contains(size.cols as u16 - 1, size.rows as u16 - 1));
+    let exposed_x = pinned_rect.x + pinned_rect.cols;
+    let y = lower_rect.content_y();
+    assert_eq!(
+        geometry.pane_at(lower_rect.content_x(), y),
+        Some(pinned_rect)
+    );
+    assert_eq!(geometry.pane_at(exposed_x, y), Some(lower_rect));
+    let col = exposed_x - lower_rect.content_x() + 1;
+    tab.get_terminal_mut(lower)
+        .unwrap()
+        .handle_pty_bytes(format!("\x1b[1;{col}HEXPOSED").into_bytes());
+
+    let mapping = SessionMigrationMap {
+        panes: vec![(lower, lower), (pinned, pinned)],
+        tabs: vec![(tab_id, tab_id)],
+    };
+    let snapshot = tab.provisional_snapshot(lower, &mapping, size).unwrap();
+    let frame = decode(&snapshot).unwrap();
+    assert!(frame.geometry().unwrap().pane_at(0, y).unwrap().focused());
+    let mut cells = vec![WireCell::BLANK; size.rows * size.cols];
+    frame.apply(&mut cells, size.cols, size.rows);
+    let start = usize::from(y) * size.cols;
+    let text: String = cells[start..start + 7]
+        .iter()
+        .map(WireCell::character)
+        .collect();
+    assert_eq!(text, "EXPOSED");
+}
+
+#[test]
+fn native_update_provisional_frame_preserves_theme_background() {
+    let mut screen = create_fixed_size_screen();
+    let tab_id = TabId::new(0);
+    let pane = PaneId::Terminal(TerminalId::new(1));
+    new_tab(&mut screen, 1, tab_id);
+    let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
+    let theme = terminal_block(30);
+    let (r, g, b) = theme.background;
+    tab.update_terminal_theme(Some(theme));
+    let terminal = tab.get_terminal_mut(pane).unwrap();
+    terminal.handle_pty_bytes(format!("D\x1b[48;2;{r};{g};{b}mE").into_bytes());
+    terminal.set_provisional_text_budget(Some(provisional_test_budget()));
+
+    let mapping = SessionMigrationMap {
+        panes: vec![(pane, pane)],
+        tabs: vec![(tab_id, tab_id)],
+    };
+    let size = Size { cols: 10, rows: 6 };
+    let assert_backgrounds = |tab: &Tab| {
+        let snapshot = tab.provisional_snapshot(pane, &mapping, size).unwrap();
+        let frame = decode(&snapshot).unwrap();
+        let mut cells = vec![WireCell::BLANK; size.rows * size.cols];
+        frame.apply(&mut cells, size.cols, size.rows);
+        let default = cells.iter().find(|cell| cell.character() == 'D').unwrap();
+        let explicit = cells.iter().find(|cell| cell.character() == 'E').unwrap();
+        assert_eq!(WireColor::unpack(default.bg), WireColor::Rgb(r, g, b));
+        assert_eq!(explicit.bg, default.bg);
+        assert_ne!(default.attrs & ATTR_THEME_BACKGROUND, 0);
+        assert_eq!(explicit.attrs & ATTR_THEME_BACKGROUND, 0);
+    };
+    assert_backgrounds(tab);
+    tab.get_terminal_mut(pane)
+        .unwrap()
+        .handle_pty_bytes(b"\x1b[?2026h\x1b[HUNFINISHED".to_vec());
+    assert!(tab.get_pane_with_id(pane).unwrap().is_mid_frame());
+    assert_backgrounds(tab);
 }
 
 #[test]

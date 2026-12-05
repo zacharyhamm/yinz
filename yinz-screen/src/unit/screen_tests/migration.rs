@@ -1581,15 +1581,7 @@ fn check_mixed_slot_placement(damage: Option<StateDamage>) {
     });
     let fail_replay_save = matches!(damage, Some(StateDamage::ReplaySave));
     if fail_replay_save {
-        use yinz_terminal::panes::grid::ProvisionalTextBudget;
-        #[cfg(feature = "native-update-test-support")]
-        let budget = ProvisionalTextBudget::with_test_sync_output(
-            yinz_test_support::default_timeout(),
-            std::sync::Arc::new(|_, _| {}),
-        );
-        #[cfg(not(feature = "native-update-test-support"))]
-        let budget = ProvisionalTextBudget::default();
-        destination.transfer.native_capture = Some(budget);
+        destination.transfer.native_capture = Some(provisional_test_budget());
     }
     let new_live = TerminalId::new(11);
     let new_held = TerminalId::new(12);

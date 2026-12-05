@@ -2074,6 +2074,34 @@ impl FloatingPanesStack {
         }
     }
 
+    /// Find the first cell in the region left exposed by layers above this depth.
+    pub fn first_uncovered_cell(&self, region: CellRect, depth: usize) -> Option<(usize, usize)> {
+        let higher = self.layers.get(depth..).unwrap_or_default();
+        let right = region.x + region.cols;
+        let bottom = region.y + region.rows;
+        let mut y = region.y;
+        while y < bottom {
+            let mut next_y = bottom;
+            let mut x = region.x;
+            while x < right {
+                let covering = higher.iter().find(|pane| {
+                    pane.x <= x
+                        && x < pane.x + pane.cols.as_usize()
+                        && pane.y <= y
+                        && y < pane.y + pane.rows.as_usize()
+                });
+                let Some(pane) = covering else {
+                    return Some((x, y));
+                };
+                x = pane.x + pane.cols.as_usize();
+                next_y = next_y.min(pane.y + pane.rows.as_usize());
+            }
+            // This span union covers every row until one of its layers ends.
+            y = next_y;
+        }
+        None
+    }
+
     pub fn visible_character_chunks(
         &self,
         character_chunks: Vec<CharacterChunk>,
