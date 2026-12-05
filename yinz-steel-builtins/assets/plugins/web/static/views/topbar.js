@@ -15,7 +15,8 @@ function statusLabel(state, now, stale) {
 
 export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, nextWaiting, start, switchGroup }) {
   const { enabled, busy, support, needsCheck, message, toggle: togglePush } = env.push;
-  const pushDetails = support || message;
+  const pushDetails = support || (message && needsCheck && enabled !== null
+    ? `Push was last confirmed ${enabled ? 'on' : 'off'}. ${message}` : message);
   const { logoutProgress } = env;
   const [disclosure, setDisclosure] = useState(null);
   const open = disclosure?.route === route &&
@@ -93,9 +94,7 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
 
   const session = state?.data?.session;
   const pushLabel = support ? 'Push unavailable' : busy ? 'Push…'
-    : enabled === null ? 'Retry Push' : enabled ? 'Push: On' : 'Push: Off';
-  const pushName = busy ? 'Checking Push…'
-    : needsCheck && enabled !== null ? `${pushLabel}. Retry notification check` : undefined;
+    : needsCheck ? 'Retry Push' : enabled ? 'Push: On' : 'Push: Off';
   const pushFeedback = pushDetails || (busy ? 'Checking notifications…' : '');
   return html`<header id="workbench-bar" class="workbench-bar" aria-label="Yinz commands">
     <h1 class="workbench-title" title=${env.config.title}>${env.config.title}</h1>
@@ -109,11 +108,11 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
       : waiting > 0 ? html`<span class="need-count">${waiting} need you</span>` : null}
     <button type="button" class="button button-primary" id="start-agent" disabled=${!start} aria-label="Start agent"
       aria-haspopup="dialog" onClick=${start}><span class="workbench-full-label">+ Start agent</span><span class="workbench-short-label">+ Start</span></button>
-    ${switchGroup ? html`<button type="button" class="button" id="switch-group" aria-label="Switch group"
+    ${switchGroup ? html`<button type="button" class="button" id="switch-group"
       aria-haspopup="dialog" onClick=${switchGroup}><span class="workbench-full-label">Switch group</span><span class="workbench-short-label">Groups</span></button>` : null}
     <div class="workbench-disclosure">
       <button type="button" class="button" id="workbench-push" ref=${pushButton} disabled=${busy}
-        aria-label=${pushName} aria-expanded=${support ? String(open === 'push') : undefined}
+        aria-label=${busy ? 'Checking Push…' : undefined} aria-expanded=${support ? String(open === 'push') : undefined}
         aria-controls=${support && open === 'push' ? 'workbench-push-details' : undefined}
         aria-describedby="workbench-push-status" title=${pushFeedback}
         onClick=${support ? () => toggle('push') : togglePush}>${support

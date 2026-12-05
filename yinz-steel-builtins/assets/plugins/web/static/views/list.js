@@ -269,6 +269,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const pendingJump = useRef(null);
   const previousPage = useRef(pageKey);
   const handledNavigation = useRef(null);
+  const restoringHistory = historyTop !== undefined && handledNavigation.current !== navigation;
   const previousData = useRef(null);
   // Capture focus before reconciliation, while the old cards and picker links still exist.
   const dataChanged = data && data !== previousData.current;
@@ -323,10 +324,10 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     main.current.focus({ preventScroll: true });
   }, [pageKey, groupKey, navigation, historyTop, hasData]);
 
-  // Direct links can open a card farther down the list. Changing tabs or polling
-  // the same selection leaves the reader's list position alone.
+  // Give a pending scroll restore priority over card reveal in this commit.
+  // Later Agents updates can change the selected card's group at the same URL.
   useLayoutEffect(() => {
-    if (resizeTop !== undefined || historyTop !== undefined) return;
+    if (resizeTop !== undefined || restoringHistory) return;
     const link = detail && main.current.querySelector('.agent-open-area[aria-current="page"]');
     if (link) revealControl(link, header.current);
   }, [detail?.id, detail?.bind, !!currentRow, pageKey]);

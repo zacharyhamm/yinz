@@ -2075,6 +2075,28 @@ async function desktopSplitListPosition(open) {
   await page.goForward();
   await until('Forward restores the explicit detail offset', () => pane.evaluate((el) => Math.abs(el.scrollTop - 1750) <= 1));
   check(hashOf(page) === href, 'Forward lost the explicit detail URL');
+  const entry = await page.evaluate(() => history.state.yinzIndex);
+  const original = fx.rows[8];
+  fx.rows[8] = { ...original, tab_group: { id: 2, name: 'Moved after Forward' } };
+  await domClick(page, '#list-refresh');
+  await textUntil(page, '#agent-group-title', 'Moved after Forward', 'the selected agent moves after a history restore');
+  fx.rows[8] = original;
+  await domClick(page, '#list-refresh');
+  await until('Agents reveals the returning card after Forward', () => pane.evaluate((el) => {
+    const heading = el.querySelector('#agent-group-title').getBoundingClientRect();
+    const card = el.querySelector('.agent-open-area[aria-current="page"]')?.getBoundingClientRect();
+    return JSON.parse(el.dataset.listGroup)[1] === 0 && card && card.top >= heading.bottom - 1
+      && card.bottom <= el.getBoundingClientRect().bottom + 1;
+  }));
+  check(hashOf(page) === href && await page.evaluate(() => history.state.yinzIndex) === entry,
+    'the Agents group updates changed the restored detail entry');
+  const revealedTop = await pane.evaluate((el) => el.scrollTop);
+  await page.goBack();
+  await until('Back still restores the group offset', () => pane.evaluate((el) => Math.abs(el.scrollTop - 800) <= 1));
+  await page.goForward();
+  await until('Forward restores the updated detail offset', () => pane.evaluate((el, top) =>
+    Math.abs(el.scrollTop - top) <= 1, revealedTop));
+  check(hashOf(page) === href, 'the second Forward lost the detail URL');
   await page.goBack();
   // Wider cards on the phone can wrap less text than the narrow desktop list.
   fx.rows = fx.rows.map((agent) => ({
@@ -5518,6 +5540,14 @@ async function workbenchPush(open, enlarged = false) {
     await page.setViewportSize({ width: 1100, height: 720 });
     await page.locator('#workbench-bar').waitFor();
     await workbenchGeometry(page, 1100, true, { waiting: 52, enlarged });
+    const groupLabel = enlarged === 26 ? 'Groups' : 'Switch group';
+    const groupButton = page.getByRole('button', { name: groupLabel, exact: true });
+    check(await groupButton.count() === 1 && await groupButton.innerText() === groupLabel,
+      'the visible group label must identify the command by accessible name');
+    await groupButton.tap();
+    await page.locator('#sheet-groups').waitFor({ state: 'visible' });
+    await page.keyboard.press('Escape');
+    await page.locator('#sheet-groups').waitFor({ state: 'detached' });
     await page.tap('#logout-all');
     await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, enlarged });
     await page.evaluate(() => pushStub.failRegistration());
@@ -5602,22 +5632,34 @@ async function workbenchPush(open, enlarged = false) {
   await push.click();
   await textUntil(page, '#workbench-push', 'Push: On', 'Push mutation retry succeeds');
 
-  async function recoverSubscriptionRead(subscribed) {
+  async function recoverSubscriptionRead(subscribed, { manualRetry = false } = {}) {
     const posts = fx.count('/api/push', 'POST');
     const gestures = await page.evaluate(() => pushStub.gestures.length);
     await setDocumentHidden(page, true);
     await page.evaluate(() => { pushStub.failNextRead = true; });
     await setDocumentHidden(page, false);
     await textUntil(page, '#workbench-push-status', 'Subscription read interrupted.', 'desktop resume read failed');
-    await errorButton.focus();
-    await setDocumentHidden(page, true);
+    if (manualRetry) {
+      check(await push.innerText() === 'Retry Push' &&
+        await page.getByRole('button', { name: 'Retry Push', exact: true }).count() === 1,
+        'a failed subscription check must show the retry action');
+      await textUntil(page, '#workbench-push-status', 'Push was last confirmed on.', 'retry retains the last confirmed state');
+      await errorButton.tap();
+      await textUntil(page, '#workbench-push-details', 'Push was last confirmed on.', 'touch exposes the last confirmed state');
+      await page.keyboard.press('Escape');
+      await errorDetails.waitFor({ state: 'detached' });
+    } else {
+      await errorButton.focus();
+      await setDocumentHidden(page, true);
+    }
     await page.evaluate((subscribed) => {
       if (!subscribed) pushStub.current = null;
       pushStub.holdNextRead = true;
       pushStub.finishRead = null;
     }, subscribed);
-    await setDocumentHidden(page, false);
-    await until('the next desktop resume read is held', () => page.evaluate(() => !!pushStub.finishRead));
+    if (manualRetry) await push.tap();
+    else await setDocumentHidden(page, false);
+    await until('the next desktop subscription read is held', () => page.evaluate(() => !!pushStub.finishRead));
     check(await push.isDisabled() && await errorButton.isVisible(), 'pending recovery lost the Push error or allowed a toggle');
     await page.evaluate(() => pushStub.finishRead());
     const label = subscribed ? 'Push: On' : 'Push: Off';
@@ -5626,10 +5668,11 @@ async function workbenchPush(open, enlarged = false) {
       !(await textOf(page, '#workbench-push-status')), 'successful desktop resume retained the read error or retry action');
     check(await activeId(page) === 'workbench-push', 'recovering from a read error lost keyboard focus');
     check(fx.count('/api/push', 'POST') === posts && await page.evaluate(() => pushStub.gestures.length) === gestures,
-      'passive recovery wrote a subscription or asked for permission');
+      'subscription read recovery wrote a subscription or asked for permission');
   }
 
   await recoverSubscriptionRead(true);
+  await recoverSubscriptionRead(true, { manualRetry: true });
   const beforeDisable = fx.count('/api/push', 'POST');
   await push.click();
   await textUntil(page, '#workbench-push', 'Push: Off', 'first click after read recovery disables Push');

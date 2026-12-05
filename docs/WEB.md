@@ -572,7 +572,9 @@ later is required.
 Sign in, then choose **Push: Off** in the desktop command bar or
 **Menu → Enable notifications** and allow the system permission prompt.
 Choose **Push: On** or **Disable notifications** to turn off delivery for this
-device. Logging out revokes delivery for that sign-in.
+device. If a subscription check fails, **Retry Push** runs the check again.
+The adjacent error button gives the reason and shows the last confirmed state
+when available. Logging out revokes delivery for that sign-in.
 
 Every unsuppressed session notification is sent, including toast-only and desktop
 notifications from detached sessions, across all local sessions using the same

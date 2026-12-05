@@ -38,7 +38,9 @@ export function useNotifications(api, visibility, desktopLayout) {
       setBusy(false);
     }
   }
-  const check = () => run('sync');
+  const checkAction = failure?.action === 'resume' ? 'resume'
+    : enabled === null || failure?.action === 'sync' ? 'sync' : null;
+  const check = () => run(checkAction ?? 'sync');
   useLayoutEffect(() => {
     if (!support) {
       check();
@@ -50,10 +52,9 @@ export function useNotifications(api, visibility, desktopLayout) {
     if (navigator.serviceWorker && window.isSecureContext) client.register().catch(() => {});
     return undefined;
   }, []);
-  const needsCheck = enabled === null || failure?.action === 'sync' || failure?.action === 'resume';
   return {
-    enabled, busy, support, needsCheck, message: failure?.error.message,
-    check, toggle: () => run(needsCheck ? 'sync' : enabled ? 'disable' : 'enable'),
+    enabled, busy, support, needsCheck: checkAction !== null, message: failure?.error.message,
+    check, toggle: () => run(checkAction ?? (enabled ? 'disable' : 'enable')),
   };
 }
 
