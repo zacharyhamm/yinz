@@ -5344,7 +5344,8 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
     const box = bar.getBoundingClientRect();
     const insideRow = (rect) => rect.left >= box.left && rect.right <= box.right &&
       rect.top >= box.top && rect.bottom <= box.bottom;
-    const prompt = bar.querySelector('.workbench-confirm > span');
+    const prompt = bar.querySelector('.workbench-confirm > .workbench-confirm-label');
+    const promptIcon = bar.querySelector('.workbench-confirm > svg')?.getBoundingClientRect();
     const pane = (selector) => {
       const rect = document.querySelector(selector).getBoundingClientRect();
       return { top: rect.top, right: rect.right, bottom: rect.bottom };
@@ -5352,17 +5353,26 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
     return {
       y: box.y, width: box.width, height: box.height,
       documentWidth: document.documentElement.scrollWidth,
-      prompt: prompt && { text: prompt.textContent, fits: insideRow(prompt.getBoundingClientRect()) },
+      prompt: prompt && {
+        name: prompt.parentElement.getAttribute('aria-label'),
+        text: prompt.textContent,
+        icon: promptIcon.width > 0,
+        fits: insideRow(promptIcon.width > 0 ? promptIcon : prompt.getBoundingClientRect()),
+      },
       cancelWidth: bar.querySelector('.workbench-confirm button:last-child')?.getBoundingClientRect().width,
       list: pane('.list-page'), detail: pane('.detail-page'), heightOfWindow: innerHeight,
       fine: matchMedia('(pointer: fine)').matches, coarse: matchMedia('(pointer: coarse)').matches,
       buttons: [...bar.querySelectorAll('button')].map((button) => {
         const r = button.getBoundingClientRect();
         const icon = button.querySelector('svg')?.getBoundingClientRect();
-        const label = button.innerText.trim() || (icon?.width ? button.ariaLabel ?? '' : '');
+        const visibleText = [...button.children]
+          .filter((child) => child instanceof HTMLElement && child.getBoundingClientRect().width > 1)
+          .map((child) => child.innerText.trim()).join(' ');
+        const label = visibleText || (icon?.width && button.ariaLabel) || button.innerText.trim();
         return {
-          id: button.id, label, width: r.width, height: r.height,
+          id: button.id, label, icon: !!icon?.width, width: r.width, height: r.height,
           fits: insideRow(r) &&
+            (!icon?.width || insideRow(icon)) &&
             Math.abs((r.top + r.bottom) / 2 - (box.top + box.bottom) / 2) < 1 && button.scrollWidth <= button.clientWidth,
         };
       }),
@@ -5374,26 +5384,34 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
     geometry.list.bottom === geometry.heightOfWindow && geometry.detail.bottom === geometry.heightOfWindow &&
     Math.abs(geometry.detail.right - width) < 0.1, `workbench row and body geometry at ${width}px: ${JSON.stringify(geometry)}`);
   check(geometry.fine !== coarse && geometry.coarse === coarse, 'Firefox did not emulate the requested pointer type');
-  const startIcon = geometry.buttons.some(({ id, label }) => id === 'start-agent' && label === '+');
+  const iconFor = (id) => geometry.buttons.some((button) => button.id === id && button.icon);
   const expected = enlarged >= 26
-    ? ['↻', `${waiting} →`, startIcon ? '+' : 'Start', 'Groups', 'Siri', 'Log out']
-    : [enlarged ? '↻' : 'Refresh', `${waiting} need you · Next`, '+ Start agent', 'Switch group', enlarged ? 'Siri' : 'Siri ▾', 'Log out'];
+    ? [iconFor('list-refresh') ? 'Refresh' : '↻', iconFor('start-agent') ? 'Start agent' : 'Start',
+      'Groups', 'Siri', 'Log out']
+    : [enlarged ? '↻' : 'Refresh', '+ Start agent', 'Switch group', enlarged ? 'Siri' : 'Siri ▾', 'Log out'];
   expected.push(...(confirm ? ['Yes', 'Cancel'] : ['Log out all']));
-  if (pushError) expected.push('!');
+  if (pushError) expected.push(iconFor('list-refresh') ? 'Push error details' : '!');
   const labels = geometry.buttons.map((item) => item.label);
+  const next = geometry.buttons.find(({ id }) => id === 'list-next-waiting');
+  const nextName = `${waiting} need you. Next waiting agent`;
+  const nextLabel = enlarged >= 26 ? `${waiting} →` : `${waiting} need you · Next`;
+  const nextMatches = next?.icon ? [String(waiting), nextName].includes(next.label) : next?.label === nextLabel;
   check(expected.every((label) => labels.includes(label)) &&
-    geometry.buttons.length === expected.length + 2 && labels.some((label) => label.includes('Push')) &&
-    geometry.buttons.some((button) => button.id === 'workbench-connection'),
+    geometry.buttons.length === expected.length + 3 && nextMatches &&
+    geometry.buttons.some(({ id, label }) => id === 'workbench-push' && label.includes('Push')) &&
+    geometry.buttons.some(({ id }) => id === 'workbench-connection'),
   `workbench buttons differ from expected: ${labels.join(', ')}`);
   if (enlarged) check(await page.getByRole('button', { name: 'Start agent', exact: true }).isVisible() &&
-    await page.getByRole('button', { name: 'Log out', exact: true }).isVisible(),
-  'the Start or Log out command lost its accessible name');
+    await page.getByRole('button', { name: 'Log out', exact: true }).isVisible() &&
+    await page.getByRole('button', { name: nextName, exact: true }).isVisible(),
+  'the Start, Log out or Next command lost its accessible name');
   check(geometry.buttons.every((button) => button.fits && button.width >= target && button.height === target),
     `a command clipped, wrapped or missed its target size: ${JSON.stringify(geometry.buttons)}`);
   if (confirm) {
-    check(geometry.prompt?.text === 'Revoke all?' && geometry.prompt.fits,
+    check(geometry.prompt?.name === 'Revoke all?' && geometry.prompt.text === 'Revoke all?' && geometry.prompt.fits,
       `the revocation prompt is missing or clipped: ${JSON.stringify(geometry.prompt)}`);
-    if (enlarged) check(geometry.cancelWidth >= enlarged * 3,
+    check(geometry.prompt.icon === (enlarged === 72), 'confirmation labels switched at an unexpected text size');
+    if (enlarged && !geometry.prompt.icon) check(geometry.cancelWidth >= enlarged * 3,
       `Firefox did not render the enlarged command text (Cancel: ${geometry.cancelWidth}px)`);
   }
 }
@@ -5541,7 +5559,8 @@ async function workbenchCommands(open, coarse) {
   await textUntil(page, '#workbench-connection', 'updated', 'manual refresh with cached data completes');
   fx.rows = filler;
   await refreshFixture(page, fx, '/api/agents');
-  check(!await next.count() && await textOf(page, '#workbench-bar .need-count') === '5 need you', 'unopenable waiting agents lost their passive count');
+  check(!await next.count() && await page.locator('#workbench-bar .need-count').innerText() === '5 need you',
+    'unopenable waiting agents lost their passive count');
   fx.counts = { waiting: 0 };
   await refreshFixture(page, fx, '/api/agents');
   await until('no count for empty attention', async () => !await exists(page, '#workbench-bar .need-count'));
@@ -5657,7 +5676,7 @@ async function workbenchPush(open, enlarged = false) {
     const groupLabel = enlarged >= 26 ? 'Groups' : 'Switch group';
     const groupButton = page.getByRole('button', { name: groupLabel, exact: true });
     check(await groupButton.count() === 1 && await groupButton.innerText() === groupLabel,
-      'the visible group label must identify the command by accessible name');
+      'the group label must identify the command by accessible name');
     await groupButton.tap();
     await page.locator('#sheet-groups').waitFor({ state: 'visible' });
     await page.keyboard.press('Escape');
@@ -5680,6 +5699,13 @@ async function workbenchPush(open, enlarged = false) {
       await status.waitFor({ state: 'visible' });
       await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, pushError: true, enlarged });
       check(await cancelFocused(), 'Agents retry moved focus away from Cancel');
+      if (enlarged === 48) {
+        await page.setViewportSize({ width: 1340, height: 720 });
+        await workbenchGeometry(page, 1340, true, { confirm: true, waiting: 52, pushError: true, enlarged });
+        await page.setViewportSize({ width: 1100, height: 720 });
+        await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, pushError: true, enlarged });
+        check(await cancelFocused(), 'resizing the enlarged command row moved focus away from Cancel');
+      }
       await status.tap();
       const metadata = page.locator('#workbench-metadata');
       await metadata.waitFor({ state: 'visible' });
@@ -6362,7 +6388,7 @@ async function main() {
   await scenario('workbench launch after destination group closes', (open) => manageClosedLaunchGroup(open, false, 1100));
   await scenario('workbench Push shares state and recovers from errors', workbenchPush);
   await scenario('workbench Push resume preserves endpoint ownership across sign-ins', workbenchPushOwnership);
-  for (const minimum of [20, 26, 27, 28, 30, 32, 33, 35]) {
+  for (const minimum of [20, 26, 27, 28, 30, 32, 33, 35, 37, 39, 48, 72]) {
     await scenario(`workbench command row and Push with enlarged text (${minimum}px)`, (open) => workbenchPush(open, minimum), {
       firefoxUserPrefs: { 'font.minimum-size.x-western': minimum },
     });

@@ -16,6 +16,17 @@ function statusLabels(state, now) {
   return [freshnessText(state, now), 'OK'];
 }
 
+function CommandIcon({ path, className = 'workbench-tight-icon' }) {
+  return html`<svg class=${className} aria-hidden="true" width="20" height="20" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d=${path} />
+  </svg>`;
+}
+
+const refreshIcon = 'M20 4v6h-6M20 10a8 8 0 1 0 0 5';
+const checkIcon = 'm5 12 4 4L19 6';
+const alertIcon = 'M12 3 2 21h20L12 3Zm0 6v5m0 3v.1';
+
 export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, nextWaiting, start, switchGroup }) {
   const { enabled, busy, support, needsCheck, message, toggle: togglePush } = env.push;
   const pushDetails = support || (message && needsCheck && enabled !== null
@@ -131,23 +142,31 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
   const pushLabel = support ? 'Push unavailable' : busy ? 'Push…'
     : needsCheck ? 'Retry Push' : enabled ? 'Push: On' : 'Push: Off';
   const pushFeedback = pushDetails || (busy ? 'Checking notifications…' : '');
+  const statusIcon = !state || state.loading || state.status === 'retrying' ? refreshIcon
+    : stale ? alertIcon : state?.paused ? 'M9 5v14m6-14v14' : checkIcon;
+  const bell = 'M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4';
+  const pushIcon = busy || (!support && needsCheck) ? refreshIcon
+    : support ? alertIcon : enabled ? bell : `${bell}M3 3l18 18`;
   return html`<header id="workbench-bar" class="workbench-bar" aria-label="Yinz commands">
     <h1 class="workbench-title" title=${env.config.title}>${env.config.title}</h1>
     ${session ? html`<span class="badge workbench-session" title=${session} aria-label=${`Serving session: ${session}`}>${session}</span>` : null}
     <button type="button" class=${cx('button workbench-status', stale && 'freshness-stale')} id="workbench-connection" ref=${metadataButton}
-      aria-expanded=${String(open === 'metadata')}
+      aria-expanded=${String(open === 'metadata')} title=${status}
       aria-controls=${open === 'metadata' ? 'workbench-metadata' : undefined} onClick=${() => toggle('metadata')}>
-      <span class="workbench-full-label">${status}</span><span class="workbench-short-label">${shortStatus}</span><span class="visually-hidden"> · Agents status details</span>
+      <span class="workbench-full-label workbench-tight-label">${status}</span><span class="workbench-short-label workbench-tight-label">${shortStatus}</span><span class="visually-hidden"> · Agents status details</span>
+      <${CommandIcon} path=${statusIcon} />
     </button>
     ${open === 'metadata' ? html`<section id="workbench-metadata" class="workbench-popover workbench-metadata"
       aria-label="Agents status details" tabindex="0" ref=${metadata}>
       <p><strong>${env.config.title}</strong></p>
       ${session ? html`<p>Serving session: ${session}</p>` : null}
       <p>${status} · ${age}</p>
+      ${waiting > 0 ? html`<p>${waiting} need you</p>` : null}
       ${reason ? html`<p>${reason}</p>` : null}
     </section>` : null}
     <button type="button" class="button workbench-refresh" id="list-refresh" ref=${refreshButton} aria-label="Refresh" title="Refresh" onClick=${() => refresh()}>
-      <span class="workbench-full-label">Refresh</span><span class="workbench-short-label" aria-hidden="true">↻</span>
+      <span class="workbench-full-label">Refresh</span><span class="workbench-short-label workbench-tight-label" aria-hidden="true">↻</span>
+      <${CommandIcon} path=${refreshIcon} />
     </button>
     ${nextWaiting ? html`<button type="button" class="button need-count" id="list-next-waiting"
       aria-label=${`${waiting} need you. Next waiting agent`} title="Next waiting agent" onClick=${() => {
@@ -155,52 +174,70 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
         nextWaiting();
       }}>
       <span class="workbench-full-label">${waiting} need you · Next</span><span class="workbench-short-label">${waiting} · Next</span>
-      <span class="workbench-compact-label">${waiting} →</span></button>`
-      : waiting > 0 ? html`<span class="need-count">${waiting} need you</span>` : null}
+      <span class="workbench-compact-label workbench-tight-label">${waiting} →</span>
+      <${CommandIcon} path="M4 12h15m-6-6 6 6-6 6" /><span class="workbench-tight-count" aria-hidden="true">${waiting}</span></button>`
+      : waiting > 0 ? html`<span class="need-count workbench-passive-count">
+        <span class="workbench-tight-label">${waiting} need you</span>
+        <${CommandIcon} path=${alertIcon} /><span class="workbench-tight-count" aria-hidden="true">${waiting}</span>
+      </span>` : null}
     <button type="button" class="button button-primary" id="start-agent" disabled=${!start} aria-label="Start agent" title="Start agent"
       aria-haspopup="dialog" onClick=${start}><span class="workbench-full-label">+ Start agent</span><span class="workbench-short-label">+ Start</span>
-      <span class="workbench-compact-label">Start</span><span class="workbench-icon-label" aria-hidden="true">+</span></button>
+      <span class="workbench-compact-label">Start</span>
+      <${CommandIcon} className="workbench-icon-label" path="M12 5v14M5 12h14" /></button>
     ${switchGroup ? html`<button type="button" class="button" id="switch-group"
-      aria-haspopup="dialog" onClick=${switchGroup}><span class="workbench-full-label">Switch group</span><span class="workbench-short-label">Groups</span></button>` : null}
+      title="Switch group" aria-haspopup="dialog" onClick=${switchGroup}>
+      <span class="workbench-full-label">Switch group</span><span class="workbench-short-label workbench-tight-label">Groups</span>
+      <${CommandIcon} path="M5 8h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Zm2-4h12a2 2 0 0 1 2 2v10" />
+    </button>` : null}
     <div class="workbench-disclosure">
       <button type="button" class="button" id="workbench-push" ref=${pushButton} aria-disabled=${busy ? 'true' : undefined}
         aria-label=${busy ? 'Checking Push…' : !support && needsCheck ? pushLabel : undefined} aria-expanded=${support ? String(open === 'push') : undefined}
         aria-controls=${support && open === 'push' ? 'workbench-push-details' : undefined}
-        aria-describedby="workbench-push-status" title=${pushFeedback}
+        aria-describedby="workbench-push-status" title=${pushFeedback || pushLabel}
         onClick=${support ? () => toggle('push') : togglePush}>${support
-          ? html`<span class="workbench-full-label">${pushLabel}</span><span class="workbench-short-label">Push help</span>`
+          ? html`<span class="workbench-full-label">${pushLabel}</span><span class="workbench-short-label workbench-tight-label">Push help</span>`
           : needsCheck && !busy ? html`<span class="workbench-full-label">${pushLabel}</span><span class="workbench-short-label">${pushLabel}</span>
-            <span class="workbench-compact-label">Push ↻</span>` : pushLabel}</button>
+            <span class="workbench-compact-label workbench-tight-label">Push ↻</span>` : html`<span class="workbench-tight-label">${pushLabel}</span>`}
+        <${CommandIcon} path=${pushIcon} /></button>
       ${message ? html`<button type="button" class="button workbench-push-error" ref=${pushErrorButton}
         aria-label="Push error details" aria-expanded=${String(open === 'push')} aria-controls="workbench-push-details"
-        title="Push error details" onClick=${() => toggle('push')}>!</button>` : null}
+        title="Push error details" onClick=${() => toggle('push')}><span class="workbench-tight-label">!</span>
+        <${CommandIcon} path=${alertIcon} /></button>` : null}
       ${open === 'push' ? html`<p id="workbench-push-details" class="workbench-popover" ref=${pushPanel}>${pushDetails}</p>` : null}
     </div>
     <span id="workbench-push-status" role="status" class="visually-hidden">${pushFeedback}</span>
     <div class="workbench-disclosure">
-      <button type="button" class="button" id="workbench-siri" ref=${siriButton} aria-expanded=${String(open === 'siri')}
+      <button type="button" class="button" id="workbench-siri" ref=${siriButton} title="Siri" aria-expanded=${String(open === 'siri')}
         aria-controls="workbench-siri-panel" onClick=${() => toggle('siri')}>
-        <span class="workbench-full-label">Siri ▾</span><span class="workbench-short-label">Siri</span>
+        <span class="workbench-full-label">Siri ▾</span><span class="workbench-short-label workbench-tight-label">Siri</span>
+        <${CommandIcon} path="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm-7 9a7 7 0 0 0 14 0m-7 7v3m-3 0h6" />
       </button>
       ${open === 'siri' ? html`<section id="workbench-siri-panel" class="workbench-popover" aria-label="Add to Siri" ref=${siri}>
         <${SiriContent} operation=${env.siri} keepFocus=${true} />
       </section>` : null}
     </div>
     ${logoutProgress
-      ? html`<span id="workbench-logout-progress" ref=${progress} tabindex="-1">${logoutProgress}</span>`
+      ? html`<span id="workbench-logout-progress" ref=${progress} tabindex="-1" title=${logoutProgress}>
+          <span class="workbench-tight-label">${logoutProgress}</span><${CommandIcon} path=${refreshIcon} />
+        </span>`
       : html`<button type="button" class="button" id="logout" ref=${logoutButton} aria-label="Log out" title="Log out"
           onClick=${() => env.logout(false)}>
           <span class="workbench-logout-label">Log out</span>
-          <svg class="workbench-icon-label" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24"
-            fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M10 4H4v16h6 M9 12h11 m-4-4 4 4-4 4" />
-          </svg>
+          <${CommandIcon} className="workbench-icon-label" path="M10 4H4v16h6M9 12h11m-4-4 4 4-4 4" />
         </button>
         ${confirm ? html`<div class="workbench-confirm" role="group" aria-label="Revoke all?" ref=${confirmBox}>
-          <span>Revoke all?</span>
-          <button type="button" class="button button-danger" id="logout-all-confirm" onClick=${() => env.logout(true)}>Yes</button>
-          <button type="button" class="button" ref=${cancel} onClick=${() => cancelConfirm(true)}>Cancel</button>
-        </div>` : html`<button type="button" class="button" id="logout-all" ref=${logoutAll}
-          onClick=${() => { dismiss(false); setConfirmRoute(route); }}>Log out all</button>`}`}
+          <span class="workbench-confirm-label">Revoke all?</span>
+          <${CommandIcon} className="workbench-confirm-icon" path=${alertIcon} />
+          <button type="button" class="button button-danger" id="logout-all-confirm" title="Yes"
+            onClick=${() => env.logout(true)}><span class="workbench-confirm-label">Yes</span>
+            <${CommandIcon} className="workbench-confirm-icon" path=${checkIcon} /></button>
+          <button type="button" class="button" ref=${cancel} title="Cancel" onClick=${() => cancelConfirm(true)}>
+            <span class="workbench-confirm-label">Cancel</span><${CommandIcon} className="workbench-confirm-icon" path="m6 6 12 12M18 6 6 18" />
+          </button>
+        </div>` : html`<button type="button" class="button" id="logout-all" ref=${logoutAll} title="Log out all"
+          onClick=${() => { dismiss(false); setConfirmRoute(route); }}>
+          <span class="workbench-confirm-label">Log out all</span>
+          <${CommandIcon} className="workbench-confirm-icon" path="M7 3H3v14h4m6-12H9v16h4m2-8h7m-3-3 3 3-3 3" />
+        </button>`}`}
   </header>`;
 }
