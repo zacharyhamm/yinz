@@ -127,8 +127,11 @@ fn graphical_cli(
 pub const CLIPBOARD_READER_ARG: &str = input::clipboard_helper::ARG;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn clipboard_reader_main(mode: &str) -> anyhow::Result<()> {
-    input::clipboard_helper::run(mode)
+pub use input::clipboard_helper::{parse_reader_args, ReaderArgs};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn clipboard_reader_main(args: ReaderArgs) -> anyhow::Result<()> {
+    input::clipboard_helper::run(args)
 }
 
 /// Validate the recognized native record before reporting the unavailable reopen operation.

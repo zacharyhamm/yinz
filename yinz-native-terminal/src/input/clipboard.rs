@@ -7,6 +7,10 @@ use yinz_types::input::actions::Action;
 
 pub type ClipboardHandle = Arc<Mutex<Clipboard>>;
 
+/// How long a capture waits to reap a killed reader. A capture worker is wedged
+/// only if it outlives its deadline by more than this.
+pub(crate) const REAP_MARGIN: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub struct Clipboard {
     backend: Backend,
     #[cfg(target_os = "linux")]
@@ -22,13 +26,24 @@ pub(crate) enum ClipboardRead {
 }
 
 impl ClipboardRead {
+    /// Records cannot hold an oversized marker, so an oversized selection is recorded
+    /// as indeterminate and the other selection is kept.
     pub(crate) fn apply(self, state: &mut crate::resume::ClipboardState) {
+        use crate::resume::ClipboardText;
+        let recordable = |text| match text {
+            ClipboardText::TooLarge => ClipboardText::Indeterminate,
+            text => text,
+        };
         match self {
-            Self::Complete(value) => *state = value,
+            Self::Complete(value) => {
+                state.memory = value.memory;
+                state.regular = recordable(value.regular);
+                state.primary = recordable(value.primary);
+            },
             #[cfg(target_os = "linux")]
-            Self::Regular(text) => state.regular = text,
+            Self::Regular(text) => state.regular = recordable(text),
             #[cfg(target_os = "linux")]
-            Self::Primary(text) => state.primary = text,
+            Self::Primary(text) => state.primary = recordable(text),
         }
     }
 }
@@ -74,19 +89,21 @@ impl Clipboard {
     ) -> anyhow::Result<impl FnOnce(std::time::Instant, &mut dyn FnMut(ClipboardRead)) + Send + use<>>
     {
         use crate::resume::{ClipboardState, ClipboardText};
+        // Each selection is bounded on its own, without cloning an oversized value.
+        // The record writer enforces the combined limit for every backend.
+        let bounded = |text: &String| {
+            if text.len() > yinz_client::update::resume::MAX_RESUME_BYTES {
+                ClipboardText::Indeterminate
+            } else {
+                ClipboardText::Text(text.clone())
+            }
+        };
         let memory = match &self.backend {
-            Backend::Memory { clipboard, primary } => {
-                anyhow::ensure!(
-                    clipboard.len().saturating_add(primary.len())
-                        <= yinz_client::update::resume::MAX_RESUME_BYTES,
-                    "clipboard text exceeds the native record limit"
-                );
-                Some(ClipboardState {
-                    memory: true,
-                    regular: ClipboardText::Text(clipboard.clone()),
-                    primary: ClipboardText::Text(primary.clone()),
-                })
-            },
+            Backend::Memory { clipboard, primary } => Some(ClipboardState {
+                memory: true,
+                regular: bounded(clipboard),
+                primary: bounded(primary),
+            }),
             Backend::System(_) => None,
         };
         #[cfg(target_os = "linux")]

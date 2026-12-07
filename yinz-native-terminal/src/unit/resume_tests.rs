@@ -155,3 +155,86 @@ fn native_capture_optional_selection_retries_only_for_serialized_size() {
         Ok(0)
     }).unwrap();
 }
+
+fn decoded_after_write(state: NativeResume) -> serde_json::Value {
+    use yinz_runtime::{paths::PathInputs, RuntimePaths};
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        std::sync::Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
+    let record = state.write(&paths).unwrap();
+    let mut decoded = None;
+    yinz_client::update::resume::dispatch_resume(paths, &record.path(), |_, claim| {
+        decoded = Some(serde_json::to_value(NativeResume::decode(&claim)?).unwrap());
+        Ok(0)
+    })
+    .unwrap();
+    decoded.unwrap()
+}
+
+#[test]
+fn native_resume_degrades_primary_then_regular_to_fit_the_record() {
+    let mega = 1 << 20;
+    // Each selection fits on its own; together they exceed the record.
+    let mut state = fixture();
+    state.clipboard.regular = ClipboardText::Text("r".repeat(3 * mega));
+    state.clipboard.primary = ClipboardText::Text("p".repeat(3 * mega));
+    let decoded = decoded_after_write(state);
+    assert_eq!(
+        decoded["clipboard"]["regular"]["text"]
+            .as_str()
+            .unwrap()
+            .len(),
+        3 * mega
+    );
+    assert_eq!(decoded["clipboard"]["primary"], "indeterminate");
+
+    // Escaping doubles a newline, so this regular text alone exceeds the record.
+    let mut state = fixture();
+    state.clipboard.regular = ClipboardText::Text("\n".repeat(3 * mega));
+    state.clipboard.primary = ClipboardText::Unsupported;
+    let decoded = decoded_after_write(state);
+    assert_eq!(decoded["clipboard"]["regular"], "indeterminate");
+    assert_eq!(decoded["clipboard"]["primary"], "unsupported");
+}
+
+#[test]
+fn native_resume_records_an_oversized_reader_marker_as_indeterminate() {
+    use crate::input::clipboard::ClipboardRead;
+    let mut state = fixture();
+    ClipboardRead::Complete(ClipboardState {
+        memory: false,
+        regular: ClipboardText::TooLarge,
+        primary: ClipboardText::Text("kept".into()),
+    })
+    .apply(&mut state.clipboard);
+    let decoded = decoded_after_write(state);
+    assert_eq!(decoded["clipboard"]["regular"], "indeterminate");
+    assert_eq!(decoded["clipboard"]["primary"]["text"], "kept");
+}
+
+#[test]
+fn native_resume_memory_clipboard_beyond_the_limit_still_records() {
+    use crate::input::clipboard::{Clipboard, ClipboardRead};
+    use yinz_client::update::resume::MAX_RESUME_BYTES;
+    let mut clipboard = Clipboard::in_memory();
+    clipboard.set(&"x".repeat(MAX_RESUME_BYTES + 1));
+    clipboard.set_primary(&"y".repeat(MAX_RESUME_BYTES));
+    let read = clipboard.snapshot().unwrap();
+    let mut state = fixture();
+    read(std::time::Instant::now(), &mut |value: ClipboardRead| {
+        value.apply(&mut state.clipboard)
+    });
+    assert!(state.clipboard.memory);
+    assert!(matches!(
+        state.clipboard.regular,
+        ClipboardText::Indeterminate
+    ));
+    assert!(
+        matches!(&state.clipboard.primary, ClipboardText::Text(text) if text.len() == MAX_RESUME_BYTES)
+    );
+    // The primary text fits alone but not with the rest of the record.
+    let decoded = decoded_after_write(state);
+    assert_eq!(decoded["clipboard"]["memory"], true);
+    assert_eq!(decoded["clipboard"]["regular"], "indeterminate");
+    assert_eq!(decoded["clipboard"]["primary"], "indeterminate");
+}

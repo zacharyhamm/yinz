@@ -185,3 +185,65 @@ fn native_capture_wayland_reads_text_after_offer_replacement() {
     assert_eq!(requests, ["UTF8_STRING", "text/plain"]);
     assert!(matches!(text, ClipboardText::Text(value) if value == "café"));
 }
+
+#[test]
+fn native_capture_x11_falls_back_only_after_a_complete_unsupported_conversion() {
+    let incr = 90;
+    let utf8 = [88];
+    let start = |reply| PropertyText::default().start(reply, incr, &utf8);
+    // A complete, deleted, non-INCR property of the wrong type or encoding.
+    for (type_, format, data) in [
+        (99, 8, &b"x"[..]),
+        (88, 16, &b"xx"[..]),
+        (88, 8, &[0xff][..]),
+    ] {
+        assert!(matches!(
+            start(property_reply(type_, format, data)),
+            Some(Conversion::Unsupported)
+        ));
+    }
+    // More bytes remain, so the owner has not finished with the property.
+    let mut partial = property_reply(99, 8, b"x");
+    partial.bytes_after = 4;
+    assert!(matches!(
+        start(partial),
+        Some(Conversion::Done(ClipboardText::Indeterminate))
+    ));
+    assert!(matches!(
+        start(property_reply(88, 8, b"ok")),
+        Some(Conversion::Done(ClipboardText::Text(text))) if text == "ok"
+    ));
+    // After INCR began, a type change ends the conversion instead of falling back.
+    let mut transfer = PropertyText::default();
+    assert!(transfer
+        .start(property_reply(incr, 32, &4_u32.to_ne_bytes()), incr, &utf8)
+        .is_none());
+    assert!(transfer
+        .accept(property_reply(88, 8, b"ab"), &utf8, false)
+        .is_none());
+    assert!(matches!(
+        transfer.accept(property_reply(99, 8, b"cd"), &utf8, false),
+        Some(ClipboardText::Indeterminate)
+    ));
+
+    let outcomes = |list: Vec<Conversion>| {
+        let mut list = list.into_iter();
+        let mut tried = Vec::new();
+        let text = read_targets(1..=6, |target| {
+            tried.push(target);
+            Ok(list.next().expect("unexpected target request"))
+        })
+        .unwrap();
+        (text, tried)
+    };
+    let (text, tried) = outcomes(vec![
+        Conversion::Refused,
+        Conversion::Unsupported,
+        Conversion::Done(ClipboardText::Text("third".into())),
+    ]);
+    assert!(matches!(text, ClipboardText::Text(text) if text == "third"));
+    assert_eq!(tried, [1, 2, 3]);
+    let (text, tried) = outcomes(vec![Conversion::Done(ClipboardText::Indeterminate)]);
+    assert!(matches!(text, ClipboardText::Indeterminate));
+    assert_eq!(tried, [1]);
+}

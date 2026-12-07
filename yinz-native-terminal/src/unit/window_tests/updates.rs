@@ -1731,7 +1731,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         connection: app.connection_id,
     };
     until("retired clipboard reader released", || {
-        app.capture_worker.upgrade().is_none().then_some(())
+        (app.capture_workers.alive() == 0).then_some(())
     });
     let saved = capture_private(&mut app, promoted, &current, false, true);
     assert_eq!(saved["window"]["maximized"], false);
@@ -1753,17 +1753,23 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
 
 #[test]
 fn native_capture_stalled_reader_setup_has_bounded_handback() {
-    use crate::resume::NativeResume;
+    use crate::input::clipboard::{ClipboardRead, REAP_MARGIN};
+    use crate::resume::{ClipboardState, ClipboardText, NativeResume};
     let (mut app, _peer) = open_local(Default::default(), cli_window);
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../src/unit/fixtures/client-resume-native-v2.json"
     ))
     .unwrap();
-    let mut state: NativeResume = serde_json::from_value(fixture["state"].clone()).unwrap();
-    state.target = SessionConnection {
-        name: Some("local".into()),
-        ..Default::default()
+    let state_for = |target: &str, operation: uuid::Uuid| {
+        let mut state: NativeResume = serde_json::from_value(fixture["state"].clone()).unwrap();
+        state.target = SessionConnection {
+            name: Some(target.into()),
+            ..Default::default()
+        };
+        state.operation = operation;
+        state
     };
+    let state = state_for("local", uuid::Uuid::new_v4());
     let id = capture::CaptureIdentity {
         operation: state.operation,
         original: state.source_client,
@@ -1774,7 +1780,7 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
     let (started, observe) = std::sync::mpsc::channel();
     app.start_clipboard_capture(id.connection, state, move |deadline, _publish| {
         started.send(deadline).unwrap();
-        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        wait.recv_timeout(Duration::from_secs(60)).unwrap();
     })
     .unwrap();
     let deadline = observe.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -1786,7 +1792,6 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
         .begin_capture_observed(id, current.clone(), false, false)
         .is_err());
     let record = app.poll_capture(deadline).unwrap().unwrap();
-    let old_worker = app.capture_worker.clone();
     let mut destination = stage(&mut app);
     destination.promote(&mut app);
     let next = capture::CaptureIdentity {
@@ -1794,33 +1799,90 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
         original: yinz_types::data::ClientId::new(19),
         connection: app.connection_id,
     };
+    // The stalled worker is still within its deadline, so this capture is handed back
+    // at once with unavailable offers and no second reader.
+    assert!(Instant::now() < deadline);
     app.begin_capture_observed(next, current.clone(), false, false)
         .unwrap();
     let subsequent = app.poll_capture(Instant::now()).unwrap().unwrap();
-    assert!(old_worker.ptr_eq(&app.capture_worker));
-    assert!(old_worker.upgrade().is_some());
-    release.send(()).unwrap();
-    until("reader setup released", || {
-        app.capture_worker.upgrade().is_none().then_some(())
+    assert_eq!(app.capture_workers.alive(), 1);
+
+    // Past its deadline and reap margin, the stalled worker is wedged. A later capture
+    // starts its own reader and records what that reader publishes.
+    until("stalled worker wedged", || {
+        (Instant::now() > deadline + REAP_MARGIN).then_some(())
     });
-    for (record, identity, target) in [(record, id, "local"), (subsequent, next, "peer")] {
+    let later = state_for("peer", uuid::Uuid::new_v4());
+    let later_id = later.operation;
+    let (release_later, wait_later) = std::sync::mpsc::channel();
+    let (published, observe_later) = std::sync::mpsc::channel();
+    app.start_clipboard_capture(app.connection_id, later, move |deadline, publish| {
+        publish(ClipboardRead::Complete(ClipboardState {
+            memory: true,
+            regular: ClipboardText::Text("later regular".into()),
+            primary: ClipboardText::Text("later primary".into()),
+        }));
+        published.send(deadline).unwrap();
+        wait_later.recv_timeout(Duration::from_secs(60)).unwrap();
+    })
+    .unwrap();
+    let later_deadline = observe_later.recv_timeout(Duration::from_secs(10)).unwrap();
+    let later_record = app.poll_capture(later_deadline).unwrap().unwrap();
+    assert_eq!(app.capture_workers.alive(), 2);
+
+    // Two wedged workers fill the cap. The next capture is handed back unavailable.
+    until("second worker wedged", || {
+        (Instant::now() > later_deadline + REAP_MARGIN).then_some(())
+    });
+    let capped = state_for("peer", uuid::Uuid::new_v4());
+    let capped_id = capped.operation;
+    let (ran, never) = std::sync::mpsc::channel();
+    app.start_clipboard_capture(app.connection_id, capped, move |_, _| {
+        ran.send(()).unwrap();
+    })
+    .unwrap();
+    let capped_record = app
+        .poll_capture(Instant::now() + Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert!(never.try_recv().is_err(), "capped capture started a reader");
+    assert_eq!(app.capture_workers.alive(), 2);
+
+    release.send(()).unwrap();
+    release_later.send(()).unwrap();
+    until("reader setup released", || {
+        (app.capture_workers.alive() == 0).then_some(())
+    });
+    for (record, operation, target, regular) in [
+        (record, id.operation, "local", None),
+        (subsequent, next.operation, "peer", None),
+        (later_record, later_id, "peer", Some("later regular")),
+        (capped_record, capped_id, "peer", None),
+    ] {
         yinz_client::update::resume::dispatch_resume(
             app.paths.clone(),
             &record.path(),
             |_, claim| {
                 let value = serde_json::to_value(NativeResume::decode(&claim)?).unwrap();
-                assert_eq!(value["operation"], identity.operation.to_string());
-                assert_eq!(value["source_client"], identity.original.get());
+                assert_eq!(value["operation"], operation.to_string());
                 assert_eq!(value["target"]["name"], target);
-                assert_eq!(value["clipboard"]["regular"], "indeterminate");
-                assert_eq!(
-                    value["clipboard"]["primary"],
-                    if cfg!(target_os = "linux") {
-                        "indeterminate"
-                    } else {
-                        "unsupported"
-                    }
-                );
+                match regular {
+                    Some(text) => {
+                        assert_eq!(value["clipboard"]["regular"]["text"], text);
+                        assert_eq!(value["clipboard"]["primary"]["text"], "later primary");
+                    },
+                    None => {
+                        assert_eq!(value["clipboard"]["regular"], "indeterminate");
+                        assert_eq!(
+                            value["clipboard"]["primary"],
+                            if cfg!(target_os = "linux") {
+                                "indeterminate"
+                            } else {
+                                "unsupported"
+                            }
+                        );
+                    },
+                }
                 Ok(0)
             },
         )

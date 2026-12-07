@@ -23,3 +23,32 @@ fn native_resume_capture_macos_bounds_utf8_without_truncating_text() {
         ));
     });
 }
+
+#[test]
+fn native_capture_macos_reads_an_isolated_pasteboard() {
+    use objc2_app_kit::NSPasteboardTypePNG;
+    autoreleasepool(|_| {
+        let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+        pasteboard.clearContents();
+        assert!(matches!(read_text(&pasteboard), ClipboardText::Absent));
+        let write = |text: &str, pasteboard_type| {
+            pasteboard.clearContents();
+            assert!(pasteboard.setString_forType(&NSString::from_str(text), pasteboard_type));
+        };
+        // SAFETY: AppKit provides these constant pasteboard types for the lifetime of the process.
+        let (string, png) = unsafe { (NSPasteboardTypeString, NSPasteboardTypePNG) };
+        write("pasteboard é", string);
+        assert!(
+            matches!(read_text(&pasteboard), ClipboardText::Text(text) if text == "pasteboard é")
+        );
+        write("", string);
+        assert!(matches!(read_text(&pasteboard), ClipboardText::Text(text) if text.is_empty()));
+        write("not text", png);
+        assert!(matches!(
+            read_text(&pasteboard),
+            ClipboardText::Indeterminate
+        ));
+        write(&"x".repeat(MAX_RESUME_BYTES + 1), string);
+        assert!(matches!(read_text(&pasteboard), ClipboardText::TooLarge));
+    });
+}

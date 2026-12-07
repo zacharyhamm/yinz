@@ -1701,11 +1701,38 @@ zoom, scale and physical window bounds. Last observed normal bounds are independ
 of maximized and fullscreen state. Monitor identity and global position are optional.
 The compositor controls global placement on Wayland.
 
-Capture reads the regular and primary clipboard separately. Desktop reads have a
-deadline and can return an unavailable status. On macOS only the regular pasteboard
-is supported. AppKit can materialize a provider's object in the disposable reader
-before its UTF-8 copy is bounded. A local selection is included only while the live
-frame still identifies its pane, supervisor and unique text range.
+Capture reads the regular and primary clipboard separately. One 4-second capture
+deadline covers reader preparation, launch, the Wayland seat probe (at most a quarter
+of it), both provider reads, reply validation and cleanup. Each read runs a disposable
+reader with its own process group, `RLIMIT_CPU`, `RLIMIT_NOFILE`, `RLIMIT_FSIZE` and
+`RLIMIT_CORE` limits and a wall-clock timer, all set before exec. Linux readers also
+get a 256 MiB `RLIMIT_AS` and die with the thread that spawned them. The capture sends
+each reader its remaining budget. At its deadline the capture kills the reader's
+process group and reaps it within 250 ms. A capture that finds earlier readers still
+running past their deadlines starts its own reader, up to two at once.
+
+Each reply must echo its request's version, nonce, selection, desktop and, on macOS,
+the reader image. A stale, mismatched, failed, late, older or newer reply leaves only
+that selection with an unavailable status. So does an oversized selection: the record
+cannot hold an oversized marker. When the record would exceed 4 MiB, the capture
+drops the visual selection, then the primary text, then the regular text. The shipped
+`--native-clipboard-reader <mode>` entry keeps its bare reply for older parents.
+
+On macOS only the regular pasteboard is supported. AppKit can materialize a
+provider's object in the disposable reader before its UTF-8 copy is bounded. macOS
+does not enforce an address-space limit, so the CPU limit, timer and group kill bound
+that reader. The reader runs a private hard link to the running executable and reports
+whether its mapped image is that file. If the temporary directory is on another
+volume, the link fails and the regular pasteboard is unavailable. A local selection
+is included only while the live frame still identifies its pane, supervisor and
+unique text range.
+
+The isolated desktop tests start a private headless sway and a rootful Xwayland, so
+both must be on `PATH`. They are ignored by default. Run them with
+`cargo x test -p yinz-native-terminal --run-ignored only -E 'test(/native_capture_desktop_/)'`.
+These tests, the reader supervision tests and the reader entry tests have run on Linux.
+The macOS reader tests have not run on a native macOS host, so macOS image identity,
+enforced limits and the total deadline there are unverified.
 
 The serialized envelope fits in 4 MiB, including escaping. The reader verifies an
 owner-only directory and a singly linked mode-0600 regular file. The internal

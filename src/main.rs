@@ -76,10 +76,10 @@ fn main() {
         any(target_os = "linux", target_os = "macos")
     ))]
     if std::env::args().nth(1).as_deref() == Some(yinz_native_terminal::CLIPBOARD_READER_ARG) {
-        let result = std::env::args()
-            .nth(2)
-            .context("missing private clipboard helper mode")
-            .and_then(|mode| yinz_native_terminal::clipboard_reader_main(&mode));
+        // `<mode>` is the shipped entry; `<mode> 2` selects the correlated protocol.
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        let result = yinz_native_terminal::parse_reader_args(&args)
+            .and_then(yinz_native_terminal::clipboard_reader_main);
         if let Err(error) = result {
             eprintln!("Error: {error:#}");
             std::process::exit(1);

@@ -687,9 +687,13 @@ fn native_capture_entry_refuses_graphical_reopen() {
     assert!(result.success());
 }
 
-#[test]
+/// Run the built reader entry with `args` on a private socket pair, after writing
+/// an optional request frame, and return its exit status and every byte it wrote.
 #[cfg(all(feature = "native-terminal", target_os = "linux"))]
-fn native_clipboard_capture_helper_replies_on_the_private_socket() {
+fn native_clipboard_reader(
+    args: &[&str],
+    request: Option<&serde_json::Value>,
+) -> (std::process::ExitStatus, Vec<u8>) {
     use std::os::{fd::OwnedFd, unix::net::UnixStream};
 
     let (mut parent, child) = UnixStream::pair().unwrap();
@@ -698,12 +702,20 @@ fn native_clipboard_capture_helper_replies_on_the_private_socket() {
         .unwrap();
     let child: OwnedFd = child.into();
     let mut helper = Command::new(Fixture::built_binary())
-        .args([yinz_native_terminal::CLIPBOARD_READER_ARG, "regular"])
+        .arg(yinz_native_terminal::CLIPBOARD_READER_ARG)
+        .args(args)
         .env_clear()
         .stdin(Stdio::from(child))
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
+    if let Some(request) = request {
+        let payload = serde_json::to_vec(request).unwrap();
+        parent
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .unwrap();
+        parent.write_all(&payload).unwrap();
+    }
     let mut reply = Vec::new();
     let read = (&mut parent).take(1024).read_to_end(&mut reply);
     if read.is_err() || reply.len() == 1024 {
@@ -711,11 +723,52 @@ fn native_clipboard_capture_helper_replies_on_the_private_socket() {
     }
     let status = helper.wait().unwrap();
     read.unwrap();
-    assert!(status.success());
+    (status, reply)
+}
+
+#[cfg(all(feature = "native-terminal", target_os = "linux"))]
+fn single_frame(reply: &[u8]) -> serde_json::Value {
     let size = u32::from_be_bytes(reply[..4].try_into().unwrap()) as usize;
     assert_eq!(size, reply.len() - 4);
-    let state: serde_json::Value = serde_json::from_slice(&reply[4..]).unwrap();
+    serde_json::from_slice(&reply[4..]).unwrap()
+}
+
+#[test]
+#[cfg(all(feature = "native-terminal", target_os = "linux"))]
+fn native_clipboard_capture_helper_replies_on_the_private_socket() {
+    // The shipped two-argument entry keeps its bare reply under the reader's limits.
+    let (status, reply) = native_clipboard_reader(&["regular"], None);
+    assert!(status.success());
+    let state = single_frame(&reply);
     assert_eq!(state, "indeterminate");
+}
+
+#[test]
+#[cfg(all(feature = "native-terminal", target_os = "linux"))]
+fn native_clipboard_reader_entry_v2_echoes_correlation() {
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let request = serde_json::json!({
+        "version": 2, "nonce": nonce, "mode": "regular", "desktop": "unknown",
+        "seat": null, "image": null, "budget_ms": 2000,
+    });
+    let (status, reply) = native_clipboard_reader(&["regular", "2"], Some(&request));
+    assert!(status.success());
+    assert_eq!(
+        single_frame(&reply),
+        serde_json::json!({
+            "version": 2, "nonce": nonce, "mode": "regular", "desktop": "unknown",
+            "image": null, "body": {"text": "indeterminate"},
+        })
+    );
+}
+
+#[test]
+#[cfg(all(feature = "native-terminal", target_os = "linux"))]
+fn native_clipboard_reader_entry_rejects_unknown_protocol() {
+    // The parent treats a failed reader as an indeterminate selection.
+    let (status, reply) = native_clipboard_reader(&["regular", "3"], None);
+    assert!(!status.success());
+    assert!(reply.is_empty());
 }
 
 #[test]

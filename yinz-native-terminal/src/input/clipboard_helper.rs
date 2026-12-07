@@ -1,18 +1,28 @@
 //! Isolated read-only desktop clipboard acquisition.
+//!
+//! One capture deadline governs executable preparation, launch, provider reads,
+//! reply validation and cleanup. Each reader is supervised before exec: it runs in
+//! its own process group with resource limits and a wall-clock timer, and on Linux
+//! it dies with the thread that spawned it. Parents speak a versioned protocol that
+//! correlates every reply with its request. The shipped two-argument entry keeps the
+//! original wire format for older parents.
 
 #[cfg(target_os = "linux")]
 use super::clipboard::ClipboardRead;
+use super::clipboard::REAP_MARGIN;
 #[cfg(any(test, target_os = "macos"))]
 use crate::resume::ClipboardState;
 use crate::resume::ClipboardText;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
+    ffi::{OsStr, OsString},
     io::{self, Read, Write},
     os::{
         fd::{AsFd, OwnedFd},
-        unix::net::UnixStream,
+        unix::{net::UnixStream, process::CommandExt},
     },
-    process::{Command, Stdio},
+    path::PathBuf,
+    process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 use yinz_client::update::resume::MAX_RESUME_BYTES;
@@ -24,15 +34,438 @@ mod macos;
 mod selection;
 
 pub const ARG: &str = "--native-clipboard-reader";
+/// Deadline of the shipped two-argument entry, which receives no budget.
 pub(super) const TIMEOUT: Duration = Duration::from_secs(3);
+/// Version of the correlated request and reply, selected by the third argument.
+pub(crate) const PROTOCOL: u32 = 2;
+/// Time the reader leaves the parent to receive and validate its reply.
+const REPLY_MARGIN: Duration = Duration::from_millis(50);
+/// The reader's own timer fires this long after its budget. It exceeds REPLY_MARGIN,
+/// so the parent always reaches its sub-deadline before the timer can end the reader.
+const TIMER_GRACE: Duration = Duration::from_millis(250);
 // A record may have up to six JSON bytes per input byte before the record writer
 // accounts for escaping and the other required state.
 const MESSAGE_LIMIT: usize = MAX_RESUME_BYTES * 6 + 1024;
+/// A frame grows by at most this much per read, never by its declared length.
+const READ_CHUNK: usize = 64 * 1024;
+/// Upper bound on descriptors marked close-on-exec without close_range.
+const DESCRIPTOR_SCAN_LIMIT: u64 = 1 << 20;
 
-pub(super) fn command(executable: &std::path::Path, mode: &str) -> Command {
-    let mut command = Command::new(executable);
-    command.arg(ARG).arg(mode).stderr(Stdio::null());
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Mode {
+    Regular,
+    Primary,
+    WaylandSeat,
+}
+
+impl Mode {
+    fn as_arg(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Primary => "primary",
+            Self::WaylandSeat => "wayland-seat",
+        }
+    }
+
+    fn parse(arg: &OsStr) -> Option<Self> {
+        [Self::Regular, Self::Primary, Self::WaylandSeat]
+            .into_iter()
+            .find(|mode| arg == mode.as_arg())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    /// The shipped `<mode>` entry: bare frames and the fixed TIMEOUT.
+    Legacy,
+    /// `<mode> 2`: a correlated request carrying the budget, and a correlated reply.
+    Correlated,
+}
+
+/// Arguments after the reader flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReaderArgs {
+    pub(crate) mode: Mode,
+    pub(crate) protocol: Protocol,
+}
+
+/// Parse the arguments that follow the reader flag: `<mode>` or `<mode> 2`.
+pub fn parse_reader_args(args: &[OsString]) -> Result<ReaderArgs> {
+    let (mode, protocol) = match args {
+        [] => bail!("missing private clipboard helper mode"),
+        [mode] => (mode, Protocol::Legacy),
+        [mode, version] if version == "2" => (mode, Protocol::Correlated),
+        [_, _] => bail!("unsupported private clipboard helper protocol"),
+        _ => bail!("unexpected private clipboard helper arguments"),
+    };
+    let mode = Mode::parse(mode).context("invalid clipboard reader selection")?;
+    Ok(ReaderArgs { mode, protocol })
+}
+
+/// The desktop whose selection a reader observes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Desktop {
+    /// The X11 display name.
+    X11(Vec<u8>),
+    /// The absolute Wayland socket path.
+    Wayland(Vec<u8>),
+    MacPasteboard,
+    Unknown,
+}
+
+/// The executable vnode a macOS reader must be running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImageId {
+    dev: u64,
+    ino: u64,
+}
+
+// The private reader channel carries this identity for both Wayland selections.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WaylandSeat {
+    global: u32,
+    name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReaderRequest {
+    version: u32,
+    nonce: uuid::Uuid,
+    mode: Mode,
+    desktop: Desktop,
+    seat: Option<WaylandSeat>,
+    image: Option<ImageId>,
+    budget_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReaderReply {
+    version: u32,
+    nonce: uuid::Uuid,
+    mode: Mode,
+    desktop: Desktop,
+    image: Option<ImageId>,
+    body: Body,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Body {
+    Text(ClipboardText),
+    Seat(Option<WaylandSeat>),
+}
+
+impl Body {
+    /// What a reader answers when it will not read for this request.
+    fn refused(mode: Mode) -> Self {
+        match mode {
+            Mode::WaylandSeat => Self::Seat(None),
+            Mode::Regular | Mode::Primary => Self::Text(ClipboardText::Indeterminate),
+        }
+    }
+}
+
+/// Why a reply did not produce an observation. Every reason degrades only that
+/// selection; none aborts the capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rejection {
+    /// A bare reply from a reader that predates the correlated protocol.
+    Unversioned,
+    /// A reply from a newer or unknown protocol version.
+    Version,
+    /// A stale or misrouted reply.
+    Nonce,
+    Mode,
+    Desktop,
+    /// The answering process is not the pinned reader image.
+    Image,
+    /// An early end of stream, an oversized frame or an undecodable reply.
+    Frame,
+    /// The reader could not start, or failed after replying.
+    Exit,
+    /// The capture's sub-deadline elapsed or the reader's own timer ended it.
+    Deadline,
+}
+
+/// Validate a reply frame against the request that produced it.
+pub(crate) fn validate_reply(request: &ReaderRequest, payload: &[u8]) -> Result<Body, Rejection> {
+    let reply = decode_reply(payload)?;
+    if reply.nonce != request.nonce {
+        return Err(Rejection::Nonce);
+    }
+    if reply.mode != request.mode {
+        return Err(Rejection::Mode);
+    }
+    if reply.desktop != request.desktop {
+        return Err(Rejection::Desktop);
+    }
+    if reply.image != request.image {
+        return Err(Rejection::Image);
+    }
+    match (request.mode, reply.body) {
+        (Mode::WaylandSeat, Body::Seat(seat)) => Ok(Body::Seat(seat)),
+        (Mode::Regular | Mode::Primary, Body::Text(text)) => Ok(Body::Text(bounded(text))),
+        _ => Err(Rejection::Frame),
+    }
+}
+
+fn decode_reply(payload: &[u8]) -> Result<ReaderReply, Rejection> {
+    #[derive(Deserialize)]
+    struct Probe {
+        #[serde(default)]
+        version: Option<u64>,
+    }
+    match serde_json::from_slice::<ReaderReply>(payload) {
+        Ok(reply) if reply.version == PROTOCOL => Ok(reply),
+        Ok(_) => Err(Rejection::Version),
+        // Classify a frame that is not a current reply without buffering it again.
+        Err(_) => match serde_json::from_slice::<Probe>(payload) {
+            Ok(Probe {
+                version: Some(version),
+            }) if version != u64::from(PROTOCOL) => Err(Rejection::Version),
+            Ok(Probe { version: Some(_) }) => Err(Rejection::Frame),
+            Ok(Probe { version: None }) => Err(Rejection::Unversioned),
+            Err(_) if serde_json::from_slice::<serde::de::IgnoredAny>(payload).is_ok() => {
+                Err(Rejection::Unversioned)
+            },
+            Err(_) => Err(Rejection::Frame),
+        },
+    }
+}
+
+/// Re-check decoded text against the record's per-selection limit.
+fn bounded(text: ClipboardText) -> ClipboardText {
+    match text {
+        ClipboardText::Text(text) if text.len() > MAX_RESUME_BYTES => ClipboardText::TooLarge,
+        text => text,
+    }
+}
+
+/// The executable a parent launches as a reader, and any arguments that precede
+/// the reader flag. Production readers have no leading arguments.
+pub(crate) struct ReaderProgram {
+    path: PathBuf,
+    leading: Vec<OsString>,
+}
+
+impl ReaderProgram {
+    pub(crate) fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            leading: Vec::new(),
+        }
+    }
+
+    /// Re-execute this test binary as an ignored libtest helper. libtest treats every
+    /// argument after `--` as a name filter, so the reader flag cannot select a test.
+    #[cfg(test)]
+    pub(crate) fn libtest_helper(name: &str) -> Self {
+        Self::libtest_helper_at(
+            std::env::current_exe().expect("locate test executable"),
+            name,
+        )
+    }
+
+    /// Run the libtest helper `name` from a copy or link of this test binary.
+    #[cfg(test)]
+    pub(crate) fn libtest_helper_at(path: impl Into<PathBuf>, name: &str) -> Self {
+        Self {
+            path: path.into(),
+            leading: ["--exact", name, "--include-ignored", "--nocapture", "--"]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+        }
+    }
+}
+
+/// Build a supervised reader. Everything that needs allocation or locks happens
+/// here, before fork; the hook only makes async-signal-safe calls.
+pub(super) fn command(program: &ReaderProgram, mode: Mode, budget: Duration) -> Command {
+    let mut command = Command::new(&program.path);
     command
+        .args(&program.leading)
+        .arg(ARG)
+        .arg(mode.as_arg())
+        .arg(PROTOCOL.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let supervision = Supervision::new(budget);
+    // SAFETY: the hook calls only async-signal-safe libc functions, allocates nothing
+    // and takes no locks. Its inputs were computed before fork.
+    unsafe { command.pre_exec(move || supervision.before_exec()) };
+    command
+}
+
+#[derive(Clone, Copy)]
+struct Supervision {
+    #[cfg(target_os = "linux")]
+    parent: libc::pid_t,
+    descriptors: u64,
+    budget: Duration,
+}
+
+impl Supervision {
+    fn new(budget: Duration) -> Self {
+        let mut open = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes one rlimit through a valid pointer.
+        let descriptors = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut open) } == 0 {
+            open.rlim_cur.min(DESCRIPTOR_SCAN_LIMIT)
+        } else {
+            DESCRIPTOR_SCAN_LIMIT
+        };
+        Self {
+            // SAFETY: getpid has no preconditions.
+            #[cfg(target_os = "linux")]
+            parent: unsafe { libc::getpid() },
+            descriptors,
+            budget,
+        }
+    }
+
+    fn before_exec(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        // SAFETY: prctl and getppid take plain integers. The parent-death signal is tied
+        // to the spawning thread, which also reaps the reader.
+        unsafe {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // The parent may have died before the signal was armed.
+            if libc::getppid() != self.parent {
+                libc::_exit(1);
+            }
+        }
+        reset_alarm()?;
+        mark_close_on_exec(self.descriptors);
+        apply_limits(self.budget)?;
+        arm_timer(self.budget + TIMER_GRACE)
+    }
+}
+
+/// Let ITIMER_REAL end the reader even if the spawning thread blocked or ignored SIGALRM.
+fn reset_alarm() -> io::Result<()> {
+    // SAFETY: signal and sigprocmask receive a valid signal number and a local set.
+    unsafe {
+        if libc::signal(libc::SIGALRM, libc::SIG_DFL) == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+        let mut alarm = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut alarm);
+        libc::sigaddset(&mut alarm, libc::SIGALRM);
+        if libc::sigprocmask(libc::SIG_UNBLOCK, &alarm, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Mark inherited descriptors above stderr close-on-exec. Closing them would also
+/// close std's error pipe, which reports a failed exec to the parent.
+fn mark_close_on_exec(scan: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        // SAFETY: close_range only changes descriptor flags.
+        let marked = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if marked == 0 {
+            return;
+        }
+    }
+    // Kernels before 5.11 and macOS: walk the soft descriptor limit read before fork.
+    for fd in 3..scan {
+        let fd = fd as libc::c_int;
+        // SAFETY: fcntl on a closed descriptor fails with EBADF and changes nothing.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
+/// Bound the reader's resources. Values never exceed the current hard limits.
+fn apply_limits(budget: Duration) -> io::Result<()> {
+    let cpu = budget.as_secs() + u64::from(budget.subsec_nanos() > 0) + 1;
+    let set = |resource, soft: u64, hard: u64| -> io::Result<()> {
+        let mut current = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit and setrlimit read and write one local rlimit.
+        unsafe {
+            if libc::getrlimit(resource, &mut current) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let hard = (hard as libc::rlim_t).min(current.rlim_max);
+            let limit = libc::rlimit {
+                rlim_cur: (soft as libc::rlim_t).min(hard),
+                rlim_max: hard,
+            };
+            if libc::setrlimit(resource, &limit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    };
+    // macOS does not enforce RLIMIT_AS or RLIMIT_DATA. There the timer, CPU limit and
+    // the parent's group kill bound a reader that AppKit makes large.
+    #[cfg(target_os = "linux")]
+    set(libc::RLIMIT_AS, 256 << 20, 256 << 20)?;
+    set(libc::RLIMIT_CPU, cpu, cpu + 1)?;
+    // AppKit and XPC open more descriptors than the X11 and Wayland clients.
+    let files = if cfg!(target_os = "macos") { 256 } else { 64 };
+    set(libc::RLIMIT_NOFILE, files, files)?;
+    set(libc::RLIMIT_FSIZE, 0, 0)?;
+    set(libc::RLIMIT_CORE, 0, 0)
+}
+
+fn arm_timer(after: Duration) -> io::Result<()> {
+    let timer = libc::itimerval {
+        it_interval: libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        },
+        it_value: libc::timeval {
+            tv_sec: after.as_secs() as libc::time_t,
+            tv_usec: after.subsec_micros() as libc::suseconds_t,
+        },
+    };
+    // SAFETY: setitimer reads one local itimerval.
+    if unsafe { libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Time left on ITIMER_REAL, if a supervising parent armed it before exec.
+fn timer_remaining() -> Option<Duration> {
+    // SAFETY: an all-zero itimerval is valid and getitimer writes through a valid pointer.
+    let mut timer = unsafe { std::mem::zeroed::<libc::itimerval>() };
+    // SAFETY: as above.
+    if unsafe { libc::getitimer(libc::ITIMER_REAL, &mut timer) } != 0 {
+        return None;
+    }
+    let remaining = Duration::from_secs(timer.it_value.tv_sec.max(0) as u64)
+        + Duration::from_micros(timer.it_value.tv_usec.max(0) as u64);
+    (!remaining.is_zero()).then_some(remaining)
 }
 
 #[cfg(target_os = "macos")]
@@ -73,14 +506,27 @@ pub(super) fn open_reader_image() -> Result<std::fs::File> {
 }
 
 #[cfg(target_os = "macos")]
-fn matches_running_image(file: &std::fs::File) -> Result<bool> {
+fn image_id(file: &std::fs::File) -> Result<ImageId> {
     use std::os::unix::fs::MetadataExt;
     let opened = file.metadata().context("inspect source clipboard reader")?;
+    Ok(ImageId {
+        dev: opened.dev(),
+        ino: opened.ino(),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn running_image_is(image: ImageId) -> bool {
     unsafe extern "C" {
         fn yinz_running_image_matches(dev: u64, ino: u64) -> bool;
     }
     // SAFETY: the helper compares integer identifiers without retaining any pointers.
-    Ok(unsafe { yinz_running_image_matches(opened.dev(), opened.ino()) })
+    unsafe { yinz_running_image_matches(image.dev, image.ino) }
+}
+
+#[cfg(target_os = "macos")]
+fn matches_running_image(file: &std::fs::File) -> Result<bool> {
+    Ok(running_image_is(image_id(file)?))
 }
 
 // Run a private link to the source image. Publication and rollback exchange names,
@@ -97,6 +543,8 @@ fn link_reader_image(source: &std::fs::File, reader: &std::path::Path) -> Result
         return Ok(false);
     }
     let path = std::ffi::CStr::from_bytes_until_nul(&path).context("read pinned reader path")?;
+    // A temporary directory on another volume fails with EXDEV. That capture's
+    // regular pasteboard is then indeterminate.
     if std::fs::hard_link(std::ffi::OsStr::from_bytes(path.to_bytes()), reader).is_err() {
         return Ok(false);
     }
@@ -107,13 +555,6 @@ fn link_reader_image(source: &std::fs::File, reader: &std::path::Path) -> Result
     }
     std::fs::remove_file(reader).context("discard link to a displaced reader image")?;
     Ok(false)
-}
-
-// The private reader channel carries this identity for both Wayland selections.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct WaylandSeat {
-    global: u32,
-    name: String,
 }
 
 #[cfg(target_os = "linux")]
@@ -156,8 +597,17 @@ impl Source {
         }
     }
 
-    fn reader(&self, executable: &std::path::Path, mode: &str) -> Option<Command> {
-        let mut cmd = command(executable, mode);
+    fn desktop(&self) -> Desktop {
+        use std::os::unix::ffi::OsStrExt;
+        match self {
+            Self::X11(display) => Desktop::X11(display.as_bytes().to_vec()),
+            Self::Wayland(path) => Desktop::Wayland(path.as_os_str().as_bytes().to_vec()),
+            Self::Unknown => Desktop::Unknown,
+        }
+    }
+
+    fn reader(&self, program: &ReaderProgram, mode: Mode, budget: Duration) -> Option<Command> {
+        let mut cmd = command(program, mode, budget);
         cmd.env_remove("WAYLAND_SOCKET");
         match self {
             Self::X11(display) => {
@@ -176,7 +626,7 @@ impl Source {
 pub(crate) fn snapshot(source: &Source, deadline: Instant, publish: &mut dyn FnMut(ClipboardRead)) {
     snapshot_with_reader(
         source,
-        std::path::Path::new("/proc/self/exe"),
+        &ReaderProgram::new("/proc/self/exe"),
         deadline,
         publish,
     )
@@ -185,64 +635,63 @@ pub(crate) fn snapshot(source: &Source, deadline: Instant, publish: &mut dyn FnM
 #[cfg(target_os = "linux")]
 fn snapshot_with_reader(
     source: &Source,
-    executable: &std::path::Path,
+    program: &ReaderProgram,
     deadline: Instant,
     publish: &mut dyn FnMut(ClipboardRead),
 ) {
+    let desktop = source.desktop();
+    let launch = |mode: Mode, budget: Duration| source.reader(program, mode, budget);
     let seat = if matches!(source, Source::Wayland(_)) {
-        let seat = source
-            .reader(executable, "wayland-seat")
-            .and_then(|cmd| reader_reply::<Option<WaylandSeat>>(cmd, deadline, None).ok())
-            .flatten();
-        if seat.is_none() {
-            return;
+        // The probe may not consume the budget both offers need.
+        let probe = Instant::now() + deadline.saturating_duration_since(Instant::now()) / 4;
+        let mode = Mode::WaylandSeat;
+        match request_reply(
+            |budget| launch(mode, budget),
+            mode,
+            &desktop,
+            None,
+            None,
+            probe,
+        ) {
+            Ok(Body::Seat(Some(seat))) => Some(seat),
+            _ => return,
         }
-        seat
     } else {
         None
     };
-    read_offers(
-        |primary| source.reader(executable, if primary { "primary" } else { "regular" }),
-        seat.as_ref(),
-        deadline,
-        publish,
-    )
+    read_offers(&launch, &desktop, seat.as_ref(), deadline, publish)
 }
 
 #[cfg(target_os = "linux")]
 fn read_offers(
-    mut command: impl FnMut(bool) -> Option<Command>,
+    launch: &dyn Fn(Mode, Duration) -> Option<Command>,
+    desktop: &Desktop,
     seat: Option<&WaylandSeat>,
     deadline: Instant,
     publish: &mut dyn FnMut(ClipboardRead),
 ) {
     let half = Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
-    let mut read = |primary, until| {
-        command(primary)
-            .and_then(|cmd| reader_reply(cmd, until, seat).ok())
-            .unwrap_or(ClipboardText::Indeterminate)
+    let read = |mode, until| match request_reply(
+        |budget| launch(mode, budget),
+        mode,
+        desktop,
+        seat,
+        None,
+        until,
+    ) {
+        Ok(Body::Text(text)) => text,
+        _ => ClipboardText::Indeterminate,
     };
-    publish(ClipboardRead::Regular(read(false, half)));
-    publish(ClipboardRead::Primary(read(true, deadline)));
+    publish(ClipboardRead::Regular(read(Mode::Regular, half)));
+    publish(ClipboardRead::Primary(read(Mode::Primary, deadline)));
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn snapshot(deadline: Instant) -> ClipboardState {
-    let regular = (|| -> Result<ClipboardText> {
-        let source = open_reader_image()?;
-        let directory = tempfile::Builder::new()
-            .prefix(".yinz-clipboard-reader-")
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .tempdir()
-            .context("create private clipboard reader directory")?;
-        let reader = directory.path().join("yinz");
-        anyhow::ensure!(
-            link_reader_image(&source, &reader)?,
-            "cannot link the running clipboard reader"
-        );
-        reader_reply(command(&reader, "regular"), deadline, None)
-    })()
-    .unwrap_or(ClipboardText::Indeterminate);
+    let regular = match read_pinned_regular(deadline) {
+        Ok(Body::Text(text)) => text,
+        _ => ClipboardText::Indeterminate,
+    };
     ClipboardState {
         memory: false,
         regular,
@@ -250,41 +699,195 @@ pub(crate) fn snapshot(deadline: Instant) -> ClipboardState {
     }
 }
 
-fn reader_reply<T: DeserializeOwned>(
-    mut cmd: Command,
-    deadline: Instant,
+// Every preparation step checks the capture deadline before the next one starts.
+#[cfg(target_os = "macos")]
+fn read_pinned_regular(deadline: Instant) -> Result<Body, Rejection> {
+    fn step<T>(deadline: Instant, result: Result<T>, failed: Rejection) -> Result<T, Rejection> {
+        let value = result.map_err(|error| {
+            log::debug!("prepare native clipboard reader: {error:#}");
+            failed
+        })?;
+        remaining(deadline).map_err(|_| Rejection::Deadline)?;
+        Ok(value)
+    }
+    remaining(deadline).map_err(|_| Rejection::Deadline)?;
+    let source = step(deadline, open_reader_image(), Rejection::Image)?;
+    let pinned = step(deadline, image_id(&source), Rejection::Image)?;
+    let directory = step(
+        deadline,
+        tempfile::Builder::new()
+            .prefix(".yinz-clipboard-reader-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .context("create private clipboard reader directory"),
+        Rejection::Exit,
+    )?;
+    let reader = directory.path().join("yinz");
+    if !step(
+        deadline,
+        link_reader_image(&source, &reader),
+        Rejection::Image,
+    )? {
+        return Err(Rejection::Image);
+    }
+    let program = ReaderProgram::new(&reader);
+    let mode = Mode::Regular;
+    let result = request_reply(
+        |budget| Some(command(&program, mode, budget)),
+        mode,
+        &Desktop::MacPasteboard,
+        None,
+        Some(pinned),
+        deadline,
+    );
+    // Cleanup removes one link and one directory.
+    drop(directory);
+    result
+}
+
+/// Run one correlated reader for `mode` and return its validated body, or the
+/// reason it produced none. The reader's budget ends REPLY_MARGIN before `until`.
+fn request_reply(
+    launch: impl FnOnce(Duration) -> Option<Command>,
+    mode: Mode,
+    desktop: &Desktop,
     seat: Option<&WaylandSeat>,
-) -> Result<T> {
-    remaining(deadline).context("prepare clipboard reader before deadline")?;
-    let (mut stream, peer) = UnixStream::pair().context("create clipboard reader channel")?;
-    let fd: OwnedFd = peer.into();
-    let mut child = cmd
-        .stdin(Stdio::from(fd))
-        .stdout(Stdio::null())
-        .spawn()
-        .context("start isolated clipboard reader")?;
+    image: Option<ImageId>,
+    until: Instant,
+) -> Result<Body, Rejection> {
     let result = (|| {
-        if let Some(seat) = seat {
-            send(&mut stream, seat, deadline)?;
-        }
-        let reply = receive(&mut stream, deadline)?;
-        loop {
-            if let Some(status) = child.try_wait().context("reap isolated clipboard reader")? {
-                anyhow::ensure!(status.success(), "isolated clipboard reader failed");
-                return Ok(reply);
-            }
-            std::thread::sleep(remaining(deadline)?.min(Duration::from_millis(5)));
-        }
+        let budget = until
+            .saturating_duration_since(Instant::now())
+            .checked_sub(REPLY_MARGIN)
+            .filter(|budget| !budget.is_zero())
+            .ok_or(Rejection::Deadline)?;
+        let command = launch(budget).ok_or(Rejection::Desktop)?;
+        let request = ReaderRequest {
+            version: PROTOCOL,
+            nonce: uuid::Uuid::new_v4(),
+            mode,
+            desktop: desktop.clone(),
+            seat: seat.cloned(),
+            image,
+            budget_ms: budget.as_millis() as u64,
+        };
+        reader_reply(command, &request, until)
     })();
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+    if let Err(rejection) = result {
+        log::debug!("native clipboard reader {mode:?} rejected: {rejection:?}");
     }
     result
 }
 
-pub fn run(mode: &str) -> Result<()> {
-    // The source passes one end of a socket pair as stdin. Duplicate it with CLOEXEC.
+fn reader_reply(
+    mut command: Command,
+    request: &ReaderRequest,
+    until: Instant,
+) -> Result<Body, Rejection> {
+    remaining(until).map_err(|_| Rejection::Deadline)?;
+    let (mut stream, peer) = UnixStream::pair().map_err(|_| Rejection::Exit)?;
+    let peer: OwnedFd = peer.into();
+    // The same thread spawns and reaps the reader. Its parent-death signal follows
+    // this thread, not the process.
+    let spawned = command.stdin(Stdio::from(peer)).spawn();
+    // The command still owns the reader's end of the channel. Close it here so a
+    // reader that exits mid-frame ends the stream instead of running out the deadline.
+    drop(command);
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(error) => {
+            log::debug!("start isolated clipboard reader: {error}");
+            return Err(Rejection::Exit);
+        },
+    };
+    let result = converse(&mut stream, &mut child, request, until);
+    drop(stream);
+    finish(&mut child);
+    result
+}
+
+fn converse(
+    stream: &mut UnixStream,
+    child: &mut Child,
+    request: &ReaderRequest,
+    until: Instant,
+) -> Result<Body, Rejection> {
+    if send(stream, request, until).is_err() {
+        return Err(failed_exchange(child, until));
+    }
+    let payload = read_frame(stream, until).map_err(|_| failed_exchange(child, until))?;
+    let body = validate_reply(request, &payload)?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return exit_reason(status).map(|()| body),
+            Ok(None) => {},
+            Err(_) => return Err(Rejection::Exit),
+        }
+        let left = remaining(until).map_err(|_| Rejection::Deadline)?;
+        std::thread::sleep(left.min(Duration::from_millis(5)));
+    }
+}
+
+/// Classify a failed send or receive by the capture deadline, not by which side
+/// noticed first: anything at or after the sub-deadline, and any reader ended by its
+/// own timer, is a deadline expiry.
+fn failed_exchange(child: &mut Child, until: Instant) -> Rejection {
+    let settle = until.min(Instant::now() + REAP_MARGIN);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return match exit_reason(status) {
+                Err(reason) => reason,
+                Ok(()) if Instant::now() >= until => Rejection::Deadline,
+                Ok(()) => Rejection::Frame,
+            };
+        }
+        let now = Instant::now();
+        if now >= until {
+            return Rejection::Deadline;
+        }
+        if now >= settle {
+            return Rejection::Frame;
+        }
+        std::thread::sleep((settle - now).min(Duration::from_millis(5)));
+    }
+}
+
+fn exit_reason(status: ExitStatus) -> Result<(), Rejection> {
+    use std::os::unix::process::ExitStatusExt;
+    if status.success() {
+        Ok(())
+    } else if status.signal() == Some(libc::SIGALRM) {
+        Err(Rejection::Deadline)
+    } else {
+        Err(Rejection::Exit)
+    }
+}
+
+/// Kill and reap a reader that is still running, polling for at most REAP_MARGIN.
+fn finish(child: &mut Child) {
+    if !matches!(child.try_wait(), Ok(None)) {
+        return;
+    }
+    // The reader is alive and leads its own group, so the group id is still its pid.
+    // SAFETY: kill takes plain integers.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    let end = Instant::now() + REAP_MARGIN;
+    loop {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= end {
+            log::warn!("abandoned unreaped native clipboard reader {}", child.id());
+            return;
+        }
+        std::thread::sleep((end - now).min(Duration::from_millis(5)));
+    }
+}
+
+/// Reader entry. The source passes one end of a socket pair as stdin.
+pub fn run(args: ReaderArgs) -> Result<()> {
+    // Duplicate the channel with CLOEXEC.
     let fd = std::io::stdin()
         .as_fd()
         .try_clone_to_owned()
@@ -293,34 +896,188 @@ pub fn run(mode: &str) -> Result<()> {
     stream
         .peer_addr()
         .context("clipboard helper requires a connected private Unix socket")?;
-    let deadline = Instant::now() + TIMEOUT;
-    #[cfg(target_os = "linux")]
-    let result = {
-        use nix::sys::resource::{setrlimit, Resource};
-        setrlimit(Resource::RLIMIT_AS, 256 << 20, 256 << 20)
-            .context("bound clipboard reader memory")?;
-        let source = Source::at_open();
-        if mode == "wayland-seat" && matches!(source, Source::Wayland(_)) {
-            return send(&mut stream, &selection::only_wayland_seat(), deadline);
+    // A supervising parent armed the timer before exec, so it also counts exec and
+    // startup. Without one, the shipped entry's fixed timeout applies.
+    let budget = match args.protocol {
+        Protocol::Legacy => TIMEOUT,
+        Protocol::Correlated => timer_remaining()
+            .and_then(|left| left.checked_sub(TIMER_GRACE))
+            .filter(|left| !left.is_zero())
+            .unwrap_or(TIMEOUT),
+    };
+    reset_alarm().context("restore the clipboard reader timer signal")?;
+    apply_limits(budget).context("bound clipboard reader resources")?;
+    // ITIMER_REAL is preserved across exec on Linux. Re-arm it in case a platform does not.
+    arm_timer(budget + TIMER_GRACE).context("arm clipboard reader timer")?;
+    let deadline = Instant::now() + budget;
+    let mut rearm = |until: Instant| {
+        let _ = arm_timer(until.saturating_duration_since(Instant::now()) + TIMER_GRACE);
+    };
+    serve(
+        &mut stream,
+        args,
+        &DesktopHost::at_open(),
+        deadline,
+        &mut rearm,
+    )
+}
+
+/// What a reader process observes and how it reads. Split out so the protocol
+/// can be served in process.
+trait ReaderHost {
+    fn desktop(&self) -> Desktop;
+    /// The verified image to echo, or an error when the request's image is not ours.
+    fn verify_image(&self, requested: Option<ImageId>) -> Result<Option<ImageId>, ()>;
+    fn supports(&self, mode: Mode) -> bool;
+    /// Whether the shipped entry receives a bare seat frame before reading.
+    fn receives_seat(&self) -> bool;
+    fn read(&self, mode: Mode, seat: Option<&WaylandSeat>, deadline: Instant) -> Body;
+}
+
+fn serve(
+    stream: &mut UnixStream,
+    args: ReaderArgs,
+    host: &dyn ReaderHost,
+    deadline: Instant,
+    rearm: &mut dyn FnMut(Instant),
+) -> Result<()> {
+    match args.protocol {
+        Protocol::Legacy => {
+            anyhow::ensure!(
+                host.supports(args.mode),
+                "invalid clipboard reader selection"
+            );
+            let seat = if args.mode != Mode::WaylandSeat && host.receives_seat() {
+                Some(receive::<WaylandSeat>(stream, deadline)?)
+            } else {
+                None
+            };
+            match host.read(args.mode, seat.as_ref(), deadline) {
+                Body::Text(text) => send(stream, &text, deadline),
+                Body::Seat(seat) => send(stream, &seat, deadline),
+            }
+        },
+        Protocol::Correlated => {
+            let request: ReaderRequest = receive(stream, deadline)?;
+            anyhow::ensure!(
+                request.version == PROTOCOL,
+                "unsupported clipboard reader request"
+            );
+            let deadline = deadline.min(Instant::now() + Duration::from_millis(request.budget_ms));
+            rearm(deadline);
+            let desktop = host.desktop();
+            let image = host.verify_image(request.image);
+            let body = if request.mode == args.mode
+                && request.desktop == desktop
+                && image.is_ok()
+                && host.supports(args.mode)
+            {
+                host.read(args.mode, request.seat.as_ref(), deadline)
+            } else {
+                Body::refused(args.mode)
+            };
+            let reply = ReaderReply {
+                version: PROTOCOL,
+                nonce: request.nonce,
+                mode: args.mode,
+                desktop,
+                image: image.ok().flatten(),
+                body,
+            };
+            send(stream, &reply, deadline)
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct DesktopHost {
+    source: Source,
+}
+
+#[cfg(target_os = "linux")]
+impl DesktopHost {
+    fn at_open() -> Self {
+        Self {
+            source: Source::at_open(),
         }
-        let primary = match mode {
-            "primary" => true,
-            "regular" => false,
-            _ => bail!("invalid clipboard reader selection"),
-        };
-        let seat = if matches!(source, Source::Wayland(_)) {
-            Some(receive(&mut stream, deadline)?)
-        } else {
-            None
-        };
-        selection::capture(source, seat.as_ref(), primary, deadline)
-    };
-    #[cfg(target_os = "macos")]
-    let result = match mode {
-        "regular" => macos::read_text(),
-        _ => bail!("invalid clipboard reader selection"),
-    };
-    send(&mut stream, &result, deadline)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ReaderHost for DesktopHost {
+    fn desktop(&self) -> Desktop {
+        self.source.desktop()
+    }
+
+    fn verify_image(&self, requested: Option<ImageId>) -> Result<Option<ImageId>, ()> {
+        // Linux readers re-execute /proc/self/exe and carry no image identity.
+        match requested {
+            None => Ok(None),
+            Some(_) => Err(()),
+        }
+    }
+
+    fn supports(&self, mode: Mode) -> bool {
+        mode != Mode::WaylandSeat || matches!(self.source, Source::Wayland(_))
+    }
+
+    fn receives_seat(&self) -> bool {
+        matches!(self.source, Source::Wayland(_))
+    }
+
+    fn read(&self, mode: Mode, seat: Option<&WaylandSeat>, deadline: Instant) -> Body {
+        match mode {
+            Mode::WaylandSeat => Body::Seat(selection::only_wayland_seat()),
+            Mode::Regular | Mode::Primary => Body::Text(selection::capture(
+                self.source.clone(),
+                seat,
+                mode == Mode::Primary,
+                deadline,
+            )),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct DesktopHost;
+
+#[cfg(target_os = "macos")]
+impl DesktopHost {
+    fn at_open() -> Self {
+        Self
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl ReaderHost for DesktopHost {
+    fn desktop(&self) -> Desktop {
+        Desktop::MacPasteboard
+    }
+
+    fn verify_image(&self, requested: Option<ImageId>) -> Result<Option<ImageId>, ()> {
+        // Check the mapped Mach-O header before touching the pasteboard.
+        match requested {
+            Some(image) if running_image_is(image) => Ok(Some(image)),
+            _ => Err(()),
+        }
+    }
+
+    fn supports(&self, mode: Mode) -> bool {
+        mode == Mode::Regular
+    }
+
+    fn receives_seat(&self) -> bool {
+        false
+    }
+
+    fn read(&self, mode: Mode, _: Option<&WaylandSeat>, _: Instant) -> Body {
+        match mode {
+            Mode::Regular => Body::Text(macos::read_text(
+                &objc2_app_kit::NSPasteboard::generalPasteboard(),
+            )),
+            mode => Body::refused(mode),
+        }
+    }
 }
 
 pub(super) fn remaining(deadline: Instant) -> io::Result<Duration> {
@@ -384,10 +1141,9 @@ pub(super) fn read_exact(
     Ok(())
 }
 
-pub(super) fn receive<T: DeserializeOwned>(
-    stream: &mut UnixStream,
-    deadline: Instant,
-) -> Result<T> {
+/// Read one length-prefixed frame. The buffer grows with the bytes that arrive,
+/// never by the declared length alone.
+pub(super) fn read_frame(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>> {
     let mut length = [0u8; 4];
     read_exact(stream, &mut length, deadline)?;
     let length = u32::from_be_bytes(length) as usize;
@@ -395,8 +1151,21 @@ pub(super) fn receive<T: DeserializeOwned>(
         length <= MESSAGE_LIMIT,
         "clipboard message exceeded its limit"
     );
-    let mut payload = vec![0; length];
-    read_exact(stream, &mut payload, deadline)?;
+    let mut payload = Vec::new();
+    while payload.len() < length {
+        let start = payload.len();
+        let step = (length - start).min(READ_CHUNK);
+        payload.resize(start + step, 0);
+        read_exact(stream, &mut payload[start..], deadline)?;
+    }
+    Ok(payload)
+}
+
+pub(super) fn receive<T: DeserializeOwned>(
+    stream: &mut UnixStream,
+    deadline: Instant,
+) -> Result<T> {
+    let payload = read_frame(stream, deadline)?;
     serde_json::from_slice(&payload).map_err(|_| anyhow!("invalid private clipboard message"))
 }
 

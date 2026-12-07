@@ -1,7 +1,7 @@
 //! Explicit source-window capture. The caller correlates the server's requesting_client
 //! on the source connection, then polls for completion on the same window thread.
 use super::*;
-use crate::input::clipboard::ClipboardRead;
+use crate::input::clipboard::{ClipboardRead, REAP_MARGIN};
 use crate::resume::{ClipboardState, NativeResume, WindowState};
 use yinz_client::update::resume::NativeRecord;
 use yinz_types::data::ClientId;
@@ -11,6 +11,41 @@ pub(super) struct CaptureIdentity {
     pub connection: u64,
     pub operation: uuid::Uuid,
     pub original: ClientId,
+}
+
+/// Live clipboard capture workers, each holding its capture deadline.
+#[derive(Default)]
+pub(super) struct CaptureWorkers(Vec<std::sync::Weak<Instant>>);
+
+impl CaptureWorkers {
+    /// At most this many workers may be alive, including wedged ones.
+    const LIMIT: usize = 2;
+
+    /// Register a new worker when none is alive, or when every live worker is past its
+    /// deadline plus the reap margin. A worker that late can only be blocked in an
+    /// unkillable kernel call, so it must not starve later captures.
+    fn admit(&mut self, deadline: Instant, now: Instant) -> Option<Arc<Instant>> {
+        self.0.retain(|worker| worker.strong_count() > 0);
+        let wedged = self.0.iter().all(|worker| {
+            worker
+                .upgrade()
+                .is_none_or(|late| now > *late + REAP_MARGIN)
+        });
+        if !wedged || self.0.len() >= Self::LIMIT {
+            return None;
+        }
+        let active = Arc::new(deadline);
+        self.0.push(Arc::downgrade(&active));
+        Some(active)
+    }
+
+    #[cfg(test)]
+    pub(super) fn alive(&self) -> usize {
+        self.0
+            .iter()
+            .filter(|worker| worker.strong_count() > 0)
+            .count()
+    }
 }
 
 pub(super) struct PendingCapture {
@@ -114,10 +149,9 @@ impl App {
         state.clipboard = ClipboardState::unavailable();
         let (send, clipboard) = mpsc::sync_channel(2);
         // An expired or retired capture may still be in provider setup. Its replies
-        // belong to its own channel. Hand back this snapshot with unavailable offers.
-        if self.capture_worker.upgrade().is_none() {
-            let active = Arc::new(());
-            self.capture_worker = Arc::downgrade(&active);
+        // belong to its own channel. Until it is wedged past its deadline, hand back
+        // this snapshot with unavailable offers.
+        if let Some(active) = self.capture_workers.admit(deadline, Instant::now()) {
             std::thread::Builder::new()
                 .name("native-clipboard-read".into())
                 .spawn(move || {

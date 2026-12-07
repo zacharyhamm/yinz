@@ -329,20 +329,12 @@ impl X11 {
         if owner.owner == x11rb::NONE {
             return Ok(ClipboardText::Absent);
         }
-        for target in self.targets {
-            if let Some(bytes) = self.convert(selection, target, deadline)? {
-                return Ok(bytes);
-            }
-        }
-        Ok(ClipboardText::Indeterminate)
+        read_targets(self.targets, |target| {
+            self.convert(selection, target, deadline)
+        })
     }
 
-    fn convert(
-        &self,
-        selection: Atom,
-        target: Atom,
-        deadline: Instant,
-    ) -> Result<Option<ClipboardText>> {
+    fn convert(&self, selection: Atom, target: Atom, deadline: Instant) -> Result<Conversion> {
         self.connection
             .delete_property(self.window, self.property)
             .context("clear X11 clipboard request property")?;
@@ -373,15 +365,15 @@ impl X11 {
                         && event.target == target =>
                 {
                     if event.property == x11rb::NONE {
-                        return Ok(None);
+                        return Ok(Conversion::Refused);
                     }
                     anyhow::ensure!(
                         event.property == self.property,
                         "unexpected X11 clipboard property"
                     );
                     let reply = self.property(MAX_RESUME_BYTES)?;
-                    if let Some(text) = transfer.start(reply, self.incr, &self.targets[..3]) {
-                        return Ok(Some(text));
+                    if let Some(outcome) = transfer.start(reply, self.incr, &self.targets[..3]) {
+                        return Ok(outcome);
                     }
                 },
                 Some(Event::PropertyNotify(event))
@@ -393,8 +385,10 @@ impl X11 {
                     let available = MAX_RESUME_BYTES - transfer.bytes.len();
                     let reply = self.property(available)?;
                     let finished = reply.value.is_empty();
+                    // Once INCR began, the shared property may still receive this
+                    // owner's chunks, so no other target is requested.
                     if let Some(text) = transfer.accept(reply, &self.targets[..3], finished) {
-                        return Ok(Some(text));
+                        return Ok(Conversion::Done(text));
                     }
                 },
                 Some(_) => {},
@@ -415,6 +409,31 @@ impl X11 {
     }
 }
 
+/// The outcome of one X11 target conversion.
+enum Conversion {
+    Done(ClipboardText),
+    /// The owner refused this target with property NONE.
+    Refused,
+    /// The owner answered with one complete, non-INCR property that had the wrong
+    /// type or undecodable text. It was deleted, so nothing more can arrive for it.
+    Unsupported,
+}
+
+/// Try targets in preference order. Only a refused or completely read unsupported
+/// conversion moves on to the next target.
+fn read_targets(
+    targets: impl IntoIterator<Item = Atom>,
+    mut convert: impl FnMut(Atom) -> Result<Conversion>,
+) -> Result<ClipboardText> {
+    for target in targets {
+        match convert(target)? {
+            Conversion::Done(text) => return Ok(text),
+            Conversion::Refused | Conversion::Unsupported => {},
+        }
+    }
+    Ok(ClipboardText::Indeterminate)
+}
+
 #[derive(Default)]
 struct PropertyText {
     bytes: Vec<u8>,
@@ -423,23 +442,29 @@ struct PropertyText {
 }
 
 impl PropertyText {
+    /// Start a transfer from the first property. `None` means an INCR transfer began.
     fn start(
         &mut self,
         reply: xproto::GetPropertyReply,
         incr: Atom,
         utf8: &[Atom],
-    ) -> Option<ClipboardText> {
+    ) -> Option<Conversion> {
+        let done = |text| Some(Conversion::Done(text));
         if reply.type_ != incr {
-            return self.accept(reply, utf8, true);
+            let complete = reply.bytes_after == 0;
+            return match self.accept(reply, utf8, true)? {
+                ClipboardText::Indeterminate if complete => Some(Conversion::Unsupported),
+                text => done(text),
+            };
         }
         let Some(minimum) = reply.value32().and_then(|mut values| values.next()) else {
-            return Some(ClipboardText::Indeterminate);
+            return done(ClipboardText::Indeterminate);
         };
         if reply.value.len() != 4 || reply.bytes_after != 0 {
-            return Some(ClipboardText::Indeterminate);
+            return done(ClipboardText::Indeterminate);
         }
         if minimum as usize > MAX_RESUME_BYTES {
-            return Some(ClipboardText::TooLarge);
+            return done(ClipboardText::TooLarge);
         }
         self.minimum_bytes = Some(minimum as usize);
         None
@@ -490,3 +515,7 @@ fn decode_x11(bytes: Vec<u8>, target: Atom) -> ClipboardText {
 #[cfg(test)]
 #[path = "../../unit/clipboard_capture.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../unit/clipboard_desktop.rs"]
+mod desktop_tests;

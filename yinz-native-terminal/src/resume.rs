@@ -90,16 +90,31 @@ impl NativeResume {
         Ok(record)
     }
 
+    /// Write the record, shedding optional state while it exceeds the record limit:
+    /// first the visual selection, then the primary text, then the regular text.
+    /// Clipboard size alone therefore never fails a record write.
     fn write_with(&mut self, mut write: impl FnMut(&Self) -> Result<()>) -> Result<()> {
-        match write(self) {
-            Err(error)
-                if error.is::<yinz_client::update::resume::RecordTooLarge>()
-                    && self.selection.take().is_some() =>
-            {
-                write(self)
-            },
-            result => result,
+        loop {
+            match write(self) {
+                Err(error)
+                    if error.is::<yinz_client::update::resume::RecordTooLarge>() && self.shed() => {
+                },
+                result => return result,
+            }
         }
+    }
+
+    fn shed(&mut self) -> bool {
+        if self.selection.take().is_some() {
+            return true;
+        }
+        for text in [&mut self.clipboard.primary, &mut self.clipboard.regular] {
+            if matches!(text, ClipboardText::Text(_)) {
+                *text = ClipboardText::Indeterminate;
+                return true;
+            }
+        }
+        false
     }
 }
 

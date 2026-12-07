@@ -6,11 +6,12 @@ use objc2_foundation::{
 };
 use yinz_client::update::resume::MAX_RESUME_BYTES;
 
-pub(super) fn read_text() -> ClipboardText {
+/// Read text from `pasteboard`. Production passes the general pasteboard; tests
+/// pass a uniquely named one.
+pub(super) fn read_text(pasteboard: &NSPasteboard) -> ClipboardText {
     autoreleasepool(|_| {
         // AppKit returns complete objects. This call runs in the disposable reader,
         // and the byte budget is checked before copying a string out of AppKit.
-        let pasteboard = NSPasteboard::generalPasteboard();
         let Some(items) = pasteboard.pasteboardItems() else {
             return ClipboardText::Indeterminate;
         };
