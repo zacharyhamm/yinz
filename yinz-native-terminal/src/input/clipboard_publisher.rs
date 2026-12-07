@@ -264,6 +264,9 @@ impl<S: Server> Publisher<S> {
             Kind::Adopt => {
                 self.handoff = None;
                 self.idle_sent = false;
+                // The adopting controller numbers its writes from 1: a later Idle names only
+                // writes it sent.
+                self.last_id = 0;
                 self.reply(ready_frame())?;
             },
             Kind::Release => {
@@ -723,6 +726,13 @@ struct Running {
     settle_sent: bool,
 }
 
+impl Running {
+    /// The publisher reported Idle for the last write sent, and every sent write is answered.
+    fn idle_after_last_write(&self) -> bool {
+        self.idle == Some(self.last_sent) && self.in_flight.is_empty()
+    }
+}
+
 /// How the controller starts a publisher.
 enum Launcher {
     Executable(PathBuf),
@@ -978,6 +988,9 @@ impl Worker {
                     return;
                 };
                 let (_, target, generation) = running.in_flight.remove(position);
+                // A valid Idle for this write follows its Written; one received before it is
+                // stale, such as a publisher's Idle naming an earlier controller's write.
+                running.idle = None;
                 let outcome = Outcome::decode(frame.payload.first().copied().unwrap_or(2));
                 {
                     let mut state = self.shared.lock();
@@ -1102,9 +1115,10 @@ impl Worker {
             }
             // Shut down only for an Idle that names the last write sent while nothing is
             // queued: a stale Idle is ignored and the newer write is served.
-            let idle = self.running.as_ref().is_some_and(|running| {
-                running.idle == Some(running.last_sent) && running.in_flight.is_empty()
-            });
+            let idle = self
+                .running
+                .as_ref()
+                .is_some_and(Running::idle_after_last_write);
             if idle {
                 let queued = {
                     let state = self.shared.lock();

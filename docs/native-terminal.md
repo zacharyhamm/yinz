@@ -1045,11 +1045,20 @@ Host queries do not receive clipboard contents.
 ### Clipboard publisher
 
 On Linux, a window's copies normally go through arboard, whose selection
-ownership lives in the window process and ends with it. With
+ownership lives in the window process. When the window closes, arboard makes a
+best-effort X11 `SAVE_TARGETS` handoff to a running clipboard manager. With
 `clipboard_publisher true`, copies instead go to a separate publisher process,
-which keeps serving them after the window closes, until another program takes
-the selection. The option is off by default, takes a plain boolean, and is read
-again on reload. It is ignored on macOS.
+which serves them until another program takes the selection or the window
+closes. The option is off by default, takes a plain boolean, and is read again
+on reload. It is ignored on macOS.
+
+The publisher does not outlive its window. Closing the window shuts it down, and
+if the window process dies, the publisher sees its control socket close. Either
+way it releases every selection it holds. Publisher mode makes no `SAVE_TARGETS`
+handoff, so a clipboard manager keeps a copy after the window closes only if it
+already took the selection itself. Keeping offers served across a change of
+controller is limited to an internal settle, detach and adopt seam reserved for
+executable replacement (#333), which no window uses yet.
 
 The publisher is the `yinz` executable started with the internal
 `--native-clipboard-publisher` argument. It is controlled only through a socket
@@ -1069,9 +1078,11 @@ space limit, and connects only to the display the window itself uses:
   larger than one core request. It does not enable BIG-REQUESTS.
 
 A refused binding is reported once; the window then copies and pastes through
-its own in-memory clipboard. Offers are limited to 4 MiB. A write that the
-publisher has not received completely within 2 seconds is discarded and leaves
-the previous offer in place. The publisher serves at most 16 transfers at once,
+its own in-memory clipboard. Offers are limited to 4 MiB. The publisher
+discards a write it has not received completely within 2 seconds and keeps its
+previous offer. The window gives up on such a write at the same deadline: it
+stops the publisher, so the previous offer is gone as well, and the next copy
+starts a new one. The publisher serves at most 16 transfers at once,
 each for at most 5 seconds. Once another program owns every selection the
 publisher held, it reports idle and the window shuts it down; the next copy
 starts a new one. A paste from the window first waits up to 2 seconds for the

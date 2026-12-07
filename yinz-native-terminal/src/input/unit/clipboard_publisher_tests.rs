@@ -2,6 +2,7 @@ use super::protocol::{self, Frame, FrameReader, Kind, Next, Outcome, FRAME_DEADL
 use super::*;
 use crate::input::clipboard_helper::WaylandSeat;
 use std::sync::mpsc;
+use yinz_test_support::{default_timeout, Watched};
 
 const REGULAR: ClipboardTarget = ClipboardTarget::Regular;
 const PRIMARY: ClipboardTarget = ClipboardTarget::Primary;
@@ -354,9 +355,13 @@ fn clipboard_publisher_coalesced_pending_writes_acknowledge_together() {
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let release_rx = Arc::new(Mutex::new(release_rx));
     let (writes_tx, writes_rx) = mpsc::channel();
+    let launched = Watched::new(false);
     let launch = {
         let release_rx = release_rx.clone();
+        let launched = launched.clone();
         move || {
+            // The controller launches only after taking the pending write it will send.
+            *launched.lock() = true;
             let (controller, mut publisher) = pair();
             let release_rx = release_rx.clone();
             let writes_tx = writes_tx.clone();
@@ -385,8 +390,12 @@ fn clipboard_publisher_coalesced_pending_writes_acknowledge_together() {
     };
     let handle = PublisherHandle::scripted(context(), launch).unwrap();
     handle.submit(REGULAR, "A");
-    // Let the controller take A and block in its spawn.
-    std::thread::sleep(Duration::from_millis(200));
+    // The controller has taken A and blocks in its spawn until the publisher is released.
+    launched.wait_until(
+        "the controller to launch for A",
+        default_timeout(),
+        |launched| launched.then_some(()),
+    );
     handle.submit(REGULAR, "B");
     let waiter_b = handle.waiter(REGULAR);
     handle.submit(REGULAR, "C");
@@ -470,21 +479,78 @@ fn clipboard_publisher_detaches_for_handoff_and_is_adopted() {
     let handoff = handle
         .detach_for_handoff(Duration::from_millis(1500))
         .unwrap();
-    let seen: Vec<_> = frames_rx.try_iter().collect();
+    // The controller returns once its frames are written; the script records them afterwards.
+    let receive_frames = |count: usize| -> Vec<_> {
+        (0..count)
+            .map(|_| frames_rx.recv_timeout(default_timeout()).unwrap())
+            .collect()
+    };
     assert_eq!(
-        seen,
+        receive_frames(3),
         vec![(Kind::Write, 1), (Kind::Settle, 0), (Kind::Handoff, 1500)]
     );
     let adopted = PublisherHandle::adopt_scripted(context(), handoff).unwrap();
-    assert_eq!(
-        frames_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-        (Kind::Adopt, 0)
-    );
+    assert_eq!(receive_frames(1), vec![(Kind::Adopt, 0)]);
     adopted.submit(REGULAR, "after");
     assert!(adopted.waiter(REGULAR).wait(soon()));
     drop(adopted);
-    let rest: Vec<_> = frames_rx.try_iter().collect();
-    assert_eq!(rest, vec![(Kind::Write, 1), (Kind::Shutdown, 0)]);
+    assert_eq!(
+        receive_frames(2),
+        vec![(Kind::Write, 1), (Kind::Shutdown, 0)]
+    );
+}
+
+#[test]
+fn clipboard_publisher_adopted_controller_ignores_a_stale_idle_for_a_reused_id() {
+    let (control, _publisher) = pair();
+    let mut worker = Worker::new(
+        Launcher::Scripted(Arc::new(|| panic!("the test installs its publisher"))),
+        context(),
+        None,
+    )
+    .unwrap();
+    // An adopted controller's first write reuses id 1, which the publisher's Idle named for the
+    // previous controller's last write. That Idle arrives before the new write is answered.
+    worker.running = Some(Running {
+        pid: None,
+        control,
+        reader: FrameReader::default(),
+        in_flight: vec![(1, REGULAR, 1)],
+        last_sent: 1,
+        idle: None,
+        settle_sent: false,
+    });
+    worker.handle_reply(Frame::new(Kind::Idle, 0, 1, vec![]));
+    worker.handle_reply(Frame::new(Kind::Written, 0, 1, vec![Outcome::Owned as u8]));
+    let running = worker.running.as_ref().unwrap();
+    assert!(running.in_flight.is_empty());
+    assert!(
+        !running.idle_after_last_write(),
+        "a stale Idle must not shut down the publisher that owns the new copy"
+    );
+    // The Idle sent after the write is answered still permits shutdown.
+    worker.handle_reply(Frame::new(Kind::Idle, 0, 1, vec![]));
+    assert!(worker.running.as_ref().unwrap().idle_after_last_write());
+}
+
+#[test]
+fn clipboard_publisher_adopt_restarts_the_idle_write_ids() {
+    let (mut control, thread) = serve_fake(FakeServer::default());
+    let mut reader = FrameReader::default();
+    assert_eq!(receive(&mut control, &mut reader).kind, Kind::Idle);
+    send(&mut control, Kind::Write, 0, 5, b"kept");
+    assert_eq!(receive(&mut control, &mut reader).kind, Kind::Written);
+    send(&mut control, Kind::Handoff, 0, 5_000, &[]);
+    send(&mut control, Kind::Adopt, 0, 0, &[]);
+    assert_eq!(receive(&mut control, &mut reader).kind, Kind::Ready);
+    // After adoption, Idle names no write of the adopting controller, not the earlier write 5.
+    send(&mut control, Kind::Release, 0, 0, &[]);
+    assert_eq!(
+        receive(&mut control, &mut reader),
+        Frame::new(Kind::Idle, 0, 0, vec![])
+    );
+    send(&mut control, Kind::Shutdown, 0, 0, &[]);
+    thread.join().unwrap().unwrap();
 }
 
 #[test]
