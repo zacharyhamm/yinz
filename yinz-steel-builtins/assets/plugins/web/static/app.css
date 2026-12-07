@@ -589,6 +589,9 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   grid-template-columns: clamp(300px, 33.333%, 420px) minmax(0, 1fr) 0;
   grid-template-rows: minmax(calc(var(--command-height) + var(--top-chrome)), auto) minmax(0, 1fr);
 }
+.desktop-workbench:has(> .workbench-bar > .workbench-confirm) {
+  grid-template-rows: max-content minmax(min(1rem, 15dvh), 1fr);
+}
 .desktop-workbench > .list-page { grid-area: 2 / 1; --list-header-height: 0px; }
 .desktop-workbench > .detail-page {
   grid-area: 2 / 2;
@@ -615,8 +618,11 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   position: relative;
   z-index: 8;
 }
-/* Let enlarged confirmation text size the row while keeping the commands inline. */
-.workbench-bar:has(> .workbench-confirm) { container-type: inline-size; }
+/* Let the confirmation size the row without centering its text in a clipped track. */
+.workbench-bar:has(> .workbench-confirm) {
+  container-type: inline-size;
+  min-height: calc(var(--command-height) + var(--top-chrome));
+}
 .workbench-bar:has(> .workbench-confirm) > :is(.workbench-title, .workbench-session) { flex: 1 0 0; }
 @media (pointer: fine) {
   .desktop-workbench { --command-height: 40px; }
@@ -723,6 +729,19 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 .workbench-confirm > span { white-space: normal; }
 .workbench-confirm > .button { line-height: 1; }
+@media (max-height: 180px) {
+  /* Give the enlarged question room to fit on one line in a short workbench. */
+  .workbench-bar:has(> .workbench-confirm) {
+    gap: 1px;
+    padding-inline: calc(5px + var(--safe-left)) calc(5px + var(--safe-right));
+  }
+  .workbench-bar:has(> .workbench-confirm) > .workbench-session {
+    padding: 0;
+    border: 0;
+    line-height: 1;
+  }
+  .workbench-confirm > span { letter-spacing: -0.1ch; }
+}
 #workbench-logout-progress { min-width: 0; line-height: 1; overflow: hidden; text-overflow: ellipsis; }
 .workbench-disclosure { position: relative; flex: none; display: flex; gap: inherit; }
 .workbench-popover {

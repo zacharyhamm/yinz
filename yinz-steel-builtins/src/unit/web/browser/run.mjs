@@ -5340,6 +5340,7 @@ async function backThroughHistory(open) {
 
 async function workbenchGeometry(page, width, coarse, {
   confirm = false, waiting = 5, pushError = false, enlarged = false, distinctSignals = false,
+  minPaneHeight = 1,
 } = {}) {
   const geometry = await page.evaluate(() => {
     const bar = document.getElementById('workbench-bar');
@@ -5355,7 +5356,7 @@ async function workbenchGeometry(page, width, coarse, {
     const prompt = bar.querySelector('.workbench-confirm > span');
     const pane = (selector) => {
       const rect = document.querySelector(selector).getBoundingClientRect();
-      return { top: rect.top, right: rect.right, bottom: rect.bottom };
+      return { top: rect.top, right: rect.right, bottom: rect.bottom, height: rect.height };
     };
     return {
       y: box.y, width: box.width, height: box.height,
@@ -5392,7 +5393,8 @@ async function workbenchGeometry(page, width, coarse, {
   const fitsHeight = confirm && enlarged ? geometry.height >= baseHeight : geometry.height === baseHeight;
   check(geometry.y === 0 && geometry.width === width && geometry.documentWidth === width && fitsHeight &&
     [geometry.list, geometry.detail].every((pane) =>
-      Math.abs(pane.top - geometry.height) < 0.1 && Math.abs(pane.bottom - geometry.heightOfWindow) < 0.1) &&
+      pane.height >= minPaneHeight && Math.abs(pane.top - geometry.height) < 0.1 &&
+      Math.abs(pane.bottom - geometry.heightOfWindow) < 0.1) &&
     Math.abs(geometry.detail.right - width) < 0.1, `workbench row and body geometry at ${width}px: ${JSON.stringify(geometry)}`);
   check(geometry.fine !== coarse && geometry.coarse === coarse, 'Firefox did not emulate the requested pointer type');
   const iconFor = (id) => geometry.buttons.some((button) => button.id === id && button.icon);
@@ -5728,6 +5730,23 @@ async function workbenchPush(open, enlarged = false) {
         await page.setViewportSize({ width: 1100, height: 720 });
         await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, pushError: true, enlarged });
         check(await cancelFocused(), 'resizing the enlarged command row moved focus away from Cancel');
+      }
+      if (enlarged === 72) {
+        for (const [height, minPaneHeight] of [[152, 44], [110, 20]]) {
+          await page.setViewportSize({ width: 1100, height });
+          await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, pushError: true, enlarged, minPaneHeight });
+          check(await cancelFocused(), 'shortening the viewport moved focus away from Cancel');
+          check(await page.evaluate(() => document.scrollingElement.scrollHeight === innerHeight),
+            'the enlarged confirmation changed the document into a scrollport');
+        }
+        await page.keyboard.press('Escape');
+        await page.locator('.workbench-confirm').waitFor({ state: 'detached' });
+        check(await activeId(page) === 'logout-all', 'Escape in the short workbench lost focus');
+        await workbenchGeometry(page, 1100, true, { waiting: 52, pushError: true, enlarged });
+        await page.keyboard.press('Enter');
+        check(await cancelFocused(), 'reopening confirmation in the short workbench did not focus Cancel');
+        check(await fetchCount(page, '/api/logout-all', 'POST') === 0, 'resizing with confirmation open revoked a sign-in');
+        await page.setViewportSize({ width: 1100, height: 720 });
       }
       await status.tap();
       const metadata = page.locator('#workbench-metadata');
