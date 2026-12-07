@@ -119,19 +119,23 @@ fn server_client_contract() {
         .spawn(|| {
             test_client_messages();
             test_server_messages();
+            test_native_update_messages();
 
             // Coverage is asserted inside the same thread, and after both halves have run, so it
             // sees every invocation regardless of the order the test harness picks. The
             // invocations below are hand-written values; without this, adding a variant to
             // either enum and forgetting to test it is silent.
-            let retired = ClientToServerMsg::RetiredArrangePanesByProject;
-            let variant = <&'static str as From<&ClientToServerMsg>>::from(&retired);
-            let wire =
-                crate::client_server_contract::client_server_contract::ClientToServerMsg::try_from(
-                    retired,
+            for marker in [
+                ClientToServerMsg::RetiredArrangePanesByProject,
+                ClientToServerMsg::RefusedNativeUpdate,
+            ] {
+                let variant = <&'static str as From<&ClientToServerMsg>>::from(&marker);
+                assert!(
+                    crate::ipc::ProtoClientToServerMsg::try_from(marker).is_err(),
+                    "the {variant} marker is receive-only"
                 );
-            assert!(wire.is_err(), "the retired marker is receive-only");
-            record_covered(Which::Client, variant);
+                record_covered(Which::Client, variant);
+            }
             let uncovered = uncovered_variants(Which::Client, ClientToServerMsg::VARIANTS);
             assert!(
                 uncovered.is_empty(),
@@ -148,6 +152,73 @@ fn server_client_contract() {
         .expect("failed to spawn roundtrip test thread")
         .join()
         .expect("roundtrip test thread panicked");
+}
+
+fn test_native_update_messages() {
+    use yinz_types::{
+        internal_ids::TerminalId,
+        session_update::ServerIdentity,
+        update_client::{
+            NativeBaselineHeader, NativeClaim, NativeControl, NativeControlKind, NativeGrant,
+            NativeMeasurement, NativeProjectionRefusal, NativeProjectionRefusalReason,
+            NATIVE_RESUME_REVISION,
+        },
+    };
+
+    let grant = NativeGrant {
+        revision: NATIVE_RESUME_REVISION,
+        operation: "8a2328e7-6ecc-4ecb-9534-31228ac5a5ad".into(),
+        source_client: ClientId::new(7),
+        claim: NativeClaim {
+            attempt: "80b18ee3-2902-4134-98a2-80989dba2280".parse().unwrap(),
+            generation: 2,
+            destination: ServerIdentity {
+                server_pid: 101,
+                server_instance: "destination".into(),
+            },
+        },
+    };
+    let measurement = NativeMeasurement {
+        revision: 3,
+        cols: 80,
+        rows: 24,
+        window_pixels: Some([800, 480]),
+        cell_pixels: Some([10, 20]),
+    };
+    let baseline = NativeBaselineHeader {
+        grant: grant.clone(),
+        measurement,
+        sequence: 4,
+        receipt: "7fd3af5d-e624-4b43-98ae-0f39c2f0d92c".parse().unwrap(),
+        tab: TabId::new(8),
+        pane: PaneId::Terminal(TerminalId::new(1)),
+    };
+    for control in [
+        NativeControlKind::Measure(measurement),
+        NativeControlKind::Ack {
+            measurement: measurement.revision,
+            sequence: baseline.sequence,
+            receipt: baseline.receipt,
+        },
+        NativeControlKind::Cancel,
+    ] {
+        test_client_roundtrip!(ClientToServerMsg::NativeUpdateControl(NativeControl {
+            grant: grant.clone(),
+            control,
+        }));
+    }
+    test_server_roundtrip!(ServerToClientMsg::NativeUpdateGrant(grant.clone()));
+    test_server_roundtrip!(ServerToClientMsg::NativeUpdateBaseline {
+        header: baseline,
+        frame: vec![0, 1, 255],
+    });
+    test_server_roundtrip!(ServerToClientMsg::NativeUpdateProjectionRefused(
+        NativeProjectionRefusal {
+            grant,
+            measurement: measurement.revision,
+            reason: NativeProjectionRefusalReason::PaneTextUnavailable,
+        }
+    ));
 }
 
 /// `yinz plugin -- file:keys.scm` is parsed in the client and loaded in the server, so the name
