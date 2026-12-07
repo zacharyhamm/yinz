@@ -56,3 +56,47 @@ fn native_promotion_debug_redacts_the_attempt_and_receipt() {
         ticket
     );
 }
+
+fn grant(attempt: u128, generation: u32, pid: u32, instance: &str) -> NativeClaim {
+    NativeClaim {
+        attempt: uuid::Uuid::from_u128(attempt),
+        generation,
+        destination: crate::session_update::ServerIdentity {
+            server_pid: pid,
+            server_instance: instance.into(),
+        },
+    }
+}
+
+#[test]
+fn native_input_grant_fingerprint_is_stable_and_covers_every_field() {
+    let base = grant(7, 3, 40, "instance-a");
+    let fingerprint = base.fingerprint();
+    assert_eq!(fingerprint, grant(7, 3, 40, "instance-a").fingerprint());
+    assert_eq!(fingerprint.len(), 64);
+    assert!(fingerprint
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+    for changed in [
+        grant(8, 3, 40, "instance-a"),
+        grant(7, 4, 40, "instance-a"),
+        grant(7, 3, 41, "instance-a"),
+        grant(7, 3, 40, "instance-b"),
+    ] {
+        assert_ne!(changed.fingerprint(), fingerprint, "{changed:?}");
+    }
+    // The length prefix keeps the pid/instance boundary unambiguous.
+    assert_ne!(
+        grant(7, 3, 40, "").fingerprint(),
+        grant(7, 3, 0, "").fingerprint()
+    );
+}
+
+#[test]
+fn native_input_grant_fingerprint_never_reveals_the_attempt_in_debug() {
+    let claim = grant(0xfeed_beef, 3, 40, "instance-a");
+    let debug = format!("{claim:?}");
+    assert!(!debug.contains(&claim.attempt.to_string()));
+    assert!(!debug.contains(&claim.attempt.simple().to_string()));
+    assert!(!debug.contains(&claim.fingerprint()));
+}

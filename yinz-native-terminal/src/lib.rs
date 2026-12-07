@@ -203,6 +203,21 @@ pub fn reopen_native(
     window::reopen::run_resume(paths, state, claim, stream, socket)
 }
 
+/// Refuse a verified bound input from the leased entry without consuming it. Its original,
+/// backup, consumption marker and attempt entry stay unchanged: wiring bound records to window
+/// admission belongs to the update coordinator (#257).
+pub fn refuse_bound_native_input(
+    _: std::sync::Arc<yinz_runtime::RuntimePaths>,
+    input: yinz_client::update::resume::NativeInput,
+) -> anyhow::Result<i32> {
+    resume::NativeResume::decode_bound(&input)?;
+    anyhow::bail!(
+        yinz_client::update::resume::NativeInputError::UnsupportedRecord(
+            "this build does not admit bound native resume inputs"
+        )
+    )
+}
+
 pub mod host_reply;
 
 /// Attach over an established Yinz forward. The transport owner supplies the stream and its origin.

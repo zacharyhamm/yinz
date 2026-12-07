@@ -708,6 +708,192 @@ fn native_reopen_refuses_dead_session_without_resurrection() {
     native_reopen_cli("src/unit/fixtures/client-resume-native-v3.json", "dead");
 }
 
+/// A private runtime for running a copy of the built binary through the native input entry.
+#[cfg(feature = "native-terminal")]
+struct NativeEntryRuntime {
+    root: tempfile::TempDir,
+    binary: PathBuf,
+}
+
+#[cfg(feature = "native-terminal")]
+impl NativeEntryRuntime {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::Builder::new()
+            .prefix("yne-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        for name in [
+            "bin", "home", "tmp", "config", "data", "cache", "runtime", "records",
+        ] {
+            let directory = root.path().join(name);
+            fs::create_dir(&directory).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let built = Fixture::built_binary();
+        assert!(
+            built.is_file(),
+            "build the worktree binary before running this test"
+        );
+        let binary = root.path().join("bin/yinz");
+        yinz_test_support::copy_executable(&built, &binary);
+        Self { root, binary }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.binary);
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        for (key, directory) in [
+            ("HOME", "home"),
+            ("TMPDIR", "tmp"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_RUNTIME_DIR", "runtime"),
+        ] {
+            command.env(key, self.root.path().join(directory));
+        }
+        command
+            .current_dir(self.root.path().join("home"))
+            .stdin(Stdio::null());
+        command
+    }
+}
+
+/// Entry names, inodes and bytes of a native record directory.
+#[cfg(feature = "native-terminal")]
+fn native_record_snapshot(record: &Path) -> Vec<(std::ffi::OsString, u64, Vec<u8>)> {
+    let mut entries: Vec<_> = fs::read_dir(record.parent().unwrap())
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name(),
+                entry.metadata().unwrap().ino(),
+                fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+#[test]
+#[cfg(feature = "native-terminal")]
+fn native_input_entry_support_probe_is_exact() {
+    let runtime = NativeEntryRuntime::new();
+    let output = runtime
+        .command()
+        .arg(yinz_types::update_client::NATIVE_INPUT_SUPPORT_ARG)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "{\"record\":4,\"unleased\":[3],\"attempt\":1,\"entry\":1}\n"
+    );
+    yinz_client::update::resume::PinnedExecutable::open(&runtime.binary)
+        .unwrap()
+        .check_support()
+        .unwrap();
+}
+
+#[test]
+#[cfg(feature = "native-terminal")]
+fn native_input_entry_refuses_bound_records_without_a_valid_lease_and_never_consumes() {
+    use yinz_client::update::resume::{BoundRecord, Direction, ExecutableIdentity, Executables};
+    let runtime = NativeEntryRuntime::new();
+    let fixture: serde_json::Value = serde_json::from_slice(
+        &fs::read("src/unit/fixtures/client-resume-native-v3.json").unwrap(),
+    )
+    .unwrap();
+    let state = &fixture["state"];
+    let identity = ExecutableIdentity::of_path(&runtime.binary).unwrap();
+    let mut record = BoundRecord::create_in(
+        &runtime.root.path().join("records"),
+        state["operation"].as_str().unwrap().parse().unwrap(),
+        ClientId::new(u32::try_from(state["source_client"].as_u64().unwrap()).unwrap()),
+        Executables {
+            forward: identity,
+            rollback: identity,
+        },
+        state,
+    )
+    .unwrap();
+    let grant = yinz_types::update_client::NativeClaim {
+        attempt: uuid::Uuid::from_u128(0x361),
+        generation: 1,
+        destination: yinz_types::session_update::ServerIdentity {
+            server_pid: 1,
+            server_instance: "native-entry".into(),
+        },
+    };
+    let ticket = record.authorize(Direction::Forward, &grant).unwrap();
+    let path = record.path();
+    let before = native_record_snapshot(&path);
+    let leased = ticket.entry_args();
+    let mut wrong_revision = leased.clone();
+    wrong_revision[1] = "2".into();
+    let malformed = leased[..leased.len() - 1].to_vec();
+    let mut stale = leased.clone();
+    stale[4] = "2".into();
+    for (name, args, expected, code) in [
+        (
+            "no expectation",
+            vec![],
+            "bound native records require a leased entry",
+            "unsupported-record",
+        ),
+        (
+            "wrong revision",
+            wrong_revision,
+            "unsupported native entry revision",
+            "unsupported-entry",
+        ),
+        (
+            "malformed",
+            malformed,
+            "malformed native entry arguments",
+            "unsupported-entry",
+        ),
+        (
+            "stale attempt",
+            stale,
+            "attempt is no longer authorized",
+            "stale-attempt",
+        ),
+        // The production callback validates the verified state, then refuses bound input
+        // without consuming anything: admission of bound records belongs to #257.
+        (
+            "valid lease",
+            leased,
+            "this build does not admit bound native resume inputs",
+            "unsupported-record",
+        ),
+    ] {
+        let output = runtime
+            .command()
+            .arg(yinz_types::update_client::RESUME_ARG)
+            .arg(&path)
+            .args(&args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{name}: {output:?}");
+        assert!(stderr.contains(expected), "{name}: {stderr}");
+        // The machine-readable refusal is the last stderr line.
+        assert_eq!(
+            stderr.lines().last(),
+            Some(format!("code={code}").as_str()),
+            "{name}: {stderr}"
+        );
+        assert_eq!(native_record_snapshot(&path), before, "{name}");
+    }
+    assert!(record.discard().complete());
+}
+
 /// Run the built reader entry with `args` on a private socket pair, after writing
 /// an optional request frame, and return its exit status and every byte it wrote.
 #[cfg(all(feature = "native-terminal", target_os = "linux"))]

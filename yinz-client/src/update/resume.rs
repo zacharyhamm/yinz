@@ -1,5 +1,13 @@
 //! Private records shared by ANSI replacement and the native-window entry point.
+pub mod native_input;
+
 use super::{read_bounded, run_resume};
+pub use native_input::{
+    discard_unclaimed, entry_failure_report, input_error, open_input, support_report, Admitted,
+    AttemptTicket, BoundRecord, CleanupOutcome, Direction, EntryArgs, EntryOutcome,
+    ExecutableIdentity, Executables, NativeBinding, NativeInput, NativeInputError,
+    PinnedExecutable, ProbeReport, Relinquished, Role, ENTRY_CODE_PREFIX,
+};
 use nix::{
     fcntl::{openat, Flock, FlockArg, OFlag},
     sys::stat::{fstatat, Mode},
@@ -25,8 +33,12 @@ const FILE_PREFIX: &str = ".yinz-client-resume-";
 const NATIVE_FILE: &str = ".yinz-client-resume-native";
 const DIR_PREFIX: &str = ".yr-";
 pub const MAX_RESUME_BYTES: usize = 4 * 1024 * 1024;
-/// Version 3 carries the destination-issued grant. Versions 1 and 2 are historical.
+/// Version 3 carries the destination-issued grant and is reopened through the unleased entry.
+/// Versions 1 and 2 are historical.
 pub const NATIVE_RECORD_VERSION: u32 = 3;
+/// The bound record written for executable replacement and rollback. Only the leased entry
+/// accepts it.
+pub const BOUND_RECORD_VERSION: u32 = 4;
 #[derive(Debug)]
 pub struct RecordTooLarge;
 
@@ -186,6 +198,7 @@ struct NativeEnvelope<T> {
 enum Kind {
     Ansi,
     Native,
+    Bound,
     HistoricalNative(u64),
 }
 
@@ -199,6 +212,12 @@ fn kind(bytes: &[u8]) -> Result<Kind> {
                 && version.as_u64() == Some(u64::from(NATIVE_RECORD_VERSION)) =>
         {
             Ok(Kind::Native)
+        },
+        (Some(kind), Some(version))
+            if kind.as_str() == Some("native")
+                && version.as_u64() == Some(u64::from(BOUND_RECORD_VERSION)) =>
+        {
+            Ok(Kind::Bound)
         },
         (Some(kind), Some(version))
             if kind.as_str() == Some("native")
@@ -231,8 +250,39 @@ fn validate_owner(file: &File, expected_uid: u32) -> Result<std::fs::Metadata> {
     Ok(metadata)
 }
 
-/// Inspect the discriminator before opening a terminal. Native callers must claim and decode
-/// again under the file lock before using the body or making any window/IPC side effects.
+/// The native callbacks of the `--resume-client` entry. Each runs only after every input check
+/// passed, and it alone decides whether to consume its input.
+pub struct NativeCallbacks<'a> {
+    /// Receives a claimed v3 record from the unleased entry.
+    pub reopen: Box<dyn FnOnce(Arc<RuntimePaths>, NativeClaim) -> Result<i32> + 'a>,
+    /// Receives a verified bound input from the leased entry.
+    pub admit: Box<dyn FnOnce(Arc<RuntimePaths>, NativeInput) -> Result<i32> + 'a>,
+}
+
+/// The `--resume-client` entry shared by the yinz executable and test fixtures. `args` follow
+/// the flag: a record path, optionally followed by the leased `--native-entry <revision>
+/// --native-expect <direction> <sequence> <fingerprint>` arguments. Malformed or unsupported
+/// arguments are refused before any record entry is opened. Without `native`, native records
+/// and leased entries are refused.
+pub fn entry(
+    paths: Arc<RuntimePaths>,
+    args: &[OsString],
+    native: Option<NativeCallbacks<'_>>,
+) -> Result<i32> {
+    let EntryArgs { path, expectation } = EntryArgs::parse(args)?;
+    match (expectation, native) {
+        (None, Some(native)) => dispatch_resume(paths, &path, native.reopen),
+        (None, None) => resume_client(paths, &path),
+        (Some(_), None) => bail!("this build does not support native client resume"),
+        (Some(expectation), Some(native)) => {
+            (native.admit)(paths, open_input(&path, &expectation)?)
+        },
+    }
+}
+
+/// The unleased entry. Inspect the discriminator before opening a terminal. Native callers must
+/// claim and decode again under the file lock before using the body or making any window/IPC
+/// side effects. Bound records require the leased entry and are refused here untouched.
 pub fn dispatch_resume(
     paths: Arc<RuntimePaths>,
     path: &Path,
@@ -248,6 +298,9 @@ pub fn dispatch_resume(
     let bytes = read_bounded(file, MAX_RESUME_BYTES as u64)?;
     match kind(&bytes)? {
         Kind::Native => native(paths, NativeClaim::open(path)?),
+        Kind::Bound => bail!(NativeInputError::UnsupportedRecord(
+            "bound native records require a leased entry"
+        )),
         Kind::HistoricalNative(version) => {
             let _claim = NativeClaim::open(path)?;
             bail!("historical native resume v{version} records cannot be reopened")
@@ -266,6 +319,42 @@ pub fn resume_client(paths: Arc<RuntimePaths>, path: &Path) -> Result<i32> {
     })
 }
 
+/// Open a record directory without following a final symbolic link, and require this user's
+/// ownership and mode 0700.
+fn pin_directory(directory: &Path) -> Result<File> {
+    let parent = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(directory)
+        .context("pin native resume directory")?;
+    let metadata = parent
+        .metadata()
+        .context("inspect native resume directory")?;
+    anyhow::ensure!(
+        metadata.uid() == geteuid().as_raw() && metadata.mode() & 0o7777 == 0o700,
+        "native resume directory must be owned by this user with mode 0700"
+    );
+    Ok(parent)
+}
+
+/// Create a fresh `.yr-*` 0700 directory under a root owned by this user that no one else can
+/// write. The caller owns its removal.
+fn create_private_dir(root: &Path) -> Result<PathBuf> {
+    let root = root.canonicalize().context("resolve native resume root")?;
+    let metadata = root.metadata().context("inspect native resume root")?;
+    let uid = geteuid().as_raw();
+    anyhow::ensure!(
+        metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o022 == 0,
+        "unsafe native resume root"
+    );
+    let dir = tempfile::Builder::new()
+        .prefix(DIR_PREFIX)
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(root)
+        .context("create private native resume directory")?;
+    Ok(dir.into_path())
+}
+
 struct RecordEntry {
     parent: File,
     directory: PathBuf,
@@ -281,18 +370,7 @@ impl RecordEntry {
             .filter(|path| !path.as_os_str().is_empty())
             .context("missing native resume directory")?
             .to_owned();
-        let parent = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
-            .open(&directory)
-            .context("pin native resume directory")?;
-        let metadata = parent
-            .metadata()
-            .context("inspect native resume directory")?;
-        anyhow::ensure!(
-            metadata.uid() == geteuid().as_raw() && metadata.mode() & 0o7777 == 0o700,
-            "native resume directory must be owned by this user with mode 0700"
-        );
+        let parent = pin_directory(&directory)?;
         Ok(Self {
             parent,
             directory,
@@ -345,8 +423,8 @@ impl RecordEntry {
     }
 }
 
-/// A cooperative, exclusive claim pinned to the actual directory entry. Drop releases the
-/// lock without consuming the state so a failed launch can be retried.
+/// A cooperative, exclusive claim on a v3 record, pinned to the actual directory entry.
+/// Drop releases the lock without consuming the state so a failed launch can be retried.
 pub struct NativeClaim {
     entry: RecordEntry,
     file: Flock<File>,
@@ -406,8 +484,9 @@ impl NativeClaim {
     }
 }
 
-/// A private native record owned by the capturing caller. Failure removes only the
-/// original entry and an empty directory, retaining any unexpected replacement entry.
+/// A private v3 native record owned by the capturing caller. Failure removes only
+/// the original entry and an empty directory, retaining any unexpected replacement entry.
+/// Executable replacement writes a [`BoundRecord`] instead.
 pub struct NativeRecord {
     entry: RecordEntry,
     file: File,
@@ -421,28 +500,26 @@ impl NativeRecord {
     }
 
     fn create_at(root: &Path) -> Result<Self> {
-        let root = root.canonicalize().context("resolve native resume root")?;
-        let metadata = root.metadata().context("inspect native resume root")?;
-        let uid = geteuid().as_raw();
-        anyhow::ensure!(
-            metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o022 == 0,
-            "unsafe native resume root"
-        );
-        let dir = tempfile::Builder::new()
-            .prefix(DIR_PREFIX)
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(root)
-            .context("create private native resume directory")?;
-        let entry = RecordEntry::open(&dir.path().join(NATIVE_FILE))?;
-        let file: File = openat(
+        let dir = create_private_dir(root)?;
+        let entry = match RecordEntry::open(&dir.join(NATIVE_FILE)) {
+            Ok(entry) => entry,
+            Err(error) => {
+                let _ = std::fs::remove_dir(&dir);
+                return Err(error);
+            },
+        };
+        let file: File = match openat(
             &entry.parent,
             entry.name.as_os_str(),
             OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC,
             Mode::S_IRUSR | Mode::S_IWUSR,
-        )
-        .context("create native resume state")?
-        .into();
-        let _ = dir.into_path();
+        ) {
+            Ok(fd) => fd.into(),
+            Err(error) => {
+                let _ = std::fs::remove_dir(&dir);
+                return Err(error).context("create native resume state");
+            },
+        };
         Ok(Self { entry, file })
     }
 

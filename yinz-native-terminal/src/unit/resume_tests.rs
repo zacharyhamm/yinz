@@ -315,3 +315,108 @@ fn native_resume_memory_clipboard_beyond_the_limit_still_records() {
     assert_eq!(decoded["clipboard"]["regular"], "indeterminate");
     assert_eq!(decoded["clipboard"]["primary"], "indeterminate");
 }
+
+fn bound_input(
+    root: &std::path::Path,
+    operation: uuid::Uuid,
+    source_client: ClientId,
+) -> (
+    yinz_client::update::resume::BoundRecord,
+    yinz_client::update::resume::NativeInput,
+) {
+    use yinz_client::update::resume::{
+        open_input, BoundRecord, Direction, ExecutableIdentity, Executables,
+    };
+    let running = ExecutableIdentity::current().unwrap();
+    let state = serde_json::to_value(fixture()).unwrap();
+    let mut record = BoundRecord::create_in(
+        root,
+        operation,
+        source_client,
+        Executables {
+            forward: running,
+            rollback: running,
+        },
+        &state,
+    )
+    .unwrap();
+    let grant = yinz_types::update_client::NativeClaim {
+        attempt: uuid::Uuid::from_u128(1),
+        generation: 1,
+        destination: yinz_types::session_update::ServerIdentity {
+            server_pid: 1,
+            server_instance: "test".into(),
+        },
+    };
+    let ticket = record.authorize(Direction::Rollback, &grant).unwrap();
+    let input = open_input(&record.path(), &ticket).unwrap();
+    (record, input)
+}
+
+fn record_entries(record: &yinz_client::update::resume::BoundRecord) -> Vec<(String, Vec<u8>)> {
+    let mut entries: Vec<_> = std::fs::read_dir(record.path().parent().unwrap())
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                std::fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+#[test]
+fn native_input_bound_record_from_the_cli_fixture_decodes_and_validates() {
+    let root = tempfile::tempdir().unwrap();
+    let expected = fixture();
+    let (_record, input) = bound_input(root.path(), expected.operation, expected.source_client);
+    let decoded = NativeResume::decode_bound(&input).unwrap();
+    assert!(serde_json::to_value(&decoded).unwrap() == serde_json::to_value(&expected).unwrap());
+}
+
+#[test]
+fn native_input_bound_state_must_name_the_binding_operation_and_client() {
+    let expected = fixture();
+    for (operation, client) in [
+        (uuid::Uuid::from_u128(9), expected.source_client),
+        (
+            expected.operation,
+            ClientId::new(expected.source_client.get() + 1),
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (record, input) = bound_input(root.path(), operation, client);
+        let before = record_entries(&record);
+        let error = NativeResume::decode_bound(&input).err().unwrap();
+        assert!(error
+            .to_string()
+            .contains("another operation or original client"));
+        assert_eq!(record_entries(&record), before);
+    }
+}
+
+#[test]
+fn native_input_production_callback_refuses_reopen_and_leaves_every_entry() {
+    use yinz_runtime::{paths::PathInputs, RuntimePaths};
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        std::sync::Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
+    let expected = fixture();
+    let records = tempfile::tempdir().unwrap();
+    let (record, input) = bound_input(records.path(), expected.operation, expected.source_client);
+    let before = record_entries(&record);
+    assert_eq!(before.len(), 3, "original, backup and attempt entry");
+    let error = crate::refuse_bound_native_input(paths, input).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "this build does not admit bound native resume inputs"
+    );
+    assert_eq!(
+        yinz_client::update::resume::input_error(&error).map(|error| error.code()),
+        Some("unsupported-record")
+    );
+    assert_eq!(record_entries(&record), before);
+}

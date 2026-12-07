@@ -165,10 +165,14 @@ fn native_capture_refuses_historical_and_malformed_tags() {
         .unwrap(),
         Kind::Native
     ));
+    assert!(matches!(
+        kind(br#"{"kind":"native","version":4}"#).unwrap(),
+        Kind::Bound
+    ));
     for bytes in [
         r#"{"version":2}"#,
         r#"{"kind":"native","version":0}"#,
-        r#"{"kind":"native","version":4}"#,
+        r#"{"kind":"native","version":5}"#,
         r#"{"kind":"native"}"#,
         r#"{"kind":"native","version":99}"#,
         r#"{"kind":"native","version":null}"#,

@@ -97,30 +97,38 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some(yinz_types::update_client::RESUME_ARG) {
         let paths = &process_paths();
         yinz_runtime::logging::configure_logger(paths);
-        let result = std::env::args_os()
-            .nth(2)
-            .context("missing client resume path")
-            .and_then(|path| {
-                let paths = std::sync::Arc::new(paths.clone());
-                let path = std::path::Path::new(&path);
-                #[cfg(feature = "native-terminal")]
-                {
-                    yinz_client::update::dispatch_resume(
-                        paths,
-                        path,
-                        yinz_native_terminal::reopen_native,
-                    )
-                }
-                #[cfg(not(feature = "native-terminal"))]
-                yinz_client::update::resume_client(paths, path)
-            });
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        #[cfg(feature = "native-terminal")]
+        let native = Some(yinz_client::update::resume::NativeCallbacks {
+            reopen: Box::new(yinz_native_terminal::reopen_native),
+            admit: Box::new(yinz_native_terminal::refuse_bound_native_input),
+        });
+        #[cfg(not(feature = "native-terminal"))]
+        let native = None;
+        let result =
+            yinz_client::update::resume::entry(std::sync::Arc::new(paths.clone()), &args, native);
         match result {
             Ok(status) => std::process::exit(status),
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    yinz_client::update::resume::entry_failure_report(&error)
+                );
+                std::process::exit(1);
+            },
+        }
+    }
+    if std::env::args().nth(1).as_deref()
+        == Some(yinz_types::update_client::NATIVE_INPUT_SUPPORT_ARG)
+    {
+        match yinz_client::update::resume::support_report(cfg!(feature = "native-terminal")) {
+            Ok(report) => println!("{report}"),
             Err(error) => {
                 eprintln!("Error: {error:#}");
                 std::process::exit(1);
             },
         }
+        return;
     }
     if std::env::args().nth(1).as_deref() == Some(yinz_types::session_update::CAPABILITIES_ARG) {
         if let Err(error) = serde_json::to_writer(std::io::stdout(), &live_update::capabilities()) {

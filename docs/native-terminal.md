@@ -1891,3 +1891,86 @@ on the chosen output. Sway has no maximized state, so maximizing on Wayland is
 unverified, as is the decoration correction under a real window manager, which only
 unit tests cover. Window placement and focus have run only on Linux. macOS placement,
 focus and monitor hot-unplug during a reopen are unverified.
+
+### Verified resume inputs
+
+Executable replacement and rollback use a bound native record (version 4). It lives
+in a fresh private 0700 directory owned by the launcher (the update coordinator or
+participant). Every entry is a singly linked 0600 file, opened without following
+symbolic links and checked against its directory entry by device and inode.
+
+- The **original** (`.yinz-client-resume-native`) and the **backup**
+  (`-backup`) are written once with the same state. Each binds the operation, the
+  original client, its role, the pinned forward and rollback executable identities
+  and the SHA-256 of the state. They carry no grant, because grants are re-issued and
+  a rollback can target another destination.
+- The **attempt entry** (`-attempt`) names the authorized direction, a strictly
+  increasing sequence and the destination grant. The launcher replaces it atomically
+  (through `-attempt-next`, never accepted as input) before every exec. A grant from
+  the current attempt's destination must not be older than that attempt's grant.
+  Grants from another destination, or from a restarted server, are not compared,
+  because each server counts its own generations.
+- The **consumption marker** (`-consumed`) is written and synced before the original
+  is unlinked. It records the consuming attempt and the original's inode.
+
+The launcher execs `--resume-client <original> --native-entry 1 --native-expect
+<forward|rollback> <sequence> <grant-fingerprint>`. argv carries only a SHA-256
+fingerprint of the grant, because command lines are world-readable. Before exec the
+launcher re-checks the executable's `(dev, ino, size)` against the record and runs
+`--native-resume-support`, which must print exactly
+`{"record":4,"unleased":[3],"attempt":1,"entry":1}`: the bound record version, the
+native record versions the plain entry accepts, the attempt entry version and the
+entry revision. Any other answer is refused as an unsupported executable, with the
+probe's exit status or signal and its bounded output, so an executable that predates
+the probe (which rejects the flag), a build without native resume, another revision
+and a crashed probe can be told apart. On Linux the running identity comes from
+`/proc/self/exe`. On macOS it is the metadata of the executable path, which is
+weaker. A failed exec leaves every entry in place, so the launcher can retry the same
+attempt or discard the record.
+
+The entry refuses malformed arguments and other entry revisions before opening any
+file. It then requires argv to name the current attempt and the running executable
+to be the one bound for its direction. With the original present it claims the
+original and the backup. With the original gone it requires a bound marker: without
+one the input is refused as missing, never replaced by the backup. The backup is
+selected only for an attempt newer than the one that consumed the original, in
+either direction. The consumer's own relaunch is told to authorize a newer attempt.
+If a marker exists for the same original inode that is still linked (a crash or lost
+reply between the two steps), consumption finishes the unlink. When that marker names
+an older attempt, it is first replaced atomically (through `-consumed-next`, never
+accepted as input) by one naming the attempt that finishes the consumption, so that
+attempt's own relaunch is also told to authorize a newer attempt. Any other refusal
+leaves every entry unchanged.
+
+A refused entry exits with status 1. Its stderr holds the error on one line and, for
+a typed refusal, a final `code=<token>` line that a waiting launcher can branch on:
+
+| Code | Meaning and next step |
+|---|---|
+| `busy`, `authorize-busy` | Another live launch holds a claim, or another launcher is authorizing. Retry later and leave the record alone. |
+| `stale-attempt`, `already-consumed-by-attempt`, `older-generation` | argv no longer names the current attempt, the original was already consumed by this attempt, or the grant is older than the current one. Authorize a newer attempt with a current grant. |
+| `missing-without-consumption`, `entry-missing`, `entry-rebound`, `unsafe`, `binding-mismatch`, `identity-mismatch` | The record is missing, replaced, unsafe or bound to something else. Never fall back; abort the native launch. |
+| `unsupported-entry`, `unsupported-record`, `unsupported-executable` | The arguments, record or executable are not supported by this build. |
+| `exec-failed` | `execve` failed. The launcher still owns the record and can retry or discard it. |
+
+`authorize-busy`, `older-generation`, `unsupported-executable` and `exec-failed` come
+from the launcher's own steps (authorizing, probing and exec), which report the same
+tokens. An untyped failure, such as an invalid resume path, has no `code=` line.
+
+Claims are exclusive `flock` locks on close-on-exec descriptors. They are never
+stolen or expired. A launch that meets a held claim fails as busy and changes
+nothing. A launcher revokes a live holder's authority by authorizing a newer
+attempt. The holder sees that its attempt entry was replaced and must relinquish
+its claim. A holder's death releases its claims, because helpers it spawns do not
+inherit the descriptors. A holder must not fork without exec while it holds a claim.
+
+After activation the holder retires the record: the backup, the marker, the attempt
+entry and then the directory are removed, each with an explicit outcome. Discarding
+an unclaimed record, or finishing an interrupted retire, reports which entries were
+removed, already absent or kept because they were replaced or still claimed.
+
+The production entry validates the verified bound state and then refuses it without
+consuming anything: wiring bound records to window admission belongs to the update
+coordinator. The plain `--resume-client <path>` entry keeps reopening v3 records as
+described above, refuses historical v1 and v2 records, and refuses bound records
+untouched.

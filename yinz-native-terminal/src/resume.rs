@@ -92,6 +92,20 @@ impl NativeResume {
         Ok(state)
     }
 
+    /// Decode and validate a verified bound input from the leased entry. Its state must also
+    /// name the operation and original client its binding names.
+    pub fn decode_bound(input: &yinz_client::update::resume::NativeInput) -> Result<Self> {
+        let state: Self = input.decode()?;
+        state.validate()?;
+        let binding = input.binding();
+        anyhow::ensure!(
+            state.operation == binding.operation
+                && state.source_client.get() == binding.source_client.get(),
+            "native resume state names another operation or original client"
+        );
+        Ok(state)
+    }
+
     pub fn write(
         mut self,
         paths: &yinz_runtime::RuntimePaths,

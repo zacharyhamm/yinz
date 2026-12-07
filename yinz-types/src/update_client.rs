@@ -9,6 +9,16 @@ pub const UNSUPPORTED_CLIENT: &str =
     "This legacy client requires a manual update/restart on its host after the session update";
 pub const PARTICIPANT_ARG: &str = "--update-participant";
 pub const RESUME_ARG: &str = "--resume-client";
+/// `--native-entry <revision>`: the leased native resume-input entry revision that follows the
+/// `--resume-client <path>` pair.
+pub const NATIVE_ENTRY_ARG: &str = "--native-entry";
+/// `--native-expect <forward|rollback> <attempt-sequence> <grant-fingerprint>`: the attempt the
+/// launcher authorized for this exec. It carries no bearer value, because argv is world-readable.
+pub const NATIVE_EXPECT_ARG: &str = "--native-expect";
+/// Print the exact native resume-input support of this executable as JSON, then exit.
+pub const NATIVE_INPUT_SUPPORT_ARG: &str = "--native-resume-support";
+/// The only `--native-entry` revision this build accepts.
+pub const NATIVE_INPUT_ENTRY_REVISION: u32 = 1;
 
 /// Native replacement protocol and versioned record support. Kept separate from ANSI restart.
 pub const NATIVE_RESUME_REVISION: u32 = 1;
@@ -19,6 +29,27 @@ pub struct NativeClaim {
     pub attempt: uuid::Uuid,
     pub generation: u32,
     pub destination: crate::session_update::ServerIdentity,
+}
+
+impl NativeClaim {
+    /// A stable, non-secret identifier for this exact claim: lowercase hex SHA-256 over a
+    /// fixed-order encoding of the attempt, generation and destination. Logs, argv and on-disk
+    /// consumption markers carry this instead of the bearer-like attempt.
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let instance = self.destination.server_instance.as_bytes();
+        let mut hash = Sha256::new();
+        hash.update(b"yinz-native-claim-v1\0");
+        hash.update(self.attempt.as_bytes());
+        hash.update(self.generation.to_be_bytes());
+        hash.update(self.destination.server_pid.to_be_bytes());
+        hash.update((instance.len() as u64).to_be_bytes());
+        hash.update(instance);
+        hash.finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 }
 
 impl std::fmt::Debug for NativeClaim {

@@ -104,6 +104,24 @@ def main():
             layout = (checkpoint / "session-layout.kdl").read_text()
             assert layout == "layout {\n    pane\n}\n", f"the checkpoint changed: {layout!r}"
 
+        # Only the unleased entry reads v1, v2 or v3 records. The leased entry accepts only
+        # bound v4 records with an attempt entry, so it refuses this one with a typed code and
+        # leaves it unchanged.
+        leased = run(
+            "--resume-client", resume, "--native-entry", "1",
+            "--native-expect", "forward", "1", "0" * 64,
+        )
+        stderr = leased.stderr.decode(errors="replace")
+        assert leased.returncode != 0, f"the leased entry accepted {mode}: {stderr}"
+        assert "attempt entry is missing" in stderr, stderr
+        assert stderr.splitlines()[-1] == "code=entry-missing", stderr
+        assert resume.read_bytes() == record, "the leased entry changed the resume record"
+        assert sorted(p.name for p in private.iterdir()) == [resume.name]
+
+        support = run("--native-resume-support")
+        assert support.returncode == 0, support.stderr.decode()
+        assert support.stdout == b'{"record":4,"unleased":[3],"attempt":1,"entry":1}\n'
+
 
 if __name__ == "__main__":
     main()
