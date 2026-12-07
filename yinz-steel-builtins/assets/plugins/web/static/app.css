@@ -652,7 +652,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   :is(.workbench-status, .workbench-refresh, #workbench-siri) > .workbench-short-label { display: inline; }
 }
 /* Leave room for both retry states and the full sign-out confirmation. */
-@container (inline-size < 68ch) {
+@container (inline-size < 73ch) {
   .button:has(> .workbench-compact-label) > .workbench-short-label { display: none; }
   .workbench-compact-label { display: inline; }
   .workbench-bar > .button, .workbench-disclosure > .button, .workbench-confirm > .button { padding-inline: 1px; }

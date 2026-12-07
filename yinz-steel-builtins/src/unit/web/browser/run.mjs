@@ -5368,9 +5368,8 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
     geometry.list.bottom === geometry.heightOfWindow && geometry.detail.bottom === geometry.heightOfWindow &&
     Math.abs(geometry.detail.right - width) < 0.1, `workbench row and body geometry at ${width}px: ${JSON.stringify(geometry)}`);
   check(geometry.fine !== coarse && geometry.coarse === coarse, 'Firefox did not emulate the requested pointer type');
-  const expected = enlarged >= 28
+  const expected = enlarged >= 26
     ? ['↻', `${waiting} →`, 'Start', 'Groups', 'Siri', 'Log out']
-    : enlarged === 26 ? ['↻', `${waiting} · Next`, '+ Start', 'Groups', 'Siri', 'Log out']
     : [enlarged ? '↻' : 'Refresh', `${waiting} need you · Next`, '+ Start agent', 'Switch group', enlarged ? 'Siri' : 'Siri ▾', 'Log out'];
   expected.push(...(confirm ? ['Yes', 'Cancel'] : ['Log out all']));
   if (pushError) expected.push('!');
@@ -5600,11 +5599,12 @@ async function workbenchPush(open, enlarged = false) {
           stub.failNextRead = false;
           throw new DOMException('Subscription read interrupted.', 'AbortError');
         }
+        const current = stub.current;
         if (stub.holdNextRead) {
           stub.holdNextRead = false;
           await new Promise((resolve) => { stub.finishRead = resolve; });
         }
-        return stub.current;
+        return current;
       },
       async subscribe() { return (stub.current = subscription); },
     } };
@@ -5628,7 +5628,7 @@ async function workbenchPush(open, enlarged = false) {
   });
   await openList(page);
   const push = page.locator('#workbench-push');
-  const retryLabel = enlarged >= 28 ? 'Push ↻' : 'Retry Push';
+  const retryLabel = enlarged >= 26 ? 'Push ↻' : 'Retry Push';
   const retryPush = page.getByRole('button', { name: 'Retry Push', exact: true });
   await textUntil(page, '#workbench-push-status', 'Checking notifications', 'initial Push check in progress');
   check(await push.isDisabled(), 'initial Push check is actionable');
@@ -5653,17 +5653,19 @@ async function workbenchPush(open, enlarged = false) {
     await page.evaluate(() => pushStub.failRegistration());
     await textUntil(page, '#workbench-push', retryLabel, 'failed check while confirmation is open');
     await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, pushError: true, enlarged });
-    check(await page.getByRole('button', { name: 'Cancel' }).evaluate((button) => document.activeElement === button),
-      'Push failure moved focus away from Cancel');
+    const cancel = page.getByRole('button', { name: 'Cancel', exact: true });
+    const cancelFocused = () => cancel.evaluate((button) => document.activeElement === button);
+    check(await cancelFocused(), 'Push failure moved focus away from Cancel');
     if (enlarged >= 26) {
       await pauseClock(context, page);
       await idle(page);
       fx.fail.set('/api/agents', { mode: 'reply', times: 1, status: 503, headers: { 'retry-after': '20' },
         body: { error: { code: 'busy', message: 'Agents unavailable in the enlarged workbench fixture.' } } });
-      await page.locator('#workbench-bar').getByRole('button', { name: 'Refresh', exact: true }).tap();
+      await domClick(page, '#list-refresh');
       const status = page.getByRole('button', { name: 'Retry · Agents status details' });
       await status.waitFor({ state: 'visible' });
       await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, pushError: true, enlarged });
+      check(await cancelFocused(), 'Agents retry moved focus away from Cancel');
       await status.tap();
       const metadata = page.locator('#workbench-metadata');
       await metadata.waitFor({ state: 'visible' });
@@ -5689,7 +5691,7 @@ async function workbenchPush(open, enlarged = false) {
       await textUntil(page, '#workbench-metadata', 'Last updated', 'status details remain open after recovery');
       await context.clock.resume();
     }
-    await page.getByRole('button', { name: 'Cancel' }).tap();
+    await cancel.tap();
     await workbenchGeometry(page, 1100, true, { waiting: 52, pushError: true, enlarged });
     check(await activeId(page) === 'logout-all' && await fetchCount(page, '/api/logout-all', 'POST') === 0,
       'cancelling confirmation must return focus without revoking any sign-in');
@@ -5875,6 +5877,34 @@ async function workbenchPush(open, enlarged = false) {
       'the queued entry check did more than read the subscription once');
     await push.click();
     await textUntil(page, '#workbench-push', 'Push: On', 'Push can be enabled after a failed disable and desktop entry');
+
+    // A desktop entry read can complete with the subscription it captured
+    // before a different tab removed it.
+    await page.setViewportSize({ width: 1099, height: 720 });
+    await page.locator('#list-header').waitFor();
+    const beforeOverlap = await page.evaluate(() => {
+      pushStub.holdNextRead = true;
+      pushStub.finishRead = null;
+      return { reads: pushStub.reads, gestures: pushStub.gestures.length };
+    });
+    const postsBeforeOverlap = fx.count('/api/push', 'POST');
+    await page.setViewportSize({ width: 1100, height: 720 });
+    await until('desktop entry holds the captured subscription', () => page.evaluate(() => !!pushStub.finishRead));
+    await setDocumentHidden(page, true);
+    await page.evaluate(() => { pushStub.current = null; });
+    await setDocumentHidden(page, false);
+    check(await push.isDisabled() && await page.evaluate(() => pushStub.reads) === beforeOverlap.reads + 1,
+      'visibility return overlapped the in-flight desktop entry read');
+    await page.evaluate(() => pushStub.finishRead());
+    await textUntil(page, '#workbench-push', 'Push: Off', 'queued visibility read notices the unsubscribe');
+    check(fx.count('/api/push', 'POST') === postsBeforeOverlap && await page.evaluate((beforeOverlap) =>
+      pushStub.gestures.length === beforeOverlap.gestures && pushStub.reads === beforeOverlap.reads + 2, beforeOverlap),
+      'the queued visibility check did more than read the subscription once');
+    await push.tap();
+    await textUntil(page, '#workbench-push', 'Push: On', 'first tap after the queued read enables Push');
+    check(fx.count('/api/push', 'POST') === postsBeforeOverlap + 1 && await page.evaluate((beforeOverlap) =>
+      !!pushStub.current && pushStub.gestures.length === beforeOverlap.gestures + 1 && pushStub.gestures.at(-1), beforeOverlap),
+      'the first tap did not restore the subscription with a user gesture');
   }
   await push.click();
   await textUntil(page, '#workbench-push', 'Push: Off', 'desktop Push can be disabled');
@@ -6318,7 +6348,7 @@ async function main() {
   await scenario('workbench launch after destination group closes', (open) => manageClosedLaunchGroup(open, false, 1100));
   await scenario('workbench Push shares state and recovers from errors', workbenchPush);
   await scenario('workbench Push resume preserves endpoint ownership across sign-ins', workbenchPushOwnership);
-  for (const minimum of [20, 26, 28, 30]) {
+  for (const minimum of [20, 26, 27, 28, 30]) {
     await scenario(`workbench command row and Push with enlarged text (${minimum}px)`, (open) => workbenchPush(open, minimum), {
       firefoxUserPrefs: { 'font.minimum-size.x-western': minimum },
     });

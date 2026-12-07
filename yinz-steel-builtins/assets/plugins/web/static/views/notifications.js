@@ -50,18 +50,15 @@ export function useNotifications(api, visibility, desktopLayout) {
     if (!support) {
       check();
       const resume = () => {
-        if (desktopVisible()) run('resume');
-      };
-      const enterDesktop = () => {
         if (!desktopVisible()) return;
-        // A check or mutation may have started in another tier. Re-read once it settles.
+        // The active operation may have captured browser state before this event.
         if (pending.current) resumePending.current = true;
         else run('resume');
       };
       const unsubscribe = visibility.subscribe(resume);
-      desktopLayout.addEventListener('change', enterDesktop);
+      desktopLayout.addEventListener('change', resume);
       return () => {
-        desktopLayout.removeEventListener('change', enterDesktop);
+        desktopLayout.removeEventListener('change', resume);
         unsubscribe();
       };
     }
