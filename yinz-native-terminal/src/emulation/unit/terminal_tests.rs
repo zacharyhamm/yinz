@@ -237,8 +237,32 @@ fn an_osc_52_store_reaches_the_clipboard_and_drains_once() {
     state
         .apply_frame(&frame_of(8, 2, 0, b"\x1b]52;c;Y29waWVk\x1b\\"))
         .unwrap();
-    assert_eq!(state.take_copied_text().as_deref(), Some("copied"));
-    assert_eq!(state.take_copied_text(), None);
+    assert_eq!(
+        state.take_copied_text(),
+        vec![(ClipboardTarget::Regular, "copied".to_owned())]
+    );
+    assert_eq!(state.take_copied_text(), vec![]);
+}
+
+#[test]
+fn osc_52_stores_in_one_frame_keep_the_last_write_per_target() {
+    let mut state = TerminalState::new(2, 8);
+    state
+        .apply_frame(&frame_of(
+            8,
+            2,
+            0,
+            b"\x1b]52;c;YQ==\x07\x1b]52;p;Yg==\x07\x1b]52;c;Yw==\x1b\\",
+        ))
+        .unwrap();
+    assert_eq!(
+        state.take_copied_text(),
+        vec![
+            (ClipboardTarget::Regular, "c".to_owned()),
+            (ClipboardTarget::Primary, "b".to_owned())
+        ]
+    );
+    assert_eq!(state.take_copied_text(), vec![]);
 }
 
 #[test]
@@ -247,7 +271,7 @@ fn an_osc_52_read_request_is_not_mistaken_for_a_store() {
     state
         .apply_frame(&frame_of(8, 2, 0, b"\x1b]52;c;?\x1b\\"))
         .unwrap();
-    assert_eq!(state.take_copied_text(), None);
+    assert_eq!(state.take_copied_text(), vec![]);
 }
 
 fn rgba(pixel: [u8; 4], count: usize) -> Vec<u8> {
@@ -613,11 +637,14 @@ fn large_clipboard_updates_survive_fragmented_frame_sidebands() {
             state
                 .apply_frame(&frame_of(8, 2, 0, &content.as_bytes()[..split]))
                 .unwrap();
-            assert_eq!(state.take_copied_text(), None);
+            assert_eq!(state.take_copied_text(), vec![]);
             state
                 .apply_frame(&frame_of(8, 2, 1, &content.as_bytes()[split..]))
                 .unwrap();
-            assert_eq!(state.take_copied_text(), Some(text.clone()));
+            assert_eq!(
+                state.take_copied_text(),
+                vec![(ClipboardTarget::Regular, text.clone())]
+            );
         }
     }
 }

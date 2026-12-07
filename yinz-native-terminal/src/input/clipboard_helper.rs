@@ -126,8 +126,8 @@ pub(crate) struct ImageId {
 // The private reader channel carries this identity for both Wayland selections.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WaylandSeat {
-    global: u32,
-    name: String,
+    pub(crate) global: u32,
+    pub(crate) name: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -660,6 +660,37 @@ fn snapshot_with_reader(
         None
     };
     read_offers(&launch, &desktop, seat.as_ref(), deadline, publish)
+}
+
+/// One isolated read of a selection through the bound provider and its pinned seat.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_selection(
+    source: &Source,
+    seat: Option<&WaylandSeat>,
+    executable: &std::path::Path,
+    primary: bool,
+    deadline: Instant,
+) -> ClipboardText {
+    if matches!(source, Source::Wayland(_)) && seat.is_none() {
+        return ClipboardText::Indeterminate;
+    }
+    let program = ReaderProgram::new(executable);
+    let mode = if primary {
+        Mode::Primary
+    } else {
+        Mode::Regular
+    };
+    match request_reply(
+        |budget| source.reader(&program, mode, budget),
+        mode,
+        &source.desktop(),
+        seat,
+        None,
+        deadline,
+    ) {
+        Ok(Body::Text(text)) => text,
+        _ => ClipboardText::Indeterminate,
+    }
 }
 
 #[cfg(target_os = "linux")]

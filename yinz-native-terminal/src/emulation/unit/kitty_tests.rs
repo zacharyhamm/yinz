@@ -200,29 +200,69 @@ fn the_digest_separates_images_that_differ_by_one_byte() {
 
 #[test]
 fn clipboard_updates_decode_only_complete_osc52_writes() {
+    use crate::input::clipboard::ClipboardTarget;
     use base64::Engine as _;
-    for destination in ["c", "p"] {
+    // Only an exact `p` names PRIMARY; every other target keeps writing the clipboard.
+    for (destination, target) in [
+        ("c", ClipboardTarget::Regular),
+        ("p", ClipboardTarget::Primary),
+        ("", ClipboardTarget::Regular),
+        ("s0", ClipboardTarget::Regular),
+        ("pc", ClipboardTarget::Regular),
+    ] {
         for terminator in ["\x07", "\x1b\\"] {
             for text in ["", "copied", "界\nselection"] {
                 let encoded = BASE64.encode(text);
                 let content = format!("\x1b]52;{destination};{encoded}{terminator}");
-                assert_eq!(clipboard_update(&content).as_deref(), Some(text));
+                assert_eq!(
+                    clipboard_update(&content),
+                    vec![(target, text.to_owned())],
+                    "{content:?}"
+                );
             }
         }
     }
     for content in [
         "plain text",
         "\x1b]52;c;?\x07",
+        "\x1b]52;p;?\x07",
         "\x1b]52;c;%%%\x07",
         "\x1b]52;c;/w==\x07",
         "\x1b]52;c;YQ==",
         "\x1b]2;title\x07",
     ] {
-        assert_eq!(clipboard_update(content), None, "{content:?}");
+        assert_eq!(clipboard_update(content), vec![], "{content:?}");
     }
+    // The two selections are independent: a batch writing both applies both.
     assert_eq!(
         clipboard_update("\x1b]52;c;YQ==\x07\x1b]52;p;Yg==\x1b\\"),
-        Some("b".into())
+        vec![
+            (ClipboardTarget::Regular, "a".into()),
+            (ClipboardTarget::Primary, "b".into())
+        ]
+    );
+    assert_eq!(
+        clipboard_update("\x1b]52;p;Yg==\x07\x1b]52;c;YQ==\x1b\\"),
+        vec![
+            (ClipboardTarget::Regular, "a".into()),
+            (ClipboardTarget::Primary, "b".into())
+        ]
+    );
+}
+
+#[test]
+fn clipboard_updates_keep_the_last_write_per_target() {
+    use crate::input::clipboard::ClipboardTarget;
+    assert_eq!(
+        clipboard_update("\x1b]52;c;YQ==\x07\x1b]52;c;Yg==\x1b\\"),
+        vec![(ClipboardTarget::Regular, "b".into())]
+    );
+    assert_eq!(
+        clipboard_update("\x1b]52;p;YQ==\x07\x1b]52;c;Yw==\x07\x1b]52;p;Yg==\x07"),
+        vec![
+            (ClipboardTarget::Regular, "c".into()),
+            (ClipboardTarget::Primary, "b".into())
+        ]
     );
 }
 
@@ -231,8 +271,17 @@ fn clipboard_updates_preserve_large_ascii_and_unicode_selections() {
     for text in ["a".repeat(7000), "界\n".repeat(7000)] {
         for terminator in ["\x07", "\x1b\\"] {
             let content = format!("\x1b]52;c;{}{terminator}", BASE64.encode(&text));
-            assert_eq!(clipboard_update(&content), Some(text.clone()));
-            assert_eq!(clipboard_update(content.trim_end_matches(terminator)), None);
+            assert_eq!(
+                clipboard_update(&content),
+                vec![(
+                    crate::input::clipboard::ClipboardTarget::Regular,
+                    text.clone()
+                )]
+            );
+            assert_eq!(
+                clipboard_update(content.trim_end_matches(terminator)),
+                vec![]
+            );
         }
     }
 }
@@ -262,7 +311,13 @@ fn osc_limits_reject_overflow_and_recover_at_the_terminator() {
                         signal = Some(value);
                     }
                 }
-                assert_eq!(signal, Some(OscSignal::Clipboard("a".into())));
+                assert_eq!(
+                    signal,
+                    Some(OscSignal::Clipboard(
+                        crate::input::clipboard::ClipboardTarget::Regular,
+                        "a".into()
+                    ))
+                );
             }
         }
     }

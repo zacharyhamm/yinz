@@ -46,6 +46,13 @@ wl-clipboard-rs = { version = "0.9", default-features = false }
 # Already locked through winit; used only to detect the compositor's blur protocol.
 wayland-client = { version = "0.31", default-features = false }
 wayland-backend = { version = "0.3", default-features = false, features = ["client_system", "dlopen"] }
+# Already locked through wl-clipboard-rs; the clipboard publisher serves data-control offers
+# itself so one stalled paste client cannot block the others.
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
+# Already locked through winit and loaded with dlopen; reads the X11 connection descriptor
+# behind winit's Xlib display handle to bind the clipboard to the window's own display.
+x11-dl = "2.21"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tempfile = { workspace = true }

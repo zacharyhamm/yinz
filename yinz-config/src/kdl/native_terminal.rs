@@ -87,7 +87,7 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
                 node
             ));
         }
-        if name == "blur"
+        if matches!(name, "blur" | "clipboard_publisher")
             && (!plain_positional
                 || node.ty().is_some()
                 || node.entries()[0].ty().is_some()
@@ -96,7 +96,7 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
             // A valid value is stored by the generic path, which also reports
             // a repeated node.
             return Err(kdl_parsing_error!(
-                "terminal blur must be a plain boolean true or false".to_owned(),
+                format!("terminal {name} must be a plain boolean true or false"),
                 node
             ));
         }

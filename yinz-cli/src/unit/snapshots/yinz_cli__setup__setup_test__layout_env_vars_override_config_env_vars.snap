@@ -9234,5 +9234,6 @@ Config {
         scroll_animation_duration: None,
         open_links: None,
         middle_click_paste: None,
+        clipboard_publisher: None,
     },
 }

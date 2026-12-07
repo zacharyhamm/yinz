@@ -117,6 +117,10 @@ pub struct TerminalConfig {
     pub scroll_animation_duration: Option<u16>,
     pub open_links: Option<bool>,
     pub middle_click_paste: Option<bool>,
+    /// Serves copies from a separate Linux clipboard publisher process instead of the
+    /// window process; unset means `false`, see
+    /// [`TerminalConfig::clipboard_publisher_enabled`]. Accepted and ignored elsewhere.
+    pub clipboard_publisher: Option<bool>,
 }
 
 /// The scroll animation length when `scroll_animation_duration` is unset.
@@ -157,6 +161,11 @@ impl TerminalConfig {
 
     pub fn padding_balance_enabled(&self) -> bool {
         self.padding_balance.unwrap_or(false)
+    }
+
+    /// Whether copies use the separate Linux clipboard publisher; unset means `false`.
+    pub fn clipboard_publisher_enabled(&self) -> bool {
+        self.clipboard_publisher.unwrap_or(false)
     }
 
     /// The effective blur request; unset means `false`.

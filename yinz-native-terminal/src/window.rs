@@ -1,9 +1,10 @@
 mod capture;
+mod paste;
 use crate::emulation::color::Paints;
 use crate::emulation::screen_buffer::CursorShape;
 use crate::emulation::selection::LocalSelection;
 use crate::emulation::terminal::{FrameApplied, FrameError, TerminalState};
-use crate::input::clipboard::{Clipboard, ClipboardHandle};
+use crate::input::clipboard::{Clipboard, ClipboardHandle, ClipboardTarget};
 use crate::input::composition::{Composition, Preedit, Reaction};
 use crate::input::{keyboard, links};
 use crate::platform::Platform;
@@ -28,6 +29,8 @@ use glutin::display::GetGlDisplay;
 use glutin::prelude::*;
 use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use glutin_winit::DisplayBuilder;
+#[cfg(target_os = "linux")]
+pub(crate) use paste::PasteJob;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
@@ -126,6 +129,8 @@ enum ErrorScreen {
 
 pub(crate) mod session_requests;
 const INVENTORY_WAKE: u64 = u64::MAX - 1;
+/// The wake a finished off-thread paste read posts, see [`paste::PasteWorker`].
+const PASTE_WAKE: u64 = u64::MAX - 2;
 
 struct App {
     normal_bounds: Option<crate::resume::Bounds>,
@@ -164,6 +169,14 @@ struct App {
     alt_keys: keyboard::AltKeys,
     composition: Composition,
     clipboard: ClipboardHandle,
+    /// The selection middle click pastes, see [`middle_click_target`].
+    middle_click_target: ClipboardTarget,
+    /// A paste read running off the window thread, see [`paste::PasteWorker`].
+    paste_worker: paste::PasteWorker,
+    /// The display variables winit saw, captured before the event loop was built; the
+    /// clipboard binding cross-checks the window's own connection against them.
+    #[cfg(target_os = "linux")]
+    display_env: Option<crate::input::clipboard_context::DisplayEnv>,
     pointer: (f64, f64),
     scroll: ScrollAccumulator,
     buttons: (bool, bool, bool),
@@ -767,6 +780,8 @@ pub fn run(
         error: startup_error,
         forwarded,
     } = Startup::prepare(&paths, &args, &opts, forwarded, show_errors, validation)?;
+    #[cfg(target_os = "linux")]
+    let display_env = crate::input::clipboard_context::DisplayEnv::capture();
     let event_loop = match EventLoop::<u64>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(error) => {
@@ -789,6 +804,10 @@ pub fn run(
         Ok(app) => app,
         Err(error) => return Err(root_cause(startup_error, error)),
     };
+    #[cfg(target_os = "linux")]
+    {
+        app.display_env = Some(display_env);
+    }
     let _signals = if let Some(exit) = cli_exit {
         let attachment = Arc::new(crate::remote::Attachment::default());
         attachment.attach();
@@ -845,6 +864,8 @@ pub(crate) fn run_remote(
         error: startup_error,
         ..
     } = Startup::prepare(&paths, &args, &opts, None, show_errors, Ok(()))?;
+    #[cfg(target_os = "linux")]
+    let display_env = crate::input::clipboard_context::DisplayEnv::capture();
     let event_loop = match EventLoop::<u64>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(error) => {
@@ -870,6 +891,10 @@ pub(crate) fn run_remote(
         Ok(app) => app,
         Err(error) => return Err(root_cause(startup_error, error)),
     };
+    #[cfg(target_os = "linux")]
+    {
+        app.display_env = Some(display_env);
+    }
     app.requests.shutdown = attachment.shutdown.clone();
     app.show_errors = show_errors;
     let worker = match startup_error {
@@ -1217,6 +1242,7 @@ pub(crate) fn apply_settings(
 
 pub(crate) struct PreparedReload {
     env: yinz_types::envs::EnvironmentVariables,
+    middle_click_target: ClipboardTarget,
     settings: TerminalConfig,
     paints: Paints,
     requested: FontOptions,
@@ -1237,6 +1263,7 @@ impl PreparedReload {
         let update = prepare_fonts(active, &requested)?;
         Ok(Self {
             paints: paints_for(&config, &options),
+            middle_click_target: middle_click_target(&options),
             env: config.env,
             settings: config.terminal,
             requested,
@@ -1254,6 +1281,19 @@ impl PreparedReload {
     ) {
         apply_fonts(active, cache, retained, self.requested, self.update);
         apply_settings(settings, paints, retained, self.settings, self.paints);
+    }
+}
+
+/// What middle click pastes: PRIMARY on Linux when copies are routed there
+/// (`copy_clipboard primary`), so a copy and a paste in the same window still meet; otherwise,
+/// and on every other platform, the regular clipboard as Ctrl+Shift+V does.
+pub(crate) fn middle_click_target(options: &Options) -> ClipboardTarget {
+    if cfg!(target_os = "linux")
+        && options.copy_clipboard == Some(yinz_types::input::options::Clipboard::Primary)
+    {
+        ClipboardTarget::Primary
+    } else {
+        ClipboardTarget::Regular
     }
 }
 
@@ -1928,6 +1968,7 @@ impl App {
             .context("load native terminal fonts")?;
         let now = Instant::now();
         let paints = paints_for(&config, &options);
+        let middle_click_target = middle_click_target(&options);
         let opening_size = graphical_opening_size(&args);
         let startup_mode = startup_mode(&args, &config.terminal);
         let mut retained = RetainedScene::new();
@@ -1968,6 +2009,10 @@ impl App {
             recovery_consumed_keys: HashSet::new(),
             recorder,
             clipboard: Arc::new(Mutex::new(clipboard())),
+            middle_click_target,
+            paste_worker: Default::default(),
+            #[cfg(target_os = "linux")]
+            display_env: None,
             modifiers: ModifiersState::empty(),
             alt_keys: keyboard::AltKeys::default(),
             composition: Composition::new(),
@@ -2401,6 +2446,7 @@ impl App {
         #[cfg(not(target_os = "linux"))]
         let wayland_interfaces: Option<Result<Vec<String>>> = None;
         self.blur.support = blur::blur_support(backend, wayland_interfaces);
+        self.bind_clipboard(event_loop);
         let physical_hint = backend == WindowBackend::X11 || target.has_pixel_axis();
         let hint_limit = if physical_hint {
             STARTUP_AXIS_LIMIT
@@ -2538,6 +2584,29 @@ impl App {
         // Before the first present, which commits Wayland's blur object.
         self.sync_blur();
         Ok(())
+    }
+
+    /// Bind the clipboard to this window's desktop context, once per window.
+    fn bind_clipboard(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "linux")]
+        {
+            let binding = match &self.display_env {
+                Some(env) => crate::input::clipboard_context::bind_window(event_loop, env),
+                None => crate::input::clipboard_context::Binding::Refused(
+                    "no display environment was captured before the event loop".into(),
+                ),
+            };
+            if let Ok(mut clipboard) = self.clipboard.lock() {
+                clipboard.bind(binding, self.settings.clipboard_publisher_enabled());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = event_loop;
+            if self.settings.clipboard_publisher_enabled() {
+                log::info!("terminal clipboard_publisher applies only on Linux; ignoring it");
+            }
+        }
     }
 
     fn publish_initial_attachment_state(&mut self, exit: impl FnOnce()) {
@@ -2992,6 +3061,7 @@ impl App {
         let previous_cursor = self.cursor_options();
         let previous_scroll = self.scroll_settings();
         self.inventory_env = Arc::new(reload.env.clone());
+        self.middle_click_target = reload.middle_click_target;
         reload.apply(
             &mut self.active_fonts,
             &mut self.cache,
@@ -3015,6 +3085,9 @@ impl App {
         self.refresh_transparency_available(x11_compositing_manager);
         self.warn_if_opaque();
         self.sync_blur();
+        if let Ok(mut clipboard) = self.clipboard.lock() {
+            clipboard.set_publisher(self.settings.clipboard_publisher_enabled());
+        }
         if let Some(surfaces) = &self.surfaces {
             set_see_through(&surfaces.window, self.see_through());
             #[cfg(target_os = "macos")]
@@ -3119,8 +3192,8 @@ impl App {
                 self.begin_switch(connect_to_session, PendingSwitch::stage);
             },
             ServerToClientMsg::ClipboardUpdate { content } => {
-                if let Some(text) = crate::emulation::kitty::clipboard_update(&content) {
-                    self.set_clipboard(text);
+                for (target, text) in crate::emulation::kitty::clipboard_update(&content) {
+                    self.write_clipboard(target, text);
                 }
             },
             ServerToClientMsg::ConfigFileUpdated => self.reload()?,
@@ -3335,8 +3408,8 @@ impl App {
                 .window
                 .request_user_attention(Some(winit::window::UserAttentionType::Informational));
         }
-        if let Some(text) = self.state.take_copied_text() {
-            self.set_clipboard(text);
+        for (target, text) in self.state.take_copied_text() {
+            self.write_clipboard(target, text);
         }
         self.pacer.schedule();
     }
@@ -3922,7 +3995,7 @@ impl App {
                     && pressed
                     && self.settings.middle_click_paste.unwrap_or(true)
                 {
-                    self.paste()?;
+                    self.paste_from(self.middle_click_target)?;
                 } else if self.mouse_mode {
                     // A release names the button being released, even though it is no
                     // longer in the set of held buttons sent by subsequent motion events.
@@ -4192,17 +4265,50 @@ impl App {
         }
         Ok(false)
     }
+    /// Ctrl+Shift+V, Command+V and Shift+Insert: the regular clipboard.
     fn paste(&mut self) -> Result<()> {
-        if self.connection_geometry.received_frame
+        self.paste_from(ClipboardTarget::Regular)
+    }
+    fn paste_from(&mut self, target: ClipboardTarget) -> Result<()> {
+        if !self.connection_geometry.received_frame || self.recovery_blocks_input() {
+            return Ok(());
+        }
+        let read = match self.clipboard.lock() {
+            Ok(mut clipboard) => clipboard.paste(target),
+            Err(_) => return Ok(()),
+        };
+        match read {
+            crate::input::clipboard::PasteRead::Now(Some(chars)) => self.send_paste(chars),
+            crate::input::clipboard::PasteRead::Now(None) => Ok(()),
+            #[cfg(target_os = "linux")]
+            crate::input::clipboard::PasteRead::Later(read) => {
+                self.paste_worker
+                    .start(self.connection_id, read, &self.wake_reader);
+                Ok(())
+            },
+        }
+    }
+    fn send_paste(&mut self, chars: String) -> Result<()> {
+        self.selection.clear();
+        self.pacer.schedule();
+        self.send(ClientToServerMsg::Paste(chars))
+    }
+    /// A paste read off the window thread: only the attachment that asked receives it, and
+    /// only while input is accepted.
+    fn finish_paste(&mut self) -> Result<()> {
+        let Some((connection, chars)) = self.paste_worker.take() else {
+            return Ok(());
+        };
+        if connection == self.connection_id
+            && self.connection_geometry.received_frame
             && !self.recovery_blocks_input()
-            && let Some(chars) = self.get_clipboard()
+            && self.sender.is_some()
         {
-            self.selection.clear();
-            self.pacer.schedule();
-            self.send(ClientToServerMsg::Paste(chars))?;
+            self.send_paste(chars)?;
         }
         Ok(())
     }
+    #[cfg(any(test, feature = "attachment-test-support"))]
     fn get_clipboard(&self) -> Option<String> {
         self.clipboard
             .lock()
@@ -4210,8 +4316,11 @@ impl App {
             .and_then(|mut clipboard| clipboard.get())
     }
     fn set_clipboard(&self, text: String) {
+        self.write_clipboard(ClipboardTarget::Regular, text);
+    }
+    fn write_clipboard(&self, target: ClipboardTarget, text: String) {
         if let Ok(mut clipboard) = self.clipboard.lock() {
-            clipboard.set(&text);
+            clipboard.write(target, &text);
         }
     }
     fn fail(&mut self, error: anyhow::Error, event_loop: &ActiveEventLoop) {
@@ -4411,6 +4520,16 @@ impl App {
             self.requests.advance(&self.wake_reader);
             return;
         }
+        if id == PASTE_WAKE {
+            if let Err(error) = self.finish_paste() {
+                self.fail_with(error, &mut exit);
+            }
+            self.take_write_loss(Instant::now());
+            if self.exit_requested {
+                exit();
+            }
+            return;
+        }
         if id == REMOTE_WAKE {
             self.remote_wake(exit);
             return;
@@ -4578,3 +4697,7 @@ pub(crate) mod live_window;
 #[cfg(feature = "attachment-test-support")]
 #[path = "unit/live_forward.rs"]
 pub(crate) mod live_forward;
+
+#[cfg(all(target_os = "linux", feature = "attachment-test-support"))]
+#[path = "unit/live_clipboard.rs"]
+pub(crate) mod live_clipboard;

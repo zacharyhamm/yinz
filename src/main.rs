@@ -86,6 +86,14 @@ fn main() {
         }
         return;
     }
+    #[cfg(all(feature = "native-terminal", target_os = "linux"))]
+    if std::env::args().nth(1).as_deref() == Some(yinz_native_terminal::CLIPBOARD_PUBLISHER_ARG) {
+        if let Err(error) = yinz_native_terminal::clipboard_publisher_main() {
+            eprintln!("Error: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some(yinz_types::update_client::RESUME_ARG) {
         let paths = &process_paths();
         yinz_runtime::logging::configure_logger(paths);

@@ -8,8 +8,12 @@ mod diagnostics {
 pub mod emulation;
 pub mod input {
     pub mod clipboard;
+    #[cfg(target_os = "linux")]
+    pub(crate) mod clipboard_context;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) mod clipboard_helper;
+    #[cfg(target_os = "linux")]
+    pub(crate) mod clipboard_publisher;
     pub mod composition;
     pub mod keyboard;
     pub mod links;
@@ -134,6 +138,15 @@ pub fn clipboard_reader_main(args: ReaderArgs) -> anyhow::Result<()> {
     input::clipboard_helper::run(args)
 }
 
+#[cfg(target_os = "linux")]
+pub const CLIPBOARD_PUBLISHER_ARG: &str = input::clipboard_publisher::ARG;
+
+/// The opt-in Linux clipboard publisher process, controlled through its stdin socket.
+#[cfg(target_os = "linux")]
+pub fn clipboard_publisher_main() -> anyhow::Result<()> {
+    input::clipboard_publisher::run()
+}
+
 /// Validate the recognized native record before reporting the unavailable reopen operation.
 pub fn refuse_native_reopen(
     _: std::sync::Arc<yinz_runtime::RuntimePaths>,
@@ -218,6 +231,15 @@ mod remote_tests;
 pub use window::live_forward::ForwardedWindow;
 #[cfg(feature = "attachment-test-support")]
 pub use window::live_window::exercise_live_switch;
+
+/// Independent clients, raw publisher drivers and the surface-free window driver for the
+/// private graphical clipboard publisher fixtures.
+#[cfg(all(target_os = "linux", feature = "attachment-test-support"))]
+pub mod clipboard_fixture {
+    pub use crate::input::clipboard::ClipboardTarget;
+    pub use crate::input::clipboard_publisher::fixture_clients::*;
+    pub use crate::window::live_clipboard::LiveClipboard;
+}
 
 #[cfg(any(test, feature = "attachment-test-support"))]
 #[path = "unit/local_entry.rs"]

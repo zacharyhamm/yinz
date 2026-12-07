@@ -901,6 +901,75 @@ fn blur_validates_roundtrips_and_overlays() {
 }
 
 #[test]
+fn clipboard_publisher_validates_roundtrips_and_overlays() {
+    let omitted = Config::from_kdl("terminal {}", None).unwrap().terminal;
+    assert_eq!(omitted.clipboard_publisher, None);
+    assert!(!omitted.clipboard_publisher_enabled());
+    for enabled in [false, true] {
+        let config = Config::from_kdl(
+            &format!("terminal {{ clipboard_publisher {enabled}; padding 2; }}"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.terminal.clipboard_publisher, Some(enabled));
+        assert_eq!(config.terminal.clipboard_publisher_enabled(), enabled);
+        let text = config.to_string(false).unwrap();
+        let roundtrip = Config::from_kdl(&text, None).unwrap();
+        assert_eq!(roundtrip.terminal, config.terminal);
+        let inherited = Config::from_kdl("terminal { opacity 0.5; }", Some(config)).unwrap();
+        assert_eq!(inherited.terminal.clipboard_publisher, Some(enabled));
+        let overridden = Config::from_kdl(
+            &format!("terminal {{ clipboard_publisher {}; }}", !enabled),
+            Some(inherited),
+        )
+        .unwrap();
+        assert_eq!(overridden.terminal.clipboard_publisher, Some(!enabled));
+        assert_eq!(overridden.terminal.padding, Some(2.0));
+        assert_eq!(overridden.terminal.opacity, Some(0.5));
+    }
+    for bad in [
+        "clipboard_publisher",
+        "clipboard_publisher true false",
+        "clipboard_publisher x=true",
+        "clipboard_publisher true {}",
+        "(t)clipboard_publisher true",
+        "clipboard_publisher (t)true",
+        "clipboard_publisher 1",
+        "clipboard_publisher \"true\"",
+        "clipboard_publisher null",
+    ] {
+        let input = format!("terminal {{ padding 4; {bad}; opacity 0.5; }}");
+        let ConfigError::KdlError(error) = Config::from_kdl(&input, None).unwrap_err() else {
+            panic!("{input}: expected KdlError");
+        };
+        assert!(
+            error
+                .error_message
+                .contains("terminal clipboard_publisher must be a plain boolean true or false"),
+            "{input}: {error:?}"
+        );
+        let offset = error.offset.unwrap();
+        let source = &input[offset..offset + error.len.unwrap()];
+        assert!(
+            source.contains("clipboard_publisher")
+                && !source.contains("padding")
+                && !source.contains("opacity"),
+            "{input}: {source:?}"
+        );
+    }
+    let input = "terminal { clipboard_publisher true; clipboard_publisher false; }";
+    let ConfigError::KdlError(error) = Config::from_kdl(input, None).unwrap_err() else {
+        panic!("{input}: expected KdlError");
+    };
+    assert!(
+        error
+            .error_message
+            .contains("duplicate terminal setting clipboard_publisher"),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn padding_overlays_keep_sides_from_any_layer_over_shorthand() {
     use yinz_types::input::native_terminal::PaddingSides;
     // A later shorthand does not clear an earlier side.

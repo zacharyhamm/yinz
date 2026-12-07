@@ -1894,3 +1894,137 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
         app.poll_capture(Instant::now()).unwrap()
     });
 }
+
+fn osc52(target: char, text: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "\x1b]52;{target};{}\x07",
+        base64::engine::general_purpose::STANDARD.encode(text)
+    )
+}
+
+/// The next paste; a middle-button release still reaches the pane as a mouse event.
+fn pasted(peer: &mut IpcReceiverWithContext<ClientToServerMsg>) -> String {
+    loop {
+        match peer.recv_client_msg().msg() {
+            Some((ClientToServerMsg::Paste(chars), _)) => return chars,
+            Some((
+                ClientToServerMsg::Action {
+                    action: Action::MouseEvent { .. },
+                    ..
+                },
+                _,
+            )) => {},
+            other => panic!("expected a paste, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn clipboard_updates_write_their_osc52_target_and_middle_click_follows_copy_clipboard() {
+    use winit::event::DeviceId;
+    use yinz_types::input::options::Clipboard as CopyClipboard;
+    let mut app = switch_app(Default::default());
+    let (source, mut peer) = switch_peer();
+    app.sender = Some(source);
+    // One update writing both selections applies both.
+    let content = format!("{}{}", osc52('c', "regular α"), osc52('p', "primary 🦀"));
+    app.handle_message(ServerToClientMsg::ClipboardUpdate { content }, || panic!())
+        .unwrap();
+    {
+        let mut clipboard = app.clipboard.lock().unwrap();
+        assert_eq!(clipboard.get().as_deref(), Some("regular α"));
+        assert_eq!(clipboard.get_primary().as_deref(), Some("primary 🦀"));
+    }
+    let middle = |app: &mut App| {
+        for state in [ElementState::Pressed, ElementState::Released] {
+            app.event(
+                WindowEvent::MouseInput {
+                    device_id: DeviceId::dummy(),
+                    state,
+                    button: MouseButton::Middle,
+                },
+                || panic!(),
+            )
+            .unwrap();
+        }
+    };
+    let shortcut = |app: &mut App| {
+        app.key_pressed(
+            &keyboard::Press::new(
+                Key::Character("v".into()),
+                ModifiersState::CONTROL | ModifiersState::SHIFT,
+            ),
+            false,
+        )
+        .unwrap();
+    };
+    let insert = |app: &mut App| {
+        app.key_pressed(
+            &keyboard::Press::new(Key::Named(NamedKey::Insert), ModifiersState::SHIFT),
+            false,
+        )
+        .unwrap();
+    };
+    // Default configuration: every gesture pastes the regular clipboard.
+    assert_eq!(app.middle_click_target, ClipboardTarget::Regular);
+    middle(&mut app);
+    assert_eq!(pasted(&mut peer), "regular α");
+    // copy_clipboard primary: middle click pastes PRIMARY, where routed copies now go.
+    let routed = Options {
+        copy_clipboard: Some(CopyClipboard::Primary),
+        ..Default::default()
+    };
+    app.middle_click_target = middle_click_target(&routed);
+    assert_eq!(app.middle_click_target, ClipboardTarget::Primary);
+    middle(&mut app);
+    assert_eq!(pasted(&mut peer), "primary 🦀");
+    shortcut(&mut app);
+    assert_eq!(pasted(&mut peer), "regular α");
+    insert(&mut app);
+    assert_eq!(pasted(&mut peer), "regular α");
+    // A routed copy followed by middle click round-trips in the same window.
+    app.handle_message(
+        ServerToClientMsg::ClipboardUpdate {
+            content: osc52('p', "routed copy"),
+        },
+        || panic!(),
+    )
+    .unwrap();
+    middle(&mut app);
+    assert_eq!(pasted(&mut peer), "routed copy");
+    assert_eq!(
+        app.clipboard.lock().unwrap().get().as_deref(),
+        Some("regular α")
+    );
+    let system = Options {
+        copy_clipboard: Some(CopyClipboard::System),
+        ..Default::default()
+    };
+    assert_eq!(middle_click_target(&system), ClipboardTarget::Regular);
+}
+
+#[test]
+fn reloading_copy_clipboard_changes_the_middle_click_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.kdl");
+    let opts = CliArgs {
+        config: Some(path.clone()),
+        config_dir: Some(directory.path().to_owned()),
+        ..Default::default()
+    };
+    let config = |text: &str| {
+        fs::write(&path, format!("terminal {{ system_fonts false; }}\n{text}")).unwrap();
+    };
+    let mut app = switch_app(opts.clone());
+    for (text, expected) in [
+        ("copy_clipboard \"primary\"\n", ClipboardTarget::Primary),
+        ("copy_clipboard \"system\"\n", ClipboardTarget::Regular),
+        ("", ClipboardTarget::Regular),
+        ("copy_clipboard \"primary\"\n", ClipboardTarget::Primary),
+    ] {
+        config(text);
+        app.reload().unwrap();
+        assert_eq!(app.middle_click_target, expected, "{text:?}");
+    }
+}

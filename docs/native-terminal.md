@@ -198,6 +198,7 @@ terminal {
     macos_option_as_alt "none"
     open_links true
     middle_click_paste true
+    clipboard_publisher false
 }
 ```
 
@@ -1031,10 +1032,51 @@ mixed-DPI moves and macOS were not exercised.
 
 Use Ctrl+Shift+C/V (Command+C/V on macOS) for copy/paste. Hold Shift while
 dragging to select locally when the session handles mouse events. Ctrl-click
-opens a hyperlink. The copy shortcut copies that local selection. The middle
-button pastes clipboard text when enabled. Ctrl+Shift+plus/minus/0 or
-Command+plus/minus/0 changes or resets font zoom. Clipboard writes work; host
-queries do not receive clipboard contents.
+opens a hyperlink. The copy shortcut copies that local selection to the regular
+clipboard. A pane's OSC 52 write keeps its selection: `p` writes PRIMARY and any
+other selection writes the regular clipboard, so `copy_clipboard "primary"`
+copies land in PRIMARY. macOS has no PRIMARY and uses the pasteboard for both.
+Ctrl+Shift+V pastes the regular clipboard. The middle button pastes when
+`middle_click_paste` is enabled: on Linux it reads PRIMARY when
+`copy_clipboard` is `"primary"` and the regular clipboard otherwise.
+Ctrl+Shift+plus/minus/0 or Command+plus/minus/0 changes or resets font zoom.
+Host queries do not receive clipboard contents.
+
+### Clipboard publisher
+
+On Linux, a window's copies normally go through arboard, whose selection
+ownership lives in the window process and ends with it. With
+`clipboard_publisher true`, copies instead go to a separate publisher process,
+which keeps serving them after the window closes, until another program takes
+the selection. The option is off by default, takes a plain boolean, and is read
+again on reload. It is ignored on macOS.
+
+The publisher is the `yinz` executable started with the internal
+`--native-clipboard-publisher` argument. It is controlled only through a socket
+inherited on its standard input, runs in its own session with a 256 MiB address
+space limit, and connects only to the display the window itself uses:
+
+- The window derives the display from its own connection's peer address and
+  checks it against the environment captured at startup. The log records one
+  `native clipboard binding` line with the backend, display or socket, seat,
+  PRIMARY support and whether the publisher is on.
+- On Wayland the compositor must offer `ext-data-control-v1` or
+  `zwlr-data-control-v1` (version 2 or later for PRIMARY) and exactly one named
+  seat. `WAYLAND_SOCKET`, several seats or no data-control protocol refuse the
+  binding.
+- On X11 the publisher owns the selection with a server timestamp, serves
+  `UTF8_STRING`, `TEXT` and `text/plain;charset=utf-8`, and uses INCR for text
+  larger than one core request. It does not enable BIG-REQUESTS.
+
+A refused binding is reported once; the window then copies and pastes through
+its own in-memory clipboard. Offers are limited to 4 MiB. A write that the
+publisher has not received completely within 2 seconds is discarded and leaves
+the previous offer in place. The publisher serves at most 16 transfers at once,
+each for at most 5 seconds. Once another program owns every selection the
+publisher held, it reports idle and the window shuts it down; the next copy
+starts a new one. A paste from the window first waits up to 2 seconds for the
+window's own earlier copies to reach the publisher, then reads the desktop
+selection.
 
 ## Structured rendering protocol
 
@@ -1717,10 +1759,12 @@ selection read leaves only that selection with an unavailable status. So does an
 oversized selection: the record cannot hold an oversized marker. Two Linux cases
 leave both selections unavailable. On Wayland the seat probe gates both reads. If its
 reply has any of those faults, or the probe finds no single seat, capture reads
-neither selection. Capture also starts no reader when it cannot identify one desktop:
-both `DISPLAY` and `WAYLAND_DISPLAY` are set, as on typical Xwayland desktops,
-`WAYLAND_SOCKET` is set, or neither names a usable display. When the record would
-exceed 4 MiB, the capture drops the visual selection first. It then drops the primary
+neither selection. Capture also starts no reader when the window has no bound
+display: before a window exists, or when its binding is refused (see
+[Clipboard publisher](#clipboard-publisher)). Linux capture reads the display bound
+from the window's own connection, not one chosen from `DISPLAY` and
+`WAYLAND_DISPLAY`, so a window on a desktop that sets both, as typical Xwayland
+desktops do, reads its own display. When the record would exceed 4 MiB, the capture drops the visual selection first. It then drops the primary
 text if the regular text fits without it. Otherwise it drops the regular text and
 keeps the primary text if that fits. The shipped `--native-clipboard-reader <mode>`
 entry keeps its bare reply for older parents.

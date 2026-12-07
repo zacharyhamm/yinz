@@ -17,6 +17,7 @@ use crate::emulation::kitty::{
 use crate::emulation::screen_buffer::TermSize;
 use crate::emulation::screen_buffer::{ApplyError, Blink, CursorShape, Occupancy, ScreenBuffer};
 use crate::emulation::sixel::{CellSize, Sixels};
+use crate::input::clipboard::ClipboardTarget;
 
 const DEFAULT_CELL: CellSize = CellSize {
     width: 10,
@@ -54,7 +55,7 @@ const MAX_NOTIFICATION_BYTES: usize = 4096;
 
 #[derive(Default)]
 struct Signals {
-    clipboard: Option<String>,
+    clipboard: super::kitty::ClipboardWrites,
     title: Option<Option<String>>,
     bells: usize,
     notifications: Vec<Notification>,
@@ -322,7 +323,8 @@ impl TerminalState {
         }
     }
 
-    pub fn take_copied_text(&mut self) -> Option<String> {
+    /// The batch's last clipboard write per target, each drained once.
+    pub fn take_copied_text(&mut self) -> Vec<(ClipboardTarget, String)> {
         self.signals.clipboard.take()
     }
 
@@ -760,7 +762,9 @@ impl TerminalState {
                         }
                     },
                     OscSignal::Title(title) => self.signals.title = Some(title),
-                    OscSignal::Clipboard(text) => self.signals.clipboard = Some(text),
+                    OscSignal::Clipboard(target, text) => {
+                        self.signals.clipboard.record(target, text)
+                    },
                 },
             }
         }

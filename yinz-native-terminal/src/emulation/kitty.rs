@@ -3,6 +3,8 @@ use std::io::Read;
 use std::path::Path;
 use std::rc::Rc;
 
+pub use crate::input::clipboard::ClipboardTarget;
+
 use base64::alphabet::STANDARD as STANDARD_ALPHABET;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::{DecodePaddingMode, Engine as _};
@@ -32,7 +34,7 @@ enum FilterState {
 pub enum OscSignal {
     Notification(NotificationChunk),
     Title(Option<String>),
-    Clipboard(String),
+    Clipboard(ClipboardTarget, String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,27 +99,64 @@ fn title_body(osc: &[u8]) -> Option<&[u8]> {
     None
 }
 
-fn clipboard_body(osc: &[u8]) -> Option<String> {
+fn clipboard_body(osc: &[u8]) -> Option<(ClipboardTarget, String)> {
     let rest = osc.strip_prefix(b"52;")?;
     let separator = rest.iter().position(|byte| *byte == b';')?;
+    // Only an exact `p` names PRIMARY; `c`, an empty field or any other selection list
+    // keeps writing the regular clipboard, as before targets were carried.
+    let target = if &rest[..separator] == b"p" {
+        ClipboardTarget::Primary
+    } else {
+        ClipboardTarget::Regular
+    };
     let encoded = &rest[separator + 1..];
     if encoded == b"?" {
         return None;
     }
     let decoded = BASE64.decode(encoded).ok()?;
-    String::from_utf8(decoded).ok()
+    String::from_utf8(decoded).ok().map(|text| (target, text))
+}
+
+/// The last clipboard write per target in one batch. The two selections are independent,
+/// so a batch writing both applies both, and only their own order within a target matters.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ClipboardWrites {
+    regular: Option<String>,
+    primary: Option<String>,
+}
+
+impl ClipboardWrites {
+    pub fn record(&mut self, target: ClipboardTarget, text: String) {
+        match target {
+            ClipboardTarget::Regular => self.regular = Some(text),
+            ClipboardTarget::Primary => self.primary = Some(text),
+        }
+    }
+
+    /// At most one write per target: the regular clipboard first, then PRIMARY.
+    pub fn take(&mut self) -> Vec<(ClipboardTarget, String)> {
+        let regular = self
+            .regular
+            .take()
+            .map(|text| (ClipboardTarget::Regular, text));
+        let primary = self
+            .primary
+            .take()
+            .map(|text| (ClipboardTarget::Primary, text));
+        regular.into_iter().chain(primary).collect()
+    }
 }
 
 /// Decode terminal clipboard instructions without applying unrelated side effects.
-pub fn clipboard_update(content: &str) -> Option<String> {
+pub fn clipboard_update(content: &str) -> Vec<(ClipboardTarget, String)> {
     let mut parser = ApcFilter::new();
-    let mut text = None;
+    let mut writes = ClipboardWrites::default();
     for byte in content.bytes() {
-        if let Kind::Signal(OscSignal::Clipboard(value)) = parser.advance(byte).kind {
-            text = Some(value);
+        if let Kind::Signal(OscSignal::Clipboard(target, value)) = parser.advance(byte).kind {
+            writes.record(target, value);
         }
     }
-    text
+    writes.take()
 }
 
 fn osc_signal(osc: &[u8]) -> Option<OscSignal> {
@@ -131,7 +170,7 @@ fn osc_signal(osc: &[u8]) -> Option<OscSignal> {
             Err(_) => None,
         };
     }
-    clipboard_body(osc).map(OscSignal::Clipboard)
+    clipboard_body(osc).map(|(target, text)| OscSignal::Clipboard(target, text))
 }
 
 pub struct Forwarded {
