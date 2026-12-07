@@ -857,25 +857,22 @@ fn native_resume_server_rejects_unissued_claims_before_attach() {
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match pending.receiver.recv_server_msg_until(deadline) {
-                IpcRecv::Msg(
-                    ServerToClientMsg::Exit {
-                        exit_reason: yinz_ipc::ipc::ExitReason::Error(error),
-                    },
-                    _,
-                ) => {
-                    assert!(
-                        error.contains("no authorized destination attachment"),
-                        "{error}"
-                    );
-                    break;
+        match pending.receiver.recv_server_msg_until(deadline) {
+            IpcRecv::Msg(
+                ServerToClientMsg::Exit {
+                    exit_reason: yinz_ipc::ipc::ExitReason::Error(error),
                 },
-                IpcRecv::Msg(message, _) => {
-                    panic!("unexpected native resume response: {message:?}")
-                },
-                _ => panic!("native resume refusal did not arrive"),
-            }
+                _,
+            ) => {
+                assert!(
+                    error.contains("no authorized destination attachment"),
+                    "{error}"
+                );
+            },
+            IpcRecv::Msg(message, _) => {
+                panic!("unexpected native resume response: {message:?}")
+            },
+            _ => panic!("native resume refusal did not arrive"),
         }
         assert_eq!(control.inventory(&operation).clients, before.clients);
         let geometry = |panes: &[PaneInfo]| {
