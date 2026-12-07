@@ -195,6 +195,36 @@ fn native_resume_degrades_primary_then_regular_to_fit_the_record() {
     let decoded = decoded_after_write(state);
     assert_eq!(decoded["clipboard"]["regular"], "indeterminate");
     assert_eq!(decoded["clipboard"]["primary"], "unsupported");
+
+    // Only a selection that overflows the record by itself is shed; small text stays.
+    let newlines = || ClipboardText::Text("\n".repeat(3 * mega));
+    let small = |text: &str| ClipboardText::Text(text.into());
+    let shed = serde_json::json!("indeterminate");
+    for (regular, primary, expected) in [
+        (
+            newlines(),
+            small("p"),
+            [shed.clone(), serde_json::json!({"text": "p"})],
+        ),
+        (
+            small("r"),
+            newlines(),
+            [serde_json::json!({"text": "r"}), shed.clone()],
+        ),
+        (newlines(), newlines(), [shed.clone(), shed.clone()]),
+    ] {
+        let mut state = fixture();
+        state.clipboard.regular = regular;
+        state.clipboard.primary = primary;
+        let decoded = decoded_after_write(state);
+        assert_eq!(
+            [
+                &decoded["clipboard"]["regular"],
+                &decoded["clipboard"]["primary"]
+            ],
+            [&expected[0], &expected[1]]
+        );
+    }
 }
 
 #[test]

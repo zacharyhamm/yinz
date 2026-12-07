@@ -746,7 +746,8 @@ fn read_pinned_regular(deadline: Instant) -> Result<Body, Rejection> {
 }
 
 /// Run one correlated reader for `mode` and return its validated body, or the
-/// reason it produced none. The reader's budget ends REPLY_MARGIN before `until`.
+/// reason it produced none. The reader's budget ends at least REPLY_MARGIN before
+/// `until`.
 fn request_reply(
     launch: impl FnOnce(Duration) -> Option<Command>,
     mode: Mode,
@@ -756,9 +757,12 @@ fn request_reply(
     until: Instant,
 ) -> Result<Body, Rejection> {
     let result = (|| {
+        let start = Instant::now();
+        // Whole milliseconds, so the request's budget_ms and the reader's timer agree.
         let budget = until
-            .saturating_duration_since(Instant::now())
+            .saturating_duration_since(start)
             .checked_sub(REPLY_MARGIN)
+            .map(|budget| Duration::from_millis(budget.as_millis() as u64))
             .filter(|budget| !budget.is_zero())
             .ok_or(Rejection::Deadline)?;
         let command = launch(budget).ok_or(Rejection::Desktop)?;
@@ -771,7 +775,10 @@ fn request_reply(
             image,
             budget_ms: budget.as_millis() as u64,
         };
-        reader_reply(command, &request, until)
+        // Both of the reader's clocks start after `start`, so its own deadline is
+        // never earlier than this.
+        let budget_end = start + budget;
+        reader_reply(command, &request, budget_end, until)
     })();
     if let Err(rejection) = result {
         log::debug!("native clipboard reader {mode:?} rejected: {rejection:?}");
@@ -782,6 +789,7 @@ fn request_reply(
 fn reader_reply(
     mut command: Command,
     request: &ReaderRequest,
+    budget_end: Instant,
     until: Instant,
 ) -> Result<Body, Rejection> {
     remaining(until).map_err(|_| Rejection::Deadline)?;
@@ -800,7 +808,7 @@ fn reader_reply(
             return Err(Rejection::Exit);
         },
     };
-    let result = converse(&mut stream, &mut child, request, until);
+    let result = converse(&mut stream, &mut child, request, budget_end, until);
     drop(stream);
     finish(&mut child);
     result
@@ -810,12 +818,14 @@ fn converse(
     stream: &mut UnixStream,
     child: &mut Child,
     request: &ReaderRequest,
+    budget_end: Instant,
     until: Instant,
 ) -> Result<Body, Rejection> {
     if send(stream, request, until).is_err() {
-        return Err(failed_exchange(child, until));
+        return Err(failed_exchange(child, budget_end, until));
     }
-    let payload = read_frame(stream, until).map_err(|_| failed_exchange(child, until))?;
+    let payload =
+        read_frame(stream, until).map_err(|_| failed_exchange(child, budget_end, until))?;
     let body = validate_reply(request, &payload)?;
     loop {
         match child.try_wait() {
@@ -830,12 +840,15 @@ fn converse(
 
 /// Classify a failed send or receive by the capture deadline, not by which side
 /// noticed first: anything at or after the sub-deadline, and any reader ended by its
-/// own timer, is a deadline expiry.
-fn failed_exchange(child: &mut Child, until: Instant) -> Rejection {
+/// own timer, is a deadline expiry. So is a reader that failed after its own budget
+/// ended. A provider that stalls inside the reader's deadline-aware read leaves the
+/// reader no time to reply, and the reader exits with an error before `until`.
+fn failed_exchange(child: &mut Child, budget_end: Instant, until: Instant) -> Rejection {
     let settle = until.min(Instant::now() + REAP_MARGIN);
     loop {
         if let Ok(Some(status)) = child.try_wait() {
             return match exit_reason(status) {
+                Err(Rejection::Exit) if Instant::now() >= budget_end => Rejection::Deadline,
                 Err(reason) => reason,
                 Ok(()) if Instant::now() >= until => Rejection::Deadline,
                 Ok(()) => Rejection::Frame,
@@ -896,15 +909,7 @@ pub fn run(args: ReaderArgs) -> Result<()> {
     stream
         .peer_addr()
         .context("clipboard helper requires a connected private Unix socket")?;
-    // A supervising parent armed the timer before exec, so it also counts exec and
-    // startup. Without one, the shipped entry's fixed timeout applies.
-    let budget = match args.protocol {
-        Protocol::Legacy => TIMEOUT,
-        Protocol::Correlated => timer_remaining()
-            .and_then(|left| left.checked_sub(TIMER_GRACE))
-            .filter(|left| !left.is_zero())
-            .unwrap_or(TIMEOUT),
-    };
+    let budget = reader_budget(args.protocol);
     reset_alarm().context("restore the clipboard reader timer signal")?;
     apply_limits(budget).context("bound clipboard reader resources")?;
     // ITIMER_REAL is preserved across exec on Linux. Re-arm it in case a platform does not.
@@ -920,6 +925,18 @@ pub fn run(args: ReaderArgs) -> Result<()> {
         deadline,
         &mut rearm,
     )
+}
+
+/// A supervising parent armed the timer before exec, so the budget also counts exec
+/// and startup. Without one, the shipped entry's fixed timeout applies.
+fn reader_budget(protocol: Protocol) -> Duration {
+    match protocol {
+        Protocol::Legacy => TIMEOUT,
+        Protocol::Correlated => timer_remaining()
+            .and_then(|left| left.checked_sub(TIMER_GRACE))
+            .filter(|left| !left.is_zero())
+            .unwrap_or(TIMEOUT),
+    }
 }
 
 /// What a reader process observes and how it reads. Split out so the protocol

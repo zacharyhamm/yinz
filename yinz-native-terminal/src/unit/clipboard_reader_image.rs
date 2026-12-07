@@ -6,6 +6,7 @@ use std::fs;
 // name, and their names never match the selected suites.
 const FAKE: &str = "input::clipboard_helper::tests::clipboard_reader_stub_fake";
 const BLOCK: &str = "input::clipboard_helper::tests::clipboard_reader_stub_block";
+const STALLED_OWNER: &str = "input::clipboard_helper::tests::clipboard_reader_stub_stalled_owner";
 #[cfg(target_os = "linux")]
 const RUN: &str = "input::clipboard_helper::tests::clipboard_reader_stub_run";
 #[cfg(target_os = "linux")]
@@ -121,10 +122,52 @@ fn clipboard_reader_stub_fake() {
         "image" => reply.image = Some(ImageId { dev: 1, ino: 2 }),
         _ => {},
     }
+    if mutation == "early-exit" {
+        std::process::exit(3);
+    }
     send(&mut stream, &reply, deadline).unwrap();
     if mutation == "exit" {
         std::process::exit(3);
     }
+}
+
+/// An owner that accepts the read and never delivers data, so the read returns at
+/// the reader's own deadline, as the X11 conversion loop and the Wayland pipe read do.
+struct StalledOwner;
+
+impl ReaderHost for StalledOwner {
+    fn desktop(&self) -> Desktop {
+        Desktop::X11(b":4".to_vec())
+    }
+
+    fn verify_image(&self, requested: Option<ImageId>) -> Result<Option<ImageId>, ()> {
+        Ok(requested)
+    }
+
+    fn supports(&self, _: Mode) -> bool {
+        true
+    }
+
+    fn receives_seat(&self) -> bool {
+        false
+    }
+
+    fn read(&self, _: Mode, _: Option<&WaylandSeat>, deadline: Instant) -> Body {
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        Body::Text(ClipboardText::Indeterminate)
+    }
+}
+
+/// The real `serve` with the real budget, over a stalled owner. It exits 1 on
+/// failure, as the reader entry does.
+#[test]
+#[ignore = "clipboard reader re-exec helper"]
+fn clipboard_reader_stub_stalled_owner() {
+    let args = stub_args();
+    let mut stream = stub_channel();
+    let deadline = Instant::now() + reader_budget(args.protocol);
+    let served = serve(&mut stream, args, &StalledOwner, deadline, &mut |_| {});
+    std::process::exit(if served.is_ok() { 0 } else { 1 });
 }
 
 /// A reader that never reads its request, leaving its own timer as the only clock.
@@ -301,6 +344,7 @@ fn native_capture_reader_protocol_rejects_each_mismatch_end_to_end() {
         ("desktop", Rejection::Desktop),
         ("image", Rejection::Image),
         ("exit", Rejection::Exit),
+        ("early-exit", Rejection::Exit),
         ("header", Rejection::Frame),
         ("truncated", Rejection::Frame),
         ("silent", Rejection::Frame),
@@ -323,6 +367,25 @@ fn native_capture_reader_protocol_rejects_each_mismatch_end_to_end() {
     })
     .apply(&mut state);
     assert!(matches!(state.regular, ClipboardText::Indeterminate));
+}
+
+#[test]
+fn native_capture_reader_failing_past_its_budget_is_a_deadline() {
+    // The reader's read returns at its own budget, which ends before `until`. Its
+    // reply then misses that budget, and it exits with an error before `until`.
+    let program = ReaderProgram::libtest_helper(STALLED_OWNER);
+    let until = Instant::now() + Duration::from_secs(1);
+    let result = request_reply(
+        |budget| Some(command(&program, Mode::Regular, budget)),
+        Mode::Regular,
+        &Desktop::X11(b":4".to_vec()),
+        None,
+        None,
+        until,
+    );
+    assert_eq!(result.err(), Some(Rejection::Deadline));
+    // Generous: the bound is the deadline plus the reap margin.
+    assert!(Instant::now() < until + REAP_MARGIN + Duration::from_secs(1));
 }
 
 /// Answers every read with a fixed text, so a refused request is distinguishable.

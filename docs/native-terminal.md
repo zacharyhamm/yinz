@@ -1715,8 +1715,10 @@ Each reply must echo its request's version, nonce, selection, desktop and, on ma
 the reader image. A stale, mismatched, failed, late, older or newer reply leaves only
 that selection with an unavailable status. So does an oversized selection: the record
 cannot hold an oversized marker. When the record would exceed 4 MiB, the capture
-drops the visual selection, then the primary text, then the regular text. The shipped
-`--native-clipboard-reader <mode>` entry keeps its bare reply for older parents.
+drops the visual selection first. It then drops the primary text if the regular text
+fits without it. Otherwise it drops the regular text and keeps the primary text if
+that fits. The shipped `--native-clipboard-reader <mode>` entry keeps its bare reply
+for older parents.
 
 On macOS only the regular pasteboard is supported. AppKit can materialize a
 provider's object in the disposable reader before its UTF-8 copy is bounded. macOS

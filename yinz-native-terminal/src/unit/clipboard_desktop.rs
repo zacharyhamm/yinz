@@ -131,6 +131,24 @@ impl Fixture {
         (state, started.elapsed())
     }
 
+    /// One direct correlated read, which reports why it produced no observation.
+    fn read(
+        &self,
+        source: &Source,
+        mode: Mode,
+        seat: Option<&WaylandSeat>,
+    ) -> Result<Body, Rejection> {
+        let program = ReaderProgram::libtest_helper(READER);
+        request_reply(
+            |budget| source.reader(&program, mode, budget),
+            mode,
+            &source.desktop(),
+            seat,
+            None,
+            Instant::now() + CAPTURE / 2,
+        )
+    }
+
     fn x11(&self) -> (ClipboardState, Duration) {
         self.snapshot(Source::X11(self.display.clone().into()))
     }
@@ -516,6 +534,12 @@ fn native_capture_desktop_x11_oversized_and_stalled_owners_degrade_one_selection
     assert_eq!(text(&state.primary), Some("primary"));
     assert!(elapsed < CAPTURE + REAP_MARGIN, "{elapsed:?}");
     assert_eq!(*requested.lock().unwrap(), ["UTF8_STRING"]);
+    // The owner never answers inside the reader's deadline-aware loop.
+    let source = Source::X11(desktop.display.clone().into());
+    assert_eq!(
+        desktop.read(&source, Mode::Regular, None).err(),
+        Some(Rejection::Deadline)
+    );
 
     // A later capture succeeds once a responsive owner holds the selection.
     own_x11(
@@ -575,6 +599,14 @@ fn native_capture_desktop_wayland_oversized_and_stalled_owners_degrade_one_selec
     assert!(matches!(state.regular, ClipboardText::Indeterminate));
     assert_eq!(text(&state.primary), Some("primary"));
     assert!(elapsed < CAPTURE + REAP_MARGIN, "{elapsed:?}");
+    let source = Source::Wayland(desktop.wayland.clone());
+    let Ok(Body::Seat(Some(seat))) = desktop.read(&source, Mode::WaylandSeat, None) else {
+        panic!("the isolated compositor has one seat");
+    };
+    assert_eq!(
+        desktop.read(&source, Mode::Regular, Some(&seat)).err(),
+        Some(Rejection::Deadline)
+    );
 
     let _later = desktop.own_wayland(false, text_mime, OwnerData::Text("later"));
     let (state, _) = desktop.wayland();

@@ -90,32 +90,50 @@ impl NativeResume {
         Ok(record)
     }
 
-    /// Write the record, shedding optional state while it exceeds the record limit:
-    /// first the visual selection, then the primary text, then the regular text.
-    /// Clipboard size alone therefore never fails a record write.
+    /// Write the record, shedding optional state while it exceeds the record limit.
+    /// The visual selection goes first. Primary text goes next when the regular text
+    /// then fits. Otherwise the regular text overflows the record by itself, so it goes
+    /// instead and primary text stays if it fits alone. Clipboard size alone therefore
+    /// never fails a record write.
     fn write_with(&mut self, mut write: impl FnMut(&Self) -> Result<()>) -> Result<()> {
-        loop {
-            match write(self) {
-                Err(error)
-                    if error.is::<yinz_client::update::resume::RecordTooLarge>() && self.shed() => {
-                },
-                result => return result,
+        fn too_large(result: &Result<()>) -> bool {
+            result
+                .as_ref()
+                .is_err_and(|error| error.is::<yinz_client::update::resume::RecordTooLarge>())
+        }
+        let mut result = write(self);
+        if too_large(&result) && self.selection.take().is_some() {
+            result = write(self);
+        }
+        if !too_large(&result) {
+            return result;
+        }
+        let primary = shed(&mut self.clipboard.primary);
+        if primary.is_some() {
+            result = write(self);
+            if !too_large(&result) {
+                return result;
             }
         }
+        if shed(&mut self.clipboard.regular).is_none() {
+            return result;
+        }
+        if let Some(primary) = primary {
+            self.clipboard.primary = primary;
+            result = write(self);
+            if !too_large(&result) {
+                return result;
+            }
+            self.clipboard.primary = ClipboardText::Indeterminate;
+        }
+        write(self)
     }
+}
 
-    fn shed(&mut self) -> bool {
-        if self.selection.take().is_some() {
-            return true;
-        }
-        for text in [&mut self.clipboard.primary, &mut self.clipboard.regular] {
-            if matches!(text, ClipboardText::Text(_)) {
-                *text = ClipboardText::Indeterminate;
-                return true;
-            }
-        }
-        false
-    }
+/// Degrade clipboard text to Indeterminate, returning the text it held.
+fn shed(text: &mut ClipboardText) -> Option<ClipboardText> {
+    matches!(text, ClipboardText::Text(_))
+        .then(|| std::mem::replace(text, ClipboardText::Indeterminate))
 }
 
 fn validate_scale(scale: f64) -> Result<()> {
