@@ -565,6 +565,26 @@ fn clipboard_publisher_refuses_oversized_copies_without_a_generation() {
     assert_eq!(handle.pid(), None);
 }
 
+/// A refused binding keeps the window's own in-process provider, the one
+/// `clipboard_publisher false` uses, instead of replacing it with a private clipboard.
+#[test]
+fn clipboard_publisher_refused_binding_keeps_the_window_s_own_provider() {
+    use crate::input::clipboard::Clipboard;
+    use crate::input::clipboard_context::Binding;
+    // The in-memory provider stands in for arboard, which needs a desktop.
+    let mut clipboard = Clipboard::in_memory();
+    clipboard.write(REGULAR, "before");
+    clipboard.write(PRIMARY, "selected");
+    clipboard.bind(Binding::Refused("no data-control".into()), true);
+    assert_eq!(clipboard.get().as_deref(), Some("before"));
+    assert_eq!(clipboard.get_primary().as_deref(), Some("selected"));
+    clipboard.write(REGULAR, "after");
+    clipboard.set_publisher(false);
+    clipboard.set_publisher(true);
+    assert_eq!(clipboard.get().as_deref(), Some("after"));
+    assert_eq!(clipboard.get_primary().as_deref(), Some("selected"));
+}
+
 #[test]
 fn clipboard_publisher_plans_incr_above_the_core_request_size() {
     use super::x11::{plan, Plan, REQUEST_MARGIN};

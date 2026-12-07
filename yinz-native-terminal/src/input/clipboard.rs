@@ -204,14 +204,17 @@ impl Clipboard {
                 "on"
             },
             (true, Binding::Refused(reason)) => {
-                if !self.publisher.fallback {
-                    report!(
-                        "the clipboard publisher cannot serve this window ({}); copy and paste \
-                         stay inside this window",
-                        reason
-                    );
-                    self.backend = memory();
-                    self.publisher.fallback = true;
+                // The window keeps the in-process provider `clipboard_publisher false` uses,
+                // so opting in on a refused desktop never loses desktop copy and paste.
+                // The binding is fixed per window, so this runs once per enabling.
+                report!(
+                    "the clipboard publisher cannot serve this window ({}); copies use the \
+                     in-process system clipboard, as with clipboard_publisher false",
+                    reason
+                );
+                if publishing || self.publisher.fallback {
+                    self.backend = system_or_memory();
+                    self.publisher.fallback = false;
                 }
                 "refused"
             },

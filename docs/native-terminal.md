@@ -1039,6 +1039,12 @@ copies land in PRIMARY. macOS has no PRIMARY and uses the pasteboard for both.
 Ctrl+Shift+V pastes the regular clipboard. The middle button pastes when
 `middle_click_paste` is enabled: on Linux it reads PRIMARY when
 `copy_clipboard` is `"primary"` and the regular clipboard otherwise.
+The window takes `copy_clipboard` for this rule from its own local
+configuration, while the attached server routes copies by its own setting. If
+you set `copy_clipboard "primary"` only on a remote host (`--remote`) or only
+for the session (`options --copy-clipboard primary`), copies land in PRIMARY
+but middle click still reads the regular clipboard. Set it in the local
+configuration too.
 Ctrl+Shift+plus/minus/0 or Command+plus/minus/0 changes or resets font zoom.
 Host queries do not receive clipboard contents.
 
@@ -1051,6 +1057,20 @@ best-effort X11 `SAVE_TARGETS` handoff to a running clipboard manager. With
 which serves them until another program takes the selection or the window
 closes. The option is off by default, takes a plain boolean, and is read again
 on reload. It is ignored on macOS.
+
+Enable it when the window's copies should not depend on the window process
+serving every paste request:
+
+- A paste client that stops reading cannot block other programs' pastes or the
+  window. The publisher serves each transfer with its own deadline.
+- Pastes from the window are read off the window thread, so a slow selection
+  owner does not freeze the window.
+- Copies are served only on the display and seat the window itself uses. The
+  default path follows `WAYLAND_DISPLAY` rather than the window, silently
+  falls back to X11 when the compositor lacks data-control, and writes to every
+  Wayland seat.
+- On a Wayland compositor without PRIMARY support, PRIMARY copies are reported
+  as unsupported and are not sent to another selection.
 
 The publisher does not outlive its window. Closing the window shuts it down, and
 if the window process dies, the publisher sees its control socket close. Either
@@ -1072,13 +1092,19 @@ space limit, and connects only to the display the window itself uses:
 - On Wayland the compositor must offer `ext-data-control-v1` or
   `zwlr-data-control-v1` (version 2 or later for PRIMARY) and exactly one named
   seat. `WAYLAND_SOCKET`, several seats or no data-control protocol refuse the
-  binding.
+  binding. GNOME's Mutter offers no data-control protocol, so a GNOME Wayland
+  session always refuses it.
 - On X11 the publisher owns the selection with a server timestamp, serves
   `UTF8_STRING`, `TEXT` and `text/plain;charset=utf-8`, and uses INCR for text
   larger than one core request. It does not enable BIG-REQUESTS.
 
-A refused binding is reported once; the window then copies and pastes through
-its own in-memory clipboard. Offers are limited to 4 MiB. The publisher
+A refused binding is reported as a warning in the debug log
+(`$TMPDIR/yinz-<UID>/yinz-log/yinz.log`) when the window opens with the option
+on or a reload turns it on. The window then copies and pastes
+through the same in-process system clipboard as with `clipboard_publisher
+false`, so copies still reach other programs. Offers are limited to 4 MiB. A
+larger copy is refused with a log warning, and the publisher keeps serving the
+previous copy, so other programs still paste the earlier text. The publisher
 discards a write it has not received completely within 2 seconds and keeps its
 previous offer. The window gives up on such a write at the same deadline: it
 stops the publisher, so the previous offer is gone as well, and the next copy

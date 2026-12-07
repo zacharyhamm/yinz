@@ -12,12 +12,15 @@ pub struct LiveClipboard {
 
 impl LiveClipboard {
     /// Attach to `session` through the configuration in `opts`, with the clipboard bound as
-    /// `binding` and publishers served from `executable`.
+    /// `binding` and publishers served from `executable`. The window starts from the
+    /// in-process system clipboard a real window opens when `system_clipboard` is set, and
+    /// from an in-memory one otherwise.
     pub fn open(
         opts: CliArgs,
         session: &str,
         binding: &FixtureBinding,
         executable: &std::path::Path,
+        system_clipboard: bool,
     ) -> Result<Self> {
         let args = TerminalArgs {
             session_name: Some(session.into()),
@@ -35,7 +38,11 @@ impl LiveClipboard {
             opts,
             config,
             Arc::new(move |id| wake.send(id).is_ok()),
-            Clipboard::in_memory,
+            if system_clipboard {
+                Clipboard::open
+            } else {
+                Clipboard::in_memory
+            },
         )?;
         {
             let mut clipboard = app
@@ -164,7 +171,7 @@ impl LiveClipboard {
         self.app.paste_worker.busy()
     }
 
-    /// Whether the window fell back to its in-memory clipboard.
+    /// Whether the window copies and pastes through an in-memory clipboard.
     pub fn in_memory(&self) -> bool {
         self.app
             .clipboard
@@ -179,14 +186,5 @@ impl LiveClipboard {
             .lock()
             .ok()
             .and_then(|clipboard| clipboard.publisher().and_then(|handle| handle.pid()))
-    }
-
-    /// What the window's in-memory clipboard holds for `target`.
-    pub fn memory_text(&self, target: ClipboardTarget) -> Option<String> {
-        let mut clipboard = self.app.clipboard.lock().ok()?;
-        match target {
-            ClipboardTarget::Regular => clipboard.get(),
-            ClipboardTarget::Primary => clipboard.get_primary(),
-        }
     }
 }

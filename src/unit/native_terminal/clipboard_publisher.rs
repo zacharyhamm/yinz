@@ -677,6 +677,18 @@ fn drive_window(binding: &str) {
         .env("YINZ_TEST_CACHE_DIR", &fixture.cache)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let ["refused", display] = binding.split(' ').collect::<Vec<_>>().as_slice() {
+        // The window's in-process system clipboard reaches only the private display.
+        for key in [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "WAYLAND_SOCKET",
+            "XDG_RUNTIME_DIR",
+        ] {
+            driver.env_remove(key);
+        }
+        driver.env("DISPLAY", display);
+    }
     let output = GuardedChild::spawn(&mut driver).wait_with_output().unwrap();
     let ran = String::from_utf8_lossy(&output.stdout).contains("1 passed");
     assert_success(output);
@@ -704,11 +716,14 @@ fn native_clipboard_publisher_wayland_window_pastes() {
     ));
 }
 
-// (g) The refusal fallback keeps copy and paste working in memory.
+// (g) A refused binding keeps the in-process system clipboard `clipboard_publisher false`
+// uses: copies reach other programs and pastes read them, with no publisher.
 #[test]
 #[ignore = "needs headless sway, Xwayland and wl-clipboard"]
-fn native_clipboard_publisher_refused_binding_falls_back_to_memory() {
-    drive_window("refused");
+fn native_clipboard_publisher_refused_binding_keeps_the_system_clipboard() {
+    let mut desktop = Desktop::sway("driver-refused");
+    let display = desktop.start_xwayland();
+    drive_window(&format!("refused {display}"));
 }
 
 /// Runs inside the fixture's socket namespace, started by `drive_window`.
@@ -736,10 +751,13 @@ fn clipboard_fixture_helper_window_driver() {
                 Box::new(move |target| wl_paste(&runtime, &name, target == Primary)),
             )
         },
-        ["refused"] => (
-            FixtureBinding::refused("the fixture refuses this desktop"),
-            Box::new(|_| None),
-        ),
+        ["refused", display] => {
+            let display = display.to_string();
+            (
+                FixtureBinding::refused("the fixture refuses this desktop"),
+                Box::new(move |target| x11_text(&display, target)),
+            )
+        },
         other => panic!("unknown driver binding {other:?}"),
     };
     let refused = parts[0] == "refused";
@@ -749,9 +767,9 @@ fn clipboard_fixture_helper_window_driver() {
         data_dir: Some(root.join("data")),
         ..Default::default()
     };
-    let mut live = fx::LiveClipboard::open(opts, SESSION, &binding, yinz()).unwrap();
+    let mut live = fx::LiveClipboard::open(opts, SESSION, &binding, yinz(), refused).unwrap();
     live.wait_for("clip-ready", WAIT).unwrap();
-    assert_eq!(live.in_memory(), refused, "memory fallback");
+    assert!(!live.in_memory(), "no private in-memory clipboard");
     let received = root.join("received");
     let mut expected = Vec::new();
     let mut expect = |live: &mut fx::LiveClipboard, what: &str, text: &str| {
@@ -777,15 +795,18 @@ fn clipboard_fixture_helper_window_driver() {
 
     live.copy(Regular, "regular ✓");
     live.copy(Primary, "primary ✓");
+    live.pump_until("independent reads", WAIT, |_| {
+        read(Regular).as_deref() == Some("regular ✓")
+            && read(Primary).as_deref() == Some("primary ✓")
+    })
+    .unwrap();
     if refused {
-        assert_eq!(live.memory_text(Regular).as_deref(), Some("regular ✓"));
-        assert_eq!(live.publisher_pid(), None);
+        assert_eq!(
+            live.publisher_pid(),
+            None,
+            "no publisher on a refused desktop"
+        );
     } else {
-        live.pump_until("independent reads", WAIT, |_| {
-            read(Regular).as_deref() == Some("regular ✓")
-                && read(Primary).as_deref() == Some("primary ✓")
-        })
-        .unwrap();
         assert!(live.publisher_pid().is_some(), "served by the publisher");
     }
     live.paste_shortcut().unwrap();
