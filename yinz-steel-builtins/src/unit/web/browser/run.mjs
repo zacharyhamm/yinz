@@ -5486,10 +5486,14 @@ async function workbenchCommands(open, coarse) {
   await domClick(page, '#logout-all');
   await workbenchGeometry(page, 1100, false, { confirm: true });
   await context.clock.runFor(5000);
-  await textUntil(page, '#workbench-connection', 'Retrying in 15s', 'command countdown updates');
+  // The display ticks every second on its own phase. The request deadline below is exact.
+  await textUntil(page, '#workbench-connection', /Retrying in 1[56]s/, 'command countdown updates');
   check(fx.count('/api/agents') === before + 1, 'status or resize issued a second Agents read');
   fx.fail.set('/api/agents', { mode: 'hold', times: 1 });
-  await context.clock.runFor(15000);
+  const requests = await fetchCount(page, '/api/agents');
+  await context.clock.runFor(14999);
+  check(await fetchCount(page, '/api/agents') === requests, 'Agents retried before Retry-After elapsed');
+  await context.clock.runFor(1);
   await until('automatic retry is in flight', () => fx.held.length === 1);
   await textUntil(page, '#workbench-connection', 'Retrying…', 'active retry replaces the countdown');
   await domClick(page, '#workbench-connection');
