@@ -2120,6 +2120,66 @@ async function desktopSplitListPosition(open) {
   }, bottom));
 }
 
+function focusedListCardVisible(card, hitTest = false) {
+  return card.evaluate((el, hitTest) => {
+    const rect = el.getBoundingClientRect();
+    const pane = el.closest('.list-page');
+    const wide = pane.parentElement.classList.contains('split-view');
+    const paneTop = wide ? pane.getBoundingClientRect().top + pane.clientTop : 0;
+    const paneBottom = wide ? paneTop + pane.clientHeight : window.innerHeight;
+    const heading = document.getElementById('agent-group-title').getBoundingClientRect();
+    if (el !== document.activeElement || rect.top < Math.max(paneTop, heading.bottom) - 1 ||
+      rect.bottom > paneBottom + 1) return false;
+    if (!hitTest) return true;
+    return [
+      [rect.left + 3, rect.top + 3], [rect.right - 3, rect.top + 3],
+      [rect.left + 3, rect.bottom - 3], [rect.right - 3, rect.bottom - 3],
+      [(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2],
+    ].every(([x, y]) => el.contains(document.elementFromPoint(x, y)));
+  }, hitTest);
+}
+
+async function workbenchResizeCardFocus(open) {
+  const { page, fx } = await open({ viewport: { width: 1100, height: 720 } });
+  const waiting = row(fx, AGENT_ID, 'waiting');
+  const filler = Array.from({ length: 24 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'idle', {
+    title: 'A longer agent title that wraps in a narrower list '.repeat(3),
+  }));
+  fx.rows = [...filler, waiting, row(fx, 'live:dev:50', 'idle')];
+  await openList(page);
+  const group = hashOf(page);
+  const card = page.locator(`${cardSelector(waiting.id)} .agent-open-area`);
+  async function activateNext() {
+    await page.focus('#list-next-waiting');
+    await page.keyboard.press('Enter');
+    await until('Next focuses the waiting card at the bottom of the viewport', () => card.evaluate((el) =>
+      el === document.activeElement && Math.abs(el.getBoundingClientRect().bottom - window.innerHeight) <= 1));
+  }
+  await activateNext();
+  await page.setViewportSize({ width: 1099, height: 720 });
+  await page.locator('.split-view #list-header').waitFor();
+  await until('the focused card stays visible in split', () => focusedListCardVisible(card));
+  await page.setViewportSize({ width: 719, height: 720 });
+  await page.locator('.split-view').waitFor({ state: 'detached' });
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await activateNext();
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await page.locator('#workbench-bar').waitFor();
+  await until('the focused card stays visible after a direct phone to workbench resize', () => focusedListCardVisible(card));
+
+  const pane = page.locator('.split-view > .list-page');
+  await pane.evaluate((el) => { el.scrollTop = 300; });
+  await nextFrame(page);
+  check(await card.evaluate((el) => el === document.activeElement && el.getBoundingClientRect().top > window.innerHeight),
+    'the user could not scroll the focused card out of sight');
+  await page.setViewportSize({ width: 1099, height: 720 });
+  await page.locator('.split-view #list-header').waitFor();
+  await until('resize keeps the offset when the focused card was scrolled out of view', () => pane.evaluate((el) =>
+    Math.abs(el.scrollTop - 300) <= 1));
+  check(hashOf(page) === group && await card.evaluate((el) => el === document.activeElement),
+    'resize moved focus or navigated away from the group');
+}
+
 async function workbenchResizeGroupUpdates(open) {
   const { page, fx } = await open({ viewport: { width: 1100, height: 720 } });
   fx.rows = Array.from({ length: 32 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'idle'));
@@ -5395,12 +5455,8 @@ async function workbenchCommands(open, coarse) {
   for (const target of [first, second, local]) {
     await next.focus();
     await page.keyboard.press('Enter');
-    await until(`global Next reveals ${target.id}`, () => page.locator(`${cardSelector(target.id)} .agent-open-area`).evaluate((el) => {
-      const card = el.getBoundingClientRect();
-      const pane = el.closest('.list-page').getBoundingClientRect();
-      const heading = document.getElementById('agent-group-title').getBoundingClientRect();
-      return el === document.activeElement && card.top >= Math.max(pane.top, heading.bottom) - 1 && card.bottom <= pane.bottom + 1;
-    }));
+    const card = page.locator(`${cardSelector(target.id)} .agent-open-area`);
+    await until(`global Next reveals ${target.id}`, () => focusedListCardVisible(card));
   }
   check(hashOf(page) === groupRoute(fx.session, 0), 'global Next did not switch to the local group');
   await switchGroup(page, 'reviews', 4);
@@ -5413,6 +5469,19 @@ async function workbenchCommands(open, coarse) {
   await domClick(page, '#list-refresh');
   await textUntil(page, '#workbench-connection', 'Retrying in 20s', 'compact Retry-After countdown');
   await textUntil(page, '#list-offline', 'extended server explanation', 'full error visible in the list');
+  await page.locator('.split-view > .list-page').evaluate((el) => { el.scrollTop = 550; });
+  await page.focus('#workbench-connection');
+  await page.keyboard.press('Enter');
+  await textUntil(page, '#workbench-metadata', 'extended server explanation', 'detailed error in the status disclosure');
+  for (const id of ['workbench-metadata', 'list-refresh', 'list-next-waiting']) {
+    await page.keyboard.press('Tab');
+    check(await activeId(page) === id, `keyboard focus did not advance to ${id}`);
+  }
+  await page.keyboard.press('Enter');
+  const nextCard = page.locator(`${cardSelector(first.id)} .agent-open-area`);
+  await until('Next exposes the focused waiting card beneath the status disclosure', () => focusedListCardVisible(nextCard, true));
+  check(!await exists(page, '#workbench-metadata') && hashOf(page) === groupRoute('reviews', 4),
+    'same-group Next left the status disclosure open or changed the group');
   await domClick(page, '#logout-all');
   await workbenchGeometry(page, 1100, false, { confirm: true });
   await context.clock.runFor(5000);
@@ -6179,6 +6248,7 @@ async function main() {
   await scenario('desktop split navigation across 719px, 720px and 1440px', desktopSplitNavigation);
   await scenario('preview follows run changes from history and Agents', desktopPreviewRunChange);
   await scenario('list scroll survives both split breakpoint transitions', desktopSplitListPosition);
+  await scenario('workbench resize keeps the focused waiting card visible', workbenchResizeCardFocus);
   await scenario('list scroll survives workbench resize and subsequent Agents group updates', workbenchResizeGroupUpdates);
   await scenario('desktop split rejected peer card reopens', desktopSplitPeerReopen);
   await scenario('desktop split rejected runless peer waits for fresh verification', desktopSplitRunlessPeerReopen);

@@ -6,7 +6,7 @@ import {
 import { createSubmissions } from './submission.js';
 import { cardDetail, detailCardRow, peerRow, parseHash, entryState, groupHash } from './app-route.js';
 import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, usePoller, cx } from './views/ui.js';
-import { groupAgents, visibleListPosition, ListView } from './views/list.js';
+import { groupAgents, visibleListCardControl, visibleListPosition, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
 import { useNotifications } from './views/notifications.js';
 import { useSiriOperation } from './views/siri.js';
@@ -118,6 +118,7 @@ function AgentPages({ route, env }) {
   const { entry } = route;
   const [{ tier, position }, setLayout] = useState(() => ({ tier: currentTier() }));
   const pendingFocus = useRef(null);
+  const visibleCard = useRef(null);
   const wide = tier !== 'phone';
   const desktop = tier === 'desktop';
   function consumeResizePosition(restored) {
@@ -125,6 +126,10 @@ function AgentPages({ route, env }) {
   }
   const explicit = route.view === 'detail';
   const showList = wide || !explicit;
+  function rememberVisibleCard() {
+    // Media change handlers can see the new viewport size before the tier commits.
+    if (currentTier() === tier) visibleCard.current = visibleListCardControl();
+  }
   useLayoutEffect(() => {
     const focus = pendingFocus.current;
     pendingFocus.current = null;
@@ -140,21 +145,36 @@ function AgentPages({ route, env }) {
       const outgoing = visibleListPosition();
       if (outgoing) listScroll.set(entry, outgoing);
       const active = document.activeElement;
+      const hideList = explicit && next === 'phone';
       if (active?.closest('#detail-back, #workbench-bar, #list-header, #sheet-menu, #sheet-siri, #sheet-logout-all')
-        || (explicit && next === 'phone' && active?.closest('.list-page'))) {
+        || (hideList && active?.closest('.list-page'))) {
         pendingFocus.current = { id: active.id };
       }
       const saved = listScroll.get(entry);
-      setLayout({ tier: next, position: saved ? { ...saved, route } : null });
+      const focusedCard = outgoing && !hideList && active === visibleCard.current ? visibleCard.current : null;
+      setLayout({ tier: next, position: saved ? { ...saved, route, focusedCard } : null });
     };
+    document.addEventListener('focusin', rememberVisibleCard);
+    document.addEventListener('scroll', rememberVisibleCard, true);
+    window.addEventListener('resize', rememberVisibleCard);
+    const viewport = window.visualViewport;
+    viewport?.addEventListener('scroll', rememberVisibleCard);
+    viewport?.addEventListener('resize', rememberVisibleCard);
     wideLayout.addEventListener('change', resize);
     desktopLayout.addEventListener('change', resize);
     resize();
     return () => {
+      document.removeEventListener('focusin', rememberVisibleCard);
+      document.removeEventListener('scroll', rememberVisibleCard, true);
+      window.removeEventListener('resize', rememberVisibleCard);
+      viewport?.removeEventListener('scroll', rememberVisibleCard);
+      viewport?.removeEventListener('resize', rememberVisibleCard);
       wideLayout.removeEventListener('change', resize);
       desktopLayout.removeEventListener('change', resize);
     };
   }, [tier, route, entry, showList]);
+  // Agents updates can move the card with no change in focus or scroll offset.
+  useLayoutEffect(rememberVisibleCard);
 
   const [listWait, setListWait] = useState(false);
   const [detailWait, setDetailWait] = useState(false);

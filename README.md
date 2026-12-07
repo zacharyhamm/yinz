@@ -56,11 +56,11 @@ Yinz works best with agents if you install the skills and hooks:
 
 `yinz skills install`
 
-### Mobile web app
+### Web app
 
-Yinz can serve a phone-sized web page for watching and answering your agents.
-It is off by default. Set a password, then enable the listener in `config.kdl`
-and start a new session:
+Yinz can serve a web app for watching and answering your agents from a phone or
+desktop browser. It is off by default. Set a password, then enable the listener
+in `config.kdl` and start a new session:
 
 ```sh
 yinz set-password
@@ -77,7 +77,10 @@ device" keeps the sign-in after the browser closes. The page lists the agents in
 every local session under **Needs you**, **Working** and **Idle**. Opening an
 agent shows its timeline, its current screen and run details. From there you can
 send a prompt, send keys such as `1`, `Enter` or `Esc`, or focus the agent on the
-desktop. The menu offers **Log out** and **Log out everywhere**.
+desktop. In the command bar at 1100 CSS pixels and wider, choose **Log out** to
+sign out this device, or choose **Log out all** and confirm with **Yes** next to
+**Revoke all?**. At narrower widths, open **Menu** for **Log out** or
+**Log out everywhere**, which asks for confirmation.
 
 The listener binds to loopback. For access from a phone, expose it to your
 tailnet with Tailscale Serve, never Funnel. Setup, security policy, the builtin

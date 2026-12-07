@@ -136,6 +136,13 @@ function captureCardFocus(main, header) {
   };
 }
 
+export function visibleListCardControl() {
+  const main = document.activeElement?.closest('.list-main');
+  if (!main) return null;
+  const focus = captureCardFocus(main, document.getElementById('list-header'));
+  return focus?.wasVisible ? focus.control : null;
+}
+
 function restoreCardFocus(main, header, focus) {
   if (!focus || (document.activeElement !== document.body && document.activeElement !== focus.control)) return;
   let control;
@@ -334,7 +341,13 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
 
   useLayoutEffect(() => {
     if (!resizePosition || !hasData) return;
-    if (resizeTop !== undefined) listScrollPort().scrollTo({ top: resizeTop, behavior: 'instant' });
+    if (resizeTop !== undefined) {
+      listScrollPort().scrollTo({ top: resizeTop, behavior: 'instant' });
+      const { focusedCard } = resizePosition;
+      if (focusedCard === document.activeElement && main.current.contains(focusedCard)) {
+        revealControl(focusedCard, header.current);
+      }
+    }
     // This snapshot belongs to the tier transition, even if Agents now shows a different group.
     consumeResizePosition(resizePosition);
   }, [resizePosition, resizeTop, hasData]);

@@ -141,7 +141,10 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
       <span class="workbench-full-label">Refresh</span><span class="workbench-short-label" aria-hidden="true">↻</span>
     </button>
     ${nextWaiting ? html`<button type="button" class="button need-count" id="list-next-waiting"
-      aria-label=${`${waiting} need you. Next waiting agent`} onClick=${nextWaiting}>
+      aria-label=${`${waiting} need you. Next waiting agent`} onClick=${() => {
+        if (open === 'metadata') dismiss(false);
+        nextWaiting();
+      }}>
       <span class="workbench-full-label">${waiting} need you · Next</span><span class="workbench-short-label">${waiting} · Next</span></button>`
       : waiting > 0 ? html`<span class="need-count">${waiting} need you</span>` : null}
     <button type="button" class="button button-primary" id="start-agent" disabled=${!start} aria-label="Start agent"
