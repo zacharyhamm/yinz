@@ -587,7 +587,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .desktop-workbench {
   --command-height: 54px;
   grid-template-columns: clamp(300px, 33.333%, 420px) minmax(0, 1fr) 0;
-  grid-template-rows: calc(var(--command-height) + var(--top-chrome)) minmax(0, 1fr);
+  grid-template-rows: minmax(calc(var(--command-height) + var(--top-chrome)), auto) minmax(0, 1fr);
 }
 .desktop-workbench > .list-page { grid-area: 2 / 1; --list-header-height: 0px; }
 .desktop-workbench > .detail-page {
@@ -615,6 +615,9 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   position: relative;
   z-index: 8;
 }
+/* Let enlarged confirmation text size the row while keeping the commands inline. */
+.workbench-bar:has(> .workbench-confirm) { container-type: inline-size; }
+.workbench-bar:has(> .workbench-confirm) > :is(.workbench-title, .workbench-session) { flex: 1 0 0; }
 @media (pointer: fine) {
   .desktop-workbench { --command-height: 40px; }
   .workbench-bar { --ctrl: 30px; }
@@ -642,7 +645,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .workbench-bar .need-count { color: var(--waiting); font-size: inherit; }
 .workbench-short-label { display: none; }
 .workbench-compact-label, .workbench-icon-label { display: none; }
-.workbench-tight-icon, .workbench-tight-count, .workbench-confirm-icon { display: none; }
+.workbench-tight-icon, .workbench-tight-count, .workbench-logout-all-icon { display: none; }
 /* Use shorter labels when the available width is small relative to rendered text. */
 @container (inline-size < 92ch) {
   .workbench-full-label { display: none; }
@@ -687,18 +690,39 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   }
   :is(#switch-group, #workbench-siri) > .workbench-tight-icon { display: block; }
 }
-/* If the text itself is taller than the available row, keep the same labelled
-   confirmation targets and focus order with a warning, check and cancel icon. */
-@container (block-size < 1.85ch) {
-  .workbench-tight-count { display: none; }
-  .workbench-confirm-label {
+/* The confirmation row uses inline-size containment so its text can set its
+   height. Use width alone to make room for the question and its answers. */
+@container (inline-size < calc(440px + 40ch)) {
+  .workbench-bar:has(> .workbench-confirm) .button:has(> .workbench-tight-icon) >
+    :is(.workbench-full-label, .workbench-short-label, .workbench-compact-label, .workbench-tight-label),
+  .workbench-bar:has(> .workbench-confirm) .workbench-passive-count > .workbench-tight-label {
     position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%);
   }
-  .workbench-confirm-icon { display: block; flex: none; }
+  .workbench-bar:has(> .workbench-confirm) .workbench-tight-icon { display: block; flex: none; }
+  .workbench-bar:has(> .workbench-confirm) .workbench-passive-count { display: flex; align-items: center; gap: 2px; }
+  @container (inline-size > calc(440px + 20ch)) {
+    .workbench-bar:has(> .workbench-confirm) .workbench-tight-count {
+      display: block; max-width: 2.5ch; overflow: hidden; text-overflow: ellipsis;
+    }
+  }
+}
+@container (block-size < 1.85ch) {
+  .workbench-tight-count { display: none; }
+  .workbench-logout-all-label {
+    position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%);
+  }
+  .workbench-logout-all-icon { display: block; flex: none; }
 }
 .workbench-push-error { color: var(--danger); border-color: var(--danger); font-weight: 700; }
-.workbench-confirm { display: flex; align-items: center; gap: inherit; }
-.workbench-confirm > .workbench-confirm-label { line-height: 1; }
+.workbench-confirm {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  margin-block: 5px;
+  line-height: 1;
+}
+.workbench-confirm > span { white-space: normal; }
+.workbench-confirm > .button { line-height: 1; }
 #workbench-logout-progress { min-width: 0; line-height: 1; overflow: hidden; text-overflow: ellipsis; }
 .workbench-disclosure { position: relative; flex: none; display: flex; gap: inherit; }
 .workbench-popover {
@@ -720,6 +744,8 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 .workbench-metadata {
   top: calc(100% + 4px);
+  /* The containing block is the entire bar, including enlarged confirmation text. */
+  max-height: max(0px, calc(100dvh - 100% - var(--safe-bottom) - 8px));
   left: calc(8px + var(--safe-left));
   right: auto;
   overflow-wrap: anywhere;

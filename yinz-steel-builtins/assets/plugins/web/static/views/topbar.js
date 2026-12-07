@@ -24,8 +24,12 @@ function CommandIcon({ path, className = 'workbench-tight-icon' }) {
 }
 
 const refreshIcon = 'M20 4v6h-6M20 10a8 8 0 1 0 0 5';
+const clockIcon = 'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 6v6l4 2';
 const checkIcon = 'm5 12 4 4L19 6';
 const alertIcon = 'M12 3 2 21h20L12 3Zm0 6v5m0 3v.1';
+const bellIcon = 'M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4';
+// The smaller bell leaves room for a progress or retry mark.
+const compactBell = 'M13 7a4 4 0 0 0-8 0c0 5-3 6-3 8h14c0-2-3-3-3-8M8 19h2';
 
 export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, nextWaiting, start, switchGroup }) {
   const { enabled, busy, support, needsCheck, message, toggle: togglePush } = env.push;
@@ -142,11 +146,11 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
   const pushLabel = support ? 'Push unavailable' : busy ? 'Push…'
     : needsCheck ? 'Retry Push' : enabled ? 'Push: On' : 'Push: Off';
   const pushFeedback = pushDetails || (busy ? 'Checking notifications…' : '');
-  const statusIcon = !state || state.loading || state.status === 'retrying' ? refreshIcon
+  const statusIcon = !state || state.loading || state.status === 'retrying' ? clockIcon
     : stale ? alertIcon : state?.paused ? 'M9 5v14m6-14v14' : checkIcon;
-  const bell = 'M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4';
-  const pushIcon = busy || (!support && needsCheck) ? refreshIcon
-    : support ? alertIcon : enabled ? bell : `${bell}M3 3l18 18`;
+  const pushIcon = busy ? `${compactBell}M16 21h.1m3 0h.1m3 0h.1`
+    : support ? alertIcon : needsCheck ? `${compactBell}M22 4v4h-4m4 0a4 4 0 0 0-6-4m6 4a4 4 0 0 1-6 3`
+    : enabled ? bellIcon : `${bellIcon}M3 3l18 18`;
   return html`<header id="workbench-bar" class="workbench-bar" aria-label="Yinz commands">
     <h1 class="workbench-title" title=${env.config.title}>${env.config.title}</h1>
     ${session ? html`<span class="badge workbench-session" title=${session} aria-label=${`Serving session: ${session}`}>${session}</span>` : null}
@@ -226,18 +230,14 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
           <${CommandIcon} className="workbench-icon-label" path="M10 4H4v16h6M9 12h11m-4-4 4 4-4 4" />
         </button>
         ${confirm ? html`<div class="workbench-confirm" role="group" aria-label="Revoke all?" ref=${confirmBox}>
-          <span class="workbench-confirm-label">Revoke all?</span>
-          <${CommandIcon} className="workbench-confirm-icon" path=${alertIcon} />
-          <button type="button" class="button button-danger" id="logout-all-confirm" title="Yes"
-            onClick=${() => env.logout(true)}><span class="workbench-confirm-label">Yes</span>
-            <${CommandIcon} className="workbench-confirm-icon" path=${checkIcon} /></button>
-          <button type="button" class="button" ref=${cancel} title="Cancel" onClick=${() => cancelConfirm(true)}>
-            <span class="workbench-confirm-label">Cancel</span><${CommandIcon} className="workbench-confirm-icon" path="m6 6 12 12M18 6 6 18" />
-          </button>
+          <span>Revoke all?</span>
+          <button type="button" class="button button-danger" id="logout-all-confirm"
+            onClick=${() => env.logout(true)}><span>Yes</span></button>
+          <button type="button" class="button" ref=${cancel} onClick=${() => cancelConfirm(true)}><span>Cancel</span></button>
         </div>` : html`<button type="button" class="button" id="logout-all" ref=${logoutAll} title="Log out all"
           onClick=${() => { dismiss(false); setConfirmRoute(route); }}>
-          <span class="workbench-confirm-label">Log out all</span>
-          <${CommandIcon} className="workbench-confirm-icon" path="M7 3H3v14h4m6-12H9v16h4m2-8h7m-3-3 3 3-3 3" />
+          <span class="workbench-logout-all-label">Log out all</span>
+          <${CommandIcon} className="workbench-logout-all-icon" path="M7 3H3v14h4m6-12H9v16h4m2-8h7m-3-3 3 3-3 3" />
         </button>`}`}
   </header>`;
 }
