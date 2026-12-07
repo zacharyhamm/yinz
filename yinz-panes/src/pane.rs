@@ -302,6 +302,8 @@ pub trait TerminalPaneOps: TerminalPaneIo {
         &mut self,
         budget: Option<yinz_terminal::panes::grid::ProvisionalTextBudget>,
     );
+    fn provisional_text_deadline(&self) -> Option<Instant>;
+    fn expire_provisional_text(&mut self, now: Instant);
     fn provisional_text(
         &self,
         cols: usize,

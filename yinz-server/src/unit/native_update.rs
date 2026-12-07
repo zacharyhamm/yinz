@@ -937,11 +937,21 @@ done
     });
     active.write_to_pane("before");
     active.wait_for_render("ECHO:ACTIVE-CLIENT:before");
-    let extent = tty_extent();
-    assert!(extent.0 > 0 && extent.1 > 0);
-    assert_eq!(extent.2, extent.1 * 11);
-    assert_eq!(extent.3, extent.0 * 21);
-    assert!(effects.lock().contains(&"PTY resize"));
+    // Input echo takes a separate route to Screen. Check the kernel extent after
+    // the OS resize observer signals that a backend call has returned.
+    let extent = effects.wait_until(
+        "the active PTY pixel extent to be applied",
+        WAIT,
+        |events| {
+            let (rows, cols, width, height) = tty_extent();
+            (events.contains(&"PTY resize")
+                && rows > 0
+                && cols > 0
+                && width == cols * 11
+                && height == rows * 21)
+                .then_some((rows, cols, width, height))
+        },
+    );
     senders
         .send_to_screen(ScreenInstruction::SetFollowedClient(active_id))
         .unwrap();

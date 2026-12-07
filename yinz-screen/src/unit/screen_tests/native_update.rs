@@ -12,6 +12,129 @@ use yinz_types::{
 };
 
 #[test]
+fn native_update_provisional_capture_budgets_uniform_palette_rows() {
+    use yinz_types::agent::theme::{
+        AgentThemeSnapshot, Availability, Channel, Definition, DetectedAgentTheme, Role,
+        SourceColor, SNAPSHOT_VERSION,
+    };
+    use yinz_types::colors::PaletteColor;
+
+    let size = Size {
+        cols: 120,
+        rows: 50,
+    };
+    let mut screen = create_new_screen(size, false, false);
+    let source = PaneId::Terminal(TerminalId::new(1));
+    let migrated = PaneId::Terminal(TerminalId::new(2));
+    let source_tab = TabId::new(0);
+    let migrated_tab = TabId::new(1);
+    new_tab(&mut screen, 1, source_tab);
+    new_tab(&mut screen, 2, migrated_tab);
+    let tab = screen.core.tabs.get_mut(&source_tab).unwrap();
+    let mut theme = yinz_types::style::Style::default().colors;
+    theme.exit_code_success.base = PaletteColor::Rgb((11, 22, 33));
+    tab.update_theme(theme);
+    let terminal = tab.get_terminal_mut(source).unwrap();
+    terminal.update_detected_agent_theme(Some(DetectedAgentTheme {
+        launch_id: "detected:palette-fixture".into(),
+        provider: "codex".into(),
+        snapshot: Some(AgentThemeSnapshot {
+            version: SNAPSHOT_VERSION,
+            provider: "codex".into(),
+            provider_version: "fixture".into(),
+            theme: "fixture".into(),
+            provenance: vec![],
+            availability: Availability::Available,
+            collisions: vec![],
+            definitions: vec![Definition {
+                token: "status".into(),
+                channel: Channel::Foreground,
+                color: SourceColor::Index(2),
+                pair: None,
+                target: Some(Role::Success.into()),
+            }],
+        }),
+    }));
+    terminal.drain_agent_theme_updates();
+    terminal.handle_pty_bytes(b"\x1b[2J\x1b[H\x1b[32mBEFORE".to_vec());
+    let saved = terminal.migration_state().unwrap();
+    let rows = saved["grid"]["viewport"].as_array().unwrap();
+    assert_eq!(rows.len(), size.rows);
+    assert!(rows.iter().all(|row| {
+        let spans = row["palettes"].as_array().unwrap();
+        spans.len() == 1
+            && spans[0][0]["start"] == 0
+            && spans[0][0]["end"].as_u64().unwrap() >= size.cols as u64
+    }));
+
+    let tab = screen.core.tabs.get_mut(&migrated_tab).unwrap();
+    tab.update_theme(theme);
+    let terminal = tab.get_terminal_mut(migrated).unwrap();
+    terminal.restore_migration_state(saved).unwrap();
+    terminal.set_provisional_text_budget(Some(provisional_test_budget()));
+    terminal.handle_pty_bytes(b"\x1b[?2026h\x1b[HUNFINISHED".to_vec());
+    assert!(tab.get_pane_with_id(migrated).unwrap().is_mid_frame());
+    let mapping = SessionMigrationMap {
+        panes: vec![(source, migrated)],
+        tabs: vec![(source_tab, migrated_tab)],
+    };
+    let measured = Size { cols: 20, rows: 10 };
+    let snapshot = tab
+        .provisional_snapshot(migrated, &mapping, measured)
+        .unwrap();
+    let frame = decode(&snapshot).unwrap();
+    assert!(frame
+        .geometry()
+        .unwrap()
+        .panes
+        .iter()
+        .any(|pane| pane.focused()));
+    let mut cells = vec![WireCell::BLANK; measured.rows * measured.cols];
+    frame.apply(&mut cells, measured.cols, measured.rows);
+    let text: String = cells.iter().map(WireCell::character).collect();
+    assert!(
+        text.contains("BEFORE") && !text.contains("UNFINISHED"),
+        "{text:?}"
+    );
+    let first = cells.iter().find(|cell| cell.character() == 'B').unwrap();
+    assert_eq!(WireColor::unpack(first.fg), WireColor::Rgb(11, 22, 33));
+}
+
+#[test]
+fn native_update_provisional_capture_expires_while_pane_is_parked() {
+    let mut screen = create_fixed_size_screen();
+    let tab_id = TabId::new(0);
+    let pane_id = PaneId::Terminal(TerminalId::new(1));
+    new_tab(&mut screen, 1, tab_id);
+    let budget = provisional_test_budget();
+    let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
+    let terminal = tab.get_terminal_mut(pane_id).unwrap();
+    terminal.set_provisional_text_budget(Some(budget.clone()));
+    terminal.handle_pty_bytes(b"BEFORE\x1b[?2026h\x1b[HUNFINISHED".to_vec());
+    let deadline = tab.sync_output_deadline().unwrap();
+    let charged_bytes = budget.used_bytes_for_test();
+    assert!(charged_bytes > 0);
+
+    tab.suppress_pane(pane_id, None);
+    assert!(!tab.has_non_suppressed_pane_with_pid(&pane_id));
+    let pane = tab.get_pane_with_id_mut(pane_id).unwrap();
+    pane.set_should_render(false);
+    assert_eq!(tab.sync_output_deadline(), Some(deadline));
+    assert!(screen.sync_output_deadline().is_some());
+
+    screen
+        .expire_sync_output(deadline - std::time::Duration::from_nanos(1))
+        .unwrap();
+    assert_eq!(budget.used_bytes_for_test(), charged_bytes);
+    screen.expire_sync_output(deadline).unwrap();
+    assert_eq!(budget.used_bytes_for_test(), 0);
+    assert!(screen.sync_output_deadline().is_none());
+    let pane = screen.core.tabs[&tab_id].get_pane_with_id(pane_id).unwrap();
+    assert_eq!(pane.sync_output_deadline(), Some(deadline));
+    assert!(!pane.should_render());
+}
+
+#[test]
 fn native_update_provisional_frame_isolation() {
     let source = PaneId::Terminal(TerminalId::new(1));
     let migrated = PaneId::Terminal(TerminalId::new(2));

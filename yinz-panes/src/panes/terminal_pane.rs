@@ -492,6 +492,12 @@ impl TerminalPaneOps for TerminalPane {
     ) {
         self.grid.set_provisional_text_budget(budget);
     }
+    fn provisional_text_deadline(&self) -> Option<std::time::Instant> {
+        self.grid.provisional_text_deadline()
+    }
+    fn expire_provisional_text(&mut self, now: std::time::Instant) {
+        self.grid.expire_provisional_text(now);
+    }
     fn provisional_text(
         &self,
         cols: usize,

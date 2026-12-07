@@ -614,6 +614,11 @@ struct TestSyncOutput {
 #[cfg(feature = "native-update-test-support")]
 impl ProvisionalTextBudget {
     #[doc(hidden)]
+    pub fn used_bytes_for_test(&self) -> usize {
+        self.used.get()
+    }
+
+    #[doc(hidden)]
     pub fn with_test_sync_output(
         timeout: std::time::Duration,
         observe: std::sync::Arc<dyn Fn(bool, bool) + Send + Sync>,
@@ -2544,6 +2549,20 @@ impl Grid {
     pub fn sync_output_deadline(&self) -> Option<std::time::Instant> {
         self.render_lock_deadline
     }
+    /// A parked pane only needs a wakeup if it still owns a provisional text capture.
+    pub fn provisional_text_deadline(&self) -> Option<std::time::Instant> {
+        self.provisional_text.as_ref()?;
+        self.render_lock_deadline
+    }
+    /// Return the capture's budget charge without changing live rendering state.
+    pub fn expire_provisional_text(&mut self, now: std::time::Instant) {
+        if self
+            .provisional_text_deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.provisional_text = None;
+        }
+    }
     /// Releases a synchronized-output lock that lapsed by `now`, as if the frame had ended.
     /// Returns true if it did; the grid is then marked for rendering.
     pub fn expire_sync_output(&mut self, now: std::time::Instant) -> bool {
@@ -4035,17 +4054,23 @@ impl Grid {
         let mut cost = cells * std::mem::size_of::<TerminalCharacter>();
         let mut text = String::new();
         for row in self.viewport.iter().take(rows) {
-            let chunks = if row.palettes.is_empty() { 1 } else { cols };
-            cost = cost.checked_add(chunks.checked_mul(std::mem::size_of::<CharacterChunk>())?)?;
-            for cell in row
-                .columns
-                .iter()
-                .take(cols)
-                .filter(|cell| cell.has_attached())
-            {
-                text.clear();
-                cell.push_attached_to(&mut text);
-                cost = cost.checked_add(text.len())?;
+            cost = cost.checked_add(std::mem::size_of::<CharacterChunk>())?;
+            // Count palette changes at the starts of painted characters, including padding.
+            let mut palette_at = row.palettes.at_in_order();
+            let mut previous = None;
+            let mut x = 0;
+            for cell in row.viewport_cells(cols, &EMPTY_TERMINAL_CHARACTER) {
+                let palette = palette_at(x).map(Rc::as_ptr);
+                if x != 0 && palette != previous {
+                    cost = cost.checked_add(std::mem::size_of::<CharacterChunk>())?;
+                }
+                previous = palette;
+                x += cell.width();
+                if cell.has_attached() {
+                    text.clear();
+                    cell.push_attached_to(&mut text);
+                    cost = cost.checked_add(text.len())?;
+                }
                 if cost > yinz_types::update_client::NATIVE_BASELINE_BYTE_LIMIT {
                     return None;
                 }

@@ -132,8 +132,9 @@ impl Row {
         let mut chunks: Vec<CharacterChunk> = Vec::new();
         let mut x = chunk.x;
         let characters = std::mem::take(&mut chunk.terminal_characters);
+        let mut palette_at = self.palettes.at_in_order();
         for character in characters {
-            let palette = self.palettes.at(x);
+            let palette = palette_at(x);
             let same = chunks
                 .last()
                 .is_some_and(|c| match (&c.agent_theme, palette) {
@@ -159,6 +160,23 @@ impl Row {
             chunks.push(chunk);
         }
         chunks
+    }
+
+    /// Fit whole characters into the viewport and fill any remaining cells with padding.
+    pub(crate) fn viewport_cells<'a>(
+        &'a self,
+        mut left: usize,
+        pad: &'a TerminalCharacter,
+    ) -> impl Iterator<Item = &'a TerminalCharacter> {
+        let mut cells = self.columns.iter().peekable();
+        std::iter::from_fn(move || {
+            if left == 0 {
+                return None;
+            }
+            let cell = cells.next_if(|cell| cell.width() <= left).unwrap_or(pad);
+            left -= cell.width();
+            Some(cell)
+        })
     }
     pub fn with_bg_color(mut self, bg_color: Option<AnsiCode>) -> Self {
         self.bg_color = bg_color;

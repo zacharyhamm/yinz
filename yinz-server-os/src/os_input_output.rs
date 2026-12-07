@@ -1458,12 +1458,14 @@ impl TerminalIo for ServerOsInputOutput {
             cached_resizes.insert(id, (cols, rows, width_in_pixels, height_in_pixels));
             return Ok(());
         }
+        let resized =
+            self.pty_backend
+                .set_terminal_size(id, cols, rows, width_in_pixels, height_in_pixels);
         #[cfg(feature = "native-update-test-support")]
         if let Some(observe) = self.pty_resize_observer.get() {
             observe();
         }
-        self.pty_backend
-            .set_terminal_size(id, cols, rows, width_in_pixels, height_in_pixels)
+        resized
     }
     fn write_to_tty_stdin(&self, terminal_id: TerminalId, buf: &[u8]) -> Result<usize> {
         self.pty_backend.write_to_tty_stdin(terminal_id, buf)

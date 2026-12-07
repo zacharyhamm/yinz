@@ -2889,24 +2889,16 @@ impl OutputBuffer {
         row: Option<&Row>,
         viewport_width: usize,
     ) -> Vec<TerminalCharacter> {
-        let mut characters = Vec::new();
-        let mut left = viewport_width;
         let mut pad = EMPTY_TERMINAL_CHARACTER;
         if let Some(row) = row {
             if let Some(bg_color) = row.bg_color {
                 pad.styles
                     .update(|styles| styles.background = Some(bg_color));
             }
-            for cell in &row.columns {
-                if left == 0 || cell.width() > left {
-                    break;
-                }
-                left -= cell.width();
-                characters.push(cell.clone());
-            }
+            row.viewport_cells(viewport_width, &pad).cloned().collect()
+        } else {
+            vec![pad; viewport_width]
         }
-        characters.extend(std::iter::repeat_n(pad, left));
-        characters
     }
     fn extract_characters_from_row(
         &self,

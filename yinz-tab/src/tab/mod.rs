@@ -1934,11 +1934,15 @@ impl Tab {
             .chain(self.floating_panes.get_panes())
             .chain(self.overlay_panes.get_panes())
     }
-    /// The earliest moment a synchronized-output lock held by one of this tab's on-screen panes
-    /// lapses. A suppressed pane checks its own lock when it is rendered again.
+    /// The earliest synchronized-output deadline requiring a repaint or capture cleanup.
     pub fn sync_output_deadline(&self) -> Option<Instant> {
         self.rendered_panes()
             .filter_map(|(_, pane)| pane.sync_output_deadline())
+            .chain(
+                self.suppressed_panes
+                    .values()
+                    .filter_map(|entry| entry.pane.terminal()?.provisional_text_deadline()),
+            )
             .min()
     }
     /// Releases the synchronized-output locks that lapsed by `now`. Returns true if a pane
@@ -1956,6 +1960,11 @@ impl Tab {
         for pane_id in lapsed {
             if let Some(pane) = self.rendered_pane_mut(pane_id) {
                 expired |= pane.expire_sync_output(now);
+            }
+        }
+        for entry in self.suppressed_panes.values_mut() {
+            if let Some(terminal) = entry.pane.terminal_mut() {
+                terminal.expire_provisional_text(now);
             }
         }
         expired

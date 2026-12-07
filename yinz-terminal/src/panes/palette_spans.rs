@@ -31,6 +31,18 @@ impl PaletteSpans {
             .map(|s| &s.palette)
     }
 
+    /// Look up successive character starts in ascending column order.
+    pub(super) fn at_in_order<'a>(&'a self) -> impl FnMut(usize) -> Option<&'a Rc<SourcePalette>> {
+        let mut spans = self.0.iter().peekable();
+        move |column| {
+            while spans.next_if(|span| span.range.end <= column).is_some() {}
+            spans
+                .peek()
+                .filter(|span| span.range.contains(&column))
+                .map(|span| &span.palette)
+        }
+    }
+
     pub fn set(&mut self, range: Range<usize>, palette: Option<&Rc<SourcePalette>>) {
         if range.is_empty() {
             return;
