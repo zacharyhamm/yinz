@@ -149,10 +149,26 @@ fn native_capture_refuses_historical_and_malformed_tags() {
             "../../../src/unit/fixtures/client-resume-native-v1.json"
         ))
         .unwrap(),
-        Kind::HistoricalNative
+        Kind::HistoricalNative(1)
+    ));
+    assert!(matches!(
+        kind(include_bytes!(
+            "../../../src/unit/fixtures/client-resume-native-v2.json"
+        ))
+        .unwrap(),
+        Kind::HistoricalNative(2)
+    ));
+    assert!(matches!(
+        kind(include_bytes!(
+            "../../../src/unit/fixtures/client-resume-native-v3.json"
+        ))
+        .unwrap(),
+        Kind::Native
     ));
     for bytes in [
         r#"{"version":2}"#,
+        r#"{"kind":"native","version":0}"#,
+        r#"{"kind":"native","version":4}"#,
         r#"{"kind":"native"}"#,
         r#"{"kind":"native","version":99}"#,
         r#"{"kind":"native","version":null}"#,
@@ -160,4 +176,43 @@ fn native_capture_refuses_historical_and_malformed_tags() {
     ] {
         assert!(kind(bytes.as_bytes()).is_err());
     }
+}
+
+#[test]
+fn native_resume_consume_removes_the_record_and_its_private_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let mut record = NativeRecord::create_at(root.path()).unwrap();
+    record.write(&"resume").unwrap();
+    let path = record.path();
+    let directory = path.parent().unwrap().to_owned();
+    // The capturing process hands the record off without removing it.
+    std::mem::forget(record);
+    let claim = NativeClaim::open(&path).unwrap();
+    assert_eq!(claim.path(), path);
+    claim.consume().unwrap();
+    assert!(!path.exists());
+    assert!(!directory.exists(), "consume left the record directory");
+
+    // An unexpected entry keeps the directory; only the claimed file is removed.
+    let mut record = NativeRecord::create_at(root.path()).unwrap();
+    record.write(&"resume").unwrap();
+    let path = record.path();
+    let directory = path.parent().unwrap().to_owned();
+    std::mem::forget(record);
+    let claim = NativeClaim::open(&path).unwrap();
+    std::fs::write(directory.join("unexpected"), "kept").unwrap();
+    claim.consume().unwrap();
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(directory.join("unexpected")).unwrap(),
+        "kept"
+    );
+
+    // A released claim keeps the record for another attempt.
+    let mut record = NativeRecord::create_at(root.path()).unwrap();
+    record.write(&"resume").unwrap();
+    let path = record.path();
+    std::mem::forget(record);
+    drop(NativeClaim::open(&path).unwrap());
+    assert!(path.exists());
 }

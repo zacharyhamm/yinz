@@ -630,6 +630,33 @@ fn open(
     })
 }
 
+/// The ordinary attachment that promotes a reopened window's provisional one. It carries
+/// the promotion ticket and no claim, so the destination routes it as ordinary.
+pub(crate) fn promotion(
+    stream: Stream,
+    name: String,
+    cli_assets: yinz_types::input::cli_assets::CliAssets,
+) -> Result<Connection> {
+    ensure!(
+        cli_assets.native_promotion.is_some()
+            && cli_assets.native_resume.is_none()
+            && cli_assets.native_update.is_none(),
+        "a promotion opening carries only its ticket"
+    );
+    open(
+        stream,
+        name,
+        Endpoint::Local,
+        ClientToServerMsg::AttachClient {
+            cli_assets,
+            tab_number_to_focus: None,
+            pane_to_focus: None,
+        },
+        None,
+        None,
+    )
+}
+
 /// How long a client waits for a session to open its native attachment.
 pub(crate) const OPENING_TIMEOUT: Duration = Duration::from_secs(10);
 

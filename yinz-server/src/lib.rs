@@ -483,13 +483,15 @@ fn native_drain_deadline(
     nearest
 }
 
+/// Returns whether the acknowledgement named a frame this server sent.
 fn route_native_ack(
     client_id: ClientId,
     seq: u64,
     os: &dyn ServerOsApi,
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
-) -> Result<()> {
-    if os.accept_native_ack(client_id, seq) {
+) -> Result<bool> {
+    let accepted = os.accept_native_ack(client_id, seq);
+    if accepted {
         with_session(session_data, |session| {
             session
                 .senders
@@ -497,7 +499,7 @@ fn route_native_ack(
         })?
         .transpose()?;
     }
-    Ok(())
+    Ok(accepted)
 }
 
 fn observe_native_refusal(
@@ -1072,6 +1074,8 @@ pub(crate) struct SessionState {
     update_executable: Option<PathBuf>,
     update_control_socket: Option<PathBuf>,
     resumed_updates: HashMap<ClientId, (String, ClientId)>,
+    /// Promoted native clients, reported as resumed once they acknowledge a rendered frame.
+    pending_native_resumed: HashMap<ClientId, (String, ClientId)>,
     pending_update_clients: HashMap<(String, ClientId), (Config, InputMode)>,
 }
 
@@ -1094,6 +1098,7 @@ impl SessionState {
             update_startup_assets: None,
             update_control_socket: None,
             resumed_updates: HashMap::new(),
+            pending_native_resumed: HashMap::new(),
             pending_update_clients: HashMap::new(),
             update_executable: std::env::current_exe()
                 .ok()
@@ -1133,6 +1138,7 @@ impl SessionState {
         self.clients.remove(&client_id);
         self.update_client_assets.remove(&client_id);
         self.resumed_updates.remove(&client_id);
+        self.pending_native_resumed.remove(&client_id);
         self.pipes.retain(|_p_id, c_id| c_id != &client_id);
         self.retire_interactive(client_id)
     }
@@ -1686,12 +1692,14 @@ fn run_server(
             };
             let (instruction, mut err_ctx) = recv.context("receive server instruction")?;
             let instruction = match instruction {
+                // A ticketed FirstClientConnected stays itself so promotion refuses it.
                 ServerInstruction::FirstClientConnected(assets, client_id)
-                    if session_data
-                        .read()
-                        .to_anyhow()
-                        .context("access server session state")?
-                        .is_some() =>
+                    if assets.native_promotion.is_none()
+                        && session_data
+                            .read()
+                            .to_anyhow()
+                            .context("access server session state")?
+                            .is_some() =>
                 {
                     ServerInstruction::AttachClient(assets, None, None, client_id)
                 },
@@ -1755,6 +1763,50 @@ fn run_server(
                     .non_fatal();
                 remove_client!(client, os_input, session_state, session_data);
                 continue;
+            }
+            // A promotion ticket is honored only on an AttachClient that the provisional
+            // attempt it acknowledges still authorizes. Restored native state is reachable
+            // only through such a ticket once this destination issued a claim for it.
+            if let ServerInstruction::FirstClientConnected(assets, client)
+            | ServerInstruction::AttachClient(assets, _, _, client) = &instruction
+            {
+                let refusal = match (&instruction, &assets.native_promotion) {
+                    (ServerInstruction::AttachClient(..), Some(ticket)) => provisional
+                        .promote(
+                            ticket,
+                            assets.update_resume.as_ref(),
+                            &ownership,
+                            &mut os_input,
+                            &session_state,
+                            &session_data,
+                        )
+                        .err(),
+                    (_, Some(_)) => Some(anyhow!("a promotion ticket requires AttachClient")),
+                    (_, None) => assets
+                        .update_resume
+                        .as_ref()
+                        .filter(|original| provisional.native_original(original))
+                        .map(|_| {
+                            anyhow!("restored native client state requires a promotion ticket")
+                        }),
+                };
+                if let Some(error) = refusal {
+                    let client = *client;
+                    log::warn!("refusing native promotion for client {client}: {error:#}");
+                    os_input
+                        .send_to_client(
+                            client,
+                            ServerToClientMsg::Exit {
+                                exit_reason: ExitReason::Error(
+                                    update::native_attachment::REFUSAL.into(),
+                                ),
+                            },
+                        )
+                        .context("refuse native promotion before attachment dispatch")
+                        .non_fatal();
+                    remove_client!(client, os_input, session_state, session_data);
+                    continue;
+                }
             }
             // Advertise on the attachment itself: ConnStatus probes use a separate,
             // short-lived socket and cannot negotiate a later connection's capabilities.
@@ -2105,12 +2157,13 @@ fn run_server(
                         continue;
                     };
                     let restored_update = cli_assets.update_resume.as_ref().and_then(|identity| {
-                        session_state
-                            .read()
-                            .ok()?
-                            .pending_update_clients
-                            .get(identity)
-                            .cloned()
+                        let mut state = session_state.write().ok()?;
+                        if cli_assets.native_promotion.is_some() {
+                            // A promoted native original is restored exactly once.
+                            state.pending_update_clients.remove(identity)
+                        } else {
+                            state.pending_update_clients.get(identity).cloned()
+                        }
                     });
                     let config = restored_update
                         .as_ref()
@@ -2239,15 +2292,23 @@ fn run_server(
                     if let Some((operation, source_client)) = &cli_assets.update_resume
                         && restored_update.is_some()
                     {
-                        yinz_bus::migration::restore_client(
+                        let restored = yinz_bus::migration::restore_client(
                             &session_data.senders,
                             operation,
                             *source_client,
                             client_id,
                             Duration::from_secs(30),
                         )
-                        .context("restore update client state before readiness")
-                        .non_fatal();
+                        .context("restore update client state before readiness");
+                        if restored.is_ok() && cli_assets.native_promotion.is_some() {
+                            session_state
+                                .write()
+                                .to_anyhow()
+                                .context("record promoted native client")?
+                                .pending_native_resumed
+                                .insert(client_id, (operation.clone(), *source_client));
+                        }
+                        restored.non_fatal();
                     }
                     log::info!(
                     "attach trace: server main client_id={client_id} attach dispatch complete after {:?}",
@@ -2625,7 +2686,19 @@ fn run_server(
                     );
                 },
                 ServerInstruction::NativeFrameAck(client_id, seq) => {
-                    route_native_ack(client_id, seq, &*os_input, &session_data)?;
+                    if route_native_ack(client_id, seq, &*os_input, &session_data)? {
+                        // A promoted native window reports readiness by acknowledging
+                        // its first rendered frame, as an ANSI successor replies Resumed.
+                        let mut state = session_state
+                            .write()
+                            .to_anyhow()
+                            .context("record resumed native client")?;
+                        if let Some(resumed) = state.pending_native_resumed.remove(&client_id)
+                            && state.is_interactive(&client_id)
+                        {
+                            state.resumed_updates.insert(client_id, resumed);
+                        }
+                    }
                 },
                 ServerInstruction::StructuredRenderSupport {
                     client_id,

@@ -1602,6 +1602,9 @@ pub struct CliAssets {
     pub native_update: ::core::option::Option<u32>,
     #[prost(string, optional, tag="26")]
     pub native_resume_json: ::core::option::Option<::prost::alloc::string::String>,
+    /// Promotes an acknowledged provisional attachment. Never sent with 25 or 26.
+    #[prost(string, optional, tag="27")]
+    pub native_promotion_json: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -61,7 +61,9 @@ use yinz_types::update_client;
 mod blur;
 use blur::BlurState;
 
+mod placement;
 mod reader_queue;
+pub(crate) mod reopen;
 use reader_queue::{reader_queue, ReaderMessages, ReaderSender};
 
 mod recovery;
@@ -133,6 +135,8 @@ const INVENTORY_WAKE: u64 = u64::MAX - 1;
 const PASTE_WAKE: u64 = u64::MAX - 2;
 
 struct App {
+    /// A window reopened from a native record, until its promoted attachment renders.
+    reopen: Option<reopen::Reopen>,
     normal_bounds: Option<crate::resume::Bounds>,
     configure_pending: bool,
     capture_pending: Option<PendingCapture>,
@@ -1980,6 +1984,7 @@ impl App {
             ),
             inventory_env: Arc::new(config.env),
             updates: None,
+            reopen: None,
             normal_bounds: None,
             configure_pending: false,
             capture_pending: None,
@@ -2476,12 +2481,50 @@ impl App {
                 f64::from(hint.height),
             ))
         };
-        attrs = attrs.with_inner_size(hint);
-        if startup == StartupMode::Maximized {
-            attrs = attrs.with_maximized(true);
-        }
-        if startup == StartupMode::Fullscreen {
-            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        if let Some(reopen) = &self.reopen {
+            // The record replaces the configured startup mode and exact-grid correction.
+            let monitors: Vec<_> = event_loop.available_monitors().collect();
+            let available: Vec<_> = monitors
+                .iter()
+                .map(|monitor| placement::Available {
+                    monitor: crate::resume::Monitor::from_handle(monitor.clone()),
+                    scale: monitor.scale_factor(),
+                })
+                .collect();
+            let primary = event_loop
+                .primary_monitor()
+                .and_then(|primary| monitors.iter().position(|monitor| *monitor == primary));
+            let placed = placement::plan(
+                &reopen.window,
+                &available,
+                primary,
+                match backend {
+                    WindowBackend::Wayland => placement::Backend::Wayland,
+                    WindowBackend::X11 => placement::Backend::X11,
+                    WindowBackend::Mac => placement::Backend::MacOs,
+                },
+            );
+            log::info!("reopening native window at {placed:?}");
+            attrs = attrs
+                .with_inner_size(WindowSize::Logical(placed.inner))
+                .with_maximized(placed.maximized);
+            if let Some(position) = placed.position {
+                attrs = attrs.with_position(position);
+            }
+            if placed.fullscreen {
+                let monitor = placed
+                    .monitor
+                    .and_then(|index| monitors.get(index).cloned());
+                attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor)));
+            }
+        } else {
+            attrs = attrs.with_inner_size(hint);
+            if startup == StartupMode::Maximized {
+                attrs = attrs.with_maximized(true);
+            }
+            if startup == StartupMode::Fullscreen {
+                attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -2526,7 +2569,7 @@ impl App {
         window.set_ime_allowed(true);
         self.update_fonts(self.zoom, window.scale_factor());
         let extent = window.inner_size();
-        if client_sized(startup) && self.startup_error.is_none() {
+        if client_sized(startup) && self.startup_error.is_none() && self.reopen.is_none() {
             let mut correction = StartupCorrection {
                 target,
                 hint,
@@ -2860,6 +2903,8 @@ impl App {
 
     fn publish_geometry(&mut self, geometry: Geometry) -> Result<()> {
         self.last_measured_geometry = Some(geometry);
+        // Before its baseline is acknowledged, a reopened window reports each resize.
+        self.reopen_remeasure(geometry)?;
         self.state
             .set_cell_size(geometry.cell.width as u32, geometry.cell.height as u32);
         for message in self.connection_geometry.messages(geometry) {
@@ -3830,7 +3875,9 @@ impl App {
         let pane_ready = self.connection_geometry.received_frame && !self.recovery_blocks_input();
         match event {
             WindowEvent::CloseRequested => {
-                self.close_window(self.surfaces.as_ref().map(Surfaces::size))?;
+                if !self.cancel_reopen() {
+                    self.close_window(self.surfaces.as_ref().map(Surfaces::size))?;
+                }
                 exit();
             },
             WindowEvent::Resized(_) => {
@@ -4458,7 +4505,9 @@ impl App {
             {
                 return;
             },
-            Ok(Some(message)) => self.handle_message(message, &mut exit),
+            Ok(Some(message)) => self.handle_message(message, &mut exit).map(|()| {
+                self.finish_reopen();
+            }),
             Err(error) if error.is::<Lost>() => Err(self.opening_writes.take().unwrap_or(error)),
             Err(error) => Err(error),
             Ok(None) => return,
@@ -4523,6 +4572,10 @@ impl App {
             self.remote_wake(exit);
             return;
         }
+        if id == reopen::REOPEN_WAKE {
+            self.reopen_wake(exit);
+            return;
+        }
         let now = Instant::now();
         // A wake after a sleep must not apply anything from a forward the sleep made stale.
         self.sample_suspend(now, SystemTime::now());
@@ -4553,6 +4606,10 @@ impl ApplicationHandler<u64> for App {
         }
         if let Err(error) = self.open(event_loop) {
             self.open_failed(error, || event_loop.exit());
+        } else if self.reopen.is_some() {
+            if let Err(error) = self.start_reopen() {
+                self.reopen_failed(error, || event_loop.exit());
+            }
         } else {
             self.publish_initial_attachment_state(|| event_loop.exit());
         }
@@ -4581,6 +4638,13 @@ impl ApplicationHandler<u64> for App {
         }
         self.sample_normal_bounds();
         self.record_window_observation();
+        if self.reopen_overdue(now) {
+            self.reopen_failed(
+                yinz_client::update::native_attach::Failure::Expired.into(),
+                || event_loop.exit(),
+            );
+            return;
+        }
         if self.first_frame_overdue(now) {
             self.fail(
                 self.opening_writes.take().unwrap_or_else(|| {
@@ -4642,6 +4706,9 @@ impl ApplicationHandler<u64> for App {
         if let Some(at) = self.recovery_wake(now) {
             wake = wake.min(at);
         }
+        if let Some(at) = self.reopen.as_ref().and_then(reopen::Reopen::deadline) {
+            wake = wake.min(at);
+        }
         match redraw_decision(&self.pacer, self.surfaces.as_ref().map(Surfaces::size), now) {
             Decision::Now => {
                 if let Some(surfaces) = &self.surfaces {
@@ -4655,6 +4722,7 @@ impl ApplicationHandler<u64> for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.cancel_reopen();
         self.release_attachment();
     }
 }

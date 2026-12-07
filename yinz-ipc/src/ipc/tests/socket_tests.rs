@@ -1847,3 +1847,86 @@ fn native_update_provisional_wire() {
         IpcRecv::Malformed
     ));
 }
+
+/// A promotion ticket rides only an ordinary opening, and a claim only a provisional one.
+#[test]
+fn native_promotion_opening_classification() {
+    use crate::client_server_contract::client_server_contract as wire;
+    use prost::Message;
+    use yinz_types::{
+        data::ClientId, input::cli_assets::CliAssets, session_update::ServerIdentity,
+        update_client::*,
+    };
+    let (_guard, name) = new_ipc();
+    let listener = bind_listener(&name);
+    let mut client = connect_stream(&name);
+    let mut server = IpcReceiverWithContext::<ClientToServerMsg>::new(listener.accept().unwrap());
+    let grant = NativeGrant {
+        revision: NATIVE_RESUME_REVISION,
+        operation: "8a2328e7-6ecc-4ecb-9534-31228ac5a5ad".to_owned(),
+        source_client: ClientId::new(4),
+        claim: NativeClaim {
+            attempt: "80b18ee3-2902-4134-98a2-80989dba2280".parse().unwrap(),
+            generation: 3,
+            destination: ServerIdentity {
+                server_pid: 19,
+                server_instance: "destination".into(),
+            },
+        },
+    };
+    let ticket = NativePromotion {
+        grant: grant.clone(),
+        measurement: 2,
+        sequence: 1,
+        receipt: "7fd3af5d-e624-4b43-98ae-0f39c2f0d92c".parse().unwrap(),
+    };
+    let encode = |cli_assets: CliAssets| {
+        let message: wire::ClientToServerMsg = ClientToServerMsg::AttachClient {
+            cli_assets,
+            tab_number_to_focus: None,
+            pane_to_focus: None,
+        }
+        .try_into()
+        .unwrap();
+        message.encode_to_vec()
+    };
+    let ticketed = CliAssets {
+        update_resume: Some((grant.operation.clone(), grant.source_client)),
+        native_promotion: Some(ticket.clone()),
+        ..Default::default()
+    };
+    write_raw_client_frame(&mut client, &encode(ticketed.clone()));
+    match server.recv_attachment_request(None).unwrap() {
+        IpcRecv::Msg(ClientToServerMsg::AttachClient { cli_assets, .. }, _) => {
+            assert_eq!(cli_assets, ticketed);
+        },
+        _ => panic!("a ticketed opening must stay ordinary"),
+    }
+    for provisional in [
+        CliAssets {
+            native_update: Some(grant.revision),
+            native_resume: Some(grant.claim.clone()),
+            ..ticketed.clone()
+        },
+        CliAssets {
+            native_resume: Some(grant.claim.clone()),
+            ..ticketed.clone()
+        },
+        CliAssets {
+            native_update: Some(grant.revision),
+            ..ticketed.clone()
+        },
+    ] {
+        write_raw_client_frame(&mut client, &encode(provisional));
+        assert_eq!(
+            server
+                .recv_attachment_request(None)
+                .unwrap()
+                .msg()
+                .unwrap()
+                .0,
+            ClientToServerMsg::RefusedNativeUpdate,
+            "a ticket can never ride the provisional path"
+        );
+    }
+}

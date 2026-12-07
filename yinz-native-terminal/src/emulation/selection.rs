@@ -375,6 +375,61 @@ impl LocalSelection {
         }
     }
 
+    /// Restore a recorded selection on the first frame of a reopened window. Migration
+    /// remaps terminal ids, so the pane is identified by its supervisor alone, which must
+    /// name exactly one live association. The recorded units must still match exactly one
+    /// range in that pane.
+    pub(crate) fn restore(
+        &mut self,
+        state: &TerminalState,
+        saved: &SourceSelection,
+    ) -> Result<(), &'static str> {
+        if !saved.valid() {
+            return Err("the recorded selection is invalid");
+        }
+        let mut matching = state
+            .pane_associations()
+            .iter()
+            .filter(|entry| entry.supervisor == saved.source.supervisor);
+        let source = *matching.next().ok_or("its pane is no longer shown")?;
+        if matching.next().is_some() {
+            return Err("its pane is ambiguous");
+        }
+        let rect = *state
+            .geometry()
+            .panes
+            .get(usize::from(source.pane))
+            .ok_or("its pane has no geometry")?;
+        let pane = SelectionPane {
+            generation: state.negotiation_generation(),
+            source,
+            rect,
+        };
+        if !pane.matches(state) {
+            return Err("its pane cannot be verified");
+        }
+        let pane_index = state.geometry().panes[..usize::from(source.pane)]
+            .iter()
+            .filter(|pane| !pane.popup())
+            .count();
+        let region = Region::of(state, Some(pane_index)).ok_or("its pane is not selectable")?;
+        let (range, _) = unique_match(
+            state,
+            region,
+            &saved.pattern,
+            saved.before,
+            saved.selected,
+            saved.reverse,
+        )
+        .ok_or("its text no longer matches exactly once")?;
+        self.clear();
+        self.dragging = true;
+        self.drag_source = Some(pane);
+        self.range = Some(range);
+        self.finalize_selection(state);
+        Ok(())
+    }
+
     pub(crate) fn source_selection(&self, state: &TerminalState) -> Option<SourceSelection> {
         let finalized = self.finalized.as_ref()?;
         let capture = &finalized.capture;

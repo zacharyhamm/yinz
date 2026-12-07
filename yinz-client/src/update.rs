@@ -12,6 +12,7 @@ use std::{
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{data::SessionConnection, update_client::*};
 
+pub mod native_attach;
 pub mod resume;
 
 pub use resume::{dispatch_resume, resume_client};

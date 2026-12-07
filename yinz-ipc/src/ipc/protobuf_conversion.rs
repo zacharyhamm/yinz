@@ -1267,6 +1267,9 @@ impl From<yinz_types::input::cli_assets::CliAssets>
             native_resume_json: cli_assets.native_resume.map(|claim| {
                 serde_json::to_string(&claim).expect("native resume claim is serializable")
             }),
+            native_promotion_json: cli_assets.native_promotion.map(|ticket| {
+                serde_json::to_string(&ticket).expect("native promotion ticket is serializable")
+            }),
             update_target: cli_assets.update_target,
             update_source_session: cli_assets
                 .update_source_session
@@ -1319,6 +1322,11 @@ impl TryFrom<crate::client_server_contract::client_server_contract::CliAssets>
                 .map(|claim| serde_json::from_str(&claim))
                 .transpose()
                 .context("decode native resume claim")?,
+            native_promotion: cli_assets
+                .native_promotion_json
+                .map(|ticket| serde_json::from_str(&ticket))
+                .transpose()
+                .context("decode native promotion ticket")?,
             update_target: cli_assets.update_target,
             update_source_session: cli_assets.update_source_session.map(Into::into),
             update_resume: cli_assets

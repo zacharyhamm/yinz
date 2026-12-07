@@ -928,6 +928,7 @@ fn test_client_messages() {
             supports_source_update: true,
             native_update: None,
             native_resume: None,
+            native_promotion: None,
             checked_native_layout: false,
             retains_source_on_switch: false,
             update_target: None,
@@ -960,6 +961,7 @@ fn test_client_messages() {
             supports_source_update: true,
             native_update: None,
             native_resume: None,
+            native_promotion: None,
             checked_native_layout: false,
             retains_source_on_switch: false,
             update_target: None,
@@ -1062,6 +1064,7 @@ fn test_client_messages() {
             supports_source_update: true,
             native_update: None,
             native_resume: None,
+            native_promotion: None,
             checked_native_layout: false,
             retains_source_on_switch: false,
             update_target: None,
@@ -6891,4 +6894,38 @@ fn native_resume_incoming_attach_claim_roundtrip() {
     assert!(CliAssets::default().native_update.is_none());
     assert!(CliAssets::default().native_resume.is_none());
     assert!(!CliAssets::default().supports_in_place_update);
+}
+
+#[test]
+fn native_promotion_ticket_roundtrip() {
+    use yinz_types::{session_update::ServerIdentity, update_client::*};
+
+    let ticket = NativePromotion {
+        grant: NativeGrant {
+            revision: NATIVE_RESUME_REVISION,
+            operation: "8a2328e7-6ecc-4ecb-9534-31228ac5a5ad".to_owned(),
+            source_client: ClientId::new(7),
+            claim: NativeClaim {
+                attempt: "80b18ee3-2902-4134-98a2-80989dba2280".parse().unwrap(),
+                generation: 2,
+                destination: ServerIdentity {
+                    server_pid: 101,
+                    server_instance: "destination".into(),
+                },
+            },
+        },
+        measurement: 3,
+        sequence: 1,
+        receipt: "7fd3af5d-e624-4b43-98ae-0f39c2f0d92c".parse().unwrap(),
+    };
+    test_client_roundtrip!(ClientToServerMsg::AttachClient {
+        cli_assets: CliAssets {
+            update_resume: Some((ticket.grant.operation.clone(), ticket.grant.source_client)),
+            native_promotion: Some(ticket),
+            ..Default::default()
+        },
+        tab_number_to_focus: None,
+        pane_to_focus: None,
+    });
+    assert!(CliAssets::default().native_promotion.is_none());
 }

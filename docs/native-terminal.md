@@ -1782,8 +1782,9 @@ crate boundaries and IPC transport.
 
 ### Private graphical capture
 
-The internal native v2 record describes the active local graphical attachment,
-including its session name, original client ID, operation, applied colors and fonts,
+The internal native v3 record describes the active local graphical attachment,
+including its session name, original client ID, operation, the destination's
+single-use grant, applied colors and fonts,
 zoom, scale and physical window bounds. Last observed normal bounds are independent
 of maximized and fullscreen state. Monitor identity and global position are optional.
 The compositor controls global placement on Wayland.
@@ -1831,7 +1832,46 @@ The macOS reader tests have not run on a native macOS host, so macOS image ident
 enforced limits and the total deadline there are unverified.
 
 The serialized envelope fits in 4 MiB, including escaping. The reader verifies an
-owner-only directory and a singly linked mode-0600 regular file. The internal
-`--resume-client` entry retains native records and reports that graphical reopening
-is unavailable. Untagged terminal records retain their existing resume behavior.
-Graphical clients keep executable replacement disabled.
+owner-only directory and a singly linked mode-0600 regular file. Untagged terminal
+records retain their existing resume behavior. Graphical clients keep executable
+replacement disabled.
+
+### Reopening a migrated window
+
+The internal `--resume-client` entry reopens a native v3 record on the migrated local
+session. Historical v1 and v2 records are refused and left in place. The entry probes
+the recorded session and connects only to its existing socket: it never creates,
+restores or resurrects a session. A missing, dead or unresponsive session is refused
+before any window opens. The record is kept, and the reason, the record's path and
+`yinz terminal -- SESSION` appear in an error window, or on stderr when stderr is a
+terminal or no display is available.
+
+The window opens with the recorded settings, colors, zoom and normal bounds. Fonts
+are prepared for the restored zoom at the window's actual scale. When the recorded
+monitor is still present (matched by name, origin and size, then a unique name, then
+origin and size), the window returns to its recorded position. Otherwise it moves to
+the primary monitor, or the first one, keeping its offset from the old monitor and
+staying wholly visible, shrinking if it must. Maximized and fullscreen windows are
+created at their normal bounds, then change state. Fullscreen uses the matched
+monitor. Wayland never receives a global position.
+An in-memory clipboard is seeded from the record. A system clipboard is never written.
+
+The window then attaches through the destination's provisional socket. It presents
+the recorded claim, reports its content area, applies the fresh baseline before any
+ordinary frame and acknowledges it. A second, ordinary attachment carries that
+acknowledgement as a promotion ticket. The destination accepts the ticket only for
+the current attempt's latest written or in-flight baseline, retires the attempt, and
+reports the client as resumed after its first acknowledged ordinary frame. After that
+frame the window releases the provisional socket, asks for focus, restores the
+recorded selection if its pane and text still match exactly once, and removes the
+record and its private directory.
+
+The claim is single use and expires 30 seconds after issuance. After the window
+presents it, any failure, including closing the window, cancels the attempt and
+removes the record. The window then reports the failure with
+`yinz terminal -- SESSION`. The destination refuses a ticketless attachment that
+names a granted original client, a replayed or forged ticket, and a ticket on a
+provisional or new-session opening.
+
+Window placement and focus have run only on Linux. macOS placement, focus and
+monitor hot-unplug during a reopen are unverified.

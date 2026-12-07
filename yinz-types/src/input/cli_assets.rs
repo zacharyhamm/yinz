@@ -35,6 +35,10 @@ pub struct CliAssets {
     /// A pending graphical successor claims an attempt issued by the destination.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_resume: Option<crate::update_client::NativeClaim>,
+    /// An ordinary opening that promotes an acknowledged provisional attachment.
+    /// Never combined with `native_update` or `native_resume`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_promotion: Option<crate::update_client::NativePromotion>,
     /// The native client resolved its layout identity with checked reads.
     #[serde(default)]
     pub checked_native_layout: bool,

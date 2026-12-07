@@ -1,17 +1,41 @@
-"""Exercise the actual feature-disabled resume CLI under private runtime paths."""
+"""Exercise the shipped native reopen entry under private runtime paths, without a display.
+
+Usage: check_native_resume_cli.py BINARY RECORD CONTRACT_DIR MODE
+
+MODE is `missing` (no session socket), `dead` (a socket file nothing listens on) or
+`historical` (a v1 or v2 record). In every case the entry must refuse without creating,
+restoring or resurrecting a session, and must leave the private record unchanged.
+"""
 import json
 import os
 from pathlib import Path
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
 
 
+def tree(root):
+    """Every path below `root` with its type and mode, to detect any creation."""
+    if not root.exists():
+        return None
+    return sorted(
+        (str(path.relative_to(root)), stat.S_IFMT(path.lstat().st_mode), path.lstat().st_mode & 0o7777)
+        for path in root.rglob("*")
+    )
+
+
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     record = Path(sys.argv[2]).read_bytes()
-    with tempfile.TemporaryDirectory(prefix="yinz-no-native-", dir="/tmp") as temporary:
+    contract = sys.argv[3]
+    mode = sys.argv[4]
+    assert mode in ("missing", "dead", "historical"), mode
+    with tempfile.TemporaryDirectory(prefix="yinz-native-reopen-", dir="/tmp") as temporary:
         root = Path(temporary)
+        # No DISPLAY or WAYLAND_DISPLAY: the error window cannot open, so the refusal
+        # reaches stderr, as it does for a reopen launched without a desktop.
         env = {
             "HOME": str(root),
             "TMPDIR": str(root),
@@ -22,6 +46,13 @@ def main():
             "YINZ_SOCKET_DIR": str(root / "sockets"),
         }
         (root / "run").mkdir(mode=0o700)
+        sockets = root / "sockets" / contract
+        sockets.mkdir(mode=0o700, parents=True)
+        if mode == "dead":
+            # A server that exited without removing its socket: connecting is refused.
+            dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            dead.bind(str(sockets / "active"))
+            dead.close()
         private = root / "resume"
         private.mkdir(mode=0o700)
         resume = private / ".yinz-client-resume-native"
@@ -32,17 +63,28 @@ def main():
         def run(*args):
             return subprocess.run(
                 [binary, *args], env=env, stdin=subprocess.DEVNULL,
-                capture_output=True, start_new_session=True, timeout=10,
+                capture_output=True, start_new_session=True, timeout=30,
             )
 
         capabilities = run("--update-capabilities")
         assert capabilities.returncode == 0, capabilities.stderr.decode()
         reported = json.loads(capabilities.stdout)
         assert "native_resume_record" not in reported and "native_clipboard_owner" not in reported
+        before = (tree(root / "sockets"), tree(root / "cache"), tree(private))
         failure = run("--resume-client", resume)
-        assert failure.returncode != 0, "feature-disabled CLI accepted a native resume"
-        assert b"this build does not support native client resume" in failure.stderr
-        assert resume.read_bytes() == record, "feature-disabled CLI changed the resume record"
+        stderr = failure.stderr.decode(errors="replace")
+        assert failure.returncode != 0, f"the reopen entry accepted {mode}: {stderr}"
+        if mode == "historical":
+            assert "native resume v" in stderr and "records cannot be reopened" in stderr, stderr
+        else:
+            assert 'migrated session "active" is not available' in stderr, stderr
+            assert "refusing to create or restore it" in stderr, stderr
+            assert str(resume) in stderr, stderr
+            assert "yinz terminal -- active" in stderr, stderr
+        assert resume.read_bytes() == record, "the refused reopen changed the resume record"
+        assert stat.S_IMODE(resume.stat().st_mode) == 0o600
+        after = (tree(root / "sockets"), tree(root / "cache"), tree(private))
+        assert after == before, f"the refused reopen created state: {before} -> {after}"
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     data::{ClientId, SessionConnection},
     input::native_terminal::TerminalConfig,
+    update_client::{NativeGrant, NATIVE_RESUME_REVISION},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -14,6 +15,8 @@ use yinz_types::{
 pub(crate) struct NativeResume {
     pub operation: uuid::Uuid,
     pub source_client: ClientId,
+    /// The destination-issued claim for this window's single reopening attempt.
+    pub grant: NativeGrant,
     pub target: SessionConnection,
     pub settings: TerminalConfig,
     pub paints: Paints,
@@ -31,6 +34,15 @@ impl NativeResume {
         anyhow::ensure!(
             !self.operation.is_nil() && self.source_client.get() > 0,
             "invalid native resume operation or original client"
+        );
+        // Parse equality: the server's verbatim string is what gets presented.
+        anyhow::ensure!(
+            self.grant.revision == NATIVE_RESUME_REVISION
+                && uuid::Uuid::parse_str(&self.grant.operation).ok() == Some(self.operation)
+                && self.grant.source_client == self.source_client
+                && self.grant.claim.generation > 0
+                && !self.grant.claim.attempt.is_nil(),
+            "invalid native resume grant"
         );
         let target = self
             .target
@@ -216,13 +228,13 @@ pub(crate) fn sample_normal(
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Monitor {
-    name: Option<String>,
-    origin: [i32; 2],
-    size: [u32; 2],
+    pub name: Option<String>,
+    pub origin: [i32; 2],
+    pub size: [u32; 2],
 }
 
 impl Monitor {
-    fn from_handle(monitor: MonitorHandle) -> Self {
+    pub fn from_handle(monitor: MonitorHandle) -> Self {
         let origin = monitor.position();
         let size = monitor.size();
         Self {

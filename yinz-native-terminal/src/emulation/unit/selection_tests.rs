@@ -1457,3 +1457,103 @@ fn native_capture_selection_budget_counts_joined_display_units() {
     assert_eq!(saved.selected, 2048);
     assert!(saved.pattern.iter().all(|unit| unit == "👩‍👧"));
 }
+
+#[test]
+fn reopened_selection_restores_by_supervisor_and_unique_text() {
+    use crate::emulation::terminal::TerminalState;
+    use yinz_types::{
+        internal_ids::TerminalId,
+        render_negotiation::{Agreement, PANE_ASSOCIATIONS},
+        structured_render::{
+            FrameBuilder, GeometryRecord, PaneAssociation, PaneRect, WireCell, PANE_SELECTABLE,
+        },
+    };
+    let supervisor = *b"012345abcdef";
+    let state = |associations: &[PaneAssociation], content: &str| {
+        let mut builder = FrameBuilder::new(20, 2, 1);
+        builder.set_full_repaint(true);
+        // One full-width pane per association, or two side by side.
+        let width = 20 / associations.len() as u16;
+        builder.push_geometry(&GeometryRecord {
+            panes: (0..associations.len() as u16)
+                .map(|index| PaneRect {
+                    x: index * width,
+                    cols: width,
+                    rows: 2,
+                    flags: PANE_SELECTABLE,
+                    ..Default::default()
+                })
+                .collect(),
+        });
+        builder.push_pane_associations(associations);
+        let cells: Vec<_> = content
+            .chars()
+            .map(|ch| WireCell {
+                ch: ch as u32,
+                ..WireCell::BLANK
+            })
+            .collect();
+        builder.push_row(0, 0, &cells);
+        let mut state = TerminalState::new(2, 20);
+        let defaults = Agreement::default();
+        state.negotiate(
+            Agreement {
+                features: defaults.features | PANE_ASSOCIATIONS,
+                ..defaults
+            },
+            None,
+        );
+        state.apply_frame(&builder.finish()).unwrap();
+        state
+    };
+    let bind_at = |pane: u16, terminal: u32, supervisor| PaneAssociation {
+        pane,
+        terminal: TerminalId::new(terminal),
+        supervisor,
+    };
+    let bind = |terminal: u32, supervisor| PaneAssociation {
+        pane: 0,
+        terminal: TerminalId::new(terminal),
+        supervisor,
+    };
+    let source = state(&[bind(7, supervisor)], "hello world");
+    let mut selection = LocalSelection::default();
+    selection.start(&source, 0, 1);
+    selection.extend(0, 4);
+    selection.finalize_selection(&source);
+    let saved = selection.source_selection(&source).unwrap();
+
+    // Migration remaps the terminal id and the text moved within the pane.
+    let reopened = state(&[bind(99, supervisor)], "  hello world");
+    let mut restored = LocalSelection::default();
+    restored.restore(&reopened, &saved).unwrap();
+    assert_eq!(
+        restored.range(),
+        Some(Selection::at(0, 3).extended_to(0, 6))
+    );
+    assert_eq!(restored.text(reopened.screen()).as_deref(), Some("ello"));
+    assert!(restored.source_selection(&reopened).is_some());
+
+    for (associations, content, reason) in [
+        (
+            vec![bind(99, *b"abcdef012345")],
+            "hello world",
+            "its pane is no longer shown",
+        ),
+        (
+            vec![bind_at(0, 99, supervisor), bind_at(1, 98, supervisor)],
+            "hello world",
+            "its pane is ambiguous",
+        ),
+        (
+            vec![bind(99, supervisor)],
+            "goodbye",
+            "its text no longer matches exactly once",
+        ),
+    ] {
+        let reopened = state(&associations, content);
+        let mut restored = LocalSelection::default();
+        assert_eq!(restored.restore(&reopened, &saved), Err(reason));
+        assert_eq!(restored.range(), None);
+    }
+}

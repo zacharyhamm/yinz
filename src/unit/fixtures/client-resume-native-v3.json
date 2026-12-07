@@ -1,0 +1,200 @@
+{
+  "kind": "native",
+  "version": 3,
+  "state": {
+    "operation": "0ea1dab3-cef6-4199-9afe-76924d433d9e",
+    "source_client": 8,
+    "grant": {
+      "revision": 1,
+      "operation": "0ea1dab3-cef6-4199-9afe-76924d433d9e",
+      "source_client": 8,
+      "claim": {
+        "attempt": "5f0c2b7e-9a4d-4f43-8c1e-2d6b7a90e311",
+        "generation": 1,
+        "destination": {
+          "server_pid": 4242,
+          "server_instance": "fixture-destination"
+        }
+      }
+    },
+    "target": {
+      "name": "active"
+    },
+    "settings": {
+      "font_size": 12.0,
+      "system_fonts": false
+    },
+    "paints": {
+      "foreground": [
+        229,
+        229,
+        229
+      ],
+      "background": [
+        0,
+        0,
+        0
+      ],
+      "cursor": [
+        170,
+        160,
+        150
+      ],
+      "ansi": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          205,
+          0,
+          0
+        ],
+        [
+          0,
+          205,
+          0
+        ],
+        [
+          205,
+          205,
+          0
+        ],
+        [
+          0,
+          0,
+          238
+        ],
+        [
+          205,
+          0,
+          205
+        ],
+        [
+          0,
+          205,
+          205
+        ],
+        [
+          229,
+          229,
+          229
+        ],
+        [
+          127,
+          127,
+          127
+        ],
+        [
+          255,
+          0,
+          0
+        ],
+        [
+          0,
+          255,
+          0
+        ],
+        [
+          255,
+          255,
+          0
+        ],
+        [
+          92,
+          92,
+          255
+        ],
+        [
+          255,
+          0,
+          255
+        ],
+        [
+          0,
+          255,
+          255
+        ],
+        [
+          255,
+          255,
+          255
+        ]
+      ]
+    },
+    "zoom": 1.5,
+    "scale": 1.25,
+    "fonts": {
+      "size": 30.0,
+      "system_fonts": false,
+      "ligatures": true,
+      "weight": 400,
+      "features": [],
+      "cell": {
+        "line_height": 1.0,
+        "cell_width": 1.0,
+        "baseline_offset": 0.0,
+        "underline_offset": 0.0,
+        "underline_thickness": 0.0
+      }
+    },
+    "window": {
+      "current": {
+        "inner": [
+          1920,
+          1080
+        ],
+        "outer": [
+          0,
+          0
+        ],
+        "scale": 1.25,
+        "monitor": {
+          "name": "test-output",
+          "origin": [
+            0,
+            0
+          ],
+          "size": [
+            1920,
+            1080
+          ]
+        }
+      },
+      "normal": {
+        "inner": [
+          1024,
+          768
+        ],
+        "outer": [
+          54,
+          73
+        ],
+        "scale": 1.25,
+        "monitor": {
+          "name": "test-output",
+          "origin": [
+            0,
+            0
+          ],
+          "size": [
+            1920,
+            1080
+          ]
+        }
+      },
+      "maximized": true,
+      "fullscreen": true
+    },
+    "clipboard": {
+      "memory": true,
+      "regular": {
+        "text": "regular 🦀\nclipboard"
+      },
+      "primary": {
+        "text": "primary"
+      }
+    }
+  }
+}

@@ -1097,14 +1097,39 @@ fn local_link_and_canceled_drag_consume_motion_and_release() {
     }
 }
 
+fn capture_identity(
+    operation: uuid::Uuid,
+    original: yinz_types::data::ClientId,
+    connection: u64,
+) -> capture::CaptureIdentity {
+    capture::CaptureIdentity {
+        connection,
+        operation,
+        original,
+        grant: yinz_types::update_client::NativeGrant {
+            revision: yinz_types::update_client::NATIVE_RESUME_REVISION,
+            operation: operation.to_string(),
+            source_client: original,
+            claim: yinz_types::update_client::NativeClaim {
+                attempt: uuid::Uuid::new_v4(),
+                generation: 1,
+                destination: yinz_types::session_update::ServerIdentity {
+                    server_pid: 1,
+                    server_instance: "capture-test-destination".into(),
+                },
+            },
+        },
+    }
+}
+
 fn capture_private(
     app: &mut App,
-    id: capture::CaptureIdentity,
+    id: &capture::CaptureIdentity,
     bounds: &resume::Bounds,
     maximized: bool,
     fullscreen: bool,
 ) -> serde_json::Value {
-    app.begin_capture_observed(id, bounds.clone(), maximized, fullscreen)
+    app.begin_capture_observed(id.clone(), bounds.clone(), maximized, fullscreen)
         .unwrap();
     let record = until("private capture", || {
         app.poll_capture(Instant::now()).unwrap()
@@ -1201,11 +1226,7 @@ fn native_capture_private_selection_survives_mouse_mode_and_pane_focus_changes()
         },
     );
     assert_eq!(peer.receive(), ClientToServerMsg::RenderFrameAck { seq: 1 });
-    let id = capture::CaptureIdentity {
-        operation: uuid::Uuid::new_v4(),
-        original: ClientId::new(7),
-        connection: app.connection_id,
-    };
+    let id = capture_identity(uuid::Uuid::new_v4(), ClientId::new(7), app.connection_id);
     let bounds = resume::Bounds {
         inner: [800, 600],
         outer: None,
@@ -1233,7 +1254,7 @@ fn native_capture_private_selection_survives_mouse_mode_and_pane_focus_changes()
             app.selection.text(app.state.screen()).unwrap(),
             units.concat()
         );
-        let record = capture_private(&mut app, id, &bounds, false, false);
+        let record = capture_private(&mut app, &id, &bounds, false, false);
         let selection = &record["selection"];
         assert_eq!(selection["source"]["terminal"], 4);
         assert_eq!(selection["reverse"], anchor > head);
@@ -1250,7 +1271,7 @@ fn native_capture_private_selection_survives_mouse_mode_and_pane_focus_changes()
         clipboard.set("regular");
         clipboard.set_primary("primary");
     }
-    let mut before = capture_private(&mut app, id, &bounds, false, false);
+    let mut before = capture_private(&mut app, &id, &bounds, false, false);
     let repaint = |app: &mut App, peer: &mut Peer, seq, first_flags, second_flags, scroll| {
         let mut update = FrameBuilder::new(18, 2, seq);
         update.push_geometry(&geometry(first_flags, second_flags));
@@ -1267,7 +1288,7 @@ fn native_capture_private_selection_survives_mouse_mode_and_pane_focus_changes()
             },
         );
         assert_eq!(peer.receive(), ClientToServerMsg::RenderFrameAck { seq });
-        capture_private(app, id, &bounds, false, false)
+        capture_private(app, &id, &bounds, false, false)
     };
     assert_eq!(
         repaint(&mut app, &mut peer, 2, PANE_FOCUSED, PANE_WANTS_MOUSE, None),
@@ -1325,7 +1346,6 @@ fn native_capture_private_selection_survives_mouse_mode_and_pane_focus_changes()
 #[test]
 fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     use crate::resume::Bounds;
-    use capture::CaptureIdentity;
     use yinz_types::{
         data::ClientId,
         internal_ids::TerminalId,
@@ -1403,11 +1423,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         clipboard.set("regular 🦀");
         clipboard.set_primary("primary α");
     }
-    let id = CaptureIdentity {
-        operation: uuid::Uuid::new_v4(),
-        original: ClientId::new(7),
-        connection: app.connection_id,
-    };
+    let id = capture_identity(uuid::Uuid::new_v4(), ClientId::new(7), app.connection_id);
     let normal = Bounds {
         inner: [8192, 4320],
         outer: None,
@@ -1415,7 +1431,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         scale: 1.25,
     };
     let current: Bounds = serde_json::from_value(serde_json::json!({"inner":[9000,4500],"outer":[3,5],"monitor":{"name":"display","origin":[0,0],"size":[9000,4500]},"scale":1.25})).unwrap();
-    let first = capture_private(&mut app, id, &normal, false, false);
+    let first = capture_private(&mut app, &id, &normal, false, false);
     assert!(first["window"]["normal"].is_null());
     assert!(first["window"]["current"]["monitor"].is_null());
     app.event(WindowEvent::Focused(false), || panic!()).unwrap();
@@ -1450,7 +1466,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         None,
         app.focused,
     );
-    let saved = capture_private(&mut app, id, &current, true, false);
+    let saved = capture_private(&mut app, &id, &current, true, false);
     assert_eq!(saved["target"]["name"], "local");
     assert_eq!(saved["operation"], id.operation.to_string());
     assert_eq!(saved["source_client"], 7);
@@ -1515,7 +1531,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     ));
     app.mouse_mode = false;
     left_button(&mut app, ElementState::Released);
-    assert!(capture_private(&mut app, id, &current, true, false)
+    assert!(capture_private(&mut app, &id, &current, true, false)
         .get("selection")
         .is_none());
 
@@ -1536,7 +1552,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     );
     source.message(&mut app, ServerToClientMsg::SetMouseMode { enabled: true });
     left_button(&mut app, ElementState::Released);
-    let changed_during_drag = capture_private(&mut app, id, &current, true, false);
+    let changed_during_drag = capture_private(&mut app, &id, &current, true, false);
     assert!(changed_during_drag.get("selection").is_none());
     assert_eq!(changed_during_drag["window"], saved["window"]);
     assert_eq!(changed_during_drag["clipboard"], saved["clipboard"]);
@@ -1579,7 +1595,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         source.receive(),
         ClientToServerMsg::RenderFrameAck { seq: 4 }
     );
-    let ambiguous = capture_private(&mut app, id, &current, true, false);
+    let ambiguous = capture_private(&mut app, &id, &current, true, false);
     assert!(ambiguous.get("selection").is_none());
     assert_eq!(ambiguous["clipboard"], saved["clipboard"]);
     let mut unmapped = FrameBuilder::new(18, 2, 5);
@@ -1594,7 +1610,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         source.receive(),
         ClientToServerMsg::RenderFrameAck { seq: 5 }
     );
-    let stale = capture_private(&mut app, id, &current, true, false);
+    let stale = capture_private(&mut app, &id, &current, true, false);
     assert!(stale.get("selection").is_none());
     assert_eq!(stale["window"], saved["window"]);
     assert_eq!(stale["clipboard"], saved["clipboard"]);
@@ -1626,7 +1642,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     app.selection.start(&app.state, 0, 0);
     app.selection.extend(0, 2048);
     app.selection.finalize_selection(&app.state);
-    let oversized = capture_private(&mut app, id, &current, true, false);
+    let oversized = capture_private(&mut app, &id, &current, true, false);
     assert!(oversized.get("selection").is_none());
     assert_eq!(oversized["window"], saved["window"]);
     assert_eq!(oversized["clipboard"], saved["clipboard"]);
@@ -1684,7 +1700,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         app.selection.text(app.state.screen()).as_deref(),
         Some("flo")
     );
-    let pinned = capture_private(&mut app, id, &current, true, false);
+    let pinned = capture_private(&mut app, &id, &current, true, false);
     assert!(pinned.get("selection").is_none());
     assert_eq!(pinned["clipboard"], saved["clipboard"]);
     assert_eq!(pinned["window"], saved["window"]);
@@ -1696,7 +1712,7 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         pending.message(&mut app, rename("discarded"));
         source.message(&mut app, rename(renamed));
         assert!(app
-            .begin_capture_observed(id, normal.clone(), false, false)
+            .begin_capture_observed(id.clone(), normal.clone(), false, false)
             .is_err());
         if fail {
             pending.message(
@@ -1710,11 +1726,11 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
         }
         app.receive_switch(staged, Instant::now()).unwrap();
         assert_eq!(app.connection_id, id.connection);
-        let saved = capture_private(&mut app, id, &current, true, false);
+        let saved = capture_private(&mut app, &id, &current, true, false);
         assert_eq!(saved["target"]["name"], renamed);
         assert_eq!(saved["source_client"], 7);
     }
-    app.begin_capture_observed(id, current.clone(), true, true)
+    app.begin_capture_observed(id.clone(), current.clone(), true, true)
         .unwrap();
     let mut pending = stage(&mut app);
     pending.message(&mut app, rename("B"));
@@ -1723,17 +1739,13 @@ fn native_capture_private_round_trip_after_reload_and_attachment_change() {
     assert!(app.poll_capture(Instant::now()).is_err());
     pending.promote(&mut app);
     assert!(app
-        .begin_capture_observed(id, normal.clone(), false, false)
+        .begin_capture_observed(id.clone(), normal.clone(), false, false)
         .is_err());
-    let promoted = CaptureIdentity {
-        operation: uuid::Uuid::new_v4(),
-        original: ClientId::new(19),
-        connection: app.connection_id,
-    };
+    let promoted = capture_identity(uuid::Uuid::new_v4(), ClientId::new(19), app.connection_id);
     until("retired clipboard reader released", || {
         (app.capture_workers.alive() == 0).then_some(())
     });
-    let saved = capture_private(&mut app, promoted, &current, false, true);
+    let saved = capture_private(&mut app, &promoted, &current, false, true);
     assert_eq!(saved["window"]["maximized"], false);
     assert_eq!(saved["window"]["fullscreen"], true);
     assert_eq!(
@@ -1757,7 +1769,7 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
     use crate::resume::{ClipboardState, ClipboardText, NativeResume};
     let (mut app, _peer) = open_local(Default::default(), cli_window);
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../src/unit/fixtures/client-resume-native-v2.json"
+        "../../../../src/unit/fixtures/client-resume-native-v3.json"
     ))
     .unwrap();
     let state_for = |target: &str, operation: uuid::Uuid| {
@@ -1767,14 +1779,11 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
             ..Default::default()
         };
         state.operation = operation;
+        state.grant.operation = operation.to_string();
         state
     };
     let state = state_for("local", uuid::Uuid::new_v4());
-    let id = capture::CaptureIdentity {
-        operation: state.operation,
-        original: state.source_client,
-        connection: app.connection_id,
-    };
+    let id = capture_identity(state.operation, state.source_client, app.connection_id);
     let current = state.window.current.clone();
     let (release, wait) = std::sync::mpsc::channel();
     let (started, observe) = std::sync::mpsc::channel();
@@ -1789,20 +1798,20 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
         .unwrap()
         .is_none());
     assert!(app
-        .begin_capture_observed(id, current.clone(), false, false)
+        .begin_capture_observed(id.clone(), current.clone(), false, false)
         .is_err());
     let record = app.poll_capture(deadline).unwrap().unwrap();
     let mut destination = stage(&mut app);
     destination.promote(&mut app);
-    let next = capture::CaptureIdentity {
-        operation: uuid::Uuid::new_v4(),
-        original: yinz_types::data::ClientId::new(19),
-        connection: app.connection_id,
-    };
+    let next = capture_identity(
+        uuid::Uuid::new_v4(),
+        yinz_types::data::ClientId::new(19),
+        app.connection_id,
+    );
     // The stalled worker is still within its deadline, so this capture is handed back
     // at once with unavailable offers and no second reader.
     assert!(Instant::now() < deadline);
-    app.begin_capture_observed(next, current.clone(), false, false)
+    app.begin_capture_observed(next.clone(), current.clone(), false, false)
         .unwrap();
     let subsequent = app.poll_capture(Instant::now()).unwrap().unwrap();
     assert_eq!(app.capture_workers.alive(), 1);
@@ -1888,7 +1897,7 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
         )
         .unwrap();
     }
-    app.begin_capture_observed(next, current, false, false)
+    app.begin_capture_observed(next.clone(), current, false, false)
         .unwrap();
     until("subsequent capture completed", || {
         app.poll_capture(Instant::now()).unwrap()

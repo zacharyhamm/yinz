@@ -159,6 +159,7 @@ impl<'a> StartupContext<'a> {
             supports_source_update: true,
             native_update: None,
             native_resume: None,
+            native_promotion: None,
             checked_native_layout: false,
             retains_source_on_switch: false,
             update_target: None,

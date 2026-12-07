@@ -309,6 +309,25 @@ impl Clipboard {
         })
     }
 
+    /// Seed an in-memory clipboard with a reopened window's recorded text. A system
+    /// clipboard is never written: providers keep their own content, and writing could
+    /// replace something newer. Returns whether the memory backend was seeded.
+    pub(crate) fn restore_memory(&mut self, state: &crate::resume::ClipboardState) -> bool {
+        use crate::resume::ClipboardText;
+        let Backend::Memory { clipboard, primary } = &mut self.backend else {
+            return false;
+        };
+        if !state.memory {
+            return false;
+        }
+        for (slot, recorded) in [(clipboard, &state.regular), (primary, &state.primary)] {
+            if let ClipboardText::Text(text) = recorded {
+                slot.clone_from(text);
+            }
+        }
+        true
+    }
+
     pub fn set(&mut self, text: &str) {
         match &mut self.backend {
             Backend::System(clipboard) => {

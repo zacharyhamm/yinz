@@ -25,7 +25,8 @@ const FILE_PREFIX: &str = ".yinz-client-resume-";
 const NATIVE_FILE: &str = ".yinz-client-resume-native";
 const DIR_PREFIX: &str = ".yr-";
 pub const MAX_RESUME_BYTES: usize = 4 * 1024 * 1024;
-pub const NATIVE_RECORD_VERSION: u32 = 2;
+/// Version 3 carries the destination-issued grant. Versions 1 and 2 are historical.
+pub const NATIVE_RECORD_VERSION: u32 = 3;
 #[derive(Debug)]
 pub struct RecordTooLarge;
 
@@ -185,7 +186,7 @@ struct NativeEnvelope<T> {
 enum Kind {
     Ansi,
     Native,
-    HistoricalNative,
+    HistoricalNative(u64),
 }
 
 fn kind(bytes: &[u8]) -> Result<Kind> {
@@ -200,9 +201,12 @@ fn kind(bytes: &[u8]) -> Result<Kind> {
             Ok(Kind::Native)
         },
         (Some(kind), Some(version))
-            if kind.as_str() == Some("native") && version.as_u64() == Some(1) =>
+            if kind.as_str() == Some("native")
+                && version.as_u64().is_some_and(|version| {
+                    (1..u64::from(NATIVE_RECORD_VERSION)).contains(&version)
+                }) =>
         {
-            Ok(Kind::HistoricalNative)
+            Ok(Kind::HistoricalNative(version.as_u64().unwrap_or_default()))
         },
         _ => bail!("unsupported client resume record kind or version"),
     }
@@ -244,9 +248,9 @@ pub fn dispatch_resume(
     let bytes = read_bounded(file, MAX_RESUME_BYTES as u64)?;
     match kind(&bytes)? {
         Kind::Native => native(paths, NativeClaim::open(path)?),
-        Kind::HistoricalNative => {
+        Kind::HistoricalNative(version) => {
             let _claim = NativeClaim::open(path)?;
-            bail!("historical native resume v1 records cannot be reopened")
+            bail!("historical native resume v{version} records cannot be reopened")
         },
         Kind::Ansi => {
             let resume = Resume::decode(&bytes, paths.config())?;
@@ -329,6 +333,16 @@ impl RecordEntry {
     fn path(&self) -> PathBuf {
         self.directory.join(&self.name)
     }
+
+    fn remove_pinned_directory(&self) {
+        if let Ok(current) = std::fs::symlink_metadata(&self.directory)
+            && let Ok(pinned) = self.parent.metadata()
+            && (current.dev(), current.ino()) == (pinned.dev(), pinned.ino())
+        {
+            // remove_dir refuses a directory that still holds any entry.
+            let _ = std::fs::remove_dir(&self.directory);
+        }
+    }
 }
 
 /// A cooperative, exclusive claim pinned to the actual directory entry. Drop releases the
@@ -375,6 +389,20 @@ impl NativeClaim {
         let envelope: NativeEnvelope<T> = serde_json::from_slice(&bytes)
             .map_err(|_| anyhow!("invalid native client resume state"))?;
         Ok(envelope.state)
+    }
+
+    /// The claimed pathname, for diagnostics that keep the record.
+    pub fn path(&self) -> PathBuf {
+        self.entry.path()
+    }
+
+    /// Remove the claimed record and then its private directory, if that directory is still
+    /// the pinned one and now empty. Only the claimed entry is unlinked, so a replacement
+    /// entry or an unexpected file keeps the directory.
+    pub fn consume(self) -> Result<()> {
+        self.entry.unlink(&self.file)?;
+        self.entry.remove_pinned_directory();
+        Ok(())
     }
 }
 
@@ -448,12 +476,7 @@ impl NativeRecord {
 impl Drop for NativeRecord {
     fn drop(&mut self) {
         let _ = self.entry.unlink(&self.file);
-        if let Ok(current) = std::fs::symlink_metadata(&self.entry.directory)
-            && let Ok(pinned) = self.entry.parent.metadata()
-            && (current.dev(), current.ino()) == (pinned.dev(), pinned.ino())
-        {
-            let _ = std::fs::remove_dir(&self.entry.directory);
-        }
+        self.entry.remove_pinned_directory();
     }
 }
 

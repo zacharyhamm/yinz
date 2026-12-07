@@ -184,6 +184,44 @@ impl Peer {
         self.expect_eof();
     }
 
+    /// An ordinary socket is refused before attachment: Exit is the first message
+    /// that names the attachment, and nothing renders.
+    #[track_caller]
+    fn expect_ordinary_refusal(&mut self) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match self.reader.recv_server_msg_until(deadline) {
+                IpcRecv::Msg(ServerToClientMsg::Exit { exit_reason }, _) => {
+                    assert!(
+                        matches!(exit_reason, ExitReason::Error(_)),
+                        "{exit_reason:?}"
+                    );
+                    break;
+                },
+                // The router unblocks every ordinary opening before dispatch.
+                IpcRecv::Msg(ServerToClientMsg::UnblockInputThread, _) => {},
+                IpcRecv::Msg(message, _) => panic!(
+                    "refused attachment received {} before Exit",
+                    <&str>::from(&message)
+                ),
+                _ => panic!("refused attachment received no Exit"),
+            }
+        }
+        loop {
+            match self.reader.recv_server_msg_until(deadline) {
+                IpcRecv::Eof => break,
+                // Removing the client sends its own disconnect reason.
+                IpcRecv::Msg(ServerToClientMsg::Exit { .. }, _) => {},
+                IpcRecv::Msg(message, _) => panic!(
+                    "refused attachment received {} after Exit",
+                    <&str>::from(&message)
+                ),
+                IpcRecv::Malformed => panic!("malformed after Exit"),
+                IpcRecv::Idle => panic!("refused attachment stayed open"),
+            }
+        }
+    }
+
     fn admitted(endpoint: &Path, grant: &NativeGrant) -> Self {
         let mut peer = Self::connect(endpoint);
         peer.expect_grant(grant);
@@ -369,6 +407,7 @@ fn native_update_provisional_destination_ipc() {
         Scenario::PrepareAbort,
         Scenario::Rename,
         Scenario::FailedRename,
+        Scenario::Promotion,
     ] {
         verify_native_admission(scenario);
     }
@@ -382,6 +421,7 @@ enum Scenario {
     PrepareAbort,
     Rename,
     FailedRename,
+    Promotion,
 }
 
 fn verify_native_admission(scenario: Scenario) {
@@ -662,6 +702,15 @@ done
             },
         );
     }
+    if scenario == Scenario::Promotion {
+        // As the coordinator does, before Finish: the frozen originals' saved state.
+        target.request(
+            &operation,
+            Command::RestoreClients {
+                clients: source_inv.clients.clone(),
+            },
+        );
+    }
     let save_role = |role: &serde_json::Value| {
         let staged = dir.join("staged.json");
         fs::write(&staged, serde_json::to_vec(role).unwrap()).unwrap();
@@ -825,6 +874,27 @@ done
     let active_id = attachments
         .resolve_client(ClientId::new(public_id))
         .unwrap();
+    if scenario == Scenario::Promotion {
+        trigger_pane(&finish);
+        synchronized.wait_until("adopted synchronized output unlock", WAIT, |events| {
+            events.iter().any(|(locked, _)| !locked).then_some(())
+        });
+        verify_native_promotion(
+            &endpoint,
+            &operation,
+            source,
+            (mapped_tab, mapped_pane),
+            || issue().unwrap(),
+            &mut target,
+            &before,
+            &attachments,
+        );
+        active.write_to_pane("after-promotion");
+        active.wait_for_render("ECHO:ACTIVE-CLIENT:after-promotion");
+        yinz_ipc::ipc::kill_session_with_completion(&endpoint).unwrap();
+        target_thread.join().unwrap();
+        return;
+    }
     if let Some((second_source, _original_connection)) = second_source {
         let next_operation = uuid::Uuid::new_v4().to_string();
         let grant = issue().unwrap();
@@ -1476,6 +1546,239 @@ done
     );
     drop(hold_shutdown_writer);
     target_thread.join().unwrap();
+}
+
+/// Attach with native rendering, as a window does, and return the first frame's text
+/// and focused-pane state. The frame is acknowledged only when `acknowledge` is set.
+fn attach_native(peer: &mut Peer, assets: CliAssets) -> (String, bool, u64) {
+    use yinz_types::render_negotiation::{Decision, Offer, Request as Negotiation};
+    use yinz_types::structured_render::{decode, WireCell};
+    peer.send(ClientToServerMsg::AttachClient {
+        cli_assets: assets,
+        tab_number_to_focus: None,
+        pane_to_focus: None,
+    });
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match peer.reader.recv_native_server_msg(Some(deadline)) {
+            IpcRecv::Msg(ServerToClientMsg::Connected { .. }, _) => peer.send(
+                ClientToServerMsg::NativeRenderRequest(Negotiation::Offer(Offer::reader(None))),
+            ),
+            IpcRecv::Msg(ServerToClientMsg::NativeRenderResult(decision), _) => {
+                assert!(matches!(decision, Decision::Selected(_)), "{decision:?}");
+            },
+            IpcRecv::Msg(ServerToClientMsg::RenderFrame { frame }, _) => {
+                let frame = decode(&frame).unwrap();
+                let (cols, rows) = (
+                    usize::from(frame.header().cols),
+                    usize::from(frame.header().rows),
+                );
+                let mut cells = vec![WireCell::default(); cols * rows];
+                frame.apply(&mut cells, cols, rows);
+                let text = cells
+                    .iter()
+                    .filter_map(|cell| char::from_u32(cell.ch))
+                    .collect();
+                let focused = frame
+                    .geometry()
+                    .is_some_and(|geometry| geometry.panes.iter().any(|pane| pane.focused()));
+                return (text, focused, frame.header().seq);
+            },
+            IpcRecv::Msg(ServerToClientMsg::Exit { exit_reason }, _) => {
+                panic!("promotion refused: {exit_reason:?}")
+            },
+            IpcRecv::Msg(..) => {},
+            _ => panic!("the promoted attachment did not render"),
+        }
+    }
+}
+
+fn resumed_clients(inventory: &serde_json::Value) -> Vec<serde_json::Value> {
+    inventory["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|client| !client["resumed"].is_null())
+        .cloned()
+        .collect()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the scenario's live fixtures, passed through once"
+)]
+fn verify_native_promotion(
+    endpoint: &Path,
+    operation: &str,
+    source: ClientId,
+    mapped: (yinz_types::internal_ids::TabId, yinz_types::pane_id::PaneId),
+    issue: impl Fn() -> NativeGrant,
+    target: &mut Peer,
+    before: &serde_json::Value,
+    attachments: &envs::SessionState,
+) {
+    use yinz_client::update::native_attach::{Progress, ProvisionalAttachment};
+    use yinz_types::update_client::NativePromotion;
+    let mut inventory = |operation: &str| target.request(operation, Command::Inventory);
+    let refused =
+        |assets: CliAssets, first: bool, inventory: &mut dyn FnMut(&str) -> serde_json::Value| {
+            let mut peer = Peer::connect(endpoint);
+            peer.send(if first {
+                ClientToServerMsg::FirstClientConnected { cli_assets: assets }
+            } else {
+                ClientToServerMsg::AttachClient {
+                    cli_assets: assets,
+                    tab_number_to_focus: None,
+                    pane_to_focus: None,
+                }
+            });
+            peer.expect_ordinary_refusal();
+            assert_eq!(inventory(operation)["clients"], before["clients"]);
+        };
+    let original = (operation.to_owned(), source);
+    let grant = issue();
+    // Once the destination issued a claim, the original's restored state needs a ticket.
+    refused(
+        CliAssets {
+            terminal_window_size: SIZE,
+            update_resume: Some(original.clone()),
+            ..Default::default()
+        },
+        false,
+        &mut inventory,
+    );
+    let forged = NativePromotion {
+        grant: grant.clone(),
+        measurement: 1,
+        sequence: 1,
+        receipt: uuid::Uuid::new_v4(),
+    };
+    let ticketed = |ticket: NativePromotion| CliAssets {
+        terminal_window_size: SIZE,
+        update_resume: Some(original.clone()),
+        native_promotion: Some(ticket),
+        ..Default::default()
+    };
+    refused(ticketed(forged.clone()), false, &mut inventory);
+    refused(ticketed(forged), true, &mut inventory);
+
+    let deadline = Instant::now() + WAIT;
+    let (mut driver, mut receiver) = ProvisionalAttachment::open(
+        yinz_ipc::consts::ipc_connect(endpoint).unwrap(),
+        grant.clone(),
+        CliAssets {
+            terminal_window_size: Size { cols: 30, rows: 10 },
+            ..Default::default()
+        },
+        deadline,
+    )
+    .unwrap();
+    let (stale, _) = driver
+        .first_baseline(&mut receiver, deadline, || {
+            (30, 10, Some([240, 180]), Some([8, 18]))
+        })
+        .unwrap();
+    assert_eq!((stale.tab, stale.pane), mapped);
+    driver
+        .measure(31, 10, Some([248, 180]), Some([8, 18]))
+        .unwrap()
+        .unwrap();
+    let (header, frame) = loop {
+        match driver
+            .observe(receiver.recv_server_msg_until(deadline))
+            .unwrap()
+        {
+            Progress::Baseline { header, frame } => break (header, frame),
+            Progress::Ignored => {},
+            Progress::Granted => panic!("duplicate grant"),
+        }
+    };
+    assert_eq!(header.measurement.revision, 2);
+    assert_eq!((header.tab, header.pane), mapped);
+    let baseline = yinz_types::structured_render::decode(&frame).unwrap();
+    assert_eq!((baseline.header().cols, baseline.header().rows), (31, 10));
+    // Neither a superseded baseline nor a mismatched original promotes, and neither
+    // spends the attempt.
+    refused(
+        ticketed(NativePromotion::acknowledging(&stale)),
+        false,
+        &mut inventory,
+    );
+    let mut mismatched = ticketed(NativePromotion::acknowledging(&header));
+    mismatched.update_resume = Some((operation.to_owned(), ClientId::new(source.get() + 1)));
+    refused(mismatched, false, &mut inventory);
+
+    let ticket = driver.acknowledge(&header).unwrap();
+    // Sent at once: the ticket itself carries the acknowledgement, so the order in
+    // which the ACK and this opening reach the server loop cannot refuse it.
+    let mut promoted = Peer::connect(endpoint);
+    let (text, focused, seq) = attach_native(
+        &mut promoted,
+        driver
+            .promotion_assets(CliAssets {
+                terminal_window_size: Size { cols: 31, rows: 10 },
+                ..Default::default()
+            })
+            .unwrap(),
+    );
+    assert!(text.contains("UNFINISHED"), "{text:?}");
+    assert!(!text.contains("ACTIVE-CLIENT"), "{text:?}");
+    assert!(focused, "the mapped pane is focused");
+    assert!(
+        receiver.recv_server_msg_until(deadline).is_eof(),
+        "promotion retires the provisional socket"
+    );
+    driver.release();
+    assert!(
+        resumed_clients(&inventory(operation)).is_empty(),
+        "resumed before the window acknowledged a frame"
+    );
+    promoted.send(ClientToServerMsg::RenderFrameAck { seq });
+    let identity = promoted.request(operation, Command::Identity);
+    let public_id = u32::try_from(identity["requesting_client"].as_u64().unwrap()).unwrap();
+    let promoted_id = attachments
+        .resolve_client(ClientId::new(public_id))
+        .unwrap();
+    let resumed = loop {
+        let resumed = resumed_clients(&inventory(operation));
+        if !resumed.is_empty() {
+            break resumed;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "promotion was never reported resumed"
+        );
+        thread::park_timeout(Duration::from_millis(10));
+    };
+    assert_eq!(resumed.len(), 1, "{resumed:?}");
+    assert_eq!(resumed[0]["id"], serde_json::to_value(promoted_id).unwrap());
+    assert_eq!(
+        resumed[0]["resumed"],
+        serde_json::to_value(&original).unwrap()
+    );
+    let after = inventory(operation);
+    refused_after(endpoint, ticketed(ticket));
+    refused_after(
+        endpoint,
+        CliAssets {
+            terminal_window_size: SIZE,
+            update_resume: Some(original),
+            ..Default::default()
+        },
+    );
+    assert_eq!(inventory(operation)["clients"], after["clients"]);
+    promoted.send(ClientToServerMsg::ClientExited);
+}
+
+/// A replayed ticket or a ticketless reattach after promotion is refused.
+fn refused_after(endpoint: &Path, assets: CliAssets) {
+    let mut peer = Peer::connect(endpoint);
+    peer.send(ClientToServerMsg::AttachClient {
+        cli_assets: assets,
+        tab_number_to_focus: None,
+        pane_to_focus: None,
+    });
+    peer.expect_ordinary_refusal();
 }
 
 fn encode_opening(message: ClientToServerMsg, owner: Option<Vec<u8>>) -> Vec<u8> {

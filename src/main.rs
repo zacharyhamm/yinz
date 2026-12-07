@@ -108,7 +108,7 @@ fn main() {
                     yinz_client::update::dispatch_resume(
                         paths,
                         path,
-                        yinz_native_terminal::refuse_native_reopen,
+                        yinz_native_terminal::reopen_native,
                     )
                 }
                 #[cfg(not(feature = "native-terminal"))]

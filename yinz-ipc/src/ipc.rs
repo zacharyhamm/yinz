@@ -967,6 +967,11 @@ where
                                         && cli_assets.update_resume.is_some(),
                                     "incomplete provisional opening"
                                 );
+                                // A promotion ticket belongs only on an ordinary opening.
+                                anyhow::ensure!(
+                                    cli_assets.native_promotion.is_none(),
+                                    "promotion ticket on a provisional opening"
+                                );
                             },
                             ClientToServerMsg::NativeUpdateControl(_) => {},
                             _ => bail!("invalid provisional request"),

@@ -147,13 +147,60 @@ pub fn clipboard_publisher_main() -> anyhow::Result<()> {
     input::clipboard_publisher::run()
 }
 
-/// Validate the recognized native record before reporting the unavailable reopen operation.
-pub fn refuse_native_reopen(
-    _: std::sync::Arc<yinz_runtime::RuntimePaths>,
+/// Reopen a migrated graphical window from its private native record (#256).
+///
+/// The record names an attach-only target. This probes that session and connects only to
+/// its existing socket: it never spawns, creates or resurrects a session. Until the window
+/// presents the record's claim, a failure keeps the record and releases the claim. The
+/// failure appears in an error window when stderr is not a terminal, because the
+/// reopened process has no terminal of its own.
+pub fn reopen_native(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     claim: yinz_client::update::resume::NativeClaim,
 ) -> anyhow::Result<i32> {
-    resume::NativeResume::decode(&claim)?;
-    anyhow::bail!("this build does not support native client resume")
+    use yinz_runtime::errors::prelude::*;
+    let state = resume::NativeResume::decode(&claim)?;
+    let name = state
+        .target
+        .name
+        .clone()
+        .context("native resume record has no session name")?;
+    let refuse = |reason: String| -> anyhow::Result<i32> {
+        let error = anyhow!(
+            "migrated session {:?} {reason}; refusing to create or restore it. The native \
+             resume record remains at {}. {}",
+            name.as_str(),
+            claim.path().display(),
+            window::reopen::reattach_guidance(name.as_str())
+        );
+        window::run(
+            paths.clone(),
+            yinz_cli::args::TerminalArgs {
+                session_name: Some(name.as_str().to_owned()),
+                ..Default::default()
+            },
+            Default::default(),
+            None,
+            None,
+            Host::YinzCli,
+            Err(error),
+        )?;
+        Ok(1)
+    };
+    match yinz_session::sessions::session_status(&paths, &name) {
+        Ok(yinz_ipc::probe::SessionProbe::Alive) => {},
+        Ok(yinz_ipc::probe::SessionProbe::Unresponsive) => {
+            return refuse("is not responding".into());
+        },
+        Ok(_) => return refuse("is not available".into()),
+        Err(kind) => return refuse(format!("cannot be probed ({kind})")),
+    }
+    let socket = paths.socket_path(&name)?;
+    let stream = match yinz_ipc::consts::ipc_connect(&socket) {
+        Ok(stream) => stream,
+        Err(error) => return refuse(format!("refused the connection ({error})")),
+    };
+    window::reopen::run_resume(paths, state, claim, stream, socket)
 }
 
 pub mod host_reply;

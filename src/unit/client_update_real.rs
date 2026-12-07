@@ -675,16 +675,37 @@ fn attached_client_update_reexecs_published_inode_preserving_input_focus_and_ter
         .unwrap();
 }
 
-#[test]
 #[cfg(feature = "native-terminal")]
-fn native_capture_entry_refuses_graphical_reopen() {
-    let result = Command::new("python3")
+fn native_reopen_cli(record: &str, mode: &str) {
+    let output = Command::new("python3")
         .args(["-I", "src/unit/check_native_resume_cli.py"])
         .arg(Fixture::built_binary())
-        .arg("src/unit/fixtures/client-resume-native-v2.json")
-        .status()
+        .arg(record)
+        .arg(yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR.as_str())
+        .arg(mode)
+        .output()
         .unwrap();
-    assert!(result.success());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[cfg(feature = "native-terminal")]
+fn native_reopen_entry_refuses_missing_session_without_creation() {
+    native_reopen_cli("src/unit/fixtures/client-resume-native-v3.json", "missing");
+    native_reopen_cli(
+        "src/unit/fixtures/client-resume-native-v2.json",
+        "historical",
+    );
+}
+
+#[test]
+#[cfg(feature = "native-terminal")]
+fn native_reopen_refuses_dead_session_without_resurrection() {
+    native_reopen_cli("src/unit/fixtures/client-resume-native-v3.json", "dead");
 }
 
 /// Run the built reader entry with `args` on a private socket pair, after writing

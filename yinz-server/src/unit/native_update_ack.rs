@@ -101,3 +101,108 @@ fn attachment_generation_native_update_provisional_ack_requires_full_write() {
         assert_eq!(connection.acked, retained);
     }
 }
+
+/// A ticket stands in for the ACK, so promotion never depends on whether the
+/// provisional ACK reached the server loop before the ticketed opening.
+#[test]
+fn native_promotion_ticket_matches_only_the_current_baseline() {
+    let (wake, _) = channels::bounded(1);
+    let os = yinz_server_os::get_server_os_input().unwrap();
+    let senders = ThreadSenders::default();
+    let owner = ClientId::for_attachment(1, AttachmentGeneration([43; 16]));
+    let grant = NativeGrant {
+        revision: NATIVE_RESUME_REVISION,
+        operation: uuid::Uuid::new_v4().to_string(),
+        source_client: ClientId::new(3),
+        claim: update_client::NativeClaim {
+            attempt: uuid::Uuid::new_v4(),
+            generation: 1,
+            destination: identity(),
+        },
+    };
+    let measurement = NativeMeasurement {
+        revision: 2,
+        cols: 80,
+        rows: 24,
+        window_pixels: None,
+        cell_pixels: None,
+    };
+    let epoch = ReceiptEpoch::new();
+    let header = NativeBaselineHeader {
+        grant: grant.clone(),
+        measurement,
+        sequence: 1,
+        receipt: uuid::Uuid::new_v4(),
+        tab: TabId::new(2),
+        pane: PaneId::Terminal(TerminalId::new(4)),
+    };
+    let receipt = Receipt {
+        epoch: epoch.clone(),
+        source_instance: "first-screen".into(),
+        mapping: Arc::default(),
+        source: grant.source_client,
+        tab: header.tab,
+        pane: header.pane,
+    };
+    let permit = WritePermit::new(
+        epoch,
+        owner,
+        Instant::now() + ATTEMPT_LIFETIME,
+        Some(grant.clone()),
+        Transport::new(|| {}),
+    )
+    .unwrap();
+    assert!(permit.measure(2));
+    assert!(permit.enqueue((2, 1), || true));
+    let output = Completion::new(&wake);
+    let mut connection = Connection {
+        permit,
+        measurement: Some(measurement),
+        projection: None,
+        writing: Some(Publication {
+            slot: (2, 1),
+            header: Some(header.clone()),
+            output: output.clone(),
+            ack: false,
+        }),
+        written: None,
+        acked: false,
+        closing: false,
+        sequence: 1,
+        observe: Default::default(),
+    };
+    let ticket = NativePromotion::acknowledging(&header);
+    // No ACK was handled and the write completion is still unobserved.
+    connection.acknowledged_by(&ticket).unwrap();
+    let mut wrong = ticket.clone();
+    wrong.receipt = uuid::Uuid::new_v4();
+    assert!(
+        connection.acknowledged_by(&wrong).is_err(),
+        "unsent baseline"
+    );
+    wrong = ticket.clone();
+    wrong.sequence += 1;
+    assert!(connection.acknowledged_by(&wrong).is_err());
+    wrong = ticket.clone();
+    wrong.grant.claim.generation += 1;
+    assert!(connection.acknowledged_by(&wrong).is_err());
+    output.finish(WriteResult::Written);
+    assert!(connection.maintain(&receipt, &senders, &os, &wake));
+    assert!(!connection.acked);
+    connection.acknowledged_by(&ticket).unwrap();
+    // A newer measurement makes the written baseline stale.
+    connection.measurement = Some(NativeMeasurement {
+        revision: 3,
+        ..measurement
+    });
+    assert!(
+        connection.acknowledged_by(&ticket).is_err(),
+        "stale measurement"
+    );
+    connection.measurement = Some(measurement);
+    connection.closing = true;
+    assert!(
+        connection.acknowledged_by(&ticket).is_err(),
+        "closing socket"
+    );
+}

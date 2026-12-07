@@ -6,11 +6,14 @@ use crate::resume::{ClipboardState, NativeResume, WindowState};
 use yinz_client::update::resume::NativeRecord;
 use yinz_types::data::ClientId;
 
-#[derive(Clone, Copy)]
+/// The coordinator obtains `grant` from the destination after its handoff commits,
+/// so the record carries the claim the reopened window presents there.
+#[derive(Clone)]
 pub(super) struct CaptureIdentity {
     pub connection: u64,
     pub operation: uuid::Uuid,
     pub original: ClientId,
+    pub grant: yinz_types::update_client::NativeGrant,
 }
 
 /// Live clipboard capture workers, each holding its capture deadline.
@@ -112,6 +115,7 @@ impl App {
         let state = NativeResume {
             operation: identity.operation,
             source_client: identity.original,
+            grant: identity.grant,
             target: SessionConnection {
                 name: Some(target.into()),
                 ..Default::default()

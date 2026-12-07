@@ -2,7 +2,7 @@ use super::*;
 
 fn fixture() -> NativeResume {
     serde_json::from_str(include_str!(
-        "../../../src/unit/fixtures/client-resume-native-v2.json"
+        "../../../src/unit/fixtures/client-resume-native-v3.json"
     ))
     .map(|envelope: serde_json::Value| serde_json::from_value(envelope["state"].clone()).unwrap())
     .unwrap()
@@ -21,6 +21,53 @@ fn native_resume_validates_the_complete_cli_fixture_and_dpi_state() {
     state.scale = 1.25;
     state.fonts.size *= 2.0;
     assert!(state.validate().is_err());
+}
+
+#[test]
+fn native_resume_requires_a_grant_correlated_with_its_operation() {
+    let state = fixture();
+    state.validate().unwrap();
+    // The verbatim server string is kept; only its parsed value must match.
+    let mut upper = fixture();
+    upper.grant.operation = upper.operation.to_string().to_uppercase();
+    upper.validate().unwrap();
+    let cases: [fn(&mut NativeResume); 6] = [
+        |state| state.grant.revision += 1,
+        |state| state.grant.operation = uuid::Uuid::new_v4().to_string(),
+        |state| state.grant.operation = "not-a-uuid".into(),
+        |state| state.grant.source_client = ClientId::new(state.source_client.get() + 1),
+        |state| state.grant.claim.generation = 0,
+        |state| state.grant.claim.attempt = uuid::Uuid::nil(),
+    ];
+    for broken in cases {
+        let mut state = fixture();
+        broken(&mut state);
+        assert!(state.validate().is_err());
+    }
+    let mut missing = serde_json::to_value(fixture()).unwrap();
+    missing.as_object_mut().unwrap().remove("grant");
+    assert!(serde_json::from_value::<NativeResume>(missing).is_err());
+}
+
+#[test]
+fn native_resume_v2_fixture_is_historical() {
+    use std::sync::Arc;
+    use yinz_runtime::{paths::PathInputs, RuntimePaths};
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
+    let record = yinz_client::update::resume::NativeRecord::create(&paths).unwrap();
+    let path = record.path();
+    let bytes = include_bytes!("../../../src/unit/fixtures/client-resume-native-v2.json");
+    std::fs::write(&path, bytes).unwrap();
+    let error = yinz_client::update::resume::dispatch_resume(paths, &path, |_, _| {
+        panic!("a historical record reached the reopen entry")
+    })
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("historical native resume v2"),
+        "{error:#}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
 #[test]

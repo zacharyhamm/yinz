@@ -39,6 +39,43 @@ pub struct NativeGrant {
     pub claim: NativeClaim,
 }
 
+/// Proof that a provisional attachment applied this exact baseline, presented on a
+/// second, ordinary attachment that asks the destination to promote it. The ticket
+/// repeats the baseline acknowledgement, so the destination can verify it without
+/// depending on the order in which the two sockets reach its server loop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativePromotion {
+    pub grant: NativeGrant,
+    pub measurement: u64,
+    pub sequence: u64,
+    pub receipt: uuid::Uuid,
+}
+
+impl NativePromotion {
+    pub fn acknowledging(header: &NativeBaselineHeader) -> Self {
+        Self {
+            grant: header.grant.clone(),
+            measurement: header.measurement.revision,
+            sequence: header.sequence,
+            receipt: header.receipt,
+        }
+    }
+}
+
+impl std::fmt::Debug for NativePromotion {
+    // The grant's claim is a bearer credential; NativeClaim's Debug omits its attempt.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativePromotion")
+            .field("operation", &self.grant.operation)
+            .field("source_client", &self.grant.source_client)
+            .field("claim", &self.grant.claim)
+            .field("measurement", &self.measurement)
+            .field("sequence", &self.sequence)
+            .finish_non_exhaustive()
+    }
+}
+
 pub const NATIVE_BASELINE_CELL_LIMIT: usize = 262_144;
 pub const NATIVE_BASELINE_BYTE_LIMIT: usize = 16 * 1024 * 1024;
 

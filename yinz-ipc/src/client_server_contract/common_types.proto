@@ -977,6 +977,8 @@ message CliAssets {
   bool retains_source_on_switch = 24;
   optional uint32 native_update = 25;
   optional string native_resume_json = 26;
+  // Promotes an acknowledged provisional attachment. Never sent with 25 or 26.
+  optional string native_promotion_json = 27;
 }
 
 message LayoutInfo {

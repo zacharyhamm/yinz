@@ -8,7 +8,7 @@ use yinz_bus::native_update::{
 use yinz_ipc::session_ownership::SessionOwnership;
 use yinz_types::update_client::{
     NativeBaselineHeader, NativeControlKind, NativeGrant, NativeMeasurement,
-    NativeProjectionRefusal, NATIVE_RESUME_REVISION,
+    NativeProjectionRefusal, NativePromotion, NATIVE_RESUME_REVISION,
 };
 
 pub(crate) const ATTEMPT_LIFETIME: Duration = Duration::from_secs(30);
@@ -314,6 +314,34 @@ impl Connection {
             self.projection = Some((measurement, result));
         }
         true
+    }
+
+    /// Whether `ticket` acknowledges this socket's current baseline. Only this socket
+    /// received the baseline's receipt, and IPC frames decode only when complete, so a
+    /// matching ticket proves delivery even before the write completion is observed.
+    fn acknowledged_by(&self, ticket: &NativePromotion) -> Result<()> {
+        anyhow::ensure!(!self.closing, "the provisional attachment is closing");
+        anyhow::ensure!(
+            self.measurement
+                .is_some_and(|current| current.revision == ticket.measurement),
+            "the ticket's measurement is not the latest one"
+        );
+        let acknowledged = |header: &NativeBaselineHeader| {
+            header.grant == ticket.grant
+                && header.measurement.revision == ticket.measurement
+                && header.sequence == ticket.sequence
+                && header.receipt == ticket.receipt
+        };
+        anyhow::ensure!(
+            self.written.as_ref().is_some_and(acknowledged)
+                || self
+                    .writing
+                    .as_ref()
+                    .and_then(|writing| writing.header.as_ref())
+                    .is_some_and(acknowledged),
+            "the ticket does not acknowledge the current baseline"
+        );
+        Ok(())
     }
 
     fn ack(&mut self, measurement: u64, sequence: u64, receipt: uuid::Uuid) {
@@ -770,9 +798,8 @@ impl Attachments {
                         sequence,
                         receipt,
                     } => {
-                        // Future #256/#257 promotion must recheck this correlation,
-                        // role/epoch and mapped focus, then register Screen and plugin
-                        // state before it opens live routing. ACK has no such effect here.
+                        // ACK opens no routing. Promotion (`Attachments::promote`) rechecks
+                        // the correlation and epoch on a ticketed ordinary attachment.
                         connection.ack(measurement, sequence, receipt);
                         #[cfg(test)]
                         if let Some(observe) = self.observe.get() {
@@ -787,6 +814,56 @@ impl Attachments {
                 }
             },
         }
+        Ok(())
+    }
+
+    /// Whether this destination issued a native claim for the original client. Its restored
+    /// state then belongs only to a ticketed promotion.
+    pub fn native_original(&self, update_resume: &(String, ClientId)) -> bool {
+        self.grants.contains_key(update_resume)
+    }
+
+    /// Promote an acknowledged provisional attachment through a ticketed ordinary opening.
+    /// The ticket repeats the baseline acknowledgement (measurement, sequence and receipt),
+    /// and only the provisional socket received that receipt. Accepting a ticket for the
+    /// written or still-completing baseline therefore needs no ordering between the
+    /// provisional ACK and this opening, which reach the server loop on separate sockets.
+    /// Success retires the attempt, closing the provisional socket and spending the ticket.
+    pub fn promote(
+        &mut self,
+        ticket: &NativePromotion,
+        update_resume: Option<&(String, ClientId)>,
+        ownership: &SessionOwnership,
+        os: &mut Box<dyn ServerOsApi>,
+        state: &RwLock<SessionState>,
+        data: &Arc<RwLock<Option<SessionMetaData>>>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            update_resume == Some(&key(&ticket.grant)),
+            "promotion names a different original client"
+        );
+        // Observe finished writes and expiry before checking the attempt.
+        self.maintain(ownership, os, state, data)?;
+        let slot = self
+            .grants
+            .get_mut(&key(&ticket.grant))
+            .context("no native claim was issued for this client")?;
+        let attempt = slot
+            .current
+            .as_ref()
+            .filter(|attempt| attempt.grant == ticket.grant)
+            .context("the native claim is no longer current")?;
+        anyhow::ensure!(attempt.live(ownership), "the native claim expired");
+        initialized(&ticket.grant.operation, state, data)?;
+        attempt
+            .connection
+            .as_ref()
+            .context("the native claim has no open provisional attachment")?
+            .acknowledged_by(ticket)?;
+        if let Some(attempt) = slot.current.take() {
+            attempt.retire();
+        }
+        let _ = self.wake.try_send(());
         Ok(())
     }
 
