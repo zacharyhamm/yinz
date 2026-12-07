@@ -834,6 +834,15 @@ const groupRoute = (session, id) => `#/g/${encodeURIComponent(JSON.stringify([se
 async function switchGroup(page, session, id) {
   const hash = groupRoute(session, id);
   if (hashOf(page) === hash) return;
+  if (await exists(page, '#workbench-bar')) {
+    // Desktop selects groups from the Tab Groups panel, with no dialog.
+    const link = page.locator(`#tab-groups-panel a[href="${hash}"]`);
+    await link.click();
+    await until('selected group page from the Tab Groups panel', async () =>
+      hashOf(page) === hash && await link.getAttribute('aria-current') === 'page' &&
+      await link.evaluate((el) => el === document.activeElement) && await exists(page, '.agent-section'));
+    return;
+  }
   await page.click('#switch-group');
   await page.locator(`#sheet-groups a[href="${hash}"]`).click();
   await until('selected group page', async () =>
@@ -850,11 +859,11 @@ async function noHorizontalOverflow(page, where) {
   check(r.sw <= r.cw && r.bw <= r.cw, `${where}: horizontal overflow (scrollWidth ${r.sw}/${r.bw} > clientWidth ${r.cw})`);
 }
 
-async function touchTargets(page, where) {
-  const bad = await page.evaluate(() => {
+async function touchTargets(page, where, scope = 'html') {
+  const bad = await page.evaluate((scope) => {
     const out = [];
     const name = (el) => el.id ? `#${el.id}` : `${el.tagName.toLowerCase()}.${[...el.classList].join('.')}${el.dataset.key ? `[${el.dataset.key}]` : ''}`;
-    for (const el of document.querySelectorAll('button, a.button, [role=tab], input[type=checkbox]')) {
+    for (const el of document.querySelector(scope).querySelectorAll('button, a.button, [role=tab], input[type=checkbox]')) {
       const cs = getComputedStyle(el);
       let r = el.getBoundingClientRect();
       if (cs.display === 'none' || cs.visibility === 'hidden' || r.width <= 1 || r.height <= 1) continue;
@@ -869,7 +878,7 @@ async function touchTargets(page, where) {
       if (h < 56) out.push(`agent card ${card.dataset.agentId} height ${Math.round(h)}`);
     }
     return out;
-  });
+  }, scope);
   check(!bad.length, `${where}: touch targets too small: ${bad.join(', ')}`);
 }
 
@@ -2127,7 +2136,8 @@ function focusedListCardVisible(card, hitTest = false) {
     const wide = pane.parentElement.classList.contains('split-view');
     const paneTop = wide ? pane.getBoundingClientRect().top + pane.clientTop : 0;
     const paneBottom = wide ? paneTop + pane.clientHeight : window.innerHeight;
-    const heading = document.getElementById('agent-group-title').getBoundingClientRect();
+    // The whole sticky heading, as revealOffset measures it, including the desktop filter.
+    const heading = el.closest('.agent-section').querySelector(':scope > .section-title').getBoundingClientRect();
     if (el !== document.activeElement || rect.top < Math.max(paneTop, heading.bottom) - 1 ||
       rect.bottom > paneBottom + 1) return false;
     if (!hitTest) return true;
@@ -5400,8 +5410,8 @@ async function workbenchGeometry(page, width, coarse, {
   const iconFor = (id) => geometry.buttons.some((button) => button.id === id && button.icon);
   const expected = enlarged >= 26
     ? [iconFor('list-refresh') ? 'Refresh' : '↻', iconFor('start-agent') ? 'Start agent' : 'Start',
-      'Groups', 'Siri', 'Log out']
-    : [enlarged ? '↻' : 'Refresh', '+ Start agent', 'Switch group', enlarged ? 'Siri' : 'Siri ▾', 'Log out'];
+      'Siri', 'Log out']
+    : [enlarged ? '↻' : 'Refresh', '+ Start agent', enlarged ? 'Siri' : 'Siri ▾', 'Log out'];
   expected.push(...(confirm ? ['Yes', 'Cancel'] : ['Log out all']));
   if (pushError) expected.push(iconFor('list-refresh') ? 'Push error details' : '!');
   const labels = geometry.buttons.map((item) => item.label);
@@ -5609,11 +5619,15 @@ async function workbenchSharedSheets(open) {
   await page.click('#switch-group');
   const peer = page.locator('#sheet-groups').getByRole('link', { name: /Session peer/ });
   await peer.focus();
+  const href = await peer.getAttribute('href');
   await page.setViewportSize({ width: 1100, height: 720 });
   await page.locator('#workbench-bar').waitFor();
-  check(await peer.evaluate((el) => el === document.activeElement), 'resize lost the focused group picker choice');
-  await page.keyboard.press('Escape');
-  await until('group-picker focus returns to the list', () => activeId(page).then((id) => id === 'main'));
+  // Desktop has no picker: the matching Tab Groups panel link takes the focus.
+  const panelLink = page.locator(`#tab-groups-panel a[href="${href}"]`);
+  await until('entering desktop closes the picker and focuses the matching panel link', async () =>
+    !await exists(page, '#sheet-groups') && await page.getByRole('dialog').count() === 0 &&
+    await panelLink.evaluate((el) => el === document.activeElement));
+  check(await page.evaluate(() => !document.body.classList.contains('scroll-locked')), 'the closed picker kept the scroll lock');
 }
 
 async function workbenchPush(open, enlarged = false) {
@@ -5694,14 +5708,8 @@ async function workbenchPush(open, enlarged = false) {
     await page.setViewportSize({ width: 1100, height: 720 });
     await page.locator('#workbench-bar').waitFor();
     await workbenchGeometry(page, 1100, true, { waiting: 52, enlarged, distinctSignals: enlarged >= 37 });
-    const groupLabel = enlarged >= 26 ? 'Groups' : 'Switch group';
-    const groupButton = page.getByRole('button', { name: groupLabel, exact: true });
-    check(await groupButton.count() === 1 && await groupButton.innerText() === groupLabel,
-      'the group label must identify the command by accessible name');
-    await groupButton.tap();
-    await page.locator('#sheet-groups').waitFor({ state: 'visible' });
-    await page.keyboard.press('Escape');
-    await page.locator('#sheet-groups').waitFor({ state: 'detached' });
+    check(!await exists(page, '#switch-group') && await page.locator('#tab-groups-panel').isVisible(),
+      'desktop kept Switch group or hid the Tab Groups panel');
     await page.tap('#logout-all');
     await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, enlarged });
     await page.evaluate(() => pushStub.failRegistration());
@@ -6389,6 +6397,435 @@ async function logoutFlows(open) {
 
 // ---------------------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------------------
+// Desktop Tab Groups panel, All | Waiting filter and compact cards (>= 1100px)
+
+const panelLinkFor = (page, hash) => page.locator(`#tab-groups-panel a[href="${hash}"]`);
+const isFocused = (locator) => locator.evaluate((el) => el === document.activeElement);
+const shownCards = (page) => page.locator('.list-main .agent-card').evaluateAll((cards) => cards.map((card) => card.dataset.agentId));
+
+async function panelLayout(page) {
+  return page.evaluate(() => {
+    const pane = document.querySelector('.split-view > .list-page');
+    const panel = document.getElementById('tab-groups-panel');
+    const body = panel.querySelector('.group-panel-body');
+    const title = pane.querySelector(':scope > .list-main > .agent-section > .section-title')?.getBoundingClientRect();
+    const box = panel.getBoundingClientRect();
+    const paneTop = pane.getBoundingClientRect().top + pane.clientTop;
+    return {
+      paneTop, paneBottom: paneTop + pane.clientHeight, paneHeight: pane.clientHeight, scrollTop: pane.scrollTop,
+      panelTop: box.top, panelBottom: box.bottom, panelHeight: box.height,
+      pinned: panel.classList.contains('group-panel-pinned'), position: getComputedStyle(panel).position,
+      bodyScrolls: body.scrollHeight > body.clientHeight + 1, bodyTop: body.scrollTop,
+      titleTop: title?.top, titleBottom: title?.bottom, titleHeight: title?.height,
+    };
+  });
+}
+
+// The sticky group heading sits directly below the pinned panel, or at the pane top when unpinned.
+async function headingFollowsPanel(page, pinned, what) {
+  const pane = page.locator('.split-view > .list-page');
+  await pane.evaluate((el) => { el.scrollTop = Math.min(300, el.scrollHeight - el.clientHeight); });
+  let last;
+  try {
+    await until(what, async () => {
+      last = await panelLayout(page);
+      return last.scrollTop > 0 && last.pinned === pinned && last.position === (pinned ? 'sticky' : 'static') &&
+        (pinned ? Math.abs(last.panelTop - last.paneTop) <= 1 && Math.abs(last.titleTop - last.panelBottom) <= 1
+          : last.panelBottom <= last.paneTop + 1 && Math.abs(last.titleTop - last.paneTop) <= 1);
+    });
+  } catch (e) {
+    throw new Error(`${e.message}: ${JSON.stringify(last)}`);
+  }
+  return last;
+}
+
+async function tabGroupsPanelLabels(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const release = { id: 0, name: 'Release' };
+  const first = row(fx, AGENT_ID, 'waiting', { tab_group: release });
+  const busy = row(fx, 'live:dev:8', 'busy', { tab_group: release });
+  const twin = row(fx, 'live:dev:9', 'waiting', { tab_group: { id: 1, name: 'Release' } });
+  const peerGroup = { session: 'peer', current_session: false, tab_group: { id: 3, name: 'Reviews' } };
+  // A waiting row without live controls still counts towards its group's badge.
+  const unopenable = row(fx, 'live:peer:1', 'waiting', { ...peerGroup, ref: null, run: null });
+  const peer = row(fx, 'live:peer:2', 'busy', { ...peerGroup, detail_id: peerSelector('a') });
+  const spaced = row(fx, 'live:build team:7', 'idle', { session: 'build team', current_session: false });
+  const doubled = row(fx, 'live:build  team:7', 'waiting', { session: 'build  team', current_session: false });
+  const ungrouped = row(fx, 'live:dev:10', 'idle', { tab_group: null });
+  const ownerless = row(fx, 'live:unknown:12', 'idle', { session: undefined, tab_group: release });
+  fx.rows = [first, busy, twin, unopenable, peer, spaced, doubled, ungrouped, ownerless];
+  await openList(page);
+  const home = groupRoute('browser-check', 0);
+  await expectSelection(page, first, 'term');
+  const entries = await page.locator('#tab-groups-panel .group-link').evaluateAll((links) => links.map((link) => [
+    link.hash, link.getAttribute('aria-current'), link.querySelector('.section-name').textContent,
+    link.querySelector('.section-count').textContent, link.querySelector('.group-waiting > [aria-hidden="true"]')?.textContent ?? null,
+    link.querySelector('.group-waiting > .visually-hidden')?.textContent ?? null, link.querySelector('.section-session').textContent,
+  ]));
+  const expected = [
+    [home, 'page', 'Release', ' · 2 agents', '! 1', ', 1 waiting', 'Session browser-check · Group 0'],
+    [groupRoute('browser-check', 1), null, 'Release', ' · 1 agent', '! 1', ', 1 waiting', 'Session browser-check · Group 1'],
+    [groupRoute('peer', 3), null, 'Reviews', ' · 2 agents', '! 1', ', 1 waiting', 'Session peer'],
+    [groupRoute('build team', 0), null, 'Default', ' · 1 agent', null, null, '2 of 2 · Session build team'],
+    [groupRoute('build  team', 0), null, 'Default', ' · 1 agent', '! 1', ', 1 waiting', '1 of 2 · Session build  team'],
+    [groupRoute('browser-check', null), null, 'Tab group unavailable', ' · 1 agent', null, null, 'Session browser-check'],
+    [groupRoute(null, null), null, 'Tab group unavailable', ' · 1 agent', null, null, 'Owning session unknown'],
+  ];
+  check(JSON.stringify(entries) === JSON.stringify(expected), `panel group labels differ: ${JSON.stringify(entries)}`);
+  const names = await page.locator('#tab-groups-panel .group-link').evaluateAll((links) => links.map((link) => link.textContent));
+  console.log(`Tab Groups panel link text: ${JSON.stringify(names)}`);
+  check(await page.getByRole('link', { name: /^Reviews · 2 agents ?, 1 waiting ?Session peer$/ }).count() === 1,
+    'the waiting count is missing from the group link name');
+  const badge = await page.locator('#tab-groups-panel .group-waiting').first().evaluate((el) => {
+    const style = getComputedStyle(el);
+    return { colour: style.color, border: style.borderTopColor, background: style.backgroundColor };
+  });
+  check(badge.colour === 'rgb(251, 191, 36)' && badge.border === badge.colour && badge.background === 'rgb(48, 38, 23)',
+    `waiting badge is not amber: ${JSON.stringify(badge)}`);
+  // One labelled landmark: the panel's list is not a second navigation region.
+  check(await page.getByRole('navigation', { name: 'Tab Groups', exact: true }).count() === 1 &&
+    await page.locator('.list-page').getByRole('navigation').count() === 1, 'the panel must be exactly one navigation landmark');
+  check(await page.locator('#list-next-waiting').getAttribute('aria-label') === '4 need you. Next waiting agent' &&
+    (await page.title()).startsWith('(4) '), 'global attention changed');
+  await noHorizontalOverflow(page, 'Tab Groups panel at 1280px');
+  await noClippedControls(page, 'Tab Groups panel at 1280px');
+
+  const length = await page.evaluate(() => history.length);
+  const peerLink = panelLinkFor(page, groupRoute('peer', 3));
+  await peerLink.click();
+  await expectSelection(page, peer, 'timeline');
+  check(hashOf(page) === groupRoute('peer', 3) && await page.evaluate(() => history.length) === length + 1,
+    'one click did not push the group URL');
+  check(await peerLink.getAttribute('aria-current') === 'page' && await isFocused(peerLink) &&
+    await panelLinkFor(page, home).getAttribute('aria-current') === null, 'the selected panel link lost focus or aria-current');
+  check(await page.getByRole('dialog').count() === 0 && !await exists(page, '#sheet-groups'), 'panel navigation opened a dialog');
+  check(JSON.stringify(await shownCards(page)) === JSON.stringify([unopenable.id, peer.id]) &&
+    !await exists(page, `${cardSelector(unopenable.id)} a`), 'the peer group cards are wrong');
+  await textUntil(page, '#agent-group-title', 'Reviews', 'the peer group heading');
+  await page.goBack();
+  await expectSelection(page, first, 'term');
+  check(hashOf(page) === home && await panelLinkFor(page, home).getAttribute('aria-current') === 'page', 'Back did not restore the group');
+}
+
+async function tabGroupsPanelCap(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const home = { id: 0, name: 'Home' };
+  const waiting = row(fx, AGENT_ID, 'waiting', { tab_group: home });
+  const cards = Array.from({ length: 20 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'idle', { tab_group: home }));
+  const others = Array.from({ length: 29 }, (_, i) =>
+    row(fx, `live:dev:${60 + i}`, i % 3 ? 'idle' : 'waiting', { tab_group: { id: i + 1, name: `Group ${i + 1}` } }));
+  fx.rows = [waiting, ...cards, ...others];
+  await openList(page);
+  check(await page.locator('#tab-groups-panel .group-link').count() === 30, 'the panel did not list every group');
+  const g = await panelLayout(page);
+  check(g.panelHeight <= g.paneHeight * 0.35 + 1, `panel exceeds its cap: ${JSON.stringify(g)}`);
+  check(g.bodyScrolls && g.pinned && g.position === 'sticky', `long group list did not scroll inside a pinned panel: ${JSON.stringify(g)}`);
+  check(g.paneHeight - g.panelHeight - g.titleHeight >= g.paneHeight / 2, `the pinned chrome squeezed the cards: ${JSON.stringify(g)}`);
+  const body = page.locator('#tab-groups-panel .group-panel-body');
+  await body.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  const scrolled = await panelLayout(page);
+  check(scrolled.bodyTop > 0 && scrolled.scrollTop === 0, 'the group list did not scroll inside its own scrollport');
+  await headingFollowsPanel(page, true, 'the panel and group heading stay pinned while the cards scroll');
+  const pane = page.locator('.split-view > .list-page');
+  await pane.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await page.focus('#list-next-waiting');
+  await page.keyboard.press('Enter');
+  const card = page.locator(`${cardSelector(waiting.id)} .agent-open-area`);
+  await until('Next reveals the waiting card below the pinned chrome', () => focusedListCardVisible(card, true));
+  check(await card.evaluate((el) => el.getBoundingClientRect().top >=
+    document.getElementById('tab-groups-panel').getBoundingClientRect().bottom - 1), 'Next revealed the card under the panel');
+}
+
+async function tabGroupsPanelShortViewport(open) {
+  const { page, fx } = await open({ viewport: { width: 1100, height: 360 } });
+  // A short session keeps the 26px heading to two lines, so a 1280x800 pane can pin the panel.
+  fx.session = 'ops';
+  const ops = { session: 'ops', tab_group: { id: 0, name: 'Ops' } };
+  const waiting = Array.from({ length: 10 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'waiting', ops));
+  const idle = Array.from({ length: 4 }, (_, i) => row(fx, `live:dev:${40 + i}`, 'idle', ops));
+  const others = Array.from({ length: 7 }, (_, i) => row(fx, `live:dev:${60 + i}`, 'idle', { session: 'ops', tab_group: { id: i + 1, name: `G${i + 1}` } }));
+  fx.rows = [...idle, ...waiting, ...others];
+  await openList(page);
+  check(await page.locator('#tab-groups-panel .group-link').count() === 8, 'the panel did not list every group');
+  // The minimum font applies at layout, so measure the rendered seven-character label.
+  const waitingWidth = await page.locator('#list-filter-waiting').evaluate((el) => el.getBoundingClientRect().width);
+  check(waitingWidth >= 90, `Firefox did not apply the enlarged minimum font (Waiting: ${waitingWidth}px)`);
+  await page.click('#list-filter-waiting');
+  await until('the Waiting filter shows only waiting cards', async () =>
+    JSON.stringify(await shownCards(page)) === JSON.stringify(waiting.map((r) => r.id)));
+  const g = await panelLayout(page);
+  check(!g.pinned && g.position === 'static', `the panel pinned in a short pane: ${JSON.stringify(g)}`);
+  await headingFollowsPanel(page, false, 'the unpinned panel scrolls away and the heading sticks at the pane top');
+  const pane = page.locator('.split-view > .list-page');
+  await pane.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await page.focus('#list-next-waiting');
+  await page.keyboard.press('Enter');
+  const card = page.locator(`${cardSelector(waiting[0].id)} .agent-open-area`);
+  await until('Next reveals the waiting card below the heading in a short pane', () => card.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    const pane = el.closest('.list-page');
+    const paneTop = pane.getBoundingClientRect().top + pane.clientTop;
+    const heading = el.closest('.agent-section').querySelector(':scope > .section-title').getBoundingClientRect();
+    return el === document.activeElement && rect.top >= heading.bottom - 1 && rect.top < paneTop + pane.clientHeight &&
+      el.contains(document.elementFromPoint((rect.left + rect.right) / 2, rect.top + 3));
+  }));
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await headingFollowsPanel(page, true, 'a taller pane re-pins the panel with the heading below it');
+  await page.setViewportSize({ width: 1100, height: 360 });
+  await headingFollowsPanel(page, false, 'a short pane unpins the panel again with the heading at the pane top');
+}
+
+async function tabGroupsPanelFilter(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const home = { id: 0, name: 'Home' };
+  const busy = row(fx, 'live:dev:8', 'busy', { tab_group: home });
+  const first = row(fx, AGENT_ID, 'waiting', { tab_group: home });
+  const idleRow = row(fx, 'live:dev:9', 'idle', { tab_group: home });
+  const second = row(fx, 'live:dev:10', 'waiting', { tab_group: home });
+  const elsewhere = row(fx, 'live:dev:11', 'waiting', { tab_group: { id: 1, name: 'Elsewhere' } });
+  const quiet = row(fx, 'live:dev:12', 'idle', { tab_group: { id: 2, name: 'Quiet' } });
+  fx.rows = [busy, first, idleRow, second, elsewhere, quiet];
+  await openList(page);
+  await expectSelection(page, busy, 'timeline');
+  const pressed = async () => [await page.getAttribute('#list-filter-all', 'aria-pressed'), await page.getAttribute('#list-filter-waiting', 'aria-pressed')].join();
+  check(await pressed() === 'true,false' && await page.getByRole('group', { name: 'Show agents', exact: true }).count() === 1,
+    'the filter must start on All');
+  check(await page.getByRole('region', { name: 'Home · 4 agents Session browser-check', exact: true }).count() === 1,
+    'the filter buttons changed the group region name');
+  const title = await page.title();
+  const nextName = await page.locator('#list-next-waiting').getAttribute('aria-label');
+  const detailTitle = await textOf(page, '#detail-header .header-title');
+  check(title.startsWith('(3) ') && nextName === '3 need you. Next waiting agent', 'unexpected global attention');
+
+  await page.click('#list-filter-waiting');
+  await until('Waiting shows only waiting cards', async () => JSON.stringify(await shownCards(page)) === JSON.stringify([first.id, second.id]));
+  check(await pressed() === 'false,true', 'Waiting is not pressed');
+  check(await page.title() === title && await page.locator('#list-next-waiting').getAttribute('aria-label') === nextName,
+    'the filter changed global attention');
+  // The preview stays on the hidden busy agent, and no card claims it.
+  check(await textOf(page, '#detail-header .header-title') === detailTitle && await page.locator(selectedCard).count() === 0 &&
+    hashOf(page) === groupRoute('browser-check', 0), 'the filter changed the preview or the route');
+
+  const next = page.locator('#list-next-waiting');
+  for (const target of [first, second, elsewhere, first]) {
+    await next.focus();
+    await page.keyboard.press('Enter');
+    await until(`Next reveals ${target.id} under the filter`, () => focusedListCardVisible(page.locator(`${cardSelector(target.id)} .agent-open-area`)));
+    check(await pressed() === 'false,true', 'Next or a group switch reset the filter');
+  }
+  const extra = row(fx, 'live:dev:13', 'idle', { tab_group: home });
+  fx.rows = [busy, first, idleRow, second, extra, elsewhere, quiet];
+  await refreshFixture(page, fx, '/api/agents');
+  check(JSON.stringify(await shownCards(page)) === JSON.stringify([first.id, second.id]) && await pressed() === 'false,true',
+    'a poll reset the filter');
+
+  await switchGroup(page, 'browser-check', 2);
+  await textUntil(page, '#list-filter-empty', 'No waiting agents in this group.', 'the filtered empty state');
+  check(await pressed() === 'false,true' && !await exists(page, '#list-empty') && !(await shownCards(page)).length,
+    'the filtered empty state lost the toggle or showed the list empty state');
+  check(await page.title() === title, 'switching groups under the filter changed the title');
+
+  await switchGroup(page, 'browser-check', 0);
+  const focusCard = page.locator(`${cardSelector(first.id)} .agent-open-area`);
+  await focusCard.focus();
+  fx.rows = [busy, row(fx, AGENT_ID, 'busy', { tab_group: home }), idleRow, second, extra, elsewhere, quiet];
+  await until('a focused card that stops waiting leaves and focus falls back to the list', async () =>
+    !await exists(page, cardSelector(first.id)) && await activeId(page) === 'main');
+  await page.click('#list-filter-all');
+  await until('All restores every card', async () => (await shownCards(page)).length === 5);
+  await expectSelection(page, busy, 'timeline');
+  check(await textOf(page, '#detail-header .header-title') === detailTitle, 'All changed the preview');
+}
+
+async function tabGroupsPanelPollFocus(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const home = { id: 0, name: 'Home' };
+  const agent = row(fx, AGENT_ID, 'waiting', { tab_group: home });
+  const neighbor = row(fx, 'live:dev:8', 'idle', { tab_group: home });
+  const second = row(fx, 'live:dev:9', 'idle', { tab_group: { id: 1, name: 'Second' } });
+  const third = row(fx, 'live:dev:10', 'idle', { tab_group: { id: 2, name: 'Third' } });
+  fx.rows = [agent, neighbor, second, third];
+  await openList(page);
+  const links = page.locator('#tab-groups-panel .group-link');
+  const thirdLink = panelLinkFor(page, groupRoute('browser-check', 2));
+  check(await links.last().getAttribute('href') === groupRoute('browser-check', 2), 'the third group must start last');
+  await thirdLink.focus();
+  fx.rows = [third, agent, neighbor, second];
+  await until('a poll moves the focused group link first', async () =>
+    await links.first().getAttribute('href') === groupRoute('browser-check', 2));
+  check(await isFocused(thirdLink), 'the poll dropped focus from the reordered panel link');
+  check(hashOf(page) === groupRoute('browser-check', 0), 'the reorder changed the group');
+  fx.rows = [agent, neighbor, second];
+  await until('a poll removes the focused group', async () => await links.count() === 2);
+  await until('focus falls back to the current panel link', () => isFocused(panelLinkFor(page, groupRoute('browser-check', 0))));
+
+  let order = [agent, neighbor, second];
+  for (const control of ['.agent-open-area', '.agent-open', '.quick-key[data-key="1"]']) {
+    const target = page.locator(`${cardSelector(agent.id)} ${control}`);
+    await target.focus();
+    const handle = await target.elementHandle();
+    order = order[0] === agent ? [neighbor, agent, second] : [agent, neighbor, second];
+    fx.rows = order;
+    await until(`a poll reorders the cards around ${control}`, async () =>
+      await page.locator('.list-main .agent-card').first().getAttribute('data-agent-id') === order[0].id);
+    check(await handle.evaluate((el) => el === document.activeElement), `the poll dropped focus from ${control}`);
+  }
+}
+
+async function tabGroupsPanelTierFocus(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  const home = { id: 0, name: 'Home' };
+  const waiting = row(fx, AGENT_ID, 'waiting', { tab_group: home });
+  const filler = Array.from({ length: 24 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'idle', { tab_group: home }));
+  const second = row(fx, 'live:dev:9', 'idle', { tab_group: { id: 1, name: 'Second' } });
+  const third = row(fx, 'live:dev:10', 'idle', { tab_group: { id: 2, name: 'Third' } });
+  fx.rows = [...filler.slice(0, 6), waiting, ...filler.slice(6), second, third];
+  await openList(page);
+  const group = groupRoute('browser-check', 0);
+  const resize = async (width) => {
+    await page.setViewportSize({ width, height: 800 });
+    await page.locator(width >= 1100 ? '#workbench-bar' : '.split-view #list-header').waitFor();
+  };
+  // (i) A panel link leaves with the panel.
+  await panelLinkFor(page, groupRoute('browser-check', 1)).focus();
+  await resize(1099);
+  await until('a removed panel link hands focus to the list', async () => await activeId(page) === 'main');
+  check(hashOf(page) === group, 'leaving desktop changed the group');
+  // (ii) So does a filter button, and the filter returns with desktop.
+  await resize(1280);
+  await page.click('#list-filter-waiting');
+  await until('Waiting shows the waiting card', async () => JSON.stringify(await shownCards(page)) === JSON.stringify([waiting.id]));
+  await page.focus('#list-filter-waiting');
+  await resize(1099);
+  await until('a removed filter button hands focus to the list', async () => await activeId(page) === 'main');
+  check((await shownCards(page)).length === 25 && !await exists(page, '#list-filter'), 'split applied the desktop filter');
+  await resize(1280);
+  await until('Waiting persists across the round trip', async () =>
+    await page.getAttribute('#list-filter-waiting', 'aria-pressed') === 'true' && (await shownCards(page)).length === 1);
+  await page.click('#list-filter-all');
+  await until('All restores every card', async () => (await shownCards(page)).length === 25);
+  // (iii) The split Switch group command hands focus to the current panel link.
+  await resize(1099);
+  await page.focus('#switch-group');
+  await resize(1100);
+  await until('Switch group hands focus to the current panel link', () => isFocused(panelLinkFor(page, group)));
+  // (iv) A focused card hidden beneath the pinned panel is not revealed by a tier change.
+  await resize(1280);
+  const card = page.locator(`${cardSelector(waiting.id)} .agent-open-area`);
+  await card.focus();
+  const pane = page.locator('.split-view > .list-page');
+  await until('the panel is pinned', async () => (await panelLayout(page)).pinned);
+  await pane.evaluate((el, id) => {
+    const target = document.querySelector(`.agent-card[data-agent-id="${id}"]`).getBoundingClientRect();
+    el.scrollTop += target.top - document.getElementById('tab-groups-panel').getBoundingClientRect().top - 4;
+  }, waiting.id);
+  await nextFrame(page);
+  check(await card.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    const panel = document.getElementById('tab-groups-panel').getBoundingClientRect();
+    return el === document.activeElement && rect.top >= panel.top && rect.bottom <= panel.bottom;
+  }), 'the focused card is not beneath the pinned panel');
+  const top = await pane.evaluate((el) => el.scrollTop);
+  await resize(1099);
+  await until('resize keeps the offset of a card hidden beneath the panel', () => pane.evaluate((el, top) =>
+    Math.abs(el.scrollTop - top) <= 1, top));
+  check(await isFocused(card) && hashOf(page) === group, 'resize moved card focus or changed the group');
+}
+
+async function tabGroupsPanelCompactCards(open, coarse) {
+  for (const scheme of ['light', 'dark']) {
+    const { page, fx } = await open({ viewport: { width: 1024, height: 844 }, colorScheme: scheme, hasTouch: coarse });
+    const longReply = FILLER.repeat(6).slice(0, 512);
+    fx.rows = [
+      row(fx, AGENT_ID, 'waiting', { title: 'Review the change', last_reply: { text: 'Ready for your review.', truncated: false } }),
+      row(fx, 'live:dev:8', 'busy', { title: 'Refactor parser', last_reply: { text: longReply, truncated: false } }),
+      row(fx, 'live:peer:9', 'idle', { title: 'Peer agent', wrapper: true, focused: true, current_session: false,
+        session: 'peer', host: 'box', badges: [{ text: '<custom context>', tone: 'info' }], last_reply: { text: 'Upstream preview', truncated: true } }),
+    ];
+    await openList(page);
+    const where = `compact desktop cards ${coarse ? 'coarse' : 'fine'} ${scheme}`;
+    const measure = () => page.evaluate((sel) => {
+      const card = document.querySelector(sel);
+      const title = card.querySelector('.agent-title');
+      const reply = card.querySelector('.agent-reply');
+      const ts = getComputedStyle(title), rs = getComputedStyle(reply), cs = getComputedStyle(card);
+      const luminance = (colour) => {
+        const rgb = colour.match(/[\d.]+/g).slice(0, 3).map((v) => Number(v) / 255).map((v) => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+        return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+      };
+      const contrast = (a, b) => (Math.max(luminance(a), luminance(b)) + 0.05) / (Math.min(luminance(a), luminance(b)) + 0.05);
+      const current = document.querySelector('.agent-card:has(.agent-open-area[aria-current="page"])');
+      return {
+        height: card.getBoundingClientRect().height, padding: parseFloat(getComputedStyle(card.querySelector('.card-main')).paddingTop),
+        replyHeight: reply.getBoundingClientRect().height, lineHeight: parseFloat(rs.lineHeight),
+        titleSize: parseFloat(ts.fontSize), replySize: parseFloat(rs.fontSize),
+        titleContrast: contrast(ts.color, cs.backgroundColor), replyContrast: contrast(rs.color, cs.backgroundColor),
+        text: reply.textContent, clamp: rs.webkitLineClamp, border: cs.borderLeftWidth,
+        needs: getComputedStyle(document.querySelector('.card-needs-person')).borderLeftColor, busy: cs.borderLeftColor,
+        outline: current && getComputedStyle(current).outlineStyle !== 'none' && parseFloat(getComputedStyle(current).outlineWidth) >= 2,
+        media: { dark: matchMedia('(prefers-color-scheme: dark)').matches, coarse: matchMedia('(pointer: coarse)').matches, fine: matchMedia('(pointer: fine)').matches },
+      };
+    }, cardSelector('live:dev:8'));
+    await page.emulateMedia({ colorScheme: scheme });
+    const split = await measure();
+    await page.setViewportSize({ width: 1280, height: 844 });
+    await page.locator('#workbench-bar').waitFor();
+    await page.emulateMedia({ colorScheme: scheme });
+    const desk = await measure();
+    check(desk.media.dark === (scheme === 'dark') && desk.media.coarse === coarse && desk.media.fine === !coarse,
+      `${where}: wrong colour scheme or pointer emulation: ${JSON.stringify(desk.media)}`);
+    check(desk.height < split.height && desk.padding < split.padding, `${where}: cards are not denser than at 1024px: ${JSON.stringify({ split, desk })}`);
+    check(desk.titleSize < 16 && desk.replySize < 14, `${where}: typography did not tighten: ${JSON.stringify(desk)}`);
+    check(desk.titleContrast >= 4.5 && desk.replyContrast >= 4.5, `${where}: low text contrast: ${JSON.stringify(desk)}`);
+    check(desk.clamp === '3' && desk.replyHeight <= desk.lineHeight * 3 + 1, `${where}: reply exceeds three lines: ${JSON.stringify(desk)}`);
+    check(desk.text === `${longReply.slice(0, 160)}…`, `${where}: long preview lost its cap or ellipsis`);
+    check(desk.border === '5px' && desk.needs !== desk.busy, `${where}: status bars changed: ${JSON.stringify(desk)}`);
+    check(desk.outline, `${where}: the previewed card lost its outline`);
+    check(JSON.stringify(await page.locator('.list-main .state-text:visible').allTextContents()) === JSON.stringify(['Needs you', 'Working']),
+      `${where}: card state badges missing or reordered`);
+    await noHorizontalOverflow(page, where);
+    await noClippedControls(page, where);
+    if (coarse) {
+      await touchTargets(page, where, '.list-main');
+    } else {
+      const keys = await page.locator('.list-main .quick-key').evaluateAll((buttons) => buttons.map((button) => {
+        const rect = button.getBoundingClientRect();
+        return { height: rect.height, hit: document.elementFromPoint((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2) === button };
+      }));
+      check(keys.length > 0 && keys.every((key) => key.height >= 28 && key.height <= 36 && key.hit),
+        `${where}: fine-pointer quick keys are not compact and hit-testable: ${JSON.stringify(keys)}`);
+    }
+    console.log(`${where}: card ${split.height}px at 1024 -> ${desk.height}px at 1280; title/reply ${desk.titleSize}/${desk.replySize}px; contrast ${desk.titleContrast.toFixed(2)}/${desk.replyContrast.toFixed(2)}`);
+    await switchGroup(page, 'peer', 0);
+    check((await textOf(page, '.custom-row .badges')).includes('<custom context>') &&
+      await page.locator('.custom-row .badges .badge').count() === 1, `${where}: the custom badge did not render as text`);
+    check(await textOf(page, `${cardSelector('live:peer:9')} .agent-reply`) === 'Upstream preview…', `${where}: upstream truncation cue missing`);
+  }
+}
+
+async function tabGroupsPanelAbsent(open) {
+  for (const width of [390, 1024]) {
+    const { page, fx } = await open({ viewport: { width, height: 844 } });
+    const waiting = row(fx, AGENT_ID, 'waiting');
+    const idle = row(fx, 'live:dev:8', 'idle');
+    const other = row(fx, 'live:dev:9', 'waiting', { tab_group: { id: 1, name: 'Second' } });
+    fx.rows = [waiting, idle, other];
+    await openList(page);
+    check(!await exists(page, '#tab-groups-panel') && !await exists(page, '#list-filter') &&
+      !await exists(page, '.section-title-bar') && !await exists(page, '#workbench-bar'), `the desktop panel or filter rendered at ${width}px`);
+    check(await page.locator('#agent-group-title').evaluate((el) => el.matches('h2.section-title')) &&
+      (await shownCards(page)).length === 2, `the group heading or cards changed at ${width}px`);
+    await page.click('#switch-group');
+    await sheetReady(page, 'sheet-groups', `the picker opens at ${width}px`);
+    check(await page.locator('#sheet-groups').getByRole('navigation', { name: 'Tab groups', exact: true }).count() === 1 &&
+      !await exists(page, '#sheet-groups .group-waiting'), `the picker markup changed at ${width}px`);
+    await page.locator(`#sheet-groups a[href="${groupRoute('browser-check', 1)}"]`).click();
+    await until(`the picker selects the group at ${width}px`, async () =>
+      hashOf(page) === groupRoute('browser-check', 1) && !await exists(page, '#sheet-groups') && await activeId(page) === 'main');
+  }
+}
+
 async function main() {
   browser = await firefox.launch({ headless: true });
   console.log(`yinz web browser checks: Firefox ${browser.version()} via Playwright (PLAYWRIGHT_BROWSERS_PATH set), server ${ORIGIN}`);
@@ -6482,6 +6919,17 @@ async function main() {
   await scenario('Agents keyboard focus through automatic group moves and reorders', agentListPollFocus);
   await scenario('Agents keyboard focus guards during automatic updates', agentListPollFocusGuards);
   await scenario('Agents polls respect keyboard focus outside built-in card controls', agentListPollFocusOutsideCards);
+  await scenario('Tab Groups panel labels, counts and one-click navigation at 1280px', tabGroupsPanelLabels);
+  await scenario('Tab Groups panel capped scrollport with 30 groups', tabGroupsPanelCap);
+  await scenario('Tab Groups panel unpins in a short viewport with enlarged text', tabGroupsPanelShortViewport, {
+    firefoxUserPrefs: { 'font.minimum-size.x-western': 26 },
+  });
+  await scenario('Tab Groups panel All | Waiting filter', tabGroupsPanelFilter);
+  await scenario('Tab Groups panel focus across Agents polls', tabGroupsPanelPollFocus);
+  await scenario('Tab Groups panel focus across tier changes', tabGroupsPanelTierFocus);
+  await scenario('Tab Groups panel compact desktop cards with fine pointer', (open) => tabGroupsPanelCompactCards(open, false));
+  await scenario('Tab Groups panel compact desktop cards with coarse pointer', (open) => tabGroupsPanelCompactCards(open, true));
+  await scenario('Tab Groups panel absent at 390px and 1024px', tabGroupsPanelAbsent);
   for (const width of [320, 390, 1024]) for (const scheme of ['light', 'dark']) {
     await scenario(`compact detail ${width}px ${scheme}`, (open) => compactDetail(open, width, scheme));
   }
@@ -6533,8 +6981,19 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 try {
   await main();
   const failed = results.filter((r) => !r.ok);
-  console.log(`${failed.length ? 'FAIL' : 'PASS'}: ${results.length - failed.length}/${results.length} browser scenarios passed`);
-  exitCode = failed.length ? 1 : 0;
+  const expect = process.env.YINZ_WEB_BROWSER_EXPECT;
+  const names = results.map((r) => r.name).join('; ');
+  if (expect !== undefined && !/^[1-9]\d*$/.test(expect)) {
+    console.log(`FAIL harness: YINZ_WEB_BROWSER_EXPECT must be a positive integer, not ${JSON.stringify(expect)}`);
+  } else if (FILTER && !results.length) {
+    // A filter that matches nothing must not pass vacuously.
+    console.log(`FAIL: no browser scenarios matched filter ${JSON.stringify(FILTER)}`);
+  } else if (expect !== undefined && results.length !== Number(expect)) {
+    console.log(`FAIL: expected ${expect} browser scenarios for filter ${JSON.stringify(FILTER)}, matched ${results.length}: ${names}`);
+  } else {
+    console.log(`${failed.length ? 'FAIL' : 'PASS'}: ${results.length - failed.length}/${results.length} browser scenarios passed`);
+    exitCode = failed.length ? 1 : 0;
+  }
 } catch (e) {
   console.log(`FAIL harness: ${redact(e && e.stack ? e.stack : e)}`);
   exitCode = 1;

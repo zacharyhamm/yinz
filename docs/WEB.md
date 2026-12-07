@@ -350,8 +350,18 @@ plugin configuration or secrets.
 - At 1100 CSS pixels and wider, the command bar stays in view as you scroll
   either pane. It shows the configured title, serving Yinz session and Agents
   freshness. Select the Agents status to read the full title, serving session
-  and connection details when the bar is compact. Use **Refresh**, **Next** for
-  the waiting-agent sequence, or **Switch group** when another group is available.
+  and connection details when the bar is compact. Use **Refresh** or **Next** for
+  the waiting-agent sequence. The command bar has no **Switch group**: a
+  **Tab Groups** panel above the cards lists every session's groups, with the
+  same labels as the phone picker, each group's agent count and an amber
+  **! N** badge for its waiting agents. The badge counts every waiting agent,
+  including ones without live controls. One click opens a group. The panel
+  stays pinned while its height, which is capped at about a third of the pane,
+  and the group heading fit in half the list; in shorter panes it scrolls away
+  with the cards. The group heading has an **All | Waiting** filter for the
+  current group's cards. It survives refreshes and group changes until reload,
+  and it never changes the preview, the page title, the attention count or
+  **Next**. Cards are more compact, with smaller quick keys for mouse pointers.
   **Log out** signs out this device. To revoke every sign-in, choose **Log out all**,
   then **Yes** next to **Revoke all?**.
 - Choose **+ Start agent** in the command bar or **+** in the Agents header,

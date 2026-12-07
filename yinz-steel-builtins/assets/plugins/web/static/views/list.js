@@ -63,12 +63,30 @@ function sessionMarkers(groups) {
   return markers;
 }
 
-function GroupLabel({ group, marker }) {
+// Every waiting row counts, including rows without live controls, so a group's
+// badge can differ from Next waiting (openable cards only) and the server's total.
+function groupWaiting(group) {
+  return group.rows.filter((row) => row.state === 'waiting').length;
+}
+
+function GroupLabel({ group, marker, waiting = 0 }) {
   const { name, session, id, showId, rows } = group;
   return html`<span class="section-name">${name}</span>
     <span class="section-count">${` · ${rows.length} ${rows.length === 1 ? 'agent' : 'agents'}`}</span>
+    ${waiting > 0 ? html`<span class="group-waiting"><span aria-hidden="true">! ${waiting}</span><span class="visually-hidden">, ${waiting} waiting</span></span>` : null}
     <span class="section-session">${session === null ? 'Owning session unknown'
       : html`${marker ? `${marker} · ` : ''}Session <span class=${marker ? 'section-session-spelling' : null}>${session}</span>${showId ? ` · Group ${id}` : ''}`}</span>`;
+}
+
+// The phone and split picker supplies its own navigation landmark. The desktop
+// panel is already a labelled landmark, so its list is a plain container.
+function GroupLinks({ groups, markers, pageKey, onPick, landmark = true, badges = false }) {
+  const links = groups.map((group) => html`<a key=${group.key} class="button group-link" href=${groupHash(group.key)}
+    aria-current=${group.key === pageKey ? 'page' : null} onClick=${onPick}>
+    <${GroupLabel} group=${group} marker=${markers.get(group.session)} waiting=${badges ? groupWaiting(group) : 0} />
+  </a>`);
+  return landmark ? html`<nav class="group-links" aria-label="Tab groups">${links}</nav>`
+    : html`<div class="group-links">${links}</div>`;
 }
 
 function cardKeys(config) {
@@ -139,7 +157,7 @@ function captureCardFocus(main, header) {
 export function visibleListCardControl() {
   const main = document.activeElement?.closest('.list-main');
   if (!main) return null;
-  const focus = captureCardFocus(main, document.getElementById('list-header'));
+  const focus = captureCardFocus(main, document.querySelector('#list-header, #tab-groups-panel.group-panel-pinned'));
   return focus?.wasVisible ? focus.control : null;
 }
 
@@ -168,7 +186,7 @@ function restoreCardFocus(main, header, focus) {
   }
 }
 
-// Return the scroll adjustment for a link outside the sheet body's scrollport.
+// Return the scroll adjustment for a link outside the sheet or panel body's scrollport.
 function hiddenGroupLinkOffset(link, body) {
   const rect = link.getBoundingClientRect();
   if (!rect.height || !body.clientHeight) return null;
@@ -209,11 +227,21 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const [menu, setMenu] = useState(false);
   const [picker, setPicker] = useState(false);
   const [confirmAll, setConfirmAll] = useState(false);
+  // In memory only, and only on desktop. Global counts and Next waiting ignore it.
+  const [cardFilter, setCardFilter] = useState('all');
+  const [panelPinned, setPanelPinned] = useState(false);
+  const filter = desktop ? cardFilter : 'all';
+  const pickerFocus = useRef(null);
   useLayoutEffect(() => {
     if (!desktop) return;
     setMenu(false);
     setSiri(false);
     setConfirmAll(false);
+    // The desktop panel replaces the picker. Its focused choice moves to the panel.
+    if (picker) {
+      pickerFocus.current = document.activeElement?.closest('#sheet-groups .group-link')?.getAttribute('href') ?? null;
+      setPicker(false);
+    }
   }, [desktop]);
   const [busyKeys, setBusyKeys] = useState({});
   const [launcher, setLauncher] = useState(null);
@@ -244,33 +272,59 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     }));
   const pageWaiting = waitingAgents.filter((agent) => agent.key === pageKey);
   const header = useRef(null);
+  const panel = useRef(null);
+  const pinned = useRef(false);
   const main = useRef(null);
   const launchBanner = useRef(null);
+  const showPanel = desktop && groups.length > 0;
+  // The pinned chrome above the cards: the Agents bar on phones and split, the
+  // Tab Groups panel on desktop while it is pinned, otherwise nothing.
+  const chrome = () => (pinned.current && panel.current) || header.current;
   // The group heading sticks below the Agents bar, whose height follows the safe area and wrapping.
   // A constructed stylesheet carries the measurements, so the page keeps no inline styles
   // (CSP style-src 'self'). Border boxes include the bar's safe-area padding. Browsers
-  // without constructed stylesheets (Safari before 16.4) keep app.css's one-row estimate.
+  // without constructed stylesheets (Safari before 16.4) keep app.css's one-row estimate
+  // and an unpinned desktop panel.
+  // The desktop panel pins only while it and the group heading take at most half the
+  // list pane. Neither input depends on the pinned state, because the panel's cap
+  // applies either way, so the decision cannot oscillate. It is applied here, with
+  // the header height, so the sticky offsets and reveal geometry never lag behind it.
   useLayoutEffect(() => {
     if (!('adoptedStyleSheets' in document)) return undefined;
+    const pane = main.current.parentElement;
     const heading = main.current.querySelector(':scope > .agent-section > .section-title');
     const sheet = new CSSStyleSheet();
     document.adoptedStyleSheets.push(sheet);
     const measure = () => {
-      const bar = header.current?.getBoundingClientRect().height ?? 0;
-      const sticky = bar + (heading?.getBoundingClientRect().height ?? 0);
-      sheet.replaceSync(`.list-page { --list-header-height: ${bar}px; --list-sticky-height: ${sticky}px; }`);
+      const headingHeight = heading?.getBoundingClientRect().height ?? 0;
+      const box = panel.current;
+      let bar;
+      if (box) {
+        const height = box.getBoundingClientRect().height;
+        pinned.current = height + headingHeight <= pane.clientHeight / 2;
+        box.classList.toggle('group-panel-pinned', pinned.current);
+        setPanelPinned(pinned.current);
+        bar = pinned.current ? height : 0;
+      } else {
+        pinned.current = false;
+        bar = header.current?.getBoundingClientRect().height ?? 0;
+      }
+      sheet.replaceSync(`.list-page { --list-header-height: ${bar}px; --list-sticky-height: ${bar + headingHeight}px; }`);
     };
     const observer = new ResizeObserver(measure);
-    if (header.current) observer.observe(header.current, { box: 'border-box' });
-    if (heading) observer.observe(heading, { box: 'border-box' });
+    for (const node of [header.current, panel.current, heading]) {
+      if (node) observer.observe(node, { box: 'border-box' });
+    }
+    if (panel.current) observer.observe(pane);
     measure();
     return () => {
       observer.disconnect();
+      pinned.current = false;
       document.adoptedStyleSheets = document.adoptedStyleSheets.filter((candidate) => candidate !== sheet);
     };
-  }, [desktop, pageKey, !!selected]);
+  }, [desktop, pageKey, !!selected, showPanel]);
   useLayoutEffect(() => {
-    if (launch) focusAndReveal(launchBanner.current, header.current);
+    if (launch) focusAndReveal(launchBanner.current, chrome());
   }, [launch]);
   const previousJump = useRef(null);
   const pendingJump = useRef(null);
@@ -278,34 +332,63 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const handledNavigation = useRef(null);
   const restoringHistory = historyTop !== undefined && handledNavigation.current !== navigation;
   const previousData = useRef(null);
-  // Capture focus before reconciliation, while the old cards and picker links still exist.
+  // Capture focus before reconciliation, while the old cards and group links still exist.
   const dataChanged = data && data !== previousData.current;
   const cardFocus = dataChanged && pageKey === previousPage.current && main.current
-    ? captureCardFocus(main.current, header.current)
+    ? captureCardFocus(main.current, chrome())
     : null;
   const pickerSheet = dataChanged && picker ? document.getElementById('sheet-groups') : null;
-  const pickerBody = pickerSheet?.querySelector('.sheet-body');
-  const focusedGroup = pickerBody?.querySelector('.group-link:focus');
-  const pickerHref = focusedGroup?.getAttribute('href');
-  const pickerLinkWasVisible = focusedGroup && hiddenGroupLinkOffset(focusedGroup, pickerBody) === 0;
+  // The open picker owns the group links; otherwise the desktop panel does.
+  const groupBody = pickerSheet ? pickerSheet.querySelector('.sheet-body')
+    : dataChanged ? panel.current?.querySelector('.group-panel-body') : null;
+  const focusedGroup = groupBody?.querySelector('.group-link:focus');
+  const groupHref = focusedGroup?.getAttribute('href');
+  const groupLinkWasVisible = focusedGroup && hiddenGroupLinkOffset(focusedGroup, groupBody) === 0;
 
   useLayoutEffect(() => {
     previousData.current = data;
-    restoreCardFocus(main.current, header.current, cardFocus);
+    restoreCardFocus(main.current, chrome(), cardFocus);
+    // A card the Waiting filter now hides cannot keep focus. Keep it in the list.
+    if (cardFocus && filter === 'waiting' && document.activeElement === document.body) {
+      main.current.focus({ preventScroll: true });
+    }
     const active = document.activeElement;
-    if (!pickerHref || !pickerBody.isConnected || (active !== document.body && active !== focusedGroup)) return;
-    const link = [...pickerBody.querySelectorAll('.group-link')]
-      .find((candidate) => candidate.getAttribute('href') === pickerHref);
+    if (!groupHref || (active !== document.body && active !== focusedGroup)) return;
+    if (!groupBody.isConnected) {
+      // The panel left with the last group.
+      if (!pickerSheet && active === document.body) main.current.focus({ preventScroll: true });
+      return;
+    }
+    const links = [...groupBody.querySelectorAll('.group-link')];
+    const link = links.find((candidate) => candidate.getAttribute('href') === groupHref);
     if (!link) {
-      pickerSheet.querySelector('.sheet-close')?.focus({ preventScroll: true });
+      const fallback = pickerSheet ? pickerSheet.querySelector('.sheet-close')
+        : links.find((candidate) => candidate.getAttribute('aria-current') === 'page') ?? main.current;
+      fallback?.focus({ preventScroll: true });
       return;
     }
     if (active !== link) link.focus({ preventScroll: true });
-    if (pickerLinkWasVisible && document.activeElement === link) {
-      const offset = hiddenGroupLinkOffset(link, pickerBody);
-      if (offset) pickerBody.scrollBy({ top: offset, behavior: 'instant' });
+    if (groupLinkWasVisible && document.activeElement === link) {
+      const offset = hiddenGroupLinkOffset(link, groupBody);
+      if (offset) groupBody.scrollBy({ top: offset, behavior: 'instant' });
     }
   }, [data, pageKey]);
+
+  // Entering desktop closed the picker. Its unmount cleanup has already restored
+  // focus to the departed opener or main, so this runs after it.
+  useLayoutEffect(() => {
+    const href = pickerFocus.current;
+    if (href === null || picker || !desktop) return;
+    pickerFocus.current = null;
+    const links = [...(panel.current?.querySelectorAll('.group-link') ?? [])];
+    const link = links.find((candidate) => candidate.getAttribute('href') === href)
+      ?? links.find((candidate) => candidate.getAttribute('aria-current') === 'page');
+    if (!link) return;
+    link.focus({ preventScroll: true });
+    const body = link.closest('.group-panel-body');
+    const offset = hiddenGroupLinkOffset(link, body);
+    if (offset) body.scrollBy({ top: offset, behavior: 'instant' });
+  }, [picker, desktop]);
 
   useLayoutEffect(() => {
     const previous = previousPage.current;
@@ -328,6 +411,8 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
       const candidate = exactRow ?? (matching.length === 1 ? matching[0] : null);
       if (candidate && revealWaiting(candidate)) return;
     }
+    // A panel link stays focused after it selects its group.
+    if (panel.current?.contains(document.activeElement)) return;
     main.current.focus({ preventScroll: true });
   }, [pageKey, groupKey, navigation, historyTop, hasData]);
 
@@ -336,7 +421,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   useLayoutEffect(() => {
     if (resizeTop !== undefined || restoringHistory) return;
     const link = detail && main.current.querySelector('.agent-open-area[aria-current="page"]');
-    if (link) revealControl(link, header.current);
+    if (link) revealControl(link, chrome());
   }, [detail?.id, detail?.bind, !!currentRow, pageKey]);
 
   useLayoutEffect(() => {
@@ -345,7 +430,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
       listScrollPort().scrollTo({ top: resizeTop, behavior: 'instant' });
       const { focusedCard } = resizePosition;
       if (focusedCard === document.activeElement && main.current.contains(focusedCard)) {
-        revealControl(focusedCard, header.current);
+        revealControl(focusedCard, chrome());
       }
     }
     // This snapshot belongs to the tier transition, even if Agents now shows a different group.
@@ -375,11 +460,14 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     refresh();
   }
 
+  // pageWaiting indexes the rendered waiting cards. The Waiting filter keeps every
+  // waiting card, so the indexes stay aligned; a filter that hides waiting cards
+  // would have to map them another way.
   function revealWaiting(agent) {
     const links = main.current.querySelectorAll(`${CARD_SELECTOR}.card-waiting > a.agent-open-area`);
     const link = links[pageWaiting.indexOf(agent)];
     if (!link) return false;
-    focusAndReveal(link, header.current);
+    focusAndReveal(link, chrome());
     return true;
   }
 
@@ -402,12 +490,21 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   function renderGroup(group) {
     const { key, session, rows } = group;
     const occurrences = new Map();
+    const shown = filter === 'waiting' ? rows.filter((row) => row.state === 'waiting') : rows;
+    const label = html`<${GroupLabel} group=${group} marker=${markers.get(session)} />`;
+    const filterButton = (value, text) => html`<button type="button" class="list-filter-button" id=${`list-filter-${value}`}
+      aria-pressed=${String(filter === value)} onClick=${() => setCardFilter(value)}>${text}</button>`;
+    // The element with class section-title stays the section's direct child, which
+    // the sticky measurement and revealOffset select.
     return html`<section key=${key} class="agent-section" aria-labelledby="agent-group-title">
-      <h2 class="section-title" id="agent-group-title">
-        <${GroupLabel} group=${group} marker=${markers.get(session)} />
-      </h2>
-      <ul class="agent-cards">
-        ${rows.map((row) => {
+      ${desktop ? html`<div class="section-title section-title-bar">
+        <h2 class="section-heading" id="agent-group-title">${label}</h2>
+        <div role="group" class="list-filter" id="list-filter" aria-label="Show agents">
+          ${filterButton('all', 'All')}${filterButton('waiting', 'Waiting')}
+        </div>
+      </div>` : html`<h2 class="section-title" id="agent-group-title">${label}</h2>`}
+      ${filter === 'waiting' && !shown.length ? html`<p class="empty" id="list-filter-empty">No waiting agents in this group.</p>` : html`<ul class="agent-cards">
+        ${shown.map((row) => {
           const { href, binding, scoped } = cards.get(row);
           const identity = bindings.get(binding) === 1 ? binding : null;
           const cardKey = JSON.stringify(identity
@@ -419,7 +516,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
             reopenRejected=${peerStatus.has(scoped) ? () => reopenPeer(scoped) : null}
             onNext=${href && row.state === 'waiting' && waitingAgents.length > 1 ? () => nextWaiting(row) : null} />`;
         })}
-      </ul>
+      </ul>`}
     </section>`;
   }
 
@@ -427,6 +524,13 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const switchGroup = groups.length > (selected ? 1 : 0) ? () => setPicker(true) : null;
   const stale = state && ['offline', 'retrying', 'error'].includes(state.status);
   const pane = html`<div class="page list-page" data-list-group=${pageKey}>
+    ${showPanel ? html`<nav id="tab-groups-panel" class=${cx('group-panel', panelPinned && 'group-panel-pinned')}
+      aria-labelledby="tab-groups-title" ref=${panel}>
+      <h2 class="group-panel-title" id="tab-groups-title">Tab Groups</h2>
+      <div class="group-panel-body">
+        <${GroupLinks} groups=${groups} markers=${markers} pageKey=${pageKey} landmark=${false} badges=${true} />
+      </div>
+    </nav>` : null}
     ${!desktop ? html`<header class="app-header" id="list-header" ref=${header}>
       <div class="header-row">
         <h1 class="header-title">Agents</h1>
@@ -470,12 +574,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
       }}
       onLaunched=${(launch) => { setLauncher({ entry, launch }); refresh(); }} />` : null}
     ${picker ? html`<${Sheet} id="sheet-groups" title="Switch group" onClose=${() => setPicker(false)} fallbackFocusRef=${main}>
-      <nav class="group-links" aria-label="Tab groups">
-        ${groups.map((group) => html`<a key=${group.key} class="button group-link" href=${groupHash(group.key)}
-          aria-current=${group.key === pageKey ? 'page' : null} onClick=${() => setPicker(false)}>
-          <${GroupLabel} group=${group} marker=${markers.get(group.session)} />
-        </a>`)}
-      </nav>
+      <${GroupLinks} groups=${groups} markers=${markers} pageKey=${pageKey} onPick=${() => setPicker(false)} />
     <//>` : null}
     ${!desktop && menu ? html`<${Sheet} id="sheet-menu" title="Menu" onClose=${() => setMenu(false)}>
       <div class="menu-list">
@@ -495,7 +594,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   return html`<${Fragment}>
     ${desktop ? html`<${WorkbenchBar} env=${env} route=${route} state=${state} now=${now} stale=${stale}
       waiting=${waiting} nextWaiting=${waitingAgents.length ? () => nextWaiting() : null}
-      start=${start} switchGroup=${switchGroup} refresh=${refresh} />` : null}
+      start=${start} refresh=${refresh} />` : null}
     ${pane}
   <//>`;
 }

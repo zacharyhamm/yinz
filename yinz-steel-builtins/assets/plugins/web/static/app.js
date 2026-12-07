@@ -135,7 +135,10 @@ function AgentPages({ route, env }) {
     pendingFocus.current = null;
     if (focus && document.activeElement === document.body) {
       const previous = document.getElementById(focus.id);
-      const target = previous ?? document.querySelector(showList ? '.list-main' : '.detail-page');
+      // Desktop has no Switch group command. Its Tab Groups panel takes the focus.
+      const panelLink = focus.id === 'switch-group'
+        ? document.querySelector('#tab-groups-panel .group-link[aria-current="page"]') : null;
+      const target = previous ?? panelLink ?? document.querySelector(showList ? '.list-main' : '.detail-page');
       target?.focus({ preventScroll: true });
     }
     const resize = () => {
@@ -146,7 +149,7 @@ function AgentPages({ route, env }) {
       if (outgoing) listScroll.set(entry, outgoing);
       const active = document.activeElement;
       const hideList = explicit && next === 'phone';
-      if (active?.closest('#detail-back, #workbench-bar, #list-header, #sheet-menu, #sheet-siri, #sheet-logout-all')
+      if (active?.closest('#detail-back, #workbench-bar, #list-header, #tab-groups-panel, #list-filter, #sheet-menu, #sheet-siri, #sheet-logout-all')
         || (hideList && active?.closest('.list-page'))) {
         pendingFocus.current = { id: active.id };
       }

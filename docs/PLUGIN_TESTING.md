@@ -381,7 +381,13 @@ session-scoped group pages, picker ordering, missing metadata, wrapped labels,
 page history, reload and sign-in return. They also cover per-card state,
 global attention counts, focus through poll reordering, compact previews,
 contrast, density and actions at 320px and 390px in both color schemes,
-plus a desktop smoke and successful empty-list recovery.
+plus a desktop smoke and successful empty-list recovery. The `Tab Groups panel`
+scenarios cover the desktop panel's labels, counts and waiting badges, one-click
+navigation, its capped scrollport, pinning and the unpinned short-pane fallback
+with enlarged text, the All | Waiting filter and its preview and attention
+invariants, focus on panel links, filter buttons and cards across polls and tier
+changes, and compact desktop cards with fine and coarse pointers. They also check
+that phone and split widths keep the Switch group picker.
 Focused peer cases cover checkpoint republication with the original legacy
 identity reused by another peer, both Open affordances, quick keys, and a
 same-target retry after reloading unavailable draft recovery. The waiting-agent
@@ -423,6 +429,8 @@ the short/long fixtures without asserting the final budgets. Characterization
 is not acceptance verification, and baseline JSON is optional context for final
 logs, never a substitute for deterministic assertions. For a diagnostic subset,
 `YINZ_WEB_BROWSER_FILTER` selects scenario names; leave it unset for acceptance.
+A filter that matches no scenario fails. Set `YINZ_WEB_BROWSER_EXPECT=N` as well
+to require exactly N matching scenarios.
 
 Provision both inside this worktree before running it:
 
