@@ -41,6 +41,8 @@ pub(super) struct Reopen {
     presented: bool,
     /// The ticketed ordinary opening was written.
     promoted: bool,
+    /// The planned outer position and monitor, until the decorated frame is fitted.
+    pub(super) frame: Option<placement::Frame>,
 }
 
 impl Reopen {
@@ -127,6 +129,7 @@ impl App {
             deadline,
             presented: false,
             promoted: false,
+            frame: None,
         });
     }
 
@@ -288,6 +291,7 @@ impl App {
         {
             return;
         }
+        self.refit_reopened_frame();
         let Some(mut reopen) = self.reopen.take() else {
             return;
         };
@@ -308,6 +312,31 @@ impl App {
                 .context("remove consumed native resume record")
                 .non_fatal();
         }
+    }
+
+    /// Keep a reopened window's decorated frame inside its monitor. The plan fits only the
+    /// recorded inner extent, and the frame is known once the window manager decorates
+    /// the window. A window the window manager put elsewhere is left where it is.
+    pub(super) fn refit_reopened_frame(&mut self) {
+        let (Some(reopen), Some(surfaces)) = (self.reopen.as_mut(), self.surfaces.as_ref()) else {
+            return;
+        };
+        let Some(frame) = reopen.frame.as_mut() else {
+            return;
+        };
+        let window = &surfaces.window;
+        if window.outer_position().ok() != Some(frame.position) {
+            return;
+        }
+        let Some(refit) = placement::refit(frame, window.inner_size(), window.outer_size()) else {
+            return;
+        };
+        log::info!("fitting the reopened window's frame inside its monitor: {refit:?}");
+        if let Some(inner) = refit.inner {
+            let _ = window.request_inner_size(inner);
+        }
+        window.set_outer_position(refit.position);
+        frame.position = refit.position;
     }
 
     pub(super) fn reopen_failed(&mut self, error: anyhow::Error, exit: impl FnOnce()) {

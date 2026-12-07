@@ -2481,42 +2481,12 @@ impl App {
                 f64::from(hint.height),
             ))
         };
-        if let Some(reopen) = &self.reopen {
-            // The record replaces the configured startup mode and exact-grid correction.
-            let monitors: Vec<_> = event_loop.available_monitors().collect();
-            let available: Vec<_> = monitors
-                .iter()
-                .map(|monitor| placement::Available {
-                    monitor: crate::resume::Monitor::from_handle(monitor.clone()),
-                    scale: monitor.scale_factor(),
-                })
-                .collect();
-            let primary = event_loop
-                .primary_monitor()
-                .and_then(|primary| monitors.iter().position(|monitor| *monitor == primary));
-            let placed = placement::plan(
-                &reopen.window,
-                &available,
-                primary,
-                match backend {
-                    WindowBackend::Wayland => placement::Backend::Wayland,
-                    WindowBackend::X11 => placement::Backend::X11,
-                    WindowBackend::Mac => placement::Backend::MacOs,
-                },
-            );
+        if let Some(reopen) = &mut self.reopen {
+            let (reopened, placed, frame) =
+                reopen_attributes(attrs, &reopen.window, event_loop, backend);
             log::info!("reopening native window at {placed:?}");
-            attrs = attrs
-                .with_inner_size(WindowSize::Logical(placed.inner))
-                .with_maximized(placed.maximized);
-            if let Some(position) = placed.position {
-                attrs = attrs.with_position(position);
-            }
-            if placed.fullscreen {
-                let monitor = placed
-                    .monitor
-                    .and_then(|index| monitors.get(index).cloned());
-                attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor)));
-            }
+            attrs = reopened;
+            reopen.frame = frame;
         } else {
             attrs = attrs.with_inner_size(hint);
             if startup == StartupMode::Maximized {
@@ -2624,6 +2594,7 @@ impl App {
             surface,
             window,
         });
+        self.refit_reopened_frame();
         // Before the first present, which commits Wayland's blur object.
         self.sync_blur();
         Ok(())
@@ -4726,6 +4697,65 @@ impl ApplicationHandler<u64> for App {
         self.release_attachment();
     }
 }
+
+/// Attributes that restore a reopened window from its record, the plan behind them, and
+/// where its decorated frame must stay. The record replaces the configured startup mode
+/// and exact-grid correction.
+fn reopen_attributes(
+    attrs: WindowAttributes,
+    window: &crate::resume::WindowState,
+    event_loop: &ActiveEventLoop,
+    backend: WindowBackend,
+) -> (
+    WindowAttributes,
+    placement::Placement,
+    Option<placement::Frame>,
+) {
+    let monitors: Vec<_> = event_loop.available_monitors().collect();
+    let available: Vec<_> = monitors
+        .iter()
+        .map(|monitor| placement::Available {
+            monitor: crate::resume::Monitor::from_handle(monitor.clone()),
+            scale: monitor.scale_factor(),
+        })
+        .collect();
+    let primary = event_loop
+        .primary_monitor()
+        .and_then(|primary| monitors.iter().position(|monitor| *monitor == primary));
+    let placed = placement::plan(
+        window,
+        &available,
+        primary,
+        match backend {
+            WindowBackend::Wayland => placement::Backend::Wayland,
+            WindowBackend::X11 => placement::Backend::X11,
+            WindowBackend::Mac => placement::Backend::MacOs,
+        },
+    );
+    let mut attrs = attrs
+        .with_inner_size(WindowSize::Logical(placed.inner))
+        .with_maximized(placed.maximized);
+    if let Some(position) = placed.position {
+        attrs = attrs.with_position(position);
+    }
+    if placed.fullscreen {
+        let monitor = placed
+            .monitor
+            .and_then(|index| monitors.get(index).cloned());
+        attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor)));
+    }
+    // Maximized and fullscreen frames belong to the window manager.
+    let frame = placed
+        .position
+        .filter(|_| !placed.maximized && !placed.fullscreen)
+        .zip(placed.monitor.and_then(|index| available.get(index)))
+        .map(|(position, target)| placement::Frame {
+            position,
+            monitor: target.monitor.clone(),
+        });
+    (attrs, placed, frame)
+}
+
 fn window_state_path(paths: &yinz_runtime::RuntimePaths) -> std::path::PathBuf {
     paths.cache_dir().join("native-terminal-window.json")
 }
@@ -4746,6 +4776,10 @@ fn paints_for(config: &Config, options: &Options) -> Paints {
 #[cfg(test)]
 #[path = "unit/window_tests.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "unit/resume_desktop.rs"]
+mod resume_desktop;
 
 #[cfg(feature = "attachment-test-support")]
 #[path = "unit/live_window.rs"]

@@ -5,8 +5,11 @@
 //! monitor, or else the first one, keeping its offset from the old monitor's origin and
 //! staying wholly visible. The outer position is never set on Wayland, where clients
 //! cannot place themselves; there the monitor only selects fullscreen output.
+//!
+//! The record holds no frame size, so the plan fits the inner extent. Once the window
+//! exists, [`refit`] keeps its decorated frame inside the same monitor.
 use crate::resume::{Bounds, Monitor, WindowState};
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Backend {
@@ -134,6 +137,47 @@ pub(crate) fn plan(
         maximized: state.maximized,
         fullscreen: state.fullscreen,
     }
+}
+
+/// Where a planned window was placed, so its decorated frame can be fitted later.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Frame {
+    /// The outer position the window was given or last corrected to.
+    pub position: PhysicalPosition<i32>,
+    pub monitor: Monitor,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Refit {
+    pub position: PhysicalPosition<i32>,
+    /// A smaller inner size when the decorated frame is larger than the monitor.
+    pub inner: Option<PhysicalSize<u32>>,
+}
+
+/// Fit the decorated frame of a window at `frame.position` inside `frame.monitor`, given
+/// its actual inner and outer sizes. `None` when the frame already fits.
+pub(crate) fn refit(
+    frame: &Frame,
+    inner: PhysicalSize<u32>,
+    outer: PhysicalSize<u32>,
+) -> Option<Refit> {
+    let decoration = [
+        outer.width.saturating_sub(inner.width),
+        outer.height.saturating_sub(inner.height),
+    ];
+    let extent = [
+        inner.width.saturating_add(decoration[0]),
+        inner.height.saturating_add(decoration[1]),
+    ];
+    let (placed, fitted) = fit([frame.position.x, frame.position.y], extent, &frame.monitor);
+    let position = PhysicalPosition::new(placed[0], placed[1]);
+    let inner = (fitted != extent).then(|| {
+        PhysicalSize::new(
+            fitted[0].saturating_sub(decoration[0]).max(1),
+            fitted[1].saturating_sub(decoration[1]).max(1),
+        )
+    });
+    (position != frame.position || inner.is_some()).then_some(Refit { position, inner })
 }
 
 #[cfg(test)]

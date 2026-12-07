@@ -168,3 +168,74 @@ fn placement_without_monitors_leaves_the_window_manager_in_charge() {
     assert_eq!(placement.position, None);
     assert_eq!(placement.inner, LogicalSize::new(640.0, 480.0));
 }
+
+/// The decorated frame, not just the inner extent, lies inside `monitor`.
+fn frame_visible(position: PhysicalPosition<i32>, outer: [u32; 2], monitor: &Monitor) -> bool {
+    let [x, y] = monitor.origin.map(i64::from);
+    let [w, h] = monitor.size.map(i64::from);
+    i64::from(position.x) >= x
+        && i64::from(position.y) >= y
+        && i64::from(position.x) + i64::from(outer[0]) <= x + w
+        && i64::from(position.y) + i64::from(outer[1]) <= y + h
+}
+
+#[test]
+fn placement_refit_keeps_the_decorated_frame_inside_after_an_edge_clamp() {
+    let gone = monitor("HDMI-1", [1920, 0], [1920, 1080]);
+    let state = windowed(bounds([800, 600], Some([3500, 900]), Some(gone), 1.0));
+    let target = available(monitor("eDP-1", [0, 0], [1366, 768]), 1.0);
+    let placement = plan(&state, std::slice::from_ref(&target), None, Backend::X11);
+    // The plan clamps the inner extent to the bottom-right corner.
+    let position = placement.position.unwrap();
+    assert_eq!(position, PhysicalPosition::new(566, 168));
+    assert!(visible(&placement, &target));
+    // A 4px border and a 30px title bar push the frame past both far edges.
+    let inner = PhysicalSize::new(800, 600);
+    let outer = PhysicalSize::new(808, 634);
+    assert!(!frame_visible(position, [808, 634], &target.monitor));
+    let frame = Frame {
+        position,
+        monitor: target.monitor.clone(),
+    };
+    let refit = refit(&frame, inner, outer).unwrap();
+    assert_eq!(refit.position, PhysicalPosition::new(558, 134));
+    assert_eq!(refit.inner, None);
+    assert!(frame_visible(refit.position, [808, 634], &target.monitor));
+    // Corrected, the frame fits and nothing changes again.
+    let frame = Frame {
+        position: refit.position,
+        ..frame
+    };
+    assert_eq!(super::refit(&frame, inner, outer), None);
+}
+
+#[test]
+fn placement_refit_shrinks_a_monitor_sized_window_by_its_decorations() {
+    let gone = monitor("DP-9", [0, 0], [5120, 2880]);
+    let state = windowed(bounds([5000, 2800], Some([40, 40]), Some(gone), 2.0));
+    let small = available(monitor("eDP-1", [100, 50], [1920, 1200]), 1.5);
+    let placement = plan(&state, std::slice::from_ref(&small), None, Backend::MacOs);
+    let position = placement.position.unwrap();
+    // The inner extent fills the monitor, so the title bar would hang below it.
+    let inner = PhysicalSize::new(1920, 1200);
+    let frame = Frame {
+        position,
+        monitor: small.monitor.clone(),
+    };
+    let refit = refit(&frame, inner, PhysicalSize::new(1920, 1256)).unwrap();
+    assert_eq!(refit.position, PhysicalPosition::new(100, 50));
+    assert_eq!(refit.inner, Some(PhysicalSize::new(1920, 1144)));
+    assert!(frame_visible(refit.position, [1920, 1200], &small.monitor));
+}
+
+#[test]
+fn placement_refit_leaves_an_undecorated_or_fitting_frame_alone() {
+    let output = monitor("DP-1", [0, 0], [1920, 1080]);
+    let frame = Frame {
+        position: PhysicalPosition::new(100, 100),
+        monitor: output,
+    };
+    let inner = PhysicalSize::new(800, 600);
+    assert_eq!(refit(&frame, inner, inner), None);
+    assert_eq!(refit(&frame, inner, PhysicalSize::new(808, 634)), None);
+}

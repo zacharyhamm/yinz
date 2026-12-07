@@ -1851,7 +1851,11 @@ are prepared for the restored zoom at the window's actual scale. When the record
 monitor is still present (matched by name, origin and size, then a unique name, then
 origin and size), the window returns to its recorded position. Otherwise it moves to
 the primary monitor, or the first one, keeping its offset from the old monitor and
-staying wholly visible, shrinking if it must. Maximized and fullscreen windows are
+staying wholly visible, shrinking if it must. The record holds no frame size, so
+this fits the window's content. Once the window manager has decorated a positioned
+window, a frame that crosses the monitor's right or bottom edge moves back inside,
+and shrinks when it is larger than the monitor. A window the window manager placed
+elsewhere is left there. Maximized and fullscreen windows are
 created at their normal bounds, then change state. Fullscreen uses the matched
 monitor. Wayland never receives a global position.
 An in-memory clipboard is seeded from the record. A system clipboard is never written.
@@ -1873,5 +1877,17 @@ removes the record. The window then reports the failure with
 names a granted original client, a replayed or forged ticket, and a ticket on a
 provisional or new-session opening.
 
-Window placement and focus have run only on Linux. macOS placement, focus and
-monitor hot-unplug during a reopen are unverified.
+The isolated placement tests open reopened windows through the same window
+attributes as the terminal, on a private headless sway with two outputs and on a
+rootful Xwayland screen. They need sway, swaymsg and Xwayland on `PATH` and are
+ignored by default. Run them with
+`cargo x test -p yinz-native-terminal --run-ignored only -E 'test(/native_resume_desktop_/)'`.
+On Wayland, a window saved on a missing monitor maps wholly inside an available output
+at its saved logical size, and fullscreen restores on the saved output when sway
+focuses another. On X11, with no window manager, a saved position is honored, a
+missing monitor's offset is clamped onto the available screen, and maximized and
+fullscreen windows open at their normal bounds, then request their state, fullscreen
+on the chosen output. Sway has no maximized state, so maximizing on Wayland is
+unverified, as is the decoration correction under a real window manager, which only
+unit tests cover. Window placement and focus have run only on Linux. macOS placement,
+focus and monitor hot-unplug during a reopen are unverified.

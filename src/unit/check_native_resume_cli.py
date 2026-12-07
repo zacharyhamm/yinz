@@ -2,9 +2,10 @@
 
 Usage: check_native_resume_cli.py BINARY RECORD CONTRACT_DIR MODE
 
-MODE is `missing` (no session socket), `dead` (a socket file nothing listens on) or
-`historical` (a v1 or v2 record). In every case the entry must refuse without creating,
-restoring or resurrecting a session, and must leave the private record unchanged.
+MODE is `missing` (no session socket), `dead` (a socket file nothing listens on, with
+the exited server's resurrection checkpoint left in place) or `historical` (a v1 or v2
+record). In every case the entry must refuse without creating, restoring or resurrecting
+a session, and must leave the private record and any checkpoint unchanged.
 """
 import json
 import os
@@ -53,6 +54,11 @@ def main():
             dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             dead.bind(str(sockets / "active"))
             dead.close()
+            # Its checkpoint stays behind, which the ordinary named attach would resurrect.
+            checkpoint = root / "cache" / "yinz" / contract / "session_info" / "active"
+            checkpoint.mkdir(mode=0o700, parents=True)
+            (checkpoint / "session-layout.kdl").write_text("layout {\n    pane\n}\n")
+            (checkpoint / "session-metadata.kdl").write_text("")
         private = root / "resume"
         private.mkdir(mode=0o700)
         resume = private / ".yinz-client-resume-native"
@@ -70,6 +76,15 @@ def main():
         assert capabilities.returncode == 0, capabilities.stderr.decode()
         reported = json.loads(capabilities.stdout)
         assert "native_resume_record" not in reported and "native_clipboard_owner" not in reported
+        if mode == "dead":
+            # The fixture is resurrectable: the shipped listing offers to resurrect it.
+            listing = run("list-sessions", "--no-formatting", "--exited")
+            assert listing.returncode == 0, listing.stderr.decode()
+            listed = listing.stdout.decode(errors="replace")
+            assert any(
+                line.startswith("active ") and "EXITED - attach to resurrect" in line
+                for line in listed.splitlines()
+            ), listed
         before = (tree(root / "sockets"), tree(root / "cache"), tree(private))
         failure = run("--resume-client", resume)
         stderr = failure.stderr.decode(errors="replace")
@@ -85,6 +100,9 @@ def main():
         assert stat.S_IMODE(resume.stat().st_mode) == 0o600
         after = (tree(root / "sockets"), tree(root / "cache"), tree(private))
         assert after == before, f"the refused reopen created state: {before} -> {after}"
+        if mode == "dead":
+            layout = (checkpoint / "session-layout.kdl").read_text()
+            assert layout == "layout {\n    pane\n}\n", f"the checkpoint changed: {layout!r}"
 
 
 if __name__ == "__main__":
