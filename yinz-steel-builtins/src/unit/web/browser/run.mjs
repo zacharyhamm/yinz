@@ -5342,6 +5342,9 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
   const geometry = await page.evaluate(() => {
     const bar = document.getElementById('workbench-bar');
     const box = bar.getBoundingClientRect();
+    const insideRow = (rect) => rect.left >= box.left && rect.right <= box.right &&
+      rect.top >= box.top && rect.bottom <= box.bottom;
+    const prompt = bar.querySelector('.workbench-confirm > span');
     const pane = (selector) => {
       const rect = document.querySelector(selector).getBoundingClientRect();
       return { top: rect.top, right: rect.right, bottom: rect.bottom };
@@ -5349,14 +5352,17 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
     return {
       y: box.y, width: box.width, height: box.height,
       documentWidth: document.documentElement.scrollWidth,
+      prompt: prompt && { text: prompt.textContent, fits: insideRow(prompt.getBoundingClientRect()) },
       cancelWidth: bar.querySelector('.workbench-confirm button:last-child')?.getBoundingClientRect().width,
       list: pane('.list-page'), detail: pane('.detail-page'), heightOfWindow: innerHeight,
       fine: matchMedia('(pointer: fine)').matches, coarse: matchMedia('(pointer: coarse)').matches,
       buttons: [...bar.querySelectorAll('button')].map((button) => {
         const r = button.getBoundingClientRect();
+        const icon = button.querySelector('svg')?.getBoundingClientRect();
+        const label = button.innerText.trim() || (icon?.width ? button.ariaLabel ?? '' : '');
         return {
-          id: button.id, label: button.innerText.trim(), width: r.width, height: r.height,
-          fits: r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom &&
+          id: button.id, label, width: r.width, height: r.height,
+          fits: insideRow(r) &&
             Math.abs((r.top + r.bottom) / 2 - (box.top + box.bottom) / 2) < 1 && button.scrollWidth <= button.clientWidth,
         };
       }),
@@ -5368,8 +5374,9 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
     geometry.list.bottom === geometry.heightOfWindow && geometry.detail.bottom === geometry.heightOfWindow &&
     Math.abs(geometry.detail.right - width) < 0.1, `workbench row and body geometry at ${width}px: ${JSON.stringify(geometry)}`);
   check(geometry.fine !== coarse && geometry.coarse === coarse, 'Firefox did not emulate the requested pointer type');
+  const startIcon = geometry.buttons.some(({ id, label }) => id === 'start-agent' && label === '+');
   const expected = enlarged >= 26
-    ? ['↻', `${waiting} →`, 'Start', 'Groups', 'Siri', 'Log out']
+    ? ['↻', `${waiting} →`, startIcon ? '+' : 'Start', 'Groups', 'Siri', 'Log out']
     : [enlarged ? '↻' : 'Refresh', `${waiting} need you · Next`, '+ Start agent', 'Switch group', enlarged ? 'Siri' : 'Siri ▾', 'Log out'];
   expected.push(...(confirm ? ['Yes', 'Cancel'] : ['Log out all']));
   if (pushError) expected.push('!');
@@ -5378,10 +5385,17 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
     geometry.buttons.length === expected.length + 2 && labels.some((label) => label.includes('Push')) &&
     geometry.buttons.some((button) => button.id === 'workbench-connection'),
   `workbench buttons differ from expected: ${labels.join(', ')}`);
+  if (enlarged) check(await page.getByRole('button', { name: 'Start agent', exact: true }).isVisible() &&
+    await page.getByRole('button', { name: 'Log out', exact: true }).isVisible(),
+  'the Start or Log out command lost its accessible name');
   check(geometry.buttons.every((button) => button.fits && button.width >= target && button.height === target),
     `a command clipped, wrapped or missed its target size: ${JSON.stringify(geometry.buttons)}`);
-  if (enlarged && confirm) check(geometry.cancelWidth >= enlarged * 3,
-    `Firefox did not render the enlarged command text (Cancel: ${geometry.cancelWidth}px)`);
+  if (confirm) {
+    check(geometry.prompt?.text === 'Revoke all?' && geometry.prompt.fits,
+      `the revocation prompt is missing or clipped: ${JSON.stringify(geometry.prompt)}`);
+    if (enlarged) check(geometry.cancelWidth >= enlarged * 3,
+      `Firefox did not render the enlarged command text (Cancel: ${geometry.cancelWidth}px)`);
+  }
 }
 
 async function workbenchCommands(open, coarse) {
@@ -6348,7 +6362,7 @@ async function main() {
   await scenario('workbench launch after destination group closes', (open) => manageClosedLaunchGroup(open, false, 1100));
   await scenario('workbench Push shares state and recovers from errors', workbenchPush);
   await scenario('workbench Push resume preserves endpoint ownership across sign-ins', workbenchPushOwnership);
-  for (const minimum of [20, 26, 27, 28, 30]) {
+  for (const minimum of [20, 26, 27, 28, 30, 32, 33, 35]) {
     await scenario(`workbench command row and Push with enlarged text (${minimum}px)`, (open) => workbenchPush(open, minimum), {
       firefoxUserPrefs: { 'font.minimum-size.x-western': minimum },
     });

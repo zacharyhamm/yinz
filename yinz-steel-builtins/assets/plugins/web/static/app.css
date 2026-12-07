@@ -640,7 +640,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 .workbench-bar .need-count { color: var(--waiting); font-size: inherit; }
 .workbench-short-label { display: none; }
-.workbench-compact-label { display: none; }
+.workbench-compact-label, .workbench-icon-label { display: none; }
 /* Use shorter labels when the available width is small relative to rendered text. */
 @container (inline-size < 92ch) {
   .workbench-full-label { display: none; }
@@ -656,6 +656,11 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   .button:has(> .workbench-compact-label) > .workbench-short-label { display: none; }
   .workbench-compact-label { display: inline; }
   .workbench-bar > .button, .workbench-disclosure > .button, .workbench-confirm > .button { padding-inline: 1px; }
+}
+/* Keep status, group and confirmation text readable when the compact row runs out of room. */
+@container (inline-size < 63ch) {
+  #start-agent > .workbench-compact-label, #logout > .workbench-logout-label { display: none; }
+  .workbench-icon-label { display: block; }
 }
 .workbench-push-error { color: var(--danger); border-color: var(--danger); font-weight: 700; }
 .workbench-confirm { display: flex; align-items: center; gap: inherit; }

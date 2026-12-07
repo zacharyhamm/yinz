@@ -157,9 +157,9 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
       <span class="workbench-full-label">${waiting} need you · Next</span><span class="workbench-short-label">${waiting} · Next</span>
       <span class="workbench-compact-label">${waiting} →</span></button>`
       : waiting > 0 ? html`<span class="need-count">${waiting} need you</span>` : null}
-    <button type="button" class="button button-primary" id="start-agent" disabled=${!start} aria-label="Start agent"
+    <button type="button" class="button button-primary" id="start-agent" disabled=${!start} aria-label="Start agent" title="Start agent"
       aria-haspopup="dialog" onClick=${start}><span class="workbench-full-label">+ Start agent</span><span class="workbench-short-label">+ Start</span>
-      <span class="workbench-compact-label">Start</span></button>
+      <span class="workbench-compact-label">Start</span><span class="workbench-icon-label" aria-hidden="true">+</span></button>
     ${switchGroup ? html`<button type="button" class="button" id="switch-group"
       aria-haspopup="dialog" onClick=${switchGroup}><span class="workbench-full-label">Switch group</span><span class="workbench-short-label">Groups</span></button>` : null}
     <div class="workbench-disclosure">
@@ -188,7 +188,14 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
     </div>
     ${logoutProgress
       ? html`<span id="workbench-logout-progress" ref=${progress} tabindex="-1">${logoutProgress}</span>`
-      : html`<button type="button" class="button" id="logout" ref=${logoutButton} onClick=${() => env.logout(false)}>Log out</button>
+      : html`<button type="button" class="button" id="logout" ref=${logoutButton} aria-label="Log out" title="Log out"
+          onClick=${() => env.logout(false)}>
+          <span class="workbench-logout-label">Log out</span>
+          <svg class="workbench-icon-label" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 4H4v16h6 M9 12h11 m-4-4 4 4-4 4" />
+          </svg>
+        </button>
         ${confirm ? html`<div class="workbench-confirm" role="group" aria-label="Revoke all?" ref=${confirmBox}>
           <span>Revoke all?</span>
           <button type="button" class="button button-danger" id="logout-all-confirm" onClick=${() => env.logout(true)}>Yes</button>
