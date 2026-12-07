@@ -20,8 +20,9 @@ use yinz_client::update::native_attach::{Failure, Progress, ProvisionalAttachmen
 use yinz_client::update::resume::NativeClaim;
 use yinz_types::update_client::NativeGrant;
 
-/// The reader wake of the provisional socket; connection ids never reach it.
-pub(super) const REOPEN_WAKE: u64 = u64::MAX - 2;
+/// The reader wake of the provisional socket; connection ids never reach it, and it
+/// differs from every other reserved wake (see `RESERVED_WAKES` in the window module).
+pub(super) const REOPEN_WAKE: u64 = u64::MAX - 3;
 /// The destination's attempt lifetime counts from issuance, so waiting longer than it
 /// can only end in a refusal.
 const REOPEN_LIMIT: Duration = Duration::from_secs(30);

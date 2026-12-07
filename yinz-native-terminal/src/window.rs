@@ -258,6 +258,25 @@ struct App {
 /// The wake a remote run's worker and signal handler post; connection ids never reach it.
 const REMOTE_WAKE: u64 = u64::MAX;
 
+/// Wakes reserved above every connection id. `dispatch_user_event` routes each to its own
+/// handler before treating an id as a connection, so two equal entries would leave one
+/// handler unreachable.
+const RESERVED_WAKES: [u64; 4] = [REMOTE_WAKE, INVENTORY_WAKE, PASTE_WAKE, reopen::REOPEN_WAKE];
+const _: () = {
+    let mut i = 0;
+    while i < RESERVED_WAKES.len() {
+        let mut j = i + 1;
+        while j < RESERVED_WAKES.len() {
+            assert!(
+                RESERVED_WAKES[i] != RESERVED_WAKES[j],
+                "reserved reader wakes collide"
+            );
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
 type Prepared = Result<(
     yinz_client::remote_sessions::PreparedRemote,
     Result<session::Connection>,

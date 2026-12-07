@@ -110,7 +110,13 @@ fn row_text(app: &App, cols: usize) -> String {
 }
 
 /// Run `exercise` with a reopened App holding a claim on a real private record.
-fn with_reopened(exercise: impl FnOnce(&mut App, Server, UnixListener, PathBuf, NativeGrant)) {
+/// The wakes the app's reader threads post, in order, for the test to deliver through
+/// `dispatch_user_event` exactly as the event loop's `user_event` does.
+type Wakes = mpsc::Receiver<u64>;
+
+fn with_reopened(
+    exercise: impl FnOnce(&mut App, Server, UnixListener, PathBuf, NativeGrant, &Wakes),
+) {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let paths = Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
@@ -127,6 +133,7 @@ fn with_reopened(exercise: impl FnOnce(&mut App, Server, UnixListener, PathBuf, 
     std::mem::forget(record);
     let socket = root.path().join("session");
     let listener = UnixListener::bind(&socket).unwrap();
+    let (wake, wakes) = mpsc::channel();
     dispatch_resume(paths.clone(), &path, |paths, claim| {
         let state = NativeResume::decode(&claim)?;
         let grant = state.grant.clone();
@@ -139,7 +146,7 @@ fn with_reopened(exercise: impl FnOnce(&mut App, Server, UnixListener, PathBuf, 
             TerminalArgs::default(),
             CliArgs::default(),
             (config, Options::default()),
-            Arc::new(|_| true),
+            Arc::new(move |id| wake.send(id).is_ok()),
             Clipboard::in_memory,
         )?;
         let (local, remote) = UnixStream::pair().unwrap();
@@ -151,27 +158,44 @@ fn with_reopened(exercise: impl FnOnce(&mut App, Server, UnixListener, PathBuf, 
             },
             grid: Size { cols: 30, rows: 10 },
         });
-        exercise(&mut app, Server::new(remote), listener, path.clone(), grant);
+        exercise(
+            &mut app,
+            Server::new(remote),
+            listener,
+            path.clone(),
+            grant,
+            &wakes,
+        );
         Ok(0)
     })
     .unwrap();
 }
 
-fn wake_until<T>(app: &mut App, what: &str, mut ready: impl FnMut(&mut App) -> Option<T>) -> T {
+/// Deliver the reader threads' wakes through `dispatch_user_event` until `ready` holds, so
+/// the provisional reader's wake id must reach `reopen_wake` the way the event loop routes it.
+fn wake_until<T>(
+    app: &mut App,
+    wakes: &Wakes,
+    what: &str,
+    mut ready: impl FnMut(&mut App) -> Option<T>,
+) -> T {
     let end = Instant::now() + Duration::from_secs(30);
     loop {
-        app.reopen_wake(|| {});
         if let Some(value) = ready(app) {
             return value;
         }
-        assert!(Instant::now() < end, "timed out waiting for {what}");
-        std::thread::park_timeout(Duration::from_millis(2));
+        let id = wakes
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        let mut exited = false;
+        app.dispatch_user_event(id, || exited = true);
+        app.exit_requested |= exited;
     }
 }
 
 #[test]
 fn native_resume_window_applies_the_baseline_then_promotes_and_consumes() {
-    with_reopened(|app, mut provisional, listener, record, grant| {
+    with_reopened(|app, mut provisional, listener, record, grant, wakes| {
         let mut clipboard = app.clipboard.lock().unwrap();
         assert_eq!(clipboard.get().as_deref(), Some("regular 🦀\nclipboard"));
         assert_eq!(clipboard.get_primary().as_deref(), Some("primary"));
@@ -185,7 +209,7 @@ fn native_resume_window_applies_the_baseline_then_promotes_and_consumes() {
         assert_eq!(cli_assets.native_resume, Some(grant.claim.clone()));
         assert_eq!(cli_assets.terminal_window_size, Size { cols: 30, rows: 10 });
         provisional.send(ServerToClientMsg::NativeUpdateGrant(grant.clone()));
-        let measurement = wake_until(app, "measurement", |app| {
+        let measurement = wake_until(app, wakes, "measurement", |app| {
             app.reopen
                 .as_ref()
                 .and_then(|reopen| reopen.driver.as_ref())
@@ -218,7 +242,7 @@ fn native_resume_window_applies_the_baseline_then_promotes_and_consumes() {
             header: header.clone(),
             frame: frame(30, 10, "BASELINE"),
         });
-        wake_until(app, "promotion", |app| {
+        wake_until(app, wakes, "promotion", |app| {
             app.reopen
                 .as_ref()
                 .is_some_and(|reopen| reopen.promoted)
@@ -284,7 +308,7 @@ fn native_resume_window_applies_the_baseline_then_promotes_and_consumes() {
 
 #[test]
 fn native_resume_window_refusal_after_presenting_consumes_the_spent_record() {
-    with_reopened(|app, mut provisional, _listener, record, _grant| {
+    with_reopened(|app, mut provisional, _listener, record, _grant, wakes| {
         app.start_reopen().unwrap();
         provisional.receive();
         provisional.send(ServerToClientMsg::Exit {
@@ -292,7 +316,9 @@ fn native_resume_window_refusal_after_presenting_consumes_the_spent_record() {
                 "native resume has no authorized destination attachment".into(),
             ),
         });
-        wake_until(app, "refusal", |app| app.reopen.is_none().then_some(()));
+        wake_until(app, wakes, "refusal", |app| {
+            app.reopen.is_none().then_some(())
+        });
         let error = format!("{:#}", app.error.as_ref().unwrap());
         assert!(
             error.contains("Reattach with `yinz terminal -- active`"),
@@ -308,7 +334,7 @@ fn native_resume_window_refusal_after_presenting_consumes_the_spent_record() {
 
 #[test]
 fn native_resume_window_closed_before_presenting_keeps_the_record() {
-    with_reopened(|app, _provisional, _listener, record, _grant| {
+    with_reopened(|app, _provisional, _listener, record, _grant, _wakes| {
         assert!(app.cancel_reopen());
         assert_eq!(app.cancelled, Some(yinz_client::INTERRUPTED_EXIT_STATUS));
         assert!(record.exists(), "an unpresented claim stays available");
@@ -317,11 +343,11 @@ fn native_resume_window_closed_before_presenting_keeps_the_record() {
 
 #[test]
 fn native_resume_window_closed_after_presenting_cancels_and_consumes() {
-    with_reopened(|app, mut provisional, _listener, record, grant| {
+    with_reopened(|app, mut provisional, _listener, record, grant, wakes| {
         app.start_reopen().unwrap();
         provisional.receive();
         provisional.send(ServerToClientMsg::NativeUpdateGrant(grant));
-        wake_until(app, "grant", |app| {
+        wake_until(app, wakes, "grant", |app| {
             app.reopen
                 .as_ref()
                 .and_then(|reopen| reopen.driver.as_ref())
