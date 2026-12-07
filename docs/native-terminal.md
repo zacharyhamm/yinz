@@ -1712,13 +1712,18 @@ process group and reaps it within 250 ms. A capture that finds earlier readers s
 running past their deadlines starts its own reader, up to two at once.
 
 Each reply must echo its request's version, nonce, selection, desktop and, on macOS,
-the reader image. A stale, mismatched, failed, late, older or newer reply leaves only
-that selection with an unavailable status. So does an oversized selection: the record
-cannot hold an oversized marker. When the record would exceed 4 MiB, the capture
-drops the visual selection first. It then drops the primary text if the regular text
-fits without it. Otherwise it drops the regular text and keeps the primary text if
-that fits. The shipped `--native-clipboard-reader <mode>` entry keeps its bare reply
-for older parents.
+the reader image. A stale, mismatched, failed, late, older or newer reply to a
+selection read leaves only that selection with an unavailable status. So does an
+oversized selection: the record cannot hold an oversized marker. Two Linux cases
+leave both selections unavailable. On Wayland the seat probe gates both reads. If its
+reply has any of those faults, or the probe finds no single seat, capture reads
+neither selection. Capture also starts no reader when it cannot identify one desktop:
+both `DISPLAY` and `WAYLAND_DISPLAY` are set, as on typical Xwayland desktops,
+`WAYLAND_SOCKET` is set, or neither names a usable display. When the record would
+exceed 4 MiB, the capture drops the visual selection first. It then drops the primary
+text if the regular text fits without it. Otherwise it drops the regular text and
+keeps the primary text if that fits. The shipped `--native-clipboard-reader <mode>`
+entry keeps its bare reply for older parents.
 
 On macOS only the regular pasteboard is supported. AppKit can materialize a
 provider's object in the disposable reader before its UTF-8 copy is bounded. macOS
