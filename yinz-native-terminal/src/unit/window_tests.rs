@@ -11745,3 +11745,103 @@ fn native_resurrection_staged_switch_prepares_its_own_held_checkpoint() {
         assert_eq!(app.args.session_name.as_ref(), Some(launch));
     }
 }
+
+/// A paste read off the window thread keeps its place among the user's input: keys, typed
+/// text and a further paste gesture that follow it wait and are sent after it, in order.
+#[cfg(target_os = "linux")]
+mod deferred_paste {
+    use super::*;
+
+    fn deferred_app() -> (
+        App,
+        yinz_ipc::ipc::IpcReceiverWithContext<ClientToServerMsg>,
+        mpsc::Receiver<u64>,
+    ) {
+        let mut app = switch_app(CliArgs::default());
+        let (sender, peer) = switch_peer();
+        app.sender = Some(sender);
+        let (wake, wakes) = mpsc::channel();
+        let wake = Mutex::new(wake);
+        app.wake_reader = Arc::new(move |id| wake.lock().is_ok_and(|wake| wake.send(id).is_ok()));
+        (app, peer, wakes)
+    }
+
+    /// A read that returns `text` once `release` fires.
+    fn gated(text: Option<&str>) -> (PasteJob, mpsc::Sender<()>) {
+        let (release, gate) = mpsc::channel::<()>();
+        let text = text.map(str::to_owned);
+        let read: PasteJob = Box::new(move || {
+            let _ = gate.recv();
+            text
+        });
+        (read, release)
+    }
+
+    fn resolve(app: &mut App, release: mpsc::Sender<()>, wakes: &mpsc::Receiver<u64>) {
+        release.send(()).unwrap();
+        assert_eq!(
+            wakes.recv_timeout(yinz_test_support::default_timeout()),
+            Ok(PASTE_WAKE)
+        );
+        app.finish_paste().unwrap();
+    }
+
+    #[test]
+    fn input_after_a_deferred_paste_is_sent_after_it() {
+        let (mut app, mut peer, wakes) = deferred_app();
+        app.set_clipboard("second".into());
+        let (read, release) = gated(Some("pasted"));
+        app.start_paste(read);
+        app.type_text("after".into()).unwrap();
+        let enter = keyboard::Press::new(Key::Named(NamedKey::Enter), ModifiersState::empty());
+        app.key_pressed(&enter, false).unwrap();
+        app.paste_from(ClipboardTarget::Regular).unwrap();
+        app.type_text("last".into()).unwrap();
+        assert!(app.paste_worker.pending());
+        resolve(&mut app, release, &wakes);
+        assert!(!app.paste_worker.pending());
+        assert!(
+            matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Paste(s), _)) if s == "pasted")
+        );
+        assert!(
+            matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Text(s), _)) if s == "after")
+        );
+        assert!(matches!(
+            peer.recv_client_msg().msg(),
+            Some((ClientToServerMsg::Key { .. }, _))
+        ));
+        assert!(
+            matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Paste(s), _)) if s == "second")
+        );
+        assert!(
+            matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Text(s), _)) if s == "last")
+        );
+        // Nothing is held once the paste resolved.
+        app.type_text("live".into()).unwrap();
+        assert!(
+            matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Text(s), _)) if s == "live")
+        );
+    }
+
+    #[test]
+    fn held_input_follows_an_empty_paste_and_drops_with_its_connection() {
+        let (mut app, mut peer, wakes) = deferred_app();
+        let (read, release) = gated(None);
+        app.start_paste(read);
+        app.type_text("kept".into()).unwrap();
+        resolve(&mut app, release, &wakes);
+        assert!(
+            matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Text(s), _)) if s == "kept")
+        );
+
+        let (read, release) = gated(Some("stale"));
+        app.start_paste(read);
+        app.type_text("old".into()).unwrap();
+        app.connection_id += 1;
+        app.type_text("new".into()).unwrap();
+        resolve(&mut app, release, &wakes);
+        assert!(
+            matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Text(s), _)) if s == "new")
+        );
+    }
+}

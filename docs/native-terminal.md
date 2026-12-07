@@ -1064,7 +1064,11 @@ serving every paste request:
 - A paste client that stops reading cannot block other programs' pastes or the
   window. The publisher serves each transfer with its own deadline.
 - Pastes from the window are read off the window thread, so a slow selection
-  owner does not freeze the window.
+  owner does not freeze the window. Keys, typed text and further paste gestures
+  that follow a pending paste wait behind it and are sent after it, in order,
+  so a paste followed by Enter submits the pasted line. Mouse reports are not
+  held. Nothing in the window marks a pending paste, and a paste that yields no
+  text releases the held input with a log warning only.
 - Copies are served only on the display and seat the window itself uses. The
   default path follows `WAYLAND_DISPLAY` rather than the window, silently
   falls back to X11 when the compositor lacks data-control, and writes to every
@@ -1113,7 +1117,11 @@ each for at most 5 seconds. Once another program owns every selection the
 publisher held, it reports idle and the window shuts it down; the next copy
 starts a new one. A paste from the window first waits up to 2 seconds for the
 window's own earlier copies to reach the publisher, then reads the desktop
-selection.
+selection for up to 3 seconds, so input typed after it can wait up to about 5
+seconds. Pastes are limited to 4 MiB as well: in publisher mode, a paste of
+larger text copied by another program pastes nothing and logs `the clipboard
+text exceeds the paste limit` in the debug log above. With `clipboard_publisher
+false`, pastes have no such limit.
 
 ## Structured rendering protocol
 

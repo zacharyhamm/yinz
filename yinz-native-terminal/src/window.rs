@@ -4195,7 +4195,7 @@ impl App {
         if let Some(message) = keyboard::key_message(press) {
             self.selection.clear();
             self.pacer.schedule();
-            self.send(message)?;
+            self.send_input(message)?;
         }
         Ok(())
     }
@@ -4203,7 +4203,7 @@ impl App {
         if let Some(message) = keyboard::typed_text_message(text) {
             self.selection.clear();
             self.pacer.schedule();
-            self.send(message)?;
+            self.send_input(message)?;
         }
         Ok(())
     }
@@ -4242,7 +4242,7 @@ impl App {
                 keyboard::Resolution::Key => {
                     if let Some(message) = keyboard::key_message(press) {
                         self.selection.clear();
-                        self.send(message)?;
+                        self.send_input(message)?;
                     }
                 },
                 keyboard::Resolution::Type(text) => self.type_text(text)?,
@@ -4250,7 +4250,7 @@ impl App {
                     self.type_text(text)?;
                     if let Some(message) = keyboard::key_message(press) {
                         self.selection.clear();
-                        self.send(message)?;
+                        self.send_input(message)?;
                     }
                 },
                 keyboard::Resolution::Nothing => {},
@@ -4273,6 +4273,11 @@ impl App {
         if !self.connection_geometry.received_frame || self.recovery_blocks_input() {
             return Ok(());
         }
+        if self.paste_worker.pending() {
+            self.paste_worker
+                .hold(self.connection_id, paste::Held::Paste(target));
+            return Ok(());
+        }
         let read = match self.clipboard.lock() {
             Ok(mut clipboard) => clipboard.paste(target),
             Err(_) => return Ok(()),
@@ -4282,8 +4287,7 @@ impl App {
             crate::input::clipboard::PasteRead::Now(None) => Ok(()),
             #[cfg(target_os = "linux")]
             crate::input::clipboard::PasteRead::Later(read) => {
-                self.paste_worker
-                    .start(self.connection_id, read, &self.wake_reader);
+                self.start_paste(read);
                 Ok(())
             },
         }
@@ -4292,21 +4296,6 @@ impl App {
         self.selection.clear();
         self.pacer.schedule();
         self.send(ClientToServerMsg::Paste(chars))
-    }
-    /// A paste read off the window thread: only the attachment that asked receives it, and
-    /// only while input is accepted.
-    fn finish_paste(&mut self) -> Result<()> {
-        let Some((connection, chars)) = self.paste_worker.take() else {
-            return Ok(());
-        };
-        if connection == self.connection_id
-            && self.connection_geometry.received_frame
-            && !self.recovery_blocks_input()
-            && self.sender.is_some()
-        {
-            self.send_paste(chars)?;
-        }
-        Ok(())
     }
     #[cfg(any(test, feature = "attachment-test-support"))]
     fn get_clipboard(&self) -> Option<String> {
