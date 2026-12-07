@@ -80,7 +80,16 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
     returnFocus.current = null;
   }, [open, confirm]);
   useLayoutEffect(() => {
-    if (open === 'siri') siri.current.querySelector('a').focus({ preventScroll: true });
+    if (open !== 'siri') return;
+    const panel = siri.current;
+    const install = panel.querySelector('a');
+    const link = install.getBoundingClientRect();
+    // Reveal the link inside the disclosure while leaving the workbench panes alone.
+    const top = panel.getBoundingClientRect().top + panel.clientTop;
+    const bottom = top + panel.clientHeight;
+    const focusMargin = 4;
+    panel.scrollTop += Math.max(0, Math.min(link.top - top - focusMargin, link.bottom - bottom + focusMargin));
+    install.focus({ preventScroll: true });
   }, [open]);
   useLayoutEffect(() => {
     if (confirm) cancel.current.focus({ preventScroll: true });
@@ -141,24 +150,27 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
       <span class="workbench-full-label">Refresh</span><span class="workbench-short-label" aria-hidden="true">↻</span>
     </button>
     ${nextWaiting ? html`<button type="button" class="button need-count" id="list-next-waiting"
-      aria-label=${`${waiting} need you. Next waiting agent`} onClick=${() => {
+      aria-label=${`${waiting} need you. Next waiting agent`} title="Next waiting agent" onClick=${() => {
         if (open === 'metadata') dismiss(false);
         nextWaiting();
       }}>
-      <span class="workbench-full-label">${waiting} need you · Next</span><span class="workbench-short-label">${waiting} · Next</span></button>`
+      <span class="workbench-full-label">${waiting} need you · Next</span><span class="workbench-short-label">${waiting} · Next</span>
+      <span class="workbench-compact-label">${waiting} →</span></button>`
       : waiting > 0 ? html`<span class="need-count">${waiting} need you</span>` : null}
     <button type="button" class="button button-primary" id="start-agent" disabled=${!start} aria-label="Start agent"
-      aria-haspopup="dialog" onClick=${start}><span class="workbench-full-label">+ Start agent</span><span class="workbench-short-label">+ Start</span></button>
+      aria-haspopup="dialog" onClick=${start}><span class="workbench-full-label">+ Start agent</span><span class="workbench-short-label">+ Start</span>
+      <span class="workbench-compact-label">Start</span></button>
     ${switchGroup ? html`<button type="button" class="button" id="switch-group"
       aria-haspopup="dialog" onClick=${switchGroup}><span class="workbench-full-label">Switch group</span><span class="workbench-short-label">Groups</span></button>` : null}
     <div class="workbench-disclosure">
       <button type="button" class="button" id="workbench-push" ref=${pushButton} aria-disabled=${busy ? 'true' : undefined}
-        aria-label=${busy ? 'Checking Push…' : undefined} aria-expanded=${support ? String(open === 'push') : undefined}
+        aria-label=${busy ? 'Checking Push…' : !support && needsCheck ? pushLabel : undefined} aria-expanded=${support ? String(open === 'push') : undefined}
         aria-controls=${support && open === 'push' ? 'workbench-push-details' : undefined}
         aria-describedby="workbench-push-status" title=${pushFeedback}
         onClick=${support ? () => toggle('push') : togglePush}>${support
           ? html`<span class="workbench-full-label">${pushLabel}</span><span class="workbench-short-label">Push help</span>`
-          : pushLabel}</button>
+          : needsCheck && !busy ? html`<span class="workbench-full-label">${pushLabel}</span><span class="workbench-short-label">${pushLabel}</span>
+            <span class="workbench-compact-label">Push ↻</span>` : pushLabel}</button>
       ${message ? html`<button type="button" class="button workbench-push-error" ref=${pushErrorButton}
         aria-label="Push error details" aria-expanded=${String(open === 'push')} aria-controls="workbench-push-details"
         title="Push error details" onClick=${() => toggle('push')}>!</button>` : null}

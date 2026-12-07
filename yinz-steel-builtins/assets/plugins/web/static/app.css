@@ -624,6 +624,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   min-width: var(--ctrl);
   min-height: var(--ctrl);
   padding: 0 2px;
+  line-height: 1.2;
 }
 .workbench-title, .workbench-session {
   min-width: 0;
@@ -639,6 +640,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 .workbench-bar .need-count { color: var(--waiting); font-size: inherit; }
 .workbench-short-label { display: none; }
+.workbench-compact-label { display: none; }
 /* Use shorter labels when the available width is small relative to rendered text. */
 @container (inline-size < 92ch) {
   .workbench-full-label { display: none; }
@@ -648,6 +650,12 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 @container (inline-size < 110ch) {
   :is(.workbench-status, .workbench-refresh, #workbench-siri) > .workbench-full-label { display: none; }
   :is(.workbench-status, .workbench-refresh, #workbench-siri) > .workbench-short-label { display: inline; }
+}
+/* Leave room for both retry states and the full sign-out confirmation. */
+@container (inline-size < 68ch) {
+  .button:has(> .workbench-compact-label) > .workbench-short-label { display: none; }
+  .workbench-compact-label { display: inline; }
+  .workbench-bar > .button, .workbench-disclosure > .button, .workbench-confirm > .button { padding-inline: 1px; }
 }
 .workbench-push-error { color: var(--danger); border-color: var(--danger); font-weight: 700; }
 .workbench-confirm { display: flex; align-items: center; gap: inherit; }

@@ -5368,8 +5368,9 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
     geometry.list.bottom === geometry.heightOfWindow && geometry.detail.bottom === geometry.heightOfWindow &&
     Math.abs(geometry.detail.right - width) < 0.1, `workbench row and body geometry at ${width}px: ${JSON.stringify(geometry)}`);
   check(geometry.fine !== coarse && geometry.coarse === coarse, 'Firefox did not emulate the requested pointer type');
-  const expected = enlarged === 26
-    ? ['↻', `${waiting} · Next`, '+ Start', 'Groups', 'Siri', 'Log out']
+  const expected = enlarged >= 28
+    ? ['↻', `${waiting} →`, 'Start', 'Groups', 'Siri', 'Log out']
+    : enlarged === 26 ? ['↻', `${waiting} · Next`, '+ Start', 'Groups', 'Siri', 'Log out']
     : [enlarged ? '↻' : 'Refresh', `${waiting} need you · Next`, '+ Start agent', 'Switch group', enlarged ? 'Siri' : 'Siri ▾', 'Log out'];
   expected.push(...(confirm ? ['Yes', 'Cancel'] : ['Log out all']));
   if (pushError) expected.push('!');
@@ -5380,7 +5381,7 @@ async function workbenchGeometry(page, width, coarse, { confirm = false, waiting
   `workbench buttons differ from expected: ${labels.join(', ')}`);
   check(geometry.buttons.every((button) => button.fits && button.width >= target && button.height === target),
     `a command clipped, wrapped or missed its target size: ${JSON.stringify(geometry.buttons)}`);
-  if (enlarged && confirm) check(geometry.cancelWidth >= (enlarged === 26 ? 80 : 60),
+  if (enlarged && confirm) check(geometry.cancelWidth >= enlarged * 3,
     `Firefox did not render the enlarged command text (Cancel: ${geometry.cancelWidth}px)`);
 }
 
@@ -5562,7 +5563,7 @@ async function workbenchPush(open, enlarged = false) {
   const { context, page, fx } = await open({
     viewport: { width: 1100, height: 720 }, hasTouch: true, clock: true, systemFixtures: true,
   });
-  if (enlarged === 26) await useSlowPolling(page, {
+  if (enlarged >= 26) await useSlowPolling(page, {
     list_ms: 600000, screen_ms: 600000, tail_ms: 600000, usage_ms: 600000,
   });
   if (enlarged) {
@@ -5623,6 +5624,8 @@ async function workbenchPush(open, enlarged = false) {
   });
   await openList(page);
   const push = page.locator('#workbench-push');
+  const retryLabel = enlarged >= 28 ? 'Push ↻' : 'Retry Push';
+  const retryPush = page.getByRole('button', { name: 'Retry Push', exact: true });
   await textUntil(page, '#workbench-push-status', 'Checking notifications', 'initial Push check in progress');
   check(await push.isDisabled(), 'initial Push check is actionable');
   await page.setViewportSize({ width: 719, height: 720 });
@@ -5633,7 +5636,7 @@ async function workbenchPush(open, enlarged = false) {
     await page.setViewportSize({ width: 1100, height: 720 });
     await page.locator('#workbench-bar').waitFor();
     await workbenchGeometry(page, 1100, true, { waiting: 52, enlarged });
-    const groupLabel = enlarged === 26 ? 'Groups' : 'Switch group';
+    const groupLabel = enlarged >= 26 ? 'Groups' : 'Switch group';
     const groupButton = page.getByRole('button', { name: groupLabel, exact: true });
     check(await groupButton.count() === 1 && await groupButton.innerText() === groupLabel,
       'the visible group label must identify the command by accessible name');
@@ -5644,11 +5647,11 @@ async function workbenchPush(open, enlarged = false) {
     await page.tap('#logout-all');
     await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, enlarged });
     await page.evaluate(() => pushStub.failRegistration());
-    await textUntil(page, '#workbench-push', 'Retry Push', 'failed check while confirmation is open');
+    await textUntil(page, '#workbench-push', retryLabel, 'failed check while confirmation is open');
     await workbenchGeometry(page, 1100, true, { confirm: true, waiting: 52, pushError: true, enlarged });
     check(await page.getByRole('button', { name: 'Cancel' }).evaluate((button) => document.activeElement === button),
       'Push failure moved focus away from Cancel');
-    if (enlarged === 26) {
+    if (enlarged >= 26) {
       await pauseClock(context, page);
       await idle(page);
       fx.fail.set('/api/agents', { mode: 'reply', times: 1, status: 503, headers: { 'retry-after': '20' },
@@ -5684,13 +5687,14 @@ async function workbenchPush(open, enlarged = false) {
     }
     await page.getByRole('button', { name: 'Cancel' }).tap();
     await workbenchGeometry(page, 1100, true, { waiting: 52, pushError: true, enlarged });
+    check(await activeId(page) === 'logout-all' && await fetchCount(page, '/api/logout-all', 'POST') === 0,
+      'cancelling confirmation must return focus without revoking any sign-in');
   } else {
     await page.evaluate(() => pushStub.failRegistration());
     await textUntil(page, '#sheet-menu [aria-label="Session notifications"] [role=status]', 'Registration interrupted.', 'registration failure');
     await page.setViewportSize({ width: 1100, height: 720 });
   }
-  await textUntil(page, '#workbench-push', 'Retry Push', 'failed check is actionable across resize');
-  await push.click();
+  await retryPush.click();
   await textUntil(page, '#workbench-push', 'Push: Off', 'registration retry');
   check(await page.evaluate(() => pushStub.registrations === 2 && pushStub.gestures.length === 0), 'registration retry tried to enable Push');
   check(await page.evaluate(() => matchMedia('(pointer: coarse) and (hover: none)').matches), 'Push denial requires touch without hover');
@@ -5777,8 +5781,7 @@ async function workbenchPush(open, enlarged = false) {
     await setDocumentHidden(page, false);
     await textUntil(page, '#workbench-push-status', 'Subscription read interrupted.', 'desktop resume read failed');
     if (manualRetry) {
-      check(await push.innerText() === 'Retry Push' &&
-        await page.getByRole('button', { name: 'Retry Push', exact: true }).count() === 1,
+      check(await push.innerText() === retryLabel && await retryPush.count() === 1,
         'a failed subscription check must show the retry action');
       await textUntil(page, '#workbench-push-status', 'Push was last confirmed on.', 'retry retains the last confirmed state');
       await errorButton.tap();
@@ -6008,6 +6011,47 @@ async function workbenchSiri(open) {
   await page.setViewportSize({ width: 1100, height: 720 });
   await siri.waitFor();
   check(!await panel.count(), 'desktop Siri disclosure survived leaving its tier');
+}
+
+async function workbenchSiriShortViewport(open) {
+  const { page, fx } = await open({ viewport: { width: 1100, height: 185 }, hasTouch: true });
+  fx.rows = [row(fx, AGENT_ID, 'busy'), ...Array.from({ length: 15 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'idle'))];
+  await openList(page);
+  await textUntil(page, '#timeline', 'Message 45', 'implicit timeline');
+  const before = await page.evaluate(() => {
+    const list = document.querySelector('.list-page');
+    const timeline = document.getElementById('timeline');
+    list.scrollTop = 160;
+    timeline.scrollTop = 40;
+    return { list: list.scrollTop, timeline: timeline.scrollTop };
+  });
+  check(before.list === 160 && before.timeline === 40, 'short viewport fixture needs scrollable panes');
+  await page.locator('#workbench-siri').focus();
+  await page.keyboard.press('Enter');
+  const install = page.locator('#workbench-siri-panel').getByRole('link', { name: 'Install Talk to Yinz' });
+  const focus = await install.evaluate((link) => {
+    const panel = link.closest('#workbench-siri-panel');
+    const viewport = panel.getBoundingClientRect();
+    const box = link.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    return {
+      active: document.activeElement === link,
+      visible: box.top >= viewport.top + panel.clientTop &&
+        box.bottom <= viewport.top + panel.clientTop + panel.clientHeight && link.contains(hit),
+      link: [box.top, box.bottom],
+      panel: [viewport.top, viewport.bottom],
+      panelScroll: panel.scrollTop,
+      list: document.querySelector('.list-page').scrollTop,
+      timeline: document.getElementById('timeline').scrollTop,
+      coarse: matchMedia('(pointer: coarse)').matches,
+    };
+  });
+  check(focus.coarse && focus.active && focus.visible && focus.panelScroll > 0 &&
+    focus.list === before.list && focus.timeline === before.timeline,
+  `Siri did not reveal its focus inside the short popover: ${JSON.stringify(focus)}`);
+  await page.keyboard.press('Escape');
+  await until('Escape closes Siri and returns focus to its opener', async () =>
+    !await exists(page, '#workbench-siri-panel') && await activeId(page) === 'workbench-siri');
 }
 
 async function workbenchLogout(open, transportError = false) {
@@ -6270,12 +6314,15 @@ async function main() {
   await scenario('workbench launch after destination group closes', (open) => manageClosedLaunchGroup(open, false, 1100));
   await scenario('workbench Push shares state and recovers from errors', workbenchPush);
   await scenario('workbench Push resume preserves endpoint ownership across sign-ins', workbenchPushOwnership);
-  for (const minimum of [20, 26]) {
+  for (const minimum of [20, 26, 28, 30]) {
     await scenario(`workbench command row and Push with enlarged text (${minimum}px)`, (open) => workbenchPush(open, minimum), {
       firefoxUserPrefs: { 'font.minimum-size.x-western': minimum },
     });
   }
   await scenario('workbench Siri disclosure, actions and keyboard access', workbenchSiri);
+  await scenario('workbench Siri reveals focus in a short viewport', workbenchSiriShortViewport, {
+    firefoxUserPrefs: { 'font.minimum-size.x-western': 26 },
+  });
   await scenario('compact agent list 1024px desktop', (open) => compactAgentList(open, 1024, 'light'));
   await scenario('short phone viewport with a long retry and sparse cached card', cachedAgentList);
   await scenario('Agents group membership, fallback and poll updates', groupedAgentList);
