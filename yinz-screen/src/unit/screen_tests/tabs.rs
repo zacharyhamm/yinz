@@ -1503,7 +1503,9 @@ fn rename_session_rejects_unlisted_socket_cache_and_lookup_errors_without_mutati
     terminal.set_provisional_text_budget(Some(budget));
     terminal.handle_pty_bytes(b"before\x1b[?2026h\x1b[Hunfinished".to_vec());
     let mut remaining = yinz_types::update_client::NATIVE_BASELINE_BYTE_LIMIT;
-    assert!(terminal.provisional_text(12, 3, &mut remaining).is_some());
+    assert!(terminal
+        .provisional_text(0..12, 3, &mut remaining)
+        .is_some());
     // Fail after moving the checkpoint: the missing source socket forces rollback.
     screen.rename_session(target, client).unwrap();
     assert_eq!(screen.core.session_name, old);
@@ -1516,7 +1518,7 @@ fn rename_session_rejects_unlisted_socket_cache_and_lookup_errors_without_mutati
     assert!(tab
         .get_terminal(pane)
         .unwrap()
-        .provisional_text(12, 3, &mut remaining)
+        .provisional_text(0..12, 3, &mut remaining)
         .is_none());
     assert_eq!(
         std::fs::read_to_string(cache.join("sentinel")).unwrap(),

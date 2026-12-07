@@ -22,6 +22,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{self, Instant};
 use vte;
@@ -500,11 +501,11 @@ impl TerminalPaneOps for TerminalPane {
     }
     fn provisional_text(
         &self,
-        cols: usize,
+        columns: Range<usize>,
         rows: usize,
         remaining: &mut usize,
     ) -> Option<Vec<yinz_terminal::output::CharacterChunk>> {
-        self.grid.provisional_text(cols, rows, remaining)
+        self.grid.provisional_text(columns, rows, remaining)
     }
     fn serialize(&self, scrollback_lines_to_serialize: Option<usize>) -> Option<String> {
         self.grid.serialize(scrollback_lines_to_serialize)

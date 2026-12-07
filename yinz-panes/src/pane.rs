@@ -13,6 +13,7 @@ use crate::route::NotificationEnd;
 use crate::ui::{loading_indication::LoadingIndication, pane_boundaries_frame::FrameParams};
 use crate::{ClientId, PluginId};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Instant;
 use yinz_ipc::nested_session::NestedSessionMessage;
@@ -306,7 +307,7 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     fn expire_provisional_text(&mut self, now: Instant);
     fn provisional_text(
         &self,
-        cols: usize,
+        columns: Range<usize>,
         rows: usize,
         remaining: &mut usize,
     ) -> Option<Vec<yinz_terminal::output::CharacterChunk>>;

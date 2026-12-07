@@ -58,6 +58,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::ops::Range;
 use std::str;
 
 use yinz_types::pane_size::SizeInPixels;
@@ -4059,7 +4060,7 @@ impl Grid {
             let mut palette_at = row.palettes.at_in_order();
             let mut previous = None;
             let mut x = 0;
-            for cell in row.viewport_cells(cols, &EMPTY_TERMINAL_CHARACTER) {
+            for cell in row.viewport_cells(cols, &EMPTY_TERMINAL_CHARACTER, cols < self.width) {
                 let palette = palette_at(x).map(Rc::as_ptr);
                 if x != 0 && palette != previous {
                     cost = cost.checked_add(std::mem::size_of::<CharacterChunk>())?;
@@ -4075,6 +4076,8 @@ impl Grid {
                     return None;
                 }
             }
+            cost = cost
+                .checked_add(x.saturating_sub(cols) * std::mem::size_of::<TerminalCharacter>())?;
         }
         let blank_rows = rows.saturating_sub(self.viewport.len());
         cost.checked_add(blank_rows * std::mem::size_of::<CharacterChunk>())
@@ -4084,7 +4087,7 @@ impl Grid {
         (0..rows)
             .flat_map(|y| {
                 let row = self.viewport.get(y);
-                let characters = OutputBuffer::extract_viewport_row(row, cols);
+                let characters = OutputBuffer::extract_viewport_row(row, cols, cols < self.width);
                 let mut chunk = CharacterChunk::new(characters, 0, y);
                 chunk.theme_background = self.theme_background();
                 chunk.changed_colors = self.effective_colors();
@@ -4102,24 +4105,23 @@ impl Grid {
 
     pub fn provisional_text(
         &self,
-        cols: usize,
+        mut columns: Range<usize>,
         rows: usize,
         remaining: &mut usize,
     ) -> Option<Vec<CharacterChunk>> {
-        let cols = cols.min(self.width);
+        columns.end = columns.end.min(self.width);
+        let cols = columns.end;
         let rows = rows.min(self.height);
-        if !self.is_mid_frame() {
+        let locked = self.is_mid_frame();
+        let mut chunks = if !locked {
             *remaining = remaining.checked_sub(self.provisional_cost(cols, rows)?)?;
-            return Some(self.provisional_viewport(cols, rows));
-        }
-        let inherited;
-        let chunks = if let Some(text) = &self.provisional_text {
-            &text.chunks
+            self.provisional_viewport(cols, rows)
+        } else if let Some(text) = &self.provisional_text {
+            Self::copy_provisional_chunks(text.chunks.iter(), cols, rows, remaining)?
         } else {
             if !self.provisional_inherited || self.completed_text.len() != self.height {
                 return None;
             }
-            inherited = self.completed_text.iter().flatten().collect::<Vec<_>>();
             // A missing/incomplete inherited row cannot be filled from live cells.
             for row in &self.completed_text {
                 let mut end = 0;
@@ -4137,9 +4139,22 @@ impl Grid {
                     return None;
                 }
             }
-            return Self::copy_provisional_chunks(inherited.into_iter(), cols, rows, remaining);
+            Self::copy_provisional_chunks(
+                self.completed_text.iter().flatten(),
+                cols,
+                rows,
+                remaining,
+            )?
         };
-        Self::copy_provisional_chunks(chunks.iter(), cols, rows, remaining)
+        chunks.retain_mut(|chunk| {
+            let background = if locked {
+                None
+            } else {
+                self.viewport.get(chunk.y).and_then(|row| row.bg_color)
+            };
+            chunk.clip_provisional_columns(&columns, background)
+        });
+        Some(chunks)
     }
 
     fn copy_provisional_chunks<'a>(
@@ -4151,16 +4166,7 @@ impl Grid {
         let mut output = Vec::new();
         let mut text = String::new();
         for chunk in chunks.filter(|chunk| chunk.x < cols && chunk.y < rows) {
-            let mut cost = std::mem::size_of::<CharacterChunk>();
-            for cell in chunk.terminal_characters.iter().take(cols - chunk.x) {
-                text.clear();
-                cell.push_attached_to(&mut text);
-                cost = cost.checked_add(std::mem::size_of::<TerminalCharacter>() + text.len())?;
-            }
-            *remaining = remaining.checked_sub(cost)?;
-            let mut clipped = chunk.clone_prefix(cols - chunk.x);
-            clipped.row_shift = None;
-            output.push(clipped);
+            output.push(chunk.clone_projection_prefix(cols - chunk.x, remaining, &mut text)?);
         }
         Some(output)
     }

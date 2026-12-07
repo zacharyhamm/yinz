@@ -2494,8 +2494,30 @@ impl CharacterChunk {
         }
         drained_part.into_iter()
     }
-    pub(crate) fn clone_prefix(&self, width: usize) -> Self {
-        let mut chunk = Self {
+    /// Keep one cell past the requested edge so clipping can see a complete boundary.
+    pub(crate) fn clone_projection_prefix(
+        &self,
+        width: usize,
+        remaining: &mut usize,
+        text: &mut String,
+    ) -> Option<Self> {
+        let mut cost = std::mem::size_of::<Self>();
+        let mut end = 0;
+        let mut count = 0;
+        for cell in &self.terminal_characters {
+            text.clear();
+            cell.push_attached_to(text);
+            cost = cost.checked_add(
+                cell.width().max(1) * std::mem::size_of::<TerminalCharacter>() + text.len(),
+            )?;
+            end += cell.width();
+            count += 1;
+            if end > width {
+                break;
+            }
+        }
+        *remaining = remaining.checked_sub(cost)?;
+        Some(Self {
             x: self.x,
             y: self.y,
             changed_colors: self.changed_colors,
@@ -2503,23 +2525,9 @@ impl CharacterChunk {
             pane_default_bg: self.pane_default_bg,
             theme_background: self.theme_background,
             agent_theme: self.agent_theme.clone(),
+            terminal_characters: self.terminal_characters[..count].to_vec(),
             ..Default::default()
-        };
-        let mut left = width;
-        for cell in &self.terminal_characters {
-            if left == 0 {
-                break;
-            }
-            if cell.width() > left {
-                chunk
-                    .terminal_characters
-                    .extend(std::iter::repeat_n(EMPTY_TERMINAL_CHARACTER, left));
-                break;
-            }
-            left -= cell.width();
-            chunk.terminal_characters.push(cell.clone());
-        }
-        chunk
+        })
     }
 
     pub fn retain_by_width(&mut self, x: usize) {
@@ -2888,6 +2896,7 @@ impl OutputBuffer {
     pub(crate) fn extract_viewport_row(
         row: Option<&Row>,
         viewport_width: usize,
+        lookahead: bool,
     ) -> Vec<TerminalCharacter> {
         let mut pad = EMPTY_TERMINAL_CHARACTER;
         if let Some(row) = row {
@@ -2895,7 +2904,9 @@ impl OutputBuffer {
                 pad.styles
                     .update(|styles| styles.background = Some(bg_color));
             }
-            row.viewport_cells(viewport_width, &pad).cloned().collect()
+            row.viewport_cells(viewport_width, &pad, lookahead)
+                .cloned()
+                .collect()
         } else {
             vec![pad; viewport_width]
         }

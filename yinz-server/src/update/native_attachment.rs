@@ -11,7 +11,7 @@ use yinz_types::update_client::{
     NativeProjectionRefusal, NATIVE_RESUME_REVISION,
 };
 
-const ATTEMPT_LIFETIME: Duration = Duration::from_secs(30);
+pub(crate) const ATTEMPT_LIFETIME: Duration = Duration::from_secs(30);
 const ISSUE_TIMEOUT: Duration = Duration::from_secs(5);
 const REFUSAL_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const REFUSAL: &str = "native resume has no authorized destination attachment";

@@ -1114,7 +1114,7 @@ impl Tab {
             {
                 let mut text = terminal
                     .provisional_text(
-                        region.x + region.cols - content.x,
+                        region.x - content.x..region.x + region.cols - content.x,
                         region.y + region.rows - content.y,
                         &mut remaining,
                     )
@@ -1124,14 +1124,7 @@ impl Tab {
                     if y < clipped.y {
                         return false;
                     }
-                    let x = content.x + chunk.x;
-                    if x < clipped.x {
-                        drop(chunk.drain_by_width(clipped.x - x));
-                        if chunk.terminal_characters.is_empty() {
-                            return false;
-                        }
-                    }
-                    chunk.x = x.max(clipped.x);
+                    chunk.x += content.x;
                     chunk.y = y;
                     true
                 });

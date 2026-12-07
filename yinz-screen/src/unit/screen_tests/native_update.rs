@@ -147,7 +147,7 @@ fn native_update_provisional_frame_isolation() {
         let pane = tab.get_pane_with_id_mut(source).unwrap();
         let terminal = pane.terminal_mut().unwrap();
         terminal.handle_pty_bytes(
-            "\x1b]10;#123456\x07\x1b]11;#abcdef\x07\x1b[1mPRE-界-END"
+            "\x1b]10;#123456\x07\x1b]11;#abcdef\x07\x1b[1mPRE-界-END\x1b[2;1HQ🇺🇸!\x1b[H"
                 .as_bytes()
                 .to_vec(),
         );
@@ -180,12 +180,6 @@ fn native_update_provisional_frame_isolation() {
     let terminal = pane.terminal_mut().unwrap();
     terminal.restore_migration_state(saved).unwrap();
     terminal.set_provisional_text_budget(Some(provisional_test_budget()));
-    // No paint between restoration and the first begin. The second begin must
-    // keep the completed text from the first while pending terminal work stays queued.
-    pane.terminal_mut().unwrap().handle_pty_bytes(
-        b"\x1b[?2026h\x1b[HUNFINISHED\x1b[?2026h\x1b]52;c;c2F2ZWQ=\x07\x1b[14t".to_vec(),
-    );
-    assert!(pane.should_render());
     let mapping = SessionMigrationMap {
         panes: vec![(source, migrated)],
         tabs: vec![(TabId::new(0), tab_id)],
@@ -207,6 +201,40 @@ fn native_update_provisional_frame_isolation() {
         frame.apply(&mut cells, size.cols, size.rows);
         cells
     };
+    let assert_flag_crop = |tab: &Tab| {
+        let pane = tab.get_pane_with_id(migrated).unwrap();
+        let geom = pane.render_geom();
+        let inset = pane.get_content_offset();
+        let x = geom.x + inset.left + 1;
+        let y = geom.y + inset.top + 1;
+        let full = Size {
+            cols: x + 2,
+            rows: y + 1,
+        };
+        let cells = inspect(tab, full);
+        assert_eq!(cells[y * full.cols + x].character(), '🇺');
+        assert_eq!(cells[y * full.cols + x + 1].character(), '🇸');
+        assert!(cells[y * full.cols + x + 1].is_group_continuation());
+
+        let cropped = Size {
+            cols: x + 1,
+            rows: y + 1,
+        };
+        let cells = inspect(tab, cropped);
+        assert_eq!(cells[y * cropped.cols + x - 1].character(), 'Q');
+        assert_eq!(cells[y * cropped.cols + x].character(), ' ');
+        assert!(!cells[y * cropped.cols + x].is_group_continuation());
+    };
+    assert_flag_crop(tab);
+
+    // No paint between restoration and the first begin. The second begin must
+    // keep the completed text from the first while pending terminal work stays queued.
+    let pane = tab.get_pane_with_id_mut(migrated).unwrap();
+    pane.terminal_mut().unwrap().handle_pty_bytes(
+        b"\x1b[?2026h\x1b[HUNFINISHED\x1b[?2026h\x1b]52;c;c2F2ZWQ=\x07\x1b[14t".to_vec(),
+    );
+    assert!(pane.should_render());
+    assert_flag_crop(tab);
     let cells = inspect(tab, size);
     let text: String = cells
         .iter()
@@ -273,6 +301,7 @@ fn native_update_provisional_frame_isolation() {
     terminal.restore_migration_state(inherited).unwrap();
     terminal.set_provisional_text_budget(Some(provisional_test_budget()));
     assert!(pane.is_mid_frame());
+    assert_flag_crop(tab);
     let cells = inspect(tab, size);
     let text: String = cells.iter().map(WireCell::character).collect();
     assert!(text.contains("PRE-界"), "{text:?}");
@@ -513,7 +542,7 @@ fn native_update_provisional_frame_crops_to_exposed_focus() {
     let col = exposed_x - lower_rect.content_x() + 1;
     tab.get_terminal_mut(lower)
         .unwrap()
-        .handle_pty_bytes(format!("\x1b[1;{col}HEXPOSED").into_bytes());
+        .handle_pty_bytes(format!("\x1b[1;{col}HEXPOSED\x1b[2;{}H🇺🇸!", col - 1).into_bytes());
 
     let mapping = SessionMigrationMap {
         panes: vec![(lower, lower), (pinned, pinned)],
@@ -530,6 +559,9 @@ fn native_update_provisional_frame_crops_to_exposed_focus() {
         .map(WireCell::character)
         .collect();
     assert_eq!(text, "EXPOSED");
+    let cropped = &cells[start + size.cols..][..2];
+    assert_eq!((cropped[0].character(), cropped[1].character()), (' ', '!'));
+    assert!(!cropped[0].is_group_continuation());
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use super::*;
-use crate::update::native_attachment::TestEvent;
+use crate::update::native_attachment::{TestEvent, ATTEMPT_LIFETIME};
 use interprocess::{local_socket::Stream, TryClone};
 use std::{
     fs,
@@ -1380,6 +1380,31 @@ done
         active_id,
     );
 
+    // After the grant is flushed, a peer that never measures has no pending
+    // write. Wait for EOF before issuing anything that could wake Server.
+    let before_issue = Instant::now();
+    let idle = issue().unwrap();
+    let mut idle_peer = Peer::admitted(&endpoint, &idle);
+    idle_peer.expect_eof();
+    assert!(before_issue.elapsed() >= ATTEMPT_LIFETIME);
+    refuse(&idle);
+
+    let retry = issue().unwrap();
+    assert!(retry.claim.generation > idle.claim.generation);
+    let mut retried = Peer::admitted(&endpoint, &retry);
+    retried.measure(&retry, 33);
+    let header = retried.baseline();
+    assert_eq!(header.grant, retry);
+    assert_eq!(header.measurement.revision, 33);
+    retried.ack(&header);
+    server.wait_for("retry after idle expiry accepted its ACK", |event| {
+        matches!(
+            event,
+            TestEvent::Ack(33, _, true) | TestEvent::Written(33, true)
+        )
+        .then_some(())
+    });
+
     let (response_channel, fence) = channels::bounded(1);
     senders
         .send_to_screen(ScreenInstruction::ListNotifications { response_channel })
@@ -1488,9 +1513,10 @@ fn verify_native_opening_fence(endpoint: &Path, grant: &NativeGrant) {
     let ordinary = encode_opening(ordinary_opening(), None);
     let native = encode_opening(Peer::opening(grant), None);
     for bad_opening in [
-        vec![0x42, 2, 0x0a, 8],                      // truncated assets
-        vec![0x02, 0, 0x42, 5, 0x0a, 3, 0xd2, 1, 0], // field zero before a claim marker
-        [&[0x0c][..], &native].concat(),             // stray EndGroup before a complete claim
+        vec![0x42, 2, 0x0a, 8],                         // truncated assets
+        vec![0x02, 0, 0x42, 5, 0x0a, 3, 0xd2, 1, 0],    // field zero before a claim marker
+        [&[0x0c][..], &native].concat(),                // stray EndGroup before a complete claim
+        [&[0x73, 0x02, 0, 0x74][..], &native].concat(), // invalid field inside a bounded group
         [&ordinary[..], &native].concat(),
         [&native[..], &ordinary].concat(),
         encode_opening(Peer::opening(grant), Some(vec![])),
@@ -1502,7 +1528,7 @@ fn verify_native_opening_fence(endpoint: &Path, grant: &NativeGrant) {
 
 fn verify_ordinary_opening_recovery(endpoint: &Path) {
     let opening = encode_opening(ordinary_opening(), None);
-    let malformed = [&[0x0c][..], &opening].concat();
+    let malformed = [&[0x0c, 0x73, 0x02, 0, 0x74][..], &opening].concat();
     let mut ordinary = pipeline_openings(endpoint, &malformed, &opening);
     let deadline = Instant::now() + WAIT;
     loop {

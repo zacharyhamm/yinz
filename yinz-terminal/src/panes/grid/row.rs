@@ -163,13 +163,20 @@ impl Row {
     }
 
     /// Fit whole characters into the viewport and fill any remaining cells with padding.
+    /// Projection can retain the first cell crossing the edge to detect a split grapheme.
     pub(crate) fn viewport_cells<'a>(
         &'a self,
         mut left: usize,
         pad: &'a TerminalCharacter,
+        mut lookahead: bool,
     ) -> impl Iterator<Item = &'a TerminalCharacter> {
         let mut cells = self.columns.iter().peekable();
         std::iter::from_fn(move || {
+            if lookahead && let Some(cell) = cells.next_if(|cell| cell.width() > left) {
+                lookahead = false;
+                left = 0;
+                return Some(cell);
+            }
             if left == 0 {
                 return None;
             }

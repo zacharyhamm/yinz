@@ -1715,7 +1715,9 @@ fn native_update_provisional_wire() {
     ordinary_then_native.extend_from_slice(&encoded);
     let mut native_then_ordinary = encoded.clone();
     native_then_ordinary.extend(ordinary.encode_to_vec());
-    for invalid_key in [&[0x02, 1, 0xff][..], &[0x0c][..]] {
+    // Unknown groups 14 and 15 enclose a length-delimited field with tag zero.
+    let invalid_group = &[0x73, 0x7b, 0x02, 1, 0xff, 0x7c, 0x74][..];
+    for invalid_key in [&[0x02, 1, 0xff][..], &[0x0c][..], invalid_group] {
         let malformed = [invalid_key, &ordinary.encode_to_vec()].concat();
         write_raw_client_frame(&mut client, &malformed);
         assert!(matches!(
@@ -1727,6 +1729,7 @@ fn native_update_provisional_wire() {
         [&[0x02, 1, 0xff][..], &encoded].concat(), // invalid field zero with known extent
         [&[0x82, 0x80, 0x80, 0x80, 0x10, 0][..], &encoded].concat(), // oversized field key
         [&[0x0c][..], &encoded].concat(),          // stray EndGroup with zero-byte extent
+        [invalid_group, &encoded].concat(),
         ordinary_then_native,
         native_then_ordinary,
         tagged.encode_to_vec(),
@@ -1744,6 +1747,13 @@ fn native_update_provisional_wire() {
             ClientToServerMsg::RefusedNativeUpdate
         );
     }
+    // A native arm number inside a valid unknown group is just group data.
+    let grouped = [&[0x73, 0xfa, 0x02, 0, 0x74][..], &ordinary.encode_to_vec()].concat();
+    write_raw_client_frame(&mut client, &grouped);
+    assert!(matches!(
+        server.recv_attachment_request(None).unwrap(),
+        IpcRecv::Msg(ClientToServerMsg::ConnStatus, _)
+    ));
     write_raw_client_frame(&mut client, &encoded);
     assert!(matches!(
         server.recv_attachment_request(None).unwrap(),

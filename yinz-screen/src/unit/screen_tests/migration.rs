@@ -1630,7 +1630,7 @@ fn check_mixed_slot_placement(damage: Option<StateDamage>) {
         assert!(
             tab.get_terminal(pane)
                 .unwrap()
-                .provisional_text(12, 3, &mut remaining)
+                .provisional_text(0..12, 3, &mut remaining)
                 .is_some(),
             "slot placement must have armed capture before replay"
         );
@@ -1656,7 +1656,7 @@ fn check_mixed_slot_placement(damage: Option<StateDamage>) {
         assert!(
             tab.get_terminal(pane)
                 .unwrap()
-                .provisional_text(12, 3, &mut remaining)
+                .provisional_text(0..12, 3, &mut remaining)
                 .is_none(),
             "failed adoption must release text on the already locked grid"
         );

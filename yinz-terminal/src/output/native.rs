@@ -596,6 +596,55 @@ fn native_layout(chunk: &CharacterChunk, cols: usize, dx: usize) -> NativeLayout
     NativeLayout { cells, units, fill }
 }
 
+impl CharacterChunk {
+    pub(crate) fn clip_provisional_columns(
+        &mut self,
+        columns: &std::ops::Range<usize>,
+        right_background: Option<AnsiCode>,
+    ) -> bool {
+        let start = self.x.max(columns.start);
+        let end = self.x
+            + self
+                .terminal_characters
+                .iter()
+                .map(TerminalCharacter::width)
+                .sum::<usize>();
+        if start >= end.min(columns.end) {
+            return false;
+        }
+        if self.x >= columns.start && end <= columns.end {
+            return true;
+        }
+
+        // Lay out the original cells before cutting either edge. The clip must
+        // see the same grapheme units, with the same styles, as the native encoder.
+        let layout = native_layout(self, columns.end, 0);
+        let mut visible = Vec::new();
+        for unit in layout.units {
+            let cells = &layout.cells[unit.start..unit.end];
+            if unit.column >= start {
+                visible.extend_from_slice(cells);
+            } else {
+                let end = unit.column + cells.iter().map(TerminalCharacter::width).sum::<usize>();
+                visible.extend(std::iter::repeat_n(
+                    EMPTY_TERMINAL_CHARACTER,
+                    end.saturating_sub(start),
+                ));
+            }
+        }
+        if let Some(fill) = layout.fill {
+            let mut pad = EMPTY_TERMINAL_CHARACTER;
+            pad.styles
+                .update(|styles| styles.background = right_background);
+            let count = columns.end - fill.column.max(start);
+            visible.extend(std::iter::repeat_n(pad, count));
+        }
+        self.x = start;
+        self.terminal_characters = visible;
+        true
+    }
+}
+
 /// Media retained for the client until the ACK of the frame that last referenced it.
 enum Retained {
     /// A staged file the client reads, unlinked on release.

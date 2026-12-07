@@ -1,9 +1,9 @@
-//! Inspect only the outer field extents needed to admit a bounded frame. Prost's
+//! Inspect only the field extents needed to admit a bounded frame. Prost's
 //! generated oneof decoder merges fields and decodes their bodies, so it cannot
 //! discriminate ownership or ambiguous declarations before decoding.
 use super::{generation, AttachmentGeneration};
 use anyhow::ensure;
-use prost::encoding::{decode_varint, skip_field, DecodeContext, WireType};
+use prost::encoding::{decode_varint, skip_field, DecodeContext, WireType, MAX_TAG};
 use yinz_runtime::errors::prelude::*;
 
 pub(super) enum Direction {
@@ -47,7 +47,8 @@ fn scan_fields<'a>(
     let mut invalid_field = false;
     while !bytes.is_empty() {
         let key = decode_varint(&mut bytes).context("read attachment field key")?;
-        let field = u32::try_from(key).map_or(0, |key| key >> 3);
+        let tag = key >> 3;
+        let field = attachment_field(tag);
         // An invalid field number can still have a known wire extent.
         invalid_field |= field == 0;
         let Ok(wire) = WireType::try_from(key & 7) else {
@@ -71,9 +72,11 @@ fn scan_fields<'a>(
                 bytes = rest;
                 body
             } else {
-                if wire != WireType::EndGroup {
-                    skip_field(wire, field, &mut bytes, DecodeContext::default())
-                        .context("skip attachment field")?;
+                match wire {
+                    WireType::StartGroup => skip_group(tag, &mut bytes, 0, &mut invalid_field)?,
+                    WireType::EndGroup => {},
+                    _ => skip_field(wire, field, &mut bytes, DecodeContext::default())
+                        .context("skip attachment field")?,
                 }
                 &[]
             };
@@ -87,6 +90,37 @@ fn scan_fields<'a>(
     }
     ensure!(!invalid_field, "invalid attachment field key");
     Ok(())
+}
+
+fn attachment_field(tag: u64) -> u32 {
+    if tag <= u64::from(MAX_TAG) {
+        tag as u32
+    } else {
+        0
+    }
+}
+
+/// Skip through a matching terminator without visiting the group's fields as
+/// message arms. A field-number error is remembered even if its body is bounded.
+fn skip_group(tag: u64, bytes: &mut &[u8], depth: usize, invalid_field: &mut bool) -> Result<()> {
+    // Match prost's nesting bound for groups.
+    ensure!(depth < 100, "attachment groups nested too deeply");
+    loop {
+        let key = decode_varint(bytes).context("read attachment group field key")?;
+        let inner_tag = key >> 3;
+        let field = attachment_field(inner_tag);
+        *invalid_field |= field == 0;
+        let wire = WireType::try_from(key & 7).context("read attachment group field wire type")?;
+        match wire {
+            WireType::StartGroup => skip_group(inner_tag, bytes, depth + 1, invalid_field)?,
+            WireType::EndGroup => {
+                ensure!(inner_tag == tag, "mismatched attachment group terminator");
+                return Ok(());
+            },
+            _ => skip_field(wire, field, bytes, DecodeContext::default())
+                .context("skip attachment group field")?,
+        }
+    }
 }
 
 /// Find provisional intent before oneof or tag validation can erase it.
