@@ -272,14 +272,14 @@ Browsers cannot attach headers to a WebSocket, so the upgrade carries no
 credentials. It must pass the same Origin and fetch-metadata checks as a POST, or
 it gets `403`. A request without valid version 13 upgrade headers gets `426`.
 The first text message must arrive within five seconds, or half the connection's
-idle timeout if that is shorter:
+idle timeout if that is shorter. A late first message closes the socket with `1013`:
 
 ```json
 {"token":"yzw1_...","agent":{"id":"...","kind":"codex","session_id":"..."},"after":"3:1024"}
 ```
 
 The token is authenticated once, and charged once against the session's API
-budget. The listener then dispatches the plugin route
+budget; an exhausted budget closes the socket with `1013`. The listener then dispatches the plugin route
 `POST /api/agent/term/stream` as that session, with body `{agent, after}`.
 The plugin admits the stream by answering it like `terminal`. A plugin that does
 not register the route refuses every stream, and the client polls instead.
@@ -303,7 +303,8 @@ messages. Messages are at most 64 KiB.
 Each read and write still passes the owning screen's agent guard. Every five
 seconds the socket checks that its session is still valid, without touching it,
 and that no live update has quiesced the session. A logout therefore closes the
-socket within five seconds. The server pings at half the idle timeout. Each web
+socket within five seconds. A session store that cannot be read closes it with
+`1013`, not `4401`. The server pings at half the idle timeout. Each web
 session may hold four sockets, with sixteen in total. A socket also holds its
 connection's place under the connection limit and its five-minute lifetime.
 
@@ -311,7 +312,7 @@ connection's place under the connection limit and its five-minute lifetime.
 |---|---|---|
 | 1000 | The client closed the socket | None |
 | 1001 | Connection lifetime or listener shutdown | Reconnect with the last cursor |
-| 1013 | Updating, unavailable, or the terminal is mid-escape | Retry shortly |
+| 1013 | Updating, unavailable, rate limited, a late first message, or the terminal is mid-escape | Retry shortly |
 | 4400 | Malformed message | Fall back to polling |
 | 4401 | Unauthenticated, or the session ended | Sign in again |
 | 4403 | The plugin refused the stream | Fall back to polling |

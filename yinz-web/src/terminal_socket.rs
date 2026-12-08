@@ -38,6 +38,7 @@ use tokio_tungstenite::{
     WebSocketStream,
 };
 use tokio_util::sync::CancellationToken;
+use yinz_runtime::errors::prelude::{Context as _, FatalError as _};
 use yinz_types::{
     agent::control::{AgentOutcome, AgentResponse, TerminalFrame, WebTerminalInput},
     web::{WebAuth, WebMethod, WebReply, WebRequest},
@@ -64,6 +65,10 @@ const INPUT_BURST: u32 = 200;
 const INPUT_BACKLOG: usize = 64;
 /// A pane mid-escape cannot snapshot yet. Retry shortly.
 const NO_FRAME_RETRY: Duration = Duration::from_millis(50);
+/// An empty read that returns this early was not held: the owning screen answers at once
+/// when its parked reads are at their limit. Retry at the polling client's pace instead.
+const UNHELD_READ: Duration = Duration::from_millis(READ_WAIT_MS as u64 / 2);
+const UNHELD_RETRY: Duration = Duration::from_millis(250);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Close codes the client maps to its states. 1001 resumes; 1013 retries later.
@@ -334,19 +339,22 @@ async fn serve(state: &Arc<State>, sink: &mut Sink, stream: &mut Stream) -> End 
     // client learns why instead of seeing the connection reset.
     let first_message = FIRST_MESSAGE_TIMEOUT.min(state.settings.header_timeout / 2);
     let hello = match tokio::time::timeout(first_message, next_text(stream)).await {
-        Err(_) => return close(code::UNAUTHENTICATED, "authentication timeout").into(),
+        // A late first message says nothing about its credentials. 4401 would make the
+        // client discard its session, so ask it to retry instead.
+        Err(_) => return close(code::TRY_AGAIN, "authentication timeout").into(),
         Ok(Err(end)) => return end,
-        Ok(Ok(text)) => text,
+        // Zeroized on every path, including a message that fails to parse.
+        Ok(Ok(text)) => Zeroizing::new(text),
     };
     let Ok(Hello {
         token,
         agent,
         after,
-    }) = serde_json::from_str::<Hello>(&hello)
+    }) = serde_json::from_str::<Hello>(hello.as_str())
     else {
         return close(code::INVALID, "invalid first message").into();
     };
-    drop(Zeroizing::new(hello));
+    drop(hello);
     let token = Zeroizing::new(token);
     let session = match authenticate(state, token).await {
         Ok(session) => session,
@@ -366,8 +374,18 @@ async fn serve(state: &Arc<State>, sink: &mut Sink, stream: &mut Stream) -> End 
             Ok(Err(refusal)) if refusal.code == "target_changed" => {
                 return close(code::TARGET_CHANGED, "target changed").into()
             },
+            // A live agent snapshot that timed out is transient, not a refusal: 4403
+            // would keep the client polling for the rest of the view.
+            Ok(Err(refusal)) if refusal.code == "unavailable" => {
+                return close(code::TRY_AGAIN, "terminal unavailable").into()
+            },
             Ok(Err(_)) => return close(code::REFUSED, "terminal refused").into(),
-            Err(_) => return close(code::FAILED, "terminal unavailable").into(),
+            Err(error) => {
+                Err::<(), _>(error)
+                    .context("open a native web terminal")
+                    .non_fatal();
+                return close(code::FAILED, "terminal unavailable").into();
+            },
         };
     if sink.send(frame_message(&first)).await.is_err() {
         return End::Gone;
@@ -385,8 +403,10 @@ async fn authenticate(state: &Arc<State>, token: Zeroizing<String>) -> Result<Se
             },
             Ok(Err(_)) | Err(_) => return Err(close(code::TRY_AGAIN, "sessions unavailable")),
         };
+    // The session's API budget refills within a second or two; 4429 would keep the
+    // client polling, which spends more of it.
     if state.auth.touch(&session).is_err() {
-        return Err(close(code::RATE_LIMITED, "rate limited"));
+        return Err(close(code::TRY_AGAIN, "rate limited"));
     }
     Ok(session)
 }
@@ -500,19 +520,28 @@ async fn read_frames(
         let reader = terminal.clone();
         let cursor = after.clone();
         let wait_ms = if settle { 1 } else { READ_WAIT_MS };
-        let Ok(response) =
-            tokio::task::spawn_blocking(move || reader.read(Some(cursor), wait_ms)).await
-        else {
-            let mut response = AgentResponse::new(AgentOutcome::Failed);
-            response.message = Some("terminal reader stopped".into());
-            let _ = frames.send(response).await;
-            return;
-        };
+        let started = tokio::time::Instant::now();
+        let response =
+            match tokio::task::spawn_blocking(move || reader.read(Some(cursor), wait_ms)).await {
+                Ok(response) => response,
+                Err(error) => {
+                    Err::<(), _>(error)
+                        .context("read a native web terminal")
+                        .non_fatal();
+                    let mut response = AgentResponse::new(AgentOutcome::Failed);
+                    response.message = Some("terminal reader stopped".into());
+                    let _ = frames.send(response).await;
+                    return;
+                },
+            };
         match (&response.outcome, &response.terminal) {
             (AgentOutcome::Ok, Some(frame))
                 if !settle && !frame.snapshot && frame.data.is_empty() =>
             {
                 after.clone_from(&frame.cursor);
+                if started.elapsed() < UNHELD_READ {
+                    tokio::time::sleep(UNHELD_RETRY).await;
+                }
             },
             (AgentOutcome::Ok, Some(frame)) => {
                 after.clone_from(&frame.cursor);
@@ -542,7 +571,12 @@ async fn write_input(
         let writer = terminal.clone();
         let response = tokio::task::spawn_blocking(move || writer.input(data))
             .await
-            .unwrap_or_else(|_| AgentResponse::new(AgentOutcome::Failed));
+            .unwrap_or_else(|error| {
+                Err::<(), _>(error)
+                    .context("write a native web terminal")
+                    .non_fatal();
+                AgentResponse::new(AgentOutcome::Failed)
+            });
         if response.outcome != AgentOutcome::Ok {
             let _ = failures.send(response).await;
             return;
@@ -627,8 +661,12 @@ async fn relay(
                 }
                 let auth = state.auth.clone();
                 let id = session.id.clone();
-                if !service::file_work(state, move || auth.still_valid(&id)).await.unwrap_or(false) {
-                    return close(code::UNAUTHENTICATED, "session ended").into();
+                match service::file_work(state, move || auth.still_valid(&id)).await {
+                    Ok(Some(true)) => {},
+                    Ok(Some(false)) => return close(code::UNAUTHENTICATED, "session ended").into(),
+                    // An unreadable store says nothing about the session. 4401 would make
+                    // the client discard it; reconnecting authenticates afresh.
+                    Ok(None) | Err(()) => return close(code::TRY_AGAIN, "sessions unavailable").into(),
                 }
             },
         }

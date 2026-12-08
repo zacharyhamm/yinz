@@ -414,7 +414,8 @@ async fn terminal_socket_requires_a_first_message() {
     let (backend, _frames) = Fake::new();
     let served = serve(backend).await;
     let mut client = connect(served.addr).await;
-    assert_eq!(close_code(&mut client).await, code::UNAUTHENTICATED);
+    // A late first message is retried, not treated as an ended session.
+    assert_eq!(close_code(&mut client).await, code::TRY_AGAIN);
     served.server.stop();
 }
 

@@ -32,6 +32,11 @@ const streamPath = '/api/agent/term/socket';
 const pollCodes = new Set([4400, 4403, 4429]);
 const retryCodes = new Set([1001, 1013]);
 const maxRetryMs = 30000;
+// A stream that stayed up this long after its first frame resumes without backoff. One
+// that fails sooner, such as a peer that cannot hold reads, backs off as it repeats.
+const stableStreamMs = 10000;
+// WebSocket.OPEN, without the global: browsers without WebSocket poll instead.
+const socketOpen = 1;
 
 // The terminal palette in yinz-config/assets/themes/swamp.kdl.
 const swampTheme = {
@@ -236,18 +241,25 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
       // A stream the server answered resumes after a failure. One it closed
       // unanswered, or whose upgrade failed, falls back to polling.
       let answered = false;
-      // Frames are written one at a time, in arrival order.
+      let firstFrameAt = null;
+      // Frames are written one at a time, in arrival order. A step that throws must
+      // not skip later frames or the close: resume from the cursor before it instead.
       let chain = Promise.resolve();
+      const enqueue = (step) => {
+        chain = chain.then(step).catch(() => {
+          if (stream === opened) ws.close();
+        });
+      };
       ws.addEventListener('message', (event) => {
         let message = null;
         try {
           message = JSON.parse(event.data);
         } catch { /* Ignored; the server closes a stream it cannot continue. */ }
-        chain = chain.then(async () => {
+        enqueue(async () => {
           if (!current()) return;
           if (message?.type === 'frame' && message.terminal) {
             answered = true;
-            retries = 0;
+            if (firstFrameAt === null) firstFrameAt = Date.now();
             setStreamError('');
             await active.apply(message.terminal, current);
           } else if (message?.type === 'error') {
@@ -262,11 +274,12 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
         });
       });
       ws.addEventListener('close', ({ code }) => {
-        chain = chain.then(() => {
+        enqueue(() => {
           if (stream !== opened) return;
           stream = null;
           pause();
           if (controller.signal.aborted) return;
+          if (firstFrameAt !== null && Date.now() - firstFrameAt >= stableStreamMs) retries = 0;
           if (code === 4409) active.targetGone();
           else if (code === 4401) opened.unauthenticated();
           else if (pollCodes.has(code) || (!answered && !retryCodes.has(code))) poll();
@@ -303,7 +316,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
     function scheduleWrite() {
       if (!active.accepting) return;
       // Quick keys keep their route, after the input queued ahead of them.
-      while (stream?.ws.readyState === WebSocket.OPEN && !active.sending && active.queue[0]?.key === undefined && active.queue.length) {
+      while (stream?.ws.readyState === socketOpen && !active.sending && active.queue[0]?.key === undefined && active.queue.length) {
         stream.ws.send(JSON.stringify({ type: 'input', data: encode(active.queue.shift()) }));
       }
       if (active.sending || timer || !active.queue.length) return;
