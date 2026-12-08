@@ -571,9 +571,19 @@ const INIT = `(() => {
 class Guard {
   constructor() {
     this.problems = [];
+    // Console errors a scenario provokes on purpose, and those it has seen.
+    this.expected = [];
+    this.seen = [];
   }
   add(text) {
     this.problems.push(redact(text).slice(0, 400));
+  }
+  expect(pattern) {
+    this.expected.push(pattern);
+  }
+  console(text) {
+    if (this.expected.some((pattern) => pattern.test(text))) this.seen.push(redact(text).slice(0, 400));
+    else this.add(`console error: ${text}`);
   }
 }
 
@@ -612,7 +622,7 @@ const FONT_NAVIGATION_ABORT = /downloadable font: download failed .*status=21523
 function attachPage(page, guard) {
   page.on('pageerror', (e) => guard.add(`pageerror: ${e.message}`));
   page.on('console', (m) => {
-    if (m.type() === 'error' && !FONT_NAVIGATION_ABORT.test(m.text())) guard.add(`console error: ${m.text()}`);
+    if (m.type() === 'error' && !FONT_NAVIGATION_ABORT.test(m.text())) guard.console(m.text());
   });
   page.on('response', (r) => {
     const u = new URL(r.url());
@@ -3099,6 +3109,11 @@ async function groupHistoryScroll(open) {
       row(fx, `live:dev:${30 + index * 20 + i}`, 'idle', { tab_group })));
   fx.rows = cards.flat();
   await openList(page);
+  // The cards use both Terminess subsets. A subset that swaps in after a scroll
+  // shifts the rows (Firefox anchors the offset by a few pixels), so the saved
+  // offsets would differ from the requested ones. Measure after both arrive.
+  await waitForAppFont(page);
+  await waitForAppFont(page, 'U+100-10FFFF');
 
   function expectOffset(id, top, description) {
     return until(description, async () =>
@@ -6523,8 +6538,17 @@ async function sectionsPhoneNavigation(open) {
   await focusedOn(page, 'main', 'section Back focuses the list');
 }
 
+// A failed section shows a generic banner; its cause goes to the console.
+const SECTION_FAILURE = /^yinz: section "[a-z0-9-]+" failed:/;
+async function sectionFailureLogged(guard, id, what) {
+  const prefix = `yinz: section "${id}" failed:`;
+  const before = guard.seen.filter((text) => text.startsWith(prefix)).length;
+  return () => until(`${what} reaches the console`, () => guard.seen.filter((text) => text.startsWith(prefix)).length > before);
+}
+
 async function sectionsPhoneLinksAndSignOut(open) {
-  const { context, page } = await open({ viewport: { width: 390, height: 844 } });
+  const { context, page, guard } = await open({ viewport: { width: 390, height: 844 } });
+  guard.expect(SECTION_FAILURE);
   const deep = `#/s/fixture/${ENCODED}`;
   await openApp(page, deep, { remember: true });
   await fixtureReady(page, ENCODED);
@@ -6569,9 +6593,14 @@ async function sectionsPhoneLinksAndSignOut(open) {
   await signIn(page);
   await page.goto(`${ORIGIN}/#/s/nope`);
   await until('an unregistered section opens Agents', async () => hashOf(page).startsWith('#/g/') && await exists(page, 'li.agent-card'));
-  for (const [hash, what] of [['#/s/fixture-broken', 'module load failure'], ['#/s/fixture/throw', 'mount failure']]) {
+  for (const [hash, id, what] of [['#/s/fixture-broken', 'fixture-broken', 'module load failure'], ['#/s/fixture/throw', 'fixture', 'mount failure']]) {
+    const logged = await sectionFailureLogged(guard, id, what);
     await page.goto(`${ORIGIN}/${hash}`);
     await textUntil(page, '#section-error', 'could not be shown.', `${what} is contained`);
+    await logged();
+    if (what === 'mount failure') {
+      check(guard.seen.some((text) => text.includes('fixture mount failure')), `the console lacks the mount failure's cause: ${JSON.stringify(guard.seen)}`);
+    }
     check(!await exists(page, '#fixture-heading'), `${what} left module content`);
     await page.click('#section-error-agents');
     await until(`${what}: Back to Agents`, async () => hashOf(page).startsWith('#/g/') && await exists(page, 'li.agent-card'));
@@ -6579,8 +6608,11 @@ async function sectionsPhoneLinksAndSignOut(open) {
   }
   await page.goto(`${ORIGIN}/#/s/fixture`);
   await fixtureReady(page, '');
+  const updateLogged = await sectionFailureLogged(guard, 'fixture', 'update failure');
   await page.click('#fixture-throw');
   await textUntil(page, '#section-error', 'Fixture could not be shown.', 'an update failure is contained');
+  await updateLogged();
+  check(guard.seen.some((text) => text.includes('fixture update failure')), `the console lacks the update failure's cause: ${JSON.stringify(guard.seen)}`);
   await noHorizontalOverflow(page, 'section error');
   await touchTargets(page, 'section error');
 }
@@ -6608,6 +6640,66 @@ async function sectionsSplit(open) {
     decodeURIComponent(hashOf(page)).includes('live:dev:8') && !await exists(page, '#detail-back'));
 }
 
+// A section keeps its scroll offset across a Timeline or Agents visit, like the
+// Agents list. The fixture's 'long' rows render only after its status reply, so
+// the restore has to follow the module's content.
+async function sectionScrollTop(page) {
+  return page.evaluate(() => (document.querySelector('.section-workbench > .section-main') ?? document.scrollingElement).scrollTop);
+}
+
+async function scrollSectionTo(page, top) {
+  await page.evaluate((y) => (document.querySelector('.section-workbench > .section-main') ?? document.scrollingElement)
+    .scrollTo({ top: y, behavior: 'instant' }), top);
+  const reached = await sectionScrollTop(page);
+  check(Math.abs(reached - top) < 2, `the long section did not scroll (${reached})`);
+}
+
+async function longSectionReady(page) {
+  await fixtureReady(page, 'long');
+  await until('long section rows', async () => await page.locator('#fixture-rows li').count() === 80);
+}
+
+async function sectionScrollRestored(page, top, what) {
+  await longSectionReady(page);
+  await until(what, async () => Math.abs(await sectionScrollTop(page) - top) < 2);
+}
+
+// Element.click() leaves the offset alone; Playwright's click would scroll the button into view.
+const clickInPlace = (page, id) => page.evaluate((i) => document.getElementById(i).click(), id);
+
+async function sectionsScrollReturn(open, viewport) {
+  const { page } = await open({ viewport });
+  await openList(page);
+  await page.evaluate(() => { location.hash = '#/s/fixture/long'; });
+  await longSectionReady(page);
+  // A late font subset would shift the rows after the scroll (see groupHistoryScroll).
+  await waitForAppFont(page);
+  await waitForAppFont(page, 'U+100-10FFFF');
+  const top = 900;
+  await scrollSectionTo(page, top);
+
+  await clickInPlace(page, 'fixture-timeline');
+  await until('Timeline from the long section', async () => hashOf(page) === detailHash() && await exists(page, '#timeline .event'));
+  await page.click('#detail-back');
+  await sectionScrollRestored(page, top, 'Back to the section restores its offset');
+
+  await clickInPlace(page, 'fixture-timeline');
+  await until('Timeline again', () => exists(page, '#timeline .event'));
+  await page.goBack();
+  await sectionScrollRestored(page, top, 'browser Back restores the section offset');
+
+  await clickInPlace(page, 'fixture-agents');
+  await until('openAgents from the long section', () => exists(page, 'li.agent-card'));
+  await page.goBack();
+  await sectionScrollRestored(page, top, 'Back from Agents restores the section offset');
+
+  // A subpath entry keeps its own offset too.
+  await clickInPlace(page, 'fixture-runs');
+  await fixtureReady(page, 'runs/42');
+  await page.goBack();
+  await sectionScrollRestored(page, top, 'Back from a subpath restores the section offset');
+}
+
 async function trailingControlsVisible(page, where, ids) {
   const bad = await page.evaluate((ids) => ids.filter((id) => {
     const node = document.getElementById(id);
@@ -6619,7 +6711,8 @@ async function trailingControlsVisible(page, where, ids) {
 }
 
 async function sectionsDesktop(open) {
-  const { page } = await open({ viewport: { width: 1280, height: 800 } });
+  const { page, guard } = await open({ viewport: { width: 1280, height: 800 } });
+  guard.expect(SECTION_FAILURE);
   await openList(page);
   check(JSON.stringify(await navLabels(page, '#workbench-bar')) === JSON.stringify(SECTION_LABELS), 'bar does not list Agents then sections');
   check(await page.locator('#workbench-bar [data-section-home]').getAttribute('aria-current') === 'page', 'Agents is not current in the bar');
@@ -6632,8 +6725,10 @@ async function sectionsDesktop(open) {
   }
   await noHorizontalOverflow(page, 'desktop section');
 
+  const brokenLogged = await sectionFailureLogged(guard, 'fixture-broken', 'broken section');
   await page.click('#workbench-bar [data-section-nav="fixture-broken"]');
   await textUntil(page, '#section-error', 'Broken fixture could not be shown.', 'broken section through the bar');
+  await brokenLogged();
   await focusedOn(page, 'section-main', 'switching sections focuses the section');
   await page.click('#workbench-bar [data-section-nav="fixture"]');
   await fixtureReady(page, '');
@@ -7219,6 +7314,8 @@ async function main() {
     await scenario('sections phone direct links, sign-out, 401 and failures', sectionsPhoneLinksAndSignOut);
     await scenario('sections split Timeline round trip', sectionsSplit);
     await scenario('sections desktop bar, focus, capacity and sign-out', sectionsDesktop);
+    await scenario('sections phone scroll position after Back', (open) => sectionsScrollReturn(open, { width: 390, height: 844 }));
+    await scenario('sections desktop scroll position after Back', (open) => sectionsScrollReturn(open, { width: 1280, height: 800 }));
     return;
   }
   await scenario('default app has no section navigation', defaultNoSections);

@@ -26,15 +26,30 @@ export function mount(element, ctx) {
   const segments = text(doc, 'p', 'fixture-segments');
   const status = text(doc, 'p', 'fixture-status');
   const mounts = text(doc, 'p', 'fixture-mounts');
+  // At 'long' the rows appear only after the status reply, like a run list.
+  const rows = text(doc, 'ol', 'fixture-rows');
+  let loaded = false;
+  const showRows = () => {
+    const count = loaded && ctx.route.path === 'long' ? 80 : 0;
+    if (rows.children.length === count) return;
+    rows.replaceChildren(...Array.from({ length: count }, (_, i) => {
+      const item = doc.createElement('li');
+      item.textContent = `Fixture row ${i + 1}`;
+      return item;
+    }));
+  };
   const show = (route) => {
     path.textContent = route.path;
     segments.textContent = JSON.stringify(route.path ? route.path.split('/').map(decodeURIComponent) : []);
+    showRows();
   };
   async function loadStatus() {
     status.textContent = 'Loading status…';
     const reply = await ctx.api.get('/api/fixture-section/status');
     if (ctx.signal.aborted) return;
     status.textContent = reply.ok ? `Signed in as ${reply.data.label}` : `Status failed: ${reply.status}`;
+    loaded = true;
+    showRows();
   }
   async function openFirstTimeline() {
     const reply = await ctx.api.get('/api/agents');
@@ -54,6 +69,7 @@ export function mount(element, ctx) {
     button(doc, 'fixture-timeline', 'Open Timeline', openFirstTimeline),
     button(doc, 'fixture-agents', 'Agents', () => ctx.openAgents()),
     button(doc, 'fixture-throw', 'Throw', () => ctx.navigate('throw')),
+    rows,
   );
   element.append(root);
   const count = Number(doc.body.dataset.fixtureMounts || 0) + 1;

@@ -8,7 +8,7 @@ import { cardDetail, detailCardRow, peerRow, parseHash, entryState, groupHash, v
 import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, usePoller, cx } from './views/ui.js';
 import { groupAgents, visibleListCardControl, visibleListPosition, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
-import { SectionPage } from './views/section.js';
+import { SectionPage, visibleSectionPosition } from './views/section.js';
 import { useNotifications } from './views/notifications.js';
 import { useSiriOperation } from './views/siri.js';
 import { TimelineCache } from './timeline.js';
@@ -63,8 +63,15 @@ window.addEventListener('storage', (event) => {
 });
 
 const submissions = createSubmissions({ storage: session, api });
-// Keep the offsets per history entry so revisiting a group can have its own position.
+// Keep the offsets per history entry so revisiting a group can have its own
+// position. A section entry keeps its section's offset ({ section, top }).
 const listScroll = new Map();
+const visiblePosition = () => visibleSectionPosition() ?? visibleListPosition();
+// A section offset belongs to a section page; the list reads only group offsets.
+function entryPosition(entry, route) {
+  const saved = listScroll.get(entry);
+  return saved?.section === undefined || route.view === 'section' ? saved : undefined;
+}
 const documentId = crypto.getRandomValues(new Uint32Array(4)).join('-');
 let lastEntry = null;
 let lastHash = window.location.hash;
@@ -330,16 +337,17 @@ function App({ initialNotice }) {
       navigationVersion.current += 1;
       const previousEntry = lastEntry;
       const pushed = markEntry();
-      const position = capturedScroll ?? (pushed ? visibleListPosition() : null);
+      const position = capturedScroll ?? (pushed ? visiblePosition() : null);
       if (position) listScroll.set(previousEntry, position);
       lastHash = hash;
+      const next = currentRoute();
       // `from` names the view being left, so views can move focus when the
       // control that navigated is gone (sections, and Agents or Timeline after one).
-      setRoute({ ...currentRoute(), navigation: { pushed, position: listScroll.get(lastEntry), from: shownView.current } });
+      setRoute({ ...next, navigation: { pushed, position: entryPosition(lastEntry, next), from: shownView.current } });
     }
     function onPop() {
-      // Native restoration runs after popstate, while the outgoing group is still rendered.
-      outgoingScroll = visibleListPosition();
+      // Native restoration runs after popstate, while the outgoing group or section is still rendered.
+      outgoingScroll = visiblePosition();
       // Traversing multiple entries can land on the same URL without a hashchange.
       if (window.location.hash === lastHash) sameHashFrame = window.requestAnimationFrame(onHash);
     }

@@ -1,7 +1,7 @@
 // A registered plugin section: the app's chrome around a same-origin module.
 // Below the desktop tier the page has a header with Back and the shared Menu;
 // at desktop width it keeps the workbench command bar in section mode.
-import { createSectionContext, createSectionHost } from '../section-host.js';
+import { createSectionContext, createSectionHost, restoreScroll } from '../section-host.js';
 import { Banner, cx, html, useEffect, useLayoutEffect, useRef, useState } from './ui.js';
 import { ShellMenu } from './shell.js';
 import { WorkbenchBar } from './topbar.js';
@@ -16,6 +16,31 @@ const modules = new Map();
 // counterpart (same id) or to the section's main region.
 const TIER_CHROME = '#section-header, #workbench-bar, #sheet-menu, #sheet-siri, #sheet-logout-all';
 
+// At desktop width the section's main region scrolls; below it the document does.
+export function sectionScrollPort() {
+  return document.querySelector('.section-workbench > .section-main') ?? document.scrollingElement;
+}
+
+// The app records this per history entry, as it does the Agents list position.
+export function visibleSectionPosition() {
+  const view = document.querySelector('.section-view');
+  return view ? { section: view.dataset.section, top: sectionScrollPort().scrollTop } : null;
+}
+
+// Restoring waits for the module's content to grow, and stops on user input.
+const USER_INPUT = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+function watchContent(element) {
+  return (attempt, cancel) => {
+    const observer = typeof ResizeObserver === 'function' && element ? new ResizeObserver(attempt) : null;
+    observer?.observe(element);
+    for (const type of USER_INPUT) window.addEventListener(type, cancel, { capture: true, passive: true });
+    return () => {
+      observer?.disconnect();
+      for (const type of USER_INPUT) window.removeEventListener(type, cancel, { capture: true });
+    };
+  };
+}
+
 export function SectionPage({ env, route, section, tiers }) {
   const [tier, setTier] = useState(tiers.current);
   const desktop = tier === 'desktop';
@@ -28,6 +53,8 @@ export function SectionPage({ env, route, section, tiers }) {
   const host = useRef(null);
   const pendingFocus = useRef(null);
   const handledNavigation = useRef(null);
+  const restoredNavigation = useRef(null);
+  const cancelRestore = useRef(null);
   const shownSection = useRef(null);
   const routePath = useRef(route.path);
   routePath.current = route.path;
@@ -78,6 +105,21 @@ export function SectionPage({ env, route, section, tiers }) {
   useLayoutEffect(() => {
     host.current?.update(route.path);
   }, [route.path]);
+
+  // Back or Forward to a section entry restores the offset it had when the
+  // user left it, as the Agents list does. The module renders after mount, so
+  // the restore follows its content until the offset is reachable.
+  useLayoutEffect(() => {
+    const { navigation } = route;
+    if (!navigation || restoredNavigation.current === navigation) return;
+    restoredNavigation.current = navigation;
+    cancelRestore.current?.();
+    cancelRestore.current = null;
+    const saved = navigation.position;
+    if (saved?.section !== section.id || !Number.isFinite(saved.top)) return;
+    cancelRestore.current = restoreScroll({ port: sectionScrollPort, top: saved.top, watch: watchContent(mountPoint.current) });
+  }, [route, section.id]);
+  useLayoutEffect(() => () => cancelRestore.current?.(), []);
 
   // Entering a section, or switching sections, unmounts the control that was
   // used, so focus moves to the section. Loads, reloads, replaced entries and

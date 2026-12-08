@@ -18,10 +18,13 @@ function apiPath(path) {
 }
 
 // Modules may pass only a signal and a bounded timeout, so they cannot turn
-// off authentication or the signed-in app's 401 handling.
+// off authentication or the signed-in app's 401 handling. `release` removes
+// the listeners that combine a module signal with the mount's; call it when
+// the request settles so a long-lived mount does not collect one per request.
 function requestOptions(options, signal) {
   const own = options && typeof options === 'object' ? options : {};
   const result = {};
+  let release = () => {};
   const timeout = own.timeoutMs;
   if (Number.isFinite(timeout)) result.timeoutMs = Math.min(300000, Math.max(1000, Math.round(timeout)));
   const extra = own.signal;
@@ -32,12 +35,28 @@ function requestOptions(options, signal) {
     else {
       signal.addEventListener('abort', abort, { once: true });
       extra.addEventListener('abort', abort, { once: true });
+      release = () => {
+        signal.removeEventListener('abort', abort);
+        extra.removeEventListener('abort', abort);
+      };
     }
     result.signal = controller.signal;
   } else {
     result.signal = signal;
   }
-  return result;
+  return { options: result, release };
+}
+
+function sendRequest(send, options, signal) {
+  const request = requestOptions(options, signal);
+  let pending;
+  try {
+    pending = send(request.options);
+  } catch (error) {
+    request.release();
+    throw error;
+  }
+  return Promise.resolve(pending).finally(request.release);
 }
 
 /**
@@ -48,10 +67,12 @@ export function createSectionContext({ env, section, controller }) {
   const live = () => controller.active;
   const api = Object.freeze({
     get(path, options) {
-      return env.api.get(apiPath(path), requestOptions(options, controller.signal));
+      const url = apiPath(path);
+      return sendRequest((request) => env.api.get(url, request), options, controller.signal);
     },
     post(path, body, options) {
-      return env.api.post(apiPath(path), body, requestOptions(options, controller.signal));
+      const url = apiPath(path);
+      return sendRequest((request) => env.api.post(url, body, request), options, controller.signal);
     },
   });
   const visibility = Object.freeze({
@@ -117,19 +138,29 @@ function describe(error) {
   return error instanceof Error && error.message ? error.message : String(error);
 }
 
+// The page shows only a generic error, so the cause goes to the browser
+// console for the plugin author.
+function logSectionError(error, section) {
+  console.error(`yinz: section "${section?.id ?? '?'}" failed: ${describe(error)}`, error);
+}
+
 /**
- * createSectionHost({ importModule, element, makeContext, onState, cache })
+ * createSectionHost({ importModule, element, makeContext, onState, cache, logError })
  * - importModule(url) returns a promise of the module namespace.
  * - makeContext(controller) builds ctx (createSectionContext in the app).
  * - onState({ status: 'loading'|'ready'|'error', error? }) reports changes.
  * - cache maps module URL to its import promise; share it to import once.
+ * - logError(error, section) reports the original failure (logSectionError by default).
  */
-export function createSectionHost({ importModule, element, makeContext, onState = () => {}, cache = new Map() }) {
+export function createSectionHost({
+  importModule, element, makeContext, onState = () => {}, cache = new Map(), logError = logSectionError,
+}) {
   let generation = 0;
   let mounted = null; // { controller, instance }
   let path = '';
   let state = null;
   let closed = false;
+  let current = null; // { url, section }
 
   function report(next) {
     state = next;
@@ -137,6 +168,11 @@ export function createSectionHost({ importModule, element, makeContext, onState 
   }
 
   function fail(error) {
+    try {
+      logError(error, current?.section);
+    } catch {
+      // Reporting must not turn a contained failure into an uncaught one.
+    }
     report({ status: 'error', error: describe(error) });
   }
 
@@ -151,10 +187,10 @@ export function createSectionHost({ importModule, element, makeContext, onState 
 
   // Returns false when the module's cleanup threw.
   function teardown() {
-    const current = mounted;
+    const previous = mounted;
     mounted = null;
-    if (!current) return true;
-    const { controller, instance } = current;
+    if (!previous) return true;
+    const { controller, instance } = previous;
     deactivate(controller);
     try {
       instance.unmount?.();
@@ -206,8 +242,6 @@ export function createSectionHost({ importModule, element, makeContext, onState 
     report({ status: 'ready' });
   }
 
-  let current = null; // { url, section }
-
   return {
     get state() {
       return state;
@@ -247,4 +281,40 @@ export function createSectionHost({ importModule, element, makeContext, onState 
       current = null;
     },
   };
+}
+
+/**
+ * Restores a scroll offset once the content is tall enough to reach it.
+ * A section's module renders after mount, often after its own requests, so a
+ * single scrollTo on return would clamp to the top. Each attempt scrolls
+ * `port()` to `top`; the restore ends when the offset is reached, when
+ * `watch` reports user input (its `cancel`), after `timeoutMs`, or when the
+ * returned function is called.
+ * - port() returns the scroll container (or null while it is absent).
+ * - watch(attempt, cancel) calls attempt when the content may have grown and
+ *   returns a function that stops watching.
+ */
+export function restoreScroll({ port, top, watch, timeoutMs = 10000, timers = globalThis }) {
+  let finished = false;
+  let unwatch = null;
+  let timer = null;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    timers.clearTimeout(timer);
+    unwatch?.();
+  };
+  const attempt = () => {
+    if (finished) return;
+    const element = port();
+    if (!element) return;
+    element.scrollTo({ top, behavior: 'instant' });
+    if (Math.abs(element.scrollTop - top) <= 1) finish();
+  };
+  timer = timers.setTimeout(finish, timeoutMs);
+  const stop = watch(attempt, finish);
+  if (finished) stop?.();
+  else unwatch = stop;
+  attempt();
+  return finish;
 }

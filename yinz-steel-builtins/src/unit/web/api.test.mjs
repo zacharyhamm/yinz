@@ -661,7 +661,19 @@ test('static tree stays within served limits and CSP policy', () => {
     assert.ok(!/\.innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(s), `HTML sink in ${rel}`);
     assert.ok(!/\bstyle\s*=|\bstyle:\s|setAttribute\(\s*['"]style|\.style\./.test(s), `inline style in ${rel}`);
     assert.ok(!/\son[a-z]+\s*=\s*["']/.test(s), `on* attribute markup in ${rel}`);
-    assert.ok(!/console\.(log|info|debug|warn|error)/.test(s), `console logging in ${rel}`);
+    const logging = [...s.matchAll(/console\.(log|info|debug|warn|error)/g)];
+    if (rel !== 'section-host.js') {
+      assert.equal(logging.length, 0, `console logging in ${rel}`);
+      continue;
+    }
+    // Exactly one audited sink: a failed plugin section's own error, which the
+    // page replaces with a generic banner. Credentials never reach it.
+    const reporter = 'function logSectionError(error, section) {';
+    const start = s.indexOf(reporter);
+    const end = start < 0 ? -1 : s.indexOf('\n}\n', start);
+    assert.equal(logging.length, 1, `console logging in ${rel}`);
+    assert.equal(logging[0][0], 'console.error', `console logging in ${rel}`);
+    assert.ok(start >= 0 && logging[0].index > start && logging[0].index < end, `console logging outside logSectionError in ${rel}`);
   }
   const manifest = JSON.parse(fs.readFileSync(path.join(STATIC_DIR, 'manifest.webmanifest'), 'utf8'));
   assert.equal(manifest.start_url, '/');

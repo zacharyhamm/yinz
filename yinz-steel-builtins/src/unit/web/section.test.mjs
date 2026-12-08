@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { flush, staticUrl } from './fakes.mjs';
 
-const { createSectionContext, createSectionHost } = await import(staticUrl('section-host.js'));
+const { createSectionContext, createSectionHost, restoreScroll } = await import(staticUrl('section-host.js'));
 const { parseHash } = await import(staticUrl('app-route.js'));
 
 const SECTION = Object.freeze({ id: 'lab', label: 'Lab', module: '/static/plugins/lab/main.js' });
@@ -40,6 +40,7 @@ function fakeEnv() {
 
 function harness(modules, env = fakeEnv()) {
   const states = [];
+  const logged = [];
   const imports = [];
   const cache = new Map();
   const element = { id: 'mount' };
@@ -53,8 +54,9 @@ function harness(modules, env = fakeEnv()) {
     cache,
     makeContext: (controller) => createSectionContext({ env, section: SECTION, controller }),
     onState: (state) => states.push(state),
+    logError: (error, section) => logged.push([section?.id, error]),
   });
-  return { env, states, imports, element, make };
+  return { env, states, logged, imports, element, make };
 }
 
 function recordingModule({ update = true, failOn } = {}) {
@@ -193,14 +195,66 @@ test('ctx.api allows only /api/ paths, a signal and a bounded timeout', async ()
   assert.equal(get[2].signal, signal);
   assert.deepEqual(post.slice(0, 3), ['post', '/api/fixture', { a: 1 }]);
   assert.equal(post[3].timeoutMs, 300000);
-  // A module signal is combined with the mount's, which aborts on unmount.
+  // A module signal is combined with the mount's, which aborts in-flight requests on unmount.
+  let settle;
+  env.api.get = (path, options) => {
+    env.calls.push(['get', path, options]);
+    return new Promise((resolve) => { settle = resolve; });
+  };
   const own = new AbortController();
-  await api.get('/api/fixture', { signal: own.signal });
+  const pending = api.get('/api/fixture', { signal: own.signal });
   const combined = env.calls[2][2].signal;
   assert.notEqual(combined, signal);
   assert.equal(combined.aborted, false);
   host.close();
   assert.equal(combined.aborted, true);
+  settle({ ok: false });
+  assert.deepEqual(await pending, { ok: false });
+});
+
+function countListeners(target) {
+  const counts = { added: 0, removed: 0 };
+  const add = target.addEventListener.bind(target);
+  const remove = target.removeEventListener.bind(target);
+  target.addEventListener = (...args) => { counts.added += 1; add(...args); };
+  target.removeEventListener = (...args) => { counts.removed += 1; remove(...args); };
+  return counts;
+}
+
+test('ctx.api releases the combining abort listeners when each request settles', async () => {
+  const module = recordingModule();
+  const { env, make } = harness({ [SECTION.module]: module });
+  const host = make();
+  await host.open(SECTION, '');
+  const { api, signal } = module.ctx;
+  const mountListeners = countListeners(signal);
+  const owners = [];
+  for (let i = 0; i < 100; i += 1) {
+    const own = new AbortController();
+    owners.push([own, countListeners(own.signal)]);
+    await (i % 2 ? api.post('/api/fixture', {}, { signal: own.signal }) : api.get('/api/fixture', { signal: own.signal }));
+  }
+  assert.deepEqual(mountListeners, { added: 100, removed: 100 });
+  assert.ok(owners.every(([, counts]) => counts.added === 1 && counts.removed === 1));
+  // A settled request's module signal no longer reaches the request.
+  const [first] = owners[0];
+  const firstCombined = env.calls[0][2].signal;
+  first.abort();
+  assert.equal(firstCombined.aborted, false);
+
+  // A rejected request and a synchronous throw release them too.
+  env.api.get = () => Promise.reject(new Error('network'));
+  await assert.rejects(api.get('/api/fixture', { signal: new AbortController().signal }), /network/);
+  env.api.post = () => { throw new Error('sync'); };
+  assert.throws(() => api.post('/api/fixture', {}, { signal: new AbortController().signal }), /sync/);
+  assert.deepEqual(mountListeners, { added: 102, removed: 102 });
+  // An already-aborted module signal adds nothing.
+  const aborted = new AbortController();
+  aborted.abort();
+  env.api.get = (_path, options) => Promise.resolve(options.signal.aborted);
+  assert.equal(await api.get('/api/fixture', { signal: aborted.signal }), true);
+  assert.deepEqual(mountListeners, { added: 102, removed: 102 });
+  host.close();
 });
 
 test('import rejection, a missing mount and throwing lifecycles become error states', async () => {
@@ -213,7 +267,7 @@ test('import rejection, a missing mount and throwing lifecycles become error sta
     [recordingModule({ update: false, failOn: 'unmount' }), 'update'],
   ];
   for (const [module, phase] of cases) {
-    const { states, make } = harness({ [SECTION.module]: module });
+    const { states, logged, make } = harness({ [SECTION.module]: module });
     const host = make();
     await host.open(SECTION, '');
     if (phase === 'update') {
@@ -222,6 +276,12 @@ test('import rejection, a missing mount and throwing lifecycles become error sta
     }
     assert.equal(states.at(-1).status, 'error', `${phase}: ${JSON.stringify(states)}`);
     assert.equal(typeof states.at(-1).error, 'string');
+    // The page shows a generic banner, so the original error is reported for the author.
+    assert.equal(logged.length, 1, `${phase}: ${JSON.stringify(logged)}`);
+    assert.equal(logged[0][0], SECTION.id);
+    if (module instanceof Error) assert.equal(logged[0][1], module);
+    else if (module.log) assert.match(logged[0][1].message, /failed$/);
+    else assert.match(String(logged[0][1].message), /mount\(element, ctx\)/);
     host.close();
   }
   // A throwing cleanup on leave is contained too.
@@ -266,4 +326,126 @@ test('a failed mount retries on navigation and late imports after close are igno
   await opened;
   await flush();
   assert.deepEqual(states.slice(before).map((s) => s.status), ['loading']);
+});
+
+test('the default error report goes to console.error with the section id and original error', async () => {
+  const failure = new TypeError('rows is undefined');
+  const calls = [];
+  const original = console.error;
+  console.error = (...args) => calls.push(args);
+  try {
+    const states = [];
+    const host = createSectionHost({
+      importModule: () => Promise.resolve({ mount() { throw failure; } }),
+      element: {},
+      makeContext: () => ({}),
+      onState: (state) => states.push(state),
+    });
+    await host.open(SECTION, '');
+    assert.equal(states.at(-1).status, 'error');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], 'yinz: section "lab" failed: rows is undefined');
+    assert.equal(calls[0][1], failure);
+    host.close();
+  } finally {
+    console.error = original;
+  }
+  // A throwing reporter cannot break containment.
+  const states = [];
+  const host = createSectionHost({
+    importModule: () => Promise.resolve({ mount() { throw failure; } }),
+    element: {},
+    makeContext: () => ({}),
+    onState: (state) => states.push(state),
+    logError: () => { throw new Error('reporter'); },
+  });
+  await host.open(SECTION, '');
+  assert.equal(states.at(-1).status, 'error');
+  host.close();
+});
+
+function fakeTimers() {
+  const timers = new Map();
+  let next = 0;
+  return {
+    timers,
+    setTimeout: (fn, ms) => { next += 1; timers.set(next, { fn, ms }); return next; },
+    clearTimeout: (id) => { timers.delete(id); },
+    fire() { for (const [id, { fn }] of [...timers]) { timers.delete(id); fn(); } },
+  };
+}
+
+function fakePort(height) {
+  return {
+    height,
+    client: 100,
+    scrollTop: 0,
+    scrolls: [],
+    scrollTo({ top }) {
+      this.scrolls.push(top);
+      this.scrollTop = Math.max(0, Math.min(top, this.height - this.client));
+    },
+  };
+}
+
+test('restoreScroll follows growing content until the offset is reachable', () => {
+  const port = fakePort(150);
+  const timers = fakeTimers();
+  let attempt;
+  let unwatched = 0;
+  restoreScroll({ port: () => port, top: 600, timers, watch: (run) => { attempt = run; return () => { unwatched += 1; }; } });
+  assert.equal(port.scrollTop, 50);
+  assert.equal(unwatched, 0);
+  port.height = 400;
+  attempt();
+  assert.equal(port.scrollTop, 300);
+  port.height = 2000;
+  attempt();
+  assert.equal(port.scrollTop, 600);
+  assert.equal(unwatched, 1);
+  assert.equal(timers.timers.size, 0);
+  // Later growth no longer moves the user's view.
+  attempt();
+  assert.deepEqual(port.scrolls, [600, 600, 600]);
+});
+
+test('restoreScroll ends at once when reachable, and on input, timeout or cancel', () => {
+  const ready = fakePort(2000);
+  let unwatched = 0;
+  const watch = () => () => { unwatched += 1; };
+  restoreScroll({ port: () => ready, top: 600, timers: fakeTimers(), watch });
+  assert.equal(ready.scrollTop, 600);
+  assert.equal(unwatched, 1);
+
+  // User input ends the restore before the content arrives.
+  const short = fakePort(150);
+  let attempt;
+  let cancel;
+  restoreScroll({ port: () => short, top: 600, timers: fakeTimers(), watch: (run, stop) => { attempt = run; cancel = stop; return () => { unwatched += 1; }; } });
+  cancel();
+  assert.equal(unwatched, 2);
+  short.height = 2000;
+  attempt();
+  assert.equal(short.scrollTop, 50);
+
+  // The timeout ends it too.
+  const timers = fakeTimers();
+  const slow = fakePort(150);
+  restoreScroll({ port: () => slow, top: 600, timers, timeoutMs: 5000, watch: (run) => { attempt = run; return () => { unwatched += 1; }; } });
+  assert.equal([...timers.timers.values()][0].ms, 5000);
+  timers.fire();
+  assert.equal(unwatched, 3);
+  slow.height = 2000;
+  attempt();
+  assert.equal(slow.scrollTop, 50);
+
+  // The returned function cancels, and a missing port is retried later.
+  let port = null;
+  const stop = restoreScroll({ port: () => port, top: 600, timers: fakeTimers(), watch: (run) => { attempt = run; return () => { unwatched += 1; }; } });
+  port = fakePort(150);
+  attempt();
+  assert.equal(port.scrollTop, 50);
+  stop();
+  stop();
+  assert.equal(unwatched, 4);
 });

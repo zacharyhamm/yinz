@@ -378,8 +378,9 @@ plugin configuration or secrets.
   A link to an unknown section opens Agents. A Timeline opened from a section
   shows **Back to** the section at every width. Entering a section focuses its
   main region; leaving it for Agents or a Timeline focuses the list or the
-  Timeline pane. If a section cannot load, the page says so and offers
-  **Back to Agents** and **Reload**.
+  Timeline pane. Returning to a section by Back keeps its scroll position, as
+  Agents does. If a section cannot load, the page says so and offers
+  **Back to Agents** and **Reload**; the cause is in the browser console.
 - Choose **+ Start agent** in the command bar or **+** in the Agents header,
   even when the list is empty. Choose a provider,
   a registered project, and a checkout by branch and path. A detached checkout

@@ -1536,7 +1536,7 @@ are same-origin, but they are not a stable API.
 
 | `ctx` member | Meaning |
 |---|---|
-| `api.get(path, options)`, `api.post(path, body, options)` | The signed-in app's requests: same token, authorization generation and 401 handling, so an expired sign-in returns to `/login` and back. `path` must start with `/api/`; `options` accepts only `signal` and `timeoutMs` (1–300 s). Results are `{ ok, status, data, … }` as in the app. |
+| `api.get(path, options)`, `api.post(path, body, options)` | The signed-in app's requests: same token, authorization generation and 401 handling, so an expired sign-in returns to `/login` and back. `path` must start with `/api/`; `options` accepts only `signal` and `timeoutMs` (1–300 s); a module `signal` is combined with `ctx.signal` only while that request is in flight. Results are `{ ok, status, data, … }` as in the app. |
 | `section` | `{ id, label }`. |
 | `route.path` | The current subpath, exactly as stored in the URL (`''` at `#/s/<id>`). |
 | `navigate(path, { replace })` | Push (or replace) `#/s/<id>/<path>`; `''` opens the section's root. Throws `TypeError` for a path outside the grammar below. |
@@ -1561,8 +1561,19 @@ entries, the same in-app Back and the same sign-out return. A link to an
 unregistered id, or with a malformed path, opens Agents. If the module fails
 to load, does not export `mount`, or throws from `mount`, `update` or cleanup,
 the page shows an error with **Back to Agents** and **Reload** instead of a
-blank app. Browsers cache a failed module load for the page, so recovery is a
-reload.
+blank app. The page names no cause; the app logs the original error to the
+browser console as `yinz: section "<id>" failed: <message>`, followed by the error itself. Browsers cache a failed
+module load for the page, so recovery is a reload.
+
+Like the Agents list, each section history entry keeps its scroll offset.
+Returning to the entry by browser Back or Forward, **Back to** the section on
+a Timeline, or Back from a subpath restores it. The section's scroll container
+is `#section-main` at 1100 CSS pixels and wider and the document below that.
+Because the module mounts again and often renders after its own requests, the
+app keeps trying while the module's content grows, until the offset is
+reachable, the user scrolls, taps or types, or 10 seconds pass. A module needs
+no code for this, but it should render its content into `element` so the app
+sees it grow.
 
 When the user enters a section, from the navigation or by Back or Forward,
 the app focuses the section's main region (`#section-main`). Loads, reloads
