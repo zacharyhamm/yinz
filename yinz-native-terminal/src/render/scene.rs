@@ -348,14 +348,6 @@ pub(crate) fn notice_scene(
     };
     let background = [35, 29, 23];
     let foreground = [255, 232, 200];
-    let paint = CellPaint {
-        foreground,
-        background,
-        tint: OPAQUE,
-        style: FaceStyle::Regular,
-        draw_glyph: true,
-        hidden: false,
-    };
     let mut used_rows = 0;
     let mut used_columns = 0;
     for line in notice_rows(&text, columns)
@@ -367,38 +359,16 @@ pub(crate) fn notice_scene(
         let mut column = 0;
         for character in line.chars() {
             let width = notice_char_width(character);
-            let cell = RowCell {
-                cell: WireCell {
-                    ch: character as u32,
-                    width: width as u8,
-                    ..WireCell::BLANK
-                },
-                occupancy: if width == 2 {
-                    Occupancy::WideHead
-                } else {
-                    Occupancy::Single
-                },
-                paint,
-                explicit_background: false,
-                on_cursor: false,
-                inverted_by_cursor: false,
-                composing: false,
-                held: false,
-                cluster: false,
-                continuation: false,
-                complex: false,
-                unit_end: 0,
-            };
-            push_glyphs(
+            push_overlay_glyph(
                 &mut scene,
                 cache,
-                &cell,
+                character,
+                width,
                 (
                     (inset + column * metrics.width) as i32,
                     (inset + row * metrics.height) as i32,
                 ),
-                metrics,
-                0,
+                foreground,
             );
             column += width;
         }
@@ -415,6 +385,47 @@ pub(crate) fn notice_scene(
         },
     );
     scene
+}
+
+pub(crate) fn push_overlay_glyph(
+    scene: &mut RowScene,
+    cache: &mut GlyphCache,
+    character: char,
+    width: u32,
+    origin: (i32, i32),
+    foreground: Srgb,
+) {
+    let paint = CellPaint {
+        foreground,
+        background: [0; 3],
+        tint: OPAQUE,
+        style: FaceStyle::Regular,
+        draw_glyph: true,
+        hidden: false,
+    };
+    let cell = RowCell {
+        cell: WireCell {
+            ch: character as u32,
+            width: width as u8,
+            ..WireCell::BLANK
+        },
+        occupancy: if width == 2 {
+            Occupancy::WideHead
+        } else {
+            Occupancy::Single
+        },
+        paint,
+        explicit_background: false,
+        on_cursor: false,
+        inverted_by_cursor: false,
+        composing: false,
+        held: false,
+        cluster: false,
+        continuation: false,
+        complex: false,
+        unit_end: 0,
+    };
+    push_glyphs(scene, cache, &cell, origin, cache.metrics(), 0);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

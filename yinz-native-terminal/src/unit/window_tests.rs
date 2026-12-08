@@ -129,7 +129,17 @@ fn switch_peer() -> (
 
 #[cfg(unix)]
 fn switch_app(opts: CliArgs) -> App {
+    let mut app = startup_app(opts, None);
+    // Switch tests begin with an already-visible source pane.
+    app.splash = None;
+    app.splash_frame_presented(Instant::now(), false);
+    app
+}
+
+#[cfg(unix)]
+fn startup_app(opts: CliArgs, duration_secs: Option<u64>) -> App {
     let args = TerminalArgs {
+        duration_secs,
         session_name: Some("source".into()),
         rows: Some(2),
         cols: Some(18),
@@ -8819,7 +8829,7 @@ fn remote_recovery_retry_advances_backoff_without_replaying_held_keys() {
     let early = shown.min(first_delay - Duration::from_millis(1));
     press(&mut window.app, false, false, &retry, early);
     assert_eq!(deadline(&window.app), Some(first_delay));
-    assert!(window.app.recovery_consumed_keys.contains(&physical));
+    assert!(window.app.overlay_consumed_keys.contains(&physical));
     assert!(!window
         .app
         .recovery_overlay(early)
@@ -8842,7 +8852,7 @@ fn remote_recovery_retry_advances_backoff_without_replaying_held_keys() {
         .app
         .dispatch_key(physical, ElementState::Released, false, false, &plain_r, at)
         .unwrap();
-    assert!(!window.app.recovery_consumed_keys.contains(&physical));
+    assert!(!window.app.overlay_consumed_keys.contains(&physical));
     press(&mut window.app, true, false, &retry, at);
     press(&mut window.app, false, true, &retry, at);
     assert_eq!(deadline(&window.app), Some(second_delay));
@@ -9259,7 +9269,7 @@ fn check_recovery_presentation(event_loop: Option<&ActiveEventLoop>) {
     backspace(&mut window.app, ElementState::Released, false);
     assert!(!window
         .app
-        .recovery_consumed_keys
+        .overlay_consumed_keys
         .contains(&PhysicalKey::Code(KeyCode::Backspace)));
     // Even releases of buttons pressed while the overlay was visible are discarded.
     mouse(&mut window, MouseButton::Middle, ElementState::Released);
@@ -11844,4 +11854,126 @@ mod deferred_paste {
             matches!(peer.recv_client_msg().msg(), Some((ClientToServerMsg::Text(s), _)) if s == "new")
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_splash_animates_until_the_live_session_is_revealed() {
+    use crate::testing::painter::Painter;
+    use yinz_client::splash::{DURATION, FRAME_INTERVAL};
+    let mut app = startup_app(Default::default(), None);
+    let (sender, mut peer) = switch_peer();
+    app.sender = Some(sender);
+    let grid = Some(Size {
+        rows: 30,
+        cols: 100,
+    });
+    let extent = (1000, 600);
+    let origin = (5, 7);
+    let now = Instant::now();
+    let first = app.splash_scene(now, grid, extent, origin).unwrap();
+    assert!(first.rects.len() > 1 && !first.glyphs.is_empty());
+    assert_eq!((first.rects[0].x, first.rects[0].y), (-5, -7));
+    let splash = app.splash.as_mut().unwrap();
+    assert_eq!(splash.wake_at(), None);
+    let presented = now + DURATION;
+    splash.presented(presented);
+    assert_eq!(splash.wake_at(), Some(presented + FRAME_INTERVAL));
+    let between_ticks = presented + FRAME_INTERVAL / 2;
+    let cached = app
+        .splash_scene(between_ticks, grid, extent, origin)
+        .unwrap();
+    assert!(std::rc::Rc::ptr_eq(&first, &cached));
+    app.update_fonts(1.1, 1.0);
+    let resized = app
+        .splash_scene(between_ticks, grid, extent, origin)
+        .unwrap();
+    assert!(!std::rc::Rc::ptr_eq(&cached, &resized));
+    app.cache.flush();
+    let renewed = app
+        .splash_scene(between_ticks, grid, extent, origin)
+        .unwrap();
+    assert!(!std::rc::Rc::ptr_eq(&resized, &renewed));
+    let later = presented + DURATION / 2;
+    assert_ne!(
+        app.splash_scene(later, grid, extent, origin).unwrap().rects,
+        first.rects
+    );
+    let frame = Painter::frame(30, 100, |p| {
+        p.full_repaint();
+        p.text(0, 0, "ready");
+    });
+    app.event(
+        WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Middle,
+        },
+        || panic!(),
+    )
+    .unwrap();
+    assert!(app
+        .buttons_pressed_before_repaint
+        .contains(&MouseButton::Middle));
+    app.set_clipboard("hidden paste".into());
+    app.paste().unwrap();
+    app.key_pressed(
+        &keyboard::Press::new(Key::Character("x".into()), ModifiersState::empty()),
+        false,
+    )
+    .unwrap();
+    app.connection_geometry.received_frame = false;
+    app.handshake = session::Handshake::Selected(Default::default(), None);
+    app.handle_frame(&frame, || later).unwrap();
+    assert!(matches!(
+        peer.recv_client_msg().msg().unwrap().0,
+        ClientToServerMsg::RenderFrameAck { .. }
+    ));
+    assert!(!app.pane_ready());
+    assert!(app.splash_scene(later, grid, extent, origin).is_some());
+    assert!(app
+        .splash_scene(presented + DURATION, grid, extent, origin)
+        .is_none());
+    assert!(app.splash.is_none());
+    assert!(app.switch_overlay(extent, origin).is_none());
+    app.draw().unwrap(); // No drawable surface, so input is still blocked.
+    assert!(!app.pane_ready());
+    app.splash_frame_presented(presented + DURATION, false);
+    assert!(app.pane_ready());
+    assert_eq!(app.state.screen().cell(0, 0).character(), 'r');
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_splash_resizes_and_yields_to_small_windows_and_errors() {
+    let mut app = startup_app(Default::default(), None);
+    let now = Instant::now();
+    let scene = |app: &mut App, cols, rows| {
+        app.splash_scene(now, Some(Size { rows, cols }), (800, 600), (0, 0))
+    };
+    assert!(!scene(&mut app, 80, 28).unwrap().glyphs.is_empty());
+    assert!(scene(&mut app, 80, 16).unwrap().glyphs.is_empty());
+    assert!(scene(&mut app, 12, 8).is_none());
+    assert!(scene(&mut app, 80, 28).is_none());
+
+    let mut app = startup_app(Default::default(), None);
+    app.enter_startup_error(anyhow!("startup failed"));
+    assert!(scene(&mut app, 80, 28).is_none());
+    assert!(app.switch_overlay((800, 600), (0, 0)).is_some());
+    assert!(splash::Splash::configured(
+        &Config::default(),
+        &Options {
+            disable_splash_screen: Some(true),
+            ..Default::default()
+        }
+    )
+    .is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_splash_skips_duration_bounded_captures() {
+    let app = startup_app(Default::default(), Some(1));
+    assert!(app.splash.is_none());
+    assert!(app.pane_ready());
 }

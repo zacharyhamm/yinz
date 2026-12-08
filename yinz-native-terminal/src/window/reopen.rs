@@ -98,6 +98,8 @@ impl App {
             .as_ref()
             .map(|name| name.as_str().to_owned())
             .unwrap_or_default();
+        self.splash = None;
+        self.awaiting_live_presentation = false;
         self.settings = state.settings;
         self.paints = state.paints;
         self.zoom = state.zoom;

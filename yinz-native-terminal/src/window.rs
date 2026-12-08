@@ -1,5 +1,6 @@
 mod capture;
 mod paste;
+mod splash;
 use crate::emulation::color::Paints;
 use crate::emulation::screen_buffer::CursorShape;
 use crate::emulation::selection::LocalSelection;
@@ -167,7 +168,7 @@ struct App {
     pending_switch: Option<PendingSwitch>,
     switch_notice: Option<String>,
     canceled_switch_escape: bool,
-    recovery_consumed_keys: HashSet<PhysicalKey>,
+    overlay_consumed_keys: HashSet<PhysicalKey>,
     recorder: Recorder,
     modifiers: ModifiersState,
     alt_keys: keyboard::AltKeys,
@@ -190,6 +191,8 @@ struct App {
     mouse_mode: bool,
     focused: bool,
     pacer: Pacer,
+    splash: Option<splash::Splash>,
+    awaiting_live_presentation: bool,
     cursor_trail: CursorTrail,
     trail_mesh: TrailMesh,
     /// Smooth scrolls of panes whose scrollback offset the session reported.
@@ -1994,6 +1997,11 @@ impl App {
         let middle_click_target = middle_click_target(&options);
         let opening_size = graphical_opening_size(&args);
         let startup_mode = startup_mode(&args, &config.terminal);
+        let splash = if args.duration_secs.is_none() {
+            splash::Splash::configured(&config, &options)
+        } else {
+            None
+        };
         let mut retained = RetainedScene::new();
         retained.set_contrast(config.terminal.minimum_contrast_ratio());
         Ok(Self {
@@ -2001,6 +2009,8 @@ impl App {
             inventory_source: session_requests::Source::new(
                 yinz_types::session_destination::Destination::Local,
             ),
+            awaiting_live_presentation: splash.is_some(),
+            splash,
             inventory_env: Arc::new(config.env),
             updates: None,
             reopen: None,
@@ -2030,7 +2040,7 @@ impl App {
             pending_switch: None,
             switch_notice: None,
             canceled_switch_escape: false,
-            recovery_consumed_keys: HashSet::new(),
+            overlay_consumed_keys: HashSet::new(),
             recorder,
             clipboard: Arc::new(Mutex::new(clipboard())),
             middle_click_target,
@@ -2675,6 +2685,11 @@ impl App {
             },
         };
         let previous_metrics = self.cache.metrics();
+        if !matches!(replacement, FontUpdate::Unchanged)
+            && let Some(splash) = &mut self.splash
+        {
+            splash.invalidate();
+        }
         apply_fonts(
             &mut self.active_fonts,
             &mut self.cache,
@@ -3097,6 +3112,11 @@ impl App {
         let previous_scroll = self.scroll_settings();
         self.inventory_env = Arc::new(reload.env.clone());
         self.middle_click_target = reload.middle_click_target;
+        if !matches!(reload.update, FontUpdate::Unchanged)
+            && let Some(splash) = &mut self.splash
+        {
+            splash.invalidate();
+        }
         reload.apply(
             &mut self.active_fonts,
             &mut self.cache,
@@ -3696,13 +3716,7 @@ impl App {
     }
 
     fn draw(&mut self) -> Result<()> {
-        let extent = self
-            .surfaces
-            .as_ref()
-            .map(|surfaces| surfaces.window.inner_size());
-        if let Some(size) = extent {
-            self.measure_geometry(size)?;
-        }
+        let geometry = self.live_geometry()?;
         let preedit = self.composition.shown();
         self.retained.set_selection(self.selection.range());
         // Synced every frame: a fresh RetainedScene (startup, session switch)
@@ -3736,7 +3750,18 @@ impl App {
         let scrolling = self.build_scroll_layer(Instant::now(), preedit.as_ref());
         let origin = self.content_origin(size);
         let margins = self.padding_margins(size, origin);
-        let notice = self.switch_overlay(size, origin);
+        let splash = self.splash_scene(
+            Instant::now(),
+            geometry.map(|geometry| geometry.grid),
+            size,
+            origin,
+        );
+        let switch = if splash.is_none() {
+            self.switch_overlay(size, origin)
+        } else {
+            None
+        };
+        let notice = splash.as_deref().or(switch.as_ref());
         let trail_active = self.sample_cursor_trail(Instant::now(), preedit.as_ref());
         if let Some(surfaces) = &mut self.surfaces {
             surfaces.renderer.draw_retained(
@@ -3747,7 +3772,7 @@ impl App {
                     origin,
                     margins: &margins,
                     trail: trail_active.then_some(&self.trail_mesh),
-                    notice: notice.as_ref(),
+                    notice,
                     layer: scrolling.then_some(&self.scroll_layer),
                 },
             );
@@ -3767,12 +3792,10 @@ impl App {
                 .context("present native terminal frame")?;
             let presented = Instant::now();
             self.pacer.drawn(presented);
+            self.splash_frame_presented(presented, splash.is_some());
             // A tiny surface can swap successfully with no room to draw its notice.
             // Only an actual notice arms its keys. The replacement frame has no notice.
-            if notice
-                .as_ref()
-                .is_none_or(|notice| !notice.rects.is_empty())
-            {
+            if splash.is_none() && notice.is_none_or(|notice| !notice.rects.is_empty()) {
                 self.recovery_frame_presented(presented);
             }
             if trail_active || scrolling {
@@ -3862,7 +3885,7 @@ impl App {
                 _ => {},
             }
         }
-        let pane_ready = self.connection_geometry.received_frame && !self.recovery_blocks_input();
+        let pane_ready = self.pane_ready();
         match event {
             WindowEvent::CloseRequested => {
                 if !self.cancel_reopen() {
@@ -4145,15 +4168,15 @@ impl App {
             return Ok(());
         }
         if state == ElementState::Released || !repeat {
-            self.recovery_consumed_keys.remove(&physical);
+            self.overlay_consumed_keys.remove(&physical);
         }
         if state == ElementState::Released {
             return Ok(());
         }
         // A held key whose press or repeat was discarded stays local across the swap.
-        if self.recovery_blocks_input() {
-            self.recovery_consumed_keys.insert(physical);
-        } else if self.recovery_consumed_keys.contains(&physical) {
+        if self.recovery_blocks_input() || self.awaiting_live_presentation {
+            self.overlay_consumed_keys.insert(physical);
+        } else if self.overlay_consumed_keys.contains(&physical) {
             return Ok(());
         }
         self.key_pressed_at(press, repeat, now)
@@ -4190,7 +4213,7 @@ impl App {
                 return Ok(());
             }
         }
-        let pane_ready = self.connection_geometry.received_frame;
+        let pane_ready = self.pane_ready();
         if press.logical == Key::Named(NamedKey::Insert) && press.modifiers.shift_key() {
             return self.paste();
         }
@@ -4201,7 +4224,7 @@ impl App {
             || press.modifiers.super_key();
         if shortcut && let Key::Character(key) = &press.logical {
             match key.to_lowercase().as_str() {
-                "c" => {
+                "c" if pane_ready => {
                     if let Some(text) = self.selection.text(self.state.screen()) {
                         self.set_clipboard(text);
                         return Ok(());
@@ -4302,12 +4325,18 @@ impl App {
         }
         Ok(false)
     }
+    fn pane_ready(&self) -> bool {
+        self.connection_geometry.received_frame
+            && !self.awaiting_live_presentation
+            && !self.recovery_blocks_input()
+    }
+
     /// Ctrl+Shift+V, Command+V and Shift+Insert: the regular clipboard.
     fn paste(&mut self) -> Result<()> {
         self.paste_from(ClipboardTarget::Regular)
     }
     fn paste_from(&mut self, target: ClipboardTarget) -> Result<()> {
-        if !self.connection_geometry.received_frame || self.recovery_blocks_input() {
+        if !self.pane_ready() {
             return Ok(());
         }
         if self.paste_worker.pending() {
@@ -4672,6 +4701,13 @@ impl ApplicationHandler<u64> for App {
             self.pacer.schedule();
         }
         let mut wake = self.next_blink;
+        if let Some(at) = self.splash.as_ref().and_then(splash::Splash::wake_at) {
+            if at <= now {
+                self.pacer.schedule();
+            } else {
+                wake = wake.min(at);
+            }
+        }
         if let Some(opening) = &self.opening {
             let deadline = opening.wake_at();
             if deadline > now {

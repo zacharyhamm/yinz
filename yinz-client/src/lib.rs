@@ -21,7 +21,7 @@ mod nested_reannounce;
 mod render_budget;
 mod router;
 mod screensaver;
-mod splash;
+pub mod splash;
 mod startup;
 mod startup_signals;
 mod stdin_ansi_parser;

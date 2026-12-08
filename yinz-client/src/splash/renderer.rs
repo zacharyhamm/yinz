@@ -211,6 +211,11 @@ impl Renderer {
     }
 
     pub fn frame(&mut self, elapsed: Duration) -> String {
+        self.project_logo(elapsed);
+        self.output()
+    }
+
+    pub(super) fn project_logo(&mut self, elapsed: Duration) {
         self.dots.fill(Dot::default());
         let width = OUTLINES
             .iter()
@@ -235,7 +240,6 @@ impl Renderer {
                 );
             }
         }
-        self.output()
     }
 
     pub fn bouncing_frame(
@@ -261,16 +265,31 @@ impl Renderer {
         self.output()
     }
 
-    fn output(&self) -> String {
-        let [r, g, b] = self.background.map(|c| c.round() as u8);
-        let mut output = format!("\x1b[m\x1b[48;2;{r};{g};{b}m\x1b[2J\x1b[H");
-        for row in 0..self.stage.rows {
-            output.push_str(&format!(
-                "\x1b[{};{}H",
-                self.stage.top + row,
-                self.stage.left
-            ));
-            for col in 0..self.stage.cols {
+    pub(super) fn background_color(&self) -> [u8; 3] {
+        self.background.map(|c| c.round() as u8)
+    }
+
+    pub(super) fn quote_color(&self) -> [u8; 3] {
+        ensure_contrast(
+            self.foreground.map(|c| c.round() as u8),
+            self.background_luminance,
+            self.highlight,
+        )
+    }
+
+    pub(super) fn positioned_quote(&self) -> impl Iterator<Item = (usize, usize, &str)> {
+        self.quote.iter().enumerate().map(|(row, line)| {
+            (
+                self.stage.top + self.stage.rows + row,
+                self.stage.left - 1 + (self.stage.cols - line.width()) / 2,
+                line.as_str(),
+            )
+        })
+    }
+
+    pub(super) fn logo_cells(&self) -> impl Iterator<Item = (usize, usize, char, Option<[u8; 3]>)> {
+        (0..self.stage.rows).flat_map(move |row| {
+            (0..self.stage.cols).map(move |col| {
                 let mut dots = [Dot::default(); 8];
                 for y in 0..4 {
                     for x in 0..2 {
@@ -279,31 +298,45 @@ impl Renderer {
                     }
                 }
                 let (mask, color) = pack(&dots);
-                if mask == 0 {
-                    output.push(' ');
+                let (ch, color) = if mask == 0 {
+                    (' ', None)
                 } else {
-                    let [r, g, b] =
-                        ensure_contrast(color, self.background_luminance, self.highlight);
-                    output.push_str(&format!(
-                        "\x1b[38;2;{r};{g};{b}m{}",
-                        char::from_u32(0x2800 + u32::from(mask)).unwrap_or(' ')
-                    ));
-                }
+                    (
+                        char::from_u32(0x2800 + u32::from(mask)).unwrap_or(' '),
+                        Some(ensure_contrast(
+                            color,
+                            self.background_luminance,
+                            self.highlight,
+                        )),
+                    )
+                };
+                (
+                    self.stage.top - 1 + row,
+                    self.stage.left - 1 + col,
+                    ch,
+                    color,
+                )
+            })
+        })
+    }
+
+    fn output(&self) -> String {
+        let [r, g, b] = self.background_color();
+        let mut output = format!("\x1b[m\x1b[48;2;{r};{g};{b}m\x1b[2J\x1b[H");
+        for (row, col, ch, color) in self.logo_cells() {
+            if col + 1 == self.stage.left {
+                output.push_str(&format!("\x1b[{};{}H", row + 1, col + 1));
             }
+            if let Some([r, g, b]) = color {
+                output.push_str(&format!("\x1b[38;2;{r};{g};{b}m"));
+            }
+            output.push(ch);
         }
         if !self.quote.is_empty() {
-            let [r, g, b] = ensure_contrast(
-                self.foreground.map(|channel| channel.round() as u8),
-                self.background_luminance,
-                self.highlight,
-            );
+            let [r, g, b] = self.quote_color();
             output.push_str(&format!("\x1b[38;2;{r};{g};{b}m"));
-            for (row, line) in self.quote.iter().enumerate() {
-                output.push_str(&format!(
-                    "\x1b[{};{}H{line}",
-                    self.stage.top + self.stage.rows + 1 + row,
-                    self.stage.left + (self.stage.cols - line.width()) / 2,
-                ));
+            for (row, col, line) in self.positioned_quote() {
+                output.push_str(&format!("\x1b[{};{}H{line}", row + 1, col + 1));
             }
         }
         output.push_str("\x1b[m");

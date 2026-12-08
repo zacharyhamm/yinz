@@ -173,9 +173,6 @@ impl App {
     }
 
     fn accepts_input_for(&self, connection: u64) -> bool {
-        connection == self.connection_id
-            && self.connection_geometry.received_frame
-            && !self.recovery_blocks_input()
-            && self.sender.is_some()
+        connection == self.connection_id && self.pane_ready() && self.sender.is_some()
     }
 }

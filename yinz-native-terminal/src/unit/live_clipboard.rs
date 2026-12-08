@@ -30,7 +30,9 @@ impl LiveClipboard {
         };
         let (wake, wakes) = mpsc::channel();
         let paths = std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process()?);
-        let config = load_native_config(&opts, &paths)?;
+        let mut config = load_native_config(&opts, &paths)?;
+        // This fixture drives input without presenting a graphical surface.
+        config.1.disable_splash_screen = Some(true);
         let publisher = config.0.terminal.clipboard_publisher_enabled();
         let mut app = App::new(
             paths,

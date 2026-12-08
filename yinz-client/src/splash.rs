@@ -14,8 +14,8 @@ mod outlines;
 pub(crate) mod renderer;
 
 pub(crate) const CLEAR: &str = "\x1b[m\x1b[2J\x1b[H";
-pub(crate) const DURATION: Duration = Duration::from_millis(1000);
-pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(50);
+pub const DURATION: Duration = Duration::from_millis(1000);
+pub const FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Owned by the client loop, which also owns all terminal writes after startup.
 pub(crate) struct Splash {
@@ -116,6 +116,14 @@ pub(crate) fn renderer_for_stage(
     config: &Config,
     options: &Options,
 ) -> renderer::Renderer {
+    let (style, accent) = splash_style(config, options);
+    renderer::Renderer::new(stage, style, accent)
+}
+
+fn splash_style(
+    config: &Config,
+    options: &Options,
+) -> (yinz_types::style::StyleDeclaration, PaletteColor) {
     let theme = config
         .theme_config(options.theme.as_ref())
         .unwrap_or_else(|| default_palette().into());
@@ -124,7 +132,54 @@ pub(crate) fn renderer_for_stage(
         style.base = PaletteColor::Rgb(terminal.foreground);
         style.background = PaletteColor::Rgb(terminal.background);
     }
-    renderer::Renderer::new(stage, style, theme.frame_selected.base)
+    (style, theme.frame_selected.base)
+}
+
+/// Startup artwork for graphical clients. Coordinates are zero-based terminal cells.
+pub struct StartupArtwork {
+    style: yinz_types::style::StyleDeclaration,
+    accent: PaletteColor,
+    renderer: Option<renderer::Renderer>,
+}
+
+impl StartupArtwork {
+    pub fn configured(config: &Config, options: &Options) -> Option<Self> {
+        let (style, accent) = splash_style(config, options);
+        (!options.disable_splash_screen.unwrap_or(false)).then_some(Self {
+            style,
+            accent,
+            renderer: None,
+        })
+    }
+
+    /// Emit the visible glyphs and return the background, or None if the logo cannot fit.
+    pub fn paint(
+        &mut self,
+        size: Size,
+        elapsed: Duration,
+        mut glyph: impl FnMut(usize, usize, char, [u8; 3]),
+    ) -> Option<[u8; 3]> {
+        let stage = renderer::Stage::new(size)?;
+        let renderer = self
+            .renderer
+            .get_or_insert_with(|| renderer::Renderer::new(stage, self.style, self.accent));
+        if renderer.stage != stage {
+            renderer.resize(stage);
+        }
+        renderer.project_logo(elapsed);
+        for (row, col, ch, color) in renderer.logo_cells() {
+            if let Some(color) = color {
+                glyph(row, col, ch, color);
+            }
+        }
+        let color = renderer.quote_color();
+        for (row, col, line) in renderer.positioned_quote() {
+            for (offset, ch) in line.chars().enumerate() {
+                glyph(row, col + offset, ch, color);
+            }
+        }
+        Some(renderer.background_color())
+    }
 }
 
 #[cfg(test)]

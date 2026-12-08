@@ -51,7 +51,9 @@ impl ForwardedWindow {
     ) -> Result<Self> {
         let (wake, wakes) = mpsc::channel();
         let paths = std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process()?);
-        let config = load_native_config(&opts, &paths)?;
+        let mut config = load_native_config(&opts, &paths)?;
+        // This fixture drives input without presenting a graphical surface.
+        config.1.disable_splash_screen = Some(true);
         let connection = session::forwarded(
             stream,
             host,
@@ -95,7 +97,9 @@ impl ForwardedWindow {
     ) -> Result<Self> {
         let (wake, wakes) = mpsc::channel();
         let paths = std::sync::Arc::new(yinz_runtime::RuntimePaths::from_process()?);
-        let config = load_native_config(&opts, &paths)?;
+        let mut config = load_native_config(&opts, &paths)?;
+        // This fixture drives input without presenting a graphical surface.
+        config.1.disable_splash_screen = Some(true);
         let mut app = App::new(
             paths,
             args,
