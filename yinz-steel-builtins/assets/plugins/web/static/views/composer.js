@@ -1,7 +1,7 @@
 // Bottom composer and submission retry UI, driven by submission.js.
 import { describeError } from '../api.js';
 import { recordView, UNKNOWN_TEXT } from '../submission.js';
-import { html, useState, useEffect, useMemo, cx } from './ui.js';
+import { html, useState, useEffect, useLayoutEffect, useMemo, useRef, cx } from './ui.js';
 import { Sheet } from './sheets.js';
 
 function useSubmissions(env) {
@@ -20,7 +20,11 @@ function preview(text) {
   return t.length > 140 ? `${t.slice(0, 140)}…` : t;
 }
 
-function PromptsSheet({ env, onPick, onClose }) {
+/**
+ * Past prompts with a live filter. The request belongs to the picker: closing
+ * its sheet or inspector tab, or switching agents, aborts it.
+ */
+export function PromptsPicker({ env, onPick }) {
   const [state, setState] = useState({ loading: true, prompts: [], error: null });
   const [filter, setFilter] = useState('');
   useEffect(() => {
@@ -36,7 +40,7 @@ function PromptsSheet({ env, onPick, onClose }) {
     const q = filter.trim().toLowerCase();
     return q ? state.prompts.filter((p) => p.text.toLowerCase().includes(q) || String(p.description || '').toLowerCase().includes(q)) : state.prompts;
   }, [filter, state.prompts]);
-  return html`<${Sheet} id="sheet-prompts" title="Past prompts" onClose=${onClose} wide=${true}>
+  return html`<div class="prompts-picker">
     <label class="field">
       <span class="field-label">Filter</span>
       <input type="search" id="prompts-filter" class="input" value=${filter} autocomplete="off" data-autofocus
@@ -53,7 +57,21 @@ function PromptsSheet({ env, onPick, onClose }) {
         </button>
       </li>`)}
     </ul>
+  </div>`;
+}
+
+function PromptsSheet({ env, onPick, onClose }) {
+  return html`<${Sheet} id="sheet-prompts" title="Past prompts" onClose=${onClose} wide=${true}>
+    <${PromptsPicker} env=${env} onPick=${onPick} />
   <//>`;
+}
+
+/** Append a past prompt to the target's draft on its own line. */
+export function appendPrompt(env, target, text) {
+  if (!target) return;
+  const rec = env.submissions.get(target);
+  const draft = rec ? rec.draft : '';
+  env.submissions.setDraft(target, draft.trim() ? `${draft}\n${text}` : text);
 }
 
 /** Records written for an earlier identity of this pane: explicit adopt or discard. */
@@ -97,9 +115,18 @@ export function StaleSubmissions({ env, agentId, current, canPrompt, scoped = fa
   </div>`;
 }
 
-export function Composer({ env, live, target, enabled, onTargetChanged }) {
+/**
+ * `inspectorPrompts` ({ shown, toggle }) is set at 720 px and wider: ☰ then
+ * toggles the inspector's Prompts tab instead of opening the phone sheet.
+ * `onPromptsSheet` reports whether the phone sheet is mounted.
+ */
+export function Composer({ env, live, target, enabled, onTargetChanged, inspectorPrompts = null, onPromptsSheet }) {
   useSubmissions(env);
   const [prompts, setPrompts] = useState(false);
+  // The drawer closes on an outside pointerdown, before ☰'s click runs. A
+  // pointer click uses the state seen at its pointerdown; a keyboard click
+  // (detail 0) reads the live state. Each click consumes the snapshot.
+  const promptsPress = useRef(null);
   const [problem, setProblem] = useState(null);
   const [discarding, setDiscarding] = useState(false);
   const canPrompt = !!live && live.can_prompt === true && !!target;
@@ -136,12 +163,23 @@ export function Composer({ env, live, target, enabled, onTargetChanged }) {
   }
   function pick(text) {
     setPrompts(false);
-    if (!target) return;
-    env.submissions.setDraft(target, draft.trim() ? `${draft}\n${text}` : text);
+    appendPrompt(env, target, text);
+  }
+  function openPrompts(event) {
+    const press = promptsPress.current;
+    promptsPress.current = null;
+    if (!inspectorPrompts) setPrompts(true);
+    else inspectorPrompts.toggle(event.detail > 0 && press !== null ? press : inspectorPrompts.shown);
   }
   const blocked = !target || !enabled || !canPrompt;
   const sendProblem = target ? env.submissions.sendProblem(target, { canPrompt: canPrompt && enabled, reason }) : 'No live agent.';
   const sendDisabled = blocked || !!sendProblem;
+  const promptsSheet = prompts && !blocked;
+  useLayoutEffect(() => {
+    if (!promptsSheet) return undefined;
+    onPromptsSheet?.(true);
+    return () => onPromptsSheet?.(false);
+  }, [promptsSheet]);
 
   function onKeyDown(event) {
     if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
@@ -186,8 +224,11 @@ export function Composer({ env, live, target, enabled, onTargetChanged }) {
     ${reason ? html`<p class="composer-reason" id="composer-reason">${reason}</p>` : null}
     ${problem && problem !== sendProblem ? html`<p class="composer-reason error-text" role="alert">${problem}</p>` : null}
     <div class="composer-row">
-      <button type="button" class="icon-button" id="composer-prompts" aria-label="Past prompts" aria-haspopup="dialog"
-        disabled=${blocked} onClick=${() => setPrompts(true)}>☰</button>
+      <button type="button" class="icon-button" id="composer-prompts" aria-label="Past prompts"
+        aria-haspopup=${inspectorPrompts ? null : 'dialog'} aria-controls=${inspectorPrompts ? 'detail-inspector' : null}
+        aria-expanded=${inspectorPrompts ? String(inspectorPrompts.shown) : null} disabled=${blocked}
+        onPointerDown=${() => { promptsPress.current = inspectorPrompts ? inspectorPrompts.shown : null; }}
+        onClick=${openPrompts}>☰</button>
       <label class="visually-hidden" for="composer-input">Prompt</label>
       <textarea id="composer-input" class="composer-input" rows=${rowsFor(draft)} value=${draft} disabled=${blocked}
         autocomplete="off" autocapitalize="sentences" spellcheck="true"
@@ -195,6 +236,6 @@ export function Composer({ env, live, target, enabled, onTargetChanged }) {
       <button type="button" class=${cx('button', 'button-primary', 'composer-send')} id="composer-send"
         disabled=${sendDisabled} title=${sendProblem || 'Send'} onClick=${send}>Send</button>
     </div>
-    ${prompts && !blocked ? html`<${PromptsSheet} env=${env} onPick=${pick} onClose=${() => setPrompts(false)} />` : null}
+    ${promptsSheet ? html`<${PromptsSheet} env=${env} onPick=${pick} onClose=${() => setPrompts(false)} />` : null}
   </div>`;
 }

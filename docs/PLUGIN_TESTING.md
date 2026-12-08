@@ -428,7 +428,8 @@ At 393×852, both the default and eight-key Term layouts fit in one row with
 fully visible labels and 44px touch targets.
 The `action toolbar` scenarios cover the detail toolbar at 720px and wider:
 local, peer, gone and stored-run visibility, the 719px and 720px boundary with
-focus and sheet hand-off across resizes, the inline two-step Interrupt
+focus and sheet hand-off across resizes (an open Keys tab and its sequence
+move into the phone Send keys sheet), the inline two-step Interrupt
 (Cancel, Escape, double-clicks, `target_changed` and identity changes), shared
 Focus outcomes, Dupe and Fork submission persistence, saved-launch recovery and
 launch ownership across resizes and retargets, fit and header clearance at
@@ -449,6 +450,32 @@ focus, and the 720px and 1024px drawer: Escape, ✕ and outside clicks, closing
 when focus leaves it with an obscured-focus hit test after each keyboard step,
 file sheets opened from it, the non-closing column and focus across tier
 changes.
+The `inspector workbench` scenarios cover the Reader, Keys and Prompts tabs
+that replace the reader, Send keys and Past prompts sheets at 720px and wider.
+Their names keep `Reader` capitalized, so the lowercase `reader` filter still
+selects only the phone reader scenarios. They check: event and tools readers in
+the 1280px column beside the timeline (no sheet or backdrop, Reader tab focus,
+the active item mark and dot, Load older records, Clear and its focus, a file
+preview with the Reader's run, a stale reply after switching items, and Back
+into a `tab=details` entry showing Info); the 1024px drawer reopening with its
+content and no new request; Keys from the toolbar and from Term's **All 19 keys →**
+with all 19 keys, the Sequence cap, preview, Clear and exact payload, one request
+per Instant press, and a disabled, cleared pad when the agent goes away;
+`409` and `target_changed` in both modes for a live target (message, toast,
+refresh) and a scoped peer (toast, rejection banner, disabled, cleared pad);
+Prompts at 1280px and 1024px (filter focus, live filter, newline append and
+composer focus, the column staying open, pointer and keyboard ☰ toggling, and
+blocked prompting); agent switches clearing the Reader and sequence and
+ignoring late Reader and prompts replies; the 719px and 720px hand-off of a
+sequence and loaded tools pages into phone sheets with focus returning to More
+actions, phone sheets surviving widening without a duplicate tab, and a file
+preview from the drawer Reader surviving narrowing; and the phone sheets'
+ids, focus trap and Escape at 390px. `desktop split scrolling and live controls`
+and the Keys scenario check that **All 19 keys →** sits in the Term status row
+at 1100×480 with the column open and at 720px, leaving the quick keys on one row
+and the status region unscrolled. The wide `compact detail`, `compact agent
+list` and `Agents split launch wait` scenarios open readers and Send keys in the
+inspector.
 These budgets exclude actual safe-area insets and warning/submission panels.
 The runner verifies media emulation again after native login/navigation.
 

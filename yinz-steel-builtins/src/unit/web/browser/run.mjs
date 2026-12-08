@@ -1635,17 +1635,22 @@ async function compactDetail(open, width, scheme) {
   await page.locator('.event-read').scrollIntoViewIfNeeded();
   await nextFrame(page);
   anchor = await timelineAnchor(page);
+  // Phones read in a sheet; the 1024 px drawer reads in its Reader tab, over
+  // the conversation, without moving it.
   await page.click('.event-read');
-  await sheetReady(page, 'sheet-reader', 'expanded reader focus');
-  await detailContrast(page, 'message reader');
+  if (phone) await sheetReady(page, 'sheet-reader', 'expanded reader focus');
+  else await inspectorReaderReady(page, 'complete message text', 'expanded Reader focus');
+  await detailContrast(page, 'message reader', phone ? '.detail-page' : '#detail-inspector');
   await page.keyboard.press('Escape');
   await sameAnchor(page, anchor, 'reader close');
   await page.locator('.tools-group').scrollIntoViewIfNeeded();
   await nextFrame(page);
   anchor = await timelineAnchor(page);
   await page.click('.tools-group');
-  await textUntil(page, '#sheet-reader', 'cargo test', 'tool reader content');
-  await detailContrast(page, 'code reader');
+  await textUntil(page, phone ? '#sheet-reader' : '#inspector-panel-reader', 'cargo test', 'tool reader content');
+  await detailContrast(page, 'code reader', phone ? '.detail-page' : '#detail-inspector');
+  // The drawer reopens on Info for the remaining checks.
+  if (!phone) await page.click('#inspector-tab-info');
   await page.keyboard.press('Escape');
   await sameAnchor(page, anchor, 'tools close');
   if (width !== 1024) {
@@ -2227,12 +2232,15 @@ async function compactAgentList(open, width, scheme) {
   await domClick(page, '#tab-timeline');
   await until('full response in timeline', async () => (await textOf(page, '#timeline')).includes(fx.fullReply));
   check(await page.evaluate(() => [...document.querySelectorAll('#timeline .event-body')].every((el) => getComputedStyle(el).webkitLineClamp !== '3')), 'list clamp leaked to timeline');
+  // Phones read in a sheet; 1024 px reads in the inspector drawer's Reader tab.
+  const readerSel = width < 720 ? '#sheet-reader' : '#inspector-panel-reader';
   await domClick(page, '.event-read');
-  await until('full response in reader', async () => (await textOf(page, '#sheet-reader')).includes(fx.fullReply));
-  check(await page.evaluate(() => [...document.querySelectorAll('#sheet-reader p')].some((el) => getComputedStyle(el).webkitLineClamp !== '3' && el.getBoundingClientRect().height > parseFloat(getComputedStyle(el).lineHeight) * 3)), 'reader response was visually capped');
-  await sheetReady(page, 'sheet-reader', 'focus inside full response reader');
+  await until('full response in reader', async () => ((await textOf(page, readerSel)) || '').includes(fx.fullReply));
+  check(await page.evaluate((sel) => [...document.querySelectorAll(`${sel} p`)].some((el) => getComputedStyle(el).webkitLineClamp !== '3' && el.getBoundingClientRect().height > parseFloat(getComputedStyle(el).lineHeight) * 3), readerSel), 'reader response was visually capped');
+  if (width < 720) await sheetReady(page, 'sheet-reader', 'focus inside full response reader');
+  else await inspectorReaderReady(page, fx.fullReply, 'focus on the Reader tab');
   await page.keyboard.press('Escape');
-  await until('reader closes', async () => !(await exists(page, '#sheet-reader')));
+  await until('reader closes', async () => !(await exists(page, readerSel)));
   if (width < 720) await domClick(page, '#detail-back');
   else {
     check(!await exists(page, '#detail-back'), 'split detail retained the phone Back button');
@@ -3197,6 +3205,7 @@ async function desktopSplitControls(open) {
       composer.getBoundingClientRect().bottom <= body.top + pane.scrollHeight;
   }), 'short workbench lost access to Term or the composer');
   await headerClear(page, 'short workbench Term with the inspector');
+  await termAllKeysFits(page, '1100x480 with the list and the inspector column');
   await page.locator('#composer-input').scrollIntoViewIfNeeded();
   check(await page.locator('#composer-input').evaluate((input) => {
     const composer = input.getBoundingClientRect();
@@ -4165,13 +4174,13 @@ async function splitLaunchWait(open, forget) {
   await guidance.waitFor();
   check(!(await exists(page, '#sheet-start')), 'toolbar launch opened the start sheet');
   await page.click('#toolbar-keys');
-  await sheetReady(page, 'sheet-keys', 'Send keys open during launch verification');
+  await keysTabReady(page, 'Send keys open during launch verification');
   await page.keyboard.press('Escape');
-  await until('Send keys closes back to the toolbar', async () =>
-    !(await exists(page, '#sheet-keys')) && await activeId(page) === 'toolbar-keys');
+  await until('Escape closes the Keys drawer back to the inspector toggle', async () =>
+    !(await exists(page, '#inspector-panel-keys')) && await activeId(page) === 'inspector-toggle');
   await guidance.waitFor();
   await domClick(page, '.event-read');
-  await sheetReady(page, 'sheet-reader', 'event reader open during launch verification');
+  await inspectorReaderReady(page, 'complete message text', 'event Reader open during launch verification');
   await page.keyboard.press('Escape');
   await guidance.waitFor();
   await page.click('#start-agent');
@@ -7668,6 +7677,27 @@ async function actionToolbarVisibility(open) {
   await detailContrast(scoped.page, 'peer toolbar');
 }
 
+/**
+ * At 720px and wider a timeline reader opens the inspector's Reader tab with
+ * focus on the tab: no sheet and no backdrop.
+ */
+async function inspectorReaderReady(page, text, what) {
+  await until(what, () => page.evaluate((text) => {
+    const panel = document.getElementById('inspector-panel-reader');
+    return !!panel && panel.textContent.includes(text) && document.activeElement?.id === 'inspector-tab-reader'
+      && !document.querySelector('.sheet-layer, #sheet-reader');
+  }, text));
+}
+
+/** At 720px and wider, Send keys opens the inspector's Keys tab with focus, never a sheet. */
+async function keysTabReady(page, what) {
+  await until(what, () => page.evaluate(() => {
+    const panel = document.getElementById('inspector-panel-keys');
+    return !!panel && panel.querySelectorAll('.key-grid .quick-key').length === 19
+      && document.activeElement?.id === 'inspector-tab-keys' && !document.querySelector('.sheet-layer, #sheet-keys');
+  }));
+}
+
 async function actionToolbarBoundary(open) {
   const { page, fx } = await open({ viewport: { width: 719, height: 720 } });
   await openDetail(page);
@@ -7713,12 +7743,17 @@ async function actionToolbarBoundary(open) {
   check(!(await exists(page, '#toolbar-fork-strip')) && await page.getAttribute('#toolbar-fork', 'aria-expanded') === 'false',
     'the Fork strip reappeared');
 
-  // Sheets that survive a tier change return focus to the current equivalent of their opener.
+  // Send keys opens the inspector's Keys tab. Narrowing hands an open Keys tab
+  // and its unsent sequence to the phone sheet. Sheets that survive a tier
+  // change return focus to the current equivalent of their opener.
   await page.click('#toolbar-keys');
-  await sheetReady(page, 'sheet-keys', 'Send keys from the toolbar');
+  await keysTabReady(page, 'Send keys from the toolbar');
+  await page.click('#inspector-panel-keys .quick-key[data-key="y"]');
+  await textUntil(page, '#keys-sequence', 'y', 'a one-key sequence in the Keys tab');
   await resize(719);
   await page.locator('#overflow-button').waitFor();
-  check(await exists(page, '#sheet-keys'), 'narrowing closed Send keys');
+  await sheetReady(page, 'sheet-keys', 'narrowing hands Keys to the phone sheet');
+  check(await textOf(page, '#sheet-keys #keys-sequence') === 'y', 'the hand-off lost the unsent sequence');
   await page.keyboard.press('Escape');
   await until('closing Send keys after narrowing focuses More actions', async () =>
     !(await exists(page, '#sheet-keys')) && await activeId(page) === 'overflow-button');
@@ -7799,9 +7834,8 @@ async function actionToolbarInterrupt(open) {
   }
   await page.click('#tab-timeline');
   await page.click('#toolbar-keys');
-  await sheetReady(page, 'sheet-keys', 'Send keys after leaving an armed Interrupt');
-  await page.keyboard.press('Escape');
-  await until('Send keys closes', async () => !(await exists(page, '#sheet-keys')));
+  await keysTabReady(page, 'Send keys after leaving an armed Interrupt');
+  await setInspector(page, false);
   await idle(page);
   check(keys() === 0, 'leaving an armed Interrupt or clicking Send keys sent Esc');
 
@@ -8654,6 +8688,501 @@ async function rightInspectorDrawer(open) {
   check(!await exists(page, '#detail-inspector'), 'the phone detail kept the inspector');
 }
 
+// ---------------------------------------------------------------------------------------
+// Inspector workbench: Reader, Keys and Prompts tabs at 720px and wider.
+// Scenario names keep 'Reader' capitalized so the lowercase 'reader' filter
+// selects only the phone reader scenarios.
+
+const INSPECTOR_TABS = 'inspector-tab-info,inspector-tab-reader,inspector-tab-keys,inspector-tab-prompts';
+const KEYS_GONE = 'The agent changed or disappeared. The keys were not sent.';
+const keysInPanel = (page) => page.locator('#inspector-panel-keys .key-grid .quick-key');
+
+async function inspectorTabSelected(page, id, what) {
+  await until(what, () => page.evaluate((id) => {
+    const aside = document.getElementById('detail-inspector');
+    return !!aside && !aside.hidden && document.getElementById(`inspector-tab-${id}`)?.getAttribute('aria-selected') === 'true'
+      && !!document.getElementById(`inspector-panel-${id}`);
+  }, id));
+}
+
+async function noSheets(page, where) {
+  check(!(await exists(page, '.sheet-layer, .sheet-backdrop')), `${where}: a modal sheet or backdrop is open`);
+}
+
+/** The Term status row holds 'All 19 keys →' without wrapping the key row or scrolling the status region. */
+async function termAllKeysFits(page, where) {
+  const r = await page.evaluate(() => {
+    const control = document.getElementById('term-all-keys');
+    const status = document.querySelector('.screen-status');
+    const feedback = document.querySelector('.screen-feedback');
+    const keys = [...document.querySelectorAll('.screen-keys .quick-key')];
+    const c = control?.getBoundingClientRect();
+    const f = feedback?.getBoundingClientRect();
+    return {
+      text: control?.textContent, inStatus: !!control && !!status?.contains(control),
+      inKeys: !!document.querySelector('.screen-keys #term-all-keys'),
+      visible: !!c && c.width > 0 && c.left >= f.left - 1 && c.right <= f.right + 1,
+      feedback: feedback ? [feedback.scrollHeight, feedback.clientHeight] : null,
+      rows: new Set(keys.map((k) => k.offsetTop)).size, keys: keys.length,
+    };
+  });
+  check(r.text === 'All 19 keys →' && r.inStatus && !r.inKeys && r.visible && r.feedback && r.feedback[0] <= r.feedback[1]
+    && r.keys > 0 && r.rows === 1, `${where}: 'All 19 keys →' does not fit the Term status row: ${JSON.stringify(r)}`);
+}
+
+async function workbenchReaderColumn(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  fx.readerHtml = '<p>The complete message text with a <a href="#" data-file-path="docs/guide.md">Reader guide</a>.</p>';
+  const files = [];
+  await page.route((url) => url.origin === ORIGIN && url.pathname === '/api/file', (route) => {
+    const body = route.request().postDataJSON();
+    files.push(body);
+    return route.fulfill({ status: 200, json: { text: `File from ${body?.run}`, truncated: false } });
+  });
+  // A tab=details entry shows Info even after the kept view selected the Reader.
+  await openDetail(page, detailHash('run-7', 'details'));
+  await expectInspector(page, true, 'the details entry opens Info');
+  check(await page.locator('#detail-inspector [role="tab"]').evaluateAll((tabs) => tabs.map((t) => t.id).join()) === INSPECTOR_TABS,
+    'the inspector does not offer Info | Reader | Keys | Prompts');
+  await page.evaluate((hash) => { location.hash = hash; }, detailHash());
+  await wideTimeline(page, 'plain Timeline entry');
+  await page.click('#inspector-tab-reader');
+  await textUntil(page, '#inspector-panel-reader', 'read it here', 'empty Reader hint');
+  check(!(await exists(page, '#inspector-tab-reader .inspector-tab-dot')), 'the empty Reader shows a dot');
+
+  await page.locator('.event-read').scrollIntoViewIfNeeded();
+  await nextFrame(page);
+  const anchor = await timelineAnchor(page);
+  await page.click('.event-read');
+  await inspectorReaderReady(page, 'complete message text', 'event Reader in the column');
+  await noSheets(page, 'event Reader');
+  await sameAnchor(page, anchor, 'the Reader opens beside the conversation');
+  check(await page.evaluate(() => {
+    const timeline = document.getElementById('timeline').getBoundingClientRect();
+    const aside = document.getElementById('detail-inspector').getBoundingClientRect();
+    return timeline.width > 0 && timeline.right <= aside.left + 1;
+  }), 'the Reader column overlaps the timeline');
+  check(await page.locator('.timeline-item-active .event-read[aria-current="true"]').count() === 1, 'the read message is not marked active');
+  check(await textOf(page, '#inspector-tab-reader') === 'Reader, has content' && await exists(page, '#inspector-tab-reader .inspector-tab-dot'),
+    'the Reader tab shows no content indicator');
+  await textUntil(page, '#inspector-reader-heading', 'Agent', 'Reader heading names the event');
+  await detailContrast(page, 'Reader column', '#detail-inspector');
+
+  // A file link inside the Reader opens the preview with the Reader item's run.
+  await page.locator('#inspector-panel-reader').getByRole('link', { name: 'Reader guide' }).click();
+  await textUntil(page, '#sheet-file pre', 'File from run-7', 'preview from the Reader');
+  await page.keyboard.press('Escape');
+  await until('preview closes back to the Reader link', async () => !(await exists(page, '#sheet-file'))
+    && await page.evaluate(() => document.activeElement?.dataset?.filePath === 'docs/guide.md'));
+  check(files.length === 1 && files[0].run === 'run-7' && files[0].path === 'docs/guide.md', 'the Reader preview used the wrong run');
+  check(fx.count('/api/event', 'GET') === 1, 'the preview refetched the Reader');
+
+  await page.locator('.tools-group').scrollIntoViewIfNeeded();
+  await page.click('.tools-group');
+  await inspectorReaderReady(page, 'tool call: cargo test', 'tools Reader in the column');
+  check(await page.locator('.timeline-item-active').count() === 1
+    && await page.locator('.timeline-item-active .tools-group[aria-current="true"]').count() === 1, 'the active mark did not move to the tools group');
+  await page.click('#reader-more');
+  await textUntil(page, '#inspector-panel-reader', 'older tool record', 'Load older records in the Reader');
+  check(!(await exists(page, '#reader-more')), 'the Reader offers more after the last page');
+  check(fx.count('/api/tools', 'GET') === 2, 'the tools Reader did not page exactly once');
+
+  await page.click('#reader-clear');
+  await until('Clear empties the Reader and focuses its tab', async () => await activeId(page) === 'inspector-tab-reader'
+    && ((await textOf(page, '#inspector-panel-reader')) || '').includes('read it here'));
+  check(!(await exists(page, '#inspector-tab-reader .inspector-tab-dot, .timeline-item-active, [aria-current="true"].tools-group')),
+    'Clear left the dot or the active mark');
+
+  // Switching items aborts the first read; its late reply is never applied.
+  fx.fail.set('/api/tools', { mode: 'hold', times: 1 });
+  await page.click('.tools-group');
+  await until('the tools read is held', () => fx.held.length === 1);
+  await page.click('.event-read');
+  await inspectorReaderReady(page, 'complete message text', 'the second item replaces the first');
+  await fx.held.shift().fulfill({ status: 200, json: { header: 'Tools', markdown: '', tool: '', html: '<pre>late tool reply</pre>',
+    page: { events: [], navigation: {} } } }).catch(() => {});
+  await idle(page);
+  await nextFrame(page);
+  check(!((await textOf(page, '#inspector-panel-reader')) || '').includes('late tool reply'), 'a stale Reader reply was applied');
+
+  await page.goBack();
+  await expectInspector(page, true, 'Back into the details entry shows Info');
+}
+
+async function workbenchReaderDrawer(open) {
+  const { page, fx } = await open({ viewport: { width: 1024, height: 720 } });
+  await openDetail(page);
+  await expectInspector(page, false, 'the drawer starts closed');
+  await page.locator('.tools-group').scrollIntoViewIfNeeded();
+  await page.click('.tools-group');
+  await inspectorReaderReady(page, 'tool call: cargo test', 'a timeline opener opens the drawer on Reader');
+  await noSheets(page, 'drawer Reader');
+  const reads = fx.count('/api/tools', 'GET');
+  const title = await page.locator('.detail-summary .header-title').boundingBox();
+  await page.mouse.click(title.x + 12, title.y + title.height / 2);
+  await expectInspector(page, false, 'an outside click closes the drawer');
+  await page.click('#inspector-toggle');
+  await inspectorTabSelected(page, 'reader', 'the toggle reopens the drawer on Reader');
+  await textUntil(page, '#inspector-panel-reader', 'tool call: cargo test', 'the reopened Reader keeps its content');
+  check(await activeId(page) === 'inspector-tab-reader', 'reopening did not focus the Reader tab');
+  check(fx.count('/api/tools', 'GET') === reads, 'reopening the drawer requested the first page again');
+  await page.keyboard.press('Escape');
+  await expectInspector(page, false, 'Escape closes the drawer');
+}
+
+async function workbenchKeys(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await openDetail(page);
+  const posts = () => fx.bodies('/api/agent/keys');
+  await page.click('#toolbar-keys');
+  await keysTabReady(page, 'Send keys opens the Keys tab');
+  check(await page.getAttribute('#toolbar-keys', 'aria-expanded') === 'true' && await page.getAttribute('#toolbar-keys', 'aria-haspopup') === null,
+    'Send keys does not describe the inspector it opens');
+  check(await page.getAttribute('#keys-mode-sequence', 'aria-pressed') === 'true', 'Keys does not default to Sequence');
+  check(await keysInPanel(page).evaluateAll((keys) => keys.map((k) => k.dataset.key).join()) === 'esc,enter,tab,up,down,left,right,backspace,y,n,1,2,3,4,5,6,7,8,9',
+    'the Keys tab does not offer the 19 allowlisted keys');
+  await noSheets(page, 'Keys tab');
+  // Sequence: at most eight keys, a preview, Clear and one explicit Send.
+  for (const k of ['esc', 'enter', 'tab', 'up', 'down', 'left', 'right', 'backspace']) await page.click(`#inspector-panel-keys .quick-key[data-key="${k}"]`);
+  check(await textOf(page, '#keys-sequence') === 'Esc Enter Tab ↑ ↓ ← → ⌫', 'the sequence preview is wrong');
+  check(await keysInPanel(page).evaluateAll((keys) => keys.every((k) => k.disabled)), 'a ninth key is accepted');
+  await page.click('#keys-clear');
+  await textUntil(page, '#keys-sequence', 'No keys selected', 'Clear empties the sequence');
+  await idle(page);
+  check(posts().length === 0, 'building a sequence sent keys');
+  await page.click('#inspector-panel-keys .quick-key[data-key="y"]');
+  await page.click('#inspector-panel-keys .quick-key[data-key="n"]');
+  await page.click('#keys-send');
+  await textUntil(page, '#keys-result', 'keys delivered', 'sequence result');
+  check(!(await exists(page, '#keys-result img')), 'the key result became markup');
+  check(JSON.stringify(posts()) === JSON.stringify([{ agent: REF7, keys: ['y', 'n'] }]), 'the sequence payload changed');
+  check(await textOf(page, '#keys-sequence') === 'No keys selected', 'a delivered sequence was kept');
+  // Instant: one request per press, exactly one key each.
+  await page.click('#keys-mode-instant');
+  check(await page.getAttribute('#keys-mode-instant', 'aria-pressed') === 'true' && !(await exists(page, '#keys-sequence, #keys-send')),
+    'Instant mode kept the sequence controls');
+  await page.click('#inspector-panel-keys .quick-key[data-key="1"]');
+  await until('first instant key', () => posts().length === 2);
+  await until('keys enabled after the first instant key', () => keysInPanel(page).first().isEnabled());
+  await page.click('#inspector-panel-keys .quick-key[data-key="esc"]');
+  await until('second instant key', () => posts().length === 3);
+  await idle(page);
+  check(JSON.stringify(posts().slice(1)) === JSON.stringify([{ agent: REF7, keys: ['1'] }, { agent: REF7, keys: ['esc'] }]),
+    'Instant mode did not send one key per press');
+  await page.click('#keys-mode-sequence');
+
+  // Term's 'All 19 keys →' opens the same tab.
+  await page.click('#tab-term');
+  await terminalFits(page);
+  await page.click('#inspector-tab-info');
+  check(await page.getAttribute('#term-all-keys', 'aria-expanded') === 'false', 'All 19 keys claims the Keys tab is shown');
+  await page.click('#term-all-keys');
+  await keysTabReady(page, "Term's All 19 keys opens the Keys tab");
+  check(await page.getAttribute('#term-all-keys', 'aria-expanded') === 'true', 'All 19 keys does not report the shown Keys tab');
+  await termAllKeysFits(page, '1280px column');
+  // The narrowest split center: 720px with the default quick keys.
+  await page.setViewportSize({ width: 720, height: 720 });
+  await terminalFits(page);
+  await termAllKeysFits(page, '720px split');
+  await page.click('#term-all-keys');
+  await keysTabReady(page, 'All 19 keys opens the drawer on Keys');
+  await page.click('#inspector-panel-keys .quick-key[data-key="y"]');
+  await textUntil(page, '#keys-sequence', 'y', 'a sequence in the drawer');
+
+  // The agent going away disables the pad and clears the sequence.
+  fx.gone = true;
+  await fixturePoll(page, fx);
+  await until('the pad is disabled and cleared', async () => await keysInPanel(page).evaluateAll((keys) => keys.length === 19 && keys.every((k) => k.disabled))
+    && await textOf(page, '#keys-sequence') === 'No keys selected' && await exists(page, '#keys-unavailable'));
+  check(!(await exists(page, '#keys-result')), 'an unavailable pad kept a result');
+  await noSheets(page, 'unavailable Keys');
+}
+
+async function workbenchKeysTargetChanged(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await openDetail(page);
+  await page.click('#toolbar-keys');
+  await keysTabReady(page, 'Keys tab');
+  const replies = {
+    409: { mode: 'reply', times: 1, status: 409, body: { error: { code: 'target_changed', message: 'Agent disappeared or changed identity' } } },
+    outcome: { mode: 'reply', times: 1, status: 200, body: { response: { outcome: 'target_changed', message: 'changed' } } },
+  };
+  for (const [mode, reply] of [['sequence', '409'], ['instant', 'outcome'], ['sequence', 'outcome'], ['instant', '409']]) {
+    await page.click(`#keys-mode-${mode}`);
+    // A delivered key first, so the message below comes from this attempt.
+    await page.click('#inspector-panel-keys .quick-key[data-key="1"]');
+    if (mode === 'sequence') await page.click('#keys-send');
+    await textUntil(page, '#keys-result', 'keys delivered', `${mode} ${reply}: a delivered key first`);
+    fx.fail.set('/api/agent/keys', { ...replies[reply] });
+    const reads = fx.count('/api/history');
+    const sent = fx.count('/api/agent/keys');
+    await page.click('#inspector-panel-keys .quick-key[data-key="y"]');
+    if (mode === 'sequence') await page.click('#keys-send');
+    await textUntil(page, '#keys-result', KEYS_GONE, `${mode} ${reply}: message`);
+    await textUntil(page, '#toast', KEYS_GONE, `${mode} ${reply}: toast`);
+    await until(`${mode} ${reply}: the target is read again`, () => fx.count('/api/history') > reads);
+    await idle(page);
+    check(fx.count('/api/agent/keys') === sent + 1, `${mode} ${reply}: the keys were retried`);
+    check(await keysInPanel(page).first().isEnabled(), `${mode} ${reply}: the live target's pad was disabled`);
+    if (mode === 'sequence') await page.click('#keys-clear');
+  }
+
+  // A scoped peer is rejected: the pad is disabled and cleared under the banner.
+  const peerContext = await open({ viewport: { width: 1280, height: 800 } });
+  const peerPage = peerContext.page;
+  const pfx = peerContext.fx;
+  const peer = { ...peerDetailRows(pfx).published, run: '' };
+  pfx.rows = [peer];
+  await openList(peerPage);
+  await peerPage.locator(cardSelector(peer.id) + ' .agent-open-area').click();
+  await until('peer verified', () => peerPage.locator('#composer-input').isEnabled());
+  for (const [mode, reply] of [['sequence', 'outcome'], ['instant', '409']]) {
+    if (mode === 'instant') {
+      await peerPage.locator(cardSelector(peer.id) + ' .agent-open-area').click();
+      await until('peer verified again', () => peerPage.locator('#composer-input').isEnabled());
+    }
+    await peerPage.click('#toolbar-keys');
+    await keysTabReady(peerPage, `peer Keys tab (${mode})`);
+    await peerPage.click(`#keys-mode-${mode}`);
+    pfx.fail.set('/api/agent/keys', { ...replies[reply] });
+    await peerPage.click('#inspector-panel-keys .quick-key[data-key="y"]');
+    if (mode === 'sequence') await peerPage.click('#keys-send');
+    await textUntil(peerPage, '#toast', KEYS_GONE, `peer ${mode} ${reply}: toast`);
+    await textUntil(peerPage, '.detail-page .banners', 'The peer could not be verified', `peer ${mode} ${reply}: rejection banner`);
+    await until(`peer ${mode} ${reply}: disabled, cleared pad`, async () =>
+      await keysInPanel(peerPage).evaluateAll((keys) => keys.length === 19 && keys.every((k) => k.disabled))
+      && !(await exists(peerPage, '#keys-result')) && (mode === 'instant' || await textOf(peerPage, '#keys-sequence') === 'No keys selected'));
+    await noSheets(peerPage, `peer ${mode} ${reply}`);
+  }
+}
+
+async function workbenchPrompts(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await openDetail(page);
+  for (const width of [1280, 1024]) {
+    const at = `${width}px`;
+    await page.setViewportSize({ width, height: 800 });
+    await page.fill('#composer-input', 'Existing draft');
+    await page.click('#composer-prompts');
+    await until(`${at}: Prompts opens focused on the filter`, async () => await page.locator('#inspector-panel-prompts .prompt-item').count() === 2
+      && await activeId(page) === 'prompts-filter');
+    await noSheets(page, `${at} Prompts`);
+    check(await page.getAttribute('#composer-prompts', 'aria-expanded') === 'true'
+      && await page.getAttribute('#composer-prompts', 'aria-controls') === 'detail-inspector'
+      && await page.getAttribute('#composer-prompts', 'aria-haspopup') === null, `${at}: ☰ does not describe the inspector`);
+    await page.fill('#prompts-filter', 'commit');
+    await until(`${at}: live filter`, async () => await page.locator('#inspector-panel-prompts .prompt-item').count() === 1);
+    await page.click('#inspector-panel-prompts .prompt-item');
+    await until(`${at}: the pick appends on its own line and focuses the composer`, async () =>
+      await valueOf(page, '#composer-input') === 'Existing draft\nCommit the change' && await activeId(page) === 'composer-input');
+    if (width === 1280) {
+      await inspectorTabSelected(page, 'prompts', 'the column stays open on Prompts');
+      await page.click('#composer-prompts');
+      await expectInspector(page, false, 'a second ☰ closes the column');
+      // Keyboard ☰ uses the live state.
+      await page.focus('#composer-prompts');
+      await page.keyboard.press('Enter');
+      await inspectorTabSelected(page, 'prompts', 'keyboard ☰ opens Prompts');
+      await page.focus('#composer-prompts');
+      await page.keyboard.press('Enter');
+      await expectInspector(page, false, 'keyboard ☰ closes Prompts');
+    } else {
+      await expectInspector(page, false, 'focusing the composer closes the drawer');
+      await page.click('#composer-prompts');
+      await inspectorTabSelected(page, 'prompts', '☰ reopens the drawer on Prompts');
+      await page.click('#composer-prompts');
+      await expectInspector(page, false, 'a second ☰ closes the drawer');
+      // A keyboard ☰ after pointer toggles reads the live state (no stale snapshot).
+      await page.focus('#composer-prompts');
+      await page.keyboard.press('Enter');
+      await inspectorTabSelected(page, 'prompts', 'keyboard ☰ opens the drawer');
+      check(await activeId(page) === 'prompts-filter', 'keyboard ☰ did not focus the filter');
+      await page.keyboard.press('Escape');
+      await expectInspector(page, false, 'Escape closes the Prompts drawer');
+    }
+  }
+  check(fx.count('/api/agent/prompt') === 0, 'picking a prompt sent it');
+  // The roomy column's default open shows the tab last selected in this view.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await inspectorTabSelected(page, 'prompts', 'the roomy column reopens on Prompts');
+  check(await page.getAttribute('#composer-prompts', 'aria-expanded') === 'true', '☰ does not report the shown Prompts tab');
+  // Blocked prompting disables ☰ and explains the tab.
+  fx.live = { can_prompt: false, prompt_unavailable: 'No conversation ID' };
+  await fixturePoll(page, fx);
+  await until('☰ disabled and the tab explains why', async () => await page.locator('#composer-prompts').isDisabled()
+    && ((await textOf(page, '#prompts-unavailable')) || '').includes('No conversation ID'));
+  check(!(await exists(page, '#prompts-filter')), 'the blocked tab kept the picker');
+}
+
+async function workbenchAgentSwitch(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await openDetail(page);
+  await page.click('#toolbar-keys');
+  await keysTabReady(page, 'Keys tab');
+  await page.click('#inspector-panel-keys .quick-key[data-key="y"]');
+  await textUntil(page, '#keys-sequence', 'y', 'an unsent sequence');
+  fx.fail.set('/api/event', { mode: 'hold', times: 1 });
+  await page.click('.event-read');
+  await until('the Reader read is held', () => fx.held.length === 1);
+  check(await exists(page, '#inspector-tab-reader .inspector-tab-dot'), 'the pending Reader shows no dot');
+  await page.locator(`${cardSelector('live:dev:8')} .agent-open-area`).click();
+  await textUntil(page, '#timeline', 'Stored run-8 message', 'switched to the other agent');
+  await expectInspector(page, true, 'the switch selects Info');
+  await fx.held.shift().fulfill({ status: 200, json: { header: 'Agent', markdown: '', tool: '', html: '<p>late event body</p>' } }).catch(() => {});
+  await idle(page);
+  check(!(await exists(page, '#inspector-tab-reader .inspector-tab-dot, .timeline-item-active')), 'the switch kept the Reader');
+  await page.click('#inspector-tab-reader');
+  await textUntil(page, '#inspector-panel-reader', 'read it here', 'the Reader is empty after the switch');
+  check(!((await textOf(page, '#inspector-panel-reader')) || '').includes('late event body'), 'a late Reader reply was applied');
+  await page.click('#inspector-tab-keys');
+  await textUntil(page, '#keys-sequence', 'No keys selected', 'the switch cleared the sequence');
+
+  fx.fail.set('/api/prompts', { mode: 'hold', times: 1 });
+  await page.click('#composer-prompts');
+  await until('the prompts read is held', () => fx.held.length === 1);
+  await page.locator(`${cardSelector(AGENT_ID)} .agent-open-area`).click();
+  await until('switched back', async () => hashOf(page).includes('run=run-7') && await page.locator('#composer-input').isEnabled());
+  await fx.held.shift().fulfill({ status: 200, json: { prompts: [{ text: 'Late prompt', description: '' }] } }).catch(() => {});
+  await idle(page);
+  await page.click('#inspector-tab-prompts');
+  await until('fresh prompts for this agent', () => page.locator('#inspector-panel-prompts .prompt-item').count().then((n) => n === 2));
+  check(!((await textOf(page, '#inspector-panel-prompts')) || '').includes('Late prompt'), 'a late prompts reply was applied');
+}
+
+async function workbenchTierHandoff(open) {
+  const { page, fx } = await open({ viewport: { width: 720, height: 720 } });
+  fx.readerHtml = '<p>The complete message text with a <a href="#" data-file-path="docs/guide.md">Reader guide</a>.</p>';
+  await page.route((url) => url.origin === ORIGIN && url.pathname === '/api/file', (route) =>
+    route.fulfill({ status: 200, json: { text: 'Guide contents', truncated: false } }));
+  await openDetail(page);
+  const resize = (width) => page.setViewportSize({ width, height: 720 });
+  const outside = async () => {
+    const title = await page.locator('.detail-summary .header-title').boundingBox();
+    await page.mouse.click(title.x + 12, title.y + title.height / 2);
+    await expectInspector(page, false, 'an outside click closes the drawer');
+  };
+
+  // Keys: the unsent sequence moves into the phone sheet; Escape returns to More actions.
+  await page.click('#toolbar-keys');
+  await keysTabReady(page, 'Keys at 720px');
+  await page.click('#keys-mode-instant');
+  await page.click('#keys-mode-sequence');
+  await page.click('#inspector-panel-keys .quick-key[data-key="y"]');
+  await page.click('#inspector-panel-keys .quick-key[data-key="n"]');
+  await resize(719);
+  await sheetReady(page, 'sheet-keys', 'Keys hands off to the phone sheet');
+  check(await textOf(page, '#sheet-keys #keys-sequence') === 'y n' && !(await exists(page, '#keys-mode-instant')),
+    'the hand-off lost the sequence or kept Instant mode');
+  await page.keyboard.press('Escape');
+  await until('Escape returns to More actions', async () => !(await exists(page, '#sheet-keys')) && await activeId(page) === 'overflow-button');
+  check(fx.count('/api/agent/keys') === 0, 'the hand-off sent keys');
+
+  // Reader: the loaded tools pages move into the phone sheet without a new request.
+  await resize(720);
+  await page.locator('.tools-group').scrollIntoViewIfNeeded();
+  await page.click('.tools-group');
+  await inspectorReaderReady(page, 'tool call: cargo test', 'tools Reader at 720px');
+  await page.click('#reader-more');
+  await textUntil(page, '#inspector-panel-reader', 'older tool record', 'older records at 720px');
+  const reads = fx.count('/api/tools', 'GET');
+  await resize(719);
+  await sheetReady(page, 'sheet-reader', 'the Reader hands off to the phone sheet');
+  const sheetText = await textOf(page, '#sheet-reader');
+  check(sheetText.includes('tool call: cargo test') && sheetText.includes('older tool record') && fx.count('/api/tools', 'GET') === reads,
+    'the Reader hand-off lost pages or refetched');
+  await page.keyboard.press('Escape');
+  await until('Escape returns to More actions', async () => !(await exists(page, '#sheet-reader')) && await activeId(page) === 'overflow-button');
+
+  // A phone sheet stays open when the window widens.
+  await page.click('#overflow-button');
+  await page.click('#action-keys');
+  await sheetReady(page, 'sheet-keys', 'phone Send keys');
+  await resize(720);
+  await page.locator('#toolbar-keys').waitFor();
+  check(await exists(page, '#sheet-keys'), 'widening closed the phone Send keys sheet');
+  await page.keyboard.press('Escape');
+  await until('phone sheet closed', async () => !(await exists(page, '#sheet-keys')));
+
+  // A tab left selected in a closed drawer never sits beside a phone sheet after widening.
+  for (const kind of ['keys', 'reader']) {
+    await resize(1024);
+    if (kind === 'keys') {
+      await page.click('#toolbar-keys');
+      await keysTabReady(page, 'Keys in the drawer');
+    } else {
+      await page.locator('.tools-group').scrollIntoViewIfNeeded();
+      await page.click('.tools-group');
+      await inspectorReaderReady(page, 'tool call: cargo test', 'Reader in the drawer');
+    }
+    await outside();
+    await resize(700);
+    await page.locator('#overflow-button').waitFor();
+    if (kind === 'keys') {
+      await page.click('#overflow-button');
+      await page.click('#action-keys');
+      await sheetReady(page, 'sheet-keys', 'phone Send keys after narrowing');
+    } else {
+      await page.locator('.tools-group').scrollIntoViewIfNeeded();
+      await page.click('.tools-group');
+      await sheetReady(page, 'sheet-reader', 'phone reader after narrowing');
+      await textUntil(page, '#sheet-reader', 'tool call: cargo test', 'phone tools content');
+    }
+    await resize(1280);
+    await inspectorTabSelected(page, 'info', `${kind}: the roomy column opens on Info beside the phone sheet`);
+    check(await exists(page, kind === 'keys' ? '#sheet-keys' : '#sheet-reader'), `${kind}: widening closed the phone sheet`);
+    check(await page.locator(kind === 'keys' ? '#keys-sequence' : '#reader-more').count() === 1,
+      `${kind}: the tab and the sheet are both mounted`);
+    await page.keyboard.press('Escape');
+    await until(`${kind}: phone sheet closed`, async () => !(await exists(page, '.sheet-layer')));
+  }
+
+  // A file preview opened from the drawer's Reader survives narrowing; nothing replaces it.
+  await resize(1024);
+  await page.locator('.event-read').scrollIntoViewIfNeeded();
+  await page.click('.event-read');
+  await inspectorReaderReady(page, 'complete message text', 'event Reader in the drawer');
+  await page.locator('#inspector-panel-reader').getByRole('link', { name: 'Reader guide' }).click();
+  await textUntil(page, '#sheet-file pre', 'Guide contents', 'preview from the drawer Reader');
+  await resize(719);
+  await page.locator('#overflow-button').waitFor();
+  await nextFrame(page);
+  check(await exists(page, '#sheet-file') && !(await exists(page, '#sheet-reader')), 'narrowing replaced the open file preview');
+  await page.keyboard.press('Escape');
+  await until('preview closed', async () => !(await exists(page, '.sheet-layer')));
+}
+
+async function workbenchPhoneSheets(open) {
+  const { page } = await open({ viewport: { width: 390, height: 844 } });
+  await openDetail(page);
+  await page.locator('.event-read').scrollIntoViewIfNeeded();
+  await page.click('.event-read');
+  await sheetReady(page, 'sheet-reader', 'phone event reader sheet');
+  await textUntil(page, '#sheet-reader', 'complete message text', 'phone event reader content');
+  check(!(await exists(page, '#detail-inspector')), 'the phone detail has an inspector');
+  await assertTrap(page, 'sheet-reader', 3);
+  await page.keyboard.press('Escape');
+  await until('reader closes back to its opener', async () => !(await exists(page, '#sheet-reader'))
+    && await page.evaluate(() => document.activeElement?.classList.contains('event-read')));
+  await page.click('#overflow-button');
+  await page.click('#action-keys');
+  await sheetReady(page, 'sheet-keys', 'phone keys sheet');
+  check(await page.locator('#sheet-keys .quick-key').count() === 19 && !(await exists(page, '#keys-mode-instant')),
+    'the phone keys sheet changed');
+  await assertTrap(page, 'sheet-keys', 3);
+  await page.keyboard.press('Escape');
+  await until('keys sheet closes to More actions', async () => !(await exists(page, '#sheet-keys')) && await activeId(page) === 'overflow-button');
+  check(await page.getAttribute('#composer-prompts', 'aria-haspopup') === 'dialog', 'phone ☰ no longer opens a dialog');
+  await page.click('#composer-prompts');
+  await sheetReady(page, 'sheet-prompts', 'phone prompts sheet');
+  check(await activeId(page) === 'prompts-filter', 'the phone prompts sheet did not focus the filter');
+  await assertTrap(page, 'sheet-prompts', 3);
+  await page.keyboard.press('Escape');
+  await until('prompts sheet closes to ☰', async () => !(await exists(page, '#sheet-prompts')) && await activeId(page) === 'composer-prompts');
+  await page.click('#tab-term');
+  await terminalFits(page);
+  check(!(await exists(page, '#term-all-keys')), 'the phone Term offers All 19 keys');
+}
+
 async function main() {
   browser = await firefox.launch({ headless: true });
   console.log(`yinz web browser checks: Firefox ${browser.version()} via Playwright (PLAYWRIGHT_BROWSERS_PATH set), server ${ORIGIN}`);
@@ -8766,6 +9295,14 @@ async function main() {
   await scenario('right inspector: lineage history', rightInspectorLineage);
   await scenario('right inspector: tab=details bookmarks', rightInspectorBookmarks);
   await scenario('right inspector: drawer at 720px and 1024px', rightInspectorDrawer);
+  await scenario('inspector workbench: Reader column at 1280px', workbenchReaderColumn);
+  await scenario('inspector workbench: Reader drawer at 1024px', workbenchReaderDrawer);
+  await scenario('inspector workbench: Keys instant and sequence', workbenchKeys);
+  await scenario('inspector workbench: Keys target_changed', workbenchKeysTargetChanged);
+  await scenario('inspector workbench: Prompts filter and insertion', workbenchPrompts);
+  await scenario('inspector workbench: agent switch clears and aborts', workbenchAgentSwitch);
+  await scenario('inspector workbench: tier handoff at 719px and 720px', workbenchTierHandoff);
+  await scenario('inspector workbench: phone sheets below 720px', workbenchPhoneSheets);
   await scenario('Agents scoped peer retry through cache loss', scopedPeerRetry);
   await scenario('Agents scoped draft recovery after first lookup failure', scopedPeerInitialLookupFailure);
   await scenario('Agents scoped draft recovery discards each text independently', scopedPeerDiscards);

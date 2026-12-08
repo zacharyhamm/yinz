@@ -414,6 +414,8 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .markdown th.align-center, .markdown td.align-center { text-align: center; }
 .markdown th.align-right, .markdown td.align-right { text-align: right; }
 .event-read { margin-top: 4px; }
+/* The item the inspector's Reader shows. */
+.timeline-item-active { outline: 2px solid var(--accent); outline-offset: -2px; }
 .tools-item { align-self: flex-start; }
 .tools-group {
   display: inline-flex; align-items: center; gap: 8px; min-height: var(--tap); padding: 4px 14px;
@@ -520,6 +522,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .submission-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .stale-submissions { display: grid; gap: 8px; }
 
+.prompts-picker { display: grid; gap: 12px; align-content: start; }
 .prompt-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .prompt-item {
   width: 100%; display: grid; gap: 2px; text-align: left; padding: 10px 12px;
@@ -632,7 +635,13 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   padding: 4px 4px 4px 8px; background: var(--surface); border-bottom: 1px solid var(--border);
 }
 .inspector-tabs { flex: 1; min-width: 0; margin-top: 0; padding: 1px; }
-.inspector-tabs .segment { flex: 0 1 auto; min-width: 8ch; padding: 0 12px; }
+/* Info, Reader, Keys and Prompts share the 280 px column and the 360 px
+   drawer beside its close button without clipping. */
+.inspector-tabs .segment { flex: 1 1 0; min-width: 0; padding: 0 2px; font-size: 14px; white-space: nowrap; }
+.inspector-tab-dot {
+  display: inline-block; width: 6px; height: 6px; margin-left: 3px; vertical-align: middle;
+  border-radius: 50%; background: currentColor;
+}
 #inspector-close { flex: none; }
 .inspector-panel {
   flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; overflow-wrap: anywhere;
@@ -653,6 +662,13 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .inspector-usage .usage-full { min-width: 0; padding-left: 0; border-left: 0; }
 .inspector-usage .usage-compact { display: none; }
 .inspector-run .empty { padding: 4px 0; text-align: left; }
+.inspector-note { padding: 8px 4px; text-align: left; }
+.inspector-reader { display: grid; gap: 8px; align-content: start; min-width: 0; }
+.inspector-reader-head { display: flex; align-items: center; gap: 8px; }
+.inspector-reader-head .inspector-heading { flex: 1; min-width: 0; font-size: 15px; color: var(--text); }
+.keys-pad { display: grid; gap: 10px; align-content: start; }
+.keys-modes { margin-top: 0; }
+.keys-actions { display: flex; justify-content: flex-end; gap: 8px; }
 /* The drawer (720-1099 px) slides over the detail page, below sheets and toasts. */
 .split-view:not(.desktop-workbench) > .detail-inspector:not([hidden]) {
   position: fixed; inset-block: 0; right: 0; z-index: 12;

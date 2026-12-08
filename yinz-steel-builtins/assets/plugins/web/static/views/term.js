@@ -1,6 +1,6 @@
 import { useNativeCharacterWidths } from './character-width.mjs';
 import { Terminal } from '../vendor/xterm.mjs';
-import { describeError } from '../api.js';
+import { QUICK_KEYS, describeError } from '../api.js';
 import { html, useLayoutEffect, useRef, useState, usePoller, Banner, QuickKeys, responseText } from './ui.js';
 
 // xterm updates these sheets when its font metrics or palette change. Constructed
@@ -59,7 +59,12 @@ function negotiatedKey(event) {
   if (bare) return { bare_key: bare, key_modifiers: modifiers };
 }
 
-export function TermPanel({ env, target, onTargetGone }) {
+/**
+ * `onAllKeys` (720 px and wider, with actions) adds an 'All 19 keys →' control
+ * to the status row that opens the inspector's Keys tab; `allKeysShown` is its
+ * aria-expanded state. Keys go through /api/agent/keys, not this socket.
+ */
+export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeysShown = false }) {
   const host = useRef(null);
   const stage = useRef(null);
   const session = useRef(null);
@@ -269,6 +274,8 @@ export function TermPanel({ env, target, onTargetGone }) {
       <div class="screen-status">
         ${!ready && !error ? 'Connecting…' : null}
         <button class="link-button" type="button" onClick=${reconnect}>${warning ? 'Reconnect' : 'Refresh'}</button>
+        ${onAllKeys ? html`<button class="link-button" type="button" id="term-all-keys" aria-controls="detail-inspector"
+          aria-expanded=${String(allKeysShown)} onClick=${onAllKeys}>All ${QUICK_KEYS.length} keys →</button>` : null}
       </div>
       ${error ? html`<${Banner} tone="error">${error}<//>` : null}
     </div>

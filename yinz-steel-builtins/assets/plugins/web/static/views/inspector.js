@@ -3,9 +3,10 @@
 // a non-modal drawer over the detail page. The open state belongs to AgentPages
 // (app.js) so it survives agent switches; this module owns focus and dismissal.
 //
-// Tabs are entries of the `tabs` array ({ id, label, render }). Only Info is
-// registered today; Reader, Keys, Prompts or task panels are further entries.
-import { html, useLayoutEffect, useRef, useState, cx } from './ui.js';
+// Tabs are entries of the `tabs` array ({ id, label, render, indicator }):
+// Info, Reader, Keys and Prompts. DetailView owns the selection, so the
+// Timeline, the action toolbar, Term and the Composer can open a tab.
+import { html, useLayoutEffect, useRef, cx } from './ui.js';
 
 const TOGGLE_ID = 'inspector-toggle';
 const INSPECTOR_ID = 'detail-inspector';
@@ -58,13 +59,15 @@ function inSheet(target) {
 const MODIFIER_KEYS = new Set(['Alt', 'AltGraph', 'Control', 'Meta', 'Shift', 'CapsLock', 'OS']);
 
 /**
- * `mode` is 'column' or 'drawer'. `focusRequest` is set only by the toggle;
- * opening then moves focus to the active tab, and `consumeFocus` clears it so
- * a later render or remount never replays it. Automatic opens never move focus.
+ * `mode` is 'column' or 'drawer'. `focusRequest` is set by user-initiated
+ * opens (the toggle and the tab openers): `true` moves focus to the active
+ * tab, an element id moves it to that element inside the panel. It is honored
+ * whether or not the inspector was already open, and `consumeFocus` clears it
+ * so a later render or remount never replays it. Automatic opens (a
+ * tab=details entry, the roomy default) never move focus.
  */
-export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tabs, onClick }) {
+export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tabs, selected, onSelect, onClick }) {
   const aside = useRef(null);
-  const [selected, setSelected] = useState(tabs[0].id);
   const active = tabs.find((tab) => tab.id === selected) ?? tabs[0];
   const drawer = mode === 'drawer';
   const wasOpen = useRef(open);
@@ -77,7 +80,9 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
     wasOpen.current = open;
     if (open && focusRequest) {
       consumeFocus();
-      if (!was) document.getElementById(`inspector-tab-${active.id}`)?.focus({ preventScroll: true });
+      const wanted = typeof focusRequest === 'string' ? document.getElementById(focusRequest) : null;
+      const target = wanted && aside.current.contains(wanted) ? wanted : document.getElementById(`inspector-tab-${active.id}`);
+      target?.focus({ preventScroll: true });
     }
     // The closed inspector renders no content, so focus inside it falls to body.
     // Focus lost elsewhere (a tier change) belongs to app.js.
@@ -134,7 +139,7 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
         : event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs[tabs.length - 1] : null;
     if (!next) return;
     event.preventDefault();
-    setSelected(next.id);
+    onSelect(next.id);
     document.getElementById(`inspector-tab-${next.id}`)?.focus();
   }
 
@@ -146,7 +151,8 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
           ${tabs.map((tab) => html`<button type="button" role="tab" key=${tab.id} id=${`inspector-tab-${tab.id}`}
             aria-controls=${`inspector-panel-${tab.id}`} aria-selected=${tab === active ? 'true' : 'false'}
             tabindex=${tab === active ? '0' : '-1'} class=${cx('segment', tab === active && 'segment-active')}
-            onClick=${() => setSelected(tab.id)}>${tab.label}</button>`)}
+            onClick=${() => onSelect(tab.id)}>${tab.label}${tab.indicator ? html`<span class="inspector-tab-dot"
+              aria-hidden="true"></span><span class="visually-hidden">, has content</span>` : null}</button>`)}
         </div>
         ${drawer ? html`<button type="button" class="icon-button" id="inspector-close" aria-label="Hide inspector"
           title="Hide inspector" onClick=${() => setOpen(false)}>✕</button>` : null}

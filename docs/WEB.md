@@ -345,7 +345,11 @@ plugin configuration or secrets.
   **Timeline** and **Term** open on the right. **Inspector**, the panel icon at
   the right end of the detail title row, opens the Right Inspector and moves
   focus to it. Its **Info** tab holds the agent
-  information, usage, run details and lineage. Below 1100 CSS pixels it is a
+  information, usage, run details and lineage. Its **Reader**, **Keys** and
+  **Prompts** tabs replace the reader, Send keys and Past prompts sheets at
+  these widths (see the Timeline, action toolbar and Composer below). Opening
+  one of them from its control selects the tab and moves focus into it. Below
+  1100 CSS pixels it is a
   drawer over the detail: it starts closed and closes with Escape, its ✕, a
   click outside it, or when focus or typing moves outside it. A group initially
   shows the first card with an Open link. The panes scroll independently.
@@ -465,13 +469,23 @@ plugin configuration or secrets.
   - **Timeline** keeps the newest message at the bottom unless you scroll up,
     in which case a **New messages** button appears. **Load earlier** follows
     the native `earlier` navigation. Tapping a message opens its reader; tool
-    groups open the tools reader, which pages through older records. Local file
+    groups open the tools reader, which pages through older records. Below
+    720px the readers are sheets. At 720px and wider they open in the
+    Inspector's **Reader** tab beside the conversation (opening the drawer
+    below 1100px). The item being read is outlined, the tab shows a dot while it
+    holds an item, and **Clear** empties it. The Reader keeps its item and
+    loaded pages across tab switches, closing the drawer and the agent moving
+    to a new run. Opening another item, Clear, or switching agents or runs
+    cancels a read in progress. Narrowing below 720px moves an open Reader into
+    the reader sheet when no other sheet is open. Local file
     references in agent messages, such as `src/main.rs:12` or Markdown links
     with a `#L12` fragment, open a read-only text preview of the run's file.
     Previews show the first 256 KiB of UTF-8 text beneath the run's local
     working directory and refuse symlinks.
   - **Term** opens an interactive xterm.js view of the live pane. Tap the
-    terminal to type or paste, or use the quick keys below it. The grid scales
+    terminal to type or paste, or use the quick keys below it. At 720px and
+    wider, **All 19 keys →** beside Refresh opens the Inspector's **Keys** tab,
+    so you can watch Term while sending keys. The grid scales
     to the available width and keeps the pane's original columns and rows.
     When the grid is taller than the panel, Term opens at the bottom. Scroll
     up to keep an earlier row in view, or return to the bottom to follow the prompt.
@@ -487,7 +501,11 @@ plugin configuration or secrets.
     **Latest**. Previous and original runs open as stored runs, marked by
     `&bind=0` in the hash: they are read without the live agent, show a
     "stored run" banner and offer no actions.
-- The **Composer** has a prompt box and a **Past prompts** sheet. Press **Enter**
+- The **Composer** has a prompt box and **Past prompts** (☰). Below 720px ☰
+  opens the Past prompts sheet. At 720px and wider it shows or hides the
+  Inspector's **Prompts** tab. Both have a live filter. Choosing a prompt adds it
+  to the end of the draft on its own line and moves focus to the prompt box.
+  The column stays open for further choices; the drawer closes. Press **Enter**
   to send the draft or **Shift+Enter** to insert a newline. Prompting is hidden
   when no live agent is bound and disabled with the native reason when
   `can_prompt` is false. A message sent while an earlier prompt to the same agent
@@ -514,8 +532,16 @@ plugin configuration or secrets.
   the toolbar or clicking anywhere outside it cancels it. Switching the
   Timeline or Term tab therefore cancels it too. For
   agents in the serving session it also shows **Move**, **Dupe**, **Fork ▾**
-  (an inline provider choice with **Cancel**) and **Close**. Send keys, Move
-  and Close open their sheets. Peers show a note that management belongs to
+  (an inline provider choice with **Cancel**) and **Close**. Move and Close
+  open their sheets. **Send keys** opens the Inspector's **Keys** tab with all
+  19 allowlisted keys. **Sequence** (the default) builds up to eight keys with
+  a preview, **Clear** and **Send**, exactly as the phone sheet does.
+  **Instant** sends each key as one request when you press it; keys are
+  disabled until its reply arrives, and nothing is retried. If the agent
+  changed or disappeared, the keys are not sent, the view refreshes and a
+  scoped peer is rejected. The pad is disabled and cleared while actions are
+  unavailable, and switching agents clears it. Narrowing below 720px moves an
+  open Keys tab and its unsent sequence into the Send keys sheet. Peers show a note that management belongs to
   their session, and stored runs and unavailable agents show no toolbar. The
   toolbar is one Tab stop; the arrow keys, Home and End move between its
   controls.

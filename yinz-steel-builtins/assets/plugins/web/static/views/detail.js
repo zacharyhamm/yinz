@@ -1,6 +1,8 @@
 // Agent detail (#/a/<id>?run=…&tab=…): Timeline | Term | Details, composer and sheets.
 // At 720 px and wider, Details and the agent information live in the Right
 // Inspector's Info tab instead, and a tab=details route shows Timeline.
+// The readers, Send keys and Past prompts use its Reader, Keys and Prompts
+// tabs there; their sheets remain below 720 px and share the same bodies.
 import {
   clientTimezone, describeError, freshnessText,
 } from '../api.js';
@@ -16,9 +18,9 @@ import {
   StartSheet, LaunchWait, MoveSheet, CloseSheet, launchChoices, savedLaunch, submitAgentLaunch, useChoices, validLaunchChoices,
 } from './manage.js';
 import { Sheet, ConfirmSheet } from './sheets.js';
-import { Composer, StaleSubmissions } from './composer.js';
+import { Composer, StaleSubmissions, PromptsPicker, appendPrompt } from './composer.js';
 import { TermPanel } from './term.js';
-import { KeysSheet } from './keys.js';
+import { KeysPad, KeysSheet, KEYS_IDLE, resetKeys } from './keys.js';
 import { Inspector, InspectorSkip, InspectorToggle } from './inspector.js';
 
 const KIND_LABELS = { prompt: 'You', message: 'Agent', result: 'Result', plan: 'Plan', question: 'Question', step: 'Step', summary: 'Summary', tool_call: 'Tool call', tool_result: 'Tool result', tools: 'Tools' };
@@ -154,21 +156,29 @@ function PermissionCard({ permission, draft, submit, stale }) {
   </section>`;
 }
 
-function TimelineItem({ item, onTools, onEvent }) {
+/** Whether the inspector's Reader holds this timeline item. */
+function readsItem(holder, item) {
+  return !!holder && holder.item.key === item.key && (holder.type === 'tools') === (item.kind === 'tools');
+}
+
+function TimelineItem({ item, onTools, onEvent, active = false }) {
+  const current = active ? 'true' : null;
   if (item.kind === 'tools') {
     const n = Number.isInteger(item.tool_calls) ? item.tool_calls : 0;
-    return html`<div class="timeline-item tools-item" data-key=${item.key}>
-      <button type="button" class="tools-group" onClick=${() => onTools(item)} disabled=${!item.request}
+    return html`<div class=${cx('timeline-item', 'tools-item', active && 'timeline-item-active')} data-key=${item.key}>
+      <button type="button" class="tools-group" onClick=${() => onTools(item)} disabled=${!item.request} aria-current=${current}
         aria-label=${`Show ${n} tool calls${item.time ? ` from ${item.time}` : ''}`}>
         <span class="tools-glyph" aria-hidden="true">⚙</span> tools ×${n}
         ${item.time ? html`<span class="event-time">${item.time}</span>` : null}
       </button>
     </div>`;
   }
-  return html`<article class=${cx('timeline-item', 'event', `kind-${/^[a-z_]{1,32}$/.test(item.kind || '') ? item.kind : 'other'}`)} data-key=${item.key}>
+  return html`<article class=${cx('timeline-item', 'event', `kind-${/^[a-z_]{1,32}$/.test(item.kind || '') ? item.kind : 'other'}`,
+    active && 'timeline-item-active')} data-key=${item.key}>
     <div class="event-meta"><span class="event-kind">${kindLabel(item.kind)}</span>${item.time ? html` <span class="event-time">${item.time}</span>` : null}</div>
     <${ServerHtml} html=${item.html} class="event-body" />
-    ${item.truncated ? html`<button type="button" class="link-button event-read" onClick=${() => onEvent(item)}>Read the full message</button>` : null}
+    ${item.truncated ? html`<button type="button" class="link-button event-read" aria-current=${current}
+      onClick=${() => onEvent(item)}>Read the full message</button>` : null}
   </article>`;
 }
 
@@ -177,7 +187,7 @@ function TimelineItem({ item, onTools, onEvent }) {
  * the first visible item is kept in place (prepends, group splits, reader close)
  * and a "New messages" control appears.
  */
-function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, waitingForAgent, layoutKey, beforeResize }) {
+function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, waitingForAgent, layoutKey, beforeResize, activeReader = null }) {
   const group = live?.pending_question;
   const permission = live?.pending_permission;
   const ref = useRef(null);
@@ -232,7 +242,8 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
         onClick=${onEarlier}>${loadingEarlier ? 'Loading…' : 'Load earlier'}</button></div>` : null}
       ${loaded && !items.length && !group && !permission ? html`<p class="empty">No messages in this run yet.</p>` : null}
       ${!loaded ? html`<p class="empty">Loading timeline…</p>` : null}
-      ${items.map((item) => form && item === tail && item.kind === 'question' && item.markdown === preview ? null : html`<${TimelineItem} key=${item.key} item=${item} onTools=${onTools} onEvent=${onEvent} />`)}
+      ${items.map((item) => form && item === tail && item.kind === 'question' && item.markdown === preview ? null : html`<${TimelineItem} key=${item.key} item=${item} onTools=${onTools} onEvent=${onEvent}
+        active=${readsItem(activeReader, item)} />`)}
       ${form}
       ${permission && draft ? html`<${PermissionCard} key=${draft.key} permission=${permission.permission}
         draft=${draft} submit=${submit} stale=${stale || live.question_unavailable} />` : null}
@@ -257,19 +268,85 @@ function ReaderBody({ reader, error, loading }) {
   </div>`;
 }
 
-function EventReaderSheet({ env, item, tz, onClose, inactive }) {
-  const [state, setState] = useState({ loading: true, reader: null, error: null });
+let readerSerial = 0;
+
+/**
+ * What a reader shows, kept by its owner so that a remount (an inspector tab
+ * switch, a drawer close or a hand-off to the phone sheet) keeps the item and
+ * its loaded pages. `result` and `model` are filled in by the bodies.
+ */
+function readerHolder(type, item) {
+  readerSerial += 1;
+  return type === 'tools' ? { id: readerSerial, type, item, model: new ToolsReader(item.request) }
+    : { id: readerSerial, type, item, result: null };
+}
+
+function readerTitle(holder) {
+  const { item } = holder;
+  return holder.type === 'tools' ? `Tools ×${item.tool_calls || 0}` : `${kindLabel(item.kind)}${item.time ? ` · ${item.time}` : ''}`;
+}
+
+/** The full event. Fetches only what the holder lacks; unmounting aborts. */
+function EventReaderBody({ env, holder, tz }) {
+  const [, setVersion] = useState(0);
+  const [error, setError] = useState(null);
   useEffect(() => {
+    if (holder.result) return undefined;
     const controller = new AbortController();
-    env.api.read(item.request, tz, { signal: controller.signal }).then((r) => {
+    env.api.read(holder.item.request, tz, { signal: controller.signal }).then((r) => {
       if (controller.signal.aborted) return;
-      setState(r.ok ? { loading: false, reader: r.data, error: null } : { loading: false, reader: null, error: describeError(r) });
+      if (r.ok) holder.result = r.data;
+      setError(r.ok ? null : describeError(r));
+      setVersion((v) => v + 1);
     });
     return () => controller.abort();
-  }, []);
-  return html`<${Sheet} id="sheet-reader" title=${`${kindLabel(item.kind)}${item.time ? ` · ${item.time}` : ''}`}
-    onClose=${onClose} wide=${true} inactive=${inactive}>
-    <${ReaderBody} ...${state} />
+  }, [holder]);
+  return html`<${ReaderBody} reader=${holder.result} error=${error} loading=${!holder.result && !error} />`;
+}
+
+/** Retained tool records, newest page first loaded; older pages on request. */
+function ToolsReaderBody({ env, holder, tz }) {
+  const reader = holder.model;
+  const [, setVersion] = useState(0);
+  const [state, setState] = useState({ loading: false, error: null });
+  const controller = useRef(null);
+  const load = useCallback(async (request) => {
+    if (!request || controller.current) return;
+    const current = new AbortController();
+    controller.current = current;
+    setState({ loading: true, error: null });
+    const ticket = reader.ticket();
+    const r = await env.api.read(request, tz, { signal: current.signal });
+    if (current.signal.aborted) return;
+    controller.current = null;
+    if (r.ok) reader.apply(ticket, r.data);
+    setState({ loading: false, error: r.ok ? null : describeError(r) });
+    setVersion((v) => v + 1);
+  }, [reader]);
+  useEffect(() => {
+    if (!reader.pages.length) load(reader.firstRequest());
+    return () => {
+      reader.gen += 1;
+      controller.current?.abort();
+      controller.current = null;
+    };
+  }, [reader]);
+  const next = reader.nextRequest();
+  return html`
+    ${next ? html`<button type="button" class="button" id="reader-more" disabled=${state.loading} onClick=${() => load(next)}>
+      ${state.loading ? 'Loading…' : 'Load older records'}</button>` : null}
+    ${reader.pages.map((page, i) => html`<${ReaderBody} key=${i} reader=${page} />`)}
+    ${state.error ? html`<p class="error-text" role="alert">${state.error}</p>` : null}
+    ${state.loading && !reader.pages.length ? html`<p class="empty">Loading…</p>` : null}
+    ${reader.pages.length ? html`<p class="hint">Bounded previews of retained tool records, 30 per page.</p>` : null}`;
+}
+
+/** The phone reader sheet. A hand-off from the inspector passes its holder and an opener. */
+function ReaderSheet({ env, holder, tz, onClose, inactive, opener, fallbackFocusRef }) {
+  const Body = holder.type === 'tools' ? ToolsReaderBody : EventReaderBody;
+  return html`<${Sheet} id="sheet-reader" title=${readerTitle(holder)}
+    onClose=${onClose} wide=${true} inactive=${inactive} opener=${opener} fallbackFocusRef=${fallbackFocusRef}>
+    <${Body} env=${env} holder=${holder} tz=${tz} />
   <//>`;
 }
 
@@ -290,43 +367,6 @@ function FilePreviewSheet({ env, run, path, onClose, opener, fallbackFocusRef })
       : text === '' ? html`<p class="empty">This file is empty.</p>`
       : html`<pre class="file-preview" tabindex="0">${text}</pre>`}
     ${result?.data?.truncated ? html`<p class="hint">Showing the first 256 KiB.</p>` : null}
-  <//>`;
-}
-
-function ToolsReaderSheet({ env, item, tz, onClose, inactive }) {
-  const reader = useMemo(() => new ToolsReader(item.request), []);
-  const [, setVersion] = useState(0);
-  const [state, setState] = useState({ loading: false, error: null });
-  const controller = useRef(null);
-  const load = useCallback(async (request) => {
-    if (!request || controller.current) return;
-    controller.current = new AbortController();
-    setState({ loading: true, error: null });
-    const ticket = reader.ticket();
-    const r = await env.api.read(request, tz, { signal: controller.current.signal });
-    const aborted = controller.current.signal.aborted;
-    controller.current = null;
-    if (aborted) return;
-    if (r.ok) reader.apply(ticket, r.data);
-    setState({ loading: false, error: r.ok ? null : describeError(r) });
-    setVersion((v) => v + 1);
-  }, [reader]);
-  useEffect(() => {
-    load(reader.firstRequest());
-    return () => {
-      reader.gen += 1;
-      if (controller.current) controller.current.abort();
-    };
-  }, []);
-  const next = reader.nextRequest();
-  return html`<${Sheet} id="sheet-reader" title=${`Tools ×${item.tool_calls || 0}`}
-    onClose=${onClose} wide=${true} inactive=${inactive}>
-    ${next ? html`<button type="button" class="button" id="reader-more" disabled=${state.loading} onClick=${() => load(next)}>
-      ${state.loading ? 'Loading…' : 'Load older records'}</button>` : null}
-    ${reader.pages.map((page, i) => html`<${ReaderBody} key=${i} reader=${page} />`)}
-    ${state.error ? html`<p class="error-text" role="alert">${state.error}</p>` : null}
-    ${state.loading && !reader.pages.length ? html`<p class="empty">Loading…</p>` : null}
-    ${reader.pages.length ? html`<p class="hint">Bounded previews of retained tool records, 30 per page.</p>` : null}
   <//>`;
 }
 
@@ -399,7 +439,7 @@ function ForkStrip({ env, kind, busy, tab, onChoose, onRetry, onCancel }) {
  * or a pointer leaves the toolbar.
  */
 function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, setSheet, entry, stopRef, hadFocusRef, launch, startLaunch,
-  dismissLaunchError }) {
+  dismissLaunchError, onKeys, keysShown }) {
   const bar = useRef(null);
   const mounted = useRef(true);
   const [armed, setArmed] = useState(false);
@@ -597,8 +637,8 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, set
             aria-describedby="toolbar-interrupt-prompt" onClick=${confirmInterrupt}>Send Esc</button>
           <span class="visually-hidden" id="toolbar-interrupt-prompt">Send Esc to the agent? It is sent once and not retried.</span>`
         : html`<button type="button" class="button interrupt-slot" ...${control('toolbar-interrupt')} onClick=${arm}>Interrupt</button>`}
-        <button type="button" class="button" ...${control('toolbar-keys')} aria-haspopup="dialog"
-          onClick=${() => setSheet({ type: 'keys' })}>Send keys</button>
+        <button type="button" class="button" ...${control('toolbar-keys')} aria-controls="detail-inspector"
+          aria-expanded=${String(keysShown)} onClick=${onKeys}>Send keys</button>
       </div>
       ${manage ? html`<div class="action-group" role="group" aria-label="Agent lifecycle">
         <button type="button" class="button" ...${control('toolbar-move')} aria-haspopup="dialog"
@@ -666,6 +706,14 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const currentPage = useRef(null);
   currentPage.current = { tab, implicit };
   const [sheet, setSheet] = useState(null);
+  // The inspector's selected tab, and what its Reader and Keys tabs keep across
+  // tab switches and drawer dismissal. The DetailView key (agent and run) and
+  // every narrowing below 720 px reset them.
+  const [inspectorTab, setInspectorTab] = useState('info');
+  const [inspectorReader, setInspectorReader] = useState(null);
+  const [keysPad, setKeysPad] = useState(KEYS_IDLE);
+  const keysLock = useRef(false);
+  const [promptsSheet, setPromptsSheet] = useState(false);
   const [pendingLaunch, setPendingLaunch] = useState(null);
   // A toolbar Dupe or Fork in flight. It lives here, not in the keyed toolbar,
   // so its reply applies under the same conditions as StartSheet's.
@@ -827,6 +875,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   useEffect(() => {
     if (!actions) {
       setSheet((value) => ['overflow', 'interrupt', 'keys'].includes(value?.type) ? null : value);
+      setKeysPad(resetKeys);
     }
   }, [actions]);
 
@@ -835,6 +884,37 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   useLayoutEffect(() => {
     if (wide) setSheet((value) => ['overflow', 'interrupt'].includes(value?.type) ? null : value);
   }, [wide]);
+
+  // Narrowing below 720 px removes the inspector. An open Reader or Keys tab
+  // moves into its phone sheet with its state, unless another sheet is open;
+  // the tab, the Reader and an unhanded keys sequence always reset, so a later
+  // widening never shows a stale tab beside a phone sheet.
+  const lastLayout = useRef(null);
+  useLayoutEffect(() => {
+    const last = lastLayout.current;
+    lastLayout.current = { wide, open: !!inspector?.open, tab: inspectorTab, reader: inspectorReader };
+    if (!last?.wide || wide) return;
+    let handed = false;
+    if (last.open && !sheet && !promptsSheet) {
+      if (last.tab === 'keys' && actions) {
+        setKeysPad((value) => value.mode === 'instant' ? { ...value, mode: 'sequence', keys: [] } : value);
+        setSheet({ type: 'keys', handoff: true });
+        handed = true;
+      } else if (last.tab === 'reader' && last.reader) {
+        setSheet({ type: last.reader.type, item: last.reader.item, holder: last.reader, handoff: true });
+      }
+    }
+    setInspectorTab('info');
+    setInspectorReader(null);
+    if (!handed) setKeysPad(resetKeys);
+  });
+
+  // A tab=details entry opens the inspector to Info (AgentPages), even when the
+  // kept DetailView had another tab selected.
+  const detailsEntry = !!inspector && route.tab === 'details';
+  useLayoutEffect(() => {
+    if (detailsEntry) setInspectorTab('info');
+  }, [entry, detailsEntry, inspector?.mode]);
 
   const toolbarKey = wide && actions && currentRef
     ? JSON.stringify([currentRef.id, currentRef.kind, currentRef.session_id, store?.run ?? null, actionEntry]) : null;
@@ -959,7 +1039,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       env.submissions.markIncompatible(targetOf(previousRef), { reason: 'The agent moved to a new run. This prompt was not sent to it.' });
     }
     if (earlierController.current) earlierController.current.abort();
-    setSheet((current) => current?.type === 'file' && !current.returnTo ? null : current);
+    setSheet((current) => current?.type === 'file' && !current.returnTo && !current.fromReader ? null : current);
     if (!currentPage.current.implicit) {
       env.replaceHash(detailHash({ id: route.id, run: store.run, tab: currentPage.current.tab, bind: route.bind }));
     }
@@ -994,12 +1074,14 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     // File links have no navigable target: never let `href="#"` leave the chat.
     event.preventDefault();
     const path = opener.dataset.filePath;
-    // Resolve the reader on screen, which stays under an open preview.
+    // Resolve the reader on screen, which stays under an open preview. The
+    // inspector's Reader stays beside it, so its preview returns to nothing.
+    const fromReader = !!inspectorReader && !!opener.closest('#inspector-panel-reader');
     const shown = sheet?.type === 'file' ? sheet.returnTo : sheet;
-    const returnTo = opener.closest('#sheet-reader') ? shown : null;
-    const run = returnTo ? returnTo.item?.request?.run : store?.run;
+    const returnTo = !fromReader && opener.closest('#sheet-reader') ? shown : null;
+    const run = fromReader ? inspectorReader.item?.request?.run : returnTo ? returnTo.item?.request?.run : store?.run;
     if (!path || typeof run !== 'string' || !run) return;
-    setSheet({ type: 'file', run, path, entry, returnTo, opener });
+    setSheet({ type: 'file', run, path, entry, returnTo, opener, fromReader });
   }
 
   function setTab(next) {
@@ -1186,7 +1268,70 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       ${runDetails()}
     </section>
   </div>`;
-  const inspectorTabs = [{ id: 'info', label: 'Info', render: infoTab }];
+  // User-initiated opens select the tab and move focus into the inspector.
+  function openInspectorTab(id, focus = true) {
+    if (!inspector) return;
+    if (!inspector.open && beforeResize.current) beforeResize.current();
+    setInspectorTab(id);
+    inspector.setOpen(true, { focus });
+  }
+  function openReader(type, item) {
+    if (!inspector) {
+      setSheet({ type, item, holder: readerHolder(type, item) });
+      return;
+    }
+    // Reopening the item on show keeps its loaded pages.
+    setInspectorReader((current) => readsItem(current, item) ? current : readerHolder(type, item));
+    openInspectorTab('reader');
+  }
+  function clearReader() {
+    setInspectorReader(null);
+    // The focused Clear button leaves with the content; focus the Reader tab.
+    inspector?.setOpen(true, { focus: true });
+  }
+  const phoneReader = reader?.type === 'tools' || reader?.type === 'event';
+  const keysShown = !!inspector?.open && inspectorTab === 'keys';
+  const promptsShown = !!inspector?.open && inspectorTab === 'prompts';
+  const unavailableReason = 'Actions are disabled while the agent is unavailable.';
+  const promptable = actions && live?.can_prompt === true;
+  const inspectorPrompts = inspector ? {
+    shown: promptsShown,
+    toggle: (shown) => {
+      if (!shown) openInspectorTab('prompts', 'prompts-filter');
+      else {
+        if (inspector.mode === 'column' && beforeResize.current) beforeResize.current();
+        inspector.setOpen(false);
+      }
+    },
+  } : null;
+  function pickPrompt(text) {
+    appendPrompt(env, currentRef, text);
+    document.getElementById('composer-input')?.focus();
+  }
+  const sheetNote = (text) => html`<p class="empty inspector-note">${text}</p>`;
+  const readerTab = () => phoneReader ? sheetNote('This item is open in the reader sheet.')
+    : !inspectorReader ? sheetNote('Choose “Read the full message” or a ⚙ tools group in the timeline to read it here, beside the conversation.')
+    : html`<section class="inspector-reader" aria-labelledby="inspector-reader-heading">
+      <div class="inspector-reader-head">
+        <h2 class="inspector-heading" id="inspector-reader-heading">${readerTitle(inspectorReader)}</h2>
+        <button type="button" class="button" id="reader-clear" onClick=${clearReader}>Clear</button>
+      </div>
+      <${inspectorReader.type === 'tools' ? ToolsReaderBody : EventReaderBody} key=${inspectorReader.id} env=${env}
+        holder=${inspectorReader} tz=${tz} />
+    </section>`;
+  const keysTab = () => sheet?.type === 'keys' ? sheetNote('Send keys is open in a sheet.')
+    : html`<${KeysPad} env=${env} target=${currentRef} state=${keysPad} setState=${setKeysPad} lock=${keysLock}
+      onTargetGone=${onTargetGone} modes=${true} disabled=${!actions} reason=${actions ? null : unavailableReason} />`;
+  const promptsTab = () => promptsSheet ? sheetNote('Past prompts are open in a sheet.')
+    : promptable ? html`<${PromptsPicker} env=${env} onPick=${pickPrompt} />`
+    : html`<p class="composer-reason" id="prompts-unavailable">${!actions ? unavailableReason
+      : (typeof live?.prompt_unavailable === 'string' && live.prompt_unavailable) || 'Prompting is unavailable for this agent.'}</p>`;
+  const inspectorTabs = [
+    { id: 'info', label: 'Info', render: infoTab },
+    { id: 'reader', label: 'Reader', render: readerTab, indicator: !!inspectorReader },
+    { id: 'keys', label: 'Keys', render: keysTab },
+    { id: 'prompts', label: 'Prompts', render: promptsTab },
+  ];
   const columnOpen = inspector?.mode === 'column' && inspector.open;
   return html`<main class=${cx('page', 'detail-page', centerTab === 'term' && 'detail-term')}
     onClick=${openFile}
@@ -1214,7 +1359,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
         interrupt=${interrupt} onTargetGone=${onTargetGone} setSheet=${setSheet} entry=${entry}
         stopRef=${toolbarStop} hadFocusRef=${toolbarHadFocus}
         launch=${inlineLaunch && sameTarget(inlineLaunch.agent, currentRef) ? inlineLaunch : null} startLaunch=${startInlineLaunch}
-        dismissLaunchError=${dismissLaunchError} />` : null}
+        dismissLaunchError=${dismissLaunchError} onKeys=${() => openInspectorTab('keys')} keysShown=${keysShown} />` : null}
       ${inspector ? null : html`<section id="detail-information" class="detail-information" aria-label="Agent information" tabindex="0" hidden=${!informationOpen}>
         <div class="information-body">
           ${headerHtml ? headerMarkup()
@@ -1249,16 +1394,19 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
         ${centerTab === 'timeline' ? html`<${Timeline} items=${items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!store || store.loaded || store.confirmed} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}`} beforeResize=${beforeResize}
           earlier=${store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
           onRespondInTerminal=${needsTerminal ? () => setTab('term') : null}
-          onTools=${(item) => setSheet({ type: 'tools', item })} onEvent=${(item) => setSheet({ type: 'event', item })} />` : null}
+          onTools=${(item) => openReader('tools', item)} onEvent=${(item) => openReader('event', item)}
+          activeReader=${inspector ? inspectorReader : null} />` : null}
         ${centerTab === 'term' ? (actions ? html`<${TermPanel} key=${JSON.stringify(currentRef)} env=${env}
-          target=${currentRef} onTargetGone=${onTargetGone} />` : html`<p class="empty">No live agent to read.</p>`) : null}
+          target=${currentRef} onTargetGone=${onTargetGone} onAllKeys=${inspector ? () => openInspectorTab('keys') : null}
+          allKeysShown=${keysShown} />` : html`<p class="empty">No live agent to read.</p>`) : null}
         ${centerTab === 'details' ? html`<div class="details-panel">${runDetails()}</div>` : null}
       </div>
     </div>
     ${route.bind && live && !(scoped && unavailable) ? html`<footer class="composer-dock">
       ${!scoped ? html`<${StaleSubmissions} env=${env} agentId=${route.id} current=${currentRef} canPrompt=${actions && !!live.can_prompt} />` : null}
       <${Composer} env=${env} live=${live} target=${currentRef} enabled=${actions}
-        onTargetChanged=${(state) => state === 'incompatible' ? onTargetGone() : refreshTarget()} />
+        onTargetChanged=${(state) => state === 'incompatible' ? onTargetGone() : refreshTarget()}
+        inspectorPrompts=${inspectorPrompts} onPromptsSheet=${setPromptsSheet} />
     </footer>` : null}
     ${((route.bind && !scoped && !live) || scopedRecovery) ? html`<${StaleSubmissions} env=${env}
       agentId=${route.id} scoped=${recoverScoped} dock=${true} />` : null}
@@ -1277,15 +1425,16 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       message="This sends a single Esc key to the agent's terminal. It is not retried automatically."
       confirmLabel="Send Esc" confirmId="action-interrupt-confirm" onClose=${() => setSheet(null)} onConfirm=${interrupt}
       fallbackFocusRef=${sheetFallback} />` : null}
-    ${actions && sheet?.type === 'keys' ? html`<${KeysSheet} env=${env} target=${currentRef} onClose=${() => setSheet(null)} onTargetGone=${onTargetGone}
-      fallbackFocusRef=${sheetFallback} />` : null}
-    ${reader?.type === 'tools' ? html`<${ToolsReaderSheet} env=${env} item=${reader.item} tz=${tz}
-      onClose=${() => setSheet(null)} inactive=${!!preview} />` : null}
-    ${reader?.type === 'event' ? html`<${EventReaderSheet} env=${env} item=${reader.item} tz=${tz}
-      onClose=${() => setSheet(null)} inactive=${!!preview} />` : null}
+    ${actions && sheet?.type === 'keys' ? html`<${KeysSheet} env=${env} target=${currentRef} state=${keysPad} setState=${setKeysPad}
+      lock=${keysLock} onClose=${() => setSheet(null)} onTargetGone=${onTargetGone}
+      fallbackFocusRef=${sheetFallback} opener=${sheet.handoff ? sheetFallback.current : undefined} />` : null}
+    ${phoneReader ? html`<${ReaderSheet} key=${reader.holder.id} env=${env} holder=${reader.holder} tz=${tz}
+      onClose=${() => setSheet(null)} inactive=${!!preview}
+      opener=${reader.handoff ? sheetFallback.current : undefined} fallbackFocusRef=${reader.handoff ? sheetFallback : undefined} />` : null}
     ${preview ? html`<${FilePreviewSheet} env=${env}
       key=${JSON.stringify([preview.run, preview.path])} run=${preview.run} path=${preview.path}
       opener=${preview.opener} fallbackFocusRef=${pane} onClose=${() => setSheet(preview.returnTo)} />` : null}
   </main>${inspector ? html`<${Inspector} mode=${inspector.mode} open=${inspector.open} focusRequest=${inspector.focus}
-    consumeFocus=${inspector.consumeFocus} setOpen=${inspector.setOpen} tabs=${inspectorTabs} onClick=${openFile} />` : null}`;
+    consumeFocus=${inspector.consumeFocus} setOpen=${inspector.setOpen} tabs=${inspectorTabs}
+    selected=${inspectorTab} onSelect=${setInspectorTab} onClick=${openFile} />` : null}`;
 }
