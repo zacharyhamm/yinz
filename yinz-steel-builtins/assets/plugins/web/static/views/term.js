@@ -134,7 +134,8 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
     // `holding` queues input across a planned stream rollover without sending it.
     // `streamInput` is the open stream's grant to carry input. Without it, input takes
     // the plugin's input route, which decides each write.
-    const active = { term, cursor: null, replay: null, accepting: false, holding: false, uncertain: false, queue: [], sending: false, polling: false, streamInput: false };
+    // `writing` is the frame being written to the terminal, until its cursor is recorded.
+    const active = { term, cursor: null, replay: null, accepting: false, holding: false, uncertain: false, queue: [], sending: false, polling: false, streamInput: false, writing: null };
     session.current = active;
     term.open(host.current);
     const fontFamily = getComputedStyle(host.current).fontFamily;
@@ -213,7 +214,10 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
       }
       if (frame.data) {
         const bytes = Uint8Array.from(atob(frame.data), (c) => c.charCodeAt(0));
-        await new Promise((done) => term.write(bytes, done));
+        const written = new Promise((done) => term.write(bytes, done));
+        active.writing = written;
+        await written;
+        if (active.writing === written) active.writing = null;
       }
       if (session.current !== active) return 'stale';
       // The frame is in the terminal even when its read was dropped while it was
@@ -262,6 +266,13 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
       clearTimeout(retryTimer);
       retryTimer = null;
       if (controller.signal.aborted || stream || active.polling) return;
+      // A frame a dropped stream was still writing records its cursor when it lands.
+      // A stream opened before then would resume from the cursor before that frame and
+      // write it twice, so open once it has landed.
+      if (active.writing) {
+        active.writing.then(connect);
+        return;
+      }
       // Like the pollers, a hidden page holds no stream. Each reconnect authenticates,
       // so a stream left open in a background tab would keep its session from idling out.
       if (env.visibility.isHidden()) {

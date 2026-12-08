@@ -175,7 +175,12 @@ impl Auth {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .touch(&self.data_dir, None, token, self.clock.now_ms())
-            .map_err(|_| AuthError::StoreUnavailable)?;
+            // The store's lock lives beside the password. Without a password there may
+            // be nothing to lock, and that still reports the password, not the store.
+            .map_err(|_| match password::read_state(&self.data_dir) {
+                password::PasswordState::Ready(_) => AuthError::StoreUnavailable,
+                _ => AuthError::PasswordNotReady,
+            })?;
         let sessions::Touch::Ready { info, live } = touch else {
             return Err(AuthError::PasswordNotReady);
         };

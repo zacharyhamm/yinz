@@ -43,7 +43,7 @@ use tokio_tungstenite::{
     WebSocketStream,
 };
 use tokio_util::sync::CancellationToken;
-use yinz_runtime::errors::prelude::{Context as _, FatalError as _};
+use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     agent::control::{AgentOutcome, AgentResponse, TerminalFrame, WebTerminalInput},
     web::{WebAuth, WebMethod, WebReply, WebRequest},

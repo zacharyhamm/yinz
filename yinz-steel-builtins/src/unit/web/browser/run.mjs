@@ -1839,6 +1839,34 @@ async function terminalStream(open) {
   await until('typing takes the input route', () => fx.bodies('/api/agent/term/input')
     .some((body) => body.data === Buffer.from('q').toString('base64')));
   check(fx.sockets[4].inputs.length === 0 && fx.count('/api/agent/term') === 0, 'an output-only stream sent input or polled');
+
+  // Refresh while a frame is still being written. Its cursor is recorded when it lands,
+  // so the next stream opens after it. Resuming from the cursor before it would write
+  // the frame twice. xterm parses a write in a later task, so a click made two
+  // microtasks after the frame's message, past the app's own listener, lands inside it.
+  await page.evaluate(() => {
+    const add = EventTarget.prototype.addEventListener;
+    let clicked = false;
+    EventTarget.prototype.addEventListener = function addWithRefresh(type, listener, options) {
+      add.call(this, type, listener, options);
+      if (type !== 'message' || !(this instanceof WebSocket)) return;
+      add.call(this, 'message', (event) => {
+        if (clicked || typeof event.data !== 'string' || !event.data.includes('"1-90"')) return;
+        clicked = true;
+        Promise.resolve().then(() => queueMicrotask(() => document.querySelector('.screen-status .link-button').click()));
+      });
+    };
+  });
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await until('stream to refresh during a write', () => fx.sockets.length === 6);
+  // xterm parses the first write after typing at once. Spend that on another frame.
+  fx.sockets[5].ws.send(JSON.stringify({ type: 'frame', terminal: { cols: 120, rows: 24, snapshot: false, cursor: '1-89',
+    data: Buffer.from('\r\nSettled line').toString('base64') } }));
+  await textUntil(page, '.xterm-rows', 'Settled line', 'output before the interrupted write');
+  fx.sockets[5].ws.send(JSON.stringify({ type: 'frame', terminal: { cols: 120, rows: 24, snapshot: false, cursor: '1-90',
+    data: Buffer.from('\r\nInterrupted line').toString('base64') } }));
+  await until('stream reopened during a write', () => fx.sockets.length === 7);
+  check(fx.sockets[6].hello.after === '1-90', 'a stream opened during a write resumed from the cursor before its frame');
 }
 
 async function terminalInteraction(open, width, scheme) {

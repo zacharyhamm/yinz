@@ -49,6 +49,22 @@ async fn valid_login_session_logout_rotation_independent_state_and_secret_debug(
         Err(AuthError::PasswordNotReady)
     );
 }
+#[test]
+fn a_missing_web_directory_reports_the_password_not_the_store() {
+    // No password was ever set, so no directory holds the session store's lock.
+    let t = tempfile::tempdir().unwrap();
+    let a = Auth::new(
+        t.path().into(),
+        AuthConfig::default(),
+        Arc::new(AtomicI64::new(1000)),
+    );
+    let well_formed = format!("yzw1_{}", "A".repeat(43));
+    assert_eq!(
+        a.authenticate(Some(&well_formed)),
+        Err(AuthError::PasswordNotReady)
+    );
+    assert_eq!(a.authenticate(None), Err(AuthError::PasswordNotReady));
+}
 #[tokio::test]
 async fn strict_dto_and_store_errors_are_sanitized() {
     let (t, a) = fixture();
