@@ -179,6 +179,12 @@ enum Operation {
         agent: WebAgentRef,
         after: Option<String>,
     },
+    /// A terminal read that also admits the native terminal socket: the listener
+    /// opens a stream only when the web plugin answers this operation successfully.
+    TerminalStream {
+        agent: WebAgentRef,
+        after: Option<String>,
+    },
     TerminalInput {
         agent: WebAgentRef,
         data: WebTerminalInput,
@@ -490,7 +496,7 @@ impl Operation {
                 .validate()
                 .map_err(invalid)?;
             },
-            Self::Terminal { agent, after } => {
+            Self::Terminal { agent, after } | Self::TerminalStream { agent, after } => {
                 agent_ref(agent)?;
                 WebAgentAction::Terminal {
                     after: after.clone(),
@@ -1816,13 +1822,15 @@ fn execute(
             let result = question(&live, &agent, run, Some(submission), client, senders, data)?;
             Ok(json!({"submitted": result == true}))
         },
-        Operation::Terminal { agent, after } => control(
-            agent,
-            WebAgentAction::Terminal { after },
-            client,
-            senders,
-            data,
-        ),
+        Operation::Terminal { agent, after } | Operation::TerminalStream { agent, after } => {
+            control(
+                agent,
+                WebAgentAction::Terminal { after },
+                client,
+                senders,
+                data,
+            )
+        },
         Operation::TerminalInput { agent, data: input } => control(
             agent,
             WebAgentAction::TerminalInput { data: input },

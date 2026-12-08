@@ -960,6 +960,7 @@ handler that survives terminal detach. Operations reject unknown fields. No nati
 | `screen` | `agent:AgentRef`, `lines` (1–200, default 80) | `{response:AgentResponse}` |
 | `terminal` | `agent:AgentRef`, optional opaque `after` | `{response:AgentResponse}` |
 | `terminal_input` | `agent:AgentRef`, `data` as base64 keyboard bytes, a native `KeyWithModifier`, or `{"mouse":"<base64>"}` (1–32768 encoded bytes per batch) | `{response:AgentResponse}` |
+| `terminal_stream` | as `terminal` | as `terminal`. The web listener dispatches this operation's route before it opens a native terminal socket; see [WEB.md](WEB.md#terminal-socket) |
 | `keys` | `agent:AgentRef`, `keys` (1–8) | `{response:AgentResponse}` |
 | `focus` | `agent:AgentRef` | `true` |
 

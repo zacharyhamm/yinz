@@ -384,6 +384,10 @@
   (%web-app-post "/api/agent/term/input" "terminal_input"
     (hash "agent" %web-app-agent-ref "data" %web-app-terminal-input)
     (%web-app-require "agent" "data") %web-app-same)
+  ;; Answering this read admits the native terminal socket for streamed output and input.
+  (%web-app-post "/api/agent/term/stream" "terminal_stream"
+    (hash "agent" %web-app-agent-ref "after" %web-app-identity)
+    (%web-app-require "agent") %web-app-same)
   (%web-app-post "/api/agent/screen" "screen" (hash "agent" %web-app-agent-ref "lines" %web-app-lines)
     %web-app-screen %web-app-screen-html)
   (%web-app-post "/api/agent/keys" "keys" (hash "agent" %web-app-agent-ref "keys" %web-app-key-list)
