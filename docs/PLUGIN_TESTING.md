@@ -456,17 +456,19 @@ Their names keep `Reader` capitalized, so the lowercase `reader` filter still
 selects only the phone reader scenarios. They check: event and tools readers in
 the 1280px column beside the timeline (no sheet or backdrop, Reader tab focus,
 the active item mark and dot, Load older records, Clear and its focus, a file
-preview with the Reader's run, a stale reply after switching items, and Back
+preview with the Reader's run, a failed first read retried by choosing the
+item again, an aborted request and an ignored reply after switching items, and Back
 into a `tab=details` entry showing Info); the 1024px drawer reopening with its
 content and no new request; Keys from the toolbar and from Term's **All 19 keys →**
 with all 19 keys, the Sequence cap, preview, Clear and exact payload, one request
-per Instant press, and a disabled, cleared pad when the agent goes away;
+per Instant press, a disabled, cleared pad when the agent goes away, and
+keyboard Instant presses and Send keeping focus in the 1024px drawer;
 `409` and `target_changed` in both modes for a live target (message, toast,
 refresh) and a scoped peer (toast, rejection banner, disabled, cleared pad);
 Prompts at 1280px and 1024px (filter focus, live filter, newline append and
 composer focus, the column staying open, pointer and keyboard ☰ toggling, and
-blocked prompting); agent switches clearing the Reader and sequence and
-ignoring late Reader and prompts replies; the 719px and 720px hand-off of a
+blocked prompting); agent switches clearing the Reader and sequence,
+aborting in-flight Reader and prompts requests and ignoring their late replies; the 719px and 720px hand-off of a
 sequence and loaded tools pages into phone sheets with focus returning to More
 actions, phone sheets surviving widening without a duplicate tab, and a file
 preview from the drawer Reader surviving narrowing; and the phone sheets'

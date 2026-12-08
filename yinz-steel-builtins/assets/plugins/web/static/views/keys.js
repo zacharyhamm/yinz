@@ -14,6 +14,12 @@ import { Sheet } from './sheets.js';
 export const KEYS_IDLE = Object.freeze({ mode: 'sequence', keys: [], busy: false, result: null });
 const MAX_SEQUENCE = 8;
 
+// Only an unavailable pad uses the disabled attribute. Busy, full and
+// empty states use aria-disabled and are refused by the handlers, so a key or
+// Send pressed from the keyboard keeps focus: a disabled focused button drops
+// focus to <body>, and the drawer then closes on the next keystroke.
+const held = (off, locked) => (!off && locked ? 'true' : null);
+
 /** The pad's default, keeping a send in flight locked until its reply. */
 export function resetKeys(state) {
   return state.busy ? { ...KEYS_IDLE, busy: true } : KEYS_IDLE;
@@ -45,18 +51,20 @@ function keysActions({ env, target, state, setState, lock, onTargetGone, instant
   }
   return {
     send: () => post(state.keys, false),
-    clear: () => setState((s) => ({ ...s, keys: [] })),
+    clear: () => setState((s) => (s.busy ? s : { ...s, keys: [] })),
     press: (k) => {
       if (instant) post([k], true);
-      else setState((s) => (s.keys.length < MAX_SEQUENCE ? { ...s, keys: [...s.keys, k] } : s));
+      else setState((s) => (!s.busy && s.keys.length < MAX_SEQUENCE ? { ...s, keys: [...s.keys, k] } : s));
     },
   };
 }
 
 function SequenceButtons({ state, actions, disabled }) {
-  const off = disabled || !state.keys.length || state.busy;
-  return html`<button type="button" class="button" id="keys-clear" disabled=${off} onClick=${actions.clear}>Clear</button>
-    <button type="button" class="button button-primary" id="keys-send" disabled=${off} onClick=${actions.send}>
+  const locked = held(disabled, !state.keys.length || state.busy);
+  return html`<button type="button" class="button" id="keys-clear" disabled=${disabled} aria-disabled=${locked}
+      onClick=${actions.clear}>Clear</button>
+    <button type="button" class="button button-primary" id="keys-send" disabled=${disabled} aria-disabled=${locked}
+      aria-busy=${state.busy ? 'true' : null} onClick=${actions.send}>
       ${state.busy ? 'Sending…' : 'Send'}</button>`;
 }
 
@@ -69,12 +77,13 @@ export function KeysPad({ env, target, state, setState, lock, onTargetGone, mode
   const instant = modes && state.mode === 'instant';
   const actions = keysActions({ env, target, state, setState, lock, onTargetGone, instant });
   const full = !instant && state.keys.length >= MAX_SEQUENCE;
-  const setMode = (mode) => setState((s) => (s.mode === mode ? s : { ...s, mode, keys: [] }));
+  const setMode = (mode) => setState((s) => (s.busy || s.mode === mode ? s : { ...s, mode, keys: [] }));
   return html`<div class="keys-pad">
     ${modes ? html`<div class="segmented keys-modes" role="group" aria-label="Send mode">
       ${[['sequence', 'Sequence'], ['instant', 'Instant']].map(([mode, label]) => html`<button type="button" key=${mode}
         class=${cx('segment', state.mode === mode && 'segment-active')} id=${`keys-mode-${mode}`}
-        aria-pressed=${state.mode === mode ? 'true' : 'false'} disabled=${disabled || state.busy}
+        aria-pressed=${state.mode === mode ? 'true' : 'false'} disabled=${disabled}
+        aria-disabled=${held(disabled, state.busy)}
         onClick=${() => setMode(mode)}>${label}</button>`)}
     </div>` : null}
     ${reason ? html`<p class="composer-reason" id="keys-unavailable">${reason}</p>` : null}
@@ -82,7 +91,7 @@ export function KeysPad({ env, target, state, setState, lock, onTargetGone, mode
       : html`<p class="keys-sequence" id="keys-sequence" aria-live="polite">${state.keys.length ? state.keys.map(keyLabel).join(' ') : 'No keys selected'}</p>`}
     <div class="key-grid" role="group" aria-label="Keys">
       ${QUICK_KEYS.map((k) => html`<button type="button" class="quick-key" data-key=${k} aria-label=${keyName(k)}
-        disabled=${disabled || full || state.busy} onClick=${() => actions.press(k)}>${keyLabel(k)}</button>`)}
+        disabled=${disabled} aria-disabled=${held(disabled, full || state.busy)} onClick=${() => actions.press(k)}>${keyLabel(k)}</button>`)}
     </div>
     ${modes && !instant ? html`<div class="keys-actions"><${SequenceButtons} state=${state} actions=${actions} disabled=${disabled} /></div>` : null}
     ${state.result && !disabled ? html`<p class="keys-result" id="keys-result" role="status">${state.result}</p>` : null}

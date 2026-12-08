@@ -536,8 +536,9 @@ plugin configuration or secrets.
   open their sheets. **Send keys** opens the Inspector's **Keys** tab with all
   19 allowlisted keys. **Sequence** (the default) builds up to eight keys with
   a preview, **Clear** and **Send**, exactly as the phone sheet does.
-  **Instant** sends each key as one request when you press it; keys are
-  disabled until its reply arrives, and nothing is retried. If the agent
+  **Instant** sends each key as one request when you press it; keys refuse
+  presses until its reply arrives, and nothing is retried. Pressed keys and
+  Send keep keyboard focus while they wait, so the drawer stays open. If the agent
   changed or disappeared, the keys are not sent, the view refreshes and a
   scoped peer is rejected. The pad is disabled and cleared while actions are
   unavailable, and switching agents clears it. Narrowing below 720px moves an

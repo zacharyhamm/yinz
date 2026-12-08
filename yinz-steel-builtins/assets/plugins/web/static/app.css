@@ -555,7 +555,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   transform: translateY(-1px) rotate(45deg);
 }
 @media (forced-colors: active) {
-  .action-toolbar [aria-disabled="true"] { color: GrayText; border-color: GrayText; opacity: 1; }
+  .action-toolbar [aria-disabled="true"], :is(.keys-pad, #sheet-keys) [aria-disabled="true"] { color: GrayText; border-color: GrayText; opacity: 1; }
   .login input[type="checkbox"] { appearance: auto; }
   .login input[type="checkbox"]::after { display: none; }
 }
@@ -669,6 +669,8 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .keys-pad { display: grid; gap: 10px; align-content: start; }
 .keys-modes { margin-top: 0; }
 .keys-actions { display: flex; justify-content: flex-end; gap: 8px; }
+/* Busy, full and empty pad controls stay focusable (keys.js). */
+:is(.keys-pad, #sheet-keys) [aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
 /* The drawer (720-1099 px) slides over the detail page, below sheets and toasts. */
 .split-view:not(.desktop-workbench) > .detail-inspector:not([hidden]) {
   position: fixed; inset-block: 0; right: 0; z-index: 12;

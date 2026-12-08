@@ -4780,10 +4780,8 @@ async function sheetsKeyboard(open) {
   await until('keys result', async () => ((await textOf(page, '#keys-result')) || '').includes('keys delivered <img'));
   check(JSON.stringify(fx.bodies('/api/agent/keys').at(-1)) === JSON.stringify({ agent: REF7, keys: ['1', 'enter'] }), 'send keys body mismatch');
   await noInjection(page);
-  // The sheet held focus when it opened (above), so its Escape handler is attached. Send
-  // is disabled while sending and again once the sequence clears, so focus may have
-  // dropped to the body by now; the document-level handler still sees the key.
-  check(await exists(page, '#sheet-keys'), 'keys sheet closed before Escape');
+  // Send is only aria-disabled while sending and once the sequence clears, so it keeps focus.
+  check(await exists(page, '#sheet-keys') && await activeId(page) === 'keys-send', 'keys sheet closed or Send lost focus before Escape');
   await page.keyboard.press('Escape');
   await until('keys sheet closed', async () => !(await exists(page, '#sheet-keys')));
   check((await activeId(page)) === 'overflow-button', 'focus not restored to the actions button');
@@ -8705,6 +8703,20 @@ async function inspectorTabSelected(page, id, what) {
   }, id));
 }
 
+/** The page aborted a held request: Firefox fails it with NS_BINDING_ABORTED (a fulfill still resolves). */
+async function heldAborted(route, what) {
+  await until(what, () => /NS_BINDING_ABORTED/.test(route.request().failure()?.errorText || ''));
+}
+
+/** Tab through the Keys pad until the given quick key has focus. */
+async function tabToKey(page, key) {
+  for (let i = 0; i < 30; i += 1) {
+    if (await page.evaluate((k) => document.activeElement?.dataset?.key === k, key)) return;
+    await page.keyboard.press('Tab');
+  }
+  check(false, `keyboard focus never reached the ${key} key`);
+}
+
 async function noSheets(page, where) {
   check(!(await exists(page, '.sheet-layer, .sheet-backdrop')), `${where}: a modal sheet or backdrop is open`);
 }
@@ -8793,14 +8805,29 @@ async function workbenchReaderColumn(open) {
   check(!(await exists(page, '#inspector-tab-reader .inspector-tab-dot, .timeline-item-active, [aria-current="true"].tools-group')),
     'Clear left the dot or the active mark');
 
+  // A failed first read is retried by choosing the same item again. The event
+  // goes last, so the tools item below is a new choice.
+  for (const [opener, path, text] of [['.tools-group', '/api/tools', 'tool call: cargo test'], ['.event-read', '/api/event', 'complete message text']]) {
+    const reads = fx.count(path, 'GET');
+    fx.fail.set(path, { mode: 'reply', times: 1, status: 503, body: { error: { code: 'unavailable', message: 'Reader unavailable' } } });
+    await page.click(opener);
+    await until(`${path}: the failed first read shows its error`, () => exists(page, '#inspector-panel-reader [role="alert"]'));
+    await page.click(opener);
+    await inspectorReaderReady(page, text, `${path}: choosing the item again retries the read`);
+    check(!(await exists(page, '#inspector-panel-reader [role="alert"]')) && fx.count(path, 'GET') === reads + 2,
+      `${path}: the retry did not request the item exactly once more`);
+  }
+
   // Switching items aborts the first read; its late reply is never applied.
   fx.fail.set('/api/tools', { mode: 'hold', times: 1 });
   await page.click('.tools-group');
   await until('the tools read is held', () => fx.held.length === 1);
+  const heldTools = fx.held.shift();
   await page.click('.event-read');
   await inspectorReaderReady(page, 'complete message text', 'the second item replaces the first');
-  await fx.held.shift().fulfill({ status: 200, json: { header: 'Tools', markdown: '', tool: '', html: '<pre>late tool reply</pre>',
-    page: { events: [], navigation: {} } } }).catch(() => {});
+  await heldAborted(heldTools, 'switching items aborts the held tools read');
+  await heldTools.fulfill({ status: 200, json: { header: 'Tools', markdown: '', tool: '', html: '<pre>late tool reply</pre>',
+    page: { events: [], navigation: {} } } });
   await idle(page);
   await nextFrame(page);
   check(!((await textOf(page, '#inspector-panel-reader')) || '').includes('late tool reply'), 'a stale Reader reply was applied');
@@ -8845,7 +8872,12 @@ async function workbenchKeys(open) {
   // Sequence: at most eight keys, a preview, Clear and one explicit Send.
   for (const k of ['esc', 'enter', 'tab', 'up', 'down', 'left', 'right', 'backspace']) await page.click(`#inspector-panel-keys .quick-key[data-key="${k}"]`);
   check(await textOf(page, '#keys-sequence') === 'Esc Enter Tab ↑ ↓ ← → ⌫', 'the sequence preview is wrong');
-  check(await keysInPanel(page).evaluateAll((keys) => keys.every((k) => k.disabled)), 'a ninth key is accepted');
+  // A full sequence keeps its keys focusable (aria-disabled) and refuses a ninth.
+  check(await keysInPanel(page).evaluateAll((keys) => keys.every((k) => !k.disabled && k.getAttribute('aria-disabled') === 'true')),
+    'a full sequence does not lock its keys in the tab order');
+  await page.locator('#inspector-panel-keys .quick-key[data-key="y"]').click({ force: true });
+  await nextFrame(page);
+  check(await textOf(page, '#keys-sequence') === 'Esc Enter Tab ↑ ↓ ← → ⌫', 'a ninth key is accepted');
   await page.click('#keys-clear');
   await textUntil(page, '#keys-sequence', 'No keys selected', 'Clear empties the sequence');
   await idle(page);
@@ -8896,6 +8928,50 @@ async function workbenchKeys(open) {
     && await textOf(page, '#keys-sequence') === 'No keys selected' && await exists(page, '#keys-unavailable'));
   check(!(await exists(page, '#keys-result')), 'an unavailable pad kept a result');
   await noSheets(page, 'unavailable Keys');
+
+  // Keyboard sends keep focus on the pressed control while busy and after the
+  // reply, so the next keystroke stays in the 1024px drawer instead of closing it.
+  const { page: kb, fx: kfx } = await open({ viewport: { width: 1024, height: 720 } });
+  await openDetail(kb);
+  await expectInspector(kb, false, 'the 1024px drawer starts closed');
+  await kb.click('#toolbar-keys');
+  await keysTabReady(kb, 'Send keys opens the drawer on Keys');
+  await tabUntil(kb, 'keys-mode-instant', { max: 6 });
+  await kb.keyboard.press('Enter');
+  await until('Instant chosen from the keyboard', async () => await kb.getAttribute('#keys-mode-instant', 'aria-pressed') === 'true');
+  await tabToKey(kb, '1');
+  kfx.fail.set('/api/agent/keys', { mode: 'hold', times: 1 });
+  await kb.keyboard.press('Enter');
+  await until('a keyboard Instant key in flight', () => kfx.held.length === 1);
+  await until('the busy pad keeps focus on the pressed key', () => kb.evaluate(() => document.activeElement?.dataset?.key === '1'
+    && document.activeElement.getAttribute('aria-disabled') === 'true' && !document.activeElement.disabled));
+  // Refused while busy: never queued or replayed.
+  await kb.keyboard.press('Enter');
+  await kfx.held.shift().fulfill({ status: 200, json: { response: { outcome: 'ok', acknowledged: true, message: 'keys delivered' } } });
+  await textUntil(kb, '#keys-result', 'keys delivered', 'the held Instant key is confirmed');
+  check(await kb.evaluate(() => document.activeElement?.dataset?.key === '1' && document.activeElement.getAttribute('aria-disabled') === null),
+    'the reply left keyboard focus off the pressed key');
+  await kb.keyboard.press('Enter');
+  await until('a second keyboard Instant key', () => kfx.bodies('/api/agent/keys').length === 2);
+  await idle(kb);
+  check(JSON.stringify(kfx.bodies('/api/agent/keys')) === JSON.stringify([{ agent: REF7, keys: ['1'] }, { agent: REF7, keys: ['1'] }]),
+    'keyboard Instant presses were queued or lost');
+  await inspectorTabSelected(kb, 'keys', 'keyboard Instant presses keep the drawer open');
+  // Sequence: Send keeps focus once the delivered sequence clears.
+  await tabUntil(kb, 'keys-mode-sequence', { max: 20, shift: true });
+  await kb.keyboard.press('Enter');
+  await tabToKey(kb, 'y');
+  await kb.keyboard.press('Enter');
+  await textUntil(kb, '#keys-sequence', 'y', 'a keyboard sequence');
+  await tabUntil(kb, 'keys-send', { max: 20 });
+  await kb.keyboard.press('Enter');
+  await textUntil(kb, '#keys-sequence', 'No keys selected', 'the keyboard sequence is delivered');
+  check(await activeId(kb) === 'keys-send' && await kb.getAttribute('#keys-send', 'aria-disabled') === 'true',
+    'the delivered sequence left keyboard focus off Send');
+  await kb.keyboard.press('Shift+Tab');
+  await inspectorTabSelected(kb, 'keys', 'keyboard focus after Send stays in the drawer');
+  check(await activeId(kb) === 'keys-clear', 'Shift+Tab from Send left the pad');
+  check(JSON.stringify(kfx.bodies('/api/agent/keys').at(-1)) === JSON.stringify({ agent: REF7, keys: ['y'] }), 'the keyboard sequence payload changed');
 }
 
 async function workbenchKeysTargetChanged(open) {
@@ -9024,11 +9100,13 @@ async function workbenchAgentSwitch(open) {
   fx.fail.set('/api/event', { mode: 'hold', times: 1 });
   await page.click('.event-read');
   await until('the Reader read is held', () => fx.held.length === 1);
+  const heldEvent = fx.held.shift();
   check(await exists(page, '#inspector-tab-reader .inspector-tab-dot'), 'the pending Reader shows no dot');
   await page.locator(`${cardSelector('live:dev:8')} .agent-open-area`).click();
   await textUntil(page, '#timeline', 'Stored run-8 message', 'switched to the other agent');
   await expectInspector(page, true, 'the switch selects Info');
-  await fx.held.shift().fulfill({ status: 200, json: { header: 'Agent', markdown: '', tool: '', html: '<p>late event body</p>' } }).catch(() => {});
+  await heldAborted(heldEvent, 'the agent switch aborts the held Reader read');
+  await heldEvent.fulfill({ status: 200, json: { header: 'Agent', markdown: '', tool: '', html: '<p>late event body</p>' } });
   await idle(page);
   check(!(await exists(page, '#inspector-tab-reader .inspector-tab-dot, .timeline-item-active')), 'the switch kept the Reader');
   await page.click('#inspector-tab-reader');
@@ -9040,9 +9118,11 @@ async function workbenchAgentSwitch(open) {
   fx.fail.set('/api/prompts', { mode: 'hold', times: 1 });
   await page.click('#composer-prompts');
   await until('the prompts read is held', () => fx.held.length === 1);
+  const heldPrompts = fx.held.shift();
   await page.locator(`${cardSelector(AGENT_ID)} .agent-open-area`).click();
   await until('switched back', async () => hashOf(page).includes('run=run-7') && await page.locator('#composer-input').isEnabled());
-  await fx.held.shift().fulfill({ status: 200, json: { prompts: [{ text: 'Late prompt', description: '' }] } }).catch(() => {});
+  await heldAborted(heldPrompts, 'the agent switch aborts the held prompts read');
+  await heldPrompts.fulfill({ status: 200, json: { prompts: [{ text: 'Late prompt', description: '' }] } });
   await idle(page);
   await page.click('#inspector-tab-prompts');
   await until('fresh prompts for this agent', () => page.locator('#inspector-panel-prompts .prompt-item').count().then((n) => n === 2));

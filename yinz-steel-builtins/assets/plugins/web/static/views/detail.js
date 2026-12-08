@@ -273,7 +273,8 @@ let readerSerial = 0;
 /**
  * What a reader shows, kept by its owner so that a remount (an inspector tab
  * switch, a drawer close or a hand-off to the phone sheet) keeps the item and
- * its loaded pages. `result` and `model` are filled in by the bodies.
+ * its loaded pages. `result` and `model` are filled in by the bodies, which set
+ * `failed` when the first read fails, so choosing the item again retries it.
  */
 function readerHolder(type, item) {
   readerSerial += 1;
@@ -296,6 +297,7 @@ function EventReaderBody({ env, holder, tz }) {
     env.api.read(holder.item.request, tz, { signal: controller.signal }).then((r) => {
       if (controller.signal.aborted) return;
       if (r.ok) holder.result = r.data;
+      holder.failed = !r.ok;
       setError(r.ok ? null : describeError(r));
       setVersion((v) => v + 1);
     });
@@ -320,6 +322,7 @@ function ToolsReaderBody({ env, holder, tz }) {
     if (current.signal.aborted) return;
     controller.current = null;
     if (r.ok) reader.apply(ticket, r.data);
+    holder.failed = !r.ok && !reader.pages.length;
     setState({ loading: false, error: r.ok ? null : describeError(r) });
     setVersion((v) => v + 1);
   }, [reader]);
@@ -1280,8 +1283,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       setSheet({ type, item, holder: readerHolder(type, item) });
       return;
     }
-    // Reopening the item on show keeps its loaded pages.
-    setInspectorReader((current) => readsItem(current, item) ? current : readerHolder(type, item));
+    // Reopening the item on show keeps its loaded pages; a failed first read is retried.
+    setInspectorReader((current) => readsItem(current, item) && !current.failed ? current : readerHolder(type, item));
     openInspectorTab('reader');
   }
   function clearReader() {
