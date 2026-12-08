@@ -44,7 +44,7 @@ def decision_writer(root, pipe, change):
             pipe.send("holding")
             assert receive(pipe) == "observer arriving"
             # An observer waiting on this issue must leave its receipt unlocked.
-            with (root / ".swamp/lifecycle-attention/issue-dev-1").open("a+") as receipt:
+            with (root / ".swamp/lifecycle-attention/issue-dev-1.lock").open("a+") as receipt:
                 fcntl.flock(receipt, fcntl.LOCK_EX | fcntl.LOCK_NB)
             (root / "records").write_text(json.dumps(change))
     pipe.send("committed")
@@ -73,7 +73,8 @@ class AttentionTests(unittest.TestCase):
         self.start(patch.object(attention, "canonical_repo", return_value=(self.root, self.root / ".git")))
         self.start(patch.object(attention, "read_json", side_effect=self.read))
         self.success = subprocess.CompletedProcess([], 0, '{"outcome":"ok","server_instance":"original"}')
-        self.send = self.start(patch.object(subprocess, "run", return_value=self.success))
+        self.real_notify = attention.notify
+        self.send = self.start(patch.object(attention, "notify", return_value=self.success))
         self.start(patch("builtins.print"))
 
     def start(self, mock):
@@ -392,6 +393,26 @@ class AttentionTests(unittest.TestCase):
         self.observe(self.event("turn_completed"))
         self.send.assert_called_once()
         self.assertIn(old, json.loads(self.receipt.read_text())["keys"])
+
+    def test_spawn_failure_restores_previous_claims(self):
+        previous = json.dumps(["old", "original", "control", "old-turn", "approval"])
+        self.receipt.write_text(previous)
+        def cannot_spawn(*args, **kwargs):
+            with patch.object(subprocess, "Popen", side_effect=BlockingIOError("process limit")):
+                return self.real_notify(*args, **kwargs)
+        self.send.side_effect = cannot_spawn
+        with self.assertRaises(attention.NotifierStartError):
+            self.observe(self.event("turn_completed"))
+        self.assertEqual(self.receipt.read_text(), previous)
+        self.send.side_effect = None
+        self.observe(self.event("turn_completed"))
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_interrupted_receipt_replacement_preserves_previous_claims(self):
+        self.receipt.write_text("previous")
+        with patch.object(attention.os, "replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            attention.write_receipt(self.receipt, "next")
+        self.assertEqual(self.receipt.read_text(), "previous")
 
     def test_failed_delivery_consumes_request(self):
         self.send.side_effect = subprocess.TimeoutExpired("yinz", 5)

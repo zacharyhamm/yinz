@@ -23,6 +23,7 @@ struct Subscriber {
 pub struct EventJournal {
     epoch: String,
     sequence: u64,
+    payload_loss: HashMap<PaneId, u64>,
     history: VecDeque<Value>,
     bytes: usize,
     subscribers: HashMap<ClientId, Subscriber>,
@@ -32,6 +33,7 @@ impl Default for EventJournal {
         Self {
             epoch: uuid::Uuid::new_v4().to_string(),
             sequence: 0,
+            payload_loss: HashMap::new(),
             history: VecDeque::new(),
             bytes: 0,
             subscribers: HashMap::new(),
@@ -121,6 +123,14 @@ fn filtered_fact(filters: &EventSubscription, event: &Value) -> Option<Value> {
 }
 
 impl EventJournal {
+    pub(crate) fn payload_loss_sequence(&self, pane: PaneId) -> u64 {
+        self.payload_loss.get(&pane).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn forget_pane(&mut self, pane: PaneId) {
+        self.payload_loss.remove(&pane);
+    }
+
     fn cursor(
         &self,
         host: &Value,
@@ -221,6 +231,7 @@ impl EventJournal {
             .as_millis());
         event["projects_resolved_for"] = json!(resolved_projects);
         if event.to_string().len() > PAYLOAD_BYTES / 2 {
+            self.payload_loss.insert(pane, self.sequence);
             // Keep loss explicit and resumable; never truncate an identity into a different one.
             event = json!({"schema_version":1,"event_type":"observation_uncertain","reason":"payload_limit",
                 "sequence":self.sequence,"pane_id":pane.to_string(),"pane_generation":event["pane_generation"],

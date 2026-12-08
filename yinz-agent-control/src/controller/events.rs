@@ -55,6 +55,8 @@ impl AgentEvents {
         self.turns.get(&target.pane_id).is_some_and(|turns| {
             turns.iter().any(|turn| {
                 turn.last == Some(AgentOutcome::Completed)
+                    && turn.payload_loss_sequence
+                        == Some(self.journal.payload_loss_sequence(target.pane_id))
                     && turn
                         .observation
                         .belongs_to_conversation(&target.provider, &target.conversation)
@@ -293,6 +295,7 @@ impl super::AgentController {
         event_type: &str,
     ) {
         self.publish_agent_event(host, pane, event_type, json!({}));
+        self.agent_events.journal.forget_pane(pane);
         self.controller_questions.remove(&pane);
         self.agent_events.panes.remove(&pane);
         self.agent_events.turns.remove(&pane);
@@ -342,7 +345,11 @@ impl super::AgentController {
         // Establish destination identity first; refreshing a changed conversation retires
         // its old observations. Session epochs and event cursors are never imported.
         self.refresh_agent_events(host);
-        self.agent_events.turns.insert(pane, events.turns);
+        let mut turns = events.turns;
+        for turn in &mut turns {
+            turn.payload_loss_sequence = None;
+        }
+        self.agent_events.turns.insert(pane, turns);
         self.agent_events.uncertain.extend(
             events
                 .uncertain
@@ -489,6 +496,7 @@ impl super::AgentController {
                 observation: PromptObservation::from_accepted_hook(&event.kind, hook),
                 submission: submission.clone(),
                 last: None,
+                payload_loss_sequence: None,
                 ended: false,
             });
             // ponytail: reuse the submission-history window; increase its shared limit if
@@ -544,6 +552,8 @@ impl super::AgentController {
                 continue;
             }
             turn.last = Some(outcome);
+            turn.payload_loss_sequence =
+                Some(self.agent_events.journal.payload_loss_sequence(pane));
             turn.ended = matches!(
                 outcome,
                 AgentOutcome::Completed | AgentOutcome::Failed | AgentOutcome::TargetChanged

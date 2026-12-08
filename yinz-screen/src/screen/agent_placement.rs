@@ -62,6 +62,24 @@ impl Screen {
                     .or_else(|| self.tab_a_client_is_looking_at(client_id)),
             );
         }
+        if let AgentPlacement::ControllerRef { reference, stack } = &placement {
+            use yinz_agent_control::host::AgentHost;
+            let pane = self.core.resolve_pane_ref(reference).map_err(|error| {
+                launch.revoke(LaunchReason::HistoryUnavailable);
+                format!("cannot resolve controller pane: {error:#}")
+            })?;
+            let (pane, tab) = pane
+                .and_then(|pane| self.tab_id_containing_pane(pane).map(|tab| (pane, tab)))
+                .ok_or_else(|| {
+                    launch.revoke(LaunchReason::ControllerClosed);
+                    "controller pane does not exist".to_owned()
+                })?;
+            placement = if *stack {
+                AgentPlacement::ControllerStack(pane)
+            } else {
+                AgentPlacement::Tab(tab)
+            };
+        }
         let rejection = launch.snapshot().revoked.or_else(|| {
             if placement.validate().is_err() {
                 return Some(LaunchReason::InvalidRequest);
@@ -173,6 +191,9 @@ impl Screen {
                 self.reserve_new_agent_tab(invoked_with, client_id, None, Some(group))?,
                 true,
             ),
+            AgentPlacement::ControllerRef { .. } => {
+                return Err("unresolved controller reference".into())
+            },
             AgentPlacement::Automatic => {
                 return Err("automatic placement does not reserve a tab".into())
             },

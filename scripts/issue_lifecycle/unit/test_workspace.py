@@ -420,7 +420,7 @@ else:
             event["question_token"] = "question-1"
         if replay:
             self.env["TEST_YIELD"] = json.dumps({"payload": event})
-        owner = {"session": "dev", "paneId": "terminal_3"}
+        owner = {"session": "dev", "paneId": "terminal_3", "paneRef": "123456abcdef"}
         state = {"phase": "planning", "issue": {"workspace": "work", "itemId": 7}}
         handoff = {"id": "approval", "status": "current", "presentation": "Review plan",
                    "decision": "approve_plan", "reason": "Plan ready", "state": state}
@@ -439,7 +439,7 @@ if args[:2] not in (["action", "context"], ["agent", "notify-if-yielded"]):
     args = args[2:]
 args, flags = args[:2], args[2:]
 if args == ["action", "context"]:
-    (root / "resolved").touch(exist_ok=False)
+    (root / "resolved").touch()
     result = {{"session": "dev", "pane": {{"pane_id": 3}}}}
 elif args == ["agent", "capture-controller"]:
     assert flags == ["terminal_3", "--pane-ref", "123456abcdef", "--json"], flags
@@ -576,7 +576,7 @@ else:
     def test_unavailable_turn_or_missing_capture_cursor_preserves_resolved_driver_and_handoff(self):
         self.env.update(YINZ_SESSION_NAME="old", YINZ_PANE_ID="92", YINZ_PANE_REF="123456abcdef")
         yinz = self.bin / "yinz"
-        outcomes = [{"outcome": "status_unavailable"}, {"outcome": "ok", "closeout_target": {
+        outcomes = [{"outcome": "rejected"}, {"outcome": "status_unavailable"}, {"outcome": "ok", "closeout_target": {
             "pane_id": "terminal_3", "provider": "pi", "conversation": "c", "turn": "t", "server_instance": "s"}}]
         handoff = {"id": "stop", "status": "current", "decision": "blocked", "presentation": "Choose a provider"}
         self.env["TEST_DATA_JSON"] = json.dumps({"results": [handoff]})
@@ -596,7 +596,8 @@ else:
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("control turn unavailable", result.stderr)
             self.assertEqual(json.loads(result.stdout), handoff)
-            self.assertEqual(self.runs()[-1][2]["drive"]["control"], {"session": "dev", "paneId": "terminal_3"})
+            self.assertEqual(self.runs()[-1][2]["drive"].get("control"), None if reply["outcome"] == "rejected" else
+                             {"session": "dev", "paneId": "terminal_3", "paneRef": "123456abcdef"})
             self.assertFalse((self.control / ".swamp/lifecycle-attention").exists())
 
     def test_drive_without_pane_environment_preserves_saved_settings(self):
@@ -687,6 +688,26 @@ else:
         self.assertEqual(json.loads(result.stdout), summarize)
         self.assertIn("running merge (rebase, full CI gate, fast-forward)", result.stderr)
         self.assertNotIn("CI waiver was not used", result.stderr)
+
+    def test_followup_drive_resolves_controller_after_merge(self):
+        self.log.touch()
+        self.env["YINZ_PANE_REF"] = "123456abcdef"
+        yinz = self.bin / "yinz"
+        yinz.write_text(f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+if sys.argv[1:] == ["action", "context"]:
+    moved = 'yinz-issue-merge' in Path({str(self.log)!r}).read_text()
+    print(json.dumps({{"session": "next" if moved else "dev", "pane": {{"pane_id": 7 if moved else 4}}}}))
+else:
+    print(json.dumps({{"outcome":"status_unavailable"}}))
+""")
+        yinz.chmod(0o755)
+        self.queue(handoff=[self.integrate(), self.handoff("summarize", "merged")])
+        result = self.launch("drive")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.runs()[-1][2]["drive"]["control"],
+                         {"session": "next", "paneId": "terminal_7", "paneRef": "123456abcdef"})
 
     def test_no_merge_and_unused_waiver_are_reported(self):
         self.queue(handoff=[self.integrate()])

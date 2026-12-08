@@ -71,7 +71,7 @@ approval, merge authorization and a CI waiver are separate decisions.
 Before dispatch, the launcher sends the invoking pane’s full reference and expected
 terminal ID to its session. The server checks ownership and the worker marker,
 then captures the turn and pane watch cursor in the same screen dispatch.
-A moved pane invalidates the inferred owner for that invocation. Explicit control
+A worker marker or a move before capture invalidates the inferred owner. Explicit control
 settings survive a move. If only the turn is unavailable, the launcher keeps the
 resolved owner and returns the handoff without arming an observer.
 When the final handoff asks for a decision or reports a blocker, the observer
@@ -88,15 +88,17 @@ turn. The observer takes the shared issue lock before the delivery receipt lock,
 rechecks the current handoff, lifecycle state, driver owner, turn and live status,
 and holds both locks through the bounded `yinz agent notify-if-yielded` request.
 The owning server resolves the full pane ref and checks the controller identity
-in the same screen dispatch that enqueues the toast. A foreground question token
+in the same screen dispatch that enqueues the toast. That dispatch also rejects
+yield evidence superseded by a payload-limit event on the controller pane. A foreground question token
 expires on intervening pane input or a changed wait. Pi input and selection dialogs
 can issue a question token. Confirmations and legacy untyped Pi dialogs cannot.
 A completion requires a successful outcome in the server’s history for the pinned
 turn, the input revision from the latest idle read, and no pending background work.
 If only the revision changed, the observer rereads status and retries once under
 the same locks. Both attempts share a five-second deadline checked before enqueue.
-The receipt keeps every controller’s claim for the current handoff. A refusal
-restores the previous receipt. A lost reply retains the new claim so a returning
+Observers atomically replace the receipt under a stable lock, keeping every
+controller’s claim for the current handoff. A refusal or failure to start the
+notifier restores the previous receipt. A lost reply retains the new claim so a returning
 controller cannot duplicate a notification that may already have been enqueued.
 
 The driver records the controller even when the issue still needs a worker provider.
@@ -466,8 +468,10 @@ with `yinz action context` to obtain the controller’s current session and
 terminal pane ID. With no full ref, it uses `YINZ_SESSION_NAME` and
 `YINZ_PANE_ID`. An unresolved full ref disables automatic inference for that
 invocation. Explicit `control: {session, paneId}` takes precedence.
-Each new worker queries that pane's current tab immediately before spawning with
-`--stack-for <control-pane>`. Across issues, workers join a separate tiled stack
+The launcher carries the full reference into follow-up drives and resolves it
+again before dispatch. New workers use `--stack-for-ref` so the owning server
+resolves the controller when it places the worker. Legacy numeric controls use
+`--stack-for`. Across issues, workers join a separate tiled stack
 owned by that controller. The active layout places the stack in one slot.
 Revisions, repairs and restarts follow the control pane's current tab. Existing
 workers stay in their tabs. Stack spawning preserves keyboard focus.

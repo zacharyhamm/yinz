@@ -40,6 +40,10 @@ pub enum AgentPlacement {
     Suppressed(Option<crate::internal_ids::TabId>),
     ControllerStack(PaneId),
     NewTabInGroup(u32),
+    ControllerRef {
+        reference: crate::internal_ids::SupervisorId,
+        stack: bool,
+    },
 }
 
 impl AgentPlacement {

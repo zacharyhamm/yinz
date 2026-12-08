@@ -512,6 +512,16 @@ fn clear_draft_request_preserves_authorized_revision_and_deadline() {
 #[test]
 fn spawn_tab_file_forms_and_cli_placement_precedence() {
     for (flags, input, expected) in [
+        (
+            vec!["--stack-for-ref", "123456abcdef"],
+            json!({}),
+            json!({"controller_ref":{"reference":"123456abcdef","stack":true}}),
+        ),
+        (
+            vec!["--tab-for-ref", "123456abcdef"],
+            json!({}),
+            json!({"controller_ref":{"reference":"123456abcdef","stack":false}}),
+        ),
         (vec![], json!({}), json!("automatic")),
         (vec![], json!({"suppressed": false}), json!("automatic")),
         (

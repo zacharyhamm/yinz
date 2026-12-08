@@ -9,7 +9,8 @@ pub const CAPABILITY: &str = "agent-launch-transaction-v2";
 /// Advertised in `AgentResponse::launch_features` when launches accept `LaunchRequest::metadata`.
 /// Older servers ignore the field, so callers must not send metadata without this feature.
 pub const PANE_METADATA_FEATURE: &str = "pane-metadata";
-pub const LAUNCH_FEATURES: &[&str] = &[PANE_METADATA_FEATURE];
+pub const CONTROLLER_REF_FEATURE: &str = "controller-ref";
+pub const LAUNCH_FEATURES: &[&str] = &[PANE_METADATA_FEATURE, CONTROLLER_REF_FEATURE];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LaunchRequest {

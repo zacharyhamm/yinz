@@ -361,6 +361,8 @@ fn request(mut command: Agent, stdin: &mut impl Read) -> Result<(AgentRequest, b
         Agent::Spawn {
             launch_id,
             stack_for,
+            stack_for_ref,
+            tab_for_ref,
             tab,
             new_tab,
             suppressed,
@@ -463,7 +465,7 @@ fn request(mut command: Agent, stdin: &mut impl Read) -> Result<(AgentRequest, b
                 &input["suppressed"],
             )
             .map_err(|error| anyhow!(error))?;
-            if stack_for.is_some()
+            if (stack_for.is_some() || stack_for_ref.is_some() || tab_for_ref.is_some())
                 && placement != yinz_types::agent::control::AgentPlacement::Automatic
             {
                 bail!("stack-for conflicts with launch-file placement");
@@ -472,6 +474,15 @@ fn request(mut command: Agent, stdin: &mut impl Read) -> Result<(AgentRequest, b
                 placement,
                 yinz_types::agent::control::AgentPlacement::ControllerStack,
             );
+            let stack = stack_for_ref.is_some();
+            let placement = stack_for_ref
+                .or(tab_for_ref)
+                .map_or(placement, |reference| {
+                    yinz_types::agent::control::AgentPlacement::ControllerRef {
+                        reference: reference.into(),
+                        stack,
+                    }
+                });
             let mut spec: AgentSpawnSpec =
                 serde_json::from_value(spec_fields.into()).context("parse launch options")?;
             if allow_yinz {
@@ -867,6 +878,16 @@ fn exchange_on_socket(
                     .iter()
                     .any(|feature| feature == yinz_types::agent::launch::PANE_METADATA_FEATURE),
             "server does not support pane-metadata launches; launch was not sent"
+        );
+        anyhow::ensure!(
+            !matches!(
+                launch.placement,
+                yinz_types::agent::control::AgentPlacement::ControllerRef { .. }
+            ) || support
+                .launch_features
+                .iter()
+                .any(|feature| feature == yinz_types::agent::launch::CONTROLLER_REF_FEATURE),
+            "server does not support controller-ref placement; launch was not sent"
         );
         if launch_id.is_empty() {
             let server = support

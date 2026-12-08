@@ -978,7 +978,8 @@ async function drive(
   const control = input.control ?? input.agent?.control;
   if (
     control && (driver.control?.session !== control.session ||
-      driver.control.paneId !== control.paneId)
+      driver.control.paneId !== control.paneId ||
+      driver.control.paneRef !== control.paneRef)
   ) {
     driver.control = control;
     handles.push(await context.writeResource("driver", "driver", driver));
@@ -1280,7 +1281,17 @@ async function drive(
     }
     // Placement applies only to future launches; never rewrite an active task.
     if (driver.agent && input.control) {
-      driver.agent = { ...driver.agent, control: input.control };
+      const previous = driver.agent.control;
+      const followsController = input.control.paneRef &&
+        previous?.paneRef === input.control.paneRef &&
+        previous.session === driver.agent.session && !input.agent?.session;
+      driver.agent = {
+        ...driver.agent,
+        session: followsController
+          ? input.control.session
+          : driver.agent.session,
+        control: input.control,
+      };
     }
     if (input.revisionApproval) {
       const approval = input.revisionApproval;

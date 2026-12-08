@@ -5518,6 +5518,28 @@ for (const legacy of [false, true]) {
   }
 }
 
+Deno.test("driver follows a moved controller reference for future assignments", async () => {
+  const h = harness();
+  h.controls.evidenceForRole = driverEvidence;
+  const previous = { ...options.control, paneRef: "123456abcdef" };
+  h.resources.set("driver", {
+    agent: { ...options, control: previous },
+    control: previous,
+  });
+  const control = { ...previous, session: "moved", paneId: "terminal_2" };
+  await h.drive.execute({ control }, h.context);
+  equal(result(h).decision, "approve_plan");
+  const saved = DriverSchema.parse(h.resources.get("driver"));
+  equal(saved.control, control);
+  equal(saved.agent?.session, control.session);
+  equal(saved.agent?.control, control);
+  assert(h.calls.length > 0);
+  for (const call of h.calls) {
+    equal(call.arguments?.session, control.session);
+    equal(call.arguments?.control, control);
+  }
+});
+
 Deno.test("legacy driver settings require control identity for new workers", async () => {
   const h = harness();
   const { control: _control, ...legacy } = options;

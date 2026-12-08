@@ -46,6 +46,8 @@ inputs:
               type: string
             paneId:
               type: string
+            paneRef:
+              type: string
         agent:
           type: object
           additionalProperties: false
@@ -58,6 +60,8 @@ inputs:
                 session:
                   type: string
                 paneId:
+                  type: string
+                paneRef:
                   type: string
             session:
               type: string

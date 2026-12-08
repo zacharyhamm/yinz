@@ -1080,10 +1080,7 @@ export function lifecycleWorkerMetadata(worker: {
 }) {
   return {
     [LIFECYCLE_WORKER_METADATA_KEY]: {
-      controller: {
-        session: worker.control.session,
-        paneId: worker.control.paneId,
-      },
+      controller: { ...worker.control },
       issue: worker.issue,
       role: worker.role,
       taskId: worker.taskId,

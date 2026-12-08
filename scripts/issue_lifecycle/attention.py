@@ -8,6 +8,7 @@ import select
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 from issue_lifecycle.git_ops import LifecycleError, canonical_repo, issue_lock
@@ -129,7 +130,7 @@ def event_action(event, target):
     return None
 
 
-def current_handoff(root, name, identity, handoff_id):
+def current_handoff(root, name, identity, handoff_id, reference=None):
     expression = f'modelName == {json.dumps(name)} && (name == "state" || name == "driver" || name == "handoff")'
     records = read_json(["swamp", "data", "query", expression, "--select", "content", "--json",
                          "--repo-dir", str(root), "--no-telemetry"])["results"]
@@ -137,7 +138,8 @@ def current_handoff(root, name, identity, handoff_id):
     state = next((r for r in records if "issue" in r and "phase" in r), None)
     driver = next((r for r in records if "control" in r or "agent" in r), {})
     owner = driver.get("control", (driver.get("agent") or {}).get("control"))
-    if owner and owner == identity and state and handoff.get("decision") in LABELS:
+    same_owner = owner and (owner["paneRef"] == reference if owner.get("paneRef") else owner == identity)
+    if same_owner and state and handoff.get("decision") in LABELS:
         matches = (handoff["stateDigest"] == state_digest(state) if "stateDigest" in handoff
                    else handoff.get("state") == state)
         if matches:
@@ -146,10 +148,33 @@ def current_handoff(root, name, identity, handoff_id):
 
 
 def write_receipt(receipt, value):
-    receipt.seek(0)
-    receipt.truncate()
-    receipt.write(value)
-    receipt.flush()
+    temporary = tempfile.NamedTemporaryFile(dir=receipt.parent, mode="w", delete=False)
+    path = Path(temporary.name)
+    try:
+        with temporary:
+            temporary.write(value)
+        os.replace(path, receipt)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+class NotifierStartError(OSError):
+    pass
+
+
+def notify(command, *, timeout):
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+    except OSError as error:
+        raise NotifierStartError(str(error)) from error
+    with process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            process.kill()
+            raise
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def delivered_keys(previous, handoff_id):
@@ -164,15 +189,18 @@ def delivered_keys(previous, handoff_id):
 
 def deliver(root, name, identity, target, handoff_id, question_token, lock_directory, issue_key, reference):
     key = [reference, target["server_instance"], target["conversation"], target["turn"], handoff_id]
+    receipt = root / ".swamp" / "lifecycle-attention" / name
     with (issue_lock(lock_directory, issue_key),
-          (root / ".swamp" / "lifecycle-attention" / name).open("a+") as receipt):
-        fcntl.flock(receipt, fcntl.LOCK_EX)
-        receipt.seek(0)
-        previous = receipt.read()
+          receipt.with_name(name + ".lock").open("a") as lock):
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            previous = receipt.read_text()
+        except FileNotFoundError:
+            previous = ""
         keys = delivered_keys(previous, handoff_id)
         if key in keys:
             return "done"
-        handoff = current_handoff(root, name, identity, handoff_id)
+        handoff = current_handoff(root, name, identity, handoff_id, reference)
         if not handoff or fence(identity) != target:
             return "done"
         issue = (handoff.get("lifecycle") or handoff["state"])["issue"]
@@ -206,10 +234,13 @@ def deliver(root, name, identity, target, handoff_id, question_token, lock_direc
             if timeout <= 0:
                 write_receipt(receipt, previous)
                 return "done"
-            result = subprocess.run(["yinz", "agent", "notify-if-yielded", "--pane-ref", reference,
-                                     "--fence", json.dumps(target), *guard, "--expires-at-unix-ms", str(expires_at_ms),
-                                     "--json", "--", message],
-                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+            try:
+                result = notify(["yinz", "agent", "notify-if-yielded", "--pane-ref", reference,
+                                 "--fence", json.dumps(target), *guard, "--expires-at-unix-ms", str(expires_at_ms),
+                                 "--json", "--", message], timeout=timeout)
+            except NotifierStartError:
+                write_receipt(receipt, previous)
+                raise
             reply = json.loads(result.stdout)
             outcome = reply.get("outcome")
             if outcome == "ok":

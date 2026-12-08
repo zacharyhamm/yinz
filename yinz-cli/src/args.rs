@@ -1003,6 +1003,12 @@ pub enum Agent {
         /// Join this controller’s worker stack. Its tab’s active tiled layout places the stack in one slot.
         #[clap(long, value_parser = parse_agent_target, conflicts_with_all = ["tab", "new_tab", "suppressed"])]
         stack_for: Option<yinz_types::pane_id::PaneId>,
+        /// Join the worker stack of the terminal identified by its full pane reference.
+        #[clap(long, conflicts_with_all = ["stack_for", "tab_for_ref", "tab", "new_tab", "suppressed"])]
+        stack_for_ref: Option<String>,
+        /// Place the worker in the referenced terminal’s current tab.
+        #[clap(long, conflicts_with_all = ["stack_for", "tab", "new_tab", "suppressed"])]
+        tab_for_ref: Option<String>,
         /// Initial destination: stable numeric tab ID, including zero, not tab-bar position.
         /// Does not assign a project or change focus. Requires a matching running server.
         #[clap(long, conflicts_with = "new_tab", value_name = "ID")]

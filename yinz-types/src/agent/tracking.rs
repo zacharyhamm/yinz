@@ -162,5 +162,8 @@ pub struct ObservedAgentTurn {
     pub observation: PromptObservation,
     pub submission: Option<String>,
     pub last: Option<AgentOutcome>,
+    /// The observing server’s payload-loss watermark. Imported outcomes carry no local yield evidence.
+    #[serde(skip)]
+    pub payload_loss_sequence: Option<u64>,
     pub ended: bool,
 }

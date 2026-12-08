@@ -1543,6 +1543,50 @@ fn guarded_controller(kind: &str) -> (Screen, CapturedClientMessages) {
 }
 
 #[test]
+fn controller_ref_placement_resolves_on_the_launch_server() {
+    use yinz_types::agent::{control::AgentPlacement, launch::LaunchReason};
+    let (mut screen, messages) = guarded_controller("codex");
+    for stack in [true, false] {
+        let gate = yinz_bus::agent_launch::LaunchGate::new("test.controller".into(), false);
+        let destination = screen
+            .resolve_launch_tab(
+                AgentPlacement::ControllerRef {
+                    reference: PANE_REF.into(),
+                    stack,
+                },
+                None,
+                CLIENT,
+                None,
+                &gate,
+            )
+            .unwrap();
+        assert_eq!(
+            Some(destination.tab_id),
+            screen.tab_id_containing_pane(PANE)
+        );
+        assert_eq!(destination.stack_controller, stack.then_some(PANE));
+    }
+    set_controller_source(&mut screen, &messages, "000000000000");
+    let gate = yinz_bus::agent_launch::LaunchGate::new("test.moved".into(), false);
+    assert!(screen
+        .resolve_launch_tab(
+            AgentPlacement::ControllerRef {
+                reference: PANE_REF.into(),
+                stack: true
+            },
+            None,
+            CLIENT,
+            None,
+            &gate
+        )
+        .is_err());
+    assert_eq!(
+        gate.snapshot().revoked,
+        Some(LaunchReason::ControllerClosed)
+    );
+}
+
+#[test]
 fn capture_controller_requires_the_original_pane_ref_and_excludes_workers() {
     let (mut screen, messages) = guarded_controller("codex");
     let request = AgentRequest::CaptureController {
@@ -1672,6 +1716,48 @@ fn notify_if_yielded_matching_controller_questions_deliver_once() {
             screen.notices.notification_history[0].info.message,
             "Review the plan"
         );
+    }
+}
+
+#[test]
+fn notify_if_yielded_rechecks_payload_loss_at_dispatch() {
+    use yinz_types::agent::control::ControllerYield;
+    for question in [false, true] {
+        let (mut screen, messages) = guarded_controller("pi");
+        let stale = if question {
+            question_request(&mut screen, &messages, "pi")
+        } else {
+            report_kind(
+                &mut screen,
+                "pi",
+                HookEvent {
+                    source: Some("idle".into()),
+                    ..hook("Stop")
+                },
+            );
+            let fence = closeout_snapshot(&mut screen, &messages);
+            notify_request(
+                &fence,
+                ControllerYield::Completion {
+                    input_revision: fence.input_revision,
+                },
+            )
+        };
+        screen.publish_agent_event(
+            PANE,
+            "state_changed",
+            json!({"detail":"x".repeat(64 * 1024)}),
+        );
+        screen.agent_control(stale, CLIENT);
+        assert_eq!(
+            replies(&messages, CLIENT)[0].outcome,
+            AgentOutcome::Rejected
+        );
+        assert!(screen.notices.notification_history.is_empty());
+        events(&mut screen, &messages);
+        let fresh = question_request(&mut screen, &messages, "pi");
+        screen.agent_control(fresh, CLIENT);
+        assert_eq!(replies(&messages, CLIENT)[0].outcome, AgentOutcome::Ok);
     }
 }
 

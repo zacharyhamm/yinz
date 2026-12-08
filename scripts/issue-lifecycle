@@ -335,16 +335,24 @@ def main():
     assigns_control = args.command in ("drive", "agent", "restart-agent")
     owner = inputs.get("control", identity) if assigns_control else identity
     observation = None
-    if identity and identity == owner:
+    inferred = not (assigns_control and "control" in inputs)
+    if identity and (identity == owner or owner == {**identity, "paneRef": reference}):
         outcome, observation = attention.capture(identity, reference)
-        if outcome == "target_changed" and not (assigns_control and "control" in inputs):
+        if outcome in {"target_changed", "rejected"} and inferred:
             owner = None
+    if inferred and owner and reference:
+        owner = {**owner, "paneRef": reference}
     if assigns_control and owner:
         inputs.setdefault("control", owner)
 
     def drive_once(payload):
         # Keep the controller attached until it has the concrete handoff. Workflow
         # progress belongs on stderr; stdout is exactly the machine-readable result.
+        if inferred and owner and reference:
+            current = control_identity(reference)
+            if current is None:
+                raise ValueError("controller pane reference no longer resolves")
+            payload = {**payload, "control": {**current, "paneRef": reference}}
         code = run_workflow("drive", {"issueName": name, "drive": payload}, stdout=sys.stderr)
         if code:
             raise WorkflowFailed(code)

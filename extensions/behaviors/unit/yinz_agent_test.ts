@@ -1344,6 +1344,24 @@ Deno.test("a controlled worker resumes its original submission without resolving
   equal(wait[wait.indexOf("--submission") + 1], "submission-1");
 });
 
+Deno.test("worker placement sends the full controller reference for server resolution", async () => {
+  for (const stackWorkers of [false, true]) {
+    const h = harness([spawned, ready(), completed()], {
+      control: {
+        session: "dev",
+        paneId: "terminal_1",
+        paneRef: "123456abcdef",
+      },
+      stackWorkers,
+    });
+    await runAgent({ prompt: "Fix it" }, h.context, h.dependencies);
+    const args = h.calls[0].args;
+    const flag = stackWorkers ? "--stack-for-ref" : "--tab-for-ref";
+    equal(args[args.indexOf(flag) + 1], "123456abcdef");
+    assert(!args.includes("terminal_1"));
+  }
+});
+
 Deno.test("controller stack launch uses the owner rather than a tab snapshot", async () => {
   const h = harness([
     [{ id: 1, is_plugin: false, tab_id: 0 }],

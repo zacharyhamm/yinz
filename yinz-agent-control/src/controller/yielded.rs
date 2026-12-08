@@ -6,6 +6,7 @@ use yinz_types::internal_ids::SupervisorId;
 
 pub(super) struct ControllerQuestion {
     token: String,
+    payload_loss_sequence: u64,
     fence: CloseoutFence,
 }
 
@@ -87,6 +88,10 @@ impl AgentController {
             report.pane_id,
             ControllerQuestion {
                 token: token.clone(),
+                payload_loss_sequence: self
+                    .agent_events
+                    .journal
+                    .payload_loss_sequence(report.pane_id),
                 fence,
             },
         );
@@ -126,7 +131,12 @@ impl AgentController {
                 && self
                     .controller_questions
                     .get(&pane)
-                    .is_some_and(|question| question.token == *token && question.fence == fence))
+                    .is_some_and(|question| {
+                        question.token == *token
+                            && question.fence == fence
+                            && question.payload_loss_sequence
+                                == self.agent_events.journal.payload_loss_sequence(pane)
+                    }))
             .then_some(())
             .ok_or(AgentOutcome::Rejected),
             ControllerYield::Completion { input_revision } => {

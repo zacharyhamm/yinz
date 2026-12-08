@@ -7,6 +7,7 @@ const Pane = z.string().regex(/^terminal_[0-9]+$/);
 export const ControlIdentitySchema = z.object({
   session: Text,
   paneId: Pane,
+  paneRef: Text.optional(),
 }).strict();
 // Yinz's pane limits (`pane_metadata_bytes`): values nest at most 32 levels below the map
 // and the map's compact JSON fits in 64 KiB.
@@ -1304,35 +1305,42 @@ async function launch(
         "Control pane belongs to a different session than the worker",
       );
     }
-    const result = await dependencies.run(
-      ["--session", control.session, "action", "list-panes", "--json"],
-      undefined,
-      context.signal,
-    );
-    if (result.code !== 0) {
-      throw preflightTransport(
-        state,
-        "list-panes",
-        `Cannot resolve control pane: ${result.stderr || result.stdout}`,
+    if (control.paneRef) {
+      args.push(
+        state.config.stackWorkers ? "--stack-for-ref" : "--tab-for-ref",
+        control.paneRef,
       );
-    }
-    const panes = z.array(z.object({
-      id: z.number().int().nonnegative(),
-      is_plugin: z.boolean(),
-      tab_id: z.number().int().nonnegative(),
-    })).parse(preflightJson(state, "list-panes", result));
-    const matches = panes.filter((pane) =>
-      !pane.is_plugin && `terminal_${pane.id}` === control.paneId
-    );
-    if (matches.length !== 1) {
-      throw new Error(
-        `Cannot resolve control pane ${control.paneId} in session ${control.session}`,
-      );
-    }
-    if (state.config.stackWorkers) {
-      args.push("--stack-for", control.paneId);
     } else {
-      args.push("--tab", String(matches[0].tab_id));
+      const result = await dependencies.run(
+        ["--session", control.session, "action", "list-panes", "--json"],
+        undefined,
+        context.signal,
+      );
+      if (result.code !== 0) {
+        throw preflightTransport(
+          state,
+          "list-panes",
+          `Cannot resolve control pane: ${result.stderr || result.stdout}`,
+        );
+      }
+      const panes = z.array(z.object({
+        id: z.number().int().nonnegative(),
+        is_plugin: z.boolean(),
+        tab_id: z.number().int().nonnegative(),
+      })).parse(preflightJson(state, "list-panes", result));
+      const matches = panes.filter((pane) =>
+        !pane.is_plugin && `terminal_${pane.id}` === control.paneId
+      );
+      if (matches.length !== 1) {
+        throw new Error(
+          `Cannot resolve control pane ${control.paneId} in session ${control.session}`,
+        );
+      }
+      if (state.config.stackWorkers) {
+        args.push("--stack-for", control.paneId);
+      } else {
+        args.push("--tab", String(matches[0].tab_id));
+      }
     }
   }
   // Read-only negotiation must succeed before recording the launch intent. A distinct wire
@@ -1351,6 +1359,14 @@ async function launch(
   ) {
     throw new Error(
       "agent-launch-transaction-v2 is required; launch was not sent",
+    );
+  }
+  if (
+    state.config.control?.paneRef &&
+    !support.launch_features.includes("controller-ref")
+  ) {
+    throw new Error(
+      "controller-ref placement is required; launch was not sent",
     );
   }
   // Sorted keys keep the spawn arguments deterministic. The launch digest binds the
