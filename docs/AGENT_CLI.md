@@ -883,7 +883,8 @@ newer prompt. It no longer blocks the agent indefinitely:
 A prompt sent while an earlier submission on the same pane is still live (being
 cleared, pasted or awaiting acknowledgement) is *held* instead of refused. Held
 prompts keep their order, at most 8 per pane, and get a submission receipt;
-`submission_status` reports them as queued. When the earlier prompt is
+`submission_status` reports them as `status_unavailable`, unacknowledged, with a
+message naming the submission they wait behind. When the earlier prompt is
 acknowledged, the next held prompt is admitted with whatever remains of its own
 timeout and all checks run again. A held prompt is refused with
 `prompt_delivery: not_sent` and nothing written when:
@@ -896,7 +897,8 @@ timeout and all checks run again. A held prompt is refused with
 
 A retry with the same submission ID takes over the held prompt's reply; the earlier
 caller is told it was replaced. If the caller disconnects, its held prompts are
-dropped unsent. Conversation resets and web slash commands are never held.
+dropped unsent. Conversation resets and web slash commands are never held, and
+no prompt is held behind one: it is refused at once.
 
 Codex's bridge observes the final `turn/completed` notification with status `failed`
 and reports it through the existing `StopFailure` lifecycle path.

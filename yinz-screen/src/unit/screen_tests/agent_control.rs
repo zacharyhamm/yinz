@@ -22496,3 +22496,121 @@ fn a_reset_refused_for_activity_does_not_offer_the_unconfirmed_claim() {
     assert_eq!(blocked.outcome, AgentOutcome::Rejected);
     assert_eq!(blocked.unconfirmed_submission.as_deref(), Some("old"));
 }
+
+fn timed_prompt(id: &str, text: &str, timeout: u64) -> AgentRequest {
+    let mut request = text_prompt(id, text, true);
+    if let AgentRequest::Prompt {
+        timeout_ms,
+        expected_session_id,
+        ..
+    } = &mut request
+    {
+        *timeout_ms = timeout;
+        *expected_session_id = Some("conversation".into());
+    }
+    request
+}
+
+#[test]
+fn a_dialog_before_the_blockers_acknowledgement_keeps_the_held_prompt() {
+    let (mut screen, messages, writes) = setup("claude");
+    report_kind(&mut screen, "claude", hook("SessionStart"));
+    screen.agent_control_with_clear(identified_prompt("parent", true), CLIENT, &writes);
+    finish_paste(&writes);
+    report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
+    deliver_steering(&mut screen, &writes, "one", ClientId::new(2));
+    screen.agent_control(timed_prompt("two", "second", 30_000), ClientId::new(3));
+    assert!(replies(&messages, ClientId::new(3)).is_empty(), "held");
+    // The running turn asks for permission while the steering prompt is still queued.
+    report_kind(
+        &mut screen,
+        "claude",
+        HookEvent {
+            permission_mode: Some("auto".into()),
+            notification_type: Some("permission_prompt".into()),
+            message: Some("Allow Bash?".into()),
+            ..hook("Notification")
+        },
+    );
+    assert_eq!(
+        screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+        AgentState::Waiting
+    );
+    screen.refresh_agent_controls();
+    assert!(
+        replies(&messages, ClientId::new(3)).is_empty(),
+        "a dialog before the blocker's acknowledgement does not refuse the held prompt"
+    );
+    assert!(
+        finish_paste(&writes).is_empty(),
+        "nothing is written while held"
+    );
+    report_kind(&mut screen, "claude", hook("PostToolUse"));
+    report_kind(&mut screen, "claude", steering_ack("one"));
+    assert!(replies(&messages, ClientId::new(3)).is_empty());
+    assert!(
+        screen.clearing_draft(PANE),
+        "the held prompt is released after the acknowledgement"
+    );
+}
+
+#[test]
+fn a_released_prompt_whose_preparation_fails_keeps_later_held_prompts() {
+    let (mut screen, messages, writes) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    screen.agent_control_with_clear(text_prompt("old", "review", true), CLIENT, &writes);
+    assert_eq!(finish_paste(&writes), b"\x1b[200~review\x1b[201~");
+    screen.agent_control(timed_prompt("first", "first", 60_000), ClientId::new(2));
+    screen.agent_control(timed_prompt("second", "second", 300_000), ClientId::new(3));
+    assert!(
+        replies(&messages, ClientId::new(2)).is_empty(),
+        "first is held"
+    );
+    assert!(
+        replies(&messages, ClientId::new(3)).is_empty(),
+        "second is held"
+    );
+    let now = Instant::now();
+    screen.refresh_agent_controls_at(now);
+    screen.refresh_agent_controls_at(now + Duration::from_millis(600));
+    assert_eq!(finish_paste(&writes), b"\r");
+    // The blocker times out unacknowledged, so the first held prompt is released past it.
+    screen.refresh_agent_controls_at(now + Duration::from_secs(31));
+    assert_eq!(
+        replies(&messages, CLIENT).pop().unwrap().outcome,
+        AgentOutcome::TimedOut
+    );
+    assert!(screen.clearing_draft(PANE), "first is being prepared");
+    let marker = finish_paste(&writes);
+    assert!(marker.starts_with(b"\x1b[200~yz"), "{marker:?}");
+    // Its preparation runs out of time before any later pass saw it.
+    screen.refresh_agent_controls_at(now + Duration::from_secs(62));
+    let first = replies(&messages, ClientId::new(2)).pop().unwrap();
+    assert_eq!(
+        first.prompt_delivery,
+        Some(PromptDelivery::NotSent),
+        "{first:?}"
+    );
+    // Yinz's own marker is not a person's input, so the second prompt is released next.
+    assert!(
+        replies(&messages, ClientId::new(3)).is_empty(),
+        "{:?}",
+        replies(&messages, ClientId::new(3))
+    );
+    assert!(screen.clearing_draft(PANE), "second is being prepared");
+}
+
+#[test]
+fn a_prompt_behind_a_pending_reset_is_refused_at_once() {
+    let (mut screen, messages, writes) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    screen.agent_control_with_clear(text_prompt("reset", "/new", true), CLIENT, &writes);
+    finish_paste(&writes);
+    screen.agent_control(timed_prompt("after", "next", 30_000), ClientId::new(2));
+    let refused = replies(&messages, ClientId::new(2)).pop().unwrap();
+    assert_eq!(refused.outcome, AgentOutcome::Rejected, "{refused:?}");
+    assert_eq!(
+        refused.agents[0].not_ready_reason,
+        Some(NotReadyReason::PendingSubmission)
+    );
+}

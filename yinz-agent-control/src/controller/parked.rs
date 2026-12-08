@@ -65,6 +65,17 @@ pub(in crate::controller) struct ParkedQueue {
     yinz_revision: u64,
 }
 
+/// A text prompt that still owns the pane's input before its acknowledgement. Commands and
+/// conversation resets are never waited behind: once delivered they leave a prompt held
+/// behind them nothing to be released into but a refusal or a different conversation.
+fn live_prompt(pending: &Pending) -> bool {
+    !pending.abandoned
+        && !pending.command
+        && !pending.clear
+        && pending.prompt.is_some()
+        && pending.not_ready_reason() == Some(NotReadyReason::PendingSubmission)
+}
+
 pub(in crate::controller) fn not_ready_refusal(
     reason: NotReadyReason,
 ) -> (AgentOutcome, &'static str) {
@@ -117,13 +128,9 @@ impl super::AgentController {
             None => {},
             Some(NotReadyReason::ClearingDraft) => {
                 // A prompt held behind a command would be refused once the command is
-                // delivered, so only a text prompt's preparation can be waited behind.
-                let preparing = self
-                    .agent_draft_clears
-                    .get(&pane)
-                    .and_then(|operation| operation.prompt.as_ref())
-                    .filter(|(pending, _, _)| !pending.command)
-                    .and_then(|(pending, _, _)| pending.submission_id.clone());
+                // delivered, and one held behind a reset would find another conversation,
+                // so only a text prompt's preparation can be waited behind.
+                let preparing = self.preparing_prompt(pane);
                 return match preparing {
                     // Identical text could never be released; holding it would also block
                     // discarding the claim it waits on.
@@ -134,12 +141,6 @@ impl super::AgentController {
                 };
             },
             Some(NotReadyReason::PendingSubmission) => {
-                let live = |pending: &Pending| {
-                    !pending.abandoned
-                        && !pending.command
-                        && pending.prompt.is_some()
-                        && pending.not_ready_reason() == Some(NotReadyReason::PendingSubmission)
-                };
                 let blocking: Vec<&Pending> = self
                     .agent_controls
                     .iter()
@@ -147,7 +148,7 @@ impl super::AgentController {
                     .collect();
                 if let Some(other) = blocking
                     .iter()
-                    .find(|pending| !live(pending) && !pending.unconfirmed())
+                    .find(|pending| !live_prompt(pending) && !pending.unconfirmed())
                 {
                     return reject(
                         other
@@ -155,7 +156,7 @@ impl super::AgentController {
                             .unwrap_or(NotReadyReason::PendingSubmission),
                     );
                 }
-                if let Some(first) = blocking.iter().find(|pending| live(pending)) {
+                if let Some(first) = blocking.iter().find(|pending| live_prompt(pending)) {
                     match first.submission_id.clone() {
                         Some(blocker) if can_park => live_blocker = Some(blocker),
                         _ => return reject(NotReadyReason::PendingSubmission),
@@ -245,6 +246,26 @@ impl super::AgentController {
         response.prompt_delivery = Some(PromptDelivery::NotSent);
         response.unconfirmed_submission = unconfirmed;
         self.agent_reply(host, &origin.client, response);
+    }
+
+    /// The text prompt whose draft is being cleared before delivery, if any.
+    fn preparing_prompt(&self, pane: PaneId) -> Option<String> {
+        self.agent_draft_clears
+            .get(&pane)
+            .and_then(|operation| operation.prompt.as_ref())
+            .filter(|(pending, _, _)| !pending.command && !pending.clear)
+            .and_then(|(pending, _, _)| pending.submission_id.clone())
+    }
+
+    /// The prompt a held prompt still waits behind: one being prepared, delivered, or
+    /// awaiting its acknowledgement.
+    fn live_blocker(&self, pane: PaneId) -> Option<String> {
+        self.preparing_prompt(pane).or_else(|| {
+            self.agent_controls
+                .iter()
+                .find(|pending| pending.pane == pane && live_prompt(pending))
+                .and_then(|pending| pending.submission_id.clone())
+        })
     }
 
     pub(in crate::controller) fn parked_on(&self, pane: PaneId) -> bool {
@@ -468,13 +489,33 @@ impl super::AgentController {
             );
             return;
         }
+        // A released prompt that is refused writes nothing and takes no input, so the next
+        // held prompt can be tried in the same pass instead of waiting for another wake.
+        let mut attempts = self
+            .agent_parked_prompts
+            .get(&pane)
+            .map_or(0, |queue| queue.prompts.len());
+        while attempts > 0 && self.release_parked_head(host, pane, now) {
+            attempts -= 1;
+        }
+    }
+
+    /// Refuse expired or retargeted held prompts, then release the first one once nothing
+    /// it waits behind still owns the input. Returns whether the released prompt was refused
+    /// without taking the pane, so the next one may be tried now.
+    fn release_parked_head(
+        &mut self,
+        host: &mut impl AgentHost,
+        pane: PaneId,
+        now: Instant,
+    ) -> bool {
         loop {
             let Some(head) = self
                 .agent_parked_prompts
                 .get(&pane)
                 .and_then(|queue| queue.prompts.front())
             else {
-                return;
+                return false;
             };
             let refusal = if now + PARK_RELEASE_BUDGET >= head.deadline {
                 Some((
@@ -500,7 +541,7 @@ impl super::AgentController {
                     .get_mut(&pane)
                     .and_then(|queue| queue.prompts.pop_front())
                 else {
-                    return;
+                    return false;
                 };
                 let origin = PromptOrigin {
                     client: parked.client,
@@ -512,15 +553,28 @@ impl super::AgentController {
             }
             break;
         }
+        // Only the earlier prompt's acknowledgement releases the next one. Until then a
+        // transient state, such as a permission dialog during the running turn, is not a
+        // reason to refuse it; the checks run again at release.
+        if let Some(blocker) = self.live_blocker(pane) {
+            if let Some(head) = self
+                .agent_parked_prompts
+                .get_mut(&pane)
+                .and_then(|queue| queue.prompts.front_mut())
+            {
+                head.blocker = blocker;
+            }
+            return false;
+        }
         let Some(status) = self.agent_status(host, pane, None) else {
-            return;
+            return false;
         };
         let Some(head) = self
             .agent_parked_prompts
             .get(&pane)
             .and_then(|queue| queue.prompts.front())
         else {
-            return;
+            return false;
         };
         let provider = yinz_types::agent::provider::provider(&status.agent.kind);
         let observation = PromptObservation::with_input(
@@ -547,20 +601,21 @@ impl super::AgentController {
             {
                 head.blocker = blocker;
             }
-            return;
+            return false;
         }
         let Some(parked) = self
             .agent_parked_prompts
             .get_mut(&pane)
             .and_then(|queue| queue.prompts.pop_front())
         else {
-            return;
+            return false;
         };
         log::info!(
             "agent held prompt released: submission={} pane={pane} blocker={}",
             parked.submission_id,
             parked.blocker
         );
+        let released = parked.submission_id.clone();
         self.submit_prompt(
             host,
             pane,
@@ -577,5 +632,17 @@ impl super::AgentController {
                 released: Some(parked.blocker),
             },
         );
+        // The release may already have written (its draft-clear marker). That is Yinz's own
+        // input even if the preparation fails and disappears before the next pass sees it.
+        let revision = host.agent_input_revision(pane);
+        if let Some(queue) = self.agent_parked_prompts.get_mut(&pane) {
+            queue.yinz_revision = queue.yinz_revision.max(revision);
+        }
+        // Refused: nothing is preparing, claimed or held again for it.
+        !self.agent_draft_clears.contains_key(&pane)
+            && !self.agent_controls.iter().any(|pending| {
+                pending.pane == pane && pending.submission_id.as_deref() == Some(released.as_str())
+            })
+            && self.parked_blocker(pane, &released).is_none()
     }
 }

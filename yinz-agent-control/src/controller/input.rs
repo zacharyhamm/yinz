@@ -470,8 +470,13 @@ impl super::AgentController {
             &prompt,
             input,
         );
+        // Match the reset check below, which sees Claude's normalized text: a reset spelled
+        // with format controls must not be held either.
         let reset_or_command = web_command
-            || yinz_types::agent::control::is_conversation_reset(&status.agent.kind, &prompt);
+            || yinz_types::agent::control::is_conversation_reset(
+                &status.agent.kind,
+                &Provider::for_kind(&status.agent.kind).normalize(prompt.clone()),
+            );
         let admission = match self.prompt_gate(
             pane,
             &status,

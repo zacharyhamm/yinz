@@ -492,8 +492,11 @@ impl AgentController {
                         message.push(' ');
                     }
                     message.push_str(explanation);
+                    // A claim whose write is still in flight is not yet unconfirmed; a failed
+                    // write's completion is already closed and settles on the next pass.
                     if !prompt.acknowledged()
                         && !pending.resolved
+                        && (pending.delivery.is_none() || outcome == AgentOutcome::Failed)
                         && matches!(
                             outcome,
                             AgentOutcome::TimedOut
