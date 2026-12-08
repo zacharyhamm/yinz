@@ -767,6 +767,76 @@ fn control(
     Ok(json!({"response":response}))
 }
 
+/// Why a native terminal stream could not open: the API error code and message.
+#[derive(Debug)]
+pub struct WebTerminalRefusal {
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// A browser's native terminal stream over one live agent, local or in a peer session.
+/// The target is resolved once; the owning screen still checks the agent's identity on
+/// every read and write, so a replaced agent answers `TargetChanged`.
+pub struct WebTerminal {
+    live: WebLiveAgent,
+    agent: WebAgentRef,
+    senders: ThreadSenders,
+    data: Arc<DataAccess>,
+}
+
+impl WebTerminal {
+    /// Resolves `agent`, the browser's `{id, kind, session_id}`. Blocks on the screen.
+    pub fn open(
+        agent: Value,
+        senders: ThreadSenders,
+        data: Arc<DataAccess>,
+    ) -> std::result::Result<Self, WebTerminalRefusal> {
+        let refuse = |e: Error| WebTerminalRefusal {
+            code: e.code,
+            message: e.message,
+        };
+        let agent: WebAgentRef =
+            serde_json::from_value(agent).map_err(|e| refuse(invalid(e.to_string())))?;
+        agent_ref(&agent).map_err(refuse)?;
+        let live = target(&senders, &agent).map_err(refuse)?;
+        Ok(Self {
+            live,
+            agent,
+            senders,
+            data,
+        })
+    }
+
+    pub fn read(&self, after: Option<String>, wait_ms: u32) -> AgentResponse {
+        self.control(WebAgentAction::TerminalWait { after, wait_ms })
+    }
+
+    pub fn input(&self, data: WebTerminalInput) -> AgentResponse {
+        self.control(WebAgentAction::TerminalInput { data })
+    }
+
+    fn control(&self, action: WebAgentAction) -> AgentResponse {
+        // Terminal reads and writes never launch, so they need no acting client.
+        control_response(
+            &self.live,
+            &self.agent,
+            action,
+            ClientId::NONE,
+            &self.senders,
+            &self.data,
+        )
+        .unwrap_or_else(|e| {
+            let mut response = AgentResponse::new(if e.code == "target_changed" {
+                AgentOutcome::TargetChanged
+            } else {
+                AgentOutcome::Failed
+            });
+            response.message = Some(e.message);
+            response
+        })
+    }
+}
+
 fn control_response(
     live: &WebLiveAgent,
     agent: &WebAgentRef,

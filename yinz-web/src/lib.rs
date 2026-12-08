@@ -20,4 +20,6 @@ mod service;
 mod siri;
 mod site;
 
-pub use server::{Backend, DispatchFuture, WebServer, WebSettings, WebStatus};
+pub use server::{
+    Backend, DispatchFuture, TerminalRefusal, TerminalSession, WebServer, WebSettings, WebStatus,
+};

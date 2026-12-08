@@ -2798,3 +2798,93 @@ fn web_agents_annotations_projection_admits_whole_entries_in_budget_order() {
         }
     }
 }
+
+#[test]
+fn web_terminal_resolves_once_and_guards_every_read_and_write() {
+    let (_dir, data) = data();
+    let data = Arc::new(data);
+    let agent = live("session", AgentState::Idle, true);
+    let identity = json!({"id": agent.id, "kind": "codex", "session_id": "conversation"});
+    let (tx, rx) = channels::unbounded();
+    let senders = ThreadSenders {
+        to_screen: Some(SenderWithContext::new(tx)),
+        ..Default::default()
+    };
+    // Malformed references are refused before any screen lookup.
+    for bad in [
+        json!({"id": "x", "kind": "codex"}),
+        json!({"id": "x", "kind": "codex", "session_id": " "}),
+        json!({"id": "x", "kind": "codex", "session_id": "s", "extra": 1}),
+    ] {
+        let refusal = WebTerminal::open(bad, senders.clone(), data.clone())
+            .err()
+            .unwrap();
+        assert_eq!(refusal.code, "invalid");
+    }
+    assert!(rx.try_recv().is_err());
+    thread::scope(|scope| {
+        let screen = scope.spawn(|| {
+            let ScreenInstruction::WebLiveAgents { reply } =
+                rx.recv_timeout(Duration::from_secs(5)).unwrap().0
+            else {
+                panic!("expected live agents lookup");
+            };
+            reply.send(vec![agent.clone()]).unwrap();
+            let ScreenInstruction::AgentControlReply(
+                AgentRequest::WebGuarded {
+                    pane_id,
+                    expected_kind,
+                    expected_session_id,
+                    action: WebAgentAction::TerminalWait { after, wait_ms },
+                },
+                reply,
+            ) = rx.recv_timeout(Duration::from_secs(5)).unwrap().0
+            else {
+                panic!("expected a guarded terminal wait");
+            };
+            assert_eq!(pane_id, agent.pane.id);
+            assert_eq!(
+                (expected_kind.as_str(), expected_session_id.as_str()),
+                ("codex", "conversation")
+            );
+            assert_eq!((after.as_deref(), wait_ms), (Some("g:1"), 15_000));
+            reply.send(AgentResponse::new(AgentOutcome::Ok)).unwrap();
+            let ScreenInstruction::AgentControlReply(
+                AgentRequest::WebGuarded {
+                    action: WebAgentAction::TerminalInput { .. },
+                    ..
+                },
+                reply,
+            ) = rx.recv_timeout(Duration::from_secs(5)).unwrap().0
+            else {
+                panic!("expected guarded terminal input without another lookup");
+            };
+            reply
+                .send(AgentResponse::new(AgentOutcome::TargetChanged))
+                .unwrap();
+        });
+        let terminal = WebTerminal::open(identity.clone(), senders.clone(), data.clone()).unwrap();
+        assert_eq!(
+            terminal.read(Some("g:1".into()), 15_000).outcome,
+            AgentOutcome::Ok
+        );
+        let input = serde_json::from_value(json!("YQ==")).unwrap();
+        assert_eq!(terminal.input(input).outcome, AgentOutcome::TargetChanged);
+        screen.join().unwrap();
+    });
+    // An agent missing from the live snapshot refuses with target_changed.
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let ScreenInstruction::WebLiveAgents { reply } =
+                rx.recv_timeout(Duration::from_secs(5)).unwrap().0
+            else {
+                panic!("expected live agents lookup");
+            };
+            reply.send(vec![]).unwrap();
+        });
+        let refusal = WebTerminal::open(identity, senders.clone(), data.clone())
+            .err()
+            .unwrap();
+        assert_eq!(refusal.code, "target_changed");
+    });
+}

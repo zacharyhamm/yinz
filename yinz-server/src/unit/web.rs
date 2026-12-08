@@ -2,6 +2,10 @@ use super::*;
 use crate::{channels, Shutdown};
 use yinz_types::web::{WebAuth, WebMethod, WebReply};
 
+fn unused_data() -> Arc<DataAccess> {
+    Arc::new(DataAccess::sqlite(std::path::Path::new("/unused")))
+}
+
 #[test]
 fn web_backend_shares_site_identity_quiesce_activation_and_reply() {
     let shutdown = Shutdown::default();
@@ -13,7 +17,12 @@ fn web_backend_shares_site_identity_quiesce_activation_and_reply() {
     };
     let site = SiteHandle::default();
     let application = yinz_types::web::ApplicationHandle::default();
-    let backend = PluginBackend::new(senders.clone(), site.clone(), application.clone());
+    let backend = PluginBackend::new(
+        senders.clone(),
+        site.clone(),
+        application.clone(),
+        unused_data(),
+    );
     application.set(yinz_types::web::ApplicationStatus {
         phase: yinz_types::web::ApplicationPhase::Loading,
         ..Default::default()
@@ -120,6 +129,7 @@ fn web_listener_releases_port_before_session_worker_joins() {
             session.senders.clone(),
             params.site,
             params.application,
+            session.data_access.clone(),
         )),
         crate::global_async_runtime::get_tokio_runtime().handle(),
     );
@@ -160,4 +170,41 @@ fn web_listener_releases_port_before_session_worker_joins() {
         bound.is_ok(),
         "web port remained held while shutdown waited for screen"
     );
+}
+
+#[test]
+fn web_backend_opens_native_terminals_through_the_live_agent_snapshot() {
+    use crate::screen::ScreenInstruction;
+    let (screen_tx, screen_rx) = channels::unbounded();
+    let senders = ThreadSenders {
+        context: Some(crate::test_context()),
+        to_screen: Some(yinz_runtime::channels::SenderWithContext::new(screen_tx)),
+        ..Default::default()
+    };
+    let backend = PluginBackend::new(
+        senders,
+        SiteHandle::default(),
+        yinz_types::web::ApplicationHandle::default(),
+        unused_data(),
+    );
+    let screen = std::thread::spawn(move || {
+        let ScreenInstruction::WebLiveAgents { reply } = screen_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .0
+        else {
+            panic!("expected the live agent snapshot");
+        };
+        reply.send(vec![]).unwrap();
+    });
+    let agent =
+        serde_json::json!({"id": "live:test:7", "kind": "codex", "session_id": "conversation"});
+    let refusal = backend.open_terminal(agent).err().unwrap();
+    assert_eq!(refusal.code, "target_changed");
+    screen.join().unwrap();
+    let malformed = backend
+        .open_terminal(serde_json::json!({"id": "x"}))
+        .err()
+        .unwrap();
+    assert_eq!(malformed.code, "invalid");
 }

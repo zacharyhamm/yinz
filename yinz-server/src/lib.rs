@@ -4034,6 +4034,7 @@ fn init_session(
                 session.senders.clone(),
                 site,
                 application,
+                session.data_access.clone(),
             )),
             global_async_runtime::get_tokio_runtime().handle(),
         ));

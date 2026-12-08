@@ -6,25 +6,40 @@ use yinz_bus::{
     web::{ReplySlot, WebInstruction, WebPluginParams},
 };
 use yinz_runtime::errors::prelude::*;
+use yinz_storage::data_access::DataAccess;
+use yinz_types::agent::control::{AgentResponse, WebTerminalInput};
 use yinz_types::web::{Site, SiteHandle, WebRequest};
-use yinz_web::{Backend, DispatchFuture, WebSettings};
+use yinz_web::{Backend, DispatchFuture, TerminalRefusal, TerminalSession, WebSettings};
 
 pub(crate) struct PluginBackend {
     senders: ThreadSenders,
     site: SiteHandle,
     application: yinz_types::web::ApplicationHandle,
+    data: Arc<DataAccess>,
 }
 impl PluginBackend {
     pub(crate) fn new(
         senders: ThreadSenders,
         site: SiteHandle,
         application: yinz_types::web::ApplicationHandle,
+        data: Arc<DataAccess>,
     ) -> Self {
         Self {
             senders,
             site,
             application,
+            data,
         }
+    }
+}
+
+struct NativeTerminal(yinz_plugin_host::WebTerminal);
+impl TerminalSession for NativeTerminal {
+    fn read(&self, after: Option<String>, wait_ms: u32) -> AgentResponse {
+        self.0.read(after, wait_ms)
+    }
+    fn input(&self, data: WebTerminalInput) -> AgentResponse {
+        self.0.input(data)
     }
 }
 impl Backend for PluginBackend {
@@ -62,6 +77,17 @@ impl Backend for PluginBackend {
     }
     fn session_name(&self) -> String {
         self.senders.session.current().to_string()
+    }
+    fn open_terminal(
+        &self,
+        agent: serde_json::Value,
+    ) -> Result<Box<dyn TerminalSession>, TerminalRefusal> {
+        yinz_plugin_host::WebTerminal::open(agent, self.senders.clone(), self.data.clone())
+            .map(|terminal| Box::new(NativeTerminal(terminal)) as Box<dyn TerminalSession>)
+            .map_err(|refusal| TerminalRefusal {
+                code: refusal.code.into(),
+                message: refusal.message,
+            })
     }
 }
 

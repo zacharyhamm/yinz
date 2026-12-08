@@ -13,6 +13,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use yinz_runtime::errors::prelude::*;
+use yinz_types::agent::control::{AgentResponse, WebTerminalInput};
 use yinz_types::input::web::WebConfig;
 use yinz_types::web::{Site, WebReply, WebRequest};
 
@@ -25,6 +26,22 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 
 /// What [`Backend::dispatch`] returns.
 pub type DispatchFuture = Pin<Box<dyn Future<Output = Option<WebReply>> + Send>>;
+
+/// A native terminal stream over one agent, resolved once when the web plugin admits it.
+/// The owning screen still checks the agent's identity on every call. Calls block, so
+/// run them off the async runtime.
+pub trait TerminalSession: Send + Sync + 'static {
+    /// The next frame after `after`, waiting up to `wait_ms` for output.
+    fn read(&self, after: Option<String>, wait_ms: u32) -> AgentResponse;
+    fn input(&self, data: WebTerminalInput) -> AgentResponse;
+}
+
+/// Why [`Backend::open_terminal`] refused: an API error code and its message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalRefusal {
+    pub code: String,
+    pub message: String,
+}
 
 /// The session behind the server: the plugin thread, the frozen site and the update state.
 pub trait Backend: Send + Sync + 'static {
@@ -41,6 +58,18 @@ pub trait Backend: Send + Sync + 'static {
     fn activate(&self);
     /// Read per call; sessions can be renamed.
     fn session_name(&self) -> String;
+    /// Resolves the browser's agent reference (`{id, kind, session_id}`) for a native
+    /// terminal stream. Blocks. Backends without native terminals refuse.
+    fn open_terminal(
+        &self,
+        agent: serde_json::Value,
+    ) -> Result<Box<dyn TerminalSession>, TerminalRefusal> {
+        let _ = agent;
+        Err(TerminalRefusal {
+            code: "unsupported".into(),
+            message: "This server has no native terminal stream".into(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

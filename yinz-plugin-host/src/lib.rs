@@ -33,6 +33,7 @@ mod web_startup;
 mod yinz_exports;
 use log::info;
 pub use yinz_bus::plugins::*;
+pub use yinz_exports::web_agents::{WebTerminal, WebTerminalRefusal};
 pub use yinz_exports::{control_agent, spawn_agent_for_cli};
 
 pub(crate) use pinned_executor::PinnedExecutor;
