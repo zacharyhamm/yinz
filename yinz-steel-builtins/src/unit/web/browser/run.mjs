@@ -756,9 +756,14 @@ async function waitForAppFont(page, range = 'U+0-FF') {
   check(status === 'loaded', `Terminess subset ${range} is ${status}`);
 }
 
+// A wait that spans a document navigation (request, module graph and first render from the
+// debug server) gets Playwright's default 30-second navigation budget, not the 10-second
+// in-page default: on a saturated machine a cold app load alone outlasted 10 seconds.
+const NAVIGATION_TIMEOUT = 30000;
+
 async function waitLogin(page) {
-  await until('the live /login page', () => pathOf(page) === '/login');
-  await until('login.js to start', () => page.evaluate(() => document.title.startsWith('Sign in')));
+  await until('the live /login page', () => pathOf(page) === '/login', NAVIGATION_TIMEOUT);
+  await until('login.js to start', () => page.evaluate(() => document.title.startsWith('Sign in')), NAVIGATION_TIMEOUT);
   // A fast sign-in can navigate away during the font request, which Firefox reports as a download error.
   await waitForAppFont(page);
 }
@@ -770,16 +775,16 @@ async function signIn(page, { remember = false } = {}) {
   await page.keyboard.insertText(PASSWORD);
   await page.evaluate((r) => { document.getElementById('remember').checked = r; }, remember);
   await page.click('#login-submit');
-  await until('return to the app after sign-in', () => pathOf(page) === '/');
+  await until('return to the app after sign-in', () => pathOf(page) === '/', NAVIGATION_TIMEOUT);
 }
 
 async function openApp(page, hash, { remember = false } = {}) {
   await page.goto(`${ORIGIN}/${hash}`, { waitUntil: 'commit' });
   // An unauthenticated app document schedules its redirect after it loads.
   await until('the sign-in page or authenticated app', async () =>
-    pathOf(page) === '/login' || await exists(page, '#app .app'));
+    pathOf(page) === '/login' || await exists(page, '#app .app'), NAVIGATION_TIMEOUT);
   if (pathOf(page) === '/login') await signIn(page, { remember });
-  await until('the authenticated app', () => exists(page, '#app .app'));
+  await until('the authenticated app', () => exists(page, '#app .app'), NAVIGATION_TIMEOUT);
   await waitForAppFont(page);
 }
 

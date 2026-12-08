@@ -43,10 +43,13 @@ threads-required = 4
 # at load 3, which outgrew an eleven-minute kill. run_browser_checks in
 # yinz-integration-tests/tests/unit/web.rs reaps a wedged browser after 1500 seconds and
 # allows 30 more for Firefox to shut down; 26 minutes leaves that reaper, which reports the
-# scenarios that finished, to act before nextest does. The test is #[ignore]d, so this
-# applies only when it is selected with `--run-ignored only`.
+# scenarios that finished, to act before nextest does. The plugin-sections test shares that
+# harness and reaper. Its six scenarios take about 25 seconds at moderate load, but the
+# default one-minute kill fired mid-suite on a saturated machine, with the first scenario
+# alone at 23 seconds, so it gets the same budget and reservation. Both tests are #[ignore]d,
+# so this applies only when they are selected with `--run-ignored only`.
 [[profile.default.overrides]]
-filter = 'binary(app) & test(=web::web_builtin_browser_phone_flows)'
+filter = 'binary(app) & (test(=web::web_builtin_browser_phone_flows) | test(=web::web_builtin_browser_phone_flows_plugin_sections))'
 threads-required = 4
 slow-timeout = { period = "60s", terminate-after = 26 }
 
