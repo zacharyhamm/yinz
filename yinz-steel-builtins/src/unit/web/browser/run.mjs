@@ -1569,6 +1569,10 @@ async function terminalViewport(open) {
   await until('same row at the top after resizing while reading', async () =>
     Math.abs(await readingRow() - previous) < 0.5);
   await scroll.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  // The terminal records that the reader is pinned from the scroll event, and
+  // ignores a scroll event delivered after the viewport changed. Let it arrive
+  // before the resize below, as a user's scroll would.
+  await nextFrame(page);
   await promptVisible('reader returned to the final row');
   await page.setViewportSize({ width: 390, height: 510 });
   await promptVisible('final row follows a subsequent resize');
