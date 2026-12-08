@@ -1573,13 +1573,32 @@ async function terminalViewport(open) {
   await until('same row at the top after resizing while reading', async () =>
     Math.abs(await readingRow() - previous) < 0.5);
   await scroll.evaluate((el) => { el.scrollTop = el.scrollHeight; });
-  // The terminal records that the reader is pinned from the scroll event, and
-  // ignores a scroll event delivered after the viewport changed. Let it arrive
-  // before the resize below, as a user's scroll would.
+  // The terminal records that the reader is pinned from the scroll event. After
+  // the viewport changes it ignores a late scroll that sits at the new maximum,
+  // which a reflow clamp also produces. Let it arrive before the resize below,
+  // as a user's scroll would.
   await nextFrame(page);
   await promptVisible('reader returned to the final row');
   await page.setViewportSize({ width: 390, height: 510 });
   await promptVisible('final row follows a subsequent resize');
+
+  // A scroll to the end in the same frame as a resize still pins: its scroll
+  // event arrives after the reflow, ahead of the resize observer. One task
+  // scrolls and shrinks the output, which forces that order.
+  await scroll.evaluate((el) => { el.scrollTop = 120; });
+  await nextFrame(page);
+  await scroll.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(`.screen-scroll { flex: none; min-height: 0; height: ${el.offsetHeight - 90}px; }`);
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+    window.__yinzShrunkOutput = sheet;
+  });
+  await promptVisible('final row stays pinned when the reader returns during a resize');
+  await page.evaluate(() => {
+    document.adoptedStyleSheets = document.adoptedStyleSheets.filter((sheet) => sheet !== window.__yinzShrunkOutput);
+  });
+  await promptVisible('final row follows the restored output height');
 }
 
 async function terminalInteraction(open, width, scheme) {

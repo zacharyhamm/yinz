@@ -141,8 +141,14 @@ export function TermPanel({ env, target, onTargetGone }) {
     let viewportHeight, viewportWidth, contentHeight, paddingTop;
     const rememberScroll = () => {
       // Reflow can clamp scrollTop and fire scroll before the resize observer.
-      if (scroll.clientHeight !== viewportHeight || scroll.clientWidth !== viewportWidth
-          || scroll.scrollHeight !== contentHeight) return;
+      // A clamp leaves scrollTop at the new maximum, so ignore that position. A
+      // scroll made just before a resize can arrive in the resize's frame, ahead
+      // of fit(). It sits below the new maximum (scroll anchoring is off) and was
+      // made in the geometry fit() last saw, so measure it there.
+      if (viewportHeight === undefined) return;
+      if ((scroll.clientHeight !== viewportHeight || scroll.clientWidth !== viewportWidth
+          || scroll.scrollHeight !== contentHeight)
+          && scroll.scrollTop >= scroll.scrollHeight - scroll.clientHeight - 1) return;
       pinned = contentHeight - viewportHeight - scroll.scrollTop <= 2;
       // Keep the top of the reading area in the grid's unscaled coordinates.
       readingOffset = (scroll.scrollTop - paddingTop) / scale;
