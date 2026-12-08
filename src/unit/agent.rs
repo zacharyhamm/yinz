@@ -1443,8 +1443,27 @@ fn notify_if_yielded_cli_preserves_target_and_requires_one_guard() {
             ControllerYield::Completion { input_revision: 4 },
         ),
     ] {
-        let cli = Cli::try_parse_from(base.into_iter().chain([flag, value])).unwrap();
+        let explicit = flag == "--question-token";
+        let extra = explicit
+            .then_some(["--expires-at-unix-ms", "123456789"])
+            .into_iter()
+            .flatten();
+        let cli = Cli::try_parse_from(base.into_iter().chain([flag, value]).chain(extra)).unwrap();
+        let before = std::time::UNIX_EPOCH.elapsed().unwrap() + Duration::from_secs(5);
         let (request, json, _) = request(cli.command, &mut &b""[..]).unwrap();
+        let AgentRequest::NotifyIfYielded {
+            expires_at_unix_ms, ..
+        } = request
+        else {
+            panic!("unexpected request")
+        };
+        if explicit {
+            assert_eq!(expires_at_unix_ms.get(), 123456789);
+        } else {
+            let after = std::time::UNIX_EPOCH.elapsed().unwrap() + Duration::from_secs(5);
+            assert!((before.as_millis()..=after.as_millis())
+                .contains(&u128::from(expires_at_unix_ms.get())));
+        }
         assert!(json);
         assert_eq!(
             request,
@@ -1452,6 +1471,7 @@ fn notify_if_yielded_cli_preserves_target_and_requires_one_guard() {
                 pane_ref: "123456abcdef".into(),
                 target: serde_json::from_str::<ControllerTarget>(&fence).unwrap(),
                 expected,
+                expires_at_unix_ms,
                 message: "Review".into(),
             }
         );

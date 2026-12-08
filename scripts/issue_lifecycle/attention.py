@@ -8,6 +8,7 @@ import select
 import signal
 import subprocess
 import sys
+import time
 
 from issue_lifecycle.git_ops import LifecycleError, canonical_repo, issue_lock
 from issue_lifecycle.observations import state_digest
@@ -26,9 +27,9 @@ LABELS = {
 ERRORS = (LifecycleError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
 
-def read_json(command, *, env=None):
-    result = subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True, timeout=5, env=env)
+def read_json(command, *, env=None, check=True, timeout=5):
+    result = subprocess.run(command, check=check, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=timeout, env=env)
     return json.loads(result.stdout)
 
 
@@ -59,19 +60,22 @@ def watch(identity, cursor):
 def capture(identity, reference):
     """Pin the invoking controller and replay boundary in one screen dispatch."""
     if not identity or not reference:
-        return None
+        return None, None
     try:
         pane = identity["paneId"]
         reply = read_json(["yinz", "--session", identity["session"], "agent", "capture-controller",
-                           pane, "--pane-ref", reference, "--json"])
+                           pane, "--pane-ref", reference, "--json"], check=False)
+        outcome = reply["outcome"]
+        if outcome != "ok":
+            print(f"issue-lifecycle: control turn unavailable: {outcome}", file=sys.stderr)
+            return outcome, None
         target = stable_target(reply["closeout_target"])
         cursor = reply["watch_cursor"]
-        if (reply["outcome"] == "ok" and target["pane_id"] == pane and all(target.values())
-                and isinstance(cursor, str) and cursor):
-            return target, cursor
+        if target["pane_id"] == pane and all(target.values()) and isinstance(cursor, str) and cursor:
+            return outcome, (target, cursor)
     except ERRORS as error:
         print(f"issue-lifecycle: control turn unavailable: {error}", file=sys.stderr)
-    return None
+    return None, None
 
 
 def arm(control, name, identity, reference, observation, handoff, issue_key):
@@ -171,37 +175,57 @@ def deliver(root, name, identity, target, handoff_id, question_token, lock_direc
         handoff = current_handoff(root, name, identity, handoff_id)
         if not handoff or fence(identity) != target:
             return "done"
-        if question_token:
-            guard = ["--question-token", question_token]
-        else:
-            status = read_json(["yinz", "--session", identity["session"], "agent", "status", identity["paneId"],
-                                "--conversation", target["conversation"], "--json"])
-            row = next((r for r in status["agents"] if r["pane_id"] == target["pane_id"]), {})
-            if (row.get("agent", {}).get("state") != "Idle" or row.get("background")
-                    or row.get("background_tasks") or row.get("input_revision") is None):
-                return "wait_for_state"
-            guard = ["--input-revision", str(row["input_revision"])]
         issue = (handoff.get("lifecycle") or handoff["state"])["issue"]
         reason = " ".join(handoff["reason"].split())
         if len(reason) > 240:
             reason = reason[:239] + "…"
         message = f'{issue["workspace"]}/{issue["itemId"]}: {LABELS[handoff["decision"]]}. {reason}'
-        # A lost reply can follow a successful enqueue. Roll back this claim only
-        # for outcomes that precede enqueueing, including CLI routing refusals.
-        write_receipt(receipt, json.dumps({"handoff_id": handoff_id, "keys": [*keys, key]}))
-        result = subprocess.run(["yinz", "agent", "notify-if-yielded", "--pane-ref", reference,
-                                 "--fence", json.dumps(target), *guard, "--json", "--", message],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
-        reply = json.loads(result.stdout)
-        outcome = reply.get("outcome")
-        if outcome in {"target_changed", "rejected", "status_unavailable"}:
-            write_receipt(receipt, previous)
-            if outcome != "rejected" or reply.get("server_instance") != target["server_instance"]:
+        expires_at_ms = time.time_ns() // 1_000_000 + 5000
+
+        def remaining():
+            return (expires_at_ms * 1_000_000 - time.time_ns()) / 1_000_000_000
+
+        for attempt in range(2):
+            if question_token:
+                guard = ["--question-token", question_token]
+            else:
+                timeout = remaining()
+                if timeout <= 0:
+                    return "done"
+                status = read_json(["yinz", "--session", identity["session"], "agent", "status", identity["paneId"],
+                                    "--conversation", target["conversation"], "--json"], timeout=timeout)
+                row = next((r for r in status["agents"] if r["pane_id"] == target["pane_id"]), {})
+                if (row.get("agent", {}).get("state") != "Idle" or row.get("background")
+                        or row.get("background_tasks") or row.get("input_revision") is None):
+                    return "wait_for_state"
+                guard = ["--input-revision", str(row["input_revision"])]
+            # A lost reply can follow a successful enqueue. Roll back the claim only
+            # while the command is unsent or when its reply confirms non-delivery.
+            write_receipt(receipt, json.dumps({"handoff_id": handoff_id, "keys": [*keys, key]}))
+            timeout = remaining()
+            if timeout <= 0:
+                write_receipt(receipt, previous)
                 return "done"
-            return "stale_question" if question_token else "wait_for_state"
-        if outcome != "ok":
-            raise LifecycleError(reply.get("message") or "guarded notification delivery was not confirmed")
-        return "done"
+            result = subprocess.run(["yinz", "agent", "notify-if-yielded", "--pane-ref", reference,
+                                     "--fence", json.dumps(target), *guard, "--expires-at-unix-ms", str(expires_at_ms),
+                                     "--json", "--", message],
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+            reply = json.loads(result.stdout)
+            outcome = reply.get("outcome")
+            if outcome == "ok":
+                return "done"
+            if outcome not in {"target_changed", "rejected", "status_unavailable", "expired", "input_revision_mismatch"}:
+                raise LifecycleError(reply.get("message") or "guarded notification delivery was not confirmed")
+            write_receipt(receipt, previous)
+            if reply.get("server_instance") != target["server_instance"]:
+                return "done"
+            if outcome == "input_revision_mismatch" and not question_token:
+                if attempt == 0:
+                    continue
+                return "wait_for_state"
+            if outcome == "rejected":
+                return "stale_question" if question_token else "wait_for_state"
+            return "done"
 
 
 def observe(root, name, identity, target, handoff_id, cursor, issue_key, reference):

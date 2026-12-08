@@ -61,7 +61,7 @@ impl AgentController {
         let event = report.event.as_ref()?;
         if !matches!(&report.state, AgentReportState::Set(agent) if human_question(agent))
             || hook_state_for(&report.kind, hook) != Some(AgentState::Waiting)
-            || hook_wait_reason(hook) != AgentWaitReason::Question
+            || hook_wait_reason(&report.kind, hook) != AgentWaitReason::Question
             || event.kind != report.kind
             || PaneId::Terminal(event.pane_id) != report.pane_id
             || event.hook != hook.hook_event_name
@@ -121,21 +121,26 @@ impl AgentController {
             .agent_status(host, pane, None)
             .filter(|status| status.status_available)
             .ok_or(AgentOutcome::Rejected)?;
-        let yielded = match expected {
-            ControllerYield::Question { token } => {
-                human_question(&status.agent)
-                    && self
-                        .controller_questions
-                        .get(&pane)
-                        .is_some_and(|question| question.token == *token && question.fence == fence)
-            },
+        match expected {
+            ControllerYield::Question { token } => (human_question(&status.agent)
+                && self
+                    .controller_questions
+                    .get(&pane)
+                    .is_some_and(|question| question.token == *token && question.fence == fence))
+            .then_some(())
+            .ok_or(AgentOutcome::Rejected),
             ControllerYield::Completion { input_revision } => {
-                fence.input_revision == *input_revision
-                    && status.agent.state == AgentState::Idle
-                    && !status.background
-                    && status.background_tasks.is_empty()
+                if status.agent.state != AgentState::Idle
+                    || status.background
+                    || !status.background_tasks.is_empty()
+                    || !self.agent_events.completed_controller_turn(target)
+                {
+                    return Err(AgentOutcome::Rejected);
+                }
+                (fence.input_revision == *input_revision)
+                    .then_some(())
+                    .ok_or(AgentOutcome::InputRevisionMismatch)
             },
-        };
-        yielded.then_some(()).ok_or(AgentOutcome::Rejected)
+        }
     }
 }

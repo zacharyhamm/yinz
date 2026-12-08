@@ -6950,24 +6950,34 @@ fn native_promotion_ticket_roundtrip() {
 
 #[test]
 fn notify_if_yielded_agent_control_roundtrip() {
-    use yinz_types::agent::control::{AgentRequest, ControllerTarget, ControllerYield};
+    use yinz_types::agent::control::{
+        AgentOutcome, AgentRequest, AgentResponse, ControllerTarget, ControllerYield,
+    };
     for expected in [
         ControllerYield::Question { token: "q".into() },
         ControllerYield::Completion { input_revision: 4 },
     ] {
-        test_client_roundtrip!(ClientToServerMsg::AgentControl(
-            AgentRequest::NotifyIfYielded {
-                pane_ref: "123456abcdef".into(),
-                target: ControllerTarget {
-                    pane_id: "terminal_7".parse().unwrap(),
-                    server_instance: "s".into(),
-                    provider: "pi".into(),
-                    conversation: "c".into(),
-                    turn: "t".into()
-                },
-                expected,
-                message: "Review".into()
-            }
-        ));
+        let request = AgentRequest::NotifyIfYielded {
+            pane_ref: "123456abcdef".into(),
+            target: ControllerTarget {
+                pane_id: "terminal_7".parse().unwrap(),
+                server_instance: "s".into(),
+                provider: "pi".into(),
+                conversation: "c".into(),
+                turn: "t".into(),
+            },
+            expected,
+            expires_at_unix_ms: yinz_types::units::UnixMillis::new(123456789),
+            message: "Review".into(),
+        };
+        let wire = serde_json::to_value(&request).unwrap();
+        assert!(
+            wire.get("NotifyIfYielded").is_none(),
+            "old servers must refuse this request"
+        );
+        test_client_roundtrip!(ClientToServerMsg::AgentControl(request));
+    }
+    for outcome in [AgentOutcome::Expired, AgentOutcome::InputRevisionMismatch] {
+        test_server_roundtrip!(ServerToClientMsg::AgentControl(AgentResponse::new(outcome)));
     }
 }

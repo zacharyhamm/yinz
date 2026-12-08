@@ -265,6 +265,7 @@ fn request(mut command: Agent, stdin: &mut impl Read) -> Result<(AgentRequest, b
             fence,
             question_token,
             input_revision,
+            expires_at_unix_ms,
             message,
             json,
         } => {
@@ -275,12 +276,25 @@ fn request(mut command: Agent, stdin: &mut impl Read) -> Result<(AgentRequest, b
                 _ => bail!("supply a question token or a completion input revision"),
             };
             timeout = Duration::from_secs(5);
+            let expires_at_unix_ms = match expires_at_unix_ms {
+                Some(ms) => yinz_types::units::UnixMillis::new(ms),
+                None => {
+                    let now = std::time::UNIX_EPOCH
+                        .elapsed()
+                        .context("read notification clock")?;
+                    (now + timeout)
+                        .as_millis()
+                        .try_into()
+                        .context("compute notification expiry")?
+                },
+            };
             (
                 AgentRequest::NotifyIfYielded {
                     pane_ref: pane_ref.into(),
                     target: serde_json::from_str(&fence)
                         .context("parse controller identity fence")?,
                     expected,
+                    expires_at_unix_ms,
                     message,
                 },
                 json,

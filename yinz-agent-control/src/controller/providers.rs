@@ -34,6 +34,14 @@ impl AgentController {
             );
             return Ok(ReportDecision::Ignore);
         }
+        // Older Pi reporters classified every dialog as a question in their pane record.
+        if report.kind == "pi"
+            && let Some(dialog) = hook.filter(|h| h.hook_event_name == "Elicitation")
+            && let AgentReportState::Set(agent) = &mut report.state
+            && agent.state == AgentState::Waiting
+        {
+            agent.wait_reason = Some(yinz_types::agent::hook_wait_reason(&report.kind, dialog));
+        }
         let preserved = report.kind == "claude" && self.normalize_claude_state(host, report, hook);
         if !preserved
             && hook.is_some_and(|hook| Provider::for_kind(&report.kind).incomplete_stop(hook))

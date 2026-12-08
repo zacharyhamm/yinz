@@ -434,10 +434,14 @@ pub enum AgentRequest {
         pane_ref: crate::internal_ids::SupervisorId,
         pane_id: PaneId,
     },
+    // Older servers ignore unknown struct fields. A distinct wire tag prevents
+    // them from enqueueing a notification after its deadline.
+    #[serde(rename = "NotifyIfYieldedBefore")]
     NotifyIfYielded {
         pane_ref: crate::internal_ids::SupervisorId,
         target: ControllerTarget,
         expected: ControllerYield,
+        expires_at_unix_ms: crate::units::UnixMillis,
         message: String,
     },
     CloseoutSupport,
@@ -559,6 +563,8 @@ pub enum AgentOutcome {
     TimedOut,
     TargetChanged,
     TargetClosed,
+    Expired,
+    InputRevisionMismatch,
     StatusUnavailable,
     Rejected,
     /// The requested pane was absent before this operation began.
@@ -953,6 +959,10 @@ impl PromptObservation {
             && self.conversation_id == hook.session_id
             && self.turn_id.as_deref() == hook.turn_id.as_deref().filter(|id| !id.is_empty())
             && self.prompt_id.as_deref() == hook.prompt_id.as_deref().filter(|id| !id.is_empty())
+    }
+
+    pub fn belongs_to_conversation(&self, kind: &str, conversation: &str) -> bool {
+        self.kind == kind && self.conversation_id == conversation
     }
 
     pub fn supported(&self) -> bool {

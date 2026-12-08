@@ -66,6 +66,7 @@ class AttentionTests(unittest.TestCase):
                         "lifecycle": self.state}
         self.agent = {"state": "Idle"}
         self.background = False
+        self.revision = 17
         self.records = [self.state, self.handoff, {"agent": {"control": self.owner}}]
         self.reference = "123456abcdef"
         self.receipt = self.root / ".swamp/lifecycle-attention/issue-dev-1"
@@ -79,7 +80,7 @@ class AttentionTests(unittest.TestCase):
         self.addCleanup(mock.stop)
         return mock.start()
 
-    def read(self, cmd):
+    def read(self, cmd, *, timeout=5):
         if cmd[:2] == ["swamp", "data"]:
             return {"results": self.records}
         self.assertEqual(cmd[:4], ["yinz", "--session", self.owner["session"], "agent"])
@@ -87,7 +88,7 @@ class AttentionTests(unittest.TestCase):
             return {"closeout_target": self.live_target}
         if cmd[4] == "status":
             return {"agents": [{"pane_id": "terminal_3", "agent": self.agent, "background": self.background,
-                                "input_revision": 17}]}
+                                "input_revision": self.revision}]}
         self.fail(cmd)
 
     def event(self, kind, **fields):
@@ -223,13 +224,14 @@ class AttentionTests(unittest.TestCase):
 
     def test_capture_without_reference_or_guarded_response_skips_observation(self):
         with patch.object(attention, "read_json", side_effect=subprocess.TimeoutExpired("yinz", 5)) as read:
-            self.assertIsNone(attention.capture(self.owner, ""))
+            self.assertEqual(attention.capture(self.owner, ""), (None, None))
             read.assert_not_called()
-            self.assertIsNone(attention.capture(self.owner, self.reference))
+            self.assertEqual(attention.capture(self.owner, self.reference), (None, None))
             read.assert_called_once_with(["yinz", "--session", "dev", "agent", "capture-controller",
-                                          "terminal_3", "--pane-ref", self.reference, "--json"])
+                                          "terminal_3", "--pane-ref", self.reference, "--json"], check=False)
 
-    def test_only_correlated_completion_sends_once(self):
+    @patch.object(attention.time, "time_ns", return_value=1_000_000_000)
+    def test_only_correlated_completion_sends_once(self, _clock):
         self.observe(self.event("state_changed"), self.event("turn_completed", pane_id="terminal_4"),
                      self.event("turn_completed", turn_id="old"),
                      self.event("turn_completed", conversation_id="other"))
@@ -239,7 +241,7 @@ class AttentionTests(unittest.TestCase):
         self.send.assert_called_once()
         self.assertEqual(self.send.call_args.args[0], [
             "yinz", "agent", "notify-if-yielded", "--pane-ref", "123456abcdef",
-            "--fence", json.dumps(self.target), "--input-revision", "17", "--json", "--",
+            "--fence", json.dumps(self.target), "--input-revision", "17", "--expires-at-unix-ms", "6000", "--json", "--",
             "dev/1: Plan approval needed. Review the plan"])
 
     def test_named_tool_and_permission_waits_do_not_arm_delivery(self):
@@ -262,7 +264,7 @@ class AttentionTests(unittest.TestCase):
         self.agent.update(state="Waiting", wait_needs_a_person=True, detail="request_user_input")
         status = [self.agent, {"state": "Idle"}]
 
-        def read(cmd):
+        def read(cmd, *, timeout=5):
             if "status" in cmd:
                 self.agent = status.pop(0)
             return self.read(cmd)
@@ -324,7 +326,7 @@ class AttentionTests(unittest.TestCase):
                 self.assertEqual(process.exitcode, 0)
 
     def test_decision_or_ownership_change_winning_lock_suppresses_replay(self):
-        def read(cmd):
+        def read(cmd, *, timeout=5):
             if cmd[:2] == ["swamp", "data"]:
                 return {"results": json.loads((self.root / "records").read_text())}
             return self.read(cmd)
@@ -421,6 +423,59 @@ class AttentionTests(unittest.TestCase):
         self.observe(self.event("controller_question", question_token="replacement"))
         self.assertEqual(self.send.call_count, 2)
         self.assertIn("replacement", self.send.call_args.args[0])
+
+    def revision_mismatch(self, command, **kwargs):
+        self.assertEqual(int(command[command.index("--input-revision") + 1]), self.revision)
+        self.revision += 1  # Typing does not publish a lifecycle state event.
+        return subprocess.CompletedProcess([], 1, '{"outcome":"input_revision_mismatch","server_instance":"original"}')
+
+    @patch.object(attention.time, "time_ns", return_value=0)
+    def test_revision_race_rechecks_status_under_original_deadline(self, clock):
+        deadlines = []
+        def notify(command, **kwargs):
+            deadlines.append(command[command.index("--expires-at-unix-ms") + 1])
+            if len(deadlines) == 1:
+                self.assertEqual(kwargs["timeout"], 5)
+                clock.return_value = 3_000_000_000
+                return self.revision_mismatch(command, **kwargs)
+            self.assertEqual(kwargs["timeout"], 2)
+            self.assertEqual(command[command.index("--input-revision") + 1], "18")
+            return self.success
+        self.send.side_effect = notify
+        self.observe(self.event("turn_completed"))
+        self.observe(self.event("turn_completed"))
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(deadlines[0], deadlines[1])
+        self.assertEqual(len(json.loads(self.receipt.read_text())["keys"]), 1)
+
+    def test_continued_typing_returns_to_event_wait_after_two_attempts(self):
+        self.send.side_effect = self.revision_mismatch
+        def settled():
+            self.assertEqual(self.send.call_count, 2)
+            self.assertEqual(self.receipt.read_text(), "")
+            self.send.side_effect = None
+        self.observe(self.event("turn_completed"), self.event("turn_completed"), settled, self.event("state_changed"))
+        self.assertEqual(self.send.call_count, 3)
+
+    def test_lost_reply_on_retry_preserves_tentative_receipt(self):
+        def notify(command, **kwargs):
+            if self.revision == 17:
+                return self.revision_mismatch(command, **kwargs)
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        self.send.side_effect = notify
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.observe(self.event("turn_completed"))
+        self.observe(self.event("turn_completed"))
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(len(json.loads(self.receipt.read_text())["keys"]), 1)
+
+    def test_expired_delivery_restores_previous_receipt(self):
+        previous = json.dumps(["another-ref", "original", "control", "turn-B", "approval"])
+        self.receipt.write_text(previous)
+        self.send.return_value = subprocess.CompletedProcess([], 1, '{"outcome":"expired","server_instance":"original"}')
+        self.observe(self.event("turn_completed"), self.event("state_changed"))
+        self.send.assert_called_once()
+        self.assertEqual(self.receipt.read_text(), previous)
 
     def test_idle_refusal_requires_fresh_state(self):
         refused = subprocess.CompletedProcess([], 1, '{"outcome":"rejected","server_instance":"original"}')

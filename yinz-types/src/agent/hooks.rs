@@ -724,6 +724,9 @@ pub struct HookEvent {
     /// the user is being waited on; [`hook_state_for`] is where the ones that do are named.
     #[serde(default)]
     pub notification_type: Option<String>,
+    /// Pi's ui_prompt_start kind. Older reporters supplied only the dialog title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_dialog_kind: Option<String>,
     /// The provider's identity for one tool call. Accept the alternate `tool_call_id` spelling
     /// so both hook formats reach one deduplication path.
     #[serde(default, alias = "tool_call_id")]
@@ -912,6 +915,7 @@ impl HookEvent {
             source: self.source.clone(),
             cwd: self.cwd.clone(),
             notification_type: self.notification_type.clone(),
+            pi_dialog_kind: self.pi_dialog_kind.clone(),
             tool_use_id: self.tool_use_id.clone(),
             tool_name: self.tool_name.clone(),
             tool_response: None,
@@ -1213,12 +1217,17 @@ pub fn hook_state(event: &HookEvent) -> Option<AgentState> {
 }
 
 /// Classify a hook that has already been determined to be a wait.
-pub fn hook_wait_reason(event: &HookEvent) -> AgentWaitReason {
+pub fn hook_wait_reason(kind: &str, event: &HookEvent) -> AgentWaitReason {
     match (
         event.hook_event_name.as_str(),
         event.notification_type.as_deref(),
     ) {
         ("Elicitation", Some("permission_prompt")) => AgentWaitReason::Permission,
+        ("Elicitation", _) if kind == "pi" => match event.pi_dialog_kind.as_deref() {
+            Some("input" | "select") => AgentWaitReason::Question,
+            Some("permission") => AgentWaitReason::Permission,
+            _ => AgentWaitReason::Other,
+        },
         ("Elicitation", _)
         | ("Notification", Some("elicitation_dialog" | "elicitation_url_dialog")) => {
             AgentWaitReason::Question
@@ -1551,7 +1560,7 @@ pub fn hook_outcome(kind: &str, event: &HookEvent) -> HookOutcome {
             waiting_on: (state == AgentState::Waiting)
                 .then(|| waiting_detail(event))
                 .flatten(),
-            wait_reason: (state == AgentState::Waiting).then(|| hook_wait_reason(event)),
+            wait_reason: (state == AgentState::Waiting).then(|| hook_wait_reason(kind, event)),
             // Gated on the state for the same reason: a record that is not a wait has no
             // wait for anybody to answer. `waiting_needs_a_person` is the one place the
             // permission mode is read, so this is where its answer is written down.

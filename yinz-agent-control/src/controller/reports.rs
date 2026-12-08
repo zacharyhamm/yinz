@@ -355,7 +355,7 @@ impl super::AgentController {
                     workers.waits.insert(id.clone(), waiting_detail(hook));
                     workers
                         .wait_reasons
-                        .insert(id.clone(), hook_wait_reason(hook));
+                        .insert(id.clone(), hook_wait_reason(&report.kind, hook));
                 } else if release && let Some(workers) = &mut workers {
                     workers.waits.remove(id);
                     workers.wait_reasons.remove(id);

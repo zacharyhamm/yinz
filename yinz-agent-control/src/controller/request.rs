@@ -47,11 +47,6 @@ fn valid_mouse_reports(mut bytes: &[u8]) -> bool {
 
 pub(in crate::controller) enum Completion {
     Close(close_completed::AgentClose),
-    Notify {
-        pane: PaneId,
-        message: String,
-        client: Reply,
-    },
     Refresh,
     Recover {
         pane: PaneId,
@@ -205,24 +200,6 @@ impl super::AgentController {
                     .capture_controller(host, &pane_ref, pane_id)
                     .unwrap_or_else(AgentResponse::new);
                 self.agent_reply(host, &client, response);
-                return None;
-            },
-            NotifyIfYielded {
-                pane_ref,
-                target,
-                expected,
-                message,
-            } => {
-                match self.check_controller_yield(host, &pane_ref, &target, &expected) {
-                    Ok(()) => {
-                        return Some(Completion::Notify {
-                            pane: target.pane_id,
-                            message,
-                            client,
-                        })
-                    },
-                    Err(outcome) => self.agent_reply(host, &client, AgentResponse::new(outcome)),
-                }
                 return None;
             },
             WebPeerGuarded {

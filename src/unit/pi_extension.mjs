@@ -122,7 +122,10 @@ emit('ui_prompt_start', { title: 'Approve?', kind: 'confirm' });
 await flush();
 assert.equal(children.length, consumed + 1, 'reports remain ordered without blocking callbacks');
 assert.equal((await next()).tool_input.command, 'original');
-assert.equal((await next()).hook_event_name, 'Elicitation');
+const confirmation = await next();
+assert.equal(confirmation.hook_event_name, 'Elicitation');
+assert.equal(confirmation.pi_dialog_kind, 'confirm');
+assert.equal(confirmation.message, 'Approve?');
 // Parallel progress must not overwrite the open dialog's Waiting state.
 for (const [name, event] of [
   ['tool_execution_start', { toolName: 'bash', toolCallId: 'parallel', args: {} }],
@@ -151,7 +154,7 @@ assert.equal(stop.turn_id, submit.turn_id);
 assert.equal(stop.last_assistant_message, 'final');
 idle = true;
 emit('ui_prompt_start', { kind: 'input' });
-await next();
+assert.equal((await next()).pi_dialog_kind, 'input');
 emit('ui_prompt_end');
 assert.equal((await next()).source, 'idle');
 for (const outcome of ['session_compact', 'session_compact_failed']) {

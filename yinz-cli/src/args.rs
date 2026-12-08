@@ -932,6 +932,9 @@ pub enum Agent {
         question_token: Option<String>,
         #[clap(long, required_unless_present = "question_token")]
         input_revision: Option<u64>,
+        /// Last delivery boundary in Unix milliseconds. Defaults to five seconds from now.
+        #[clap(long)]
+        expires_at_unix_ms: Option<u64>,
         message: String,
         #[clap(long)]
         json: bool,

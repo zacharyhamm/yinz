@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use yinz_ipc::ipc::EventSubscription;
-use yinz_types::agent::control::{AgentOutcome, PromptObservation};
+use yinz_types::agent::control::{AgentOutcome, ControllerTarget, PromptObservation};
 use yinz_types::agent::{AgentEvent, HookEvent};
 use yinz_types::internal_ids::ClientId;
 use yinz_types::pane_id::PaneId;
@@ -50,6 +50,20 @@ impl Default for AgentEvents {
 }
 
 impl AgentEvents {
+    pub(super) fn completed_controller_turn(&self, target: &ControllerTarget) -> bool {
+        let provider = super::Provider::for_kind(&target.provider);
+        self.turns.get(&target.pane_id).is_some_and(|turns| {
+            turns.iter().any(|turn| {
+                turn.last == Some(AgentOutcome::Completed)
+                    && turn
+                        .observation
+                        .belongs_to_conversation(&target.provider, &target.conversation)
+                    && provider.closeout_id(turn.identity.0.as_deref(), turn.identity.1.as_deref())
+                        == Some(target.turn.as_str())
+            })
+        })
+    }
+
     pub fn remove(&mut self, client: ClientId) {
         self.journal.remove(client);
         self.project_pending.remove(&client);

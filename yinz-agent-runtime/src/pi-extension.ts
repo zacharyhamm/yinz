@@ -123,7 +123,7 @@ export default function (pi: ExtensionAPI): void {
       report(ctx, { ...base("SessionStart", ctx), source: "startup" });
     }
     waiting = true;
-    report(ctx, { ...base("Elicitation", ctx), message: event.title ?? `${event.kind} prompt` });
+    report(ctx, { ...base("Elicitation", ctx), pi_dialog_kind: event.kind, message: event.title ?? `${event.kind} prompt` });
   });
   pi.on("ui_prompt_end", (_event, ctx) => {
     waiting = false;

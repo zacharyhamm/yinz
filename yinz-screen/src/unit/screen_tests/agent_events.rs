@@ -539,19 +539,36 @@ fn lifecycle_pi_question_and_permission_publish_distinct_waits() {
     report_kind(&mut screen, "pi", hook("SessionStart"));
     start(&mut screen, &messages, Default::default());
     report_kind(&mut screen, "pi", hook("UserPromptSubmit"));
-    for (name, reason) in [
-        ("Elicitation", "question"),
-        ("PermissionRequest", "permission"),
-        ("Elicitation", "question"),
+    report_kind(
+        &mut screen,
+        "pi",
+        HookEvent {
+            tool_name: Some("bash".into()),
+            ..hook("PreToolUse")
+        },
+    );
+    for (dialog_kind, title, reason) in [
+        (Some("confirm"), "Approve?", "other"),
+        (Some("input"), "What filename?", "question"),
+        (Some("select"), "Which file?", "question"),
+        (Some("permission"), "Approve?", "permission"),
+        (Some("unknown"), "Continue?", "other"),
+        (None, "Approve?", "other"),
     ] {
-        report_kind(
-            &mut screen,
-            "pi",
-            HookEvent {
-                message: Some("Continue?".into()),
-                ..hook(name)
-            },
-        );
+        let dialog = HookEvent {
+            pi_dialog_kind: dialog_kind.map(str::to_owned),
+            message: Some(title.into()),
+            ..hook("Elicitation")
+        };
+        if dialog_kind.is_none() {
+            let HookOutcome::Reported(mut legacy) = hook_outcome("pi", &dialog) else {
+                unreachable!()
+            };
+            legacy.wait_reason = Some(yinz_types::agent::AgentWaitReason::Question);
+            report_state(&mut screen, "pi", dialog, AgentReportState::Set(legacy));
+        } else {
+            report_kind(&mut screen, "pi", dialog);
+        }
         let status = screen.agent_status_for_test();
         assert!(status.agent.is_waiting_on_a_person());
         assert_eq!(status.agent.detail, None);
@@ -563,9 +580,21 @@ fn lifecycle_pi_question_and_permission_publish_distinct_waits() {
                 .any(|e| e["event_type"] == "needs_input" && e["wait_reason"] == reason),
             "{updates:?}"
         );
+        let tokens: Vec<_> = updates
+            .iter()
+            .filter(|e| e["event_type"] == "controller_question")
+            .collect();
+        assert_eq!(
+            tokens.len(),
+            usize::from(reason == "question"),
+            "{updates:?}"
+        );
+        assert!(tokens
+            .iter()
+            .all(|e| e["question_token"].as_str().is_some_and(|t| !t.is_empty())));
+        report_kind(&mut screen, "pi", hook("ElicitationResult"));
+        assert_eq!(screen.agent_status_for_test().agent.wait_reason, None);
     }
-    report_kind(&mut screen, "pi", hook("ElicitationResult"));
-    assert_eq!(screen.agent_status_for_test().agent.wait_reason, None);
 }
 
 #[test]
@@ -1593,6 +1622,7 @@ fn notify_request(
             turn: fence.turn.clone(),
         },
         expected,
+        expires_at_unix_ms: yinz_types::units::UnixMillis::new(u64::MAX),
         message: "Review the plan".into(),
     }
 }
@@ -1608,7 +1638,10 @@ fn question_request(
             ..hook("PreToolUse")
         }
     } else {
-        hook("Elicitation")
+        HookEvent {
+            pi_dialog_kind: Some("input".into()),
+            ..hook("Elicitation")
+        }
     };
     report_kind(screen, kind, question);
     let facts = events(screen, messages);
@@ -1802,7 +1835,7 @@ fn notify_if_yielded_idle_checks_pane_reference_instance_and_input_revision() {
     screen.agent_control(matching, CLIENT);
     assert_eq!(
         replies(&messages, CLIENT)[0].outcome,
-        AgentOutcome::Rejected
+        AgentOutcome::InputRevisionMismatch
     );
     assert!(screen.notices.notification_history.is_empty());
 
@@ -1821,6 +1854,108 @@ fn notify_if_yielded_idle_checks_pane_reference_instance_and_input_revision() {
     assert_eq!(screen.notices.notification_history.len(), 1);
     let toast = &screen.notices.notification_history[0].info;
     assert_eq!(toast.outcome.as_ref().unwrap().original.pane_id, Some(PANE));
+}
+
+#[test]
+fn notify_if_yielded_requires_recorded_success_even_when_idle() {
+    use yinz_types::agent::control::ControllerYield;
+    for name in ["Stop", "Interrupt", "StopFailure", "ElicitationResult"] {
+        let (mut screen, messages) = guarded_controller("pi");
+        report_kind(
+            &mut screen,
+            "pi",
+            HookEvent {
+                source: Some("idle".into()),
+                ..hook(name)
+            },
+        );
+        let fence = closeout_snapshot(&mut screen, &messages);
+        assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Idle);
+        for revision in [fence.input_revision, fence.input_revision + 1] {
+            let request = notify_request(
+                &fence,
+                ControllerYield::Completion {
+                    input_revision: revision,
+                },
+            );
+            screen.agent_control(request, CLIENT);
+            let expected = match (name, revision == fence.input_revision) {
+                ("Stop", true) => AgentOutcome::Ok,
+                ("Stop", false) => AgentOutcome::InputRevisionMismatch,
+                _ => AgentOutcome::Rejected,
+            };
+            assert_eq!(replies(&messages, CLIENT)[0].outcome, expected, "{name}");
+        }
+        assert_eq!(
+            screen.notices.notification_history.len(),
+            usize::from(name == "Stop")
+        );
+    }
+}
+
+#[test]
+fn notify_if_yielded_expires_before_enqueue() {
+    use yinz_types::agent::control::ControllerYield;
+    let (mut screen, messages) = guarded_controller("codex");
+    let fence = closeout_snapshot(&mut screen, &messages);
+    report(&mut screen, hook("Stop"));
+    let mut request = notify_request(
+        &fence,
+        ControllerYield::Completion {
+            input_revision: fence.input_revision,
+        },
+    );
+    let AgentRequest::NotifyIfYielded {
+        expires_at_unix_ms, ..
+    } = &mut request
+    else {
+        unreachable!()
+    };
+    *expires_at_unix_ms = yinz_types::units::UnixMillis::new(1);
+    screen.agent_control(request, CLIENT);
+    assert_eq!(replies(&messages, CLIENT)[0].outcome, AgentOutcome::Expired);
+    assert!(screen.notices.notification_history.is_empty());
+}
+
+#[test]
+fn notify_if_yielded_refuses_an_evicted_claude_completion() {
+    use yinz_types::agent::control::ControllerYield;
+    let (mut screen, messages) = guarded_controller("claude");
+    report_kind(
+        &mut screen,
+        "claude",
+        claude_stop("prompt", "finished", false),
+    );
+    let fence = closeout_snapshot(&mut screen, &messages);
+    let request = notify_request(
+        &fence,
+        ControllerYield::Completion {
+            input_revision: fence.input_revision,
+        },
+    );
+    screen.agent_control(request.clone(), CLIENT);
+    assert_eq!(replies(&messages, CLIENT)[0].outcome, AgentOutcome::Ok);
+
+    // Fill the event history independently of the live controller state. These
+    // Claude observations share the turn_id but have distinct prompt IDs.
+    for index in 0..33 {
+        let hook = task_notification(&format!("background-{index}"), &["task"]);
+        let event = AgentEvent::from_hook(
+            "claude",
+            TerminalId::new(7),
+            &hook,
+            serde_json::to_string(&hook).unwrap(),
+        );
+        screen.observe_agent_event(&event, Some(&hook), None);
+    }
+    assert_eq!(closeout_snapshot(&mut screen, &messages), fence);
+    assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Idle);
+    screen.agent_control(request, CLIENT);
+    assert_eq!(
+        replies(&messages, CLIENT)[0].outcome,
+        AgentOutcome::Rejected
+    );
+    assert_eq!(screen.notices.notification_history.len(), 1);
 }
 
 #[test]

@@ -469,9 +469,11 @@ elif args == ["agent", "notify-if-yielded"]:
     assert flags[:3] == ["--pane-ref", os.environ["YINZ_PANE_REF"], "--fence"]
     assert json.loads(flags[3]) == {{"pane_id": "terminal_3", "provider": {event["kind"]!r},
                                      "conversation": "c", "turn": "t", "server_instance": "s"}}
-    assert flags[4:8] == {(["--question-token", "question-1"] if replay == "controller_question"
-                          else ["--input-revision", "8"]) + ["--json", "--"]!r}
-    (root / "delivery").write_text(flags[8])
+    assert flags[4:6] == {(["--question-token", "question-1"] if replay == "controller_question"
+                          else ["--input-revision", "8"])!r}
+    assert flags[6] == "--expires-at-unix-ms" and int(flags[7]) > 0
+    assert flags[8:10] == ["--json", "--"]
+    (root / "delivery").write_text(flags[10])
     result = {{"outcome": "ok", "server_instance": "s"}}
 else:
     sys.exit(1)
@@ -554,34 +556,48 @@ else:
         yinz.chmod(0o755)
         handoff = {"id": "stop", "status": "current", "decision": "blocked", "presentation": "Choose a provider"}
         self.env["TEST_DATA_JSON"] = json.dumps({"results": [handoff]})
-        result = self.launch("drive")
+        path = self.root / "drive.json"
+        for inputs in [{}, {"control": owner}]:
+            supervisor.write_text(self.env["YINZ_PANE_REF"])
+            path.write_text(json.dumps(inputs))
+            result = self.launch("drive", "--input-file", str(path))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(supervisor.with_suffix(".declined").exists())
+            self.assertEqual(json.loads(result.stdout), handoff)
+            self.assertEqual(self.runs()[-1][2]["drive"], inputs)
+            self.assertFalse((self.control / ".swamp/lifecycle-attention").exists())
+
+        supervisor.write_text(self.env["YINZ_PANE_REF"])
+        result = self.launch("approve", "--handoff", self.HANDOFF, "--request", "Approve this plan")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(supervisor.with_suffix(".declined").exists())
-        self.assertEqual(json.loads(result.stdout), handoff)
-        self.assertEqual(self.runs()[-1][2]["drive"]["control"], owner)
+        self.assertEqual(self.runs()[-1][2]["drive"], {})
         self.assertFalse((self.control / ".swamp/lifecycle-attention").exists())
 
-    def test_missing_capture_cursor_preserves_resolved_driver_and_handoff(self):
+    def test_unavailable_turn_or_missing_capture_cursor_preserves_resolved_driver_and_handoff(self):
         self.env.update(YINZ_SESSION_NAME="old", YINZ_PANE_ID="92", YINZ_PANE_REF="123456abcdef")
         yinz = self.bin / "yinz"
-        yinz.write_text(f"""#!{sys.executable}
-import json, sys
-responses = {{
-    ("action", "context"): {{"session": "dev", "pane": {{"pane_id": 3}}}},
-    ("--session", "dev", "agent", "capture-controller", "terminal_3", "--pane-ref", "123456abcdef", "--json"):
-        {{"outcome":"ok", "closeout_target":{{"pane_id":"terminal_3", "provider":"pi", "conversation":"c",
-                                             "turn":"t", "server_instance":"s"}}}},
-}}
-print(json.dumps(responses[tuple(sys.argv[1:])]))
-""")
-        yinz.chmod(0o755)
+        outcomes = [{"outcome": "status_unavailable"}, {"outcome": "ok", "closeout_target": {
+            "pane_id": "terminal_3", "provider": "pi", "conversation": "c", "turn": "t", "server_instance": "s"}}]
         handoff = {"id": "stop", "status": "current", "decision": "blocked", "presentation": "Choose a provider"}
         self.env["TEST_DATA_JSON"] = json.dumps({"results": [handoff]})
-        result = self.launch("drive")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("control turn unavailable", result.stderr)
-        self.assertEqual(json.loads(result.stdout), handoff)
-        self.assertEqual(self.runs()[-1][2]["drive"]["control"], {"session": "dev", "paneId": "terminal_3"})
+        for reply in outcomes:
+            yinz.write_text(f"""#!{sys.executable}
+import json, sys
+if sys.argv[1:] == ["action", "context"]:
+    print(json.dumps({{"session": "dev", "pane": {{"pane_id": 3}}}}))
+elif sys.argv[1:] == ["--session", "dev", "agent", "capture-controller", "terminal_3", "--pane-ref", "123456abcdef", "--json"]:
+    print(json.dumps({reply!r}))
+    sys.exit({int(reply["outcome"] != "ok")})
+else:
+    sys.exit(2)
+""")
+            yinz.chmod(0o755)
+            result = self.launch("drive")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("control turn unavailable", result.stderr)
+            self.assertEqual(json.loads(result.stdout), handoff)
+            self.assertEqual(self.runs()[-1][2]["drive"]["control"], {"session": "dev", "paneId": "terminal_3"})
+            self.assertFalse((self.control / ".swamp/lifecycle-attention").exists())
 
     def test_drive_without_pane_environment_preserves_saved_settings(self):
         self.env.pop("YINZ_SESSION_NAME", None)

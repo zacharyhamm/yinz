@@ -24,25 +24,39 @@ pub fn request(
     now: Instant,
 ) {
     let (agents, host) = session.agents_and_host();
-    match agents.handle(host, request, client, now) {
-        None => {},
-        Some(Completion::Notify {
-            pane,
-            message,
-            client,
-        }) => {
-            // Toast processing may have published the arrival before returning an error.
-            let response = match session.enqueue_controller_toast(pane, message) {
+    if let AgentRequest::NotifyIfYielded {
+        pane_ref,
+        target,
+        expected,
+        expires_at_unix_ms,
+        message,
+    } = request
+    {
+        let guard = agents.check_controller_yield(host, &pane_ref, &target, &expected);
+        // Resolve the pane and read its live state before the final clock check. The
+        // observer's deadline includes time spent queued for this screen dispatch.
+        let in_time = std::time::UNIX_EPOCH
+            .elapsed()
+            .is_ok_and(|now| now < Duration::from_millis(expires_at_unix_ms.get()));
+        let response = match guard {
+            _ if !in_time => AgentResponse::new(AgentOutcome::Expired),
+            Err(outcome) => AgentResponse::new(outcome),
+            Ok(()) => match session.enqueue_controller_toast(target.pane_id, message) {
                 Ok(()) => AgentResponse::new(AgentOutcome::Ok),
                 Err(error) => {
+                    // Toast processing may have published the arrival before returning an error.
                     let mut response = AgentResponse::new(AgentOutcome::Failed);
                     response.message = Some(format!("{error:#}"));
                     response
                 },
-            };
-            let (agents, host) = session.agents_and_host();
-            agents.agent_reply(host, &client, response);
-        },
+            },
+        };
+        let (agents, host) = session.agents_and_host();
+        agents.agent_reply(host, &client, response);
+        return;
+    }
+    match agents.handle(host, request, client, now) {
+        None => {},
         Some(Completion::Close(close)) => session.complete_close(close),
         Some(Completion::Refresh) => tick(session, now),
         Some(Completion::Recover {

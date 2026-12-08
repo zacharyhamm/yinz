@@ -249,8 +249,6 @@ def main():
     drives = args.command == "drive" or (args.command in CHAINED and not args.no_drive)
     reference = os.environ.get("YINZ_PANE_REF")
     identity = control_identity(reference) if drives or args.command in ("agent", "restart-agent") else None
-    if args.command in ("drive", "agent", "restart-agent") and identity:
-        inputs.setdefault("control", identity)
     if args.command in ("closeout", "resume-closeout"):
         inputs.pop("paneRef", None)
         if args.command == "closeout" and reference:
@@ -334,8 +332,15 @@ def main():
         return subprocess.run(["swamp", "workflow", "run", workflow, "--stdin", *tail],
                               input=json.dumps(payload), text=True, cwd=control, env=env, stdout=stdout).returncode
 
-    owner = inputs.get("control", identity) if args.command == "drive" else identity
-    observation = attention.capture(identity, reference) if drives and identity == owner else None
+    assigns_control = args.command in ("drive", "agent", "restart-agent")
+    owner = inputs.get("control", identity) if assigns_control else identity
+    observation = None
+    if identity and identity == owner:
+        outcome, observation = attention.capture(identity, reference)
+        if outcome == "target_changed" and not (assigns_control and "control" in inputs):
+            owner = None
+    if assigns_control and owner:
+        inputs.setdefault("control", owner)
 
     def drive_once(payload):
         # Keep the controller attached until it has the concrete handoff. Workflow
