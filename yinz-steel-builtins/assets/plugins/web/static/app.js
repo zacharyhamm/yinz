@@ -283,7 +283,7 @@ function AgentPages({ route, env }) {
       desktop=${desktop} resizePosition=${position?.route === route ? position : null} consumeResizePosition=${consumeResizePosition}
       peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer} />`}
     ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit}
-      showBack=${!wide} sectionReturn=${explicit ? route.sectionReturn : null}
+      showBack=${!wide} wide=${wide} sectionReturn=${explicit ? route.sectionReturn : null}
       groupKey=${wide ? selected?.key : detailGroupKey}
       setWaitingForLaunch=${setDetailWait} reportRetarget=${visit.retarget}
       storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}

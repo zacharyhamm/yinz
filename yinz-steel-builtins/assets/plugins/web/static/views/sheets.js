@@ -100,8 +100,8 @@ export function Sheet({ id, title, onClose, children, footer, wide = false, inac
   </div>`;
 }
 
-export function ConfirmSheet({ id, title, message, confirmLabel, confirmId, onConfirm, onClose, danger = false }) {
-  return html`<${Sheet} id=${id} title=${title} onClose=${onClose}
+export function ConfirmSheet({ id, title, message, confirmLabel, confirmId, onConfirm, onClose, danger = false, fallbackFocusRef }) {
+  return html`<${Sheet} id=${id} title=${title} onClose=${onClose} fallbackFocusRef=${fallbackFocusRef}
     footer=${html`<button type="button" class="button" data-autofocus onClick=${onClose}>Cancel</button>
       <button type="button" id=${confirmId} class=${cx('button', danger ? 'button-danger' : 'button-primary')}
         onClick=${() => { onClose(); onConfirm(); }}>${confirmLabel}</button>`}>

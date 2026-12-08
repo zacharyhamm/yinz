@@ -14,7 +14,7 @@ function validDestinations(data) {
         && typeof tab.incarnation === 'string' && tab.incarnation.length > 0));
 }
 
-function validLaunchChoices(data) {
+export function validLaunchChoices(data) {
   const strings = (values) => Array.isArray(values) && values.every((value) => typeof value === 'string');
   return typeof data?.server_instance === 'string' && data.server_instance.trim().length > 0
     && typeof data.session === 'string' && data.session.length > 0
@@ -23,7 +23,7 @@ function validLaunchChoices(data) {
       && (tree.branch === null || typeof tree.branch === 'string'));
 }
 
-function useChoices(key, load, validate) {
+export function useChoices(key, load, validate) {
   const [result, setResult] = useState(null);
   const [revision, setRevision] = useState(0);
   useEffect(() => {
@@ -77,7 +77,7 @@ function ActionForm({ id, title, onClose, submit, label, disabled, danger, autoS
 
 const pendingLaunchKey = 'yinz.web.v1.pending-launch';
 
-function savedLaunch(storage) {
+export function savedLaunch(storage) {
   try {
     const saved = JSON.parse(storage.get(pendingLaunchKey).value);
     const { operation, body } = saved?.operation ? saved : { operation: 'launch', body: saved };
@@ -89,6 +89,48 @@ function savedLaunch(storage) {
           ? typeof body.checkout.branch === 'string' : typeof body.checkout?.path === 'string')) return { operation, body };
   } catch { /* No readable launch in this tab. */ }
   return null;
+}
+
+export function launchChoices(env, signal) {
+  return env.api.get('/api/agent/launch-choices', { signal });
+}
+
+function newSubmissionId(serverInstance) {
+  const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return serverInstance + '.' + nonce;
+}
+
+// The submission is stored before its POST, so a lost reply stays recoverable.
+function persistLaunch(env, submission) {
+  return env.session.set(pendingLaunchKey, JSON.stringify(submission)).ok;
+}
+
+const storageMessage = 'Allow session storage so this launch can be recovered.';
+
+// A reply names the launched pane, or it is reported as malformed.
+function launchReply(submission, r) {
+  const { body } = submission;
+  const kind = body.kind ?? body.agent.kind;
+  if (r.ok && (typeof r.data?.pane_id !== 'string' || typeof r.data.session !== 'string' || r.data.kind !== kind)) {
+    return { reply: { kind: 'malformed' }, launch: null };
+  }
+  if (!r.ok) return { reply: r, launch: null };
+  return { reply: r, launch: { ...r.data, body, expiresAt: kind === 'muse' ? null : Date.now() + 60000 } };
+}
+
+/**
+ * Dupe or fork an agent without a sheet. Any saved launch is returned for
+ * recovery instead, and the submission is persisted before the request.
+ * The caller decides whether the result still applies.
+ */
+export async function submitAgentLaunch(env, { operation, agent, kind, serverInstance }) {
+  const saved = savedLaunch(env.session);
+  if (saved) return { recover: saved };
+  const submission = { operation, body: { submission_id: newSubmissionId(serverInstance), agent,
+    ...(operation === 'fork' ? { kind } : {}) } };
+  if (!persistLaunch(env, submission)) return { reply: { message: storageMessage }, launch: null };
+  const r = await env.api.post('/api/agent/' + operation, submission.body);
+  return launchReply(submission, r);
 }
 
 export function StartSheet({ env, groupKey, operation = 'launch', agent, onUseActiveGroup, onClose, onLaunched, fallbackFocusRef }) {
@@ -122,29 +164,22 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, onUseAc
     }
     if (!submission) {
       const [session, group] = groupKey ? JSON.parse(groupKey) : [];
-      const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
-      const submission_id = choices.data.server_instance + '.' + nonce;
+      const submission_id = newSubmissionId(choices.data.server_instance);
       const body = agent ? { submission_id, agent, ...(operation === 'fork' ? { kind: provider } : {}) }
         : { submission_id, kind: provider, project,
         ...(group != null && session === choices.data.session ? { group } : {}),
         checkout: create ? { type: 'new', branch: branch.trim() } : { type: 'existing', path: checkout } };
       submission = { operation, body };
-      if (!env.session.set(pendingLaunchKey, JSON.stringify(submission)).ok) {
-        return { message: 'Allow session storage so this launch can be recovered.' };
-      }
+      if (!persistLaunch(env, submission)) return { message: storageMessage };
       setPending(submission);
     }
     const { body } = submission;
-    const kind = body.kind ?? body.agent.kind;
     const r = await env.api.post('/api/agent/' + submission.operation, body);
     if (!mounted.current || window.history.state?.yinzIndex !== entry.current) return r;
     setDestinationClosed(body.group != null && r.code === 'destination_closed');
-    if (r.ok && (typeof r.data?.pane_id !== 'string' || typeof r.data.session !== 'string' || r.data.kind !== kind)) return { kind: 'malformed' };
-    if (r.ok) {
-      const expiresAt = kind === 'muse' ? null : Date.now() + 60000;
-      onLaunched({ ...r.data, body, expiresAt });
-    }
-    return r;
+    const { reply, launch } = launchReply(submission, r);
+    if (launch) onLaunched(launch);
+    return reply;
   }
   function forget(useActiveGroup = false) {
     if (!env.session.remove(pendingLaunchKey).ok) {
@@ -176,7 +211,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, onUseAc
     const fork = operation === 'fork';
     const title = fork ? 'Fork agent' : 'Dupe agent';
     const alternatives = providers.filter((kind) => kind !== agent.kind);
-    return html`<${ActionForm} id="sheet-start" title=${title} label=${title} onClose=${onClose}
+    return html`<${ActionForm} id="sheet-start" title=${title} label=${title} onClose=${onClose} fallbackFocusRef=${fallbackFocusRef}
       autoSubmit=${!fork} disabled=${!choices?.ok || (fork && !alternatives.includes(provider))} submit=${launch}>
       ${fork ? html`<label>Provider<select required value=${provider} onChange=${(e) => setProvider(e.target.value)}>
         <option value="">Choose a provider</option>${alternatives.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
@@ -280,7 +315,7 @@ export function agentLocation(live) {
   return [live.session, live.location?.group && named(live.location.group), live.location?.tab && named(live.location.tab), live.pane_id].filter(Boolean).join(' · ');
 }
 
-export function MoveSheet({ env, agent, live, onClose, onMove }) {
+export function MoveSheet({ env, agent, live, onClose, onMove, fallbackFocusRef }) {
   const [inventory, retry] = useChoices(agent.id, (signal) =>
     env.api.post('/api/agent/destinations', { agent }, { signal }), validDestinations);
   const [groupId, setGroup] = useState('');
@@ -303,7 +338,8 @@ export function MoveSheet({ env, agent, live, onClose, onMove }) {
     if (r.ok) onMoved();
     return r;
   }
-  return html`<${ActionForm} id="sheet-move" title="Move agent" label="Move agent" onClose=${onClose} disabled=${!ready} submit=${move}>
+  return html`<${ActionForm} id="sheet-move" title="Move agent" label="Move agent" onClose=${onClose} disabled=${!ready} submit=${move}
+    fallbackFocusRef=${fallbackFocusRef}>
     <p>Current location · ${agentLocation(live)}</p>
     <${LoadStatus} reply=${inventory} retry=${retry} />
     ${data ? html`<label><span id="move-group-label">Group</span><select aria-labelledby="move-group-label" required value=${groupId} onChange=${(e) => { setGroup(e.target.value); setTab(''); }}>
@@ -320,7 +356,7 @@ export function MoveSheet({ env, agent, live, onClose, onMove }) {
   <//>`;
 }
 
-export function CloseSheet({ env, agent, live, onClose, onCloseSubmit }) {
+export function CloseSheet({ env, agent, live, onClose, onCloseSubmit, fallbackFocusRef }) {
   async function close() {
     const onClosed = onCloseSubmit();
     const r = await env.api.post('/api/agent/close', { agent });
@@ -328,7 +364,8 @@ export function CloseSheet({ env, agent, live, onClose, onCloseSubmit }) {
     if (r.ok) onClosed(r.data);
     return r;
   }
-  return html`<${ActionForm} id="sheet-close-agent" title="Close agent?" label="Close agent" danger onClose=${onClose} submit=${close}>
+  return html`<${ActionForm} id="sheet-close-agent" title="Close agent?" label="Close agent" danger onClose=${onClose} submit=${close}
+    fallbackFocusRef=${fallbackFocusRef}>
     <p>Close ${live.title || agent.kind} in ${agentLocation(live)}? Its archived conversation will remain available.</p>
   <//>`;
 }

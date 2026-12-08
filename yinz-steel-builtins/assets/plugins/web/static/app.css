@@ -272,8 +272,9 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   background: var(--bg); color: var(--text);
 }
 .detail-header {
-  /* Two touch rows, header and tab padding, and the bottom border. */
-  --header-min: calc(2 * var(--tap) + 7px + var(--top-chrome));
+  /* Two touch rows, header and tab padding, and the bottom border, plus the
+     action toolbar's measured height at 720 px and wider (detail.js). */
+  --header-min: calc(2 * var(--tap) + 7px + var(--top-chrome) + var(--action-bar-height, 0px));
   flex: 0 1 auto; min-height: var(--header-min);
   display: flex; flex-direction: column;
 }
@@ -281,6 +282,28 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .detail-summary .header-title { font-size: 18px; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .detail-summary .state-badge { max-width: 55%; padding: 2px 5px; overflow-wrap: anywhere; }
 #detail-information-toggle { flex: none; }
+
+/* Action toolbar (720 px and wider): wraps rather than overflowing, and keeps
+   44 px controls. Interrupt and its armed Cancel share one slot width, so a
+   second click on Interrupt's box can only reach Cancel. */
+.action-bar {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px;
+  min-width: 0; padding: 0 0 4px;
+}
+.action-toolbar, .action-group, .action-strip {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0;
+}
+.action-group + .action-group { border-left: 1px solid var(--border); padding-left: 6px; }
+.action-toolbar .button { padding: 4px 10px; }
+.action-toolbar .interrupt-slot { min-width: calc(9ch + 22px); }
+.action-focus { max-width: min(100%, 30ch); }
+.action-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.action-strip { padding-left: 4px; }
+.action-chip { font-weight: 600; }
+.action-status, .action-note { font-size: 14px; overflow-wrap: anywhere; min-width: 0; }
+.action-note { color: var(--muted); }
+.action-toolbar [aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
+.action-toolbar [aria-busy="true"] { cursor: progress; }
 #detail-information-toggle[aria-expanded="true"] { background: var(--accent); color: var(--accent-text); }
 .detail-information {
   flex: 0 1 auto; min-height: 0; max-height: min(30dvh, 240px); overflow: auto;
@@ -522,6 +545,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   transform: translateY(-1px) rotate(45deg);
 }
 @media (forced-colors: active) {
+  .action-toolbar [aria-disabled="true"] { color: GrayText; border-color: GrayText; opacity: 1; }
   .login input[type="checkbox"] { appearance: auto; }
   .login input[type="checkbox"]::after { display: none; }
 }

@@ -137,6 +137,7 @@ class Fixture {
 
 function row(fx, id, state, extra = {}) {
   const retargeted = fx.retarget && id === AGENT_ID;
+  const movedRun = (retargeted || fx.retargetRun) && id === AGENT_ID;
   const defaultStatus = { waiting: 'needs input', busy: 'working', idle: 'idle' }[state];
   const r = {
     id, ref: retargeted ? { ...REF7B } : { id, kind: 'codex', session_id: 'conv-1' },
@@ -146,7 +147,7 @@ function row(fx, id, state, extra = {}) {
     tab_group: { id: 0, name: 'Default' },
     host: null, title: `Agent ${id.split(':').pop()}`, activity: 'editing', project: 'yinz',
     branch: 'main', last_reply: { text: 'Done with step 1', truncated: false }, last_hook_at_ms: 1, focused: false,
-    selectable: true, suppressed: false, directory: '/w', run: retargeted ? 'run-7b' : `run-${id.split(':').pop()}`,
+    selectable: true, suppressed: false, directory: '/w', run: movedRun ? 'run-7b' : `run-${id.split(':').pop()}`,
     wait_needs_a_person: state === 'waiting', source: 'hook', can_prompt: true, prompt_unavailable: null,
     usage_unavailable: null, ...extra,
   };
@@ -253,7 +254,7 @@ function history(fx, q) {
       live = row(fx, agent, 'waiting', { title: fx.header === 'long' ? headerFields(fx, requested).name : `Fix flaky test ${XSS(1)}`, ...fx.live });
     }
   }
-  const run = scoped ? live?.run || requested : agent && fx.retarget && requested === 'run-7' ? 'run-7b' : requested;
+  const run = scoped ? live?.run || requested : agent && (fx.retarget || fx.retargetRun) && requested === 'run-7' ? 'run-7b' : requested;
   const retargeted = run !== requested;
   const before = !retargeted && q.get('before') ? JSON.parse(q.get('before')) : null;
   const after = !retargeted && q.has('after_revision') ? Number(q.get('after_revision')) : null;
@@ -1372,7 +1373,7 @@ async function detailContrast(page, where) {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     for (let t = walker.nextNode(); t; t = walker.nextNode()) {
       const el = t.parentElement;
-      if (!t.textContent.trim() || el.closest('.visually-hidden, .term-host, :disabled') || !el.checkVisibility()) continue;
+      if (!t.textContent.trim() || el.closest('.visually-hidden, .term-host, :disabled, [aria-disabled="true"]') || !el.checkVisibility()) continue;
       const cs = getComputedStyle(el);
       const ratio = contrast(paint(el, rgba(cs.color)), paint(el, [0, 0, 0, 0]));
       if (ratio < 4.5) failures.push(`${el.id || el.className || el.tagName} text ${ratio.toFixed(2)} (${cs.color})`);
@@ -1405,7 +1406,10 @@ async function compactDetail(open, width, scheme) {
     const g = await detailGeometry(page);
     check(g.width === width && g.height === height && g.dark === (scheme === 'dark'), 'wrong detail viewport/theme');
     check(g.safeTop === 0 && g.safeBottom === 0, 'budget fixture requires zero emulated safe-area insets');
-    check(g.header <= 96 && g.composer <= 64, `detail chrome too tall: ${JSON.stringify(g)}`);
+    // At 1024 px the action toolbar adds one row of 44 px controls to the header.
+    const bar = width === 1024 ? await page.evaluate(() => document.querySelector('.action-bar')?.getBoundingClientRect().height ?? 0) : 0;
+    if (width === 1024) check(bar > 0 && bar <= 44 + 6, `action toolbar is not a single row at 1024px: ${bar}`);
+    check(g.header <= 96 + bar && g.composer <= 64, `detail chrome too tall: ${JSON.stringify({ ...g, bar })}`);
     if (width !== 1024) check(g.timeline >= (width === 320 ? 450 : 650), `timeline budget failed: ${JSON.stringify(g)}`);
     fs.mkdirSync(RESULTS_DIR, { recursive: true });
     fs.writeFileSync(path.join(RESULTS_DIR, `final-${width}-${scheme}-${variant}.json`), JSON.stringify(g, null, 2));
@@ -1414,7 +1418,7 @@ async function compactDetail(open, width, scheme) {
     check(await page.evaluate(() => document.getElementById('detail-information').hidden), 'fresh view was not collapsed');
     await page.focus('#detail-information-toggle');
     await page.keyboard.press('Tab');
-    check(await activeId(page) === 'overflow-button', 'collapsed information entered the tab order');
+    check(await activeId(page) === (width === 1024 ? 'toolbar-focus' : 'overflow-button'), 'collapsed information entered the tab order');
     await disclosure(page, true, 'Enter');
     check(await page.evaluate(() => document.activeElement.matches(':focus-visible') && parseFloat(getComputedStyle(document.activeElement).outlineWidth) >= 3), 'keyboard disclosure focus is invisible');
     const info = await page.evaluate(() => {
@@ -2581,8 +2585,7 @@ async function desktopSplitMove(open) {
     await openList(page);
     await expectSelection(page, agent, 'timeline');
     const source = groupRoute('browser-check', 0);
-    await page.click('#overflow-button');
-    await page.click('#action-move');
+    await page.click('#toolbar-move');
     const move = page.locator('#sheet-move');
     const submit = move.getByRole('button', { name: 'Move agent', exact: true });
     await move.getByLabel('Group', { exact: true }).selectOption('4');
@@ -2678,8 +2681,7 @@ async function desktopSplitClose(open) {
     await openList(page);
     await switchGroup(page, 'browser-check', 4);
     await expectSelection(page, agent, 'timeline');
-    await page.click('#overflow-button');
-    await page.click('#action-close');
+    await page.click('#toolbar-close');
     await idle(page);
     await holdResponse(page, '/api/agents');
     await page.locator('#sheet-close-agent').getByRole('button', { name: 'Close agent', exact: true }).click();
@@ -2708,8 +2710,7 @@ async function desktopSplitCloseGroup(open) {
     await openList(page);
     await switchGroup(page, 'browser-check', 4);
     await page.locator(cardSelector(agent.id) + ' .agent-open-area').click();
-    await page.click('#overflow-button');
-    await page.click('#action-close');
+    await page.click('#toolbar-close');
     if (back) {
       await holdResponse(page, '/api/agent/close');
     } else {
@@ -2960,6 +2961,7 @@ async function desktopSplitControls(open) {
       term.clientHeight > 0 && keys.clientHeight >= 40 && composer.clientHeight > 0 &&
       composer.getBoundingClientRect().bottom <= body.top + pane.scrollHeight;
   }), 'short workbench lost access to Term or the composer');
+  await headerClear(page, 'short workbench Term with information');
   await page.locator('#composer-input').scrollIntoViewIfNeeded();
   check(await page.locator('#composer-input').evaluate((input) => {
     const composer = input.getBoundingClientRect();
@@ -3473,8 +3475,8 @@ async function scopedPeerDetails(open) {
   check(await valueOf(page, '#composer-input') === 'Original edited draft', 'retry cleared the separately edited draft');
 }
 
-async function openScopedPeer(open, { run = 'peer-retained', state = 'busy' } = {}) {
-  const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
+async function openScopedPeer(open, { run = 'peer-retained', state = 'busy', viewport = { width: 320, height: 640 } } = {}) {
+  const { page, fx } = await open({ viewport });
   const { published, replacement } = peerDetailRows(fx);
   const peer = { ...published, run, state };
   const hash = `#/a/${encodeURIComponent(peer.detail_id)}?${new URLSearchParams({ run, tab: 'timeline' })}`;
@@ -3915,18 +3917,21 @@ async function launchFromAgent(open, operation) {
 async function splitLaunchWait(open, forget) {
   const { page, fx } = await open({ viewport: { width: 1024, height: 720 } });
   await openDetail(page);
-  await page.click('#overflow-button');
-  await page.click(forget ? '#action-fork' : '#action-dupe');
   const sheet = page.locator('#sheet-start');
   if (forget) {
-    await sheet.getByLabel('Provider').selectOption('muse');
-    await sheet.getByRole('button', { name: 'Fork agent' }).click();
+    await page.click('#toolbar-fork');
+    await page.locator('#toolbar-fork-strip [data-provider="muse"]').click();
+  } else {
+    await page.click('#toolbar-dupe');
   }
   const guidance = page.locator('.banner').filter({ hasText: forget ? 'Send Muse' : 'Waiting for codex' });
   await guidance.waitFor();
-  await page.click('#overflow-button');
-  await sheetReady(page, 'sheet-overflow', 'actions open during launch verification');
+  check(!(await exists(page, '#sheet-start')), 'toolbar launch opened the start sheet');
+  await page.click('#toolbar-keys');
+  await sheetReady(page, 'sheet-keys', 'Send keys open during launch verification');
   await page.keyboard.press('Escape');
+  await until('Send keys closes back to the toolbar', async () =>
+    !(await exists(page, '#sheet-keys')) && await activeId(page) === 'toolbar-keys');
   await guidance.waitFor();
   await domClick(page, '.event-read');
   await sheetReady(page, 'sheet-reader', 'event reader open during launch verification');
@@ -7303,6 +7308,549 @@ async function tabGroupsPanelAbsent(open) {
   }
 }
 
+// ---------------------------------------------------------------------------------------
+// Detail action toolbar (720 px and wider)
+
+const PENDING_LAUNCH = 'yinz.web.v1.pending-launch';
+const TOOLBAR_IDS = ['toolbar-focus', 'toolbar-interrupt', 'toolbar-keys', 'toolbar-move', 'toolbar-dupe', 'toolbar-fork', 'toolbar-close'];
+const savedPendingLaunch = (page) => page.evaluate((key) => sessionStorage.getItem(key), PENDING_LAUNCH);
+const forgetPendingLaunch = (page) => page.evaluate((key) => sessionStorage.removeItem(key), PENDING_LAUNCH);
+const toolbarHasFocus = (page) => page.evaluate(() => !!document.querySelector('.action-toolbar')?.contains(document.activeElement));
+
+/** The header's rows stay inside its box, and nothing below starts above it. */
+async function headerClear(page, where) {
+  const bad = await page.evaluate(() => {
+    const header = document.getElementById('detail-header').getBoundingClientRect();
+    const out = [];
+    for (const sel of ['.action-bar', '#detail-header .segmented']) {
+      const r = document.querySelector(sel)?.getBoundingClientRect();
+      if (r && (r.top < header.top - 0.5 || r.bottom > header.bottom + 0.5)) {
+        out.push(`${sel} ${Math.round(r.top)}..${Math.round(r.bottom)} outside the header ${Math.round(header.top)}..${Math.round(header.bottom)}`);
+      }
+    }
+    for (const sel of ['.banners', '#panel-term', '#panel-timeline']) {
+      const node = document.querySelector(sel);
+      const r = node?.checkVisibility() ? node.getBoundingClientRect() : null;
+      if (r && r.top < header.bottom - 0.5) out.push(`${sel} starts at ${Math.round(r.top)}, above the header bottom ${Math.round(header.bottom)}`);
+    }
+    return out;
+  });
+  check(!bad.length, `${where}: header overlap: ${bad.join(', ')}`);
+}
+
+async function toolbarRows(page) {
+  return page.evaluate(() => new Set([...document.querySelectorAll('.action-toolbar button')]
+    .map((el) => Math.round(el.getBoundingClientRect().top))).size);
+}
+
+async function composerReachable(page, where) {
+  const input = page.locator('#composer-input');
+  await input.scrollIntoViewIfNeeded();
+  check(await input.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return r.height > 0 && r.top >= 0 && r.bottom <= innerHeight + 1;
+  }), `${where}: the composer cannot be scrolled into view`);
+}
+
+async function toolbarFit(page, where) {
+  await noHorizontalOverflow(page, where);
+  await noClippedControls(page, where);
+  await touchTargets(page, where, '.action-bar');
+  await headerClear(page, where);
+}
+
+async function openToolbarDetail(open, viewport = { width: 1024, height: 720 }) {
+  const opened = await open({ viewport });
+  await openDetail(opened.page);
+  await opened.page.locator('.action-toolbar').waitFor();
+  return opened;
+}
+
+async function actionToolbarVisibility(open) {
+  const { page, fx } = await openToolbarDetail(open);
+  const toolbar = page.getByRole('toolbar', { name: 'Agent actions' });
+  const ids = await toolbar.locator('button').evaluateAll((nodes) => nodes.map((node) => node.id));
+  check(JSON.stringify(ids) === JSON.stringify(TOOLBAR_IDS), `local toolbar controls: ${ids.join(', ')}`);
+  const labels = await toolbar.locator('button').allTextContents();
+  check(JSON.stringify(labels.map((text) => text.trim())) === JSON.stringify(['Focus', 'Interrupt', 'Send keys', 'Move', 'Dupe', 'Fork ▾', 'Close']),
+    `local toolbar labels: ${labels.join(', ')}`);
+  check(!(await exists(page, '#overflow-button')), 'the wide detail kept More actions');
+  check(await page.locator('#toolbar-close').evaluate((el) => el.classList.contains('button-danger')), 'Close is not a danger button');
+  check(await page.evaluate(() => {
+    const bar = document.querySelector('.action-bar');
+    return bar.previousElementSibling.classList.contains('detail-summary') && bar.nextElementSibling.id === 'detail-information';
+  }), 'the toolbar is not directly below the title row');
+  check(!(await exists(page, '.action-note')), 'a local agent showed the peer note');
+
+  fx.live = { selectable: false };
+  await fixturePoll(page, fx);
+  await until('unselectable Focus is aria-disabled', async () => await page.getAttribute('#toolbar-focus', 'aria-disabled') === 'true');
+  check(await page.locator('#toolbar-focus').evaluate((el) => !el.disabled && el.tabIndex === 0), 'unselectable Focus left the tab order');
+  // Playwright treats aria-disabled as disabled; force a real click on the guarded control.
+  await page.click('#toolbar-focus', { force: true });
+  await idle(page);
+  check(fx.count('/api/agent/focus') === 0, 'unselectable Focus sent a request');
+  fx.live = {};
+
+  fx.gone = true;
+  await fixturePoll(page, fx);
+  await textUntil(page, '#banner-agent-gone', 'gone', 'gone agent banner');
+  check(!(await exists(page, '.action-toolbar, #overflow-button')), 'a gone agent kept live actions');
+  fx.gone = false;
+  await page.evaluate((hash) => { location.hash = hash; }, detailHash('run-6') + '&bind=0');
+  await textUntil(page, '#banner-stored', 'stored', 'stored run');
+  check(!(await exists(page, '.action-toolbar, #overflow-button')), 'a stored run showed live actions');
+
+  const scoped = await openScopedPeer(open, { viewport: { width: 1024, height: 720 } });
+  await scoped.page.locator('.action-toolbar').waitFor();
+  const peerIds = await scoped.page.locator('.action-toolbar button').evaluateAll((nodes) => nodes.map((node) => node.id));
+  check(JSON.stringify(peerIds) === JSON.stringify(TOOLBAR_IDS.slice(0, 3)), `peer toolbar controls: ${peerIds.join(', ')}`);
+  check((await scoped.page.locator('#toolbar-focus').textContent()).trim() === `Focus → ${scoped.peer.session}`, 'peer Focus does not name its session');
+  await textUntil(scoped.page, '.action-note', `Move, Dupe, Fork and Close belong to session ${scoped.peer.session}.`, 'peer management note');
+  check(await scoped.page.locator('.action-note').evaluate((el) => !el.closest('[role="toolbar"]') && el.tabIndex < 0), 'peer note is inside the toolbar or focusable');
+  await detailContrast(scoped.page, 'peer toolbar');
+}
+
+async function actionToolbarBoundary(open) {
+  const { page, fx } = await open({ viewport: { width: 719, height: 720 } });
+  await openDetail(page);
+  check(await exists(page, '#overflow-button') && !(await exists(page, '.action-bar, [id^="toolbar-"]')), '719px lost More actions or showed the toolbar');
+  const phoneHeader = (await detailGeometry(page)).header;
+  const resize = (width) => page.setViewportSize({ width, height: 720 });
+
+  await page.click('#overflow-button');
+  await sheetReady(page, 'sheet-overflow', 'More actions at 719px');
+  await resize(720);
+  await until('720px closes More actions and focuses the toolbar', async () =>
+    !(await exists(page, '#sheet-overflow')) && await activeId(page) === 'toolbar-focus');
+  check(!(await exists(page, '#overflow-button')), '720px kept More actions');
+  check(!(await page.evaluate(() => document.body.classList.contains('scroll-locked'))), 'the closed sheet kept the scroll lock');
+
+  await resize(719);
+  await until('719px returns focus to More actions', async () => await activeId(page) === 'overflow-button');
+  await page.click('#overflow-button');
+  await page.click('#action-interrupt');
+  await sheetReady(page, 'sheet-interrupt-confirm', 'Interrupt confirmation at 719px');
+  await resize(720);
+  await until('720px cancels the Interrupt confirmation and focuses the toolbar', async () =>
+    !(await exists(page, '#sheet-interrupt-confirm')) && await activeId(page) === 'toolbar-focus');
+  await idle(page);
+  check(fx.count('/api/agent/keys') === 0, 'resizing confirmed the Interrupt');
+
+  await page.click('#toolbar-interrupt');
+  await until('armed Interrupt', async () => await activeId(page) === 'toolbar-interrupt-cancel');
+  await resize(719);
+  await until('narrowing drops the armed Interrupt and focuses More actions', async () =>
+    !(await exists(page, '#toolbar-interrupt-confirm')) && await activeId(page) === 'overflow-button');
+  await resize(720);
+  await page.locator('#toolbar-interrupt').waitFor();
+  check(!(await exists(page, '#toolbar-interrupt-confirm')), 'the toolbar reappeared armed');
+
+  await page.click('#toolbar-fork');
+  await page.locator('#toolbar-fork-strip [data-provider]').first().focus();
+  await resize(719);
+  await until('narrowing drops the Fork strip and focuses More actions', async () =>
+    !(await exists(page, '#toolbar-fork-strip')) && await activeId(page) === 'overflow-button');
+  await resize(720);
+  await page.locator('#toolbar-fork').waitFor();
+  check(!(await exists(page, '#toolbar-fork-strip')) && await page.getAttribute('#toolbar-fork', 'aria-expanded') === 'false',
+    'the Fork strip reappeared');
+
+  // Sheets that survive a tier change return focus to the current equivalent of their opener.
+  await page.click('#toolbar-keys');
+  await sheetReady(page, 'sheet-keys', 'Send keys from the toolbar');
+  await resize(719);
+  await page.locator('#overflow-button').waitFor();
+  check(await exists(page, '#sheet-keys'), 'narrowing closed Send keys');
+  await page.keyboard.press('Escape');
+  await until('closing Send keys after narrowing focuses More actions', async () =>
+    !(await exists(page, '#sheet-keys')) && await activeId(page) === 'overflow-button');
+  await page.click('#overflow-button');
+  await page.click('#action-move');
+  await sheetReady(page, 'sheet-move', 'Move from More actions');
+  await resize(720);
+  await page.locator('#toolbar-move').waitFor();
+  check(await exists(page, '#sheet-move'), 'widening closed Move');
+  await page.keyboard.press('Escape');
+  await until('closing Move after widening focuses the toolbar', async () =>
+    !(await exists(page, '#sheet-move')) && await activeId(page) === 'toolbar-focus');
+
+  await resize(719);
+  await page.locator('#overflow-button').waitFor();
+  await nextFrame(page);
+  const header = await page.evaluate(() => ({
+    height: document.getElementById('detail-header').getBoundingClientRect().height,
+    variable: getComputedStyle(document.getElementById('detail-header')).getPropertyValue('--action-bar-height'),
+  }));
+  check(Math.abs(header.height - phoneHeader) <= 1 && header.variable.trim() === '',
+    `the toolbar height leaked into the phone header: ${JSON.stringify({ ...header, phoneHeader })}`);
+  check(header.height <= 96, `phone header over budget after resizing: ${header.height}`);
+}
+
+async function actionToolbarInterrupt(open) {
+  const { page, fx } = await openToolbarDetail(open, { width: 1100, height: 720 });
+  const keys = () => fx.count('/api/agent/keys');
+  const interrupt = page.locator('#toolbar-interrupt');
+  const before = await interrupt.boundingBox();
+  await interrupt.click();
+  await until('Interrupt arms with focus on Cancel', async () =>
+    await exists(page, '#toolbar-interrupt-confirm') && await activeId(page) === 'toolbar-interrupt-cancel');
+  const cancel = await page.locator('#toolbar-interrupt-cancel').boundingBox();
+  const send = await page.locator('#toolbar-interrupt-confirm').boundingBox();
+  check(cancel.x <= before.x + 0.5 && cancel.x + cancel.width >= before.x + before.width - 0.5 && send.x >= before.x + before.width - 0.5,
+    `armed controls do not keep Interrupt's box under Cancel: ${JSON.stringify({ before, cancel, send })}`);
+  check(await page.locator('#toolbar-interrupt-confirm').evaluate((el) => el.classList.contains('button-danger')
+    && el.getAttribute('aria-describedby') === 'toolbar-interrupt-prompt'), 'Send Esc is not a described danger button');
+  for (const scheme of ['light', 'dark']) {
+    await page.emulateMedia({ colorScheme: scheme });
+    await detailContrast(page, `armed Interrupt ${scheme}`);
+  }
+  await page.emulateMedia({ colorScheme: 'light' });
+  await idle(page);
+  check(keys() === 0, 'arming sent a key');
+  await page.click('#toolbar-interrupt-cancel');
+  await until('Cancel disarms and refocuses Interrupt', async () =>
+    !(await exists(page, '#toolbar-interrupt-confirm')) && await activeId(page) === 'toolbar-interrupt');
+
+  // Escape stays inside the toolbar: an open command-bar popover is not dismissed.
+  await page.click('#workbench-connection');
+  await page.locator('#workbench-metadata').waitFor();
+  await page.focus('#toolbar-interrupt');
+  await page.keyboard.press('Enter');
+  await until('keyboard arm', async () => await activeId(page) === 'toolbar-interrupt-cancel');
+  await page.keyboard.press('Escape');
+  await until('Escape disarms and refocuses Interrupt', async () =>
+    !(await exists(page, '#toolbar-interrupt-confirm')) && await activeId(page) === 'toolbar-interrupt');
+  check(await exists(page, '#workbench-metadata'), 'toolbar Escape also dismissed the command-bar popover');
+  await page.keyboard.press('Escape');
+  await until('the next Escape reaches the popover', async () => !(await exists(page, '#workbench-metadata')));
+  await idle(page);
+  check(keys() === 0, 'Cancel or Escape sent a key');
+
+  await page.click('#toolbar-interrupt');
+  await page.click('#toolbar-interrupt-confirm');
+  await until('one Esc', () => keys() === 1);
+  check(JSON.stringify(fx.bodies('/api/agent/keys')[0]) === JSON.stringify({ agent: REF7, keys: ['esc'] }), 'Interrupt body changed');
+  await textUntil(page, '#toast', 'Interrupt:', 'Interrupt result toast');
+  check(!(await exists(page, '#toolbar-interrupt-confirm')) && await activeId(page) === 'toolbar-interrupt', 'confirming left the toolbar armed');
+
+  await page.click('#toolbar-interrupt');
+  await page.dblclick('#toolbar-interrupt-confirm');
+  await until('double-clicked Send Esc sends once', () => keys() === 2);
+  await idle(page);
+  await nextFrame(page);
+  check(keys() === 2 && !(await exists(page, '#sheet-keys')), 'a double-click on Send Esc sent twice or activated another control');
+
+  for (const edge of [false, true]) {
+    const box = await interrupt.boundingBox();
+    await interrupt.dblclick({ position: { x: edge ? box.width - 3 : box.width / 2, y: box.height / 2 } });
+    await idle(page);
+    await fixturePoll(page, fx);
+    check(keys() === 2, `a double-click on Interrupt (${edge ? 'right edge' : 'centre'}) sent Esc`);
+    check(await toolbarHasFocus(page), 'a double-click on Interrupt moved focus out of the toolbar');
+    if (await exists(page, '#toolbar-interrupt-cancel')) await page.click('#toolbar-interrupt-cancel');
+  }
+
+  fx.fail.set('/api/agent/keys', { mode: 'reply', times: 1, status: 409,
+    body: { error: { code: 'target_changed', message: 'Agent disappeared or changed identity' } } });
+  const reads = fx.count('/api/history');
+  await page.click('#toolbar-interrupt');
+  await page.click('#toolbar-interrupt-confirm');
+  await textUntil(page, '#toast', 'Esc was not sent.', 'changed target message');
+  await until('the changed target is read again', () => fx.count('/api/history') > reads);
+  check(keys() === 3, 'the fenced Interrupt was retried');
+
+  await page.click('#toolbar-interrupt');
+  await page.locator('#toolbar-interrupt-confirm').waitFor();
+  fx.retarget = true;
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await textUntil(page, '#timeline', 'Retargeted run message 3', 'identity change');
+  await until('an identity change disarms and keeps focus in the toolbar', async () =>
+    !(await exists(page, '#toolbar-interrupt-confirm')) && await activeId(page) === 'toolbar-focus');
+  check(keys() === 3 && !(await exists(page, '#sheet-interrupt-confirm')), 'the identity change sent Esc or used the modal');
+}
+
+async function actionToolbarFocus(open) {
+  for (const peer of [false, true]) {
+    const opened = peer ? await openScopedPeer(open, { viewport: { width: 1024, height: 720 } }) : await openToolbarDetail(open);
+    const { page, fx } = opened;
+    const focus = page.locator('#toolbar-focus');
+    await focus.waitFor();
+    check((await focus.textContent()).trim() === (peer ? `Focus → ${opened.peer.session}` : 'Focus'), 'Focus label');
+    const attempt = async (status, body) => {
+      fx.fail.set('/api/agent/focus', { mode: 'reply', times: 1, status, body });
+      await focus.click();
+    };
+    await attempt(409, { error: { code: 'unavailable', message: 'No terminal attached' } });
+    await textUntil(page, '#toast', 'No terminal attached', 'native Focus reason');
+    await attempt(200, { ok: false });
+    await textUntil(page, '#toast', 'cannot read', 'unconfirmed Focus response');
+    await focus.click();
+    await textUntil(page, '#toast', peer ? `Desktop switched to session ${opened.peer.session}.` : 'Focused on the desktop.', 'Focus success');
+
+    await idle(page);
+    const posts = fx.count('/api/agent/focus');
+    await focus.focus();
+    await holdResponse(page, '/api/agent/focus');
+    await page.keyboard.press('Enter');
+    await waitForHeldResponse(page);
+    check(await focus.getAttribute('aria-disabled') === 'true' && await focus.getAttribute('aria-busy') === 'true'
+      && await activeId(page) === 'toolbar-focus', 'pending Focus lost keyboard focus or stayed available');
+    await page.keyboard.press('Enter');
+    await focus.click({ force: true });
+    await nextFrame(page);
+    check(fx.count('/api/agent/focus') === posts + 1 && await fetchCount(page, '/api/agent/focus') === posts + 1,
+      'a pending Focus sent a second request');
+    await releaseResponse(page);
+    await until('Focus is available again', async () => await focus.getAttribute('aria-disabled') === null);
+
+    if (!peer) fx.gone = true;
+    await attempt(409, { error: { code: 'target_changed', message: 'Agent disappeared or changed identity' } });
+    await textUntil(page, '#toast', 'The agent changed or disappeared.', 'changed agent message');
+    await until('the changed agent loses the toolbar', async () => !(await exists(page, '.action-toolbar')));
+  }
+}
+
+async function actionToolbarLaunch(open) {
+  const { page, fx } = await openToolbarDetail(open);
+  const posts = () => fx.count('/api/agent/dupe') + fx.count('/api/agent/fork');
+  await page.focus('#toolbar-dupe');
+  await holdResponse(page, '/api/agent/dupe');
+  await page.keyboard.press('Enter');
+  await waitForHeldResponse(page);
+  const [duped] = fx.bodies('/api/agent/dupe');
+  const stored = JSON.parse(await savedPendingLaunch(page));
+  check(stored.operation === 'dupe' && stored.body.submission_id === duped.submission_id
+    && duped.submission_id.startsWith(fx.launchInstance + '.'), 'Dupe did not persist its submission ID before posting');
+  check(await activeId(page) === 'toolbar-dupe' && await page.getAttribute('#toolbar-dupe', 'aria-busy') === 'true'
+    && await page.getAttribute('#toolbar-dupe', 'aria-disabled') === 'true', 'pending Dupe lost focus or its busy state');
+  await textUntil(page, '.action-bar [role="status"]', 'Starting a duplicate', 'inline Dupe progress');
+  await page.keyboard.press('Enter');
+  await page.click('#toolbar-dupe', { force: true });
+  await nextFrame(page);
+  check(posts() === 1 && !(await exists(page, '#sheet-start')), 'a pending Dupe posted again or opened a sheet');
+  await releaseResponse(page);
+  await textUntil(page, '.banners', 'Waiting for codex', 'Dupe launch wait');
+  check(!(await exists(page, '#sheet-start, .action-bar [role="status"]')), 'Dupe opened the start sheet or kept its progress');
+
+  // A saved launch, from any operation, is recovered before anything new is sent.
+  for (const button of ['toolbar-dupe', 'toolbar-fork']) {
+    await page.click('#' + button);
+    await page.locator('#sheet-start').getByRole('button', { name: 'Check launch' }).waitFor();
+    check(!(await exists(page, '#toolbar-fork-strip')), 'a saved launch opened the Fork strip');
+    await page.keyboard.press('Escape');
+    await until('recovery closes back to the toolbar', async () => !(await exists(page, '#sheet-start')) && await activeId(page) === button);
+    check(posts() === 1, 'a saved launch allowed a new submission');
+  }
+  await page.locator('.banners').getByRole('button', { name: 'Dismiss' }).click();
+  await forgetPendingLaunch(page);
+
+  await holdResponse(page, '/api/agent/launch-choices');
+  await page.click('#toolbar-fork');
+  await textUntil(page, '#toolbar-fork-strip [role="status"]', 'Loading providers', 'held provider choices');
+  check(await page.getAttribute('#toolbar-fork', 'aria-expanded') === 'true'
+    && await page.getAttribute('#toolbar-fork', 'aria-controls') === 'toolbar-fork-strip', 'Fork does not expose its strip');
+  await releaseResponse(page);
+  const chips = page.locator('#toolbar-fork-strip [data-provider]');
+  await chips.first().waitFor();
+  const providers = await chips.evaluateAll((nodes) => nodes.map((node) => node.dataset.provider));
+  check(JSON.stringify(providers) === JSON.stringify(['muse', 'cursor']), `Fork chips: ${providers.join(', ')}`);
+  await page.click('#toolbar-fork-cancel');
+  await until('Cancel closes the strip', async () => !(await exists(page, '#toolbar-fork-strip')) && await activeId(page) === 'toolbar-fork');
+  fx.fail.set('/api/agent/launch-choices', { mode: 'reply', times: 1, status: 503,
+    body: { error: { code: 'unavailable', message: 'Choices unavailable' } } });
+  await page.click('#toolbar-fork');
+  await textUntil(page, '#toolbar-fork-strip [role="alert"]', 'Choices unavailable', 'provider choices error');
+  await page.click('#toolbar-fork-retry');
+  await chips.first().waitFor();
+  await chips.first().focus();
+  await page.keyboard.press('Escape');
+  await until('Escape closes the strip', async () => !(await exists(page, '#toolbar-fork-strip')) && await activeId(page) === 'toolbar-fork');
+  check(posts() === 1, 'browsing Fork choices launched an agent');
+
+  await page.click('#toolbar-fork');
+  await page.locator('#toolbar-fork-strip [data-provider="cursor"]').click();
+  await textUntil(page, '.banners', 'Waiting for cursor', 'Fork launch wait');
+  const [forked] = fx.bodies('/api/agent/fork');
+  const forkStored = JSON.parse(await savedPendingLaunch(page));
+  check(forked.kind === 'cursor' && JSON.stringify(forked.agent) === JSON.stringify(REF7)
+    && forkStored.operation === 'fork' && forkStored.body.submission_id === forked.submission_id, 'Fork did not persist its submission');
+  check(!(await exists(page, '#toolbar-fork-strip')) && await activeId(page) === 'toolbar-fork', 'Fork strip stayed open after launching');
+  await page.locator('.banners').getByRole('button', { name: 'Dismiss' }).click();
+  await forgetPendingLaunch(page);
+
+  await page.evaluate((key) => {
+    window.__yinzOriginalSetItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (name, value) {
+      if (name === key) throw new DOMException('Fixture quota exceeded', 'QuotaExceededError');
+      return window.__yinzOriginalSetItem.call(this, name, value);
+    };
+  }, PENDING_LAUNCH);
+  const before = posts();
+  await page.click('#toolbar-dupe');
+  await textUntil(page, '.action-bar [role="alert"]', 'Allow session storage', 'storage warning');
+  await idle(page);
+  check(posts() === before, 'a launch posted without a persisted submission');
+  await page.evaluate(() => { Storage.prototype.setItem = window.__yinzOriginalSetItem; });
+
+  // DetailView owns the submission: narrowing and same-identity retargets keep its reply.
+  for (const change of ['narrow', 'retarget run', 'identity']) {
+    const { page: p, fx: f } = await openToolbarDetail(open);
+    await holdResponse(p, '/api/agent/dupe');
+    await p.click('#toolbar-dupe');
+    await waitForHeldResponse(p);
+    if (change === 'narrow') {
+      await p.setViewportSize({ width: 719, height: 720 });
+      await p.locator('#overflow-button').waitFor();
+    } else {
+      f[change === 'identity' ? 'retarget' : 'retargetRun'] = true;
+      await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      await textUntil(p, '#timeline', 'Retargeted run message 3', `${change} while Dupe is pending`);
+      if (change === 'retarget run') {
+        await until('the remounted toolbar keeps the pending Dupe', async () => await p.getAttribute('#toolbar-dupe', 'aria-busy') === 'true');
+      }
+    }
+    await releaseResponse(p);
+    if (change === 'identity') {
+      await nextFrame(p);
+      check(!(await p.locator('.banners').textContent()).includes('Waiting for'), 'an identity change applied the earlier Dupe');
+      await p.click('#toolbar-dupe');
+      await p.locator('#sheet-start').getByRole('button', { name: 'Check launch' }).waitFor();
+      check(f.count('/api/agent/dupe') === 1, 'recovery after an identity change posted again');
+      continue;
+    }
+    await textUntil(p, '.banners', 'Waiting for codex', `Dupe wait after ${change}`);
+    if (change === 'narrow') {
+      const id = 'live:dev:9';
+      f.rows = [row(f, AGENT_ID, 'idle'), row(f, id, 'idle', { pane_id: 'terminal_9', ref: { id, kind: 'codex', session_id: 'narrow-child' } })];
+      await until('the narrowed wait verifies the child', () => decodeURIComponent(hashOf(p)).includes(id));
+      check(await savedPendingLaunch(p) === null, 'the verified launch kept its receipt');
+    }
+  }
+}
+
+async function actionToolbarFits(open, enlarged = false) {
+  const { page, fx } = await openToolbarDetail(open);
+  const sizes = enlarged ? [[1024, 720], [720, 480]] : [[1024, 720], [720, 720], [1100, 720], [1440, 780], [844, 390], [720, 480]];
+  for (const [width, height] of sizes) {
+    await page.setViewportSize({ width, height });
+    await until('toolbar at the new size', () => exists(page, '.action-toolbar'));
+    await nextFrame(page);
+    const where = `${width}x${height}${enlarged ? ' enlarged text' : ''}`;
+    await toolbarFit(page, where);
+    const rows = await toolbarRows(page);
+    if (!enlarged && width === 1024) check(rows === 1, `${where}: the idle toolbar has ${rows} rows, not one`);
+    if (!enlarged && width === 720) check(rows === 2, `${where}: the idle toolbar has ${rows} rows, not two`);
+    check((await detailGeometry(page)).timeline > 0, `${where}: the timeline has no height`);
+    await composerReachable(page, where);
+
+    await page.click('#toolbar-interrupt');
+    await page.locator('#toolbar-interrupt-confirm').waitFor();
+    await nextFrame(page);
+    await toolbarFit(page, `${where} armed`);
+    await page.click('#toolbar-interrupt-cancel');
+    await page.click('#toolbar-fork');
+    await page.locator('#toolbar-fork-strip [data-provider]').first().waitFor();
+    await nextFrame(page);
+    await toolbarFit(page, `${where} Fork strip`);
+    await page.click('#toolbar-fork-cancel');
+    fx.fail.set('/api/agent/launch-choices', { mode: 'reply', times: 1, status: 503,
+      body: { error: { code: 'unavailable', message: 'Provider choices are unavailable while the server restarts.' } } });
+    await page.click('#toolbar-fork');
+    await page.locator('#toolbar-fork-retry').waitFor();
+    await nextFrame(page);
+    await toolbarFit(page, `${where} Fork error`);
+    await page.click('#toolbar-fork-cancel');
+  }
+  if (!enlarged) {
+    await page.setViewportSize({ width: 1024, height: 720 });
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      await detailContrast(page, `toolbar ${scheme}`);
+      await page.click('#toolbar-fork');
+      await page.locator('#toolbar-fork-strip [data-provider]').first().waitFor();
+      await detailContrast(page, `Fork strip ${scheme}`);
+      await page.click('#toolbar-fork-cancel');
+    }
+    await page.emulateMedia({ colorScheme: 'light' });
+  }
+
+  // The Term tab keeps its regions below the header with banners and information.
+  for (const [width, height] of enlarged ? [[720, 480]] : [[844, 390], [720, 480]]) {
+    await page.setViewportSize({ width, height });
+    await page.click('#tab-term');
+    await terminalFits(page);
+    const where = `Term ${width}x${height}${enlarged ? ' enlarged text' : ''}`;
+    await page.click('#toolbar-dupe');
+    await textUntil(page, '.banners', 'Waiting for codex', 'toolbar Dupe wait banner');
+    await nextFrame(page);
+    await toolbarFit(page, `${where} with a launch banner`);
+    await composerReachable(page, `${where} with a launch banner`);
+    await page.locator('.banners').getByRole('button', { name: 'Dismiss' }).click();
+    await forgetPendingLaunch(page);
+    fx.fail.set('/api/history', { mode: 'reply', times: 1000, status: 503, body: { error: { code: 'unavailable', message: 'Restarting' } } });
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.locator('#banner-offline').waitFor();
+    await nextFrame(page);
+    await toolbarFit(page, `${where} offline`);
+    await composerReachable(page, `${where} offline`);
+    fx.fail.delete('/api/history');
+    await page.locator('#banner-offline').getByRole('button', { name: 'Retry' }).click();
+    await page.locator('#banner-offline').waitFor({ state: 'detached' });
+    await disclosure(page, true);
+    await toolbarFit(page, `${where} with information`);
+    await page.click('#toolbar-interrupt');
+    await page.locator('#toolbar-interrupt-confirm').waitFor();
+    await nextFrame(page);
+    await toolbarFit(page, `${where} with information, armed`);
+    await composerReachable(page, `${where} with information`);
+    await page.click('#toolbar-interrupt-cancel');
+    await disclosure(page, false);
+    await page.click('#tab-timeline');
+  }
+}
+
+async function actionToolbarKeyboard(open) {
+  const { page, fx } = await openToolbarDetail(open);
+  fx.live = { selectable: false };
+  await fixturePoll(page, fx);
+  await until('Focus is aria-disabled', async () => await page.getAttribute('#toolbar-focus', 'aria-disabled') === 'true');
+  await page.focus('#detail-information-toggle');
+  await page.keyboard.press('Tab');
+  check(await activeId(page) === 'toolbar-focus', 'Tab did not enter the toolbar at an aria-disabled Focus');
+  check(await page.locator('.action-toolbar [tabindex="0"]').count() === 1, 'the toolbar has more than one tab stop');
+  for (const id of [...TOOLBAR_IDS.slice(1), TOOLBAR_IDS[0]]) {
+    await page.keyboard.press('ArrowRight');
+    check(await activeId(page) === id, `ArrowRight reached #${await activeId(page)}, not #${id}`);
+  }
+  await page.keyboard.press('ArrowLeft');
+  check(await activeId(page) === 'toolbar-close', 'ArrowLeft did not wrap to Close');
+  await page.keyboard.press('Home');
+  check(await activeId(page) === 'toolbar-focus', 'Home did not reach Focus');
+  await page.keyboard.press('End');
+  check(await activeId(page) === 'toolbar-close', 'End did not reach Close');
+  await page.keyboard.press('Tab');
+  check(await activeId(page) === 'tab-timeline', `Tab left the toolbar for #${await activeId(page)}`);
+  await page.keyboard.press('Shift+Tab');
+  check(await activeId(page) === 'toolbar-close', 'Shift+Tab did not return to the last toolbar control');
+
+  await page.keyboard.press('Home');
+  fx.live = {};
+  await fixturePoll(page, fx);
+  await until('Focus is available', async () => await page.getAttribute('#toolbar-focus', 'aria-disabled') === null);
+  fx.live = { selectable: false };
+  await fixturePoll(page, fx);
+  await until('Focus is unavailable again', async () => await page.getAttribute('#toolbar-focus', 'aria-disabled') === 'true');
+  check(await activeId(page) === 'toolbar-focus', 'a poll that made Focus unavailable moved keyboard focus');
+  await page.keyboard.press('Enter');
+  await idle(page);
+  check(fx.count('/api/agent/focus') === 0, 'an unavailable Focus sent a request');
+  await page.keyboard.press('Tab');
+  check(await activeId(page) === 'tab-timeline', 'Tab from an aria-disabled Focus did not leave the toolbar');
+  await page.keyboard.press('Shift+Tab');
+  check(await activeId(page) === 'toolbar-focus', 'Shift+Tab did not return to the aria-disabled Focus');
+}
+
 async function main() {
   browser = await firefox.launch({ headless: true });
   console.log(`yinz web browser checks: Firefox ${browser.version()} via Playwright (PLAYWRIGHT_BROWSERS_PATH set), server ${ORIGIN}`);
@@ -7399,6 +7947,16 @@ async function main() {
   await scenario('Agents start, move and close on a phone: Muse first prompt', manageMuseLaunch);
   await scenario('Agents start, move and close on a phone: late close', manageLateClose);
   await scenario('Agents peer desktop Focus response and controls', peerDesktopFocus);
+  await scenario('action toolbar visibility for local, peer and stored agents', actionToolbarVisibility);
+  await scenario('action toolbar boundary and resize at 719px and 720px', actionToolbarBoundary);
+  await scenario('action toolbar inline Interrupt', actionToolbarInterrupt);
+  await scenario('action toolbar Focus outcomes for local and peer agents', actionToolbarFocus);
+  await scenario('action toolbar Dupe and Fork persistence', actionToolbarLaunch);
+  await scenario('action toolbar fits split and desktop widths', actionToolbarFits);
+  await scenario('action toolbar fits with enlarged text', (open) => actionToolbarFits(open, true), {
+    firefoxUserPrefs: { 'font.minimum-size.x-western': 24 },
+  });
+  await scenario('action toolbar keyboard', actionToolbarKeyboard);
   await scenario('Agents scoped peer retry through cache loss', scopedPeerRetry);
   await scenario('Agents scoped draft recovery after first lookup failure', scopedPeerInitialLookupFailure);
   await scenario('Agents scoped draft recovery discards each text independently', scopedPeerDiscards);

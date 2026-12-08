@@ -9,7 +9,9 @@ import {
   html, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, useNow,
   ServerHtml, StateBadge, UsageColumn, Banner, paneTitle, responseText, cx,
 } from './ui.js';
-import { StartSheet, LaunchWait, MoveSheet, CloseSheet } from './manage.js';
+import {
+  StartSheet, LaunchWait, MoveSheet, CloseSheet, launchChoices, savedLaunch, submitAgentLaunch, useChoices, validLaunchChoices,
+} from './manage.js';
 import { Sheet, ConfirmSheet } from './sheets.js';
 import { Composer, StaleSubmissions } from './composer.js';
 import { TermPanel } from './term.js';
@@ -303,21 +305,27 @@ function ToolsReaderSheet({ env, item, tz, onClose, inactive }) {
   <//>`;
 }
 
-function OverflowSheet({ env, live, target, onClose, onInterrupt, onKeys, onManage, onTargetGone }) {
+// The phone menu and the desktop toolbar share one Focus request and its outcomes.
+async function focusAgent({ env, live, target, onTargetGone }) {
   const peer = live.current_session === false;
-  async function focus() {
-    onClose();
-    const r = await env.api.post('/api/agent/focus', { agent: target });
-    if (r.code === 'target_changed') {
-      env.toast('The agent changed or disappeared.');
-      onTargetGone();
-    } else if (r.ok && r.data?.ok === true) {
-      env.toast(peer ? `Desktop switched to session ${live.session}.` : 'Focused on the desktop.');
-    } else if (r.status !== 401) {
-      env.toast(describeError(r.ok ? { kind: 'malformed' } : r));
-    }
+  const r = await env.api.post('/api/agent/focus', { agent: target });
+  if (r.code === 'target_changed') {
+    env.toast('The agent changed or disappeared.');
+    onTargetGone();
+  } else if (r.ok && r.data?.ok === true) {
+    env.toast(peer ? `Desktop switched to session ${live.session}.` : 'Focused on the desktop.');
+  } else if (r.status !== 401) {
+    env.toast(describeError(r.ok ? { kind: 'malformed' } : r));
   }
-  return html`<${Sheet} id="sheet-overflow" title="Actions" onClose=${onClose}>
+}
+
+function OverflowSheet({ env, live, target, onClose, onInterrupt, onKeys, onManage, onTargetGone, fallbackFocusRef }) {
+  const peer = live.current_session === false;
+  function focus() {
+    onClose();
+    focusAgent({ env, live, target, onTargetGone });
+  }
+  return html`<${Sheet} id="sheet-overflow" title="Actions" onClose=${onClose} fallbackFocusRef=${fallbackFocusRef}>
     <div class="menu-list">
       <button type="button" class="button menu-item" id="action-focus" disabled=${live.selectable === false} onClick=${focus}>
         <span>Focus on desktop</span>
@@ -338,14 +346,239 @@ function OverflowSheet({ env, live, target, onClose, onInterrupt, onKeys, onMana
 // Navigations whose focus handoff already ran, so a remounted view keeps focus.
 const focusedNavigations = new WeakSet();
 
+const TOOLBAR_CONTROL = 'button[data-roving]';
+
+function ForkStrip({ env, kind, busy, tab, onChoose, onRetry, onCancel }) {
+  const [choices, retry] = useChoices('fork', (signal) => launchChoices(env, signal), validLaunchChoices);
+  const alternatives = choices?.ok ? choices.data.providers.filter((provider) => provider !== kind) : [];
+  return html`<div class="action-strip" id="toolbar-fork-strip" role="group" aria-label="Fork to another provider">
+    ${!choices ? html`<span class="action-status" role="status">Loading providers…</span>`
+      : !choices.ok ? html`<span class="action-status error-text" role="alert">${describeError(choices)}</span>
+        <button type="button" class="link-button" id="toolbar-fork-retry" data-roving tabindex=${tab('toolbar-fork-retry')}
+          onClick=${() => { onRetry(); retry(); }}>Retry</button>`
+      : !alternatives.length ? html`<span class="action-status">No other providers are available.</span>`
+      : alternatives.map((provider, index) => html`<button type="button" class="button action-chip" key=${provider}
+        id=${`toolbar-fork-choice-${index}`} data-roving tabindex=${tab(`toolbar-fork-choice-${index}`)} data-provider=${provider}
+        aria-disabled=${busy ? 'true' : null} aria-busy=${busy ? 'true' : null}
+        onClick=${() => { if (!busy) onChoose(provider, choices.data.server_instance); }}>${provider}</button>`)}
+    <button type="button" class="button" id="toolbar-fork-cancel" data-roving tabindex=${tab('toolbar-fork-cancel')}
+      onClick=${onCancel}>Cancel</button>
+  </div>`;
+}
+
+/**
+ * Direct agent actions at 720 px and wider: one tab stop with arrow-key
+ * movement. The parent keys this component by agent identity, run and history
+ * entry, so an armed Interrupt or an open Fork strip never carries over.
+ */
+function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, setSheet, entry, stopRef, hadFocusRef, launch, startLaunch }) {
+  const bar = useRef(null);
+  const mounted = useRef(true);
+  const [armed, setArmed] = useState(false);
+  const [strip, setStrip] = useState(false);
+  const [focusPending, setFocusPending] = useState(false);
+  const [stop, setStop] = useState('toolbar-focus');
+  const focusLock = useRef(false);
+  const sendLock = useRef(false);
+  const nextFocus = useRef(null);
+  const peer = live.current_session === false;
+  const session = typeof live.session === 'string' && live.session ? live.session : '';
+  const focusLabel = peer && session ? `Focus → ${session}` : 'Focus';
+  const unselectable = live.selectable === false;
+  const launching = launch?.phase === 'pending';
+
+  useLayoutEffect(() => {
+    const node = bar.current;
+    return () => {
+      mounted.current = false;
+      // The parent moves focus on if it falls to <body> with this toolbar.
+      hadFocusRef.current = node.contains(document.activeElement);
+      if (node.contains(stopRef.current)) stopRef.current = null;
+    };
+  }, []);
+
+  // #detail-header's minimum includes this bar, whose row count follows the
+  // width and text size. Inline styles are not allowed (CSP), so the height goes
+  // through a constructed stylesheet that leaves with the toolbar.
+  useLayoutEffect(() => {
+    if (!('adoptedStyleSheets' in document)) return undefined;
+    const node = bar.current;
+    const sheet = new CSSStyleSheet();
+    document.adoptedStyleSheets.push(sheet);
+    const measure = () => sheet.replaceSync(`#detail-header { --action-bar-height: ${node.getBoundingClientRect().height}px; }`);
+    const observer = new ResizeObserver(measure);
+    observer.observe(node, { box: 'border-box' });
+    measure();
+    return () => {
+      observer.disconnect();
+      document.adoptedStyleSheets = document.adoptedStyleSheets.filter((candidate) => candidate !== sheet);
+    };
+  }, []);
+
+  // Move focus to a control's replacement, and keep exactly one tab stop.
+  useLayoutEffect(() => {
+    const node = bar.current;
+    const wanted = nextFocus.current && node.querySelector('#' + nextFocus.current);
+    nextFocus.current = null;
+    const active = document.activeElement;
+    if (wanted && (!active || active === document.body || node.contains(active))) wanted.focus();
+    const current = node.querySelector(`${TOOLBAR_CONTROL}[tabindex="0"]`);
+    const first = node.querySelector(TOOLBAR_CONTROL);
+    stopRef.current = current ?? first;
+    if (!current && first) setStop(first.id);
+  });
+
+  const tab = (id) => (stop === id ? 0 : -1);
+  const focusNext = (id) => { nextFocus.current = id; };
+
+  async function focus() {
+    if (unselectable || focusLock.current) return;
+    focusLock.current = true;
+    setFocusPending(true);
+    try {
+      await focusAgent({ env, live, target, onTargetGone });
+    } finally {
+      focusLock.current = false;
+      if (mounted.current) setFocusPending(false);
+    }
+  }
+
+  function arm() {
+    focusNext('toolbar-interrupt-cancel');
+    setArmed(true);
+  }
+
+  function disarm() {
+    focusNext('toolbar-interrupt');
+    setArmed(false);
+  }
+
+  function confirmInterrupt(event) {
+    // The second click of a double-click never confirms.
+    if (event.detail > 1 || sendLock.current) return;
+    sendLock.current = true;
+    disarm();
+    Promise.resolve(interrupt()).finally(() => { sendLock.current = false; });
+  }
+
+  function closeStrip() {
+    focusNext('toolbar-fork');
+    setStrip(false);
+  }
+
+  function recover(operation) {
+    setSheet({ type: operation, agent: target, entry });
+  }
+
+  function dupe() {
+    if (launching) return;
+    if (savedLaunch(env.session)) recover('dupe');
+    else startLaunch('dupe');
+  }
+
+  function fork() {
+    if (strip) closeStrip();
+    else if (savedLaunch(env.session)) recover('fork');
+    else setStrip(true);
+  }
+
+  async function choose(kind, serverInstance) {
+    if (launching) return;
+    const outcome = await startLaunch('fork', kind, serverInstance);
+    if (mounted.current && (outcome === 'launched' || outcome === 'recover')) closeStrip();
+  }
+
+  function onKeyDown(event) {
+    if (event.key === 'Escape') {
+      const inStrip = !!event.target.closest?.('#toolbar-fork-strip');
+      if (strip && (inStrip || !armed)) closeStrip();
+      else if (armed) disarm();
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    const controls = [...bar.current.querySelectorAll(TOOLBAR_CONTROL)];
+    const index = controls.indexOf(document.activeElement);
+    if (index < 0) return;
+    const next = { ArrowRight: controls[(index + 1) % controls.length], ArrowLeft: controls[(index - 1 + controls.length) % controls.length],
+      Home: controls[0], End: controls[controls.length - 1] }[event.key];
+    if (!next) return;
+    event.preventDefault();
+    next.focus();
+  }
+
+  // A double-click acts once. Its second click can land on a control that has
+  // just replaced or moved under the pointer (Cancel, Send keys), so it is dropped.
+  function onClickCapture(event) {
+    if (event.detail > 1) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }
+
+  function onFocusIn(event) {
+    const id = event.target.closest?.(TOOLBAR_CONTROL)?.id;
+    if (id) setStop(id);
+  }
+
+  const control = (id) => ({ id, 'data-roving': true, tabindex: tab(id) });
+  return html`<div class="action-bar" ref=${bar}>
+    <div role="toolbar" aria-label="Agent actions" class="action-toolbar" onKeyDown=${onKeyDown} onFocusIn=${onFocusIn}
+      onClickCapture=${onClickCapture}>
+      <div class="action-group" role="group" aria-label="Live controls">
+        <button type="button" class="button action-focus" ...${control('toolbar-focus')} title=${focusLabel === 'Focus' ? null : focusLabel}
+          aria-disabled=${unselectable || focusPending ? 'true' : null} aria-busy=${focusPending ? 'true' : null}
+          onClick=${focus}><span class="action-label">${focusLabel}</span></button>
+        ${armed ? html`<button type="button" class="button interrupt-slot" ...${control('toolbar-interrupt-cancel')}
+            aria-describedby="toolbar-interrupt-prompt" onClick=${disarm}>Cancel</button>
+          <button type="button" class="button button-danger" ...${control('toolbar-interrupt-confirm')}
+            aria-describedby="toolbar-interrupt-prompt" onClick=${confirmInterrupt}>Send Esc</button>
+          <span class="visually-hidden" id="toolbar-interrupt-prompt">Send Esc to the agent? It is sent once and not retried.</span>`
+        : html`<button type="button" class="button interrupt-slot" ...${control('toolbar-interrupt')} onClick=${arm}>Interrupt</button>`}
+        <button type="button" class="button" ...${control('toolbar-keys')} aria-haspopup="dialog"
+          onClick=${() => setSheet({ type: 'keys' })}>Send keys</button>
+      </div>
+      ${manage ? html`<div class="action-group" role="group" aria-label="Agent lifecycle">
+        <button type="button" class="button" ...${control('toolbar-move')} aria-haspopup="dialog"
+          onClick=${() => setSheet({ type: 'move', agent: target, entry })}>Move</button>
+        <button type="button" class="button" ...${control('toolbar-dupe')}
+          aria-disabled=${launching ? 'true' : null} aria-busy=${launching && launch.operation === 'dupe' ? 'true' : null}
+          onClick=${dupe}>Dupe</button>
+        <button type="button" class="button" ...${control('toolbar-fork')} aria-expanded=${String(strip)}
+          aria-controls=${strip ? 'toolbar-fork-strip' : null} onClick=${fork}>Fork <span aria-hidden="true">▾</span></button>
+        ${strip ? html`<${ForkStrip} env=${env} kind=${target.kind} busy=${launching} tab=${tab}
+          onChoose=${choose} onRetry=${() => focusNext('toolbar-fork')} onCancel=${closeStrip} />` : null}
+        <button type="button" class="button button-danger" ...${control('toolbar-close')} aria-haspopup="dialog"
+          onClick=${() => setSheet({ type: 'close', agent: target, entry })}>Close</button>
+      </div>` : null}
+    </div>
+    ${manage && launching ? html`<p class="action-status" role="status">${launch.operation === 'fork' ? 'Starting a fork…' : 'Starting a duplicate…'}</p>` : null}
+    ${manage && launch?.phase === 'error' ? html`<p class="action-status error-text" role="alert">${launch.message}</p>` : null}
+    ${!manage ? html`<p class="action-note">${session
+      ? `Move, Dupe, Fork and Close belong to session ${session}.`
+      : 'Move, Dupe, Fork and Close belong to the peer session.'}</p>` : null}
+  </div>`;
+}
+
 function chooseTab(route, live) {
   if (route.tab) return route.tab;
   return live && live.state === 'waiting' ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route, implicit, showBack, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch }) {
+export function DetailView({ env, route, implicit, showBack, wide = false, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch }) {
   const peerRejected = peerStatus === 'rejected';
   const pane = useRef(null);
+  const overflowButton = useRef(null);
+  // The toolbar keeps toolbarStop on its tab stop. Sheets whose opener has left
+  // (a tier change or a toolbar remount) return focus to the current equivalent.
+  const toolbarStop = useRef(null);
+  const toolbarHadFocus = useRef(false);
+  const sheetFallback = useMemo(() => ({
+    get current() { return toolbarStop.current ?? overflowButton.current ?? pane.current; },
+  }), []);
+  const mounted = useRef(true);
+  useLayoutEffect(() => () => { mounted.current = false; }, []);
   useLayoutEffect(() => {
     // A Timeline opened from a section replaced the control that opened it.
     const fromSection = !implicit && route.navigation?.from === 'section' && !focusedNavigations.has(route.navigation);
@@ -371,9 +604,15 @@ export function DetailView({ env, route, implicit, showBack, sectionReturn, grou
   currentPage.current = { tab, implicit };
   const [sheet, setSheet] = useState(null);
   const [pendingLaunch, setPendingLaunch] = useState(null);
+  // A toolbar Dupe or Fork in flight. It lives here, not in the keyed toolbar,
+  // so its reply applies under the same conditions as StartSheet's.
+  const [inlineLaunch, setInlineLaunch] = useState(null);
+  const launchLock = useRef(false);
+  const launchContext = useRef(null);
   const entry = window.history.state?.yinzIndex;
   useLayoutEffect(() => {
     if (pendingLaunch && pendingLaunch.entry !== entry) setPendingLaunch(null);
+    if (inlineLaunch && inlineLaunch.entry !== entry) setInlineLaunch(null);
     // A reader under a file preview has no entry and survives, as it does alone.
     if (sheet && Object.hasOwn(sheet, 'entry') && sheet.entry !== entry) setSheet(sheet.type === 'file' ? sheet.returnTo : null);
   }, [entry]);
@@ -509,6 +748,75 @@ export function DetailView({ env, route, implicit, showBack, sectionReturn, grou
       setSheet((value) => ['overflow', 'interrupt', 'keys'].includes(value?.type) ? null : value);
     }
   }, [actions]);
+
+  // The toolbar replaces the phone menu and Interrupt confirmation at 720 px and
+  // wider. Closing them never confirms, and focus moves to the toolbar.
+  useLayoutEffect(() => {
+    if (wide) setSheet((value) => ['overflow', 'interrupt'].includes(value?.type) ? null : value);
+  }, [wide]);
+
+  const toolbarKey = wide && actions && currentRef
+    ? JSON.stringify([currentRef.id, currentRef.kind, currentRef.session_id, store?.run ?? null, entry]) : null;
+  useLayoutEffect(() => {
+    if (!toolbarHadFocus.current) return;
+    toolbarHadFocus.current = false;
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    (toolbarStop.current ?? overflowButton.current ?? pane.current)?.focus({ preventScroll: true });
+  }, [toolbarKey]);
+
+  launchContext.current = { entry, manage, currentRef, toolbar: toolbarKey !== null };
+  useEffect(() => {
+    setInlineLaunch((value) => value && !sameTarget(value.agent, currentRef) ? null : value);
+  }, [currentRef?.id, currentRef?.kind, currentRef?.session_id]);
+
+  async function startInlineLaunch(operation, kind = null, serverInstance = null) {
+    if (launchLock.current || !manage) return 'busy';
+    launchLock.current = true;
+    const agent = currentRef;
+    const launchEntry = entry;
+    const record = { operation, agent, entry: launchEntry, phase: 'pending', message: '' };
+    setInlineLaunch(record);
+    let outcome = null;
+    try {
+      let instance = serverInstance;
+      if (!instance) {
+        const choices = await launchChoices(env);
+        if (choices.ok && validLaunchChoices(choices.data)) instance = choices.data.server_instance;
+        else outcome = { reply: choices.ok ? { kind: 'malformed' } : choices, launch: null };
+      }
+      outcome ??= await submitAgentLaunch(env, { operation, agent, kind, serverInstance: instance });
+    } finally {
+      launchLock.current = false;
+    }
+    if (!mounted.current) return 'dropped';
+    const now = launchContext.current;
+    const clear = () => setInlineLaunch((value) => value === record ? null : value);
+    // A dropped reply leaves the saved launch for Check launch, as StartSheet does.
+    if (now.entry !== launchEntry || !now.manage || !sameTarget(agent, now.currentRef)) {
+      clear();
+      return 'dropped';
+    }
+    if (outcome.recover) {
+      clear();
+      setSheet({ type: operation, agent, entry: launchEntry });
+      return 'recover';
+    }
+    if (outcome.launch) {
+      clear();
+      setPendingLaunch({ launch: outcome.launch, entry: launchEntry });
+      refreshAgents();
+      return 'launched';
+    }
+    const message = describeError(outcome.reply);
+    if (now.toolbar) {
+      setInlineLaunch((value) => value === record ? { ...record, phase: 'error', message } : value);
+    } else {
+      clear();
+      env.toast(message);
+    }
+    return 'error';
+  }
   const scope = useMemo(() => actions && currentRef ? { target: currentRef } : null,
     [actions, store?.run, currentRef?.id, currentRef?.kind, currentRef?.session_id]);
 
@@ -771,9 +1079,13 @@ export function DetailView({ env, route, implicit, showBack, sectionReturn, grou
           onClick=${() => { if (beforeResize.current) beforeResize.current(); setInformationOpen((open) => !open); }}>
           <span aria-hidden="true">ⓘ</span>
         </button>
-        ${actions && currentRef ? html`<button type="button" class="icon-button" id="overflow-button" aria-label="More actions" aria-haspopup="dialog"
-          onClick=${() => setSheet({ type: 'overflow' })}>⋯</button>` : null}
+        ${actions && currentRef && !wide ? html`<button type="button" class="icon-button" id="overflow-button" aria-label="More actions" aria-haspopup="dialog"
+          ref=${overflowButton} onClick=${() => setSheet({ type: 'overflow' })}>⋯</button>` : null}
       </div>
+      ${toolbarKey !== null ? html`<${ActionToolbar} key=${toolbarKey} env=${env} live=${live} target=${currentRef} manage=${manage}
+        interrupt=${interrupt} onTargetGone=${onTargetGone} setSheet=${setSheet} entry=${entry}
+        stopRef=${toolbarStop} hadFocusRef=${toolbarHadFocus}
+        launch=${inlineLaunch && sameTarget(inlineLaunch.agent, currentRef) ? inlineLaunch : null} startLaunch=${startInlineLaunch} />` : null}
       <section id="detail-information" class="detail-information" aria-label="Agent information" tabindex="0" hidden=${!informationOpen}>
         <div class="information-body">
           ${store && store.meta.header_html ? html`<${ServerHtml} html=${store.meta.header_html} class="header-html" id="detail-header-html" />`
@@ -831,19 +1143,22 @@ export function DetailView({ env, route, implicit, showBack, sectionReturn, grou
     ${((route.bind && !scoped && !live) || scopedRecovery) ? html`<${StaleSubmissions} env=${env}
       agentId=${route.id} scoped=${recoverScoped} dock=${true} />` : null}
     ${actions && sheet?.type === 'overflow' ? html`<${OverflowSheet} env=${env} live=${live} target=${currentRef} onClose=${() => setSheet(null)}
+      fallbackFocusRef=${sheetFallback}
       onManage=${manage ? (type) => setSheet({ type, agent: currentRef, entry }) : null}
       onInterrupt=${() => setSheet({ type: 'interrupt' })} onKeys=${() => setSheet({ type: 'keys' })} onTargetGone=${onTargetGone} />` : null}
     ${manage && ['dupe', 'fork'].includes(sheet?.type) && sheet.entry === entry && sameTarget(sheet.agent, currentRef) ? html`<${StartSheet}
-      env=${env} operation=${sheet.type} agent=${sheet.agent} onClose=${() => setSheet(null)}
+      env=${env} operation=${sheet.type} agent=${sheet.agent} onClose=${() => setSheet(null)} fallbackFocusRef=${sheetFallback}
       onLaunched=${(launch) => { setPendingLaunch({ launch, entry: sheet.entry }); setSheet(null); refreshAgents(); }} />` : null}
     ${manage && sheet?.type === 'move' && sameTarget(sheet.agent, currentRef) ? html`<${MoveSheet} env=${env} live=${live} agent=${sheet.agent}
-      onClose=${() => setSheet(null)} onMove=${onMove} />` : null}
+      onClose=${() => setSheet(null)} onMove=${onMove} fallbackFocusRef=${sheetFallback} />` : null}
     ${manage && sheet?.type === 'close' && sameTarget(sheet.agent, currentRef) ? html`<${CloseSheet} env=${env} live=${live} agent=${sheet.agent}
-      onClose=${() => setSheet(null)} onCloseSubmit=${onCloseSubmit} />` : null}
+      onClose=${() => setSheet(null)} onCloseSubmit=${onCloseSubmit} fallbackFocusRef=${sheetFallback} />` : null}
     ${actions && sheet?.type === 'interrupt' ? html`<${ConfirmSheet} id="sheet-interrupt-confirm" title="Interrupt the agent?" danger=${true}
       message="This sends a single Esc key to the agent's terminal. It is not retried automatically."
-      confirmLabel="Send Esc" confirmId="action-interrupt-confirm" onClose=${() => setSheet(null)} onConfirm=${interrupt} />` : null}
-    ${actions && sheet?.type === 'keys' ? html`<${KeysSheet} env=${env} target=${currentRef} onClose=${() => setSheet(null)} onTargetGone=${onTargetGone} />` : null}
+      confirmLabel="Send Esc" confirmId="action-interrupt-confirm" onClose=${() => setSheet(null)} onConfirm=${interrupt}
+      fallbackFocusRef=${sheetFallback} />` : null}
+    ${actions && sheet?.type === 'keys' ? html`<${KeysSheet} env=${env} target=${currentRef} onClose=${() => setSheet(null)} onTargetGone=${onTargetGone}
+      fallbackFocusRef=${sheetFallback} />` : null}
     ${reader?.type === 'tools' ? html`<${ToolsReaderSheet} env=${env} item=${reader.item} tz=${tz}
       onClose=${() => setSheet(null)} inactive=${!!preview} />` : null}
     ${reader?.type === 'event' ? html`<${EventReaderSheet} env=${env} item=${reader.item} tz=${tz}

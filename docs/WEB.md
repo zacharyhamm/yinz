@@ -400,20 +400,28 @@ plugin configuration or secrets.
   the choices. **Cancel** keeps it available. If Yinz confirms the destination
   group closed, **Start in active group** opens a fresh submission for the
   serving session’s active group.
-- In **More actions**, **Dupe agent** starts a fresh conversation with the same
-  provider. **Fork agent…** lets you choose a different provider. Both open a
+- On phones, **More actions** offers **Dupe agent**, which starts a fresh
+  conversation with the same provider, and **Fork agent…**, which lets you
+  choose a different provider. At 720px and wider, the action toolbar's **Dupe**
+  starts at once and **Fork ▾** lists the other providers inline. Both open a
   new tab in the source agent’s group using its directory and execution host.
-  **Check launch** can recover either action from the same browser tab.
-- In a serving-session agent's **More actions** menu, **Move agent** shows its
+  Every Dupe and Fork saves its submission in the browser tab before sending it.
+  While a saved launch exists, Dupe and Fork open **Check launch** and
+  **Forget launch** instead of starting another agent, so either action can be
+  recovered from the same browser tab. A toolbar launch keeps its wait when the
+  window narrows.
+- In a serving-session agent's **More actions** menu (phones) or action toolbar
+  (720px and wider), **Move agent** (**Move**) shows its
   location and lets you choose a group and tab by name and ID. You can also
   create a tab in an existing group, or create a group and move into its first
   tab. Leave names blank to use the Yinz defaults. The pane and conversation
-  stay together and the detail view stays open. **Close agent** shows the agent
+  stay together and the detail view stays open. **Close agent** (**Close**) shows the agent
   and location for confirmation, closes the pane, and returns to Agents. Its
   recorded history stays available. Yinz refuses a close that would also close other panes. Peer agents retain their existing controls.
 - **Agent detail** (`#/a/<id>?run=<run>&tab=timeline|term|details`): a compact
-  title and labelled live state, **Back** on phones, **Agent information** (ⓘ), available
-  actions and three tabs. Agent information starts collapsed on phones and
+  title and labelled live state, **Back** on phones, **Agent information** (ⓘ), live
+  actions (**More actions** on phones, the action toolbar at 720px and wider)
+  and three tabs. Agent information starts collapsed on phones and
   desktop. Open it for the command palette's agent details: the complete server
   header (by default the live identity line with provider, state, host and pane,
   then Task, Project, Location, Started and Run or Session; custom hook output
@@ -464,10 +472,22 @@ plugin configuration or secrets.
   the exact link once the peer returns to retry with the original submission ID. Drafts
   saved before peer identity was recorded stay in browser storage without
   transferring to a peer composer.
-- **Actions sheet**: **Focus on desktop** (labeled with the target session for
-  peers), **Interrupt**, which sends `Esc` after you confirm, and **Send keys…**
-  for up to eight of the native keys. Native code exposes no restart, close or
-  spawn action.
+- **Actions sheet** (phones, below 720px): **Focus on desktop** (labeled with the
+  target session for peers), **Interrupt**, which sends `Esc` after you confirm
+  in a second sheet, and **Send keys…** for up to eight of the native keys.
+  Native code exposes no restart, close or spawn action.
+- **Action toolbar** (720px and wider): a toolbar under the title row replaces
+  More actions and the Interrupt confirmation sheet. It shows **Focus**
+  (**Focus → <session>** for peers; unavailable when the pane cannot be
+  selected), **Interrupt** and **Send keys**. The first Interrupt click turns
+  it into **Cancel** and **Send Esc**. Only Send Esc sends a single `Esc`.
+  Cancel, Escape, a change of agent or leaving the toolbar cancels it. For
+  agents in the serving session it also shows **Move**, **Dupe**, **Fork ▾**
+  (an inline provider choice with **Cancel**) and **Close**. Send keys, Move
+  and Close open their sheets. Peers show a note that management belongs to
+  their session, and stored runs and unavailable agents show no toolbar. The
+  toolbar is one Tab stop; the arrow keys, Home and End move between its
+  controls.
 
 Peer Term, keys, prompts and **Focus on desktop** use the scanned session
 socket and check the running Screen instance, pane, provider and conversation.

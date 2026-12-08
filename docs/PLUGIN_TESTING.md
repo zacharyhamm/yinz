@@ -411,6 +411,15 @@ viewports in both themes, the collapsed header (including tabs) must be ≤96px,
 the idle empty-draft composer ≤64px, and the healthy timeline ≥450px/650px.
 At 393×852, both the default and eight-key Term layouts fit in one row with
 fully visible labels and 44px touch targets.
+The `action toolbar` scenarios cover the detail toolbar at 720px and wider:
+local, peer, gone and stored-run visibility, the 719px and 720px boundary with
+focus and sheet hand-off across resizes, the inline two-step Interrupt
+(Cancel, Escape, double-clicks, `target_changed` and identity changes), shared
+Focus outcomes, Dupe and Fork submission persistence, saved-launch recovery and
+launch ownership across resizes and retargets, fit and header clearance at
+split and desktop widths (armed, Fork strip, banners, information and enlarged
+text), contrast and roving keyboard focus. At 1024px the collapsed header
+budget adds one toolbar row.
 These budgets exclude actual safe-area insets and warning/submission panels.
 The runner verifies media emulation again after native login/navigation.
 
