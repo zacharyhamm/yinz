@@ -620,6 +620,7 @@ impl super::AgentController {
 
     pub fn detach_agent_controls(&mut self, host: &impl AgentHost, client: ClientId) {
         self.detach_parked(client);
+        self.detach_web_terminal_waits(client);
         for operation in self.agent_draft_clears.values_mut() {
             if matches!(operation.client, Some(Reply::Client(id)) if id == client) {
                 operation.client = None;

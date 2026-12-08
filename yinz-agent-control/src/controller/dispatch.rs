@@ -155,6 +155,9 @@ fn observe_hook(
 pub fn tick(session: &mut impl AgentSession, now: Instant) {
     let (agents, host) = session.agents_and_host();
     agents.expire_web_snapshots(host, now);
+    // The screen ticks before every receive, so a read parked behind a PTY batch is
+    // answered in the turn after the bytes land.
+    agents.release_web_terminal_waits(host, now);
     for pane in session.agents_and_host().0.expire_claude_observations(now) {
         publish_observation(session, pane);
     }

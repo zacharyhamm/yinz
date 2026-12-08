@@ -491,6 +491,9 @@ pub trait TerminalPaneOps: TerminalPaneIo {
         after: Option<&str>,
     ) -> Option<yinz_types::agent::control::TerminalFrame>;
     fn clear_web_terminal_snapshot(&mut self);
+    /// Whether `web_terminal_frame(after)` would now return a snapshot or new output.
+    /// Reading has no side effects, so the screen can test parked readers every turn.
+    fn web_terminal_has_update(&self, after: Option<&str>) -> bool;
     fn dump_screen_with_ansi(&self, full: bool, client_id: Option<ClientId>) -> String;
     fn update_agent_theme_mapping(&mut self, mapping: yinz_types::agent::theme::AgentThemeMapping);
     fn update_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>);

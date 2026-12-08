@@ -4471,3 +4471,50 @@ fn web_terminal_multipart_snapshot_restarts_after_kitty_placement() {
         replacement
     );
 }
+
+#[test]
+fn web_terminal_has_update_predicts_whether_the_next_read_has_content() {
+    let mut pane = make_web_terminal_pane(8, 4);
+    // Without a log or a cursor the next read is a snapshot.
+    assert!(pane.web_terminal_has_update(None));
+    assert!(pane.web_terminal_has_update(Some("g:0")));
+    let first = pane.web_terminal_frame(None).unwrap();
+    assert!(!pane.web_terminal_has_update(Some(&first.cursor)));
+    assert!(pane.web_terminal_has_update(None));
+    // Another generation or a malformed cursor reads a snapshot.
+    let offset = first.cursor.rsplit_once(':').unwrap().1;
+    assert!(pane.web_terminal_has_update(Some(&format!("other:{offset}"))));
+    assert!(pane.web_terminal_has_update(Some("malformed")));
+
+    pane.handle_pty_bytes(b"ab".to_vec());
+    assert!(pane.web_terminal_has_update(Some(&first.cursor)));
+    let delta = pane.web_terminal_frame(Some(&first.cursor)).unwrap();
+    assert!(!delta.snapshot && !delta.data.is_empty());
+    assert!(!pane.web_terminal_has_update(Some(&delta.cursor)));
+    assert!(pane
+        .web_terminal_frame(Some(&delta.cursor))
+        .unwrap()
+        .data
+        .is_empty());
+
+    // An overrun reader is behind the live end and reads a snapshot.
+    pane.handle_pty_bytes(vec![b'x'; 65537]);
+    assert!(pane.web_terminal_has_update(Some(&delta.cursor)));
+}
+
+#[test]
+fn web_terminal_has_update_reports_pending_snapshot_parts() {
+    let mut pane = make_pane_with_multipart_web_snapshot();
+    let first = pane.web_terminal_frame(None).unwrap();
+    assert!(first.snapshot_continues);
+    assert!(pane.web_terminal_has_update(Some(&first.cursor)));
+    let mut cursor = first.cursor;
+    loop {
+        let part = pane.web_terminal_frame(Some(&cursor)).unwrap();
+        cursor = part.cursor;
+        if !part.snapshot_continues {
+            break;
+        }
+    }
+    assert!(!pane.web_terminal_has_update(Some(&cursor)));
+}

@@ -163,6 +163,12 @@ impl AgentHost for ScreenCore {
             .web_terminal_frame(after)
     }
 
+    fn web_terminal_has_update(&self, pane: PaneId, after: Option<&str>) -> bool {
+        self.tab_containing_pane(pane)
+            .and_then(|tab| tab.get_terminal(pane))
+            .is_none_or(|target| target.web_terminal_has_update(after))
+    }
+
     fn clear_web_terminal_snapshot(&mut self, pane: PaneId) {
         if let Some(target) = self
             .tab_containing_pane_mut(pane)

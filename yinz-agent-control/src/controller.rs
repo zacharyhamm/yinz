@@ -354,6 +354,7 @@ impl AgentController {
                     .values()
                     .map(|deadline| deadline.saturating_duration_since(now)),
             )
+            .chain(self.web_terminal_wait_deadline(now))
             .chain(self.unconfirmed_deadlines(now))
             .chain(self.parked_deadlines(now))
             // A result recorded later in the same tick (a retired unconfirmed claim or a
@@ -679,6 +680,7 @@ pub struct AgentController {
     /// Prompts waiting behind a live claim on the same pane, in arrival order.
     agent_parked_prompts: HashMap<PaneId, parked::ParkedQueue>,
     web_snapshot_deadlines: HashMap<PaneId, Instant>,
+    web_terminal_waits: Vec<request::TerminalWait>,
     agent_draft_clears: HashMap<PaneId, DraftClear>,
     agent_terminal_claims: HashMap<PaneId, (u64, String, String)>,
     closed_agent_submissions: std::collections::VecDeque<(

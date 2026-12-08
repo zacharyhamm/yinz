@@ -157,6 +157,9 @@ impl WebTerminalInput {
     }
 }
 
+/// Longest `WebAgentAction::TerminalWait` hold, below every web control timeout.
+pub const MAX_TERMINAL_WAIT_MS: u32 = 20_000;
+
 /// Closed web control surface. A distinct wire variant fails closed on older peers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum WebAgentAction {
@@ -175,6 +178,13 @@ pub enum WebAgentAction {
     },
     TerminalInput {
         data: WebTerminalInput,
+    },
+    /// Like `Terminal`, but the owning screen holds the read for up to `wait_ms`
+    /// until the pane has output past `after`, and then replies with the delta.
+    /// A timed-out read replies with an empty delta.
+    TerminalWait {
+        after: Option<String>,
+        wait_ms: u32,
     },
     /// Read-only check of the owning Screen, accepted only under WebPeerGuarded.
     VerifyFocus,
@@ -287,7 +297,14 @@ impl WebAgentAction {
             },
             Self::Terminal {
                 after: Some(cursor),
+            }
+            | Self::TerminalWait {
+                after: Some(cursor),
+                ..
             } if cursor.len() > 64 => Err("invalid terminal cursor"),
+            Self::TerminalWait { wait_ms, .. } if !(1..=MAX_TERMINAL_WAIT_MS).contains(wait_ms) => {
+                Err("terminal wait must be 1 to 20000 ms")
+            },
             Self::TerminalInput { data } => data.validate(),
             Self::Read { lines } if !(1..=200).contains(lines) => Err("lines must be 1 to 200"),
             Self::SendKeys { keys }
@@ -313,7 +330,7 @@ impl WebAgentAction {
     pub fn lower(self, pane_id: PaneId, session_id: String) -> Result<AgentRequest, String> {
         self.validate().map_err(str::to_owned)?;
         Ok(match self {
-            Self::Terminal { .. } | Self::TerminalInput { .. } => {
+            Self::Terminal { .. } | Self::TerminalWait { .. } | Self::TerminalInput { .. } => {
                 return Err("Terminal access requires an owning screen guard".into())
             },
             Self::SubmissionStatus { .. } => {

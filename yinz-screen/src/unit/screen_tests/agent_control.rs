@@ -18981,6 +18981,68 @@ fn web_terminal_expires_idle_snapshot_even_if_the_pane_produces_no_output() {
 }
 
 #[test]
+fn web_terminal_wait_answers_after_pty_output_for_local_and_peer_readers() {
+    use crate::screen::agent_control::Reply;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use yinz_agent_control::host::AgentHost;
+    use yinz_types::agent::control::WebAgentAction;
+    let (mut screen, messages, _) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    let instance = screen.core.instance_id.to_string();
+    let first = screen.core.web_terminal_frame(PANE, None).unwrap();
+    let now = Instant::now();
+    let mut cursor = first.cursor;
+    for (peer, output) in [(false, &b"local"[..]), (true, &b"peer"[..])] {
+        let action = WebAgentAction::TerminalWait {
+            after: Some(cursor.clone()),
+            wait_ms: 5000,
+        };
+        let request = if peer {
+            AgentRequest::WebPeerGuarded {
+                expected_instance: instance.clone(),
+                pane_id: PANE,
+                expected_kind: "codex".into(),
+                expected_session_id: "conversation".into(),
+                action,
+            }
+        } else {
+            guarded_codex_terminal(action)
+        };
+        screen.agent_control_at(request, Reply::Client(CLIENT), now);
+        screen.refresh_agent_controls_at(now);
+        assert!(replies(&messages, CLIENT).is_empty(), "idle read parks");
+        assert!(screen
+            .agents
+            .agent_control_deadline_at(now)
+            .is_some_and(|wake| wake <= Duration::from_secs(5)));
+        screen
+            .tab_containing_pane_mut(PANE)
+            .unwrap()
+            .handle_pty_bytes(TerminalId::new(7), output.to_vec())
+            .unwrap();
+        screen.refresh_agent_controls_at(now);
+        let mut answered = replies(&messages, CLIENT);
+        assert_eq!(answered.len(), 1);
+        let frame = answered.pop().unwrap().terminal.unwrap();
+        assert!(!frame.snapshot);
+        assert_eq!(STANDARD.decode(frame.data).unwrap(), output);
+        cursor = frame.cursor;
+    }
+    // A read that times out returns an empty delta at the same cursor.
+    screen.agent_control_at(
+        guarded_codex_terminal(WebAgentAction::TerminalWait {
+            after: Some(cursor.clone()),
+            wait_ms: 5000,
+        }),
+        Reply::Client(CLIENT),
+        now,
+    );
+    screen.refresh_agent_controls_at(now + Duration::from_secs(5));
+    let frame = replies(&messages, CLIENT).pop().unwrap().terminal.unwrap();
+    assert_eq!((frame.cursor, frame.data), (cursor, String::new()));
+}
+
+#[test]
 fn web_terminal_mouse_batches_preserve_the_pending_submission() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use yinz_types::agent::control::WebAgentAction;

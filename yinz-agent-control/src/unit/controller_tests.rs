@@ -23,6 +23,15 @@ struct RecordingHost {
     trace: RefCell<Vec<&'static str>>,
     replies: RefCell<Vec<AgentResponse>>,
     events: RefCell<Vec<serde_json::Value>>,
+    /// Bytes of PTY output the fake web terminal log has recorded, under cursor `g:<n>`.
+    web_output: std::cell::Cell<u64>,
+}
+
+fn web_offset(after: Option<&str>) -> u64 {
+    after
+        .and_then(|cursor| cursor.strip_prefix("g:"))
+        .and_then(|offset| offset.parse().ok())
+        .unwrap_or(0)
 }
 
 impl RecordingHost {
@@ -48,6 +57,7 @@ impl RecordingHost {
             trace: Default::default(),
             replies: Default::default(),
             events: Default::default(),
+            web_output: Default::default(),
         }
     }
 }
@@ -58,13 +68,26 @@ impl AgentHost for RecordingHost {
 
     fn web_terminal_frame(
         &mut self,
-        _pane: PaneId,
-        _after: Option<&str>,
+        pane: PaneId,
+        after: Option<&str>,
     ) -> Option<yinz_types::agent::control::TerminalFrame> {
-        None
+        let output = self.web_output.get();
+        (pane == self.pane).then(|| yinz_types::agent::control::TerminalFrame {
+            cols: 80,
+            rows: 24,
+            cursor: format!("g:{output}"),
+            snapshot: false,
+            snapshot_continues: false,
+            supports_kitty_keyboard_protocol: false,
+            data: "x".repeat(output.saturating_sub(web_offset(after)) as usize),
+        })
     }
 
     fn clear_web_terminal_snapshot(&mut self, _pane: PaneId) {}
+
+    fn web_terminal_has_update(&self, pane: PaneId, after: Option<&str>) -> bool {
+        pane != self.pane || web_offset(after) != self.web_output.get()
+    }
 
     fn write_web_terminal_bytes(
         &mut self,
@@ -1224,4 +1247,96 @@ fn replacing_the_provider_retires_its_native_waits_and_blocks_old_replays() {
     assert!(!agents.agent_dialog_inputs.contains_key(&pane));
     assert!(!agents.agent_clear_inputs.contains_key(&pane));
     assert!(!agents.claude.permission_waits.contains_key(&pane));
+}
+
+#[test]
+fn terminal_waits_hold_until_output_deadline_or_target_change() {
+    use std::time::Duration;
+    use yinz_types::agent::control::WebAgentAction;
+    let mut agents = AgentController::default();
+    let mut host = RecordingHost::new();
+    // A live agent process makes the guarded identity resolvable.
+    host.live_input = true;
+    let pane = host.pane;
+    let client = Reply::Client(ClientId::from(2));
+    let wait = |after: &str| AgentRequest::WebGuarded {
+        pane_id: pane,
+        expected_kind: "claude".into(),
+        expected_session_id: "old".into(),
+        action: WebAgentAction::TerminalWait {
+            after: Some(after.into()),
+            wait_ms: 1000,
+        },
+    };
+    let replies = |host: &RecordingHost| host.replies.borrow().len();
+    let last = |host: &RecordingHost| host.replies.borrow().last().cloned().unwrap();
+    let start = Instant::now();
+
+    // A read at the live end parks, and its deadline wakes the screen.
+    assert!(agents
+        .handle(&mut host, wait("g:0"), client.clone(), start)
+        .is_none());
+    assert_eq!(replies(&host), 0, "{:?}", host.replies.borrow().last());
+    assert!(agents
+        .agent_control_deadline_at(start)
+        .is_some_and(|wake| wake <= Duration::from_secs(1)));
+    agents.release_web_terminal_waits(&mut host, start + Duration::from_millis(500));
+    assert_eq!(replies(&host), 0, "no output, no deadline: still parked");
+
+    // New output answers it with the delta.
+    host.web_output.set(3);
+    agents.release_web_terminal_waits(&mut host, start + Duration::from_millis(600));
+    assert_eq!(replies(&host), 1);
+    let response = last(&host);
+    assert_eq!(response.outcome, AgentOutcome::Ok);
+    let frame = response.terminal.unwrap();
+    assert_eq!((frame.cursor.as_str(), frame.data.as_str()), ("g:3", "xxx"));
+    assert!(agents.web_terminal_waits.is_empty());
+
+    // A read behind the live end is answered at once.
+    assert!(agents
+        .handle(&mut host, wait("g:1"), client.clone(), start)
+        .is_none());
+    assert_eq!(replies(&host), 2);
+    assert_eq!(last(&host).terminal.unwrap().data, "xx");
+
+    // The deadline answers an idle read with an empty delta.
+    assert!(agents
+        .handle(&mut host, wait("g:3"), client.clone(), start)
+        .is_none());
+    agents.release_web_terminal_waits(&mut host, start + Duration::from_millis(1000));
+    assert_eq!(replies(&host), 3);
+    let frame = last(&host).terminal.unwrap();
+    assert_eq!((frame.cursor.as_str(), frame.data.as_str()), ("g:3", ""));
+
+    // A pane that disappears answers its reader with target_changed.
+    assert!(agents
+        .handle(&mut host, wait("g:3"), client.clone(), start)
+        .is_none());
+    host.pane = PaneId::Terminal(TerminalId::new(8));
+    agents.release_web_terminal_waits(&mut host, start);
+    assert_eq!(replies(&host), 4);
+    assert_eq!(last(&host).outcome, AgentOutcome::TargetChanged);
+    host.pane = pane;
+
+    // Detaching the client drops its parked reads without a reply.
+    assert!(agents
+        .handle(&mut host, wait("g:3"), client.clone(), start)
+        .is_none());
+    agents.detach_web_terminal_waits(ClientId::from(2));
+    assert!(agents.web_terminal_waits.is_empty());
+    assert_eq!(replies(&host), 4);
+
+    // Past the cap, a read is answered at once instead of parking.
+    for _ in 0..super::request::MAX_TERMINAL_WAITS {
+        assert!(agents
+            .handle(&mut host, wait("g:3"), client.clone(), start)
+            .is_none());
+    }
+    assert_eq!(replies(&host), 4);
+    assert!(agents
+        .handle(&mut host, wait("g:3"), client.clone(), start)
+        .is_none());
+    assert_eq!(replies(&host), 5);
+    assert_eq!(last(&host).terminal.unwrap().data, "");
 }

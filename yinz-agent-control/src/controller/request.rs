@@ -63,7 +63,64 @@ pub(in crate::controller) enum Completion {
         response: Box<AgentResponse>,
     },
 }
+/// Parked `TerminalWait` reads, across all panes. Beyond this, a wait is answered at once.
+pub(in crate::controller) const MAX_TERMINAL_WAITS: usize = 32;
+
+/// A `TerminalWait` read held until its pane has output past `after`, its deadline
+/// passes, or the pane goes away. Release replays it as a guarded `Terminal` read, so
+/// identity, scrollback and snapshot handling match an immediate read.
+pub(in crate::controller) struct TerminalWait {
+    client: Reply,
+    pane: PaneId,
+    expected_kind: String,
+    expected_session_id: String,
+    after: Option<String>,
+    deadline: Instant,
+}
+
 impl super::AgentController {
+    pub(in crate::controller) fn release_web_terminal_waits(
+        &mut self,
+        host: &mut impl AgentHost,
+        now: Instant,
+    ) {
+        if self.web_terminal_waits.is_empty() {
+            return;
+        }
+        let ready: Vec<_> = self
+            .web_terminal_waits
+            .extract_if(.., |wait| {
+                now >= wait.deadline
+                    || host.web_terminal_has_update(wait.pane, wait.after.as_deref())
+            })
+            .collect();
+        for wait in ready {
+            let request = AgentRequest::WebGuarded {
+                pane_id: wait.pane,
+                expected_kind: wait.expected_kind,
+                expected_session_id: wait.expected_session_id,
+                action: WebAgentAction::Terminal { after: wait.after },
+            };
+            // A guarded terminal read always completes within this turn.
+            let _ = self.handle(host, request, wait.client, now);
+        }
+    }
+
+    pub(in crate::controller) fn web_terminal_wait_deadline(
+        &self,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.web_terminal_waits
+            .iter()
+            .map(|wait| wait.deadline.saturating_duration_since(now))
+            .min()
+    }
+
+    pub(in crate::controller) fn detach_web_terminal_waits(&mut self, client: ClientId) {
+        self.web_terminal_waits
+            .retain(|wait| !matches!(wait.client, Reply::Client(id) if id == client));
+    }
+
     pub(super) fn expire_web_snapshots(&mut self, host: &mut impl AgentHost, now: Instant) {
         for (pane, _) in self
             .web_snapshot_deadlines
@@ -205,6 +262,7 @@ impl super::AgentController {
                 if matches!(
                     action,
                     WebAgentAction::Terminal { .. }
+                        | WebAgentAction::TerminalWait { .. }
                         | WebAgentAction::TerminalInput { .. }
                         | WebAgentAction::SendKeys { .. }
                 ) && host.terminal_output_paused(pane_id)
@@ -275,6 +333,28 @@ impl super::AgentController {
                         }
                         self.agent_reply(host, &client, response);
                         return None;
+                    },
+                    WebAgentAction::TerminalWait { after, wait_ms } => {
+                        if self.web_terminal_waits.len() < MAX_TERMINAL_WAITS
+                            && !host.web_terminal_has_update(pane_id, after.as_deref())
+                        {
+                            self.web_terminal_waits.push(TerminalWait {
+                                client,
+                                pane: pane_id,
+                                expected_kind,
+                                expected_session_id,
+                                after,
+                                deadline: now + Duration::from_millis(wait_ms.into()),
+                            });
+                            return None;
+                        }
+                        let request = WebGuarded {
+                            pane_id,
+                            expected_kind,
+                            expected_session_id,
+                            action: WebAgentAction::Terminal { after },
+                        };
+                        return self.handle(host, request, client, now);
                     },
                     WebAgentAction::TerminalInput { data } => {
                         let response = self.web_terminal_input(host, pane_id, &status, data);

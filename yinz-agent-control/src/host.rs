@@ -56,6 +56,9 @@ pub trait AgentHost {
         after: Option<&str>,
     ) -> Option<yinz_types::agent::control::TerminalFrame>;
     fn clear_web_terminal_snapshot(&mut self, pane: PaneId);
+    /// Whether a parked web terminal read on `pane` should be answered now. A missing
+    /// pane counts as an update so the reader learns its target changed.
+    fn web_terminal_has_update(&self, pane: PaneId, after: Option<&str>) -> bool;
     fn write_web_terminal_bytes(
         &mut self,
         pane: PaneId,

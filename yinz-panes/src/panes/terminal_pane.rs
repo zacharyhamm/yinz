@@ -1552,6 +1552,24 @@ impl TerminalPaneOps for TerminalPane {
             log.snapshot = None;
         }
     }
+    fn web_terminal_has_update(&self, after: Option<&str>) -> bool {
+        let (Some(log), Some(after)) = (&self.web_terminal, after) else {
+            // No log or no cursor: the next read starts with a snapshot.
+            return true;
+        };
+        if log
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.continuation_offset(after).is_some())
+        {
+            return true;
+        }
+        // Mirrors WebTerminalLog::suffix: another generation or offset reads a snapshot,
+        // and an offset behind `end` reads a delta.
+        after.rsplit_once(':').is_none_or(|(generation, offset)| {
+            generation != log.generation || offset.parse::<u64>().ok() != Some(log.end)
+        })
+    }
     fn dump_screen_with_ansi(&self, full: bool, _client_id: Option<ClientId>) -> String {
         self.grid.dump_screen_with_ansi(full)
     }
