@@ -2011,17 +2011,25 @@ async function issueCardLabels(open) {
   }
 }
 
-async function issueHeaderFocus(open) {
-  const { page, fx } = await open();
+async function issueHeaderFocus(open, width) {
+  const { page, fx } = await open(width ? { viewport: { width, height: 800 } } : {});
   fx.header = 'issue';
-  await openDetail(page);
-  await page.click('#tab-details');
-  await until('Details tab selected', () => hashOf(page) === detailHash('run-7', 'details'));
-  await disclosure(page, true);
-  await page.focus('#detail-information');
-  await page.keyboard.press('Tab');
   const link = page.getByRole('link', { name: 'SW-347', exact: true });
-  check(await isFocused(link), 'Tab did not reach the issue link');
+  if (width) {
+    // The Right Inspector's Info card hosts the same header markup.
+    await openDetail(page, detailHash('run-7', 'details'));
+    await expectInspector(page, true, `tab=details opens the inspector at ${width}px`);
+    await textUntil(page, '#detail-inspector #detail-header-html', 'SW-347', 'issue link in the inspector');
+    await link.focus();
+  } else {
+    await openDetail(page);
+    await page.click('#tab-details');
+    await until('Details tab selected', () => hashOf(page) === detailHash('run-7', 'details'));
+    await disclosure(page, true);
+    await page.focus('#detail-information');
+    await page.keyboard.press('Tab');
+    check(await isFocused(link), 'Tab did not reach the issue link');
+  }
 
   fx.live.activity = 'Reviewing the changes';
   await fixturePoll(page, fx);
@@ -8768,7 +8776,8 @@ async function main() {
   }
   await scenario('detail disclosure fallbacks and quota discovery', detailFallbacks);
   await scenario('pane annotation card link names', issueCardLabels);
-  await scenario('pane annotation header link keyboard focus', issueHeaderFocus);
+  await scenario('pane annotation header link keyboard focus', (open) => issueHeaderFocus(open));
+  await scenario('pane annotation header link keyboard focus in the inspector', (open) => issueHeaderFocus(open, 1440));
   for (const width of [320, 390]) for (const scheme of ['light', 'dark']) {
     await scenario(`detail safety ${width}px ${scheme}`, (open) => detailSafety(open, width, scheme));
   }
