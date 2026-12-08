@@ -22199,6 +22199,40 @@ fn held_prompt_is_refused_when_its_queue_time_runs_out() {
 }
 
 #[test]
+fn a_held_prompt_behind_a_longer_lived_one_is_refused_when_its_own_time_runs_out() {
+    let (mut screen, messages, writes) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
+    finish_paste(&writes);
+    for (client, id, timeout) in [(2, "first", 60_000), (3, "second", 10_000)] {
+        let mut held = text_prompt(id, id, true);
+        if let AgentRequest::Prompt { timeout_ms, .. } = &mut held {
+            *timeout_ms = timeout;
+        }
+        screen.agent_control(held, ClientId::new(client));
+        assert!(replies(&messages, ClientId::new(client)).is_empty(), "{id}");
+    }
+    let delivered = Instant::now();
+    screen.refresh_agent_controls_at(delivered);
+    screen.refresh_agent_controls_at(delivered + Duration::from_millis(600));
+    assert_eq!(finish_paste(&writes), b"\r");
+    let expired = Instant::now() + Duration::from_millis(5_100);
+    screen.refresh_agent_controls_at(expired);
+    let refused = replies(&messages, ClientId::new(3)).pop().unwrap();
+    assert_eq!(refused.outcome, AgentOutcome::Rejected);
+    assert_eq!(refused.prompt_delivery, Some(PromptDelivery::NotSent));
+    assert_eq!(refused.submission_id.as_deref(), Some("second"));
+    assert!(
+        replies(&messages, ClientId::new(2)).is_empty(),
+        "the longer-lived head is still held"
+    );
+    // The expired prompt no longer holds the wake deadline in the past.
+    let wake = screen.agents.agent_control_deadline_at(expired).unwrap();
+    assert!(wake > Duration::from_secs(1), "{wake:?}");
+    assert!(finish_paste(&writes).is_empty());
+}
+
+#[test]
 fn held_prompts_are_cancelled_without_writing() {
     for cause in ["input", "replacement", "overflow", "retry"] {
         let (mut screen, messages, writes) = setup("codex");

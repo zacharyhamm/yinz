@@ -10,6 +10,8 @@ use super::*;
 /// caller still observes its acknowledgement. Shorter timeouts are never held.
 pub(in crate::controller) const PARK_RELEASE_BUDGET: Duration = Duration::from_secs(5);
 const PARK_LIMIT: usize = 8;
+const PARK_EXPIRED_MESSAGE: &str =
+    "the earlier submission was still unresolved when this prompt's queue time ran out";
 
 pub(in crate::controller) struct PromptRequest {
     pub client: Reply,
@@ -116,7 +118,7 @@ impl super::AgentController {
         let identical = || {
             self.identical_unconfirmed(pane, observation).map(|old| PromptGate::Reject {
                 outcome: AgentOutcome::Rejected,
-                message: format!("earlier submission {old} with the same text was never confirmed, so its late acceptance could not be told apart from this prompt; change the text, wait for it with agent wait {pane} --submission {old}, or discard it"),
+                message: format!("earlier submission {old} with the same text was never confirmed, so its late acceptance could not be told apart from this prompt; change the text, wait for it with agent wait {pane} --submission {old}, or discard it in the web app"),
                 unconfirmed: Some(old),
             })
         };
@@ -146,15 +148,25 @@ impl super::AgentController {
                     .iter()
                     .filter(|pending| pending.pane == pane && pending.not_ready_reason().is_some())
                     .collect();
-                if let Some(other) = blocking
-                    .iter()
-                    .find(|pending| !live_prompt(pending) && !pending.unconfirmed())
-                {
-                    return reject(
+                // An unconfirmed reset still blocks: its late acceptance would start another
+                // conversation under any prompt admitted past it. It can still settle or be
+                // discarded, so the refusal names it.
+                if let Some(other) = blocking.iter().find(|pending| {
+                    !live_prompt(pending) && (!pending.unconfirmed() || pending.clear)
+                }) {
+                    let (outcome, message) = not_ready_refusal(
                         other
                             .not_ready_reason()
                             .unwrap_or(NotReadyReason::PendingSubmission),
                     );
+                    return PromptGate::Reject {
+                        outcome,
+                        message: message.into(),
+                        unconfirmed: other
+                            .unconfirmed()
+                            .then(|| other.submission_id.clone())
+                            .flatten(),
+                    };
                 }
                 if let Some(first) = blocking.iter().find(|pending| live_prompt(pending)) {
                     match first.submission_id.clone() {
@@ -489,6 +501,36 @@ impl super::AgentController {
             );
             return;
         }
+        // Refuse every held prompt whose queue time ran out, wherever it waits: one behind a
+        // longer-lived head would otherwise outlive its own timeout and leave the wake
+        // deadline in the past, so the screen loop would spin until the head moved.
+        let expired = self
+            .agent_parked_prompts
+            .get_mut(&pane)
+            .map(|queue| {
+                let (expired, kept): (std::collections::VecDeque<_>, _) =
+                    std::mem::take(&mut queue.prompts)
+                        .into_iter()
+                        .partition(|parked| now + PARK_RELEASE_BUDGET >= parked.deadline);
+                queue.prompts = kept;
+                expired
+            })
+            .unwrap_or_default();
+        for parked in expired {
+            let origin = PromptOrigin {
+                client: parked.client,
+                submission_id: parked.submission_id,
+                released: Some(parked.blocker),
+            };
+            self.refuse_prompt(
+                host,
+                &origin,
+                pane,
+                AgentOutcome::Rejected,
+                PARK_EXPIRED_MESSAGE,
+                None,
+            );
+        }
         // A released prompt that is refused writes nothing and takes no input, so the next
         // held prompt can be tried in the same pass instead of waiting for another wake.
         let mut attempts = self
@@ -518,10 +560,7 @@ impl super::AgentController {
                 return false;
             };
             let refusal = if now + PARK_RELEASE_BUDGET >= head.deadline {
-                Some((
-                    AgentOutcome::Rejected,
-                    "the earlier submission was still unresolved when this prompt's queue time ran out",
-                ))
+                Some((AgentOutcome::Rejected, PARK_EXPIRED_MESSAGE))
             } else if self.agent_status(host, pane, None).is_none_or(|status| {
                 // A conversation that was not yet bound may bind while the prompt waits,
                 // as for a live claim; only a different bound conversation retargets.
@@ -564,6 +603,13 @@ impl super::AgentController {
             {
                 head.blocker = blocker;
             }
+            return false;
+        }
+        // A failed preparation keeps its draft clear, without its prompt, until every queued
+        // byte is acknowledged. Neither a reset nor explicit clearing can start while prompts
+        // are held, so that remnant is the earlier prompt's: wait for it instead of refusing
+        // this one as `clearing_draft`.
+        if self.agent_draft_clears.contains_key(&pane) {
             return false;
         }
         let Some(status) = self.agent_status(host, pane, None) else {
@@ -638,10 +684,13 @@ impl super::AgentController {
         if let Some(queue) = self.agent_parked_prompts.get_mut(&pane) {
             queue.yinz_revision = queue.yinz_revision.max(revision);
         }
-        // Refused: nothing is preparing, claimed or held again for it.
+        // Refused: nothing is preparing, claimed or held again for it. A submission waiter
+        // (`agent wait --submission`) for it is not a claim on the pane.
         !self.agent_draft_clears.contains_key(&pane)
             && !self.agent_controls.iter().any(|pending| {
-                pending.pane == pane && pending.submission_id.as_deref() == Some(released.as_str())
+                pending.pane == pane
+                    && (pending.prompt.is_some() || pending.command)
+                    && pending.submission_id.as_deref() == Some(released.as_str())
             })
             && self.parked_blocker(pane, &released).is_none()
     }

@@ -864,7 +864,9 @@ newer prompt. It no longer blocks the agent indefinitely:
 
 - **Different text** is admitted at once. The unconfirmed claim is superseded: it
   keeps observing its own late hooks, and its acceptance neither acknowledges nor
-  interrupts the newer prompt.
+  interrupts the newer prompt. An unconfirmed conversation reset is the exception:
+  its late acceptance would start another conversation, so every prompt is refused
+  behind it, naming it in `unconfirmed_submission`, until it settles or is discarded.
 - **Identical text** is refused, because its acceptance could not be told apart.
   The refusal names the earlier submission in `unconfirmed_submission`. Change the
   text, wait for it with `agent wait TARGET --submission ID`, or discard it.

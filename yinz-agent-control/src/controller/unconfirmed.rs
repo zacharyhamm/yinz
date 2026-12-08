@@ -149,10 +149,15 @@ impl super::AgentController {
             .and_then(|pending| pending.submission_id.clone())
     }
 
-    /// Let a prompt with different text past every unconfirmed claim on the pane.
+    /// Let a prompt with different text past every unconfirmed claim on the pane. An
+    /// unconfirmed reset is never superseded; the gate refuses prompts behind it.
     pub(in crate::controller) fn supersede_unconfirmed(&mut self, pane: PaneId, by: &str) {
         for pending in &mut self.agent_controls {
-            if pending.pane == pane && pending.unconfirmed() && !pending.superseded {
+            if pending.pane == pane
+                && pending.unconfirmed()
+                && !pending.clear
+                && !pending.superseded
+            {
                 pending.superseded = true;
                 log::info!(
                     "agent prompt claim superseded: submission={:?} pane={pane} by={by}",
@@ -193,7 +198,12 @@ impl super::AgentController {
             if let Some(outcome) = self
                 .submission(pane, submission_id)
                 .and_then(|submission| submission.result.as_ref())
-                .and_then(|result| serde_json::to_value(result.outcome).ok())
+                .and_then(|result| {
+                    serde_json::to_value(result.outcome)
+                        .context("serialize a retained submission outcome")
+                        .to_log()
+                        .ok()
+                })
                 .and_then(|value| value.as_str().map(str::to_owned))
             {
                 message.push_str(&format!(" It already ended as {outcome}."));

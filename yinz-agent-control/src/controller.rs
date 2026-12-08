@@ -356,6 +356,22 @@ impl AgentController {
             )
             .chain(self.unconfirmed_deadlines(now))
             .chain(self.parked_deadlines(now))
+            // A result recorded later in the same tick (a retired unconfirmed claim or a
+            // refused held prompt) must reach its submission waiters now, not at their timeout.
+            .chain(
+                self.agent_controls
+                    .iter()
+                    .any(|pending| {
+                        pending.prompt.is_none()
+                            && !pending.command
+                            && pending
+                                .submission_id
+                                .as_deref()
+                                .and_then(|id| self.submission(pending.pane, id))
+                                .is_some_and(|submission| submission.result.is_some())
+                    })
+                    .then_some(Duration::ZERO),
+            )
             .chain(self.agent_events.deadline())
             .chain(
                 self.claude_drain_at()
@@ -494,8 +510,10 @@ impl AgentController {
                     message.push_str(explanation);
                     // A claim whose write is still in flight is not yet unconfirmed; a failed
                     // write's completion is already closed and settles on the next pass.
+                    // An unconfirmed reset keeps blocking every prompt, so it gets no such hint.
                     if !prompt.acknowledged()
                         && !pending.resolved
+                        && !pending.clear
                         && (pending.delivery.is_none() || outcome == AgentOutcome::Failed)
                         && matches!(
                             outcome,

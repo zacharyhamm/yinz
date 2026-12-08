@@ -611,7 +611,13 @@ impl super::AgentController {
             return;
         }
         let steering = self.claude_steering(pane, &status.agent);
-        if steering && preserve_draft && !self.claude_steering_composer(host, pane) {
+        // A held prompt's composer is checked at release: the earlier prompt's paste may
+        // still occupy it now.
+        if !matches!(admission, PromptGate::Park { .. })
+            && steering
+            && preserve_draft
+            && !self.claude_steering_composer(host, pane)
+        {
             self.refuse_prompt(host, &origin, pane, AgentOutcome::Rejected, "preserving the draft requires a verified empty composer; retry without preserve-draft to replace it", None);
             return;
         }
