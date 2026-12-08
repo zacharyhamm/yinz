@@ -300,6 +300,7 @@ impl super::AgentController {
         }
         let input_revision = host.agent_input_revision(pane);
         let mut notification_report = false;
+        let mut applies_to_parent = true;
         let mut workers = self.agent_worker_waits.remove(&pane);
         let agent = if let Some(hook) = hook.filter(|hook| hook.is_worker()) {
             let Some(mut parent) = host.pane_agent(pane) else {
@@ -371,14 +372,18 @@ impl super::AgentController {
                     return Ok(false);
                 },
                 AgentReportState::Clear => None,
-                AgentReportState::Set(agent) => self.claude_report_parent(
-                    pane,
-                    &report.kind,
-                    hook,
-                    agent,
-                    input_revision,
-                    &mut notification_report,
-                ),
+                AgentReportState::Set(agent) => {
+                    let (parent, applies) = self.claude_report_parent(
+                        pane,
+                        &report.kind,
+                        hook,
+                        agent,
+                        input_revision,
+                        &mut notification_report,
+                    );
+                    applies_to_parent = applies;
+                    parent
+                },
             }
         };
         if agent.is_none() {
@@ -472,7 +477,8 @@ impl super::AgentController {
         }
         // Worker and Claude notification reports can overlay a question on an idle or
         // busy parent. Only the accepted foreground report may mint a delivery token.
-        let foreground = !notification_report
+        let foreground = applies_to_parent
+            && !notification_report
             && hook.is_none_or(|h| {
                 !h.archive_only
                     && !h.is_worker()

@@ -1912,6 +1912,7 @@ impl Screen {
                 tab_id: tab_index,
                 lifetime: std::sync::Arc::downgrade(&lifetime),
                 created: true,
+                controller_ref: None,
                 stack_controller: None,
             });
         let dispatched = self

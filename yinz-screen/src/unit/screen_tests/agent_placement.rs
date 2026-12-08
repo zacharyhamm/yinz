@@ -1209,6 +1209,82 @@ fn managed_and_direct_agents_restore_the_selected_three_columns_after_resize() {
 }
 
 #[test]
+fn controller_ref_placement_rechecks_identity_at_admission() {
+    use yinz_bus::agent_launch::LaunchGate;
+    use yinz_bus::os_input_output::{TerminalSource, TerminalSourceRef};
+    use yinz_types::agent::{control::AgentPlacement, launch::LaunchReason};
+    let reference = "123456abcdef";
+    for stack in [false, true] {
+        for state in ["moved", "closed", "reused"] {
+            let mut screen = small_screen();
+            let initial = TabId::new(0);
+            let moved = TabId::new(1);
+            tab_with_panes(&mut screen, initial, 1, 2);
+            tab_with_panes(&mut screen, moved, 10, 1);
+            let terminal_id = crate::TerminalId::new(1);
+            let controller = PaneId::Terminal(terminal_id);
+            let source = Arc::new(Mutex::new(Some(TerminalSource {
+                terminal_id,
+                reference: TerminalSourceRef::Supervisor(reference.into()),
+            })));
+            screen.core.bus.os_input = Some(Box::new(FakeInputOutput {
+                pane_source: source.clone(),
+                ..Default::default()
+            }));
+            let destination = screen
+                .resolve_launch_tab(
+                    AgentPlacement::ControllerRef {
+                        reference: reference.into(),
+                        stack,
+                    },
+                    None,
+                    CLIENT,
+                    None,
+                    &LaunchGate::new("test".into(), false),
+                )
+                .unwrap();
+            match state {
+                "moved" => {
+                    screen
+                        .break_multiple_panes_to_tab_with_id(vec![controller], moved, false, CLIENT)
+                        .unwrap();
+                },
+                "closed" => {
+                    screen
+                        .core
+                        .tabs
+                        .get_mut(&initial)
+                        .unwrap()
+                        .close_pane(controller, false, None);
+                },
+                _ => {
+                    source.lock().unwrap().as_mut().unwrap().reference =
+                        TerminalSourceRef::Supervisor("000000000000".into())
+                },
+            }
+            let (_completion, gate) = place_managed_agent(
+                &mut screen,
+                20,
+                ClientTabIndexOrPaneId::TabIndexNoFocus(initial),
+                Some(destination),
+                &mut PendingEvents::default(),
+            );
+            let worker_tab =
+                screen.tab_id_containing_pane(PaneId::Terminal(crate::TerminalId::new(20)));
+            if state == "moved" {
+                assert_eq!(worker_tab, Some(moved));
+            } else {
+                assert_eq!(worker_tab, None);
+                assert_eq!(
+                    gate.snapshot().revoked,
+                    Some(LaunchReason::ControllerClosed)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn source_based_launches_follow_the_source_and_clean_up_if_it_disappears() {
     use yinz_bus::os_input_output::{TerminalSource, TerminalSourceRef};
 

@@ -410,22 +410,36 @@ impl Screen {
                 .launch
                 .as_ref()
                 .filter(|gate| gate.snapshot().slot.is_none())
-                && let Some(controller) = c.agent_tab.as_ref().and_then(|t| t.stack_controller)
+                && let Some(target) = c.agent_tab.as_mut()
             {
-                if let Some(tab_id) = self.tab_id_containing_pane(controller)
-                    && let Some(tab) = self.core.tabs.get(&tab_id)
-                {
-                    let target = crate::route::AgentTabPlacement {
-                        tab_id,
-                        lifetime: std::sync::Arc::downgrade(&tab.agent_tab_lifetime),
-                        created: false,
-                        stack_controller: Some(controller),
-                    };
-                    gate.destination(target.clone());
-                    c.agent_tab = Some(target);
-                    client_or_tab_index = ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id);
+                let destination = if let Some(reference) = &target.controller_ref {
+                    Some(self.resolve_controller_destination(reference))
                 } else {
-                    gate.revoke(yinz_types::agent::launch::LaunchReason::ControllerClosed);
+                    target.stack_controller.map(|pane| {
+                        self.tab_id_containing_pane(pane)
+                            .map(|tab| (pane, tab))
+                            .ok_or(LaunchReason::ControllerClosed)
+                    })
+                };
+                match destination {
+                    Some(Ok((pane, tab_id))) => {
+                        target.tab_id = tab_id;
+                        target.lifetime =
+                            std::sync::Arc::downgrade(&self.core.tabs[&tab_id].agent_tab_lifetime);
+                        target.stack_controller = target.stack_controller.map(|_| pane);
+                        gate.destination(target.clone());
+                        client_or_tab_index = ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id);
+                    },
+                    Some(Err(reason)) => {
+                        gate.revoke(reason);
+                        let message =
+                            format!("controller unavailable during agent launch: {reason:?}");
+                        c.set_error_message(message.clone());
+                        pending.waiting_for_pane.remove(&pid);
+                        self.forget_unplaced_pane(pid, message);
+                        return Ok(());
+                    },
+                    None => {},
                 }
             }
             if let Some(target) = &c.agent_tab {
@@ -534,6 +548,7 @@ impl Screen {
                         tab_id: tab.id,
                         lifetime: std::sync::Arc::downgrade(&tab.agent_tab_lifetime),
                         created: c.created_tab_id == Some(tab.id),
+                        controller_ref: None,
                         stack_controller: None,
                     });
             }

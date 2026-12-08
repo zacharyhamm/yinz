@@ -644,6 +644,9 @@ pub struct AgentResponse {
     pub retained_submission: Option<RetainedSubmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closeout_target: Option<CloseoutFence>,
+    /// Screen verified the requested pane ref and excluded lifecycle workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ownership_verified: Option<bool>,
     /// Replay boundary for a successful capture, filtered to the controller pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_cursor: Option<String>,

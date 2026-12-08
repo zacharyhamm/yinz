@@ -23,6 +23,7 @@ pub struct AgentTabPlacement {
     pub tab_id: TabId,
     pub lifetime: std::sync::Weak<()>,
     pub created: bool,
+    pub controller_ref: Option<yinz_types::internal_ids::SupervisorId>,
     pub stack_controller: Option<PaneId>,
 }
 

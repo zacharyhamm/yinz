@@ -1631,6 +1631,7 @@ fn capture_controller_replays_events_after_the_captured_turn_boundary() {
     report(&mut screen, hook("SessionStart"));
     screen.agent_control(request.clone(), CLIENT);
     let no_turn = replies(&messages, CLIENT).pop().unwrap();
+    assert_eq!(no_turn.ownership_verified, Some(true));
     assert_eq!(no_turn.outcome, AgentOutcome::StatusUnavailable);
     assert!(no_turn.watch_cursor.is_none() && no_turn.closeout_target.is_none());
 
@@ -1725,6 +1726,71 @@ fn notify_if_yielded_matching_controller_questions_deliver_once() {
             "Review the plan"
         );
     }
+}
+
+#[test]
+fn notify_if_yielded_question_survives_an_older_claude_stop() {
+    for name in ["Stop", "StopFailure"] {
+        let (mut screen, messages) = guarded_controller("claude");
+        let request = question_request(&mut screen, &messages, "claude");
+        report_kind(
+            &mut screen,
+            "claude",
+            HookEvent {
+                prompt_id: Some("older".into()),
+                ..hook(name)
+            },
+        );
+        screen.agent_control(request, CLIENT);
+        assert_eq!(
+            replies(&messages, CLIENT)[0].outcome,
+            AgentOutcome::Ok,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn notify_if_yielded_question_requires_fresh_evidence_after_eviction() {
+    let (mut screen, messages) = guarded_controller("claude");
+    let request = question_request(&mut screen, &messages, "claude");
+    screen.publish_agent_event(
+        PANE,
+        "observation_uncertain",
+        json!({"turn_id":"turn","provider_prompt_id":"other","reason":"turn_tracking_limit"}),
+    );
+    screen.agent_control(request.clone(), CLIENT);
+    assert_eq!(replies(&messages, CLIENT)[0].outcome, AgentOutcome::Ok);
+    for index in 0..33 {
+        let hook = task_notification(&format!("background-{index}"), &["task"]);
+        let event = AgentEvent::from_hook(
+            "claude",
+            TerminalId::new(7),
+            &hook,
+            serde_json::to_string(&hook).unwrap(),
+        );
+        screen.observe_agent_event(&event, Some(&hook), None);
+    }
+    screen.agent_control(request, CLIENT);
+    assert_eq!(
+        replies(&messages, CLIENT)[0].outcome,
+        AgentOutcome::Rejected
+    );
+    // Flush the bounded watch batches before asking for a fresh question.
+    let mut lost = false;
+    loop {
+        let batch = events(&mut screen, &messages);
+        if batch.is_empty() {
+            break;
+        }
+        lost |= batch.iter().any(|event| {
+            event["reason"] == "turn_tracking_limit" && event["provider_prompt_id"] == "prompt"
+        });
+    }
+    assert!(lost);
+    let fresh = question_request(&mut screen, &messages, "claude");
+    screen.agent_control(fresh, CLIENT);
+    assert_eq!(replies(&messages, CLIENT)[0].outcome, AgentOutcome::Ok);
 }
 
 #[test]

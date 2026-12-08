@@ -578,7 +578,8 @@ else:
         yinz = self.bin / "yinz"
         target = {"pane_id": "terminal_3", "provider": "pi", "conversation": "c", "turn": "t", "server_instance": "s"}
         replies = [(None, False), ({"outcome": "failed"}, False), ({"outcome": "rejected"}, False),
-                   ({"outcome": "status_unavailable"}, True), ({"outcome": "ok", "closeout_target": target}, True)]
+                   ({"outcome": "status_unavailable"}, False),
+                   ({"outcome": "status_unavailable", "ownership_verified": True}, True), ({"outcome": "ok", "closeout_target": target}, True)]
         handoff = {"id": "stop", "status": "current", "decision": "blocked", "presentation": "Choose a provider"}
         self.env["TEST_DATA_JSON"] = json.dumps({"results": [handoff]})
         for reply, verified in replies:
@@ -702,7 +703,7 @@ if sys.argv[1:] == ["action", "context"]:
         sys.exit(1)
     print(json.dumps({{"session": "next" if moved else "dev", "pane": {{"pane_id": 7 if moved else 4}}}}))
 else:
-    print(json.dumps({{"outcome":"status_unavailable"}}))
+    print(json.dumps({{"outcome":"status_unavailable","ownership_verified":True}}))
 """)
         yinz.chmod(0o755)
         initial = {"session": "dev", "paneId": "terminal_4"}

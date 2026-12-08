@@ -323,6 +323,7 @@ impl Host {
                                 yinz_types::agent::control::AgentPlacement::NewTab(_)
                                     | yinz_types::agent::control::AgentPlacement::NewTabInGroup(_)
                             ),
+                            controller_ref: None,
                             stack_controller: None,
                         };
                         launch.destination(destination.clone());

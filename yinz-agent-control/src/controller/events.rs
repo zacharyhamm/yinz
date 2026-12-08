@@ -278,6 +278,14 @@ impl super::AgentController {
         for (key, value) in extra.as_object().into_iter().flatten() {
             event[key] = value.clone();
         }
+        if event_type == "observation_uncertain"
+            && self
+                .controller_questions
+                .get(&pane)
+                .is_some_and(|q| q.matches_event(&event))
+        {
+            self.controller_questions.remove(&pane);
+        }
         let projects = if events.project_ready {
             events.projects.as_slice()
         } else {

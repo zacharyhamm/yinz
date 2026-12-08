@@ -69,7 +69,7 @@ def capture(identity, reference):
         outcome = reply["outcome"]
         if outcome != "ok":
             print(f"issue-lifecycle: control turn unavailable: {outcome}", file=sys.stderr)
-            return outcome == "status_unavailable", None
+            return outcome == "status_unavailable" and reply.get("ownership_verified") is True, None
         target = stable_target(reply["closeout_target"])
         if target["pane_id"] != pane or not all(target.values()):
             raise ValueError("invalid controller capture target")

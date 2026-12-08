@@ -62,18 +62,15 @@ impl Screen {
                     .or_else(|| self.tab_a_client_is_looking_at(client_id)),
             );
         }
+        let mut controller_ref = None;
         if let AgentPlacement::ControllerRef { reference, stack } = &placement {
-            use yinz_agent_control::host::AgentHost;
-            let pane = self.core.resolve_pane_ref(reference).map_err(|error| {
-                launch.revoke(LaunchReason::HistoryUnavailable);
-                format!("cannot resolve controller pane: {error:#}")
-            })?;
-            let (pane, tab) = pane
-                .and_then(|pane| self.tab_id_containing_pane(pane).map(|tab| (pane, tab)))
-                .ok_or_else(|| {
-                    launch.revoke(LaunchReason::ControllerClosed);
-                    "controller pane does not exist".to_owned()
+            let (pane, tab) = self
+                .resolve_controller_destination(reference)
+                .map_err(|reason| {
+                    launch.revoke(reason);
+                    format!("cannot resolve controller pane: {reason:?}")
                 })?;
+            controller_ref = Some(reference.clone());
             placement = if *stack {
                 AgentPlacement::ControllerStack(pane)
             } else {
@@ -111,7 +108,12 @@ impl Screen {
             launch.revoke(reason);
             return Err(format!("agent destination rejected: {reason:?}"));
         }
-        let result = self.resolve_agent_tab(placement, invoked_with, client_id);
+        let result = self
+            .resolve_agent_tab(placement, invoked_with, client_id)
+            .map(|mut destination| {
+                destination.controller_ref = controller_ref;
+                destination
+            });
         match &result {
             Ok(destination) => launch.destination(destination.clone()),
             Err(_) => {
@@ -122,6 +124,26 @@ impl Screen {
             },
         }
         result
+    }
+
+    pub(super) fn resolve_controller_destination(
+        &self,
+        reference: &yinz_types::internal_ids::SupervisorId,
+    ) -> Result<(PaneId, TabId), yinz_types::agent::launch::LaunchReason> {
+        use yinz_agent_control::host::AgentHost;
+        use yinz_types::agent::launch::LaunchReason;
+        let pane = self
+            .core
+            .resolve_pane_ref(reference)
+            .map_err(|error| {
+                log::error!("cannot resolve controller pane: {error:#}");
+                LaunchReason::HistoryUnavailable
+            })?
+            .ok_or(LaunchReason::ControllerClosed)?;
+        let tab = self
+            .tab_id_containing_pane(pane)
+            .ok_or(LaunchReason::ControllerClosed)?;
+        Ok((pane, tab))
     }
 
     fn reserve_new_agent_tab(
@@ -210,6 +232,7 @@ impl Screen {
             tab_id,
             lifetime: std::sync::Arc::downgrade(&tab.agent_tab_lifetime),
             created,
+            controller_ref: None,
             stack_controller,
         })
     }

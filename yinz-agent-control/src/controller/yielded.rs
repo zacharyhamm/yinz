@@ -10,6 +10,18 @@ pub(super) struct ControllerQuestion {
     fence: CloseoutFence,
 }
 
+impl ControllerQuestion {
+    pub(super) fn matches_event(&self, event: &serde_json::Value) -> bool {
+        let fence = &self.fence;
+        event["kind"] == fence.provider
+            && event["conversation_id"] == fence.conversation
+            && Provider::for_kind(&fence.provider).closeout_id(
+                event["turn_id"].as_str(),
+                event["provider_prompt_id"].as_str(),
+            ) == Some(fence.turn.as_str())
+    }
+}
+
 pub(super) fn human_question(agent: &AgentInfo) -> bool {
     agent.is_waiting_on_a_person() && agent.wait_reason == Some(AgentWaitReason::Question)
 }
@@ -34,19 +46,21 @@ impl AgentController {
         if info.metadata.contains_key("yinz.lifecycle.worker") {
             return Err(AgentOutcome::Rejected);
         }
-        let fence = self
-            .closeout_fence(host, pane)
-            .map_err(|_| AgentOutcome::StatusUnavailable)?;
+        let unavailable = AgentResponse {
+            ownership_verified: Some(true),
+            ..AgentResponse::new(AgentOutcome::StatusUnavailable)
+        };
+        let Ok(fence) = self.closeout_fence(host, pane) else {
+            return Ok(unavailable);
+        };
         if fence.turn.is_empty() {
-            return Err(AgentOutcome::StatusUnavailable);
+            return Ok(unavailable);
         }
-        let cursor = self
-            .agent_events
-            .journal
-            .pane_cursor(host, pane)
-            .to_log()
-            .map_err(|_| AgentOutcome::StatusUnavailable)?;
+        let Ok(cursor) = self.agent_events.journal.pane_cursor(host, pane).to_log() else {
+            return Ok(unavailable);
+        };
         Ok(AgentResponse {
+            ownership_verified: Some(true),
             closeout_target: Some(fence),
             watch_cursor: Some(cursor),
             ..AgentResponse::new(AgentOutcome::Ok)

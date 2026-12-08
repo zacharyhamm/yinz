@@ -1204,6 +1204,7 @@ async function drive(
     }
     const currentTask = await task();
     const state = await loadState(context);
+    const savedAgent = driver.agent ?? currentTask?.config;
     if (input.agent) {
       // A complete explicit provider selection keeps its existing replacement
       // semantics. Session/launch-only inputs inherit the issue or driver choice.
@@ -1213,7 +1214,7 @@ async function drive(
           ? Settings.strip().parse(currentTask.config)
           : state.workerAgent);
       const session = input.agent.session ?? driver.agent?.session ??
-        input.agent.control?.session ?? input.control?.session ??
+        control?.session ??
         currentTask?.config.session;
       if (!session) {
         throw new Error(
@@ -1243,11 +1244,12 @@ async function drive(
           );
         }
       }
-      const control = requestedAgent.control ?? driver.agent?.control ??
+      const selectedControl = control ?? requestedAgent.control ??
+        driver.agent?.control ??
         currentTask?.config.control;
       driver.agent = {
         ...requestedAgent,
-        ...(control ? { control } : {}),
+        ...(selectedControl ? { control: selectedControl } : {}),
       };
       if (currentTask) driver.assignmentId = currentTask.id;
     } else if (
@@ -1271,7 +1273,7 @@ async function drive(
       driver.assignmentId = currentTask.id;
     }
     if (!driver.agent && state.workerAgent) {
-      const session = input.control?.session;
+      const session = control?.session;
       if (!session) {
         throw new Error(
           "Worker session is required; run drive from a controlling Yinz pane or supply agent.session and control identity",
@@ -1280,17 +1282,16 @@ async function drive(
       driver.agent = Settings.parse({ ...state.workerAgent, session });
     }
     // Placement applies only to future launches; never rewrite an active task.
-    if (driver.agent && input.control) {
-      const previous = driver.agent.control;
-      const followsController = input.control.paneRef &&
-        previous?.paneRef === input.control.paneRef &&
-        previous.session === driver.agent.session && !input.agent?.session;
+    if (driver.agent && control) {
+      const previousAgent = input.agent ? savedAgent : driver.agent;
+      const previous = previousAgent?.control;
+      const followsController = control.paneRef &&
+        previous?.paneRef === control.paneRef &&
+        previous.session === previousAgent?.session && !input.agent?.session;
       driver.agent = {
         ...driver.agent,
-        session: followsController
-          ? input.control.session
-          : driver.agent.session,
-        control: input.control,
+        session: followsController ? control.session : driver.agent.session,
+        control,
       };
     }
     if (input.revisionApproval) {

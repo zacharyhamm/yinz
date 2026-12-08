@@ -590,7 +590,7 @@ impl AgentController {
         agent: &AgentInfo,
         input_revision: u64,
         notification_report: &mut bool,
-    ) -> Option<AgentInfo> {
+    ) -> (Option<AgentInfo>, bool) {
         let notification = hook.is_some_and(|hook| self.agent_task_notification(pane, kind, hook));
         let lifecycle = self.agent_lifecycle.get_mut(&pane).filter(|l| {
             kind == "claude"
@@ -654,17 +654,20 @@ impl AgentController {
                         && hook.prompt_id != lifecycle.prompt_id
                 })
             {
-                lifecycle
-                    .claude
-                    .activity
-                    .parent
-                    .clone()
-                    .or_else(|| Some(agent.clone()))
+                (
+                    lifecycle
+                        .claude
+                        .activity
+                        .parent
+                        .clone()
+                        .or_else(|| Some(agent.clone())),
+                    false,
+                )
             } else {
-                Some(agent.clone())
+                (Some(agent.clone()), true)
             }
         } else {
-            Some(agent.clone())
+            (Some(agent.clone()), true)
         }
     }
 }
