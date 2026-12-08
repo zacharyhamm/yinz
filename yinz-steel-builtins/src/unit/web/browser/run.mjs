@@ -8703,6 +8703,22 @@ async function inspectorTabSelected(page, id, what) {
   }, id));
 }
 
+/**
+ * Raise the GET timeout far past `until`'s wait, so the timeout cannot abort a
+ * held read and only the page's own abort satisfies heldAborted. Call before opening.
+ */
+async function holdPastGetTimeout(page) {
+  await page.addInitScript(() => {
+    document.addEventListener('readystatechange', () => {
+      const node = document.getElementById('yinz-config');
+      if (document.readyState === 'interactive' && node) {
+        const config = JSON.parse(node.textContent);
+        node.textContent = JSON.stringify({ ...config, timeouts: { ...config.timeouts, get_ms: 120000 } });
+      }
+    });
+  });
+}
+
 /** The page aborted a held request: Firefox fails it with NS_BINDING_ABORTED (a fulfill still resolves). */
 async function heldAborted(route, what) {
   await until(what, () => /NS_BINDING_ABORTED/.test(route.request().failure()?.errorText || ''));
@@ -8751,6 +8767,7 @@ async function workbenchReaderColumn(open) {
     files.push(body);
     return route.fulfill({ status: 200, json: { text: `File from ${body?.run}`, truncated: false } });
   });
+  await holdPastGetTimeout(page);
   // A tab=details entry shows Info even after the kept view selected the Reader.
   await openDetail(page, detailHash('run-7', 'details'));
   await expectInspector(page, true, 'the details entry opens Info');
@@ -9092,6 +9109,7 @@ async function workbenchPrompts(open) {
 
 async function workbenchAgentSwitch(open) {
   const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await holdPastGetTimeout(page);
   await openDetail(page);
   await page.click('#toolbar-keys');
   await keysTabReady(page, 'Keys tab');
