@@ -11897,7 +11897,7 @@ fn startup_splash_animates_until_the_live_session_is_revealed() {
     let later = presented + DURATION / 2;
     assert_ne!(
         app.splash_scene(later, grid, extent, origin).unwrap().rects,
-        first.rects
+        renewed.rects
     );
     let frame = Painter::frame(30, 100, |p| {
         p.full_repaint();

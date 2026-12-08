@@ -2565,7 +2565,7 @@ impl App {
         self.warn_if_opaque();
         let window = window.context("windowing system did not create a native window")?;
         set_see_through(&window, self.see_through());
-        window.set_ime_allowed(true);
+        window.set_ime_allowed(!self.awaiting_live_presentation);
         self.update_fonts(self.zoom, window.scale_factor());
         let extent = window.inner_size();
         if client_sized(startup) && self.startup_error.is_none() && self.reopen.is_none() {

@@ -119,8 +119,11 @@ impl App {
             if showing_splash {
                 splash.presented(now);
             }
-        } else if self.connection_geometry.received_frame {
+        } else if self.awaiting_live_presentation && self.connection_geometry.received_frame {
             self.awaiting_live_presentation = false;
+            if let Some(surfaces) = &self.surfaces {
+                surfaces.window.set_ime_allowed(true);
+            }
         }
     }
 
