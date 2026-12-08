@@ -132,7 +132,7 @@ fn switch_app(opts: CliArgs) -> App {
     let mut app = startup_app(opts, None);
     // Switch tests begin with an already-visible source pane.
     app.splash = None;
-    app.splash_frame_presented(Instant::now(), false);
+    app.splash_frame_presented(Instant::now(), false).unwrap();
     app
 }
 
@@ -11859,11 +11859,23 @@ mod deferred_paste {
 #[cfg(unix)]
 #[test]
 fn startup_splash_animates_until_the_live_session_is_revealed() {
+    for hold_alt in [false, true] {
+        check_splash_presentation(hold_alt);
+    }
+}
+
+#[cfg(unix)]
+fn check_splash_presentation(hold_alt: bool) {
     use crate::testing::painter::Painter;
     use yinz_client::splash::{DURATION, FRAME_INTERVAL};
     let mut app = startup_app(Default::default(), None);
     let (sender, mut peer) = switch_peer();
     app.sender = Some(sender);
+    let change_modifiers = |app: &mut App, state: ModifiersState| {
+        app.event(WindowEvent::ModifiersChanged(state.into()), || panic!())
+            .unwrap();
+        assert_eq!(app.modifiers, state);
+    };
     let grid = Some(Size {
         rows: 30,
         cols: 100,
@@ -11923,6 +11935,7 @@ fn startup_splash_animates_until_the_live_session_is_revealed() {
     )
     .unwrap();
     app.connection_geometry.received_frame = false;
+    change_modifiers(&mut app, ModifiersState::ALT);
     app.handshake = session::Handshake::Selected(Default::default(), None);
     app.handle_frame(&frame, || later).unwrap();
     assert!(matches!(
@@ -11930,6 +11943,9 @@ fn startup_splash_animates_until_the_live_session_is_revealed() {
         ClientToServerMsg::RenderFrameAck { .. }
     ));
     assert!(!app.pane_ready());
+    if !hold_alt {
+        change_modifiers(&mut app, ModifiersState::empty());
+    }
     assert!(app.splash_scene(later, grid, extent, origin).is_some());
     assert!(app
         .splash_scene(presented + DURATION, grid, extent, origin)
@@ -11938,8 +11954,37 @@ fn startup_splash_animates_until_the_live_session_is_revealed() {
     assert!(app.switch_overlay(extent, origin).is_none());
     app.draw().unwrap(); // No drawable surface, so input is still blocked.
     assert!(!app.pane_ready());
-    app.splash_frame_presented(presented + DURATION, false);
+    // The marker must be next even after the frame ACK and the draw without a surface.
+    app.send(ClientToServerMsg::RequestSessionList).unwrap();
+    assert!(matches!(
+        peer.recv_client_msg().msg().unwrap().0,
+        ClientToServerMsg::RequestSessionList
+    ));
+    let reveal = presented + DURATION;
+    app.splash_frame_presented(reveal, false).unwrap();
     assert!(app.pane_ready());
+    let expected = hold_alt
+        .then_some(yinz_types::keys::KeyModifier::Alt)
+        .into_iter()
+        .collect();
+    assert!(matches!(
+        peer.recv_client_msg().msg().unwrap().0,
+        ClientToServerMsg::ModifiersHeld { modifiers } if modifiers == expected
+    ));
+    app.splash_frame_presented(reveal + FRAME_INTERVAL, false)
+        .unwrap();
+    if hold_alt {
+        change_modifiers(&mut app, ModifiersState::empty());
+        assert!(matches!(
+            peer.recv_client_msg().msg().unwrap().0,
+            ClientToServerMsg::ModifiersHeld { modifiers } if modifiers.is_empty()
+        ));
+    }
+    drop(app.sender.take());
+    assert!(matches!(
+        peer.recv_client_msg().msg().unwrap().0,
+        ClientToServerMsg::ClientExited
+    ));
     assert_eq!(app.state.screen().cell(0, 0).character(), 'r');
 }
 

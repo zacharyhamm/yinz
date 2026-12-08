@@ -114,7 +114,11 @@ impl Splash {
 }
 
 impl App {
-    pub(super) fn splash_frame_presented(&mut self, now: Instant, showing_splash: bool) {
+    pub(super) fn splash_frame_presented(
+        &mut self,
+        now: Instant,
+        showing_splash: bool,
+    ) -> Result<()> {
         if let Some(splash) = &mut self.splash {
             if showing_splash {
                 splash.presented(now);
@@ -124,7 +128,9 @@ impl App {
             if let Some(surfaces) = &self.surfaces {
                 surfaces.window.set_ime_allowed(true);
             }
+            self.send_modifiers_if_ready()?;
         }
+        Ok(())
     }
 
     pub(super) fn splash_scene(

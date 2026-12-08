@@ -3792,7 +3792,7 @@ impl App {
                 .context("present native terminal frame")?;
             let presented = Instant::now();
             self.pacer.drawn(presented);
-            self.splash_frame_presented(presented, splash.is_some());
+            self.splash_frame_presented(presented, splash.is_some())?;
             // A tiny surface can swap successfully with no room to draw its notice.
             // Only an actual notice arms its keys. The replacement frame has no notice.
             if splash.is_none() && notice.is_none_or(|notice| !notice.rects.is_empty()) {
@@ -3865,6 +3865,11 @@ impl App {
     }
 
     fn event_at(&mut self, event: WindowEvent, now: Instant, exit: impl FnOnce()) -> Result<()> {
+        if let WindowEvent::ModifiersChanged(modifiers) = event {
+            self.modifiers = modifiers.state();
+            self.alt_keys = keyboard::AltKeys::of(&modifiers);
+            return self.send_modifiers_if_ready();
+        }
         if self.startup_error.is_some() {
             return self.startup_error_event(event, exit);
         }
@@ -3939,24 +3944,6 @@ impl App {
             },
             WindowEvent::RedrawRequested => self.draw()?,
             WindowEvent::Focused(focused) => self.set_focused(focused)?,
-            WindowEvent::ModifiersChanged(modifiers) => {
-                self.modifiers = modifiers.state();
-                self.alt_keys = keyboard::AltKeys::of(&modifiers);
-                if self.recovery_blocks_input() {
-                    return Ok(());
-                }
-                use yinz_types::keys::KeyModifier;
-                let modifiers = [
-                    (self.modifiers.shift_key(), KeyModifier::Shift),
-                    (self.modifiers.control_key(), KeyModifier::Ctrl),
-                    (self.modifiers.alt_key(), KeyModifier::Alt),
-                    (self.modifiers.super_key(), KeyModifier::Super),
-                ]
-                .into_iter()
-                .filter_map(|(held, modifier)| held.then_some(modifier))
-                .collect();
-                self.send(ClientToServerMsg::ModifiersHeld { modifiers })?;
-            },
             WindowEvent::Ime(event) if pane_ready => match self.composition.ime(event) {
                 Reaction::Commit(chars) => {
                     self.type_text(chars)?;
@@ -4329,6 +4316,23 @@ impl App {
         self.connection_geometry.received_frame
             && !self.awaiting_live_presentation
             && !self.recovery_blocks_input()
+    }
+
+    fn send_modifiers_if_ready(&self) -> Result<()> {
+        if !self.pane_ready() {
+            return Ok(());
+        }
+        use yinz_types::keys::KeyModifier;
+        let modifiers = [
+            (self.modifiers.shift_key(), KeyModifier::Shift),
+            (self.modifiers.control_key(), KeyModifier::Ctrl),
+            (self.modifiers.alt_key(), KeyModifier::Alt),
+            (self.modifiers.super_key(), KeyModifier::Super),
+        ]
+        .into_iter()
+        .filter_map(|(held, modifier)| held.then_some(modifier))
+        .collect();
+        self.send(ClientToServerMsg::ModifiersHeld { modifiers })
     }
 
     /// Ctrl+Shift+V, Command+V and Shift+Insert: the regular clipboard.
