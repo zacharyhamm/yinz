@@ -1,3 +1,10 @@
+# Scheduling: nextest starts tests in queue order and never lets a later test jump ahead, so a
+# `threads-required = "num-test-threads"` test drains the whole pool, idling every other slot
+# until the longest running test ends. Every such override also sets `priority = 100`, which
+# runs it at the start while the pool is still empty. The `priority = 50` overrides below then
+# start the known long tests early so they don't stretch out the end of the run. Priorities
+# only order the queue; no test depends on them for correctness.
+
 [profile.default]
 slow-timeout = { period = "30s", terminate-after = 2 }
 fail-fast = false
@@ -6,6 +13,7 @@ fail-fast = false
 [[profile.default.overrides]]
 filter = 'test(=runner::agents_hook_traffic::agents_panel_keeps_p95_below_100ms_at_100_hooks_per_second)'
 threads-required = "num-test-threads"
+priority = 100
 slow-timeout = { period = "60s", terminate-after = 2 }
 
 # Permission latency uses the actual reporter's one-second deadline and a sub-second
@@ -13,12 +21,14 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 [[profile.default.overrides]]
 filter = 'binary(claude_steering) & test(claude_permission_latency)'
 threads-required = "num-test-threads"
+priority = 100
 
 # These palette flows make many sequential render round trips across panes and clients.
 # Run them without competing integration sessions so each step can make progress under load.
 [[profile.default.overrides]]
 filter = 'binary(command_palette) & (test(=command_palette_creates_renames_navigates_and_confirms_closing) | test(=configuration_palette_session_draft_can_be_saved_unchanged_permanently))'
 threads-required = "num-test-threads"
+priority = 100
 
 # This test runs all builtin Scheme integration cases sequentially, including
 # the real Git cleanup fixtures. Run it alone to avoid competing session and disk workloads.
@@ -26,6 +36,7 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 filter = 'binary(plugin_testing) & test(=installed_builtin_scheme_integration_suites)'
 threads-required = "num-test-threads"
+priority = 100
 slow-timeout = { period = "60s", terminate-after = 3 }
 
 # Allow separate 30-second discovery and execution budgets for each of the
@@ -53,6 +64,13 @@ filter = 'binary(app) & (test(=web::web_builtin_browser_phone_flows) | test(=web
 threads-required = 4
 slow-timeout = { period = "60s", terminate-after = 26 }
 
+# Ordering for wall-clock time only: these took 15 seconds or more in recent gate runs, so start
+# them right after the run-alone tests instead of in binary order. Add a test here when it
+# newly crosses that mark.
+[[profile.default.overrides]]
+filter = '(binary(app) & test(/^web::web_(startup_|transport_authenticated)/)) | (binary(plugin_testing) & test(=installed_integration_failure_and_timeout_reap_the_owned_session)) | (binary(command_palette) & (test(=command_palette_default_binding_captures_keys_and_paste_without_running_commands) | test(=tab_group_palette_and_resurrection_preserve_names_membership_and_focus))) | (binary(warp) & (test(=held_warp_preserves_state_until_explicit_restart) | test(=codex_control_survives_pane_tab_and_failed_adoption_without_reinitialization) | test(=adopted_local_and_remote_panes_redraw_in_each_destination_layer))) | (binary(agent_pane_placement) & test(=cli_agent_spawn_preserves_keyboard_focus_in_current_existing_and_new_tabs)) | (binary(nested_sessions) & test(=nested_fullscreen_exit_keeps_hidden_host_floating_panes_hidden))'
+priority = 50
+
 # `cargo x test` - the unit and plugin suites, not the whole-app integration tests.
 #
 # Kept separate from `default` on purpose: the integration overrides above are keyed on binary
@@ -69,12 +87,14 @@ slow-timeout = { period = "15s", terminate-after = 4 }
 [[profile.unit.overrides]]
 filter = '(package(yinz-muse) & test(=tests::reports_reach_the_bound_pane_and_nothing_else)) | (package(yinz-codex) & (test(=tests::routed_hook_traces_finish_for_success_unbound_and_errors) | test(=tests::routed_native_hooks_preserve_small_payloads_and_bound_large_ones))) | (binary(agent_report) & (test(=reporter_requires_its_exact_acceptance_and_bounds_stalled_peers) | test(=reporter_bounds_unclosed_stdin_even_when_diagnostics_cannot_be_written) | test(=codex_router_bounds_unclosed_stdin_without_configuration_or_logging) | test(=installed_scripts_keep_neutral_output_after_reporter_failure)))'
 threads-required = "num-test-threads"
+priority = 100
 
 # Native Claude observers use real bounded reporters; keep their latency/acknowledgement
 # checks isolated when the broader unit profile schedules other binaries too.
 [[profile.unit.overrides]]
 filter = 'binary(agent_report) & test(claude_observer)'
 threads-required = "num-test-threads"
+priority = 100
 
 # These parity tests replay 8,784 and 8,976 terminal renders, respectively.
 [[profile.unit.overrides]]
@@ -109,3 +129,9 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 [[profile.unit.overrides]]
 filter = 'binary(yinz) & test(/^tests::native_terminal_remote_ssh::inventory_ssh::/)'
 slow-timeout = { period = "60s", terminate-after = 6 }
+
+# Ordering for wall-clock time only, as in the default profile: start the known long unit
+# tests right after the run-alone ones. Add a test here when it newly crosses 15 seconds.
+[[profile.unit.overrides]]
+filter = '(binary(yinz) & (test(=live_update::tests::client_update_real::same_version_source_update_streams_to_client_and_preserves_processes) | test(=live_update::tests::client_update_real::retry::coordinator_keeps_backups_after_client_startup_failure_and_repeated_recovery) | test(=live_update::tests::client_update_real::coordinator_reconciles_client_missing_from_initial_inventory) | test(=live_update::tests::client_update_real::full_update_coordinator_preserves_two_clients_focus_input_and_terminal_processes) | test(=live_update::tests::client_update_real::plugin_recovery::plugin_readiness_failure_reconnects_clients_for_interactive_repair_and_retry) | test(=live_update::tests::client_update_real::cold::cold_update_refuses_unacknowledged_adoption_without_deleting_backups) | test(=live_update::tests::client_update_real::cold::cold_update_recovers_released_source_after_process_death))) | (package(yinz-server) & (test(=native_update_tests::native_update_provisional_destination_ipc))) | (binary(native_terminal) & (test(=negotiation::render_negotiation_headless_distinguishes_missing_unsupported_and_unanswered) | test(=resurrection::daemon_rechecks_input_under_reader_guard_before_recovery_or_commands) | test(=index::ansi_index_create_fallback_preserves_responders_and_creates_one_session) | test(=index::native_headless_index_uses_the_default_list_and_ansi_attachment_order))) | (binary(session_recreation) & (test(=remote_startup::remote_creation_and_resurrection_preserve_or_default_term) | test(=force_delete_waits_for_completion_and_preserves_checkpoint_on_failure))) | (binary(portable_cli) & (test(=remote_git_plugin_cli_install_update_reload_pins_and_offline) | test(=plugin_check_targets_have_text_json_parity))) | (package(yinz-plugin-host) & (test(=testing::steel::tests::scheme_builtin_agent_exit_integration) | test(=testing::steel::tests::scheme_builtin_agent_exit_unit) | test(=plugin_tests::status_bar::status_bar_wasm_deno_classic_one_line_visual_parity) | test(=plugin_tests::status_bar::status_bar_wasm_deno_narrow_width_transitions) | test(=plugin_tests::status_bar::status_bar_wasm_deno_one_line_visual_parity) | test(=plugin_tests::compact_bar::compact_bar_wasm_deno_tooltip_modes_and_dimensions))) | (package(yinz-native-terminal) & (test(=emulation::kitty::tests::osc_limits_reject_overflow_and_recover_at_the_terminator))) | (package(yinz-screen) & (test(=screen::screen_tests::command_palette::agent_prompt_retries_keep_identity_and_unsuccessful_submissions_restart_polling) | test(=screen::screen_tests::command_palette::history_poll_generations_reject_ticks_after_search_refresh_and_event_return))) | (package(yinz-codex) & (test(=tests::reconnects_replace_only_after_handshake_and_cancel_owned_children) | test(=tests::launcher_forwards_its_directory_unless_overridden_or_bypassed)))'
+priority = 50
