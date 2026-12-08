@@ -116,7 +116,7 @@ class Fixture {
     this.rows = null; // optional successful list payload, including [] for the empty state
     this.fullReply = null;
     this.readerHtml = null;
-    this.header = 'short'; // short | long | absent | wrapped | custom
+    this.header = 'short'; // short | long | absent | wrapped | custom | file
     this.live = {};
     this.usage = null;
     this.fail = new Map(); // path -> {mode:'abort'|'hold'|'reply', times, matches?, status, headers, body}
@@ -238,6 +238,7 @@ function headerHtml(fx, header, live) {
   if (fx.header === 'wrapped') return `<section class="custom-header">${markup}<a href="#custom-information" id="custom-information">Custom information link</a></section>`;
   if (fx.header === 'issue' && live) return `${markup}<a href="${esc(fx.issueHref ?? detailHash(live.run, 'timeline', live.id))}">SW-347</a>`;
   if (fx.header === 'custom') return `<section class="custom-header"><h2>Custom hook output</h2><p>${esc(FILLER.repeat(12))}</p><button type="button" class="button" id="custom-information">Custom information action</button></section>`;
+  if (fx.header === 'file') return `${markup}<p><a href="#" data-file-path="docs/guide.md" id="header-file-link">Header guide</a></p>`;
   return markup;
 }
 
@@ -1341,6 +1342,70 @@ async function disclosure(page, open, activation = 'click') {
   check(await activeId(page) === 'detail-information-toggle', 'disclosure activation lost focus');
 }
 
+/**
+ * The Right Inspector at 720px and wider. Closed, it has no box and nothing in the
+ * accessibility tree; open, it shows the Info panel. The toggle always names it.
+ */
+async function expectInspector(page, open, what = `inspector ${open ? 'open' : 'closed'}`) {
+  await until(what, () => page.evaluate((expected) => {
+    const toggle = document.getElementById('inspector-toggle');
+    const aside = document.getElementById('detail-inspector');
+    if (!toggle || !aside || document.getElementById('detail-information') || document.getElementById('tab-details')) return false;
+    const display = getComputedStyle(aside).display;
+    return toggle.getAttribute('aria-expanded') === String(expected) && toggle.getAttribute('aria-controls') === aside.id
+      && toggle.getAttribute('aria-label') === `${expected ? 'Hide' : 'Show'} inspector`
+      && aside.hidden === !expected && (display === 'none') === !expected
+      && (!expected || document.getElementById('inspector-tab-info')?.getAttribute('aria-selected') === 'true'
+        && !!document.getElementById('inspector-panel-info'));
+  }, open));
+  check(await page.getByRole('complementary', { name: 'Inspector' }).count() === (open ? 1 : 0),
+    `${what}: the inspector's accessibility exposure does not match`);
+}
+
+/** Open or close the inspector: the toggle, or the drawer's own close button. */
+async function setInspector(page, open, activation = 'click') {
+  const current = await page.getAttribute('#inspector-toggle', 'aria-expanded') === 'true';
+  if (current !== open) {
+    const target = !open && await exists(page, '#inspector-close') ? '#inspector-close' : '#inspector-toggle';
+    if (activation === 'click') await page.click(target);
+    else {
+      await page.focus(target);
+      await page.keyboard.press(activation);
+    }
+  }
+  await expectInspector(page, open);
+}
+
+/** A tab=details entry at 720px and wider: Timeline in the center, the inspector on Info. */
+async function expectWideDetails(page, row) {
+  await expectSelection(page, row, 'timeline');
+  await expectInspector(page, true, `selected card ${row.id} with the inspector open on Info`);
+  await until('inspector run details', () => exists(page, '#inspector-panel-info .inspector-run .details-nav'));
+}
+
+/** The keyboard focus is visible: the hit test at its centre reaches it, not a cover. */
+async function focusNotObscured(page, where) {
+  const result = await page.evaluate(() => {
+    const el = document.activeElement;
+    if (!el || el === document.body) return 'body';
+    const r = el.getBoundingClientRect();
+    const left = Math.max(r.left, 0);
+    const right = Math.min(r.right, innerWidth);
+    const top = Math.max(r.top, 0);
+    const bottom = Math.min(r.bottom, innerHeight);
+    if (right <= left || bottom <= top) return `#${el.id || el.tagName} is outside the viewport`;
+    const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+    return hit && (hit === el || el.contains(hit)) ? '' : `#${el.id || el.className} is covered by ${hit?.id || hit?.className || hit?.tagName}`;
+  });
+  check(result === '' || result === 'body', `${where}: focus obscured: ${result}`);
+}
+
+/** Phone widths use the ⓘ disclosure; wider ones the inspector. */
+async function information(page, open, activation = 'click') {
+  if (await exists(page, '#detail-information-toggle')) await disclosure(page, open, activation);
+  else await setInspector(page, open, activation);
+}
+
 async function timelineAnchor(page) {
   return page.evaluate(() => {
     const el = document.getElementById('timeline');
@@ -1359,8 +1424,8 @@ async function sameAnchor(page, anchor, where) {
 }
 
 /** Resolve text/background through transparent layers and ancestor opacity. */
-async function detailContrast(page, where) {
-  const bad = await page.evaluate(() => {
+async function detailContrast(page, where, rootSelector = '.detail-page') {
+  const bad = await page.evaluate((rootSelector) => {
     const rgba = (s) => {
       const n = s.match(/[\d.]+/g).map(Number);
       return [n[0], n[1], n[2], n[3] ?? 1];
@@ -1381,7 +1446,7 @@ async function detailContrast(page, where) {
       .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
     const contrast = (a, b) => (Math.max(luminance(a), luminance(b)) + 0.05) / (Math.min(luminance(a), luminance(b)) + 0.05);
     const failures = [];
-    const root = document.querySelector('.detail-page');
+    const root = document.querySelector(rootSelector);
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     for (let t = walker.nextNode(); t; t = walker.nextNode()) {
       const el = t.parentElement;
@@ -1402,19 +1467,98 @@ async function detailContrast(page, where) {
       if (parseFloat(cs.outlineWidth) < 3 || ratio < 3) failures.push(`focus outline ${ratio.toFixed(2)}`);
     }
     return failures;
-  });
+  }, rootSelector);
   check(!bad.length, `${where}: contrast failures: ${bad.join(', ')}`);
+}
+
+/** The phone ⓘ disclosure: collapsed by default, keyboard reachable and bounded. */
+async function compactDisclosure(page, fx, width, height, scheme, variant) {
+  check(await page.evaluate(() => document.getElementById('detail-information').hidden), 'fresh view was not collapsed');
+  await page.focus('#detail-information-toggle');
+  await page.keyboard.press('Tab');
+  check(await activeId(page) === 'overflow-button', 'collapsed information entered the tab order');
+  await disclosure(page, true, 'Enter');
+  check(await page.evaluate(() => document.activeElement.matches(':focus-visible') && parseFloat(getComputedStyle(document.activeElement).outlineWidth) >= 3), 'keyboard disclosure focus is invisible');
+  const info = await page.evaluate(() => {
+    const el = document.getElementById('detail-information');
+    return { height: el.clientHeight, text: el.textContent, labelled: el.getAttribute('aria-label'), tab: el.tabIndex };
+  });
+  // The command palette's details: live activity as the task, then the header's fields.
+  const fields = headerFields(fx, 'run-7');
+  for (const k of ['project', 'branch', 'location', 'started']) check(info.text.includes(fields[k]), `expanded information lost ${k}`);
+  for (const part of ['Taskediting', `Session${fields.session_id}`, 'codex', 'needs input', '[7]', 'Weekly · 9%']) check(info.text.includes(part), `expanded information lost ${part}`);
+  check(info.labelled === 'Agent information' && info.tab === 0 && info.height <= Math.min(height * 0.3, 240), 'information region not labelled, keyboard scrollable or bounded');
+  await page.focus('#detail-information');
+  await page.keyboard.press('End');
+  await until('information scrolled to its end', () => page.evaluate(() => {
+    const el = document.getElementById('detail-information');
+    return el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+  }));
+  await page.focus('#detail-information-toggle');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Shift+Tab');
+  // Focus the persistent disclosure before a confirmed header refresh.
+  await page.focus('#detail-information-toggle');
+  await fixturePoll(page, fx);
+  check(await activeId(page) === 'detail-information-toggle', 'poll replaced the disclosure/focus');
+  for (const tab of ['details', 'term', 'timeline']) {
+    await page.click(`#tab-${tab}`);
+    await until(`${tab} ready`, () => exists(page, tab === 'term' ? '.xterm-rows' : `#panel-${tab}`));
+    check(await page.getAttribute('#detail-information-toggle', 'aria-expanded') === 'true', 'tab change reset disclosure');
+  }
+  await page.focus('#detail-information-toggle');
+  await detailContrast(page, `${width} ${scheme} expanded ${variant}`);
+  await disclosure(page, false, 'Space');
+}
+
+/** The 1024px inspector drawer: closed by default, keyboard opened, scrollable, dismissed. */
+async function compactInspector(page, fx, width, scheme, variant) {
+  await expectInspector(page, false, 'fresh split view has a closed inspector');
+  await page.focus('#inspector-toggle');
+  await page.keyboard.press('Tab');
+  check(await activeId(page) === 'toolbar-focus', 'the closed inspector entered the tab order');
+  await setInspector(page, true, 'Enter');
+  check(await activeId(page) === 'inspector-tab-info', 'keyboard opening did not focus the Info tab');
+  check(await page.evaluate(() => document.activeElement.matches(':focus-visible') && parseFloat(getComputedStyle(document.activeElement).outlineWidth) >= 3), 'keyboard inspector focus is invisible');
+  await until('healthy quota in the inspector', () => exists(page, '#detail-inspector #usage .usage-value'));
+  const text = await textOf(page, '#detail-inspector');
+  const fields = headerFields(fx, 'run-7');
+  for (const k of ['project', 'branch', 'location', 'started']) check(text.includes(fields[k]), `inspector information lost ${k}`);
+  for (const part of ['Taskediting', `Session${fields.session_id}`, 'codex', 'needs input', '[7]', 'Weekly · 9%', 'Run details', 'Latest']) check(text.includes(part), `inspector information lost ${part}`);
+  await page.focus('#inspector-panel-info');
+  await page.keyboard.press('End');
+  await until('inspector scrolled to its end', () => page.evaluate(() => {
+    const el = document.getElementById('inspector-panel-info');
+    return el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+  }));
+  await page.focus('#inspector-tab-info');
+  await fixturePoll(page, fx);
+  check(await activeId(page) === 'inspector-tab-info', 'poll replaced the inspector/focus');
+  await detailContrast(page, `${width} ${scheme} inspector ${variant}`, '#detail-inspector');
+  await noHorizontalOverflow(page, `inspector ${width} ${scheme} ${variant}`);
+  await noClippedControls(page, `inspector ${width} ${scheme} ${variant}`);
+  await touchTargets(page, `inspector ${width} ${scheme} ${variant}`, '#detail-inspector');
+  await page.keyboard.press('Escape');
+  await expectInspector(page, false, 'Escape closed the drawer');
+  check(await activeId(page) === 'inspector-toggle', 'Escape did not return focus to the inspector toggle');
+  for (const tab of ['term', 'timeline']) {
+    await page.click(`#tab-${tab}`);
+    await until(`${tab} ready`, () => exists(page, tab === 'term' ? '.xterm-rows' : `#panel-${tab}`));
+  }
 }
 
 async function compactDetail(open, width, scheme) {
   const height = width === 320 ? 640 : width === 390 ? 844 : 768;
   const { page, fx } = await open({ viewport: { width, height }, colorScheme: scheme });
+  // Phones keep the ⓘ disclosure and the Details tab; 1024 px uses the inspector drawer.
+  const phone = width < 720;
   await openDetail(page);
   await page.emulateMedia({ colorScheme: scheme });
   for (const variant of ['short', 'long']) {
     fx.header = variant;
     await fixturePoll(page, fx);
-    await until('healthy quota and composer', () => exists(page, '#usage .usage-value'));
+    if (phone) await until('healthy quota and composer', () => exists(page, '#usage .usage-value'));
+    else await until('composer', () => exists(page, '#composer-input'));
     const g = await detailGeometry(page);
     check(g.width === width && g.height === height && g.dark === (scheme === 'dark'), 'wrong detail viewport/theme');
     check(g.safeTop === 0 && g.safeBottom === 0, 'budget fixture requires zero emulated safe-area insets');
@@ -1427,42 +1571,8 @@ async function compactDetail(open, width, scheme) {
     fs.writeFileSync(path.join(RESULTS_DIR, `final-${width}-${scheme}-${variant}.json`), JSON.stringify(g, null, 2));
     const baselineFile = path.join(RESULTS_DIR, `baseline-${width}-${scheme}-${variant}.json`);
     console.log(`GEOMETRY ${variant} ${scheme}: final ${JSON.stringify(g)}; baseline ${fs.existsSync(baselineFile) ? fs.readFileSync(baselineFile, 'utf8').replace(/\s+/g, ' ') : 'not recorded in this checkout'}`);
-    check(await page.evaluate(() => document.getElementById('detail-information').hidden), 'fresh view was not collapsed');
-    await page.focus('#detail-information-toggle');
-    await page.keyboard.press('Tab');
-    check(await activeId(page) === (width === 1024 ? 'toolbar-focus' : 'overflow-button'), 'collapsed information entered the tab order');
-    await disclosure(page, true, 'Enter');
-    check(await page.evaluate(() => document.activeElement.matches(':focus-visible') && parseFloat(getComputedStyle(document.activeElement).outlineWidth) >= 3), 'keyboard disclosure focus is invisible');
-    const info = await page.evaluate(() => {
-      const el = document.getElementById('detail-information');
-      return { height: el.clientHeight, text: el.textContent, labelled: el.getAttribute('aria-label'), tab: el.tabIndex };
-    });
-    // The command palette's details: live activity as the task, then the header's fields.
-    const fields = headerFields(fx, 'run-7');
-    for (const k of ['project', 'branch', 'location', 'started']) check(info.text.includes(fields[k]), `expanded information lost ${k}`);
-    for (const part of ['Taskediting', `Session${fields.session_id}`, 'codex', 'needs input', '[7]', 'Weekly · 9%']) check(info.text.includes(part), `expanded information lost ${part}`);
-    check(info.labelled === 'Agent information' && info.tab === 0 && info.height <= Math.min(height * 0.3, 240), 'information region not labelled, keyboard scrollable or bounded');
-    await page.focus('#detail-information');
-    await page.keyboard.press('End');
-    await until('information scrolled to its end', () => page.evaluate(() => {
-      const el = document.getElementById('detail-information');
-      return el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
-    }));
-    await page.focus('#detail-information-toggle');
-    await page.keyboard.press('Tab');
-    await page.keyboard.press('Shift+Tab');
-    // Focus the persistent disclosure before a confirmed header refresh.
-    await page.focus('#detail-information-toggle');
-    await fixturePoll(page, fx);
-    check(await activeId(page) === 'detail-information-toggle', 'poll replaced the disclosure/focus');
-    for (const tab of ['details', 'term', 'timeline']) {
-      await page.click(`#tab-${tab}`);
-      await until(`${tab} ready`, () => exists(page, tab === 'term' ? '.xterm-rows' : `#panel-${tab}`));
-      check(await page.getAttribute('#detail-information-toggle', 'aria-expanded') === 'true', 'tab change reset disclosure');
-    }
-    await page.focus('#detail-information-toggle');
-    await detailContrast(page, `${width} ${scheme} expanded ${variant}`);
-    await disclosure(page, false, 'Space');
+    if (phone) await compactDisclosure(page, fx, width, height, scheme, variant);
+    else await compactInspector(page, fx, width, scheme, variant);
     await until('timeline remains pinned after collapse', async () => (await scrollState(page)).atBottom);
     await noHorizontalOverflow(page, `detail ${width} ${scheme} ${variant}`);
     await noClippedControls(page, `detail ${width} ${scheme} ${variant}`);
@@ -1478,9 +1588,10 @@ async function compactDetail(open, width, scheme) {
   await page.evaluate(() => { const el = document.getElementById('timeline'); el.scrollTop = 500; });
   await nextFrame(page);
   let anchor = await timelineAnchor(page);
-  await disclosure(page, true);
+  // The 1024 px drawer overlays the detail: the reading position must not move either.
+  await information(page, true);
   await sameAnchor(page, anchor, 'expand');
-  await disclosure(page, false);
+  await information(page, false);
   await sameAnchor(page, anchor, 'collapse');
   check(!(await exists(page, '#timeline-new')), 'geometry alone announced new messages');
   await page.setViewportSize({ width: width - 20, height });
@@ -1493,18 +1604,21 @@ async function compactDetail(open, width, scheme) {
   await nextFrame(page);
   await sameAnchor(page, anchor, 'multiline draft');
   await page.evaluate(() => document.getElementById('composer-input').setSelectionRange(3, 9));
-  await disclosure(page, true);
+  await information(page, true);
   check(await page.evaluate(() => { const el = document.getElementById('composer-input'); return el.selectionStart === 3 && el.selectionEnd === 9; }), 'disclosure changed draft selection');
   fx.code = true;
   fx.latest += 1;
   // Trigger data delivery and geometry in the same browser task; neither can
   // overwrite the pre-change reading anchor.
-  await page.evaluate(() => { document.dispatchEvent(new Event('visibilitychange')); document.getElementById('detail-information-toggle').click(); });
+  await page.evaluate((id) => { document.dispatchEvent(new Event('visibilitychange')); document.getElementById(id).click(); },
+    phone ? 'detail-information-toggle' : 'inspector-toggle');
   await until('simultaneous appended event', () => exists(page, `#timeline [data-key="e${fx.latest}"] code`));
   await nextFrame(page);
   await sameAnchor(page, anchor, 'simultaneous append/collapse');
-  await disclosure(page, true);
+  await information(page, true);
   await sameAnchor(page, anchor, 'append while disclosed');
+  // Pointer use of the timeline closes the drawer, so the remaining steps run without it.
+  if (!phone) await information(page, false);
   check((await textOf(page, '#timeline code')).includes('long_code_token'.repeat(30)), 'event code was clipped or lost');
   await detailContrast(page, 'event code');
   await page.locator('#timeline-earlier').scrollIntoViewIfNeeded();
@@ -1547,7 +1661,7 @@ async function compactDetail(open, width, scheme) {
   check(fx.count('/api/agent/prompt') === 0, 'layout changes submitted a prompt');
   await page.click('#tab-term');
   await terminalFits(page);
-  await disclosure(page, false);
+  await information(page, !phone);
   await terminalFits(page);
 }
 
@@ -2368,11 +2482,14 @@ async function desktopSplitNavigation(open) {
   const right = await page.locator('.detail-page').boundingBox();
   check(left.x === 0 && left.width === 300 && right.x === left.width && right.width === 420, '720px pane geometry');
   await noClippedControls(page, '720px split');
-  await disclosure(page, true);
-  await page.click('#tab-details');
-  await textUntil(page, '#details', 'run-7', 'tab selection opens an explicit detail URL');
-  check(hashOf(page) === detailHash('run-7', 'details') &&
-    await page.getAttribute('#detail-information-toggle', 'aria-expanded') === 'true', 'promoting the preview reset its controls');
+  // The drawer holds the details without promoting the preview or touching history.
+  await setInspector(page, true);
+  await textUntil(page, '#details', 'run-7', 'the inspector drawer shows the preview details');
+  check(hashOf(page) === group && await page.evaluate(() => history.length) === length, 'opening the inspector changed history');
+  await setInspector(page, false);
+  await page.click('#tab-timeline');
+  await until('tab selection opens an explicit detail URL', () => hashOf(page) === detailHash('run-7', 'timeline'));
+  await expectSelection(page, local, 'timeline');
   await page.goBack();
   await expectSelection(page, local, 'term');
   fx.rows = [other, local, unavailable, peer];
@@ -2389,21 +2506,27 @@ async function desktopSplitNavigation(open) {
   await expectSelection(page, other, 'timeline');
   check((await page.locator('.list-page').boundingBox()).width === 420, 'wide list exceeded its upper bound');
   check(!await exists(page, '#detail-back'), 'workbench retained the phone Back control');
-  await page.click('#tab-details');
+  // At 1280px and wider the inspector is open with the details beside Timeline.
+  await expectInspector(page, true);
   await textUntil(page, '#details', 'run-8', 'selected agent details');
-  const details = hashOf(page);
+  // A tab=details bookmark keeps Timeline in the center and its own URL.
+  const details = detailHash('run-8', 'details', other.id);
+  await page.evaluate((hash) => { location.hash = hash; }, details);
+  await expectWideDetails(page, other);
+  await textUntil(page, '#details', 'run-8', 'tab=details entry details');
+  check(hashOf(page) === details, 'the wide tab=details entry rewrote its URL');
   await page.setViewportSize({ width: 719, height: 720 });
   await until('explicit Details survives narrowing', async () => !await exists(page, '.list-page') && await exists(page, '#details'));
   await page.setViewportSize({ width: 720, height: 720 });
-  await expectSelection(page, other, 'details');
+  await expectWideDetails(page, other);
   check(!await exists(page, '#detail-back'), 'split retained the phone Back control');
   await page.reload();
-  await expectSelection(page, other, 'details');
+  await expectWideDetails(page, other);
   await switchGroup(page, 'peer', 3);
   await expectSelection(page, peer, 'timeline');
   check(!await exists(page, `${cardSelector(unavailable.id)} a`), 'unavailable card unexpectedly linked');
   await page.goBack();
-  await expectSelection(page, other, 'details');
+  await expectWideDetails(page, other);
   check(hashOf(page) === details, 'Back lost the explicit tab');
   await page.goForward();
   await expectSelection(page, peer, 'timeline');
@@ -2411,7 +2534,7 @@ async function desktopSplitNavigation(open) {
   const direct = detailHash(peer.run, 'details', peer.detail_id);
   await page.goto(`${ORIGIN}/${direct}`);
   await page.reload();
-  await expectSelection(page, peer, 'details');
+  await expectWideDetails(page, peer);
   await textUntil(page, '#agent-group-title', 'Reviews', 'direct link opened the peer group');
   fx.rows = [local, other, unavailable];
   await fixturePoll(page, fx, '/api/agents');
@@ -2421,7 +2544,7 @@ async function desktopSplitNavigation(open) {
   await page.setViewportSize({ width: 720, height: 720 });
   await textUntil(page, '#agent-group-title', 'Reviews', 'resizing retained the last visible group');
   await page.evaluate((hash) => { location.hash = hash; }, details);
-  await expectSelection(page, other, 'details');
+  await expectWideDetails(page, other);
   const anotherRun = detailHash('another-run', 'timeline', other.id);
   await page.evaluate((hash) => { location.hash = hash; }, anotherRun);
   await textUntil(page, '#timeline', 'Stored another-run message', 'same agent opens the run in the URL');
@@ -2447,17 +2570,17 @@ async function desktopSplitNavigation(open) {
   fx.originRun = 'run-5';
   fx.rows = [local, legacy];
   await page.goto(`${ORIGIN}/${detailHash(legacy.run, 'details', legacy.id)}&bind=0`);
-  await expectSelection(page, legacy, 'details');
+  await expectWideDetails(page, legacy);
   fx.rows = [local, { ...legacy, detail_id: peer.detail_id }];
   await fixturePoll(page, fx, '/api/agents');
-  await expectSelection(page, legacy, 'details');
+  await expectWideDetails(page, legacy);
   check(await exists(page, '#banner-stored') && !await exists(page, '#composer-input'),
     'publishing the scoped ID enabled live controls on a stored URL');
   await page.click('#details-previous');
   await expectSelection(page, legacy, 'timeline');
   await page.reload();
   await expectSelection(page, legacy, 'timeline');
-  await page.click('#tab-details');
+  await setInspector(page, true);
   await page.click('#details-origin');
   await expectSelection(page, legacy, 'timeline');
   fx.rows.push({ ...legacy });
@@ -2474,7 +2597,8 @@ async function desktopPreviewRunChange(open) {
     await openList(page);
     await textUntil(page, '#timeline', 'Message 45', 'original preview history');
     if (historyFirst) {
-      await disclosure(page, true);
+      await setInspector(page, true);
+      await page.evaluate(() => { window.testDetailPage = document.querySelector('.detail-page'); });
       fx.retarget = true;
       await fixturePoll(page, fx);
       await textUntil(page, '#timeline', 'Retargeted run message 3', 'history retargeted the preview');
@@ -2485,12 +2609,16 @@ async function desktopPreviewRunChange(open) {
     await domClick(page, '#list-refresh');
     await until('card links to the new run', async () => await card.getAttribute('href') === detailHash(updated.run));
     await textUntil(page, '#timeline', 'Retargeted run message 3', 'preview matches the updated card');
-    if (historyFirst) check(await page.getAttribute('#detail-information-toggle', 'aria-expanded') === 'true',
-      'list update remounted a preview that already showed the new run');
+    if (historyFirst) {
+      check(await page.evaluate(() => document.querySelector('.detail-page') === window.testDetailPage),
+        'list update remounted a preview that already showed the new run');
+      await expectInspector(page, true, 'list update kept the inspector open');
+    }
     await card.click();
-    await page.click('#tab-details');
+    await page.click('#tab-term');
+    await until('choosing a tab keeps the new run', () => hashOf(page) === detailHash(updated.run, 'term'));
+    await setInspector(page, true);
     await textUntil(page, '#details', 'run-7b', 'promoted preview details show the new run');
-    check(hashOf(page) === detailHash(updated.run, 'details'), 'choosing a tab restored the old run');
   }
 }
 
@@ -2708,11 +2836,11 @@ async function desktopSplitMove(open) {
       }
       const laterEntry = detailHash(agent.run, 'details', agent.id);
       await page.evaluate((hash) => { location.hash = hash; }, laterEntry);
-      await expectSelection(page, agent, 'details');
+      await expectWideDetails(page, agent);
       await releaseResponse(page);
       await textUntil(page, '#toast', 'Agent moved.', 'late Move completed');
       check(hashOf(page) === laterEntry, 'late Move changed the active history entry for the same agent');
-      await expectSelection(page, agent, 'details');
+      await expectWideDetails(page, agent);
     }
   }
 }
@@ -2953,16 +3081,18 @@ async function desktopSplitLatest(open) {
   await expectSelection(page, agent, 'timeline');
   const group = hashOf(page);
   const entry = await page.evaluate(() => history.state.yinzIndex);
-  await page.click('#tab-details');
+  // The wide layout has no Details tab: a tab=details entry opens the drawer.
+  await page.evaluate((hash) => { location.hash = hash; }, detailHash('run-7', 'details'));
+  await expectWideDetails(page, agent);
   await textUntil(page, '#details', 'run-7', 'preview promoted to Details');
   await page.click('#details-previous');
   await expectSelection(page, agent, 'timeline');
   await page.goBack();
-  await expectSelection(page, agent, 'details');
+  await expectWideDetails(page, agent);
   await page.goForward();
   await expectSelection(page, agent, 'timeline');
   await page.goBack();
-  await expectSelection(page, agent, 'details');
+  await expectWideDetails(page, agent);
   await idle(page);
   await holdResponse(page, '/api/history');
   await page.click('#details-latest');
@@ -2973,14 +3103,18 @@ async function desktopSplitLatest(open) {
   check(hashOf(page) === group && await page.evaluate(() => history.state.yinzIndex) === entry,
     'late Latest response replaced the group entry');
   await page.goForward();
-  await expectSelection(page, agent, 'details');
+  await expectWideDetails(page, agent);
   await holdResponse(page, '/api/history');
   await page.click('#details-latest');
   await waitForHeldResponse(page);
+  // A tab change replaces the entry before the late reply arrives.
+  await setInspector(page, false);
   await page.click('#tab-term');
-  await page.click('#tab-details');
   await releaseResponse(page);
-  await expectSelection(page, agent, 'details');
+  await idle(page);
+  await expectSelection(page, agent, 'term');
+  check(hashOf(page) === detailHash('run-7', 'term'), 'late Latest response replaced the chosen tab');
+  await setInspector(page, true);
   await page.click('#details-latest');
   await expectSelection(page, agent, 'timeline');
   check(hashOf(page) === detailHash(), 'Latest did not open the explicit Timeline');
@@ -3029,12 +3163,15 @@ async function desktopSplitControls(open) {
   await timeline.evaluate((el) => { el.scrollTop = 0; });
   check(bottom > 0 && await timeline.evaluate((el) => el.scrollTop) === 0, 'timeline did not scroll separately');
   await listStayed();
-  await page.click('#tab-details');
+  // At 1280px the inspector column is open beside the list and the center.
+  await expectInspector(page, true);
   await textUntil(page, '#details', 'run-7', 'details remain usable beside the list');
   await listStayed();
   await page.click('#tab-term');
-  await disclosure(page, true);
   await page.setViewportSize({ width: 1100, height: 480 });
+  // 1100-1279px defaults to a closed inspector; open it for the narrowest center.
+  await expectInspector(page, false);
+  await setInspector(page, true);
   await terminalFits(page);
   check(await page.locator('.detail-page').evaluate((pane) => {
     const bar = document.getElementById('workbench-bar').getBoundingClientRect();
@@ -3046,13 +3183,15 @@ async function desktopSplitControls(open) {
       term.clientHeight > 0 && keys.clientHeight >= 40 && composer.clientHeight > 0 &&
       composer.getBoundingClientRect().bottom <= body.top + pane.scrollHeight;
   }), 'short workbench lost access to Term or the composer');
-  await headerClear(page, 'short workbench Term with information');
+  await headerClear(page, 'short workbench Term with the inspector');
   await page.locator('#composer-input').scrollIntoViewIfNeeded();
   check(await page.locator('#composer-input').evaluate((input) => {
     const composer = input.getBoundingClientRect();
     return composer.top >= 40 && composer.bottom <= innerHeight + 1 && scrollY === 0 &&
       document.getElementById('workbench-bar').getBoundingClientRect().top === 0;
   }), 'scrolling to the short pane composer hid it or moved the command bar');
+  await setInspector(page, false);
+  await terminalFits(page);
   const before = await page.locator('.term-stage').boundingBox();
   await page.setViewportSize({ width: 980, height: 700 });
   await terminalFits(page);
@@ -5497,8 +5636,9 @@ async function workbenchGeometry(page, width, coarse, {
     const prompt = bar.querySelector('.workbench-confirm > span');
     const pane = (selector) => {
       const rect = document.querySelector(selector).getBoundingClientRect();
-      return { top: rect.top, right: rect.right, bottom: rect.bottom, height: rect.height };
+      return { top: rect.top, left: rect.left, right: rect.right, bottom: rect.bottom, height: rect.height };
     };
+    const inspector = document.getElementById('detail-inspector');
     return {
       y: box.y, width: box.width, height: box.height,
       documentWidth: document.documentElement.scrollWidth,
@@ -5509,6 +5649,8 @@ async function workbenchGeometry(page, width, coarse, {
       },
       cancelWidth: bar.querySelector('.workbench-confirm button:last-child')?.getBoundingClientRect().width,
       list: pane('.list-page'), detail: pane('.detail-page'), heightOfWindow: innerHeight,
+      // At 1280px and wider the open Right Inspector column ends the row.
+      inspector: inspector?.checkVisibility() ? pane('#detail-inspector') : null,
       fine: matchMedia('(pointer: fine)').matches, coarse: matchMedia('(pointer: coarse)').matches,
       buttons: [...bar.querySelectorAll('button')].map((button) => {
         const r = button.getBoundingClientRect();
@@ -5533,10 +5675,11 @@ async function workbenchGeometry(page, width, coarse, {
   const baseHeight = target + 10;
   const fitsHeight = confirm && enlarged ? geometry.height >= baseHeight : geometry.height === baseHeight;
   check(geometry.y === 0 && geometry.width === width && geometry.documentWidth === width && fitsHeight &&
-    [geometry.list, geometry.detail].every((pane) =>
+    [geometry.list, geometry.detail, geometry.inspector].filter(Boolean).every((pane) =>
       pane.height >= minPaneHeight && Math.abs(pane.top - geometry.height) < 0.1 &&
       Math.abs(pane.bottom - geometry.heightOfWindow) < 0.1) &&
-    Math.abs(geometry.detail.right - width) < 0.1, `workbench row and body geometry at ${width}px: ${JSON.stringify(geometry)}`);
+    (!geometry.inspector || Math.abs(geometry.inspector.left - geometry.detail.right) < 0.1) &&
+    Math.abs((geometry.inspector ?? geometry.detail).right - width) < 0.1, `workbench row and body geometry at ${width}px: ${JSON.stringify(geometry)}`);
   check(geometry.fine !== coarse && geometry.coarse === coarse, 'Firefox did not emulate the requested pointer type');
   const iconFor = (id) => geometry.buttons.some((button) => button.id === id && button.icon);
   const expected = enlarged >= 26
@@ -6263,9 +6406,11 @@ async function workbenchSiri(open) {
   await page.keyboard.press('Escape');
   await until('one Escape dismissed the Start sheet', async () => !await exists(page, '#sheet-start') && await activeId(page) === 'start-agent');
   await siri.click();
-  await page.click('#tab-details');
-  await until('outside click closes Siri and opens the clicked detail tab', async () => !await panel.count() && await exists(page, '#details'));
-  check(await activeId(page) === 'tab-details', 'Siri dismissal stole the outside click focus');
+  // The Siri popover covers the middle of the wide Term tab; click its uncovered end.
+  const term = await page.locator('#tab-term').boundingBox();
+  await page.click('#tab-term', { position: { x: term.width - 12, y: term.height / 2 } });
+  await until('outside click closes Siri and opens the clicked detail tab', async () => !await panel.count() && await exists(page, '#panel-term'));
+  check(await activeId(page) === 'tab-term', 'Siri dismissal stole the outside click focus');
   await siri.click();
   await page.setViewportSize({ width: 719, height: 720 });
   await page.locator('#detail-back').waitFor();
@@ -7463,7 +7608,7 @@ async function actionToolbarVisibility(open) {
   check(await page.locator('#toolbar-close').evaluate((el) => el.classList.contains('button-danger')), 'Close is not a danger button');
   check(await page.evaluate(() => {
     const bar = document.querySelector('.action-bar');
-    return bar.previousElementSibling.classList.contains('detail-summary') && bar.nextElementSibling.id === 'detail-information';
+    return bar.previousElementSibling.classList.contains('detail-summary') && bar.nextElementSibling.matches('.segmented[role="tablist"]');
   }), 'the toolbar is not directly below the title row');
   check(!(await exists(page, '.action-note')), 'a local agent showed the peer note');
 
@@ -7877,7 +8022,7 @@ async function actionToolbarImplicitTabs(open) {
   check(!hashOf(page).startsWith('#/a/'), `the preview is not implicit: ${hashOf(page)}`);
   await page.click('#toolbar-fork');
   await page.locator('#toolbar-fork-strip [data-provider]').first().waitFor();
-  await page.click('#tab-details');
+  await page.click('#tab-timeline');
   await until('the implicit tab switch pushes the detail route', () => hashOf(page).startsWith('#/a/'));
   await nextFrame(page);
   check(await exists(page, '#toolbar-fork-strip') && await page.getAttribute('#toolbar-fork', 'aria-expanded') === 'true',
@@ -7894,7 +8039,7 @@ async function actionToolbarImplicitTabs(open) {
   await holdResponse(p, '/api/agent/dupe');
   await p.click('#toolbar-dupe');
   await waitForHeldResponse(p);
-  await p.click('#tab-details');
+  await p.click('#tab-timeline');
   await until('the implicit tab switch with a pending Dupe', () => hashOf(p).startsWith('#/a/'));
   await nextFrame(p);
   check(await p.getAttribute('#toolbar-dupe', 'aria-busy') === 'true', 'the implicit tab switch dropped the pending Dupe');
@@ -7972,15 +8117,17 @@ async function actionToolbarFits(open, enlarged = false) {
     fx.fail.delete('/api/history');
     await page.locator('#banner-offline').getByRole('button', { name: 'Retry' }).click();
     await page.locator('#banner-offline').waitFor({ state: 'detached' });
-    await disclosure(page, true);
-    await toolbarFit(page, `${where} with information`);
+    // The inspector drawer overlays the detail without reflowing its header, and
+    // closes before the toolbar takes a pointer (so there is no armed-with-drawer state).
+    await setInspector(page, true);
+    await toolbarFit(page, `${where} with the inspector drawer`);
+    await setInspector(page, false);
     await page.click('#toolbar-interrupt');
     await page.locator('#toolbar-interrupt-confirm').waitFor();
     await nextFrame(page);
-    await toolbarFit(page, `${where} with information, armed`);
-    await composerReachable(page, `${where} with information`);
+    await toolbarFit(page, `${where} after the drawer, armed`);
+    await composerReachable(page, `${where} after the drawer`);
     await page.click('#toolbar-interrupt-cancel');
-    await disclosure(page, false);
     await page.click('#tab-timeline');
   }
 }
@@ -7990,7 +8137,7 @@ async function actionToolbarKeyboard(open) {
   fx.live = { selectable: false };
   await fixturePoll(page, fx);
   await until('Focus is aria-disabled', async () => await page.getAttribute('#toolbar-focus', 'aria-disabled') === 'true');
-  await page.focus('#detail-information-toggle');
+  await page.focus('#inspector-toggle');
   await page.keyboard.press('Tab');
   check(await activeId(page) === 'toolbar-focus', 'Tab did not enter the toolbar at an aria-disabled Focus');
   check(await page.locator('.action-toolbar [tabindex="0"]').count() === 1, 'the toolbar has more than one tab stop');
@@ -8024,6 +8171,405 @@ async function actionToolbarKeyboard(open) {
   check(await activeId(page) === 'tab-timeline', 'Tab from an aria-disabled Focus did not leave the toolbar');
   await page.keyboard.press('Shift+Tab');
   check(await activeId(page) === 'toolbar-focus', 'Shift+Tab did not return to the aria-disabled Focus');
+}
+
+// ---------------------------------------------------------------------------------------
+// Right Inspector (720px and wider)
+
+/** The wide center: Timeline | Term only, with Timeline selected. */
+async function wideTimeline(page, what) {
+  await until(what, async () => await exists(page, '#tab-timeline[aria-selected="true"]')
+    && !await exists(page, '#tab-details') && !await exists(page, '#detail-information-toggle'));
+}
+
+async function usageCard(page) {
+  return page.evaluate(() => document.querySelector('#detail-inspector .inspector-usage .usage-full')?.innerText ?? null);
+}
+
+async function rightInspectorInfo(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await openList(page);
+  await until('implicit Term preview', () => exists(page, '#tab-term[aria-selected="true"]'));
+  check(!hashOf(page).startsWith('#/a/'), `the preview is not implicit: ${hashOf(page)}`);
+  await expectInspector(page, true, 'an implicit preview opens the inspector at 1280px');
+  check(!await exists(page, '#detail-information-toggle') && !await exists(page, '#tab-details'),
+    'the wide detail kept the ⓘ disclosure or the Details tab');
+  check(await page.locator('#detail-header [role="tablist"] [role="tab"]').evaluateAll((tabs) => tabs.map((t) => t.id).join()) === 'tab-timeline,tab-term',
+    'the center tablist is not Timeline | Term');
+  await until('preview usage card', async () => {
+    const text = await usageCard(page);
+    return text && ['Weekly', '9%', '5hr · 58%', '2d left'].every((part) => text.includes(part));
+  });
+  const order = await page.evaluate(() => [...document.querySelectorAll('#inspector-panel-info .inspector-card')].map((card) => card.className));
+  check(order.length === 3 && order[0].includes('inspector-usage') && order[1].includes('inspector-agent') && order[2].includes('inspector-run'),
+    `Info cards out of order: ${order.join(' | ')}`);
+  await textUntil(page, '#detail-header-html .agent-header-task', 'Task', 'preview agent information');
+  await textUntil(page, '#details', 'Run: run-7', 'preview run details');
+  for (const id of ['details-previous', 'details-latest']) check(await page.locator(`#${id}`).isVisible(), `#${id} is not visible`);
+
+  // An explicit route at 1440px: no click is needed, and Timeline stays selected.
+  await page.setViewportSize({ width: 1440, height: 800 });
+  await page.evaluate((hash) => { location.hash = hash; }, detailHash());
+  await wideTimeline(page, 'explicit Timeline at 1440px');
+  await expectInspector(page, true, 'the explicit route keeps the inspector open at 1440px');
+  await textUntil(page, '#details', 'Run: run-7', 'explicit run details');
+  check(await page.locator('#details-previous').isVisible(), 'lineage is not visible at 1440px');
+  // A failed poll marks the quota stale; custom hook markup replaces the header.
+  fx.fail.set('/api/usage', { mode: 'reply', times: 1, status: 503, body: { error: { message: 'Usage transport error' } } });
+  await fixturePoll(page, fx, '/api/usage');
+  await until('stale usage label', async () => (await usageCard(page))?.includes('Weekly · stale'));
+  fx.header = 'custom';
+  await fixturePoll(page, fx);
+  await textUntil(page, '#detail-header-html', 'Custom hook output', 'custom agent-header markup');
+  check(await page.locator('#detail-header-html h2').evaluate((h) => getComputedStyle(h).fontSize) === '18px', 'custom hook heading size');
+  await page.locator('#custom-information').scrollIntoViewIfNeeded();
+  check(await page.locator('#custom-information').isVisible(), 'custom hook control unreachable in the inspector');
+  await noHorizontalOverflow(page, 'inspector with custom markup');
+  await noClippedControls(page, 'inspector with custom markup');
+  fx.header = 'short';
+  // Without usage data the card explains the error.
+  fx.fail.set('/api/usage', { mode: 'reply', times: 1, status: 503, body: { error: { message: 'Usage transport error' } } });
+  await page.reload();
+  await expectInspector(page, true, 'reloaded inspector');
+  await until('usage error card', async () => (await usageCard(page))?.includes('Usage transport error'));
+  // Stored runs have no usage poller and no usage card.
+  await page.click('#details-previous');
+  await textUntil(page, '#banner-stored', 'stored', 'stored run');
+  await expectInspector(page, true, 'stored run inspector');
+  await textUntil(page, '#details', 'Run: run-6', 'stored run details');
+  check(!await exists(page, '#detail-inspector .inspector-usage') && !await exists(page, '#usage'), 'a stored run showed a usage card');
+  await wideTimeline(page, 'stored Timeline');
+  for (const scheme of ['light', 'dark']) {
+    await page.emulateMedia({ colorScheme: scheme });
+    await detailContrast(page, `inspector ${scheme}`, '#detail-inspector');
+  }
+}
+
+async function rightInspectorGeometry(open) {
+  const { page, fx } = await open({ viewport: { width: 1100, height: 720 } });
+  const agent = row(fx, AGENT_ID, 'busy');
+  const peerGroup = { session: 'peer', current_session: false, tab_group: { id: 3, name: 'Reviews' } };
+  fx.rows = [agent, row(fx, 'live:peer:1', 'idle', { ...peerGroup, ref: null, run: null })];
+  await openDetail(page, detailHash());
+  const geometry = () => page.evaluate(() => {
+    const root = document.querySelector('.desktop-workbench');
+    const box = (s) => document.querySelector(s)?.getBoundingClientRect();
+    return { open: root.classList.contains('inspector-open'), tracks: getComputedStyle(root).gridTemplateColumns.split(' '),
+      detail: box('.detail-page'), inspector: box('#detail-inspector'), width: innerWidth, scrollY };
+  });
+  const sizes = [[1100, false], [1279, false], [1280, true], [1440, true]];
+  for (const [width, defaultOpen] of sizes) {
+    await page.setViewportSize({ width, height: 720 });
+    await expectInspector(page, defaultOpen, `${width}px default`);
+    for (const opened of [defaultOpen, !defaultOpen]) {
+      await setInspector(page, opened);
+      const g = await geometry();
+      if (opened) {
+        check(g.open && g.tracks.length === 3 && parseFloat(g.tracks[2]) >= 280 && parseFloat(g.tracks[2]) <= 360
+          && Math.abs(g.inspector.left - g.detail.right) <= 1 && Math.abs(g.inspector.right - g.width) <= 1,
+        `${width}px open column geometry ${JSON.stringify(g)}`);
+      } else check(!g.open && parseFloat(g.tracks[2]) === 0 && Math.abs(g.detail.right - g.width) <= 1, `${width}px closed column geometry ${JSON.stringify(g)}`);
+      await noClippedControls(page, `${width}px inspector ${opened ? 'open' : 'closed'}`);
+      await noHorizontalOverflow(page, `${width}px inspector ${opened ? 'open' : 'closed'}`);
+    }
+    await setInspector(page, defaultOpen);
+  }
+  // A user choice belongs to its band; any breakpoint crossing resets to the default.
+  await setInspector(page, false);
+  await page.setViewportSize({ width: 1279, height: 720 });
+  await expectInspector(page, false, 'crossing 1280px shows the closed default');
+  await page.setViewportSize({ width: 1440, height: 720 });
+  await expectInspector(page, true, 'crossing back resets the earlier close to the open default');
+  // Focus inside the column follows the band reset to the toggle.
+  await page.focus('#details-previous');
+  await page.setViewportSize({ width: 1279, height: 720 });
+  await expectInspector(page, false, 'band reset with focus inside the column');
+  await until('focus returns to the inspector toggle', async () => await activeId(page) === 'inspector-toggle');
+  await page.setViewportSize({ width: 1024, height: 720 });
+  await expectInspector(page, false, 'closed drawer at 1024px');
+  await page.setViewportSize({ width: 1440, height: 400 });
+  await expectInspector(page, true, 'short 1440px column');
+  // The inspector scrolls on its own.
+  fx.header = 'custom';
+  await fixturePoll(page, fx);
+  const scrolled = await page.evaluate(() => {
+    const panel = document.getElementById('inspector-panel-info');
+    const timeline = document.getElementById('timeline').scrollTop;
+    panel.scrollTop = panel.scrollHeight;
+    return { panel: panel.scrollTop, timeline: document.getElementById('timeline').scrollTop === timeline, page: scrollY };
+  });
+  check(scrolled.panel > 0 && scrolled.timeline && scrolled.page === 0, `inspector did not scroll independently ${JSON.stringify(scrolled)}`);
+  fx.header = 'short';
+  await page.setViewportSize({ width: 1440, height: 720 });
+  // Reading position across collapse, expand, band reset and an append in the same task.
+  await page.evaluate(() => { document.getElementById('timeline').scrollTop = 500; });
+  await nextFrame(page);
+  const anchor = await timelineAnchor(page);
+  await setInspector(page, false);
+  await sameAnchor(page, anchor, 'collapse');
+  await setInspector(page, true);
+  await sameAnchor(page, anchor, 'expand');
+  await page.setViewportSize({ width: 1279, height: 720 });
+  await expectInspector(page, false);
+  await sameAnchor(page, anchor, 'band reset closed');
+  await page.setViewportSize({ width: 1440, height: 720 });
+  await expectInspector(page, true);
+  await sameAnchor(page, anchor, 'band reset open');
+  fx.latest += 1;
+  await page.evaluate(() => { document.dispatchEvent(new Event('visibilitychange')); document.getElementById('inspector-toggle').click(); });
+  await until('simultaneous appended event', () => exists(page, `#timeline [data-key="e${fx.latest}"]`));
+  await expectInspector(page, false);
+  await nextFrame(page);
+  await sameAnchor(page, anchor, 'simultaneous append/collapse');
+  await page.evaluate(() => { const el = document.getElementById('timeline'); el.scrollTop = el.scrollHeight; });
+  await nextFrame(page);
+  await setInspector(page, true);
+  await until('pinned timeline stays at the bottom', async () => (await scrollState(page)).atBottom);
+  await setInspector(page, false);
+  await until('pinned timeline stays at the bottom after collapse', async () => (await scrollState(page)).atBottom);
+  // xterm refits after every toggle and resize.
+  await page.click('#tab-term');
+  await terminalFits(page);
+  for (const opened of [true, false]) {
+    await setInspector(page, opened);
+    await terminalFits(page);
+  }
+  for (const width of [1279, 1280, 1100]) {
+    await page.setViewportSize({ width, height: 720 });
+    await terminalFits(page);
+  }
+  await setInspector(page, true);
+  await terminalFits(page);
+  // No displayed detail: the third track stays closed even at 1280px.
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.evaluate((hash) => { location.hash = hash; }, groupRoute('peer', 3));
+  await until('empty peer group', async () => !await exists(page, '.detail-page') && await exists(page, '.agent-section'));
+  const empty = await page.evaluate(() => {
+    const root = document.querySelector('.desktop-workbench');
+    return { open: root.classList.contains('inspector-open'), third: getComputedStyle(root).gridTemplateColumns.split(' ')[2] };
+  });
+  check(!empty.open && parseFloat(empty.third) === 0, `the empty group opened the inspector track ${JSON.stringify(empty)}`);
+}
+
+async function rightInspectorLineage(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 720 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  fx.originRun = 'run-5';
+  const stored = (run) => detailHash(run) + '&bind=0';
+  const lineage = () => page.evaluate(() => history.state?.yinzLineage ?? null);
+  // From an explicit route.
+  await openDetail(page, detailHash());
+  await expectInspector(page, true);
+  const length = await page.evaluate(() => history.length);
+  await page.click('#details-previous');
+  await until('Previous run pushes a stored Timeline', () => hashOf(page) === stored('run-6'));
+  await textUntil(page, '#banner-stored', 'stored', 'stored banner');
+  await wideTimeline(page, 'stored Timeline');
+  check(JSON.stringify(await lineage()) === JSON.stringify({ id: AGENT_ID, run: 'run-7', archive: 'run-6' }), `previous lineage ${JSON.stringify(await lineage())}`);
+  check(await page.evaluate(() => history.length) === length + 1, 'Previous run did not push one entry');
+  await expectInspector(page, true, 'stored run keeps the inspector');
+  await page.click('#details-origin');
+  await until('Original run pushes a stored Timeline', () => hashOf(page) === stored('run-5'));
+  check(JSON.stringify(await lineage()) === JSON.stringify({ id: AGENT_ID, run: 'run-7', archive: 'run-5' }), `origin lineage ${JSON.stringify(await lineage())}`);
+  await page.goBack();
+  await until('Back to the previous run', async () => hashOf(page) === stored('run-6') && await exists(page, '#banner-stored'));
+  await page.goBack();
+  await until('Back to the live run', async () => hashOf(page) === detailHash() && !await exists(page, '#banner-stored'));
+  await page.goForward();
+  await until('Forward to the previous run', async () => hashOf(page) === stored('run-6') && await exists(page, '#banner-stored'));
+  await page.goBack();
+  await until('Back again', () => hashOf(page) === detailHash());
+  // Latest on an explicit route replaces the entry.
+  await page.click('#tab-term');
+  await until('explicit Term', () => hashOf(page) === detailHash('run-7', 'term'));
+  const explicit = await page.evaluate(() => [history.length, history.state.yinzIndex]);
+  await page.click('#details-latest');
+  await until('Latest opens Timeline in place', () => hashOf(page) === detailHash());
+  check(JSON.stringify(await page.evaluate(() => [history.length, history.state.yinzIndex])) === JSON.stringify(explicit),
+    'Latest pushed on an explicit route');
+
+  // From an implicit preview.
+  const { page: p, fx: pfx } = await open({ viewport: { width: 1280, height: 720 } });
+  await useSlowPolling(p, { list_ms: 600000, tail_ms: 600000 });
+  await openList(p);
+  await p.locator('.action-toolbar').waitFor();
+  await expectInspector(p, true);
+  const group = hashOf(p);
+  check(!group.startsWith('#/a/'), `the preview is not implicit: ${group}`);
+  await p.click('#details-previous');
+  await until('preview Previous run pushes a stored Timeline', () => hashOf(p) === stored('run-6'));
+  await textUntil(p, '#banner-stored', 'stored', 'stored banner from a preview');
+  check(JSON.stringify(await p.evaluate(() => history.state?.yinzLineage)) === JSON.stringify({ id: AGENT_ID, run: 'run-7', archive: 'run-6' }),
+    'preview lineage');
+  await p.goBack();
+  await until('Back to the preview', async () => hashOf(p) === group && await exists(p, '.action-toolbar'));
+  await expectInspector(p, true, 'preview after Back');
+  const previewIndex = await p.evaluate(() => history.state.yinzIndex);
+  await holdResponse(p, '/api/agent/dupe');
+  await p.click('#toolbar-dupe');
+  await waitForHeldResponse(p);
+  await p.click('#details-latest');
+  await until('Latest promotes the preview', () => hashOf(p) === detailHash());
+  check(await p.evaluate(() => history.state.yinzIndex) === previewIndex + 1, 'Latest from a preview did not push one entry');
+  await nextFrame(p);
+  check(await p.getAttribute('#toolbar-dupe', 'aria-busy') === 'true', 'Latest dropped the pending toolbar Dupe');
+  await releaseResponse(p);
+  await textUntil(p, '.banners', 'Waiting for codex', 'Dupe wait after Latest');
+  check(pfx.count('/api/agent/dupe') === 1, 'Latest posted the Dupe again');
+  await p.goBack();
+  await until('Back returns to the preview', () => hashOf(p) === group);
+}
+
+async function rightInspectorBookmarks(open) {
+  const { page, fx } = await open({ viewport: { width: 1440, height: 720 } });
+  const details = detailHash('run-7', 'details');
+  await openDetail(page, details);
+  await wideTimeline(page, 'tab=details shows Timeline at 1440px');
+  await expectInspector(page, true);
+  await textUntil(page, '#details', 'Run: run-7', 'bookmark details');
+  check(hashOf(page) === details, 'the bookmark URL was rewritten');
+  // A user close sticks until another entry, then Back reopens it.
+  await setInspector(page, false);
+  await page.evaluate((hash) => { location.hash = hash; }, detailHash());
+  await wideTimeline(page, 'plain Timeline entry');
+  await expectInspector(page, false, 'a plain entry keeps the user close');
+  await page.goBack();
+  await until('Back to the details entry', () => hashOf(page) === details);
+  await expectInspector(page, true, 'Back into a details entry reopens the inspector');
+  // Phones render the Details tab for the same URL.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await until('phone Details tab', () => exists(page, '#tab-details[aria-selected="true"]'));
+  await textUntil(page, '#details', 'Run: run-7', 'phone details');
+  check(await exists(page, '#detail-information-toggle') && !await exists(page, '#inspector-toggle') && !await exists(page, '#detail-inspector'),
+    'the phone detail rendered the inspector');
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await wideTimeline(page, 'back to 1280px');
+  await expectInspector(page, true, 'returning to 1280px reopens the inspector');
+  // The drawer opens for a bookmark without moving focus; the toggle does move it.
+  await page.setViewportSize({ width: 1024, height: 720 });
+  await expectInspector(page, true, 'a tier crossing with tab=details opens the drawer');
+  const focusOutside = () => page.evaluate(() => !document.getElementById('detail-inspector').contains(document.activeElement));
+  check(await focusOutside(), 'the automatic drawer took focus on a tier crossing');
+  await openDetail(page, details);
+  await expectInspector(page, true, 'a tab=details load at 1024px opens the drawer');
+  check(await focusOutside(), 'the automatic drawer took focus on load');
+  await page.evaluate((hash) => { location.hash = hash; }, detailHash());
+  await setInspector(page, false);
+  const before = await activeId(page);
+  await page.goBack();
+  await until('Back to the details entry at 1024px', () => hashOf(page) === details);
+  await expectInspector(page, true, 'Back into a details entry opens the drawer');
+  check(await focusOutside() && await activeId(page) === before, 'the automatic drawer moved focus on Back');
+  await setInspector(page, false);
+  await page.click('#inspector-toggle');
+  await expectInspector(page, true);
+  check(await activeId(page) === 'inspector-tab-info', 'the toggle did not move focus into the drawer');
+}
+
+async function rightInspectorDrawer(open) {
+  const { page, fx } = await open({ viewport: { width: 720, height: 720 } });
+  fx.header = 'file';
+  await page.route((url) => url.origin === ORIGIN && url.pathname === '/api/file', (route) =>
+    route.fulfill({ status: 200, json: { text: 'Header guide contents', truncated: false } }));
+  await openDetail(page);
+  await page.locator('.action-toolbar').waitFor();
+  const step = async (where) => focusNotObscured(page, where);
+  for (const width of [720, 1024]) {
+    await page.setViewportSize({ width, height: 720 });
+    const at = `${width}px`;
+    await expectInspector(page, false, `${at}: closed by default`);
+    await page.click('#inspector-toggle');
+    await expectInspector(page, true, `${at}: toggle opens the drawer`);
+    check(await activeId(page) === 'inspector-tab-info', `${at}: the drawer did not focus the Info tab`);
+    await step(`${at} opened`);
+    await noHorizontalOverflow(page, `${at} drawer`);
+    await page.keyboard.press('Escape');
+    await expectInspector(page, false, `${at}: Escape closes the drawer`);
+    check(await activeId(page) === 'inspector-toggle', `${at}: Escape did not return focus to the toggle`);
+    await step(`${at} Escape`);
+    await page.click('#inspector-toggle');
+    await expectInspector(page, true);
+    check(await page.locator('#inspector-close').evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return (hit === el || el.contains(hit)) && r.width >= 44 && r.height >= 44 && r.right >= innerWidth - 12 && r.top <= 12;
+    }), `${at}: #inspector-close is not a reachable top-right control`);
+    await page.click('#inspector-close');
+    await expectInspector(page, false, `${at}: #inspector-close closes the drawer`);
+    check(await activeId(page) === 'inspector-toggle', `${at}: close did not return focus to the toggle`);
+    await page.click('#inspector-toggle');
+    await expectInspector(page, true);
+    const title = await page.locator('.detail-summary .header-title').boundingBox();
+    await page.mouse.click(title.x + 12, title.y + title.height / 2);
+    await expectInspector(page, false, `${at}: outside pointerdown closes the drawer`);
+    // Focus leaving the non-modal drawer closes it, so it never covers the focus.
+    await page.click('#inspector-toggle');
+    await expectInspector(page, true);
+    await page.keyboard.press('Shift+Tab');
+    await expectInspector(page, false, `${at}: Shift+Tab out of the drawer closes it`);
+    check(await page.evaluate(() => !document.getElementById('detail-inspector').contains(document.activeElement)
+      && document.activeElement !== document.body), `${at}: Shift+Tab focus`);
+    await step(`${at} Shift+Tab`);
+    await page.click('#inspector-toggle');
+    await expectInspector(page, true);
+    await page.focus('#details-latest');
+    await page.keyboard.press('Tab');
+    const inside = await page.evaluate(() => document.getElementById('detail-inspector').contains(document.activeElement)
+      || document.activeElement === document.body);
+    if (inside) await expectInspector(page, true, `${at}: Tab within the drawer keeps it open`);
+    else await expectInspector(page, false, `${at}: Tab out of the drawer closes it`);
+    await step(`${at} Tab`);
+    await setInspector(page, true);
+    await page.focus('#inspector-toggle');
+    await expectInspector(page, false, `${at}: focus on the covered toggle closes the drawer`);
+    check(await activeId(page) === 'inspector-toggle', `${at}: the toggle lost focus`);
+    await step(`${at} toggle focus`);
+    // A sheet opened from the drawer sits above it and returns focus into it.
+    await page.click('#inspector-toggle');
+    await expectInspector(page, true);
+    for (const dismiss of ['close', 'backdrop', 'Escape']) {
+      await page.click('#header-file-link');
+      await textUntil(page, '#sheet-file pre', 'Header guide contents', `${at}: file sheet from the drawer`);
+      await expectInspector(page, true, `${at}: the sheet left the drawer open`);
+      if (dismiss === 'close') await page.locator('#sheet-file').getByRole('button', { name: 'Close', exact: true }).click();
+      else if (dismiss === 'backdrop') await page.mouse.click(4, 4);
+      else await page.keyboard.press('Escape');
+      await until(`${at}: ${dismiss} closes the sheet`, async () => !await exists(page, '#sheet-file'));
+      await expectInspector(page, true, `${at}: ${dismiss} on the sheet kept the drawer open`);
+      await until(`${at}: ${dismiss} returns focus to the link`, async () => await activeId(page) === 'header-file-link');
+      await step(`${at} sheet ${dismiss}`);
+    }
+    await page.focus('#inspector-tab-info');
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      await detailContrast(page, `${at} drawer ${scheme}`, '#detail-inspector');
+    }
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.keyboard.press('Escape');
+    await expectInspector(page, false);
+  }
+  // Column mode does not overlay, so focus leaving it keeps it open.
+  for (const width of [1100, 1440]) {
+    await page.setViewportSize({ width, height: 720 });
+    await setInspector(page, true);
+    await page.focus('#inspector-tab-info');
+    await page.keyboard.press('Shift+Tab');
+    await expectInspector(page, true, `${width}px: Shift+Tab out of the column keeps it open`);
+    await step(`${width}px column Shift+Tab`);
+  }
+  // Focus inside the drawer across a tier change lands on the toggle or the page.
+  await page.setViewportSize({ width: 1024, height: 720 });
+  await page.click('#inspector-toggle');
+  await expectInspector(page, true);
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await expectInspector(page, false, '1100px resets the drawer to a closed column');
+  await until('focus moves to the toggle at 1100px', async () => await activeId(page) === 'inspector-toggle');
+  await page.setViewportSize({ width: 1024, height: 720 });
+  await page.click('#inspector-toggle');
+  await expectInspector(page, true);
+  await page.setViewportSize({ width: 719, height: 720 });
+  await until('focus moves to the phone detail', () => page.evaluate(() => document.activeElement?.matches('main.detail-page')));
+  check(!await exists(page, '#detail-inspector'), 'the phone detail kept the inspector');
 }
 
 async function main() {
@@ -8133,6 +8679,11 @@ async function main() {
     firefoxUserPrefs: { 'font.minimum-size.x-western': 24 },
   });
   await scenario('action toolbar keyboard', actionToolbarKeyboard);
+  await scenario('right inspector: Info at 1280px and 1440px', rightInspectorInfo);
+  await scenario('right inspector: collapse and expand geometry', rightInspectorGeometry);
+  await scenario('right inspector: lineage history', rightInspectorLineage);
+  await scenario('right inspector: tab=details bookmarks', rightInspectorBookmarks);
+  await scenario('right inspector: drawer at 720px and 1024px', rightInspectorDrawer);
   await scenario('Agents scoped peer retry through cache loss', scopedPeerRetry);
   await scenario('Agents scoped draft recovery after first lookup failure', scopedPeerInitialLookupFailure);
   await scenario('Agents scoped draft recovery discards each text independently', scopedPeerDiscards);

@@ -432,15 +432,32 @@ focus and sheet hand-off across resizes, the inline two-step Interrupt
 (Cancel, Escape, double-clicks, `target_changed` and identity changes), shared
 Focus outcomes, Dupe and Fork submission persistence, saved-launch recovery and
 launch ownership across resizes and retargets, fit and header clearance at
-split and desktop widths (armed, Fork strip, banners, information and enlarged
-text), contrast and roving keyboard focus. At 1024px the collapsed header
-budget adds one toolbar row.
+split and desktop widths (armed, Fork strip, banners, the inspector drawer and
+enlarged text), contrast and roving keyboard focus. At 1024px the collapsed
+header budget adds one toolbar row.
+The `right inspector` scenarios cover the Right Inspector at 720px and wider:
+Info at 1280px and 1440px for previews and explicit routes (usage card with
+stale and error states, default and custom headers, run details and lineage,
+no ⓘ or Details tab, no usage card for stored runs), the band defaults and
+resets with column geometry, closed boxes and clipping at 1100, 1279, 1280 and
+1440px, its own scrollport, Timeline reading position and xterm fit across
+collapse, expansion and band changes, and the closed track with no displayed
+detail. They also cover Previous run, Original run and Latest from explicit
+routes and previews (lineage state, stored banner, Back and Forward, toolbar
+scope), `tab=details` bookmarks on desktop, split and phones without moving
+focus, and the 720px and 1024px drawer: Escape, ✕ and outside clicks, closing
+when focus leaves it with an obscured-focus hit test after each keyboard step,
+file sheets opened from it, the non-closing column and focus across tier
+changes.
 These budgets exclude actual safe-area insets and warning/submission panels.
 The runner verifies media emulation again after native login/navigation.
 
-Disclosure checks use click, Enter and Space, verify labels/ARIA, collapsed tab
-order, scroll access, focus across confirmed polls and open state across tabs,
-reload, retarget and fallback views. Timeline checks cover pinned and
+Phone disclosure checks (below 720px) use click, Enter and Space, verify
+labels/ARIA, collapsed tab order, scroll access, focus across confirmed polls
+and open state across tabs, reload, retarget and fallback views. At 1024px the
+`compact detail` scenarios check the inspector drawer's tab order, contents,
+scrolling and Escape instead, and the wide `desktop split`, `preview follows run
+changes` and `action toolbar` scenarios reach run details through the inspector. Timeline checks cover pinned and
 scrolled reading positions across expansion, draft reflow and resizing; readers,
 prepends and unchanged-poll scroll writes remain covered. Resolved/composited
 text colors must reach 4.5:1 and focus outlines 3:1, including readers, sheets and

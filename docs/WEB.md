@@ -342,11 +342,21 @@ plugin configuration or secrets.
   The terminal picker stays available. These controls use the same local pane
   and hook setup described above.
 - At 720 CSS pixels and wider, the current group stays on the left while
-  **Timeline**, **Term**, and **Details** open on the right. A group initially
+  **Timeline** and **Term** open on the right. The **Inspector** button in the
+  detail header opens the Right Inspector, whose **Info** tab holds the agent
+  information, usage, run details and lineage. Below 1100 CSS pixels it is a
+  drawer over the detail: it starts closed and closes with Escape, its ✕, a
+  click outside it, or when focus or typing moves outside it. A group initially
   shows the first card with an Open link. The panes scroll independently.
   Opening a card or choosing a tab gives that detail its own URL. On a narrower
   screen, a group URL shows the list and a detail URL shows the selected tab.
   Use **Back** in the phone detail header to return to Agents.
+- At 1100 CSS pixels and wider, the Right Inspector is a third column beside
+  the detail with its own scrollport. It opens by default at 1280 CSS pixels and
+  wider and starts closed between 1100 and 1279; **Inspector** shows or hides
+  it. Your choice lasts across agents until the window crosses one of these
+  widths, which restores that width's default. Opening or closing it never adds
+  a history entry, and the Timeline keeps its reading position and Term its fit.
 - At 1100 CSS pixels and wider, the command bar stays in view as you scroll
   either pane. It shows the configured title, serving Yinz session and Agents
   freshness. Select the Agents status to read the full title, serving session
@@ -409,7 +419,7 @@ plugin configuration or secrets.
   While a saved launch exists, Dupe and Fork open **Check launch** and
   **Forget launch** instead of starting another agent, so either action can be
   recovered from the same browser tab. A toolbar launch keeps its wait when the
-  window narrows or when you switch the Timeline, Term or Details tab. If a
+  window narrows or when you switch the Timeline, Term or (on phones) Details tab. If a
   toolbar Dupe or Fork is sent but not confirmed, its error names the action,
   says the launch is saved and offers **Check launch**.
 - In a serving-session agent's **More actions** menu (phones) or action toolbar
@@ -421,14 +431,22 @@ plugin configuration or secrets.
   and location for confirmation, closes the pane, and returns to Agents. Its
   recorded history stays available. Yinz refuses a close that would also close other panes. Peer agents retain their existing controls.
 - **Agent detail** (`#/a/<id>?run=<run>&tab=timeline|term|details`): a compact
-  title and labelled live state, **Back** on phones, **Agent information** (ⓘ), live
+  title and labelled live state, **Back** on phones, **Agent information** (ⓘ)
+  on phones or **Inspector** at 720px and wider, live
   actions (**More actions** on phones, the action toolbar at 720px and wider)
-  and three tabs. Agent information starts collapsed on phones and
-  desktop. Open it for the command palette's agent details: the complete server
+  and the tabs: Timeline, Term and Details on phones, Timeline and Term wider.
+  Agent information starts collapsed on phones. Open it for the command
+  palette's agent details: the complete server
   header (by default the live identity line with provider, state, host and pane,
   then Task, Project, Location, Started and Run or Session; custom hook output
   replaces it) beside the palette's usage column, or usage errors. A narrow
   panel shows the usage summary below the details.
+  At 720px and wider the Inspector's **Info** tab shows the same content without
+  a size cap: a **Usage** card with weekly remaining, the 5-hour window, reset
+  and stale or error notes (live agents only), **Agent information**, then
+  **Run details** with **Previous run**, **Original run** and **Latest**. A
+  `tab=details` bookmark opens Timeline with the Inspector on Info at those
+  widths and the Details tab on phones; its URL is unchanged.
   Peer links identify the conversation in the running peer. A rename or a
   newly recorded run keeps that binding. A restart, conversation change or older
   bookmark can leave only the retained run available. Return to Agents and
@@ -460,7 +478,8 @@ plugin configuration or secrets.
     A failed poll pauses queued input until the terminal has caught up.
     If a write fails, check the terminal for
     partial input and use **Reconnect** to resume typing.
-  - **Details** shows run details with **Previous run**, **Original run** and
+  - **Details** (phones; the Inspector's Info tab wider) shows run details with
+    **Previous run**, **Original run** and
     **Latest**. Previous and original runs open as stored runs, marked by
     `&bind=0` in the hash: they are read without the live agent, show a
     "stored run" banner and offer no actions.
@@ -488,7 +507,7 @@ plugin configuration or secrets.
   it into **Cancel** and **Send Esc**. Only Send Esc sends a single `Esc`.
   Cancel, Escape inside the toolbar, a change of agent, moving focus out of
   the toolbar or clicking anywhere outside it cancels it. Switching the
-  Timeline, Term or Details tab therefore cancels it too. For
+  Timeline or Term tab therefore cancels it too. For
   agents in the serving session it also shows **Move**, **Dupe**, **Fork ▾**
   (an inline provider choice with **Cancel**) and **Close**. Send keys, Move
   and Close open their sheets. Peers show a note that management belongs to

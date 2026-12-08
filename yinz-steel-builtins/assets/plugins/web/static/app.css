@@ -281,7 +281,8 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .detail-summary { flex: none; }
 .detail-summary .header-title { font-size: 18px; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .detail-summary .state-badge { max-width: 55%; padding: 2px 5px; overflow-wrap: anywhere; }
-#detail-information-toggle { flex: none; }
+#detail-information-toggle, #inspector-toggle { flex: none; }
+#inspector-toggle { display: grid; place-items: center; }
 
 /* Action toolbar (720 px and wider): wraps rather than overflowing, and keeps
    44 px controls. Interrupt and its armed Cancel share one slot width, so a
@@ -304,7 +305,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .action-note { color: var(--muted); }
 .action-toolbar [aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
 .action-toolbar [aria-busy="true"] { cursor: progress; }
-#detail-information-toggle[aria-expanded="true"] { background: var(--accent); color: var(--accent-text); }
+#detail-information-toggle[aria-expanded="true"], #inspector-toggle[aria-expanded="true"] { background: var(--accent); color: var(--accent-text); }
 .detail-information {
   flex: 0 1 auto; min-height: 0; max-height: min(30dvh, 240px); overflow: auto;
   overscroll-behavior: contain; overflow-wrap: anywhere;
@@ -612,6 +613,53 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .permission-card pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .permission-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
+/* Right Inspector (720 px and wider). Closed, it has no box: every display
+   declaration is scoped to :not([hidden]), and the explicit rule beats the
+   weaker UA [hidden] rule against any later author display. */
+.detail-inspector[hidden] { display: none; }
+.detail-inspector:not([hidden]) {
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  background: var(--bg); color: var(--text); border-left: 1px solid var(--border);
+}
+.inspector-bar {
+  flex: none; display: flex; align-items: center; gap: 4px;
+  padding: 4px 4px 4px 8px; background: var(--surface); border-bottom: 1px solid var(--border);
+}
+.inspector-tabs { flex: 1; min-width: 0; margin-top: 0; padding: 1px; }
+.inspector-tabs .segment { flex: 0 1 auto; min-width: 8ch; padding: 0 12px; }
+#inspector-close { flex: none; }
+.inspector-panel {
+  flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; overflow-wrap: anywhere;
+  padding: 8px 8px calc(16px + var(--safe-bottom));
+}
+.inspector-info { display: grid; gap: 8px; align-content: start; }
+.inspector-card {
+  display: grid; gap: 6px; align-content: start; min-width: 0;
+  padding: 8px 10px; background: var(--surface); border: 1px solid var(--border);
+}
+.inspector-heading { margin: 0; font-size: 13px; font-weight: 700; color: var(--muted); }
+/* Custom agent-header hook output keeps a panel-sized heading. */
+.inspector-agent .header-html h2 { font-size: 18px; }
+/* The full usage list, left-aligned: the information panel's column and its
+   narrow-panel summary do not apply here. */
+.inspector-usage .usage { grid-column: auto; }
+.inspector-usage .usage ul { text-align: left; }
+.inspector-usage .usage-full { min-width: 0; padding-left: 0; border-left: 0; }
+.inspector-usage .usage-compact { display: none; }
+.inspector-run .empty { padding: 4px 0; text-align: left; }
+/* The drawer (720-1099 px) slides over the detail page, below sheets and toasts. */
+.split-view:not(.desktop-workbench) > .detail-inspector:not([hidden]) {
+  position: fixed; inset-block: 0; right: 0; z-index: 12;
+  width: min(360px, calc(100vw - 48px)); height: 100vh; height: 100dvh;
+  padding-top: var(--top-chrome); padding-right: var(--safe-right);
+  background: var(--bg); box-shadow: -6px 0 20px rgb(0 0 0 / 0.35);
+  animation: inspector-in 0.16s ease-out;
+}
+@keyframes inspector-in { from { transform: translateX(24px); opacity: 0; } }
+@media (forced-colors: active) {
+  .detail-inspector:not([hidden]), .inspector-card { border: 1px solid CanvasText; }
+}
+
 /* The workbench and its two scrollports follow the committed layout tier. */
 .desktop-workbench {
   --command-height: 54px;
@@ -670,6 +718,10 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   .desktop-workbench > .list-page :is(.quick-key, .agent-open) { min-width: 32px; min-height: 32px; padding: 0 8px; }
   .desktop-workbench > .list-page .list-filter-button { min-width: 0; min-height: 28px; padding: 0 8px; }
 }
+.desktop-workbench.inspector-open {
+  grid-template-columns: clamp(300px, 33.333%, 420px) minmax(0, 1fr) clamp(280px, 25%, 360px);
+}
+.desktop-workbench > .detail-inspector { grid-area: 2 / 3; }
 .desktop-workbench > .detail-page {
   grid-area: 2 / 2;
   --top-chrome: 0px;

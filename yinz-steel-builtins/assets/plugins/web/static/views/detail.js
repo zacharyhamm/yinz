@@ -1,4 +1,6 @@
 // Agent detail (#/a/<id>?run=…&tab=…): Timeline | Term | Details, composer and sheets.
+// At 720 px and wider, Details and the agent information live in the Right
+// Inspector's Info tab instead, and a tab=details route shows Timeline.
 import {
   clientTimezone, describeError, freshnessText,
 } from '../api.js';
@@ -17,6 +19,7 @@ import { Sheet, ConfirmSheet } from './sheets.js';
 import { Composer, StaleSubmissions } from './composer.js';
 import { TermPanel } from './term.js';
 import { KeysSheet } from './keys.js';
+import { Inspector, InspectorToggle } from './inspector.js';
 
 const KIND_LABELS = { prompt: 'You', message: 'Agent', result: 'Result', plan: 'Plan', question: 'Question', step: 'Step', summary: 'Summary', tool_call: 'Tool call', tool_result: 'Tool result', tools: 'Tools' };
 const PEER_HANDOFF_MS = 10000;
@@ -626,7 +629,7 @@ function chooseTab(route, live) {
   return live && live.state === 'waiting' ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route, implicit, showBack, wide = false, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch }) {
+export function DetailView({ env, route, implicit, showBack, wide = false, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch, inspector = null }) {
   const peerRejected = peerStatus === 'rejected';
   const pane = useRef(null);
   const overflowButton = useRef(null);
@@ -983,6 +986,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     if (!tab && known) setDefaultTab(chooseTab(route, live));
   }, [known, tab]);
   const activeTab = tab || 'timeline';
+  // The wide center has no Details tab; the URL keeps tab=details for phones.
+  const centerTab = inspector && activeTab === 'details' ? 'timeline' : activeTab;
   function openFile(event) {
     const opener = event.target.closest?.('a[data-file-path]');
     if (!opener) return;
@@ -1152,7 +1157,38 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
 
   const preview = sheet?.type === 'file' && sheet.entry === entry ? sheet : null;
   const reader = preview ? preview.returnTo : sheet;
-  return html`<main class=${cx('page', 'detail-page', activeTab === 'term' && 'detail-term')}
+  const usageEnabled = !!live && route.bind;
+  const usageColumn = () => html`<${UsageColumn} display=${usage && usage.data && usage.data.display}
+    stale=${!!usage && ['retrying', 'offline', 'error'].includes(usage.status)}
+    error=${usage && !usage.data && usage.error ? describeError(usage.error) : null} />`;
+  const headerHtml = store && store.meta.header_html;
+  const headerMarkup = () => html`<${headerKey ? LiveHeaderHtml : ServerHtml} key=${headerKey}
+    html=${headerHtml} class="header-html" id="detail-header-html" />`;
+  const noRecordedRun = !store && Array.isArray(listRows) && !listRow?.run;
+  const runDetails = () => html`
+    ${store && store.meta.details_html ? html`<${ServerHtml} html=${store.meta.details_html} class="details-html" id="details" />` : html`<p class="empty">No details yet.</p>`}
+    <div class="details-nav">
+      ${store && store.lineageRequest('previous') ? html`<button type="button" class="button" id="details-previous" onClick=${() => openLineage('previous')}>Previous run</button>` : null}
+      ${store && store.lineageRequest('origin') ? html`<button type="button" class="button" id="details-origin" onClick=${() => openLineage('origin')}>Original run</button>` : null}
+      ${store ? html`<button type="button" class="button" id="details-latest" onClick=${followLatest}>Latest</button>` : null}
+    </div>`;
+  const infoTab = () => html`<div class="inspector-info">
+    ${usageEnabled ? html`<section class="inspector-card inspector-usage" aria-labelledby="inspector-usage-heading">
+      <h2 class="inspector-heading" id="inspector-usage-heading">Usage</h2>
+      ${usageColumn()}
+    </section>` : null}
+    ${headerHtml || noRecordedRun ? html`<section class="inspector-card inspector-agent" aria-labelledby="inspector-agent-heading">
+      <h2 class="inspector-heading" id="inspector-agent-heading">Agent information</h2>
+      ${headerHtml ? headerMarkup() : html`<p class="information-empty">No recorded run.</p>`}
+    </section>` : null}
+    <section class="inspector-card inspector-run" aria-labelledby="inspector-run-heading">
+      <h2 class="inspector-heading" id="inspector-run-heading">Run details</h2>
+      ${runDetails()}
+    </section>
+  </div>`;
+  const inspectorTabs = [{ id: 'info', label: 'Info', render: infoTab }];
+  const columnOpen = inspector?.mode === 'column' && inspector.open;
+  return html`<main class=${cx('page', 'detail-page', centerTab === 'term' && 'detail-term')}
     onClick=${openFile}
     aria-label="Agent detail" tabindex="-1" ref=${pane}>
     <header class="app-header detail-header" id="detail-header">
@@ -1163,11 +1199,13 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
           <h1 class="header-title" title=${title}>${title}</h1>
           ${live ? html`<${StateBadge} row=${live} />` : null}
         </div>
-        <button type="button" class="icon-button" id="detail-information-toggle"
+        ${inspector ? html`<${InspectorToggle} open=${inspector.open}
+          onToggle=${() => { if (beforeResize.current) beforeResize.current(); inspector.setOpen(!inspector.open, { focus: true }); }} />`
+        : html`<button type="button" class="icon-button" id="detail-information-toggle"
           aria-label=${`${informationOpen ? 'Hide' : 'Show'} agent information`} aria-expanded=${String(informationOpen)} aria-controls="detail-information"
           onClick=${() => { if (beforeResize.current) beforeResize.current(); setInformationOpen((open) => !open); }}>
           <span aria-hidden="true">ⓘ</span>
-        </button>
+        </button>`}
         ${actions && currentRef && !wide ? html`<button type="button" class="icon-button" id="overflow-button" aria-label="More actions" aria-haspopup="dialog"
           ref=${overflowButton} onClick=${() => setSheet({ type: 'overflow' })}>⋯</button>` : null}
       </div>
@@ -1176,19 +1214,16 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
         stopRef=${toolbarStop} hadFocusRef=${toolbarHadFocus}
         launch=${inlineLaunch && sameTarget(inlineLaunch.agent, currentRef) ? inlineLaunch : null} startLaunch=${startInlineLaunch}
         dismissLaunchError=${dismissLaunchError} />` : null}
-      <section id="detail-information" class="detail-information" aria-label="Agent information" tabindex="0" hidden=${!informationOpen}>
+      ${inspector ? null : html`<section id="detail-information" class="detail-information" aria-label="Agent information" tabindex="0" hidden=${!informationOpen}>
         <div class="information-body">
-          ${store && store.meta.header_html ? html`<${headerKey ? LiveHeaderHtml : ServerHtml} key=${headerKey}
-            html=${store.meta.header_html} class="header-html" id="detail-header-html" />`
-            : !store && Array.isArray(listRows) && !listRow?.run ? html`<p class="information-empty">No recorded run.</p>` : null}
-          <${UsageColumn} display=${usage && usage.data && usage.data.display}
-            stale=${!!usage && ['retrying', 'offline', 'error'].includes(usage.status)}
-            error=${usage && !usage.data && usage.error ? describeError(usage.error) : null} />
+          ${headerHtml ? headerMarkup()
+            : noRecordedRun ? html`<p class="information-empty">No recorded run.</p>` : null}
+          ${usageColumn()}
         </div>
-      </section>
+      </section>`}
       <div class="segmented" role="tablist" aria-label="Agent views">
-        ${['timeline', 'term', 'details'].map((t) => html`<button type="button" role="tab" id=${`tab-${t}`} aria-controls=${`panel-${t}`}
-          aria-selected=${activeTab === t ? 'true' : 'false'} class=${cx('segment', activeTab === t && 'segment-active')}
+        ${(inspector ? ['timeline', 'term'] : ['timeline', 'term', 'details']).map((t) => html`<button type="button" role="tab" id=${`tab-${t}`} aria-controls=${`panel-${t}`}
+          aria-selected=${centerTab === t ? 'true' : 'false'} class=${cx('segment', centerTab === t && 'segment-active')}
           disabled=${t === 'term' && !actions} onClick=${() => setTab(t)}>${t[0].toUpperCase()}${t.slice(1)}</button>`)}
       </div>
     </header>
@@ -1209,21 +1244,14 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       ${usesList && !listRow ? html`<${Banner} id="banner-no-run" tone="info">${listRows ? 'This agent is not running.' : 'Looking for this agent…'}<//>` : null}
     </div>
     <div class=${cx('detail-body', stale && 'is-stale')}>
-      <div id=${`panel-${activeTab}`} role="tabpanel" aria-labelledby=${`tab-${activeTab}`} class="panel">
-        ${activeTab === 'timeline' ? html`<${Timeline} items=${items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!store || store.loaded || store.confirmed} waitingForAgent=${waitingForAgent} layoutKey=${informationOpen} beforeResize=${beforeResize}
+      <div id=${`panel-${centerTab}`} role="tabpanel" aria-labelledby=${`tab-${centerTab}`} class="panel">
+        ${centerTab === 'timeline' ? html`<${Timeline} items=${items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!store || store.loaded || store.confirmed} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}`} beforeResize=${beforeResize}
           earlier=${store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
           onRespondInTerminal=${needsTerminal ? () => setTab('term') : null}
           onTools=${(item) => setSheet({ type: 'tools', item })} onEvent=${(item) => setSheet({ type: 'event', item })} />` : null}
-        ${activeTab === 'term' ? (actions ? html`<${TermPanel} key=${JSON.stringify(currentRef)} env=${env}
+        ${centerTab === 'term' ? (actions ? html`<${TermPanel} key=${JSON.stringify(currentRef)} env=${env}
           target=${currentRef} onTargetGone=${onTargetGone} />` : html`<p class="empty">No live agent to read.</p>`) : null}
-        ${activeTab === 'details' ? html`<div class="details-panel">
-          ${store && store.meta.details_html ? html`<${ServerHtml} html=${store.meta.details_html} class="details-html" id="details" />` : html`<p class="empty">No details yet.</p>`}
-          <div class="details-nav">
-            ${store && store.lineageRequest('previous') ? html`<button type="button" class="button" id="details-previous" onClick=${() => openLineage('previous')}>Previous run</button>` : null}
-            ${store && store.lineageRequest('origin') ? html`<button type="button" class="button" id="details-origin" onClick=${() => openLineage('origin')}>Original run</button>` : null}
-            ${store ? html`<button type="button" class="button" id="details-latest" onClick=${followLatest}>Latest</button>` : null}
-          </div>
-        </div>` : null}
+        ${centerTab === 'details' ? html`<div class="details-panel">${runDetails()}</div>` : null}
       </div>
     </div>
     ${route.bind && live && !(scoped && unavailable) ? html`<footer class="composer-dock">
@@ -1257,5 +1285,6 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     ${preview ? html`<${FilePreviewSheet} env=${env}
       key=${JSON.stringify([preview.run, preview.path])} run=${preview.run} path=${preview.path}
       opener=${preview.opener} fallbackFocusRef=${pane} onClose=${() => setSheet(preview.returnTo)} />` : null}
-  </main>`;
+  </main>${inspector ? html`<${Inspector} mode=${inspector.mode} open=${inspector.open} focusRequest=${inspector.focus}
+    consumeFocus=${inspector.consumeFocus} setOpen=${inspector.setOpen} tabs=${inspectorTabs} onClick=${openFile} />` : null}`;
 }

@@ -30,6 +30,12 @@ function releaseScroll() {
   if (openCount === 0) document.body.classList.remove('scroll-locked');
 }
 
+// A backdrop press must not focus the page behind it: focus stays in the sheet until
+// it closes and then returns to the opener, as with Close and Escape.
+function keepFocus(event) {
+  event.preventDefault();
+}
+
 export function Sheet({ id, title, onClose, children, footer, wide = false, inactive = false, opener, fallbackFocusRef }) {
   const panel = useRef(null);
   const titleId = `${id}-title`;
@@ -88,7 +94,7 @@ export function Sheet({ id, title, onClose, children, footer, wide = false, inac
     };
   }, []);
   return html`<div class="sheet-layer" inert=${inactive}>
-    <div class="sheet-backdrop" data-testid="sheet-backdrop" onClick=${() => closeRef.current()}></div>
+    <div class="sheet-backdrop" data-testid="sheet-backdrop" onMouseDown=${keepFocus} onClick=${() => closeRef.current()}></div>
     <div class=${cx('sheet', wide && 'sheet-wide')} id=${id} role="dialog" aria-modal=${inactive ? null : 'true'} aria-labelledby=${titleId} tabindex="-1" ref=${panel}>
       <div class="sheet-head">
         <h2 class="sheet-title" id=${titleId}>${title}</h2>

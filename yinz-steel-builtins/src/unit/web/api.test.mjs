@@ -615,7 +615,7 @@ test('static import graph resolves to local files with relative specifiers only'
     }
   }
   for (const m of ['api.js', 'timeline.js', 'submission.js', 'views/ui.js', 'views/list.js', 'views/detail.js', 'views/sheets.js',
-    'section-host.js', 'views/section.js', 'views/shell.js',
+    'views/inspector.js', 'section-host.js', 'views/section.js', 'views/shell.js',
     'vendor/preact.module.js', 'vendor/hooks.module.js', 'vendor/htm.module.js']) {
     assert.ok(seen.has(path.join(STATIC_DIR, m)), `${m} not reachable from entries`);
   }
@@ -702,7 +702,7 @@ test('static tree stays within served limits and CSP policy', () => {
 test('view modules import without a DOM; DOM entry points parse as ES modules', async () => {
   const { execFileSync } = await import('node:child_process');
   for (const m of ['push.js', 'views/notifications.js', 'views/ui.js', 'views/sheets.js', 'views/list.js', 'views/detail.js', 'views/composer.js', 'views/keys.js', 'app-route.js',
-    'section-host.js', 'views/section.js', 'views/shell.js']) {
+    'views/inspector.js', 'section-host.js', 'views/section.js', 'views/shell.js']) {
     const mod = await import(staticUrl(m));
     assert.ok(Object.keys(mod).length > 0, m);
   }

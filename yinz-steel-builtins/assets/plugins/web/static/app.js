@@ -5,7 +5,7 @@ import {
 } from './api.js';
 import { createSubmissions } from './submission.js';
 import { cardDetail, detailCardRow, peerRow, parseHash, entryState, groupHash, validSectionPath } from './app-route.js';
-import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, usePoller, cx } from './views/ui.js';
+import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, cx } from './views/ui.js';
 import { groupAgents, visibleListCardControl, visibleListPosition, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
 import { SectionPage, visibleSectionPosition } from './views/section.js';
@@ -93,6 +93,10 @@ markEntry();
 const wideLayout = window.matchMedia('(min-width: 720px)');
 const desktopLayout = window.matchMedia('(min-width: 1100px)');
 const currentTier = () => desktopLayout.matches ? 'desktop' : wideLayout.matches ? 'split' : 'phone';
+// The Right Inspector column opens by default only where the center stays roomy.
+// This is a band within the desktop tier, not a tier: list scroll and focus
+// restoration follow tier changes only.
+const roomyLayout = window.matchMedia('(min-width: 1280px)');
 const tiers = {
   current: currentTier,
   subscribe(listener) {
@@ -141,6 +145,32 @@ function AgentPages({ route, env }) {
   const visibleCard = useRef(null);
   const wide = tier !== 'phone';
   const desktop = tier === 'desktop';
+  const [roomy, setRoomy] = useState(() => roomyLayout.matches);
+  useLayoutEffect(() => {
+    const change = () => setRoomy(roomyLayout.matches);
+    roomyLayout.addEventListener('change', change);
+    change();
+    return () => roomyLayout.removeEventListener('change', change);
+  }, []);
+  const band = desktop && roomy ? 'roomy' : tier;
+  // The inspector's open state outlives the keyed DetailView. It belongs to the
+  // band it was set in; any other band shows that band's default.
+  const [inspector, setInspector] = useState(() => ({ band: null, open: false, focus: false }));
+  const inspectorBand = useRef(band);
+  inspectorBand.current = band;
+  const ownInspector = inspector.band === band;
+  const inspectorOpen = ownInspector ? inspector.open : band === 'roomy';
+  const setInspectorOpen = useCallback((open, { focus = false } = {}) => {
+    setInspector({ band: inspectorBand.current, open, focus });
+  }, []);
+  const consumeInspectorFocus = useCallback(() => {
+    setInspector((value) => value.focus ? { ...value, focus: false } : value);
+  }, []);
+  // Any breakpoint change resets to the new band's default, even on a return to
+  // the band a choice was made in.
+  useLayoutEffect(() => {
+    setInspector((value) => value.band === null || value.band === band ? value : { band: null, open: false, focus: false });
+  }, [band]);
   function consumeResizePosition(restored) {
     setLayout((layout) => layout.position === restored ? { tier: layout.tier, position: null } : layout);
   }
@@ -169,7 +199,9 @@ function AgentPages({ route, env }) {
       if (outgoing) listScroll.set(entry, outgoing);
       const active = document.activeElement;
       const hideList = explicit && next === 'phone';
-      if (active?.closest('#detail-back, #workbench-bar, #list-header, #tab-groups-panel, #list-filter, #sheet-menu, #sheet-siri, #sheet-logout-all')
+      if (active?.closest('#inspector-toggle, #detail-inspector')) {
+        pendingFocus.current = { id: 'inspector-toggle' };
+      } else if (active?.closest('#detail-back, #workbench-bar, #list-header, #tab-groups-panel, #list-filter, #sheet-menu, #sheet-siri, #sheet-logout-all')
         || (hideList && active?.closest('.list-page'))) {
         pendingFocus.current = { id: active.id };
       }
@@ -277,7 +309,18 @@ function AgentPages({ route, env }) {
   const storedRow = detail && !detail.bind && (explicit ? currentRow : detailCardRow(agents, detail, session));
   const storedSource = storedRow && peerRow(storedRow, session) && detail.id === storedRow.id
     ? { id: storedRow.id, run: storedRow.run, storedPeer: true } : null;
-  return html`<div class=${cx(wide && 'split-view', desktop && 'desktop-workbench')}>
+  // A tab=details entry shows Timeline in the center and opens the inspector to
+  // Info, without moving focus. A user close sticks until another entry, agent
+  // or band; a retarget replacing this entry's run keeps it closed.
+  const detailsEntry = wide && detail?.tab === 'details';
+  useLayoutEffect(() => {
+    if (detailsEntry) setInspector({ band, open: true, focus: false });
+  }, [band, entry, detail?.id, detail?.bind, detailsEntry]);
+  const inspectorProps = wide ? {
+    mode: desktop ? 'column' : 'drawer', open: inspectorOpen, focus: ownInspector && inspector.focus,
+    setOpen: setInspectorOpen, consumeFocus: consumeInspectorFocus,
+  } : null;
+  return html`<div class=${cx(wide && 'split-view', desktop && 'desktop-workbench', desktop && inspectorOpen && detail && 'inspector-open')}>
     ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} agentsRequestId=${agentsRequestId} setWaitingForLaunch=${setListWait}
       agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
       desktop=${desktop} resizePosition=${position?.route === route ? position : null} consumeResizePosition=${consumeResizePosition}
@@ -287,7 +330,7 @@ function AgentPages({ route, env }) {
       groupKey=${wide ? selected?.key : detailGroupKey}
       setWaitingForLaunch=${setDetailWait} reportRetarget=${visit.retarget}
       storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}
-      refreshAgents=${refresh} agentsRequestId=${agentsRequestId} />`}
+      refreshAgents=${refresh} agentsRequestId=${agentsRequestId} inspector=${inspectorProps} />`}
   </div>`;
 }
 
