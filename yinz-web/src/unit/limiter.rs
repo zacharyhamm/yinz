@@ -42,10 +42,14 @@ fn bucket_refill_rounding_rollback_and_independence() {
     }
     assert!(l.public(0).is_err());
     l.public(20).unwrap();
-    for _ in 0..40 {
+    for _ in 0..API_BURST {
         l.api("one", 10000, 0).unwrap();
     }
     assert!(l.api("one", 10000, 0).is_err());
+    // The bucket refills at API_RATE per second.
+    let refill = 1000 / i64::from(API_RATE) + 1;
+    l.api("one", 10000, refill).unwrap();
+    assert!(l.api("one", 10000, refill).is_err());
     l.api("two", 10000, 0).unwrap();
     l.remove("one");
     l.api("one", 10000, 0).unwrap();

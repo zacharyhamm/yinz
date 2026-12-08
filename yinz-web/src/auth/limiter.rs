@@ -1,6 +1,11 @@
 //! Server-local bounded login history and token buckets. All time comes from Clock.
 use super::RateLimited;
 use std::collections::{HashMap, VecDeque};
+/// Sustained requests per second for one authenticated session, across every `/api` call.
+/// An open terminal reads and writes interactively beside the app's background polls.
+pub(crate) const API_RATE: u32 = 60;
+/// Requests one authenticated session may spend at once.
+pub(crate) const API_BURST: u32 = 120;
 fn denial(ms: i64) -> RateLimited {
     RateLimited {
         retry_after_s: (ms.max(1) as u64).div_ceil(1000),
@@ -110,7 +115,7 @@ impl Limiter {
         let (b, e) = self
             .api
             .entry(id.into())
-            .or_insert_with(|| (Bucket::new(now, 20, 40), expires));
+            .or_insert_with(|| (Bucket::new(now, API_RATE, API_BURST), expires));
         *e = expires;
         b.spend(now)
     }

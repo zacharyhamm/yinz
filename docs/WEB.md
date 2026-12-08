@@ -256,7 +256,7 @@ keys use a single bounded Serve identity only from loopback, otherwise peer IP;
 X-Forwarded-For is not trusted for limiter identity. Missing identity (including
 Funnel/tagged clients) shares the proxy's peer bucket. Local processes are trusted
 when using a local proxy. Client history is bounded to 1024 keys plus a conservative
-overflow bucket. API sessions get 20 requests/second, burst 40; public `/`, `/login`
+overflow bucket. API sessions get 60 requests/second, burst 120; public `/`, `/login`
 and `/static/**` share 50/second, burst 100, including HEAD/304/starting replies.
 Health is excluded. Every limiter denial returns `429` and positive `Retry-After`.
 Passwords, bearer tokens/hashes, Authorization and native auth bodies never enter

@@ -1010,7 +1010,7 @@ async fn rate_limits_native_errors_and_rejected_requests_never_dispatch() {
     let r=request(addr,"POST /api/login HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nContent-Type: application/json\r\nTailscale-User-Login: new-client\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"password\":\"wrong\"}").await;
     assert!(r.starts_with("HTTP/1.1 429"), "{r}");
     assert!(r.contains("retry-after: 900"));
-    for _ in 0..40 {
+    for _ in 0..crate::auth::limiter::API_BURST {
         assert!(api(addr, "GET", "/api/session", Some(&token), "")
             .await
             .starts_with("HTTP/1.1 200"));
