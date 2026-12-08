@@ -198,6 +198,8 @@ function hiddenGroupLinkOffset(link, body) {
 
 function AgentCard({ row, session, href, identity, current, env, onKeys, onNext, busy, reopenRejected }) {
   const waiting = row.state === 'waiting';
+  const badgeText = Array.isArray(row.badges) ? row.badges.map((badge) => badge?.text).filter(nonblank) : [];
+  const openLabel = [`Open ${paneTitle(row, row.title || row.id)}`, stateLabel(row.state), ...badgeText].join(', ');
   const onOpen = reopenRejected && ((event) => {
     if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) reopenRejected();
   });
@@ -206,7 +208,7 @@ function AgentCard({ row, session, href, identity, current, env, onKeys, onNext,
     ${!href ? html`<span class="hint">${nonblank(row.prompt_unavailable) ? row.prompt_unavailable
       : 'Live controls are unavailable. Refresh Agents to try again.'}</span>` : null}`;
   return html`<li class=${cx('agent-card', `card-${row.state || 'unknown'}`, row.wait_needs_a_person && 'card-needs-person')} data-agent-id=${row.id} data-agent-ref=${identity}>
-    ${href ? html`<a class="card-main agent-open-area" href=${href} onClick=${onOpen} aria-current=${current ? 'page' : null} aria-label=${`Open ${paneTitle(row, row.title || row.id)}, ${stateLabel(row.state)}`}>${content}</a>`
+    ${href ? html`<a class="card-main agent-open-area" href=${href} onClick=${onOpen} aria-current=${current ? 'page' : null} aria-label=${openLabel}>${content}</a>`
       : html`<div class="card-main">${content}</div>`}
     ${onNext ? html`<button type="button" class="link-button card-waiting-next"
       onClick=${onNext}>Next waiting agent</button>` : null}

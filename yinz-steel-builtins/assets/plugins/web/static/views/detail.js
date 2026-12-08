@@ -3,6 +3,7 @@ import {
   clientTimezone, describeError, freshnessText,
 } from '../api.js';
 import { ToolsReader } from '../timeline.js';
+import { Component, h } from '../vendor/preact.module.js';
 import { sameTarget, targetOf, validTarget } from '../submission.js';
 import { controlTarget, detailHash, detailListRow, isPeerDetail, isScopedPeer, sectionHash, validGroupId } from '../app-route.js';
 import {
@@ -19,6 +20,27 @@ import { KeysSheet } from './keys.js';
 
 const KIND_LABELS = { prompt: 'You', message: 'Agent', result: 'Result', plan: 'Plan', question: 'Question', step: 'Step', summary: 'Summary', tool_call: 'Tool call', tool_result: 'Tool result', tools: 'Tools' };
 const PEER_HANDOFF_MS = 10000;
+
+// Keyed by live identity and run. Capture the link before ServerHtml replaces
+// its descendants, and restore it only if the refreshed header has one match.
+class LiveHeaderHtml extends Component {
+  getSnapshotBeforeUpdate(previous) {
+    if (previous.html === this.props.html) return null;
+    return this.base.querySelector('a[href]:focus');
+  }
+
+  componentDidUpdate(_props, _state, link) {
+    if (!link || link.isConnected || document.activeElement !== document.body) return;
+    const matches = [...this.base.querySelectorAll('a[href]')].filter((anchor) =>
+      anchor.href === link.href && anchor.textContent === link.textContent &&
+      anchor.getAttribute('aria-label') === link.getAttribute('aria-label'));
+    if (matches.length === 1) matches[0].focus({ preventScroll: true });
+  }
+
+  render(props) {
+    return h(ServerHtml, props);
+  }
+}
 
 function kindLabel(kind) {
   return KIND_LABELS[kind] || (typeof kind === 'string' ? kind : 'Event');
@@ -767,6 +789,11 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   liveRow.current = live;
   const candidate = controlTarget(live);
   const currentRef = candidate?.id === route.id ? candidate : null;
+  // A read-only row can still identify its owner by scoped peer selector or local run.
+  const headerOwnerKnown = currentRef || (recoverScoped && live?.detail_id === route.id) ||
+    (live?.current_session && live.id === route.id && live.run);
+  const headerKey = headerOwnerKnown && !meta.agent_gone && !peerRejected
+    ? JSON.stringify([route.id, live.ref?.kind, live.ref?.session_id, live.run, store?.run]) : null;
   const actions = route.bind && !!currentRef && !meta.agent_gone && !peerRejected;
   const timelineLive = actions && live.run === store?.run ? live : null;
   const group = pendingPrompt(timelineLive);
@@ -1151,7 +1178,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
         dismissLaunchError=${dismissLaunchError} />` : null}
       <section id="detail-information" class="detail-information" aria-label="Agent information" tabindex="0" hidden=${!informationOpen}>
         <div class="information-body">
-          ${store && store.meta.header_html ? html`<${ServerHtml} html=${store.meta.header_html} class="header-html" id="detail-header-html" />`
+          ${store && store.meta.header_html ? html`<${headerKey ? LiveHeaderHtml : ServerHtml} key=${headerKey}
+            html=${store.meta.header_html} class="header-html" id="detail-header-html" />`
             : !store && Array.isArray(listRows) && !listRow?.run ? html`<p class="information-empty">No recorded run.</p>` : null}
           <${UsageColumn} display=${usage && usage.data && usage.data.display}
             stale=${!!usage && ['retrying', 'offline', 'error'].includes(usage.status)}

@@ -236,6 +236,7 @@ function headerHtml(fx, header, live) {
   const branch = trim(header.branch) === 'no branch' ? '' : trim(header.branch);
   const markup = `<header class="agent-header">${identity}<dl class="agent-header-fields">${field('agent-header-task', 'Task', trim(live?.activity) || trim(header.task))}${field('agent-header-project', 'Project', [trim(header.project), branch].filter(Boolean).join(' · '))}${field('agent-header-location', 'Location', trim(header.location))}${field('agent-header-started', 'Started', trim(header.started))}${field('agent-header-id', idLabel, id.trim())}</dl></header>`;
   if (fx.header === 'wrapped') return `<section class="custom-header">${markup}<a href="#custom-information" id="custom-information">Custom information link</a></section>`;
+  if (fx.header === 'issue' && live) return `${markup}<a href="${esc(fx.issueHref ?? detailHash(live.run, 'timeline', live.id))}">SW-347</a>`;
   if (fx.header === 'custom') return `<section class="custom-header"><h2>Custom hook output</h2><p>${esc(FILLER.repeat(12))}</p><button type="button" class="button" id="custom-information">Custom information action</button></section>`;
   return markup;
 }
@@ -1862,6 +1863,49 @@ async function detailSafety(open, width, scheme) {
   await textUntil(page, '.stale-submissions', /new run|earlier conversation|identity changed/, 'stale draft feedback');
   await reachable(['.submission-adopt', '.submission-discard-stale', '#composer-input']);
   await detailContrast(page, `stale submissions ${scheme}`);
+}
+
+async function issueCardLabels(open) {
+  const { page, fx } = await open();
+  fx.rows = ['SW-347', 'SW-348'].map((issue, index) =>
+    row(fx, `live:dev:${7 + index}`, 'idle', { title: 'Fix tests', badges: [{ text: issue, tone: 'info' }] }));
+  await openList(page);
+  await page.focus('#menu-button');
+  for (const [index, issue] of ['SW-347', 'SW-348'].entries()) {
+    await page.keyboard.press('Tab');
+    const link = page.getByRole('link', { name: `Open [${7 + index}] Fix tests, Idle, ${issue}`, exact: true });
+    check(await isFocused(link), `Tab did not identify the card for ${issue}`);
+  }
+}
+
+async function issueHeaderFocus(open) {
+  const { page, fx } = await open();
+  fx.header = 'issue';
+  await openDetail(page);
+  await page.click('#tab-details');
+  await until('Details tab selected', () => hashOf(page) === detailHash('run-7', 'details'));
+  await disclosure(page, true);
+  await page.focus('#detail-information');
+  await page.keyboard.press('Tab');
+  const link = page.getByRole('link', { name: 'SW-347', exact: true });
+  check(await isFocused(link), 'Tab did not reach the issue link');
+
+  fx.live.activity = 'Reviewing the changes';
+  await fixturePoll(page, fx);
+  await textUntil(page, '#detail-header-html', fx.live.activity, 'refreshed header activity');
+  check(await isFocused(link), 'updating activity dropped focus from the issue link');
+  await page.keyboard.press('Enter');
+  await until('Enter opens the issue Timeline', () => hashOf(page) === detailHash());
+
+  await link.focus();
+  fx.live.ref = { ...REF7B }; // Same pane, run and link markup, different conversation.
+  await fixturePoll(page, fx);
+  check(!(await isFocused(link)), 'a replacement conversation inherited focus');
+  await link.focus();
+  fx.issueHref = detailHash('run-6', 'timeline') + '&bind=0';
+  await fixturePoll(page, fx);
+  check(await link.getAttribute('href') === fx.issueHref && !(await isFocused(link)),
+    'a different link destination inherited focus');
 }
 
 async function detailFallbacks(open) {
@@ -8098,6 +8142,8 @@ async function main() {
     await scenario(`interactive terminal ${width}px ${scheme}`, (open) => terminalInteraction(open, width, scheme));
   }
   await scenario('detail disclosure fallbacks and quota discovery', detailFallbacks);
+  await scenario('pane annotation card link names', issueCardLabels);
+  await scenario('pane annotation header link keyboard focus', issueHeaderFocus);
   for (const width of [320, 390]) for (const scheme of ['light', 'dark']) {
     await scenario(`detail safety ${width}px ${scheme}`, (open) => detailSafety(open, width, scheme));
   }

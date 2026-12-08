@@ -1296,6 +1296,12 @@ deliberately derived badges and links. History passes the private live row to
 questions and permissions. Selectors and private maps stay out of the standard
 public bootstrap. A wrapper controls anything it explicitly publishes.
 
+The example below waits for both `RunCommands` and `ReadApplicationState`
+before installing routes or publishing pages. Denying either grant leaves this
+configured app unavailable. To retry, correct the permissions and reload the
+effective configured plugin in the same session using the
+[configured-plugin reload instructions](WEB.md#listener-ownership-and-recovery).
+
 This configured plugin derives a badge and an escaped Timeline anchor. It
 preserves each row's native identity, including `id`, `ref`, `run` and peer
 `detail_id`. The list card already supplies its own anchor. A bound local
