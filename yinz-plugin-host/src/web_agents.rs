@@ -163,6 +163,10 @@ enum Operation {
         agent: WebAgentRef,
         submission_id: String,
     },
+    DiscardSubmission {
+        agent: WebAgentRef,
+        submission_id: String,
+    },
     Prompt {
         agent: WebAgentRef,
         submission_id: String,
@@ -457,6 +461,17 @@ impl Operation {
             } => {
                 agent_ref(agent)?;
                 WebAgentAction::SubmissionStatus {
+                    submission_id: submission_id.clone(),
+                }
+                .validate()
+                .map_err(invalid)?;
+            },
+            Self::DiscardSubmission {
+                agent,
+                submission_id,
+            } => {
+                agent_ref(agent)?;
+                WebAgentAction::DiscardUnconfirmed {
                     submission_id: submission_id.clone(),
                 }
                 .validate()
@@ -1694,6 +1709,16 @@ fn execute(
         } => control(
             agent,
             WebAgentAction::SubmissionStatus { submission_id },
+            client,
+            senders,
+            data,
+        ),
+        Operation::DiscardSubmission {
+            agent,
+            submission_id,
+        } => control(
+            agent,
+            WebAgentAction::DiscardUnconfirmed { submission_id },
             client,
             senders,
             data,

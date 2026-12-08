@@ -466,7 +466,10 @@ plugin configuration or secrets.
     "stored run" banner and offer no actions.
 - **Composer**: a prompt box with a **Past prompts** sheet. Prompting is hidden
   when no live agent is bound and disabled with the native reason when
-  `can_prompt` is false.
+  `can_prompt` is false. A message sent while an earlier prompt to the same agent
+  still awaits acknowledgement stays at "Sending…" until native releases it. A
+  refusal caused by an unconfirmed earlier submission offers **Discard
+  unconfirmed submission** (see [Prompt safety](#prompt-safety)).
   When a scoped peer is unavailable, its exact Detail link still offers its
   saved text for copying or discarding, including after reload when the first
   History or Agents request fails. A separate edit and a frozen attempt can be
@@ -571,6 +574,26 @@ sending, unreadable replies, or a reload during sending) show "Outcome unknown �
 **Retry same submission**, which reuses the same ID and text, and **Discard**.
 Nothing is resent automatically, including after sign-in, reload or reopening
 the agent.
+
+A message sent while an earlier prompt to the same agent still awaits
+acknowledgement is held. The earlier prompt may come from another tab, the CLI
+or an attempt discarded on this page. The held message stays at "Sending…" and
+is delivered after the earlier prompt is acknowledged. Claude takes it as
+steering and queues it internally. Other providers refuse it explicitly as busy,
+with `rejected` and `prompt_delivery: "not_sent"`. A second message with the same
+text as an unconfirmed earlier submission is refused. A message with different
+text replaces that submission's claim.
+
+When a refusal names an unconfirmed earlier submission, the failure panel offers
+**Discard unconfirmed submission**. It asks native to release that claim and
+sends no terminal input. On success the draft stays and the panel reads
+"Discarded the unconfirmed submission. Send again when ready." If no such claim
+remains, the native message is shown and the button goes away. If native
+refuses, for example because a newer prompt still awaits acknowledgement, the
+reason is shown and the button stays. If the agent runs the discarded
+submission later, that turn appears in the timeline without a submission.
+Native also releases unconfirmed claims automatically once the agent settles,
+so a later prompt is not blocked forever.
 
 ### Target changes
 

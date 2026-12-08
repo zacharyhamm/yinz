@@ -15,16 +15,29 @@
 //   automatically, including after login, reload or re-entry.
 // - Target changes never redirect an attempt: the original record is disabled
 //   and only an explicit user decision starts a draft for the replacement.
+// - A refusal caused by an earlier unconfirmed submission names it; only an
+//   explicit "Discard unconfirmed submission" asks native to release that claim.
+//   Discarding never sends terminal input or resends the prompt.
 
 import { KEYS, describeError, utf8Length } from './api.js';
 
 export const UNKNOWN_TEXT = 'Outcome unknown — check the timeline';
 export const MAX_PROMPT_BYTES = 32768;
+export const DISCARDED_TEXT = 'Discarded the unconfirmed submission. Send again when ready.';
 const RECORD_VERSION = 1;
 const HTTP_TARGET_CHANGED = 'The agent changed or disappeared. This prompt was not sent to any replacement.';
 const TARGET_OUTCOMES = new Set(['target_changed', 'target_closed', 'target_not_found', 'not_agent', 'target_exited']);
 // Rejected by native policy before dispatch: definitely not delivered.
 const DEFINITE_HTTP = new Set([400, 403, 404, 408, 413, 415, 429]);
+
+/** A native submission ID, or null. */
+function submissionId(v) {
+  return typeof v === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(v) ? v : null;
+}
+
+function nativeMessage(response) {
+  return typeof response.message === 'string' && response.message.trim() ? response.message.trim().slice(0, 300) : null;
+}
 
 function identity(v) {
   return typeof v === 'string' && v.trim() !== '' && !/[\u0000-\u001f\u007f-\u009f]/.test(v) && utf8Length(v) <= 512;
@@ -84,7 +97,12 @@ function normalize(raw, target) {
     if (p.state === 'sending') rec.pending.message = 'The page reloaded before the outcome arrived.';
   }
   if (raw.lastFailure && typeof raw.lastFailure === 'object') {
-    rec.lastFailure = { message: String(raw.lastFailure.message || ''), submission_id: raw.lastFailure.submission_id ?? null };
+    rec.lastFailure = {
+      message: String(raw.lastFailure.message || ''),
+      submission_id: raw.lastFailure.submission_id ?? null,
+      unconfirmed: submissionId(raw.lastFailure.unconfirmed),
+      notice: raw.lastFailure.notice === true,
+    };
   }
   if (raw.incompatible && typeof raw.incompatible === 'object') {
     rec.incompatible = {
@@ -112,20 +130,42 @@ export function classifyPromptResult(result, id) {
   if (!response || typeof response !== 'object' || typeof response.outcome !== 'string') {
     return { state: 'unknown', message: `${UNKNOWN_TEXT}. The reply could not be read.` };
   }
-  const native = typeof response.message === 'string' && response.message.trim() ? response.message.trim().slice(0, 300) : null;
+  const native = nativeMessage(response);
   if (response.submission_id !== id) {
     return { state: 'unknown', message: `${UNKNOWN_TEXT}. The reply did not match this submission.` };
   }
   const { outcome } = response;
   if (outcome === 'submitted' || outcome === 'command_sent') return { state: outcome, message: null, outcome };
-  if (outcome === 'rejected') return { state: 'failed', message: native || 'The agent rejected the prompt.', outcome };
+  // Native names an earlier unconfirmed submission that caused the refusal.
+  const unconfirmed = submissionId(response.unconfirmed_submission);
+  const blocker = unconfirmed ? { unconfirmed } : {};
+  if (outcome === 'rejected') return { state: 'failed', message: native || 'The agent rejected the prompt.', outcome, ...blocker };
   const notSent = response.prompt_delivery === 'not_sent';
   const started = response.prompt_delivery === 'started';
   if (TARGET_OUTCOMES.has(outcome) && !started) {
     return { state: 'incompatible', message: native || 'The agent changed or closed. This prompt was not sent to any replacement.', outcome };
   }
-  if (notSent) return { state: 'failed', message: `Not sent: ${native || outcome.replace(/_/g, ' ')}`, outcome };
+  if (notSent) return { state: 'failed', message: `Not sent: ${native || outcome.replace(/_/g, ' ')}`, outcome, ...blocker };
   return { state: 'unknown', message: `${UNKNOWN_TEXT}.${native ? ` ${native}` : ''}`, outcome };
+}
+
+/**
+ * Map a discard-submission result for unconfirmed `id` to the next failure record:
+ * a notice once native holds no such claim, otherwise a failure that still offers it.
+ */
+export function classifyDiscardResult(result, id) {
+  const keep = (message) => ({ message, unconfirmed: id, notice: false });
+  if (!result || !result.ok) return keep(`Not discarded: ${describeError(result)}`);
+  const response = result.data && typeof result.data === 'object' ? result.data.response : null;
+  if (!response || typeof response !== 'object' || typeof response.outcome !== 'string') {
+    return keep('Not discarded: the reply could not be read.');
+  }
+  const native = nativeMessage(response);
+  if (response.outcome === 'ok' && response.submission_id === id) return { message: DISCARDED_TEXT, unconfirmed: null, notice: true };
+  if (response.outcome === 'status_unavailable') {
+    return { message: native || 'The unconfirmed submission was already released. Send again when ready.', unconfirmed: null, notice: true };
+  }
+  return keep(native || `Not discarded: ${response.outcome.replace(/_/g, ' ')}`);
 }
 
 /** UI view of a record. */
@@ -133,7 +173,11 @@ export function recordView(rec) {
   if (!rec) return { state: 'idle' };
   if (rec.incompatible) return { state: 'incompatible', message: rec.incompatible.reason, replacement: rec.incompatible.replacement };
   if (rec.pending) return { state: rec.pending.state, message: rec.pending.message, submission_id: rec.pending.submission_id, text: rec.pending.text };
-  if (rec.lastFailure) return { state: 'failed', message: rec.lastFailure.message };
+  if (rec.lastFailure?.notice) return { state: 'notice', message: rec.lastFailure.message };
+  if (rec.lastFailure) {
+    const { message, unconfirmed } = rec.lastFailure;
+    return unconfirmed ? { state: 'failed', message, unconfirmed } : { state: 'failed', message };
+  }
   return { state: 'idle' };
 }
 
@@ -206,7 +250,7 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
       }
       if (c.state === 'failed') {
         rec.pending = null;
-        rec.lastFailure = { message: c.message, submission_id: id };
+        rec.lastFailure = { message: c.message, submission_id: id, unconfirmed: c.unconfirmed ?? null, notice: false };
         return rec;
       }
       rec.pending = { ...rec.pending, state: 'unknown', message: c.message };
@@ -309,6 +353,22 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
         incompatible: null,
         adopted: null,
       }));
+    },
+    /**
+     * Explicit user decision after a refusal named an unconfirmed submission: ask
+     * native to release that claim. The draft stays; nothing is resent.
+     */
+    async discardUnconfirmed(target) {
+      const rec = load(target);
+      const id = rec.lastFailure?.unconfirmed;
+      if (!id || rec.pending || rec.incompatible || !validTarget(target)) return { ok: false, reason: 'Nothing to discard.' };
+      const result = await api.post('/api/agent/discard-submission', { agent: targetOf(target), submission_id: id });
+      // Sent, dismissed or retargeted meanwhile: a late reply cannot touch the newer state.
+      const current = load(target);
+      if (current.lastFailure?.unconfirmed !== id || current.pending || current.incompatible) return { ok: true, result, stale: true };
+      const next = classifyDiscardResult(result, id);
+      const record = update(target, (r) => ({ ...r, lastFailure: { ...next, submission_id: r.lastFailure.submission_id } }));
+      return { ok: true, result, record };
     },
     dismissFailure(target) {
       return update(target, (r) => ({ ...r, lastFailure: null }));

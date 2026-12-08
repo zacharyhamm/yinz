@@ -84,6 +84,12 @@ impl super::AgentController {
         // Finish requests while the source pane still exists, so retained results and replies
         // describe the original target. A partially delivered prompt must remain unconsumed.
         let partial = self.partial_agent_input(pane);
+        self.cancel_parked(
+            host,
+            pane,
+            AgentOutcome::TargetChanged,
+            "the agent moved while this prompt was queued",
+        );
         let mut keep = Vec::new();
         for pending in std::mem::take(&mut self.agent_controls) {
             if pending.pane == pane {
@@ -124,12 +130,18 @@ impl super::AgentController {
             .iter_mut()
             .filter(|submission| submission.result.is_none())
         {
+            // A held prompt was never written; its receipt must not suggest it may have run.
+            let message = if self.parked_blocker(pane, &submission.id).is_some() {
+                submission
+                    .prompt_delivery
+                    .get_or_insert(PromptDelivery::NotSent);
+                "A queued prompt was not sent before a live session update."
+            } else {
+                "Observation ended by a live session update; the task's completion was not verified."
+            };
             submission.result = Some(SubmissionResult {
                 outcome: AgentOutcome::TargetChanged,
-                message: Some(
-                    "Observation ended by a live session update; the task's completion was not verified."
-                        .into(),
-                ),
+                message: Some(message.into()),
                 background: false,
             });
         }

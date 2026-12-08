@@ -244,9 +244,20 @@ impl super::AgentController {
                                 response.message.clone_from(&result.message);
                             } else if receipt.acknowledged {
                                 response.outcome = AgentOutcome::Submitted;
+                            } else if let Some(blocker) =
+                                self.parked_blocker(pane_id, &submission_id)
+                            {
+                                response.message = Some(format!(
+                                    "queued behind submission {blocker}; not sent yet"
+                                ));
                             }
                         }
                         response.submission_id = Some(submission_id);
+                        self.agent_reply(host, &client, response);
+                        return None;
+                    },
+                    WebAgentAction::DiscardUnconfirmed { submission_id } => {
+                        let response = self.discard_unconfirmed(pane_id, &status, &submission_id);
                         self.agent_reply(host, &client, response);
                         return None;
                     },
@@ -552,6 +563,9 @@ impl super::AgentController {
                         enter_at: None,
                         submit_key: KeyWithModifier::new(BareKey::Enter),
                         submit_delay: Duration::ZERO,
+                        last_write_at: None,
+                        superseded: false,
+                        abandon: None,
                     });
                     return None;
                 }
@@ -625,8 +639,14 @@ impl super::AgentController {
             self.agent_reply(host, &client, response);
             return None;
         }
+        // A prompt may wait behind another prompt's preparation; explicit clearing may not.
+        let preparing_prompt = self
+            .agent_draft_clears
+            .get(&pane)
+            .is_some_and(|operation| operation.prompt.is_some());
         if self.agent_draft_clears.contains_key(&pane)
-            && matches!(request, Prompt { .. } | Recover { .. } | ClearDraft { .. })
+            && (matches!(request, Recover { .. } | ClearDraft { .. })
+                || (matches!(request, Prompt { .. }) && !preparing_prompt))
         {
             reject(
                 self,
@@ -692,15 +712,18 @@ impl super::AgentController {
                 self.submit_prompt(
                     host,
                     pane,
-                    client,
                     status,
-                    now,
-                    web_command,
-                    preserve_draft,
-                    prompt,
-                    wait,
-                    timeout_ms,
-                    submission_id,
+                    PromptRequest {
+                        client,
+                        now,
+                        web_command,
+                        preserve_draft,
+                        prompt,
+                        wait,
+                        timeout_ms,
+                        submission_id,
+                        released: None,
+                    },
                 );
             },
             WaitTurn {

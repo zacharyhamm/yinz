@@ -5186,6 +5186,7 @@ fn test_server_messages() {
             turn_id: Some("turn-7".into()),
             submission_id: Some("submission-7".into()),
             prompt_delivery: Some(yinz_types::agent::control::PromptDelivery::Started),
+            unconfirmed_submission: Some("submission-6".into()),
             background: true,
             background_tasks: vec!["bsi01ktyo".into()],
         }));

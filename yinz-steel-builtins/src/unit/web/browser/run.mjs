@@ -397,7 +397,15 @@ function agentRoute(fx, entry) {
     if (fx.prompt === 'rejected') {
       return [200, { response: { outcome: 'rejected', submission_id: body.submission_id, message: `Refused ${XSS(5)}`, prompt_delivery: 'not_sent' } }];
     }
+    if (fx.prompt === 'unconfirmed') {
+      return [200, { response: { outcome: 'rejected', submission_id: body.submission_id, message: 'Agent has an unresolved pending submission',
+        prompt_delivery: 'not_sent', unconfirmed_submission: 'web-earlier.1' } }];
+    }
     return [200, { response: { outcome: fx.prompt, submission_id: body.submission_id, acknowledged: true, prompt_delivery: 'started' } }];
+  }
+  if (p === '/api/agent/discard-submission') {
+    if (!exactKeys(body, ['agent', 'submission_id']) || !validRef(body.agent) || body.submission_id !== 'web-earlier.1') return invalid('discard');
+    return [200, { response: { outcome: 'ok', submission_id: body.submission_id } }];
   }
   if (p === '/api/agent/question/answer') {
     if (body.submission?.decision) {
@@ -1832,6 +1840,17 @@ async function detailSafety(open, width, scheme) {
   await reachable(['#submission-failed .link-button']);
   await detailContrast(page, `failed ${scheme}`);
   await page.click('#submission-failed .link-button');
+  // A refusal naming an unconfirmed earlier submission offers an explicit discard; the draft stays.
+  fx.prompt = 'unconfirmed';
+  await page.fill('#composer-input', 'Blocked prompt');
+  await page.click('#composer-send');
+  await textUntil(page, '#submission-failed', 'without a submission', 'unconfirmed refusal offers discard');
+  await reachable(['#submission-discard-unconfirmed']);
+  await page.click('#submission-discard-unconfirmed');
+  await textUntil(page, '#submission-notice', 'Discarded the unconfirmed submission', 'discard notice');
+  check(fx.count('/api/agent/discard-submission') === 1 && await valueOf(page, '#composer-input') === 'Blocked prompt',
+    'discarding the unconfirmed submission resent or lost the draft');
+  await page.click('#submission-notice .link-button');
   await page.click('#composer-prompts');
   await textUntil(page, '#sheet-prompts', 'Run the tests', 'past prompts sheet');
   await detailContrast(page, `past prompts ${scheme}`);

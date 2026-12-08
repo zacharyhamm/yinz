@@ -101,6 +101,7 @@ export function Composer({ env, live, target, enabled, onTargetChanged }) {
   useSubmissions(env);
   const [prompts, setPrompts] = useState(false);
   const [problem, setProblem] = useState(null);
+  const [discarding, setDiscarding] = useState(false);
   const canPrompt = !!live && live.can_prompt === true && !!target;
   const reason = !live ? null
     : !enabled ? 'Actions are disabled while the agent is unavailable.'
@@ -122,6 +123,16 @@ export function Composer({ env, live, target, enabled, onTargetChanged }) {
     const r = await env.submissions.retry(target);
     if (r.classification?.verificationLost) onTargetChanged('incompatible');
     else if (r.classification && ['incompatible', 'command_sent'].includes(r.classification.state)) onTargetChanged(r.classification.state);
+  }
+  async function discardUnconfirmed() {
+    setProblem(null);
+    setDiscarding(true);
+    try {
+      const r = await env.submissions.discardUnconfirmed(target);
+      if (!r.ok) setProblem(r.reason);
+    } finally {
+      setDiscarding(false);
+    }
   }
   function pick(text) {
     setPrompts(false);
@@ -150,6 +161,15 @@ export function Composer({ env, live, target, enabled, onTargetChanged }) {
       </div>
     </div>` : null}
     ${view.state === 'failed' ? html`<div class="submission-panel submission-failed" id="submission-failed" role="alert">
+      <p class="submission-message">${view.message}</p>
+      ${view.unconfirmed ? html`<p class="hint">If the agent runs it later, that turn appears in the timeline without a submission.</p>` : null}
+      <div class="submission-actions">
+        ${view.unconfirmed ? html`<button type="button" class="button" id="submission-discard-unconfirmed" disabled=${!enabled || discarding}
+          onClick=${discardUnconfirmed}>Discard unconfirmed submission</button>` : null}
+        <button type="button" class="link-button" onClick=${() => env.submissions.dismissFailure(target)}>Dismiss</button>
+      </div>
+    </div>` : null}
+    ${view.state === 'notice' ? html`<div class="submission-panel submission-notice" id="submission-notice" role="status">
       <p class="submission-message">${view.message}</p>
       <div class="submission-actions"><button type="button" class="link-button" onClick=${() => env.submissions.dismissFailure(target)}>Dismiss</button></div>
     </div>` : null}

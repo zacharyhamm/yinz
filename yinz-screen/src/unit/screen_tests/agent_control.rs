@@ -2,7 +2,7 @@ use super::*;
 use crate::screen::thread_main::{apply_queued_agent_report, process_instruction, EventLoopState};
 use std::time::{Duration, Instant};
 use yinz_types::agent::control::{
-    AgentOutcome, AgentRequest, AgentResponse, NotReadyReason, WebTerminalInput,
+    AgentOutcome, AgentRequest, AgentResponse, NotReadyReason, PromptDelivery, WebTerminalInput,
 };
 use yinz_types::agent::report::{AgentReport, AgentReportState};
 use yinz_types::agent::{hook_outcome, AgentEvent, AgentState, HookEvent, HookOutcome};
@@ -227,6 +227,16 @@ fn prompt(wait: bool) -> AgentRequest {
         wait,
         timeout_ms: 30_000,
     }
+}
+
+/// A prompt whose timeout is too short to be held behind a live claim, so it is refused
+/// immediately instead of waiting.
+fn unheld_prompt(wait: bool) -> AgentRequest {
+    let mut request = prompt(wait);
+    if let AgentRequest::Prompt { timeout_ms, .. } = &mut request {
+        *timeout_ms = 5_000;
+    }
+    request
 }
 
 fn wait(until: AgentState) -> AgentRequest {
@@ -2030,7 +2040,7 @@ fn worker_reports_preserve_parent_identity_claims_and_plugin_broadcasts() {
                 screen.get_pane_info(PANE).unwrap().agent.as_ref(),
                 Some(&parent)
             );
-            screen.agent_control_with_clear(prompt(true), ClientId::new(2), &writes);
+            screen.agent_control_with_clear(unheld_prompt(true), ClientId::new(2), &writes);
             let rejected = replies(&messages, ClientId::new(2)).pop().unwrap();
             assert_eq!(rejected.outcome, AgentOutcome::Rejected);
             assert!(rejected.agents[0].status_available);
@@ -2119,11 +2129,26 @@ fn prompt_claim_precedes_input_and_acknowledgement_does_not_release_it() {
         .collect();
     assert_eq!(input, b"\x1b[200~review\x1b[201~");
     screen.agent_control_with_clear(prompt(true), ClientId::new(2), &writes);
-    assert_eq!(
-        replies(&messages, ClientId::new(2))[0].outcome,
-        AgentOutcome::Rejected
+    assert!(
+        replies(&messages, ClientId::new(2)).is_empty(),
+        "a prompt behind an unacknowledged claim waits"
     );
     report(&mut screen, hook("UserPromptSubmit"));
+    let held = replies(&messages, ClientId::new(2)).pop().unwrap();
+    assert_eq!(held.outcome, AgentOutcome::Rejected);
+    assert_eq!(held.prompt_delivery, Some(PromptDelivery::NotSent));
+    assert!(held.submission_id.is_some());
+    assert!(
+        held.message
+            .as_deref()
+            .unwrap()
+            .contains("one prompt at a time"),
+        "{:?}",
+        held.message
+    );
+    assert!(writes
+        .try_iter()
+        .all(|(instruction, _)| !matches!(instruction, PtyWriteInstruction::Write(..))));
     let submitted = replies(&messages, CLIENT).pop().unwrap();
     assert_eq!(submitted.outcome, AgentOutcome::Submitted);
     assert!(submitted.acknowledged);
@@ -2593,10 +2618,18 @@ fn timeout_keeps_the_claim_until_the_original_submission_is_resolved() {
         .agent_control_deadline_at(std::time::Instant::now())
         .is_none());
 
+    assert!(timeout
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("different text can be sent now"));
+
     screen.agent_control_with_clear(prompt(true), ClientId::new(2), &writes);
+    let refused = replies(&messages, ClientId::new(2)).remove(0);
+    assert_eq!(refused.outcome, AgentOutcome::Rejected);
     assert_eq!(
-        replies(&messages, ClientId::new(2))[0].outcome,
-        AgentOutcome::Rejected
+        refused.unconfirmed_submission, timeout.submission_id,
+        "identical text names the unconfirmed submission"
     );
     report(&mut screen, hook("UserPromptSubmit"));
     report(&mut screen, hook("Stop"));
@@ -4681,7 +4714,7 @@ fn host_bridge_and_cli_share_readiness_identity_outcomes_and_recovery() {
             assert_eq!(answers()[0].outcome, AgentOutcome::TargetChanged);
             submit(&mut screen, prompt(true));
             assert!(answers().is_empty(), "PTY writes are not acknowledgements");
-            submit(&mut screen, prompt(true));
+            submit(&mut screen, unheld_prompt(true));
             assert_eq!(answers()[0].outcome, AgentOutcome::Rejected);
             finish_paste(&writes);
             if end == "timeout" {
@@ -5217,7 +5250,7 @@ fn readiness_reasons_follow_priority_in_status_list_and_prompt_rejections() {
             assert_eq!(finish_paste(&writes), b"\x1b[200~review\x1b[201~");
             assert!(replies(&messages, CLIENT).is_empty());
         } else if reason.is_some() {
-            screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
+            screen.agent_control_with_clear(unheld_prompt(true), CLIENT, &writes);
             let response = replies(&messages, CLIENT).pop().unwrap();
             assert_eq!(response.agents[0].not_ready_reason, reason);
             assert!(response.message.unwrap().contains(rejection));
@@ -11116,10 +11149,12 @@ fn claude_sequential_steering_keeps_each_completion_and_ignores_old_acknowledgem
             report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
             deliver_steering(&mut screen, &writes, "one", ClientId::new(2));
             screen.agent_control(steering_prompt("blocked"), ClientId::new(3));
-            assert_eq!(
-                replies(&messages, ClientId::new(3))[0].outcome,
-                AgentOutcome::Rejected
+            assert!(
+                replies(&messages, ClientId::new(3)).is_empty(),
+                "a prompt behind unacknowledged steering waits"
             );
+            // A disconnected caller's held prompt is dropped unsent.
+            screen.detach_agent_controls(ClientId::new(3));
             report_kind(&mut screen, "claude", steering_ack("one"));
             assert!(
                 replies(&messages, CLIENT).is_empty(),
@@ -21854,4 +21889,610 @@ fn web_agents_snapshot_annotation_pane_lifetime() {
         snapshot(&mut screen).unwrap().pane.metadata["swamp.issue"],
         "fresh"
     );
+}
+
+fn text_prompt(id: &str, text: &str, wait: bool) -> AgentRequest {
+    let mut request = identified_prompt(id, wait);
+    if let AgentRequest::Prompt { prompt, .. } = &mut request {
+        *prompt = text.into();
+    }
+    request
+}
+
+/// Deliver a prompt, press Enter, and let it time out before any acknowledgement.
+fn time_out_unacknowledged(
+    screen: &mut Screen,
+    messages: &CapturedClientMessages,
+    writes: &Receiver<(PtyWriteInstruction, ErrorContext)>,
+    id: &str,
+    text: &str,
+) {
+    screen.agent_control_with_clear(text_prompt(id, text, true), CLIENT, writes);
+    assert_eq!(
+        finish_paste(writes),
+        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+    );
+    let now = Instant::now();
+    screen.refresh_agent_controls_at(now);
+    screen.refresh_agent_controls_at(now + Duration::from_millis(600));
+    assert_eq!(finish_paste(writes), b"\r");
+    screen.refresh_agent_controls_at(now + Duration::from_secs(31));
+    let timeout = replies(messages, CLIENT).pop().unwrap();
+    assert_eq!(timeout.outcome, AgentOutcome::TimedOut);
+    assert!(!timeout.acknowledged);
+}
+
+fn submit_hook(text: &str, prompt_id: &str) -> HookEvent {
+    HookEvent {
+        prompt: Some(text.into()),
+        prompt_id: Some(prompt_id.into()),
+        ..hook("UserPromptSubmit")
+    }
+}
+
+#[test]
+fn superseding_prompt_survives_the_old_prompts_late_submit() {
+    for old_first in [true, false] {
+        let (mut screen, messages, writes) = setup("claude");
+        report_kind(&mut screen, "claude", hook("SessionStart"));
+        time_out_unacknowledged(&mut screen, &messages, &writes, "old", "review");
+        assert_eq!(
+            screen.agent_status_for_test().not_ready_reason,
+            Some(NotReadyReason::PendingSubmission)
+        );
+
+        let client = ClientId::new(2);
+        screen.agent_control_with_clear(text_prompt("new", "other", false), client, &writes);
+        assert!(
+            replies(&messages, client).is_empty(),
+            "different text is admitted"
+        );
+        assert_eq!(finish_paste(&writes), b"\x1b[200~other\x1b[201~");
+
+        let hooks = [
+            submit_hook("review", "old-p"),
+            submit_hook("other", "new-p"),
+        ];
+        let ordered: Vec<_> = if old_first {
+            hooks.into_iter().collect()
+        } else {
+            hooks.into_iter().rev().collect()
+        };
+        for submit in ordered {
+            let new = submit.prompt.as_deref() == Some("other");
+            report_kind(&mut screen, "claude", submit);
+            let answers = replies(&messages, client);
+            if new {
+                assert_eq!(answers.len(), 1, "{old_first}");
+                assert_eq!(answers[0].outcome, AgentOutcome::Submitted);
+                assert!(answers[0].acknowledged);
+            } else {
+                assert!(
+                    answers.is_empty(),
+                    "the old prompt's acceptance must not interrupt the new one ({old_first})"
+                );
+            }
+        }
+        report_kind(
+            &mut screen,
+            "claude",
+            claude_stop("old-p", "old answer", false),
+        );
+        screen.agent_control(wait_submission("old"), ClientId::new(3));
+        let old = replies(&messages, ClientId::new(3)).pop().unwrap();
+        assert_eq!(old.outcome, AgentOutcome::Completed, "{old_first}");
+        assert_eq!(old.message.as_deref(), Some("old answer"));
+        assert!(old.acknowledged);
+    }
+}
+
+#[test]
+fn identical_text_is_refused_while_an_unconfirmed_submission_exists() {
+    for kind in ["codex", "claude"] {
+        let (mut screen, messages, writes) = setup(kind);
+        report_kind(&mut screen, kind, hook("SessionStart"));
+        time_out_unacknowledged(&mut screen, &messages, &writes, "old", "review");
+
+        let client = ClientId::new(2);
+        screen.agent_control_with_clear(text_prompt("again", "review", true), client, &writes);
+        let refused = replies(&messages, client).pop().unwrap();
+        assert_eq!(refused.outcome, AgentOutcome::Rejected, "{kind}");
+        assert_eq!(refused.unconfirmed_submission.as_deref(), Some("old"));
+        assert!(
+            refused.message.as_deref().unwrap().contains("same text"),
+            "{:?}",
+            refused.message
+        );
+        assert!(finish_paste(&writes).is_empty(), "nothing is written");
+
+        screen.agent_control_with_clear(text_prompt("next", "other", true), client, &writes);
+        assert!(replies(&messages, client).is_empty(), "{kind}");
+        assert_eq!(finish_paste(&writes), b"\x1b[200~other\x1b[201~");
+        // The superseded claim no longer blocks; the same text still cannot be told apart.
+        screen.agent_control_with_clear(
+            text_prompt("third", "review", true),
+            ClientId::new(3),
+            &writes,
+        );
+        let refused = replies(&messages, ClientId::new(3)).pop().unwrap();
+        assert_eq!(refused.unconfirmed_submission.as_deref(), Some("old"));
+    }
+}
+
+#[test]
+fn settled_agent_releases_an_unconfirmed_claim_after_quiet() {
+    for case in ["settled", "no-report", "input-after-report", "busy"] {
+        let (mut screen, messages, writes) = setup("claude");
+        report_kind(&mut screen, "claude", hook("SessionStart"));
+        time_out_unacknowledged(&mut screen, &messages, &writes, "old", "review");
+        match case {
+            "no-report" => {},
+            "busy" => report_kind(&mut screen, "claude", submit_hook("unrelated", "other-p")),
+            // Another turn ran and ended after the claim's input: a non-matching submit,
+            // which cannot acknowledge the claim, then its Stop.
+            _ => {
+                report_kind(&mut screen, "claude", submit_hook("unrelated", "other-p"));
+                report_kind(&mut screen, "claude", claude_stop("other-p", "done", false));
+            },
+        }
+        if case == "input-after-report" {
+            screen.agent_write_for_test();
+        }
+        let reported = Instant::now();
+        if case == "settled" {
+            // The only pending wake is the settling proof, one quiet period after the Stop.
+            let wake = screen.agents.agent_control_deadline_at(reported).unwrap();
+            assert!(
+                wake <= RECOVER_QUIET_FOR_TEST && wake > RECOVER_QUIET_FOR_TEST / 2,
+                "{wake:?}"
+            );
+        }
+        screen.refresh_agent_controls_at(reported + Duration::from_secs(2));
+        assert_eq!(
+            screen.agent_status_for_test().not_ready_reason,
+            Some(NotReadyReason::PendingSubmission),
+            "{case}: still claimed before the quiet period"
+        );
+        screen.refresh_agent_controls_at(reported + Duration::from_secs(4));
+        if case == "settled" {
+            assert_ne!(
+                screen.agent_status_for_test().not_ready_reason,
+                Some(NotReadyReason::PendingSubmission)
+            );
+            screen.agent_control(wait_submission("old"), ClientId::new(3));
+            let result = replies(&messages, ClientId::new(3)).pop().unwrap();
+            assert_eq!(result.outcome, AgentOutcome::Interrupted);
+            assert!(
+                result
+                    .message
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("Unconfirmed:"),
+                "{:?}",
+                result.message
+            );
+            screen.agent_control_with_clear(
+                text_prompt("again", "review", true),
+                ClientId::new(2),
+                &writes,
+            );
+            assert!(replies(&messages, ClientId::new(2)).is_empty());
+            assert_eq!(finish_paste(&writes), b"\x1b[200~review\x1b[201~");
+        } else {
+            assert_eq!(
+                screen.agent_status_for_test().not_ready_reason,
+                Some(NotReadyReason::PendingSubmission),
+                "{case}: no settling proof"
+            );
+        }
+    }
+}
+
+const RECOVER_QUIET_FOR_TEST: Duration = Duration::from_secs(3);
+
+#[test]
+fn held_prompt_is_released_as_claude_steering_after_acknowledgement() {
+    let (mut screen, messages, writes) = setup("claude");
+    report_kind(&mut screen, "claude", hook("SessionStart"));
+    screen.agent_control_with_clear(identified_prompt("parent", true), CLIENT, &writes);
+    finish_paste(&writes);
+    report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
+    deliver_steering(&mut screen, &writes, "one", ClientId::new(2));
+    let mut held = text_prompt("two", "second", true);
+    if let AgentRequest::Prompt {
+        expected_session_id,
+        ..
+    } = &mut held
+    {
+        *expected_session_id = Some("conversation".into());
+    }
+    screen.agent_control(held, ClientId::new(3));
+    assert!(replies(&messages, ClientId::new(3)).is_empty(), "held");
+    assert!(
+        finish_paste(&writes).is_empty(),
+        "nothing is written while held"
+    );
+    screen.agent_control(
+        AgentRequest::WebGuarded {
+            pane_id: PANE,
+            expected_kind: "claude".into(),
+            expected_session_id: "conversation".into(),
+            action: yinz_types::agent::control::WebAgentAction::SubmissionStatus {
+                submission_id: "two".into(),
+            },
+        },
+        ClientId::new(4),
+    );
+    let status = replies(&messages, ClientId::new(4)).pop().unwrap();
+    assert!(
+        status
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("queued behind submission one"),
+        "{:?}",
+        status.message
+    );
+
+    report_kind(&mut screen, "claude", steering_ack("one"));
+    assert!(replies(&messages, ClientId::new(3)).is_empty());
+    assert!(
+        screen.clearing_draft(PANE),
+        "the held prompt is being prepared"
+    );
+    let marker = finish_paste(&writes);
+    assert!(marker.starts_with(b"\x1b[200~yz"), "{marker:?}");
+    let now = Instant::now();
+    screen.refresh_agent_controls_at(now + Duration::from_millis(300));
+    assert_eq!(finish_paste(&writes), vec![3]);
+    screen.refresh_agent_controls_at(now + Duration::from_millis(600));
+    screen.refresh_agent_controls_at(now + Duration::from_millis(900));
+    assert_eq!(finish_paste(&writes), b"\x1b[200~second\x1b[201~");
+    report_kind(&mut screen, "claude", submit_hook("second", "two"));
+    report_kind(
+        &mut screen,
+        "claude",
+        claude_stop("two", "second answer", false),
+    );
+    let done = replies(&messages, ClientId::new(3)).pop().unwrap();
+    assert_eq!(done.outcome, AgentOutcome::Completed);
+    assert_eq!(done.message.as_deref(), Some("second answer"));
+}
+
+#[test]
+fn held_prompt_is_refused_when_its_queue_time_runs_out() {
+    let (mut screen, messages, writes) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
+    finish_paste(&writes);
+    let mut held = text_prompt("held", "other", true);
+    if let AgentRequest::Prompt { timeout_ms, .. } = &mut held {
+        *timeout_ms = 10_000;
+    }
+    screen.agent_control(held, ClientId::new(2));
+    assert!(replies(&messages, ClientId::new(2)).is_empty());
+    // Finish the blocker's Enter so its delivery wake cannot satisfy the bound below.
+    let delivered = Instant::now();
+    screen.refresh_agent_controls_at(delivered);
+    screen.refresh_agent_controls_at(delivered + Duration::from_millis(600));
+    assert_eq!(finish_paste(&writes), b"\r");
+    // The held prompt wakes when 5s of its 10s remain.
+    let wake = screen
+        .agents
+        .agent_control_deadline_at(Instant::now())
+        .unwrap();
+    assert!(
+        wake <= Duration::from_secs(5) && wake > Duration::from_secs(4),
+        "{wake:?}"
+    );
+    screen.refresh_agent_controls_at(Instant::now() + Duration::from_millis(5_100));
+    let refused = replies(&messages, ClientId::new(2)).pop().unwrap();
+    assert_eq!(refused.outcome, AgentOutcome::Rejected);
+    assert_eq!(refused.prompt_delivery, Some(PromptDelivery::NotSent));
+    assert_eq!(refused.submission_id.as_deref(), Some("held"));
+    assert!(
+        refused.message.as_deref().unwrap().contains("queue time"),
+        "{:?}",
+        refused.message
+    );
+    assert!(finish_paste(&writes).is_empty());
+}
+
+#[test]
+fn held_prompts_are_cancelled_without_writing() {
+    for cause in ["input", "replacement", "overflow", "retry"] {
+        let (mut screen, messages, writes) = setup("codex");
+        report(&mut screen, hook("SessionStart"));
+        screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
+        finish_paste(&writes);
+        screen.agent_control(text_prompt("held", "other", true), ClientId::new(2));
+        assert!(replies(&messages, ClientId::new(2)).is_empty(), "{cause}");
+        match cause {
+            "input" => {
+                screen.agent_write_for_test();
+                writes.try_iter().for_each(drop);
+                screen.refresh_agent_controls();
+                let refused = replies(&messages, ClientId::new(2)).pop().unwrap();
+                assert_eq!(refused.outcome, AgentOutcome::Rejected);
+                assert!(refused
+                    .message
+                    .as_deref()
+                    .unwrap()
+                    .contains("terminal input"));
+                assert_eq!(refused.prompt_delivery, Some(PromptDelivery::NotSent));
+            },
+            "replacement" => {
+                let mut replacement = hook("SessionStart");
+                replacement.session_id = "replacement".into();
+                report(&mut screen, replacement);
+                let refused = replies(&messages, ClientId::new(2)).pop().unwrap();
+                assert_eq!(refused.outcome, AgentOutcome::TargetChanged);
+                assert_eq!(refused.prompt_delivery, Some(PromptDelivery::NotSent));
+            },
+            "overflow" => {
+                for index in 0..7 {
+                    screen.agent_control(
+                        text_prompt(&format!("more-{index}"), "other", true),
+                        ClientId::new(3),
+                    );
+                }
+                assert!(replies(&messages, ClientId::new(3)).is_empty());
+                screen.agent_control(text_prompt("ninth", "other", true), ClientId::new(4));
+                let refused = replies(&messages, ClientId::new(4)).pop().unwrap();
+                assert_eq!(refused.outcome, AgentOutcome::Rejected);
+                assert!(refused
+                    .message
+                    .as_deref()
+                    .unwrap()
+                    .contains("already queued"));
+            },
+            "retry" => {
+                screen.agent_control(text_prompt("held", "other", true), ClientId::new(3));
+                let replaced = replies(&messages, ClientId::new(2)).pop().unwrap();
+                assert_eq!(replaced.outcome, AgentOutcome::StatusUnavailable);
+                assert!(replies(&messages, ClientId::new(3)).is_empty());
+                screen.agent_control(text_prompt("held", "changed", true), ClientId::new(4));
+                let refused = replies(&messages, ClientId::new(4)).pop().unwrap();
+                assert_eq!(refused.outcome, AgentOutcome::Rejected);
+            },
+            _ => unreachable!(),
+        }
+        assert!(
+            writes
+                .try_iter()
+                .all(|(instruction, _)| !matches!(instruction, PtyWriteInstruction::Write(..))),
+            "{cause}"
+        );
+    }
+}
+
+#[test]
+fn web_discard_releases_only_an_unconfirmed_claim() {
+    let discard = |id: &str, session: &str| AgentRequest::WebGuarded {
+        pane_id: PANE,
+        expected_kind: "codex".into(),
+        expected_session_id: session.into(),
+        action: yinz_types::agent::control::WebAgentAction::DiscardUnconfirmed {
+            submission_id: id.into(),
+        },
+    };
+    let (mut screen, messages, writes) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    time_out_unacknowledged(&mut screen, &messages, &writes, "old", "review");
+
+    screen.agent_control(discard("old", "wrong"), ClientId::new(2));
+    assert_eq!(
+        replies(&messages, ClientId::new(2))[0].outcome,
+        AgentOutcome::TargetChanged
+    );
+    screen.agent_control(discard("missing", "conversation"), ClientId::new(2));
+    assert_eq!(
+        replies(&messages, ClientId::new(2))[0].outcome,
+        AgentOutcome::StatusUnavailable
+    );
+
+    // While a newer prompt awaits acknowledgement the old one cannot be discarded.
+    screen.agent_control_with_clear(text_prompt("new", "other", true), ClientId::new(3), &writes);
+    finish_paste(&writes);
+    screen.agent_control(discard("old", "conversation"), ClientId::new(2));
+    assert_eq!(
+        replies(&messages, ClientId::new(2))[0].outcome,
+        AgentOutcome::Rejected
+    );
+    screen.agent_control(discard("new", "conversation"), ClientId::new(2));
+    assert_eq!(
+        replies(&messages, ClientId::new(2))[0].outcome,
+        AgentOutcome::StatusUnavailable,
+        "a live claim is never discarded"
+    );
+    report(&mut screen, submit_hook("other", "prompt"));
+    report(&mut screen, hook("Stop"));
+    assert_eq!(
+        replies(&messages, ClientId::new(3)).pop().unwrap().outcome,
+        AgentOutcome::Completed
+    );
+
+    screen.agent_control(discard("old", "conversation"), ClientId::new(2));
+    let discarded = replies(&messages, ClientId::new(2)).pop().unwrap();
+    assert_eq!(discarded.outcome, AgentOutcome::Ok);
+    assert_eq!(discarded.submission_id.as_deref(), Some("old"));
+    assert!(
+        finish_paste(&writes).is_empty(),
+        "discarding writes nothing"
+    );
+    screen.agent_control(wait_submission("old"), ClientId::new(4));
+    let old = replies(&messages, ClientId::new(4)).pop().unwrap();
+    assert_eq!(old.outcome, AgentOutcome::Interrupted);
+    assert!(old.message.as_deref().unwrap().starts_with("Discarded"));
+    // A claim that already ended is reported as gone, never as its recorded outcome, so
+    // clients drop their discard offer.
+    screen.agent_control(discard("old", "conversation"), ClientId::new(2));
+    let again = replies(&messages, ClientId::new(2)).pop().unwrap();
+    assert_eq!(again.outcome, AgentOutcome::StatusUnavailable);
+    assert!(
+        again
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("already ended as interrupted"),
+        "{:?}",
+        again.message
+    );
+
+    screen.agent_control_with_clear(
+        text_prompt("again", "review", true),
+        ClientId::new(5),
+        &writes,
+    );
+    assert!(
+        replies(&messages, ClientId::new(5)).is_empty(),
+        "identical text is admitted"
+    );
+    assert_eq!(finish_paste(&writes), b"\x1b[200~review\x1b[201~");
+}
+
+#[test]
+fn a_held_prompt_refused_unsent_does_not_block_closing_the_completed_turn() {
+    let (mut screen, messages, writes) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
+    finish_paste(&writes);
+    screen.agent_control(text_prompt("held", "other", true), ClientId::new(2));
+    assert!(replies(&messages, ClientId::new(2)).is_empty(), "held");
+    report(&mut screen, hook("UserPromptSubmit"));
+    let refused = replies(&messages, ClientId::new(2)).pop().unwrap();
+    assert_eq!(refused.prompt_delivery, Some(PromptDelivery::NotSent));
+    report(&mut screen, hook("Stop"));
+    let completed = replies(&messages, CLIENT).pop().unwrap();
+    assert_eq!(completed.outcome, AgentOutcome::Completed);
+    close_completed(&mut screen, &completed.submission_id.unwrap());
+    let closed = replies(&messages, CLIENT).pop().unwrap();
+    assert_eq!(closed.outcome, AgentOutcome::Ok, "{closed:?}");
+    assert!(screen.tab_containing_pane(PANE).is_none());
+}
+
+#[test]
+fn settling_keeps_a_superseded_claim_while_the_newer_prompt_awaits_acknowledgement() {
+    let (mut screen, messages, writes) = setup("claude");
+    report_kind(&mut screen, "claude", hook("SessionStart"));
+    time_out_unacknowledged(&mut screen, &messages, &writes, "old", "review");
+    let client = ClientId::new(2);
+    screen.agent_control_with_clear(text_prompt("new", "other", false), client, &writes);
+    assert_eq!(finish_paste(&writes), b"\x1b[200~other\x1b[201~");
+    let now = Instant::now();
+    screen.refresh_agent_controls_at(now);
+    screen.refresh_agent_controls_at(now + Duration::from_millis(600));
+    assert_eq!(finish_paste(&writes), b"\r");
+    // A report after both writes (Claude repeats SessionStart once per hook registration),
+    // then idle quiet, while the newer prompt is unacknowledged.
+    report_kind(&mut screen, "claude", hook("SessionStart"));
+    screen.refresh_agent_controls_at(Instant::now() + Duration::from_secs(4));
+    assert!(replies(&messages, client).is_empty());
+    // The old prompt's late acceptance still belongs to its own claim.
+    report_kind(&mut screen, "claude", submit_hook("review", "old-p"));
+    assert!(
+        replies(&messages, client).is_empty(),
+        "the old prompt's acceptance must not interrupt the newer prompt"
+    );
+    report_kind(&mut screen, "claude", submit_hook("other", "new-p"));
+    let submitted = replies(&messages, client).pop().unwrap();
+    assert_eq!(submitted.outcome, AgentOutcome::Submitted);
+}
+
+#[test]
+fn a_prompt_being_prepared_blocks_identical_text_and_discarding() {
+    let (mut screen, messages, writes) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    time_out_unacknowledged(&mut screen, &messages, &writes, "old", "review");
+    screen.agent_control(text_prompt("prep", "other", true), ClientId::new(3));
+    assert!(
+        screen.clearing_draft(PANE),
+        "the newer prompt is being prepared"
+    );
+    screen.agent_control(
+        AgentRequest::WebGuarded {
+            pane_id: PANE,
+            expected_kind: "codex".into(),
+            expected_session_id: "conversation".into(),
+            action: yinz_types::agent::control::WebAgentAction::DiscardUnconfirmed {
+                submission_id: "old".into(),
+            },
+        },
+        ClientId::new(2),
+    );
+    assert_eq!(
+        replies(&messages, ClientId::new(2))[0].outcome,
+        AgentOutcome::Rejected,
+        "a prompt still being prepared awaits acknowledgement"
+    );
+    // Identical text is refused at once instead of waiting behind the preparation.
+    screen.agent_control(text_prompt("same", "review", true), ClientId::new(4));
+    let refused = replies(&messages, ClientId::new(4)).pop().unwrap();
+    assert_eq!(refused.outcome, AgentOutcome::Rejected);
+    assert_eq!(refused.unconfirmed_submission.as_deref(), Some("old"));
+}
+
+#[test]
+fn input_during_an_in_flight_write_cancels_every_held_prompt() {
+    let (mut screen, messages, writes) = setup("codex");
+    report(&mut screen, hook("SessionStart"));
+    screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
+    // The prompt's paste stays in flight while its completion is held.
+    let in_flight: Vec<_> = writes.try_iter().collect();
+    assert!(!in_flight.is_empty());
+    for (id, client) in [("first", ClientId::new(2)), ("second", ClientId::new(3))] {
+        screen.agent_control(text_prompt(id, "other", true), client);
+        assert!(replies(&messages, client).is_empty(), "{id} is held");
+    }
+    screen.agent_write_for_test();
+    screen.refresh_agent_controls();
+    drop(in_flight);
+    screen.refresh_agent_controls();
+    screen.refresh_agent_controls();
+    for client in [ClientId::new(2), ClientId::new(3)] {
+        let refused = replies(&messages, client).pop().unwrap();
+        assert_eq!(refused.outcome, AgentOutcome::Rejected);
+        assert!(
+            refused
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("terminal input"),
+            "{:?}",
+            refused.message
+        );
+        assert_eq!(refused.prompt_delivery, Some(PromptDelivery::NotSent));
+    }
+    assert!(
+        writes.try_iter().all(|(instruction, _)| !matches!(
+            instruction,
+            PtyWriteInstruction::Write(bytes, ..) if bytes.starts_with(b"\x1b[200~")
+        )),
+        "nothing is pasted over the person's input"
+    );
+}
+
+#[test]
+fn a_reset_refused_for_activity_does_not_offer_the_unconfirmed_claim() {
+    let (mut screen, messages, writes) = setup("claude");
+    report_kind(&mut screen, "claude", hook("SessionStart"));
+    time_out_unacknowledged(&mut screen, &messages, &writes, "old", "review");
+    report_kind(&mut screen, "claude", submit_hook("unrelated", "other-p"));
+    screen.agent_control_with_clear(
+        text_prompt("busy", "/clear", true),
+        ClientId::new(2),
+        &writes,
+    );
+    let busy = replies(&messages, ClientId::new(2)).pop().unwrap();
+    assert_eq!(busy.outcome, AgentOutcome::Rejected);
+    assert_eq!(busy.unconfirmed_submission, None, "{busy:?}");
+    report_kind(&mut screen, "claude", claude_stop("other-p", "done", false));
+    screen.agent_control_with_clear(
+        text_prompt("idle", "/clear", true),
+        ClientId::new(3),
+        &writes,
+    );
+    let blocked = replies(&messages, ClientId::new(3)).pop().unwrap();
+    assert_eq!(blocked.outcome, AgentOutcome::Rejected);
+    assert_eq!(blocked.unconfirmed_submission.as_deref(), Some("old"));
 }

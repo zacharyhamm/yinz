@@ -1438,6 +1438,21 @@ fn web_builtin_production_http() {
     assert_eq!(receipt["response"]["submission_id"], "unknown");
     assert!(terminal.stdin_bytes().is_empty());
 
+    // Discarding a claim native does not hold is a 200 outcome and sends no input.
+    let discard = call_ok(
+        addr,
+        "POST",
+        "/api/agent/discard-submission",
+        &token,
+        &json!({"agent": reference, "submission_id": "unknown"}).to_string(),
+    );
+    assert_eq!(
+        discard["response"]["outcome"], "status_unavailable",
+        "{discard}"
+    );
+    assert_eq!(discard["response"]["submission_id"], "unknown");
+    assert!(terminal.stdin_bytes().is_empty());
+
     // Native rejects a stale identity before any delivery: HTTP 409, not a 200 outcome.
     let mut stale = reference.clone();
     stale["session_id"] = json!("web-stale");

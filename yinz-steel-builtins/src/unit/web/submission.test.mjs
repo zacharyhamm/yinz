@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { FakeClock, FakeFetch, LogStorage, flush, response, staticUrl } from './fakes.mjs';
 
 const { createApi, createTokenStore, safeStorage, MemoryStorage, KEYS } = await import(staticUrl('api.js'));
-const { createSubmissions, classifyPromptResult, targetKey, UNKNOWN_TEXT } = await import(staticUrl('submission.js'));
+const { createSubmissions, classifyPromptResult, classifyDiscardResult, targetKey, UNKNOWN_TEXT, DISCARDED_TEXT } = await import(staticUrl('submission.js'));
 
 const A = { id: 'live:local:7', kind: 'codex', session_id: 'conv-1' };
 const A2 = { id: 'live:local:7', kind: 'codex', session_id: 'conv-2' };
@@ -378,4 +378,101 @@ test('command delivery returns the composer to idle and preserves edits made whi
   assert.deepEqual(subs.view(A), { state: 'idle' });
   const mismatch = classifyPromptResult({ ok: true, data: { response: { outcome: 'command_sent', submission_id: 'wrong' } } }, 'uuid-1');
   assert.equal(mismatch.state, 'unknown');
+});
+
+const BLOCKED = 'Agent has an unresolved pending submission';
+
+async function refusedByUnconfirmed(extra = {}) {
+  const t = setup();
+  t.subs.setDraft(A, 'blocked text');
+  t.fetch.push(ok('rejected', 'uuid-1', { message: BLOCKED, unconfirmed_submission: 'web-earlier.1', ...extra }));
+  await t.subs.send(A);
+  return t;
+}
+
+test('a refusal naming an unconfirmed submission carries it; invalid IDs are dropped', () => {
+  const result = (extra) => ({ ok: true, data: { response: { outcome: 'rejected', submission_id: 'a', message: BLOCKED, ...extra } } });
+  assert.equal(classifyPromptResult(result({ unconfirmed_submission: 'Az09._-' }), 'a').unconfirmed, 'Az09._-');
+  const held = classifyPromptResult(result({ prompt_delivery: 'not_sent', unconfirmed_submission: 'web-1' }), 'a');
+  assert.deepEqual([held.state, held.unconfirmed], ['failed', 'web-1']);
+  const busy = classifyPromptResult({ ok: true, data: { response: { outcome: 'failed', submission_id: 'a', prompt_delivery: 'not_sent', unconfirmed_submission: 'web-1' } } }, 'a');
+  assert.deepEqual([busy.state, busy.unconfirmed], ['failed', 'web-1']);
+  for (const bad of ['has space', '', 'x'.repeat(65), 7, null, 'a/b', '\u00e9']) {
+    const c = classifyPromptResult(result({ unconfirmed_submission: bad }), 'a');
+    assert.equal(c.state, 'failed');
+    assert.equal(Object.hasOwn(c, 'unconfirmed'), false, String(bad));
+  }
+  assert.equal(Object.hasOwn(classifyPromptResult(result({}), 'a'), 'unconfirmed'), false);
+});
+
+test('the unconfirmed submission survives reload and invalid stored IDs are dropped', async () => {
+  const { subs, session } = await refusedByUnconfirmed();
+  assert.deepEqual(subs.view(A), { state: 'failed', message: BLOCKED, unconfirmed: 'web-earlier.1' });
+  assert.equal(subs.get(A).draft, 'blocked text');
+  const again = setup({ storage: session }).subs;
+  assert.deepEqual(again.view(A), { state: 'failed', message: BLOCKED, unconfirmed: 'web-earlier.1' });
+  const key = targetKey(A);
+  const saved = JSON.parse(session.map.get(key));
+  session.map.set(key, JSON.stringify({ ...saved, lastFailure: { ...saved.lastFailure, unconfirmed: 'bad id' } }));
+  assert.deepEqual(setup({ storage: session }).subs.view(A), { state: 'failed', message: BLOCKED });
+  session.map.set(key, JSON.stringify({ ...saved, lastFailure: { ...saved.lastFailure, notice: 'yes' } }));
+  assert.equal(setup({ storage: session }).subs.view(A).state, 'failed');
+});
+
+test('discarding the unconfirmed submission posts its ID and keeps the draft', async () => {
+  const { subs, fetch, session } = await refusedByUnconfirmed();
+  fetch.push(ok('ok', 'web-earlier.1'));
+  const r = await subs.discardUnconfirmed(A);
+  assert.equal(r.ok, true);
+  assert.equal(fetch.calls[1].url, '/api/agent/discard-submission');
+  assert.deepEqual(fetch.calls[1].body, { agent: A, submission_id: 'web-earlier.1' });
+  assert.deepEqual(subs.view(A), { state: 'notice', message: DISCARDED_TEXT });
+  assert.equal(subs.get(A).draft, 'blocked text');
+  assert.equal(fetch.calls.filter((c) => c.url === '/api/agent/prompt').length, 1, 'discard never resends');
+  assert.deepEqual(setup({ storage: session }).subs.view(A), { state: 'notice', message: DISCARDED_TEXT });
+  assert.equal((await subs.discardUnconfirmed(A)).ok, false, 'nothing left to discard');
+  assert.equal(fetch.calls.length, 2);
+  fetch.push(ok('submitted', 'uuid-2'));
+  await subs.send(A);
+  assert.equal(subs.view(A).state, 'idle');
+});
+
+test('an already released claim drops the offer and shows the native message', async () => {
+  const { subs, fetch } = await refusedByUnconfirmed();
+  fetch.push(ok('status_unavailable', 'web-earlier.1', { message: 'No unconfirmed submission remains' }));
+  await subs.discardUnconfirmed(A);
+  assert.deepEqual(subs.view(A), { state: 'notice', message: 'No unconfirmed submission remains' });
+  assert.equal(subs.get(A).lastFailure.unconfirmed, null);
+});
+
+test('a refused or failed discard keeps the offer and shows why', async () => {
+  for (const [reply, message] of [
+    [ok('rejected', 'web-earlier.1', { message: 'A newer prompt is awaiting acknowledgement' }), 'A newer prompt is awaiting acknowledgement'],
+    [ok('target_changed', 'web-earlier.1', { message: 'Agent changed identity' }), 'Agent changed identity'],
+    [ok('ok', 'web-other'), 'Not discarded: ok'],
+    [response(200, { nope: true }), 'Not discarded: the reply could not be read.'],
+  ]) {
+    const { subs, fetch } = await refusedByUnconfirmed();
+    fetch.push(reply);
+    await subs.discardUnconfirmed(A);
+    assert.deepEqual(subs.view(A), { state: 'failed', message, unconfirmed: 'web-earlier.1' }, message);
+    assert.equal(subs.get(A).draft, 'blocked text');
+  }
+  const network = await refusedByUnconfirmed();
+  network.fetch.push(new TypeError('down'));
+  await network.subs.discardUnconfirmed(A);
+  const v = network.subs.view(A);
+  assert.deepEqual([v.state, v.unconfirmed, v.message.startsWith('Not discarded: ')], ['failed', 'web-earlier.1', true]);
+  assert.equal(classifyDiscardResult(null, 'x').unconfirmed, 'x');
+});
+
+test('a late discard reply cannot overwrite a newer attempt', async () => {
+  const { subs, fetch } = await refusedByUnconfirmed();
+  const held = fetch.hold();
+  const discard = subs.discardUnconfirmed(A);
+  await flush();
+  subs.dismissFailure(A);
+  held.resolve(ok('ok', 'web-earlier.1'));
+  assert.equal((await discard).stale, true);
+  assert.deepEqual(subs.view(A), { state: 'idle' });
 });

@@ -899,7 +899,7 @@ fn web_agents_actions_reject_missing_and_stale_refs_without_routing() {
         ("live:local:7", "claude", "conversation"),
         ("live:local:7", "codex", "old"),
     ] {
-        for op in ["focus", "screen", "keys", "prompt"] {
+        for op in ["focus", "screen", "keys", "prompt", "discard_submission"] {
             let mut request =
                 json!({"op":op,"agent":{"id":id,"kind":kind,"session_id":conversation}});
             if op == "keys" {
@@ -907,6 +907,8 @@ fn web_agents_actions_reject_missing_and_stale_refs_without_routing() {
             }
             if op == "prompt" {
                 request["text"] = json!("continue");
+            }
+            if matches!(op, "prompt" | "discard_submission") {
                 request["submission_id"] = json!("retry");
             }
             let response =
@@ -918,14 +920,21 @@ fn web_agents_actions_reject_missing_and_stale_refs_without_routing() {
 #[test]
 fn web_agents_controls_keep_complete_guard_and_uncertain_submission_and_sanitize_reads() {
     let (_dir, data) = data();
-    for op in ["prompt", "submission_status", "screen", "keys", "focus"] {
+    for op in [
+        "prompt",
+        "submission_status",
+        "discard_submission",
+        "screen",
+        "keys",
+        "focus",
+    ] {
         let agent = live("local", AgentState::Idle, true);
         let mut request =
             json!({"op":op,"agent":{"id":agent.id,"kind":"codex","session_id":"conversation"}});
         if op == "prompt" {
             request["text"] = json!("continue");
         }
-        if matches!(op, "prompt" | "submission_status") {
+        if matches!(op, "prompt" | "submission_status" | "discard_submission") {
             request["submission_id"] = json!("retry");
         }
         if op == "keys" {
@@ -962,6 +971,12 @@ fn web_agents_controls_keep_complete_guard_and_uncertain_submission_and_sanitize
                 };
                 assert_eq!(expected_kind, "codex");
                 assert_eq!(expected_session_id, "conversation");
+                if op == "discard_submission" {
+                    assert!(matches!(
+                        &action,
+                        WebAgentAction::DiscardUnconfirmed { submission_id } if submission_id == "retry"
+                    ));
+                }
                 if action.submission_id().is_some() {
                     drop(reply);
                 } else {
@@ -978,7 +993,7 @@ fn web_agents_controls_keep_complete_guard_and_uncertain_submission_and_sanitize
                 &data,
             );
             match op {
-                "prompt" => {
+                "prompt" | "discard_submission" => {
                     assert_eq!(response["ok"]["response"]["outcome"], "timed_out");
                     assert_eq!(response["ok"]["response"]["submission_id"], "retry");
                 },

@@ -1995,3 +1995,48 @@ fn web_slash_input_types_arbitrary_tokens_and_pastes_arguments() {
     assert!(web_slash_input("codex", "/").is_err());
     assert!(web_slash_input("claude", "ordinary text").is_err());
 }
+
+#[test]
+fn shared_fingerprints_follow_what_one_submit_hook_could_match() {
+    let claude =
+        |conversation: &str, text: &str| PromptObservation::new("claude", conversation, text);
+    assert!(claude("c", "review").shares_fingerprint(&claude("c", "review")));
+    // Claude strips these format controls, so one submit matches both texts.
+    assert!(claude("c", "re\u{200b}view").shares_fingerprint(&claude("c", "review")));
+    assert!(!claude("c", "review").shares_fingerprint(&claude("c", "other")));
+    assert!(!claude("c", "review").shares_fingerprint(&claude("d", "review")));
+    // A conversation that is not yet bound could be either one.
+    assert!(claude("", "review").shares_fingerprint(&claude("d", "review")));
+    assert!(
+        !claude("c", "review").shares_fingerprint(&PromptObservation::new("codex", "c", "review"))
+    );
+}
+
+#[test]
+fn discarding_an_unconfirmed_submission_needs_an_owning_screen() {
+    let action = WebAgentAction::DiscardUnconfirmed {
+        submission_id: "old".into(),
+    };
+    action.validate().unwrap();
+    assert_eq!(action.submission_id(), Some("old"));
+    assert!(action
+        .clone()
+        .lower(PaneId::Terminal(TerminalId::new(7)), "c".into())
+        .is_err());
+    assert!(WebAgentAction::DiscardUnconfirmed {
+        submission_id: "bad id".into(),
+    }
+    .validate()
+    .is_err());
+
+    let legacy = serde_json::to_value(AgentResponse::new(AgentOutcome::Rejected)).unwrap();
+    assert!(legacy.get("unconfirmed_submission").is_none());
+    let mut refused = AgentResponse::new(AgentOutcome::Rejected);
+    refused.unconfirmed_submission = Some("old".into());
+    let wire = serde_json::to_value(&refused).unwrap();
+    assert_eq!(wire["unconfirmed_submission"], "old");
+    assert_eq!(
+        serde_json::from_value::<AgentResponse>(wire).unwrap(),
+        refused
+    );
+}

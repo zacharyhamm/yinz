@@ -48,8 +48,11 @@ impl super::AgentController {
         };
         let revision = host.agent_input_revision(pane);
         self.advance_claude_observers(pane, previous_revision, revision);
+        // Even a failed write may have delivered bytes, so it still dates the claim.
+        let written = host.agent_input_at(pane).unwrap_or_else(Instant::now);
         if let Some(pending) = self.agent_controls.last_mut() {
             pending.input_revision = revision;
+            pending.last_write_at = Some(written);
         }
         if let Err(error) = result {
             let Some(mut pending) = self.agent_controls.pop() else {
@@ -62,10 +65,7 @@ impl super::AgentController {
                 Some(error.to_string()),
                 pending.not_ready_reason(),
             );
-            pending.abandoned = true;
-            pending.blocks_steering = true;
-            pending.client = None;
-            pending.deadline = None;
+            pending.abandon(AgentOutcome::Failed, true, "prompt write failed");
             self.agent_controls.push(pending);
         }
     }
@@ -100,11 +100,13 @@ impl super::AgentController {
             Some("clearing requires a managed live agent with terminal input and bracketed paste enabled")
         } else if !matches!(status.agent.kind.as_str(), "claude" | "codex" | "pi") {
             Some("provider does not support clearing; clear the composer manually, then use recover --confirm-empty")
-        } else if self.agent_controls.iter().any(|pending| {
-            pending.pane == pane
-                && pending.prompt.is_some()
-                && (!pending.abandoned || pending.delivery.is_some())
-        }) {
+        } else if self.parked_on(pane)
+            || self.agent_controls.iter().any(|pending| {
+                pending.pane == pane
+                    && pending.prompt.is_some()
+                    && (!pending.abandoned || pending.delivery.is_some())
+            })
+        {
             Some("a submission or paste write is still in flight")
         } else if status.background || self.claude_background_pending(pane) {
             Some("background work is still running")
@@ -411,66 +413,92 @@ impl super::AgentController {
         &mut self,
         host: &mut impl AgentHost,
         pane: PaneId,
-        client: Reply,
         status: AgentStatus,
-        now: Instant,
-        web_command: bool,
-        preserve_draft: bool,
-        prompt: String,
-        wait: bool,
-        timeout_ms: u64,
-        submission_id: Option<String>,
+        request: PromptRequest,
     ) {
+        let PromptRequest {
+            client,
+            now,
+            web_command,
+            preserve_draft,
+            prompt,
+            wait,
+            timeout_ms,
+            submission_id,
+            released,
+        } = request;
         let submission_id = submission_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         if let Err(message) = validate_submission_id(&submission_id) {
             self.reject_control(host, &client, pane, None, AgentOutcome::Rejected, message);
             return;
         }
-        if self.submission(pane, &submission_id).is_some() {
-            let mut response = self.agent_result(host, pane, AgentOutcome::Rejected,
-        Some(format!("submission ID is already retained; inspect its outcome with agent wait {pane} --submission {submission_id}; no input was sent")));
-            response.submission_id = Some(submission_id);
-            self.agent_reply(host, &client, response);
-            return;
+        let origin = PromptOrigin {
+            client: client.clone(),
+            submission_id: submission_id.clone(),
+            released: released.clone(),
+        };
+        if released.is_none() {
+            if self.take_over_parked(host, pane, &client, &submission_id, &prompt) {
+                return;
+            }
+            if self.submission(pane, &submission_id).is_some() {
+                let mut response = self.agent_result(host, pane, AgentOutcome::Rejected,
+            Some(format!("submission ID is already retained; inspect its outcome with agent wait {pane} --submission {submission_id}; no input was sent")));
+                response.submission_id = Some(submission_id);
+                self.agent_reply(host, &client, response);
+                return;
+            }
         }
         let command_input = if web_command {
             match yinz_types::agent::control::web_slash_input(&status.agent.kind, &prompt) {
                 Ok(input) => Some(input),
                 Err(message) => {
-                    self.reject_control(host, &client, pane, None, AgentOutcome::Rejected, message);
+                    self.refuse_prompt(host, &origin, pane, AgentOutcome::Rejected, message, None);
                     return;
                 },
             }
         } else {
             None
         };
-        if let Some(reason) = status
-            .not_ready_reason
-            .filter(|reason| *reason != NotReadyReason::UnconsumedInput)
-        {
-            let (outcome, message) = match reason {
-        NotReadyReason::ClearingDraft => (AgentOutcome::Rejected, "the composer is being cleared"),
-        NotReadyReason::PromptUnsupported => (AgentOutcome::StatusUnavailable,
-            "prompt requires lifecycle hooks and a live supported agent command pane with bracketed paste enabled"),
-        NotReadyReason::NotIdle => (AgentOutcome::Rejected, "agent is not idle"),
-        NotReadyReason::PendingSubmission => (AgentOutcome::Rejected, "agent has an unresolved pending submission"),
-        NotReadyReason::UnresolvedTurn => (AgentOutcome::Rejected, "agent has an unresolved accepted turn; inspect the pane and recover only after it has stopped and its draft is empty"),
-        NotReadyReason::UnconsumedInput => (AgentOutcome::Rejected, "agent has unconsumed terminal input; inspect the pane before submitting"),
-        // Unreachable: a detected agent has no record, so the lookup above refuses it.
-        NotReadyReason::Unmanaged => (AgentOutcome::NotAgent, "target runs an agent that Yinz did not launch; relaunch it with agent spawn to control it"),
-    };
-            self.reject_control(host, &client, pane, None, outcome, message);
-            return;
-        }
+        let provider = yinz_types::agent::provider::provider(&status.agent.kind);
+        let input = provider
+            .as_ref()
+            .and_then(|provider| provider.input.as_ref());
+        let observation = PromptObservation::with_input(
+            &status.agent.kind,
+            status.agent.session_id.as_deref().unwrap_or_default(),
+            &prompt,
+            input,
+        );
+        let reset_or_command = web_command
+            || yinz_types::agent::control::is_conversation_reset(&status.agent.kind, &prompt);
+        let admission = match self.prompt_gate(
+            pane,
+            &status,
+            &observation,
+            reset_or_command,
+            timeout_ms,
+            released.as_deref(),
+        ) {
+            PromptGate::Reject {
+                outcome,
+                message,
+                unconfirmed,
+            } => {
+                self.refuse_prompt(host, &origin, pane, outcome, &message, unconfirmed);
+                return;
+            },
+            admission => admission,
+        };
         // Muse's bootstrap precedes workspace trust; only its composer proves startup finished.
         if !self.prompt_replaces_input(host, pane, &status) {
-            self.reject_control(
+            self.refuse_prompt(
                 host,
-                &client,
+                &origin,
                 pane,
-                None,
                 AgentOutcome::Rejected,
                 "Muse startup is incomplete; finish its setup dialogs before submitting",
+                None,
             );
             return;
         }
@@ -482,33 +510,29 @@ impl super::AgentController {
                 .chars()
                 .any(|c| c.is_control() && c != '\n' && c != '\t')
         {
-            self.reject_control(
+            self.refuse_prompt(
                 host,
-                &client,
+                &origin,
                 pane,
-                None,
                 AgentOutcome::Rejected,
                 "prompt must contain text, be at most 1 MiB, and contain no terminal controls",
+                None,
             );
             return;
         }
         let Some(deadline) = deadline(now, timeout_ms) else {
-            self.reject_control(
+            self.refuse_prompt(
                 host,
-                &client,
+                &origin,
                 pane,
-                None,
                 AgentOutcome::Rejected,
                 "timeout must be between 1ms and 24h",
+                None,
             );
             return;
         };
-        let provider = yinz_types::agent::provider::provider(&status.agent.kind);
-        let input = provider
-            .as_ref()
-            .and_then(|provider| provider.input.as_ref());
         if !web_command && providers::is_command(&status.agent.kind, input, &prompt) {
-            self.reject_control(host, &client, pane, None, AgentOutcome::Rejected, "command input requires agent send-keys; prompt accepts text, exact Claude /clear, and exact Codex/Pi /new");
+            self.refuse_prompt(host, &origin, pane, AgentOutcome::Rejected, "command input requires agent send-keys; prompt accepts text, exact Claude /clear, and exact Codex/Pi /new", None);
             return;
         }
         let submit_key = match input
@@ -517,13 +541,13 @@ impl super::AgentController {
         {
             Ok(key) => key,
             Err(_) => {
-                self.reject_control(
+                self.refuse_prompt(
                     host,
-                    &client,
+                    &origin,
                     pane,
-                    None,
                     AgentOutcome::StatusUnavailable,
                     "agent provider has an invalid submit key",
+                    None,
                 );
                 return;
             },
@@ -532,32 +556,27 @@ impl super::AgentController {
             || adapter.default_submit_delay_ms(),
             |input| input.submit_delay_ms,
         ));
-        let observation = PromptObservation::with_input(
-            &status.agent.kind,
-            status.agent.session_id.as_deref().unwrap_or_default(),
-            &prompt,
-            input,
-        );
         if !observation.supported() {
-            self.reject_control(
+            self.refuse_prompt(
                 host,
-                &client,
+                &origin,
                 pane,
-                None,
                 AgentOutcome::StatusUnavailable,
                 "agent provider no longer supports prompt input",
+                None,
             );
             return;
         }
+        let raw_prompt = prompt.clone();
         let prompt = adapter.normalize(prompt);
         if prompt.trim().is_empty() {
-            self.reject_control(
+            self.refuse_prompt(
                 host,
-                &client,
+                &origin,
                 pane,
-                None,
                 AgentOutcome::Rejected,
                 "prompt must contain text after Claude format-character normalization",
+                None,
             );
             return;
         }
@@ -565,17 +584,30 @@ impl super::AgentController {
         if (reset || web_command)
             && (status.agent.state != AgentState::Idle
                 || self.claude_background_pending(pane)
+                || self.parked_on(pane)
                 || self
                     .agent_controls
                     .iter()
                     .any(|pending| pending.pane == pane && pending.prompt.is_some()))
         {
-            self.reject_control(host, &client, pane, None, AgentOutcome::Rejected, "commands and conversation resets require an inactive agent with no outstanding submissions");
+            // Offer the unconfirmed claim only when discarding it would remove the obstacle.
+            let only_unconfirmed = status.agent.state == AgentState::Idle
+                && !self.claude_background_pending(pane)
+                && !self.parked_on(pane)
+                && self
+                    .agent_controls
+                    .iter()
+                    .filter(|pending| pending.pane == pane && pending.prompt.is_some())
+                    .all(Pending::unconfirmed);
+            let unconfirmed = only_unconfirmed
+                .then(|| self.oldest_unconfirmed(pane))
+                .flatten();
+            self.refuse_prompt(host, &origin, pane, AgentOutcome::Rejected, "commands and conversation resets require an inactive agent with no outstanding submissions", unconfirmed);
             return;
         }
         let steering = self.claude_steering(pane, &status.agent);
         if steering && preserve_draft && !self.claude_steering_composer(host, pane) {
-            self.reject_control(host, &client, pane, None, AgentOutcome::Rejected, "preserving the draft requires a verified empty composer; retry without preserve-draft to replace it");
+            self.refuse_prompt(host, &origin, pane, AgentOutcome::Rejected, "preserving the draft requires a verified empty composer; retry without preserve-draft to replace it", None);
             return;
         }
         let clear_key = match input
@@ -584,28 +616,54 @@ impl super::AgentController {
         {
             Ok(key) => key,
             _ => {
-                self.reject_control(
+                self.refuse_prompt(
                     host,
-                    &client,
+                    &origin,
                     pane,
-                    None,
                     AgentOutcome::StatusUnavailable,
                     "agent provider has an invalid clear key",
+                    None,
                 );
                 return;
             },
         };
+        match admission {
+            PromptGate::Park { blocker } => {
+                let parked = ParkedPrompt {
+                    client,
+                    kind: status.agent.kind.clone(),
+                    conversation: status.agent.session_id.clone(),
+                    submission_id,
+                    prompt: raw_prompt,
+                    preserve_draft,
+                    wait,
+                    deadline,
+                    parked_revision: host.agent_input_revision(pane),
+                    blocker,
+                };
+                self.park_prompt(host, pane, parked, released.is_some());
+                return;
+            },
+            PromptGate::Admit => self.supersede_unconfirmed(pane, &submission_id),
+            PromptGate::Reject { .. } => return,
+        }
         let protected = self.protected_submissions();
         let submissions = self.agent_submissions.entry(pane).or_default();
-        submissions.push_back(Submission {
-            prompt_delivery: None,
-            id: submission_id.clone(),
-            kind: status.agent.kind.clone(),
-            conversation: status.agent.session_id.clone(),
-            acknowledged: false,
-            turn_id: None,
-            result: None,
-        });
+        // A released prompt keeps the receipt it was given when it was held.
+        if !submissions
+            .iter()
+            .any(|submission| submission.id == submission_id)
+        {
+            submissions.push_back(Submission {
+                prompt_delivery: None,
+                id: submission_id.clone(),
+                kind: status.agent.kind.clone(),
+                conversation: status.agent.session_id.clone(),
+                acknowledged: false,
+                turn_id: None,
+                result: None,
+            });
+        }
         prune_submissions(submissions, protected.get(&pane));
         // Claim and observe before input; hooks cannot overtake this screen instruction.
         let pending = Pending {
@@ -619,8 +677,7 @@ impl super::AgentController {
             command: web_command,
             command_enter_sent: false,
             submission_id: Some(submission_id),
-            clear: !web_command
-                && yinz_types::agent::control::is_conversation_reset(&status.agent.kind, &prompt),
+            clear: !web_command && reset,
             steering,
             wait,
             until: AgentState::Idle,
@@ -632,6 +689,9 @@ impl super::AgentController {
             enter_at: None,
             submit_key,
             submit_delay,
+            last_write_at: None,
+            superseded: false,
+            abandon: None,
         };
         // Expose Claude's slash command before its arguments can collapse into a chip,
         // and type Codex's `/new`: a pasted command is draft text, not a command.

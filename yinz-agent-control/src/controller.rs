@@ -21,8 +21,11 @@ mod request;
 mod restart;
 pub use close_completed::AgentClose;
 use request::Completion;
+mod parked;
 mod permissions;
+mod unconfirmed;
 mod wait;
+use parked::{ParkedPrompt, PromptGate, PromptOrigin, PromptRequest};
 // Agent control is serialized with state reports and terminal input on the screen thread.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -204,12 +207,57 @@ struct Pending {
     enter_at: Option<Instant>,
     submit_key: KeyWithModifier,
     submit_delay: Duration,
+    /// When Yinz last wrote this claim's prompt or Enter, on the pane input clock that
+    /// lifecycle reports also use. Settling proof requires a report after it.
+    last_write_at: Option<Instant>,
+    /// A newer prompt with different text was admitted past this unconfirmed claim. It keeps
+    /// observing its own late hooks but no longer blocks prompts.
+    superseded: bool,
+    /// Why the claim was kept after its observation ended.
+    abandon: Option<AgentOutcome>,
 }
 
 impl Pending {
+    /// Abandoned before acknowledgement with nothing left to write: only a late hook can
+    /// still resolve it. Claims kept for a person (`NeedsInput`) remain live.
+    fn unconfirmed(&self) -> bool {
+        self.abandoned
+            && !self.command
+            && !self.resolved
+            && self.delivery.is_none()
+            && self.enter_at.is_none()
+            && self.abandon != Some(AgentOutcome::NeedsInput)
+            && self
+                .prompt
+                .as_ref()
+                .is_some_and(|prompt| !prompt.acknowledged())
+    }
+
+    /// Keep the claim after its caller's observation ended; only its lifecycle, a late hook,
+    /// settling proof, superseding, or an explicit discard can remove it.
+    fn abandon(&mut self, outcome: AgentOutcome, blocks_steering: bool, reason: &str) {
+        self.client = None;
+        self.deadline = None;
+        self.enter_at = None;
+        self.abandoned = true;
+        self.blocks_steering = blocks_steering;
+        self.abandon = Some(outcome);
+        log::warn!(
+            "agent prompt claim abandoned: submission={:?} pane={} kind={} acknowledged={} outcome={outcome:?} delivery_pending={} reason={reason}",
+            self.submission_id,
+            self.pane,
+            self.kind,
+            self.prompt.as_ref().is_some_and(PromptObservation::acknowledged),
+            self.delivery.is_some(),
+        );
+    }
+
     fn not_ready_reason(&self) -> Option<NotReadyReason> {
         if self.command {
             return Some(NotReadyReason::PendingSubmission);
+        }
+        if self.superseded && self.unconfirmed() {
+            return None;
         }
         self.prompt.as_ref().and_then(|prompt| {
             if !prompt.acknowledged() || self.delivery.is_some() || self.enter_at.is_some() {
@@ -306,6 +354,8 @@ impl AgentController {
                     .values()
                     .map(|deadline| deadline.saturating_duration_since(now)),
             )
+            .chain(self.unconfirmed_deadlines(now))
+            .chain(self.parked_deadlines(now))
             .chain(self.agent_events.deadline())
             .chain(
                 self.claude_drain_at()
@@ -442,6 +492,18 @@ impl AgentController {
                         message.push(' ');
                     }
                     message.push_str(explanation);
+                    if !prompt.acknowledged()
+                        && !pending.resolved
+                        && matches!(
+                            outcome,
+                            AgentOutcome::TimedOut
+                                | AgentOutcome::Interrupted
+                                | AgentOutcome::Failed
+                                | AgentOutcome::StatusUnavailable
+                        )
+                    {
+                        message.push_str(" A prompt with different text can be sent now; the same text is refused until this submission resolves, the agent settles past it, or it is discarded.");
+                    }
                     let conversation = pending.conversation.as_deref().unwrap_or_default();
                     let conversation = if !conversation.is_empty()
                         && conversation.bytes().all(|byte| {
@@ -593,6 +655,8 @@ pub struct AgentController {
     agent_events: events::AgentEvents,
     agent_worktrees: worktrees::Worktrees,
     agent_controls: Vec<Pending>,
+    /// Prompts waiting behind a live claim on the same pane, in arrival order.
+    agent_parked_prompts: HashMap<PaneId, parked::ParkedQueue>,
     web_snapshot_deadlines: HashMap<PaneId, Instant>,
     agent_draft_clears: HashMap<PaneId, DraftClear>,
     agent_terminal_claims: HashMap<PaneId, (u64, String, String)>,

@@ -61,13 +61,18 @@ impl super::AgentController {
         let work = OutstandingWork {
             background: self.claude_background_pending(pane),
             control_pending: self.agent_draft_clears.contains_key(&pane)
+                || self.parked_on(pane)
                 || pending.peek().is_some(),
             input_claim: pending.find_map(Pending::not_ready_reason),
         };
-        let latest = self
-            .agent_submissions
-            .get(&pane)
-            .and_then(|submissions| submissions.back());
+        // A prompt refused before any input was written (a held prompt that was never
+        // released, or a failed preparation) is not work on the worker.
+        let latest = self.agent_submissions.get(&pane).and_then(|submissions| {
+            submissions.iter().rev().find(|submission| {
+                submission.prompt_delivery != Some(PromptDelivery::NotSent)
+                    || submission.result.is_none()
+            })
+        });
         let approved = match authorize(
             host,
             &status,

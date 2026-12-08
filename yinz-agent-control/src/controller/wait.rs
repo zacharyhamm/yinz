@@ -230,6 +230,10 @@ impl super::AgentController {
                                 let revision = host.agent_input_revision(pending.pane);
                                 advances.push((pending.pane, pending.input_revision, revision));
                                 pending.input_revision = revision;
+                                pending.last_write_at = Some(
+                                    host.agent_input_at(pending.pane)
+                                        .unwrap_or_else(Instant::now),
+                                );
                                 if pending.clear
                                     && let (Some(conversation), Some(deadline)) =
                                         (&pending.conversation, pending.deadline)
@@ -289,11 +293,14 @@ impl super::AgentController {
                     // Ending the wait cannot recall input already sent to the agent, including
                     // input followed by a manual key. Keep the claim until its lifecycle ends:
                     // otherwise an identical retry could accept the first prompt's late hook.
-                    pending.client = None;
-                    pending.deadline = None;
-                    pending.abandoned = true;
-                    pending.blocks_steering = outcome != AgentOutcome::TimedOut;
-                    pending.enter_at = None;
+                    // An unacknowledged claim also ends when the agent provably settles
+                    // past it, when a prompt with different text supersedes it, or when
+                    // it is discarded; identical text is refused while it remains.
+                    pending.abandon(
+                        outcome,
+                        outcome != AgentOutcome::TimedOut,
+                        "observation ended before resolution",
+                    );
                     keep.push(pending);
                 }
             } else {
@@ -371,12 +378,41 @@ impl super::AgentController {
                     .map(|reason| (pending.submission_id.clone(), reason))
             })
             .collect();
+        // A superseded claim and the prompt admitted past it each own only their own submit:
+        // the other's acceptance is neither a mismatch nor an interruption for them.
+        let submit_owner = hook
+            .filter(|hook| parent && hook.hook_event_name == "UserPromptSubmit")
+            .and_then(|hook| {
+                self.agent_controls
+                    .iter()
+                    .find(|pending| {
+                        pending.pane == pane
+                            && pending.prompt.as_ref().is_some_and(|prompt| {
+                                !prompt.acknowledged() && prompt.matches_submission(hook)
+                            })
+                    })
+                    .map(|pending| (pending.submission_id.clone(), pending.superseded))
+            });
         let mut keep = Vec::new();
         // Capture waiters before taking the controls; result recording must not evict
         // their submissions before refresh_agent_controls delivers the results.
         let protected = self.protected_submissions();
         for mut pending in std::mem::take(&mut self.agent_controls) {
             if pending.pane != pane || pending.command {
+                keep.push(pending);
+                continue;
+            }
+            if let (Some((owner, owner_superseded)), Some(hook)) = (&submit_owner, hook)
+                && *owner != pending.submission_id
+                && (*owner_superseded || pending.superseded)
+                && pending.prompt.as_ref().is_some_and(|prompt| {
+                    !prompt.acknowledged() && !prompt.matches_submission(hook)
+                })
+            {
+                log::info!(
+                    "agent prompt submit belongs to another claim: pane={pane} submission={:?} owner={owner:?}",
+                    pending.submission_id
+                );
                 keep.push(pending);
                 continue;
             }
@@ -515,19 +551,14 @@ impl super::AgentController {
                                 | AgentOutcome::NeedsInput
                         )
                     {
-                        pending.client = None;
-                        pending.deadline = None;
-                        pending.abandoned = true;
-                        pending.blocks_steering = outcome != AgentOutcome::NeedsInput;
-                        pending.enter_at = None;
+                        pending.abandon(
+                            outcome,
+                            outcome != AgentOutcome::NeedsInput,
+                            "provider hook left the turn unresolved",
+                        );
                         keep.push(pending);
                     } else if pending.delivery.is_some() && pending.resolved {
-                        pending.resolved = true;
-                        pending.abandoned = true;
-                        pending.blocks_steering = true;
-                        pending.client = None;
-                        pending.deadline = None;
-                        pending.enter_at = None;
+                        pending.abandon(outcome, true, "resolved with a write still in flight");
                         keep.push(pending);
                     }
                 },
@@ -588,6 +619,7 @@ impl super::AgentController {
     }
 
     pub fn detach_agent_controls(&mut self, host: &impl AgentHost, client: ClientId) {
+        self.detach_parked(client);
         for operation in self.agent_draft_clears.values_mut() {
             if matches!(operation.client, Some(Reply::Client(id)) if id == client) {
                 operation.client = None;
@@ -613,10 +645,7 @@ impl super::AgentController {
                         Some("caller disconnected before submission".into()),
                         pending.not_ready_reason(),
                     );
-                    pending.abandoned = true;
-                    pending.blocks_steering = true;
-                    pending.deadline = None;
-                    pending.enter_at = None;
+                    pending.abandon(AgentOutcome::Interrupted, true, "caller disconnected");
                 }
             }
             self.agent_controls.push(pending);
@@ -699,6 +728,9 @@ impl super::AgentController {
             enter_at: None,
             submit_key: KeyWithModifier::new(BareKey::Enter),
             submit_delay: Duration::ZERO,
+            last_write_at: None,
+            superseded: false,
+            abandon: None,
         });
         Some(Completion::Refresh)
     }
@@ -747,6 +779,9 @@ impl super::AgentController {
             enter_at: None,
             submit_key: KeyWithModifier::new(BareKey::Enter),
             submit_delay: Duration::ZERO,
+            last_write_at: None,
+            superseded: false,
+            abandon: None,
         });
         Some(Completion::Refresh)
     }

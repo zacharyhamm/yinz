@@ -956,6 +956,7 @@ handler that survives terminal detach. Operations reject unknown fields. No nati
 | `assistant_reply` | `agent:AgentRef`, `run` (the live agent's current run), `filter` with optional `main_only`, `query` (at most 1024 bytes), `revision`, `after`, `turn` | `{reply:{revision,text}}`, or a null `reply` |
 | `prompt` | `agent:AgentRef`, `submission_id`, `text` | `{response:AgentResponse}` |
 | `submission_status` | `agent:AgentRef`, `submission_id` | `{response:AgentResponse}` |
+| `discard_submission` | `agent:AgentRef`, `submission_id` | `{response:AgentResponse}` |
 | `screen` | `agent:AgentRef`, `lines` (1–200, default 80) | `{response:AgentResponse}` |
 | `terminal` | `agent:AgentRef`, optional opaque `after` | `{response:AgentResponse}` |
 | `terminal_input` | `agent:AgentRef`, `data` as base64 keyboard bytes, a native `KeyWithModifier`, or `{"mouse":"<base64>"}` (1–32768 encoded bytes per batch) | `{response:AgentResponse}` |
@@ -1141,6 +1142,15 @@ Prompt delivery reuses `wait:false`, a 30000 ms timeout and the existing retry
 state machine. Keep the same submission ID after uncertain delivery; there is
 no automatic resubmission. A retained rejection remains a rejection on retry.
 The read-only `submission_status` operation looks up the ID on the guarded local or peer agent. An acknowledged receipt carries the turn ID when available. An unknown or expired ID returns `status_unavailable`, which leaves delivery uncertain.
+A prompt sent while an earlier prompt to the same agent awaits acknowledgement is
+held and delivered after that acknowledgement. A refusal caused by an unconfirmed
+earlier submission carries `unconfirmed_submission`, that submission's ID; the
+field is omitted otherwise. The `discard_submission` operation asks the guarded
+local or peer agent to release that unconfirmed claim and never sends terminal
+input. Success returns `ok` with the discarded `submission_id`. If no such claim
+remains, it returns `status_unavailable`. A refusal returns `rejected` or
+`target_changed` with a message, for example while a newer prompt still awaits
+acknowledgement. Native also releases unconfirmed claims once the agent settles.
 Keys are exactly `esc`, `enter`, `tab`, `up`, `down`, `left`, `right`, `backspace`,
 `y`, `n`, `1`–`9`. Screen output removes Unicode controls except newline/tab.
 No restart, interrupt, pane close or spawn action is exposed.

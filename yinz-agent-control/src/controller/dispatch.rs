@@ -83,7 +83,8 @@ fn recover(session: &mut impl AgentSession, pane: PaneId, agent: &AgentInfo, rev
             .context("announce an interrupted turn to plugins")
             .non_fatal();
     }
-    session.agents_and_host().0.finish_recovery(pane);
+    let (agents, host) = session.agents_and_host();
+    agents.finish_recovery(host, pane);
 }
 
 fn broadcast_interrupt(
@@ -193,6 +194,8 @@ pub fn tick(session: &mut impl AgentSession, now: Instant) {
     }
     let (agents, host) = session.agents_and_host();
     agents.advance_pending_controls(host, now);
+    agents.retire_settled_unconfirmed(host, now);
+    agents.advance_parked_prompts(host, now);
 }
 
 pub fn apply_queued_agent_report(

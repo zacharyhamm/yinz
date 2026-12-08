@@ -13,11 +13,12 @@ impl super::AgentController {
         interrupted: bool,
     ) -> Option<Completion> {
         let state = status.agent.state;
-        let in_flight = self.agent_controls.iter().any(|pending| {
-            pending.pane == pane
-                && (pending.prompt.is_some() || pending.command)
-                && (!pending.abandoned || pending.delivery.is_some())
-        });
+        let in_flight = self.parked_on(pane)
+            || self.agent_controls.iter().any(|pending| {
+                pending.pane == pane
+                    && (pending.prompt.is_some() || pending.command)
+                    && (!pending.abandoned || pending.delivery.is_some())
+            });
         // An empty pin recovers only a pane that reports no session.
         // Codex binds at startup, before its first turn; Muse binds later.
         let refusal = if !confirm_empty {
@@ -108,7 +109,13 @@ impl super::AgentController {
             self.agent_worker_waits.remove(&pane);
         }
     }
-    pub(in crate::controller) fn finish_recovery(&mut self, pane: PaneId) {
+    pub(in crate::controller) fn finish_recovery(&mut self, host: &impl AgentHost, pane: PaneId) {
+        self.cancel_parked(
+            host,
+            pane,
+            AgentOutcome::Rejected,
+            "explicit recovery cancelled this queued prompt",
+        );
         if let Some(submissions) = self.agent_submissions.get_mut(&pane) {
             for submission in submissions
                 .iter_mut()

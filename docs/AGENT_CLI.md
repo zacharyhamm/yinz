@@ -509,7 +509,7 @@ When several conditions block readiness, the first matching reason applies:
 | --- | --- |
 | `prompt_unsupported` | Lifecycle, process or terminal evidence does not permit prompt submission |
 | `not_idle` | The agent is busy, waiting or exited |
-| `pending_submission` | An earlier submission still owns the input and has not been acknowledged |
+| `pending_submission` | An earlier submission still owns the input and has not been acknowledged. A prompt sent now waits behind a live submission; an unconfirmed one does not block different text (see [Unconfirmed and held submissions](#unconfirmed-and-held-submissions)) |
 | `clearing_draft` | Draft clearing owns the composer until verification or queued writes finish |
 | `unresolved_turn` | An accepted turn still owns the input after an interruption or an unconfirmed outcome; inspect the pane and recover only after it has stopped and its draft is empty |
 | `unconsumed_input` | Input consumption is unknown. An explicit prompt clears it before delivery, and `close-completed` discards it; neither needs recovery |
@@ -618,8 +618,12 @@ are independent. Claude can be `busy` and `ready` while its parent turn, backgro
 agents, or background Bash commands are running. Steering requires a visible empty composer
 and uses bracketed paste and Enter without interrupting work. It submits input for
 Claude to consume at its supported opportunity; it does not promise immediate execution.
-Waiting dialogs and unacknowledged submissions still block prompts. Other providers
-require idle state. There is no Yinz prompt queue.
+Waiting dialogs still block prompts. A prompt sent while an earlier one is still
+being delivered or awaiting acknowledgement is held briefly and then admitted
+through the same checks, so Claude receives it as steering and queues it itself.
+Other providers require idle state, so a held prompt for them is refused as busy.
+Yinz holds such prompts only until the earlier one is acknowledged; it keeps no
+longer-lived prompt queue.
 
 The server registers observation before it writes the prompt. Each acknowledged
 Claude submission keeps its own identity and result waiter when another prompt is
@@ -836,7 +840,10 @@ An unacknowledged timeout means acceptance is uncertain. An acknowledged timeout
 means the turn was accepted, but Yinz did not observe completion before the deadline.
 Failure and interruption messages retain the provider's message when available.
 Yinz keeps an unresolved submission claim until lifecycle reports resolve it or
-the target changes. Unacknowledged or uncertain submissions block new prompts.
+the target changes. An unacknowledged claim also ends when the agent provably
+settles past it, when a prompt with different text supersedes it, or when it is
+discarded; see [Unconfirmed and held submissions](#unconfirmed-and-held-submissions).
+Accepted turns with an uncertain outcome block new prompts until resolved.
 An acknowledged Claude turn whose completion waiter timed out can still accept
 steering when `ready` is true. Manual
 input ends the caller's wait as `interrupted`, but it cannot recall a submission
@@ -845,8 +852,51 @@ A retry cannot take ownership of that turn's completion. For an acknowledged tur
 the reply names `agent wait TARGET --submission ID --conversation ID`; pane input
 does not end that wait, which returns the turn's actual outcome. The issue
 lifecycle's agent child issues that wait automatically. An unacknowledged
-`Stop` cannot resolve the claim or restore readiness. Valid late acknowledgement
-and completion can still resolve the original submission.
+`Stop` cannot resolve the claim by itself. Valid late acknowledgement and
+completion can still resolve the original submission.
+
+### Unconfirmed and held submissions
+
+A submission whose observation ended before the agent acknowledged it (timeout,
+interruption, write failure or caller disconnect) is *unconfirmed*. Its claim
+remains so that a late acceptance of that prompt is credited to it and not to a
+newer prompt. It no longer blocks the agent indefinitely:
+
+- **Different text** is admitted at once. The unconfirmed claim is superseded: it
+  keeps observing its own late hooks, and its acceptance neither acknowledges nor
+  interrupts the newer prompt.
+- **Identical text** is refused, because its acceptance could not be told apart.
+  The refusal names the earlier submission in `unconfirmed_submission`. Change the
+  text, wait for it with `agent wait TARGET --submission ID`, or discard it.
+- **Settling releases it.** Once a report arrives after the claim's last write,
+  no input follows that report, and the agent then stays idle with no background
+  work for three seconds, the claim is released. Its result becomes `interrupted`
+  with a message that starts `Unconfirmed:`. The prompt may still have run without
+  a report, so check the timeline before resending. Claude reports Stop before it
+  dequeues prompts queued during the turn, which is why idle quiet, not the report
+  alone, is required.
+- **Discard.** The web app's "Discard unconfirmed submission" action drops one
+  identified unconfirmed claim. It writes nothing to the pane and is refused while
+  a newer prompt still awaits acknowledgement. `agent recover` also clears
+  unconfirmed claims.
+
+A prompt sent while an earlier submission on the same pane is still live (being
+cleared, pasted or awaiting acknowledgement) is *held* instead of refused. Held
+prompts keep their order, at most 8 per pane, and get a submission receipt;
+`submission_status` reports them as queued. When the earlier prompt is
+acknowledged, the next held prompt is admitted with whatever remains of its own
+timeout and all checks run again. A held prompt is refused with
+`prompt_delivery: not_sent` and nothing written when:
+
+- less than 5 seconds of its timeout remain (prompts with a timeout of 5 seconds
+  or less are never held and are refused immediately, as before);
+- the earlier prompt's provider is not Claude and is now busy;
+- terminal input from a person arrives, since admitting it would clear their text;
+- the agent changes, closes or is recovered.
+
+A retry with the same submission ID takes over the held prompt's reply; the earlier
+caller is told it was replaced. If the caller disconnects, its held prompts are
+dropped unsent. Conversation resets and web slash commands are never held.
 
 Codex's bridge observes the final `turn/completed` notification with status `failed`
 and reports it through the existing `StopFailure` lifecycle path.
@@ -875,7 +925,7 @@ An orchestrator with only text-reading tools must ask the user to verify the
 stopped agent and empty composer in the terminal before running recovery. Sending
 Esc and immediately asserting `--confirm-empty` does not meet this requirement.
 
-Recovery requires a live supported agent, no active submission, and no paste
+Recovery requires a live supported agent, no active or held submission, and no paste
 write in flight. It clears abandoned claims and pending Enter delivery, and
 records the current input revision as consumed. It sends no terminal input and
 does not acknowledge the old prompt. Any unresolved submissions become `interrupted`,
@@ -1322,7 +1372,7 @@ CLI and plugin prompts use the same behavior. No additional flag or recovery com
 Automatic clearing captures the input revision internally and does not require three seconds of quiet.
 Every provider supporting prompts clears before delivery, even when the composer is hidden or its layout is unrecognized.
 The legacy `--preserve-draft` flag is accepted but ignored.
-Active work, dialogs, and pending submissions still prevent prompt delivery.
+Active work and dialogs still prevent prompt delivery; a prompt sent behind a pending submission is held.
 
 The prompt validates all arguments and reserves its submission ID before writing.
 It pastes a marker and waits for the write to complete. Then it sends the provider’s clear key.
@@ -1345,7 +1395,8 @@ Status and idle waits remain read-only.
 `agent close-completed TARGET --conversation ID --submission ID` closes a worker
 after its supervisor saved the result. It requires that the conversation is
 unchanged, the agent is idle, the submission is the pane's latest and acknowledged
-as `completed`, no background work remains, and no Yinz prompt, wait or
+as `completed` (prompts refused with `prompt_delivery: not_sent`, such as held
+prompts that were never released, do not count), no background work remains, and no Yinz prompt, wait or
 draft-clear operation is in flight. It discards draft or unconsumed composer input
 and reports `closed; discarded unconsumed terminal input` in `message`. Each
 rejection names the guard that failed. The close also refuses when it would

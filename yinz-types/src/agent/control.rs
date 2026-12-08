@@ -184,6 +184,10 @@ pub enum WebAgentAction {
     SubmissionStatus {
         submission_id: String,
     },
+    /// Drop one unconfirmed prompt claim; accepted only by the owning screen.
+    DiscardUnconfirmed {
+        submission_id: String,
+    },
 }
 
 pub const WEB_KEYS: &[&str] = &[
@@ -277,7 +281,10 @@ impl WebAgentAction {
                 }
                 validate_web_submission_id(submission_id)
             },
-            Self::SubmissionStatus { submission_id } => validate_web_submission_id(submission_id),
+            Self::SubmissionStatus { submission_id }
+            | Self::DiscardUnconfirmed { submission_id } => {
+                validate_web_submission_id(submission_id)
+            },
             Self::Terminal {
                 after: Some(cursor),
             } if cursor.len() > 64 => Err("invalid terminal cursor"),
@@ -296,9 +303,9 @@ impl WebAgentAction {
 
     pub fn submission_id(&self) -> Option<&str> {
         match self {
-            Self::Prompt { submission_id, .. } | Self::SubmissionStatus { submission_id } => {
-                Some(submission_id)
-            },
+            Self::Prompt { submission_id, .. }
+            | Self::SubmissionStatus { submission_id }
+            | Self::DiscardUnconfirmed { submission_id } => Some(submission_id),
             _ => None,
         }
     }
@@ -311,6 +318,9 @@ impl WebAgentAction {
             },
             Self::SubmissionStatus { .. } => {
                 return Err("Submission lookup requires an owning screen guard".into())
+            },
+            Self::DiscardUnconfirmed { .. } => {
+                return Err("Discarding a submission requires an owning screen guard".into())
             },
             Self::QuestionOwner { .. } => {
                 return Err("Question requires an owning screen guard".into())
@@ -594,6 +604,10 @@ pub struct AgentResponse {
     /// `Started` is recorded before the first prompt write and never downgraded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_delivery: Option<PromptDelivery>,
+    /// An earlier submission that was never confirmed and caused this refusal. Clients may
+    /// offer to discard it; no message matching is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_submission: Option<String>,
     /// Claude was still working in the background when the completed turn ended. Its final
     /// answer arrives in a later turn; `agent wait --until idle` returns it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -934,6 +948,25 @@ impl PromptObservation {
                 &self.claude_prompt_sha256,
                 &self.provider_prompt_sha256,
             )
+    }
+
+    /// Whether one submit hook could match both observations, so a late acceptance could not
+    /// be attributed to either of them alone.
+    pub fn shares_fingerprint(&self, other: &Self) -> bool {
+        let fingerprints = |observation: &Self| {
+            let mut set = vec![observation.prompt_sha256.clone()];
+            if observation.kind == "claude" {
+                set.extend(observation.claude_prompt_sha256.clone());
+            }
+            set.extend(observation.provider_prompt_sha256.clone());
+            set
+        };
+        let theirs = fingerprints(other);
+        self.kind == other.kind
+            && (self.conversation_id.is_empty()
+                || other.conversation_id.is_empty()
+                || self.conversation_id == other.conversation_id)
+            && fingerprints(self).iter().any(|own| theirs.contains(own))
     }
 
     /// `Submitted` means a matching prompt hook arrived, never merely a successful PTY write.

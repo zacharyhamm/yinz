@@ -351,6 +351,12 @@ impl super::AgentController {
         log::debug!("Claude provider replaced pane={pane:?} old={old:?} new={source:?}; old observation unavailable");
         // Requests belong to the provider they targeted. Retain completed submission
         // results, but never complete an unresolved old request with the new answer.
+        self.cancel_parked(
+            host,
+            pane,
+            AgentOutcome::TargetChanged,
+            "the agent provider was replaced while this prompt was queued",
+        );
         let mut keep = Vec::new();
         for pending in std::mem::take(&mut self.agent_controls) {
             if pending.pane == pane {

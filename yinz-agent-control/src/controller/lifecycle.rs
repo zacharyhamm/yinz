@@ -101,9 +101,12 @@ impl super::AgentController {
         let accepted_input_revision = hook
             .filter(|_| parent && event.hook == "UserPromptSubmit")
             .and_then(|hook| {
+                // A superseded claim's late acceptance predates newer input; it must not
+                // roll consumption back to its own revision.
                 self.agent_controls.iter().find(|pending| {
                     pending.pane == pane
                         && pending.kind == event.kind
+                        && !pending.superseded
                         && pending.prompt.as_ref().is_some_and(|p| {
                             p.matches_submission(hook)
                                 && (!p.acknowledged() || p.acknowledges(hook))
@@ -364,6 +367,16 @@ impl super::AgentController {
                 .retain(|(_, proof, _, _)| proof.pane_id != pane);
         }
         self.agent_terminal_claims.remove(&pane);
+        self.cancel_parked(
+            host,
+            pane,
+            if host.pane_was_destroyed(pane) {
+                AgentOutcome::TargetClosed
+            } else {
+                AgentOutcome::TargetChanged
+            },
+            "the agent changed while this prompt was queued",
+        );
         self.remove_agent_lifecycle(host, pane, reason);
         self.agent_dialog_inputs.remove(&pane);
         self.agent_clear_inputs.remove(&pane);

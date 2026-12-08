@@ -609,7 +609,7 @@ fn codex_cleanup_discards_pending_dialog_input() {
         assert_eq!(agents.agent_dialog_inputs[&pane].input_revision, 1);
 
         match cleanup {
-            "recover" => agents.finish_recovery(pane),
+            "recover" => agents.finish_recovery(&host, pane),
             "invalidate" => agents.invalidate_agent_lifecycle(&host, pane, "test"),
             "close" => agents.invalidate_agent_lifecycle(&host, pane, "pane_closed"),
             "restart" => observe(&mut agents, &host, &hook("SessionStart")),
