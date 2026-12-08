@@ -1384,3 +1384,76 @@ fn issue85_retained_completion_json_and_human_output_distinguish_past_execution(
     assert!(text.contains("Retained completion"));
     assert!(text.contains("no live agent availability"));
 }
+
+#[test]
+fn notify_if_yielded_cli_preserves_target_and_requires_one_guard() {
+    use clap::Parser;
+    use yinz_types::agent::control::{ControllerTarget, ControllerYield};
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: Agent,
+    }
+    let capture = Cli::try_parse_from([
+        "agent",
+        "capture-controller",
+        "terminal_7",
+        "--pane-ref",
+        "123456abcdef",
+        "--json",
+    ])
+    .unwrap();
+    let (wire, json, _) = request(capture.command, &mut &b""[..]).unwrap();
+    assert!(json);
+    assert_eq!(
+        wire,
+        AgentRequest::CaptureController {
+            pane_ref: "123456abcdef".into(),
+            pane_id: "terminal_7".parse().unwrap(),
+        }
+    );
+    let fence = json!({"server_instance":"s","pane_id":"terminal_7","provider":"pi","conversation":"c","turn":"t"}).to_string();
+    let base = [
+        "agent",
+        "notify-if-yielded",
+        "--pane-ref",
+        "123456abcdef",
+        "--fence",
+        &fence,
+        "--json",
+        "Review",
+    ];
+    assert!(Cli::try_parse_from(base).is_err());
+    assert!(Cli::try_parse_from(base.into_iter().chain([
+        "--question-token",
+        "q",
+        "--input-revision",
+        "4"
+    ]))
+    .is_err());
+    for (flag, value, expected) in [
+        (
+            "--question-token",
+            "q",
+            ControllerYield::Question { token: "q".into() },
+        ),
+        (
+            "--input-revision",
+            "4",
+            ControllerYield::Completion { input_revision: 4 },
+        ),
+    ] {
+        let cli = Cli::try_parse_from(base.into_iter().chain([flag, value])).unwrap();
+        let (request, json, _) = request(cli.command, &mut &b""[..]).unwrap();
+        assert!(json);
+        assert_eq!(
+            request,
+            AgentRequest::NotifyIfYielded {
+                pane_ref: "123456abcdef".into(),
+                target: serde_json::from_str::<ControllerTarget>(&fence).unwrap(),
+                expected,
+                message: "Review".into(),
+            }
+        );
+    }
+}

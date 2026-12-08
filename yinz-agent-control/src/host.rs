@@ -145,6 +145,10 @@ pub trait AgentHost {
         paste: Vec<u8>,
         completion: yinz_bus::route::NotificationEnd,
     ) -> yinz_runtime::errors::prelude::Result<()>;
+    fn resolve_pane_ref(
+        &self,
+        reference: &yinz_types::internal_ids::SupervisorId,
+    ) -> yinz_runtime::errors::prelude::Result<Option<PaneId>>;
     fn instance_id(&self) -> uuid::Uuid;
     fn held_agent_conversation(&self, pane: PaneId) -> Option<Option<&str>>;
     fn pane_is_agent(&self, pane: PaneId) -> bool;

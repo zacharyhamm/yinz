@@ -1001,6 +1001,12 @@ yinz --session work agent watch --project yinz --json
 yinz --session work agent watch --cursor "$CURSOR" --json
 ```
 
+To observe the invoking controller, use
+`yinz --session work agent capture-controller terminal_7 --pane-ref "$YINZ_PANE_REF" --json`.
+The server verifies the full reference and returns `closeout_target` and
+`watch_cursor` together. Resume with `agent watch --pane terminal_7 --cursor "$CURSOR" --json`
+in the same session. Capture requires a current controller turn and excludes lifecycle workers.
+
 Without `--json`, `agent watch` prints the pane, event type, and state.
 `events --type` and `events --event-type` are aliases. Each JSON line has this shape:
 
@@ -1045,6 +1051,7 @@ provide cross-session event delivery.
 | --- | --- |
 | `state_changed` | Reported state or agent metadata changed |
 | `needs_input` | The agent is Waiting and `wait_needs_a_person` is true |
+| `controller_question` | A foreground question hook matched the controller conversation and turn. Carries its `question_token`. |
 | `submission_acknowledged` | A provider acknowledged a turn |
 | `turn_completed`, `turn_failed`, `turn_interrupted` | A correlated provider report established that outcome |
 | `observation_uncertain` | Observation could not establish an outcome |

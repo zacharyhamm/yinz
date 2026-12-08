@@ -37,6 +37,7 @@ impl super::AgentController {
         preserve_shutdown: bool,
     ) -> AgentUpdate {
         if remember_parent {
+            self.controller_questions.remove(&pane_id);
             self.claude.clear_permission_wait(pane_id);
         }
         // Read before the write: which hooks a change fires is a question about the edge, and the
@@ -62,6 +63,12 @@ impl super::AgentController {
             self.aggregate_claude_state(pane_id, &mut agent);
             agent
         });
+        if agent
+            .as_ref()
+            .is_none_or(|agent| !yielded::human_question(agent))
+        {
+            self.controller_questions.remove(&pane_id);
+        }
         let changed = host.set_agent(pane_id, agent.clone());
         if self
             .agent_hook_flashes
@@ -223,6 +230,7 @@ impl super::AgentController {
 }
 
 impl super::AgentController {
+    /// Returns whether this report applied foreground state (including a changed wait).
     pub(in crate::controller) fn apply_agent_report_state(
         &mut self,
         host: &mut impl AgentHost,
@@ -234,10 +242,8 @@ impl super::AgentController {
             hook_state_for, hook_wait_reason, waiting_detail, waiting_needs_a_person,
         };
         let pane = report.pane_id;
-        if report.kind == "claude"
-            && let Some(applied) = self.apply_claude_permission_report(host, pane, hook)
-        {
-            return Ok(applied);
+        if report.kind == "claude" && self.apply_claude_permission_report(host, pane, hook) {
+            return Ok(false);
         }
         // Only the matching clear lifecycle may carry its submitted input across the
         // record removal and conversation replacement. All other invalidations discard it.
@@ -297,7 +303,7 @@ impl super::AgentController {
         let mut workers = self.agent_worker_waits.remove(&pane);
         let agent = if let Some(hook) = hook.filter(|hook| hook.is_worker()) {
             let Some(mut parent) = host.pane_agent(pane) else {
-                return Ok(true);
+                return Ok(false);
             };
             if let Some(raw) = self
                 .agent_lifecycle
@@ -324,7 +330,7 @@ impl super::AgentController {
                 if let Some(workers) = workers {
                     self.agent_worker_waits.insert(pane, workers);
                 }
-                return Ok(true);
+                return Ok(false);
             }
             if let Some(id) = &hook.agent_id {
                 let claude = self
@@ -362,7 +368,7 @@ impl super::AgentController {
                     if let Some(workers) = workers {
                         self.agent_worker_waits.insert(pane, workers);
                     }
-                    return Ok(true);
+                    return Ok(false);
                 },
                 AgentReportState::Clear => None,
                 AgentReportState::Set(agent) => self.claude_report_parent(
@@ -464,7 +470,18 @@ impl super::AgentController {
         if let Some(workers) = workers.filter(|workers| !workers.waits.is_empty()) {
             self.agent_worker_waits.insert(pane, workers);
         }
-        Ok(result)
+        // Worker and Claude notification reports can overlay a question on an idle or
+        // busy parent. Only the accepted foreground report may mint a delivery token.
+        let foreground = !notification_report
+            && hook.is_none_or(|h| {
+                !h.archive_only
+                    && !h.is_worker()
+                    && !self.agent_task_notification(pane, &report.kind, h)
+            });
+        if result && foreground {
+            self.controller_questions.remove(&pane);
+        }
+        Ok(result && foreground)
     }
 }
 

@@ -15,7 +15,7 @@ use yinz_types::agent::tracking::{EventTrackingHandoff, ObservedAgentTurn as Tur
 
 pub(in crate::controller) struct AgentEvents {
     pub(in crate::controller) dirty: bool,
-    journal: EventJournal,
+    pub(super) journal: EventJournal,
     generation: u64,
     panes: BTreeMap<PaneId, Value>,
     turns: HashMap<PaneId, VecDeque<Turn>>,
@@ -279,6 +279,7 @@ impl super::AgentController {
         event_type: &str,
     ) {
         self.publish_agent_event(host, pane, event_type, json!({}));
+        self.controller_questions.remove(&pane);
         self.agent_events.panes.remove(&pane);
         self.agent_events.turns.remove(&pane);
         self.agent_events.uncertain.retain(|(id, _), _| *id != pane);
@@ -383,6 +384,33 @@ impl super::AgentController {
 
     pub fn flush_agent_events(&mut self, host: &impl AgentHost) {
         self.agent_events.journal.flush(host);
+    }
+
+    pub(super) fn publish_controller_question(
+        &mut self,
+        host: &impl AgentHost,
+        pane: PaneId,
+        kind: &str,
+        hook: &HookEvent,
+        token: String,
+    ) {
+        // The most recent journal event can belong to a background Claude turn.
+        let provider = super::Provider::for_kind(kind);
+        let key = provider.closeout_id(&hook.turn_id, &hook.prompt_id);
+        let submission =
+            self.agent_events
+                .turns
+                .get(&pane)
+                .and_then(|turns| {
+                    turns.iter().rev().find(|turn| {
+                        provider.closeout_id(&turn.identity.0, &turn.identity.1) == key
+                    })
+                })
+                .and_then(|turn| turn.submission.as_ref());
+        self.publish_agent_event(host, pane, "controller_question", json!({
+            "question_token": token, "turn_id": hook.turn_id, "provider_prompt_id": hook.prompt_id,
+            "submission_id": submission
+        }));
     }
 
     pub fn observe_agent_event(

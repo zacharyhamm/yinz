@@ -19,6 +19,7 @@ mod read;
 mod recover;
 mod request;
 mod restart;
+mod yielded;
 pub use close_completed::AgentClose;
 use request::Completion;
 mod parked;
@@ -674,6 +675,7 @@ type PendingAgentTracking = (
 
 #[derive(Default)]
 pub struct AgentController {
+    controller_questions: HashMap<PaneId, yielded::ControllerQuestion>,
     agent_events: events::AgentEvents,
     agent_worktrees: worktrees::Worktrees,
     agent_controls: Vec<Pending>,

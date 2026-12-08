@@ -4,6 +4,7 @@ use super::*;
 
 pub trait AgentSession {
     fn agents_and_host(&mut self) -> (&mut AgentController, &mut impl AgentHost);
+    fn enqueue_controller_toast(&mut self, pane: PaneId, message: String) -> Result<()>;
     fn complete_close(&mut self, close: AgentClose);
     fn publish_session(&mut self);
     fn publish_if_tab_names_changed(&mut self) -> Result<()>;
@@ -25,6 +26,23 @@ pub fn request(
     let (agents, host) = session.agents_and_host();
     match agents.handle(host, request, client, now) {
         None => {},
+        Some(Completion::Notify {
+            pane,
+            message,
+            client,
+        }) => {
+            // Toast processing may have published the arrival before returning an error.
+            let response = match session.enqueue_controller_toast(pane, message) {
+                Ok(()) => AgentResponse::new(AgentOutcome::Ok),
+                Err(error) => {
+                    let mut response = AgentResponse::new(AgentOutcome::Failed);
+                    response.message = Some(format!("{error:#}"));
+                    response
+                },
+            };
+            let (agents, host) = session.agents_and_host();
+            agents.agent_reply(host, &client, response);
+        },
         Some(Completion::Close(close)) => session.complete_close(close),
         Some(Completion::Refresh) => tick(session, now),
         Some(Completion::Recover {
@@ -282,7 +300,7 @@ pub fn apply_queued_agent_report(
         started.elapsed(),
         if result.is_ok() { "ok" } else { "error" },
     );
-    result?;
+    let applied_foreground = result?;
     if let Some(event) = &report.event {
         let completed = observe_hook(session, event, hook.as_ref());
         let (agents, host) = session.agents_and_host();
@@ -320,6 +338,12 @@ pub fn apply_queued_agent_report(
                             || (report.kind == "codex" && hook.turn_id.is_some()))))
         });
         agents.observe_agent_event(host, event, hook.as_ref(), submission);
+        if applied_foreground
+            && let Some(hook) = &hook
+            && let Some(token) = agents.record_controller_question(host, report, hook)
+        {
+            agents.publish_controller_question(host, pane_id, &event.kind, hook, token);
+        }
         if retire_status {
             session.retire_program_status(pane_id);
         }

@@ -80,6 +80,20 @@ impl AgentHost for ScreenCore {
             .map_or(0, |term| term.agent_enter_revision())
     }
 
+    fn resolve_pane_ref(
+        &self,
+        reference: &yinz_types::internal_ids::SupervisorId,
+    ) -> Result<Option<PaneId>> {
+        let os = self
+            .bus
+            .os_input
+            .as_ref()
+            .context("missing server OS API")?;
+        Ok(os
+            .terminal_for_pane_ref(reference)
+            .context("resolve controller pane reference")?
+            .map(PaneId::Terminal))
+    }
     fn instance_id(&self) -> uuid::Uuid {
         self.instance_id
     }

@@ -1484,3 +1484,366 @@ fn osc7501_done_does_not_complete_a_correlated_provider_turn() {
         1
     );
 }
+
+const PANE_REF: &str = "123456abcdef";
+
+fn set_controller_source(screen: &mut Screen, messages: &CapturedClientMessages, reference: &str) {
+    use yinz_bus::os_input_output::{TerminalSource, TerminalSourceRef};
+    screen.core.bus.os_input = Some(Box::new(FakeInputOutput {
+        server_to_client_messages: messages.clone(),
+        pane_source: Arc::new(Mutex::new(Some(TerminalSource {
+            terminal_id: TerminalId::new(7),
+            reference: TerminalSourceRef::Supervisor(reference.into()),
+        }))),
+        ..Default::default()
+    }));
+}
+
+fn guarded_controller(kind: &str) -> (Screen, CapturedClientMessages) {
+    let (mut screen, messages, _writes) = setup(kind);
+    set_controller_source(&mut screen, &messages, PANE_REF);
+    for name in ["SessionStart", "UserPromptSubmit"] {
+        let mut event = hook(name);
+        if kind == "claude" {
+            event = with_notification_source(event, notification_source());
+        }
+        report_kind(&mut screen, kind, event);
+    }
+    start(&mut screen, &messages, Default::default());
+    (screen, messages)
+}
+
+#[test]
+fn capture_controller_requires_the_original_pane_ref_and_excludes_workers() {
+    let (mut screen, messages) = guarded_controller("codex");
+    let request = AgentRequest::CaptureController {
+        pane_ref: PANE_REF.into(),
+        pane_id: PANE,
+    };
+    // The launcher resolved terminal_7. The original pane then moved,
+    // and this session assigned terminal_7 to a different supervisor.
+    set_controller_source(&mut screen, &messages, "000000000000");
+    screen.agent_control(request.clone(), CLIENT);
+    let refusal = replies(&messages, CLIENT).pop().unwrap();
+    assert_eq!(refusal.outcome, AgentOutcome::TargetChanged);
+    assert!(refusal.watch_cursor.is_none() && refusal.closeout_target.is_none());
+
+    set_controller_source(&mut screen, &messages, PANE_REF);
+    screen.with_pane(PANE, |pane| {
+        pane.metadata_mut()
+            .insert("yinz.lifecycle.worker".into(), json!({}));
+    });
+    screen.agent_control(request, CLIENT);
+    let worker = replies(&messages, CLIENT).pop().unwrap();
+    assert_eq!(worker.outcome, AgentOutcome::Rejected);
+    assert!(worker.watch_cursor.is_none() && worker.closeout_target.is_none());
+}
+
+#[test]
+fn capture_controller_replays_events_after_the_captured_turn_boundary() {
+    let (mut screen, messages, _) = setup("codex");
+    set_controller_source(&mut screen, &messages, PANE_REF);
+    let request = AgentRequest::CaptureController {
+        pane_ref: PANE_REF.into(),
+        pane_id: PANE,
+    };
+    report(&mut screen, hook("SessionStart"));
+    screen.agent_control(request.clone(), CLIENT);
+    let no_turn = replies(&messages, CLIENT).pop().unwrap();
+    assert_eq!(no_turn.outcome, AgentOutcome::StatusUnavailable);
+    assert!(no_turn.watch_cursor.is_none() && no_turn.closeout_target.is_none());
+
+    report(&mut screen, hook("UserPromptSubmit"));
+    screen.agent_control(request, CLIENT);
+    let capture = replies(&messages, CLIENT).pop().unwrap();
+    assert_eq!(capture.outcome, AgentOutcome::Ok);
+    let fence = capture.closeout_target.unwrap();
+    assert_eq!(fence, closeout_snapshot(&mut screen, &messages));
+    report(&mut screen, hook("Stop"));
+    let replay = start(
+        &mut screen,
+        &messages,
+        EventSubscription {
+            panes: vec![PANE.to_string()],
+            cursor: Some(capture.watch_cursor.unwrap()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(replay.last().unwrap()["event_type"], "ready");
+    assert!(replay
+        .iter()
+        .any(|e| e["event_type"] == "turn_completed" && e["turn_id"] == fence.turn));
+    assert!(replay
+        .iter()
+        .all(|e| e["event_type"] != "submission_acknowledged"));
+}
+
+fn notify_request(
+    fence: &yinz_types::agent::control::CloseoutFence,
+    expected: yinz_types::agent::control::ControllerYield,
+) -> AgentRequest {
+    use yinz_types::agent::control::ControllerTarget;
+    AgentRequest::NotifyIfYielded {
+        pane_ref: PANE_REF.into(),
+        target: ControllerTarget {
+            server_instance: fence.server_instance.clone(),
+            pane_id: fence.pane_id,
+            provider: fence.provider.clone(),
+            conversation: fence.conversation.clone(),
+            turn: fence.turn.clone(),
+        },
+        expected,
+        message: "Review the plan".into(),
+    }
+}
+
+fn question_request(
+    screen: &mut Screen,
+    messages: &CapturedClientMessages,
+    kind: &str,
+) -> AgentRequest {
+    let question = if kind == "claude" {
+        HookEvent {
+            tool_name: Some("AskUserQuestion".into()),
+            ..hook("PreToolUse")
+        }
+    } else {
+        hook("Elicitation")
+    };
+    report_kind(screen, kind, question);
+    let facts = events(screen, messages);
+    let questions: Vec<_> = facts
+        .iter()
+        .filter(|e| e["event_type"] == "controller_question")
+        .collect();
+    assert_eq!(questions.len(), 1, "{facts:?}");
+    let token = questions[0]["question_token"].as_str().unwrap().to_owned();
+    notify_request(
+        &closeout_snapshot(screen, messages),
+        yinz_types::agent::control::ControllerYield::Question { token },
+    )
+}
+
+#[test]
+fn notify_if_yielded_matching_controller_questions_deliver_once() {
+    for kind in ["claude", "pi"] {
+        let (mut screen, messages) = guarded_controller(kind);
+        let request = question_request(&mut screen, &messages, kind);
+        if kind == "pi" {
+            assert!(screen.agent_status_for_test().agent.detail.is_none());
+        }
+        screen.agent_control(request, CLIENT);
+        assert_eq!(replies(&messages, CLIENT)[0].outcome, AgentOutcome::Ok);
+        assert_eq!(screen.notices.notification_history.len(), 1);
+        assert_eq!(
+            screen.notices.notification_history[0].info.message,
+            "Review the plan"
+        );
+    }
+}
+
+#[test]
+fn notify_if_yielded_claude_permission_overlay_preserves_the_foreground_question() {
+    use yinz_types::agent::{
+        claude_permissions::{Status, DETAIL},
+        AgentWaitReason,
+    };
+    let (mut screen, messages) = guarded_controller("claude");
+    report_kind(
+        &mut screen,
+        "claude",
+        permission_sample(Status::Active, 500_000),
+    );
+    let permission = screen.agent_status_for_test().agent;
+    assert_eq!(permission.wait_reason, Some(AgentWaitReason::Permission));
+    assert_eq!(permission.waiting_on.as_deref(), Some(DETAIL));
+    let request = question_request(&mut screen, &messages, "claude");
+    let question = screen.agent_status_for_test().agent;
+    assert_eq!(question.wait_reason, Some(AgentWaitReason::Question));
+    assert_eq!(question.waiting_on.as_deref(), Some("a question"));
+    assert_eq!(question.detail.as_deref(), Some("AskUserQuestion"));
+    screen.agent_control(request, CLIENT);
+    assert_eq!(replies(&messages, CLIENT)[0].outcome, AgentOutcome::Ok);
+    assert_eq!(screen.notices.notification_history.len(), 1);
+}
+
+#[test]
+fn notify_if_yielded_worker_background_and_unidentified_questions_stay_silent_on_replay_and_live() {
+    for source in ["worker", "notification", "unknown"] {
+        let (mut screen, messages) = guarded_controller("claude");
+        let snapshot = start(&mut screen, &messages, Default::default());
+        let cursor = snapshot.last().unwrap()["cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut question = match source {
+            "worker" => claude_worker("PreToolUse", "worker"),
+            "notification" => {
+                report_kind(
+                    &mut screen,
+                    "claude",
+                    task_notification("background", &["one"]),
+                );
+                HookEvent {
+                    prompt_id: Some("background".into()),
+                    ..hook("PreToolUse")
+                }
+            },
+            _ => HookEvent {
+                prompt_id: None,
+                ..hook("PreToolUse")
+            },
+        };
+        question.tool_name = Some("AskUserQuestion".into());
+        report_kind(&mut screen, "claude", question);
+        let live = events(&mut screen, &messages);
+        let replay = start(
+            &mut screen,
+            &messages,
+            EventSubscription {
+                cursor: Some(cursor),
+                ..Default::default()
+            },
+        );
+        for facts in [live, replay] {
+            assert!(
+                facts.iter().any(|e| e["event_type"] == "needs_input"),
+                "{source}: {facts:?}"
+            );
+            assert!(
+                facts
+                    .iter()
+                    .all(|e| e["event_type"] != "controller_question"),
+                "{source}: {facts:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn notify_if_yielded_rechecks_question_after_intervening_screen_updates() {
+    for change in ["input", "permission", "replacement", "turn"] {
+        let (mut screen, messages) = guarded_controller("pi");
+        let request = question_request(&mut screen, &messages, "pi");
+        match change {
+            "input" => {
+                screen
+                    .tab_containing_pane_mut(PANE)
+                    .unwrap()
+                    .write_to_active_terminal(&None, b"x".to_vec(), false, CLIENT, None)
+                    .unwrap();
+            },
+            "permission" => report_kind(&mut screen, "pi", hook("PermissionRequest")),
+            "replacement" => {
+                let replacement = question_request(&mut screen, &messages, "pi");
+                assert_ne!(request, replacement);
+            },
+            _ => report_kind(
+                &mut screen,
+                "pi",
+                HookEvent {
+                    turn_id: Some("new".into()),
+                    ..hook("UserPromptSubmit")
+                },
+            ),
+        }
+        screen.agent_control(request, CLIENT);
+        assert_eq!(
+            replies(&messages, CLIENT)[0].outcome,
+            if change == "turn" {
+                AgentOutcome::TargetChanged
+            } else {
+                AgentOutcome::Rejected
+            },
+            "{change}"
+        );
+        assert!(screen.notices.notification_history.is_empty());
+    }
+}
+
+#[test]
+fn notify_if_yielded_idle_checks_pane_reference_instance_and_input_revision() {
+    use yinz_types::agent::control::ControllerYield;
+    let (mut screen, messages) = guarded_controller("codex");
+    report(&mut screen, hook("Stop"));
+    let fence = closeout_snapshot(&mut screen, &messages);
+    let revision = screen.agent_status_for_test().input_revision.unwrap();
+    let matching = notify_request(
+        &fence,
+        ControllerYield::Completion {
+            input_revision: revision,
+        },
+    );
+    for field in ["reference", "instance", "pane"] {
+        let mut request = matching.clone();
+        let AgentRequest::NotifyIfYielded {
+            pane_ref, target, ..
+        } = &mut request
+        else {
+            unreachable!()
+        };
+        match field {
+            "reference" => *pane_ref = "000000000000".into(),
+            "instance" => target.server_instance.push_str("-previous"),
+            _ => target.pane_id = PaneId::Terminal(TerminalId::new(1)),
+        }
+        screen.agent_control(request, CLIENT);
+        assert_eq!(
+            replies(&messages, CLIENT)[0].outcome,
+            AgentOutcome::TargetChanged
+        );
+        assert!(screen.notices.notification_history.is_empty());
+    }
+    screen
+        .tab_containing_pane_mut(PANE)
+        .unwrap()
+        .write_to_active_terminal(&None, b"draft".to_vec(), false, CLIENT, None)
+        .unwrap();
+    screen.agent_control(matching, CLIENT);
+    assert_eq!(
+        replies(&messages, CLIENT)[0].outcome,
+        AgentOutcome::Rejected
+    );
+    assert!(screen.notices.notification_history.is_empty());
+
+    let live = screen.agent_status_for_test();
+    assert_eq!(live.agent.state, AgentState::Idle);
+    screen.agent_control(
+        notify_request(
+            &fence,
+            ControllerYield::Completion {
+                input_revision: live.input_revision.unwrap(),
+            },
+        ),
+        CLIENT,
+    );
+    assert_eq!(replies(&messages, CLIENT)[0].outcome, AgentOutcome::Ok);
+    assert_eq!(screen.notices.notification_history.len(), 1);
+    let toast = &screen.notices.notification_history[0].info;
+    assert_eq!(toast.outcome.as_ref().unwrap().original.pane_id, Some(PANE));
+}
+
+#[test]
+fn notify_if_yielded_completion_refuses_background_work() {
+    use yinz_types::agent::control::ControllerYield;
+    let (mut screen, messages) = guarded_controller("claude");
+    let fence = closeout_snapshot(&mut screen, &messages);
+    let request = notify_request(
+        &fence,
+        ControllerYield::Completion {
+            input_revision: fence.input_revision,
+        },
+    );
+    report_kind(
+        &mut screen,
+        "claude",
+        claude_stop("prompt", "finished", true),
+    );
+    assert!(screen.agent_status_for_test().background);
+    screen.agent_control(request, CLIENT);
+    assert_eq!(
+        replies(&messages, CLIENT)[0].outcome,
+        AgentOutcome::Rejected
+    );
+    assert!(screen.notices.notification_history.is_empty());
+}

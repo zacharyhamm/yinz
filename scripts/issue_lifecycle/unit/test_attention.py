@@ -1,14 +1,15 @@
 """Control-turn delivery through the launcher observer's real event loop."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
 import multiprocessing
-import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -66,10 +67,12 @@ class AttentionTests(unittest.TestCase):
         self.agent = {"state": "Idle"}
         self.background = False
         self.records = [self.state, self.handoff, {"agent": {"control": self.owner}}]
-        self.start(patch.dict(os.environ, YINZ_PANE_REF="123456abcdef"))
+        self.reference = "123456abcdef"
+        self.receipt = self.root / ".swamp/lifecycle-attention/issue-dev-1"
         self.start(patch.object(attention, "canonical_repo", return_value=(self.root, self.root / ".git")))
         self.start(patch.object(attention, "read_json", side_effect=self.read))
-        self.send = self.start(patch.object(subprocess, "run"))
+        self.success = subprocess.CompletedProcess([], 0, '{"outcome":"ok","server_instance":"original"}')
+        self.send = self.start(patch.object(subprocess, "run", return_value=self.success))
         self.start(patch("builtins.print"))
 
     def start(self, mock):
@@ -83,15 +86,17 @@ class AttentionTests(unittest.TestCase):
         if cmd[4] == "closeout-snapshot":
             return {"closeout_target": self.live_target}
         if cmd[4] == "status":
-            return {"agents": [{"pane_id": "terminal_3", "agent": self.agent, "background": self.background}]}
+            return {"agents": [{"pane_id": "terminal_3", "agent": self.agent, "background": self.background,
+                                "input_revision": 17}]}
         self.fail(cmd)
 
     def event(self, kind, **fields):
         return {"event_type": kind, "pane_id": "terminal_3", "kind": self.target["provider"],
                 "conversation_id": "control", "turn_id": self.target["turn"],
-                "provider_prompt_id": self.target["turn"], **fields}
+                "provider_prompt_id": self.target["turn"],
+                **({"question_token": "q"} if kind == "controller_question" else {}), **fields}
 
-    def observe(self, *events, replay=()):
+    def observe(self, *events, replay=(), handoff_id="approval"):
         with patch.object(subprocess, "Popen") as popen:
             stream = popen.return_value.__enter__.return_value
 
@@ -103,9 +108,10 @@ class AttentionTests(unittest.TestCase):
                         yield json.dumps({"payload": event}) + "\n"
 
             stream.stdout = lines()
-            attention.observe(self.root, "issue-dev-1", self.owner, self.target, "approval", "boundary", "dev/1")
+            attention.observe(self.root, "issue-dev-1", self.owner, self.target, handoff_id,
+                              "boundary", "dev/1", self.reference)
             self.assertEqual(popen.call_args.args[0], [
-                "yinz", "--session", "dev", "agent", "watch", "--pane", "terminal_3", "--json",
+                "yinz", "--session", self.owner["session"], "agent", "watch", "--pane", self.owner["paneId"], "--json",
                 "--cursor", "boundary"])
             stream.kill.assert_called_once()
 
@@ -119,7 +125,10 @@ class AttentionTests(unittest.TestCase):
                 self.claude(str(replay))
                 self.send.reset_mock()
                 self.background = True
-                self.send.side_effect = lambda *args, **kwargs: self.assertFalse(self.background)
+                def send(*args, **kwargs):
+                    self.assertFalse(self.background)
+                    return self.success
+                self.send.side_effect = send
                 sequence = [self.event("turn_completed"),
                             self.event("submission_acknowledged", provider_prompt_id="background")]
                 def idle():
@@ -142,13 +151,16 @@ class AttentionTests(unittest.TestCase):
 
     def test_uncertain_stop_needs_fresh_evidence_in_replay_and_live(self):
         for replay in (False, True):
-            for evidence in ("needs_input", "turn_completed"):
+            for evidence in ("controller_question", "turn_completed"):
                 self.claude(f"{replay}-{evidence}")
                 self.send.reset_mock()
                 self.background = True
                 self.agent = {"state": "Idle"}
                 confirmed = False
-                self.send.side_effect = lambda *args, **kwargs: self.assertTrue(confirmed)
+                def send(*args, **kwargs):
+                    self.assertTrue(confirmed)
+                    return self.success
+                self.send.side_effect = send
 
                 def idle():
                     self.background = False
@@ -157,13 +169,37 @@ class AttentionTests(unittest.TestCase):
                     nonlocal confirmed
                     confirmed = True
                     self.send.assert_not_called()
-                    if evidence == "needs_input":
+                    if evidence == "controller_question":
                         self.agent.update(state="Waiting", wait_reason="question", wait_needs_a_person=True)
                 sequence = [self.event("turn_completed"), self.event("observation_uncertain")]
                 self.observe(*([] if replay else sequence), idle, self.event("state_changed"),
                              self.event("background_changed"), confirm, self.event(evidence),
                              replay=sequence if replay else ())
                 self.send.assert_called_once()
+
+    def test_payload_limit_discards_only_the_watched_panes_yield(self):
+        for replay in (False, True):
+            for same_pane in (False, True):
+                for evidence in (("turn_completed", "controller_question") if replay else ("turn_completed",)):
+                    with self.subTest(replay=replay, same_pane=same_pane, evidence=evidence):
+                        self.claude(f"{replay}-{same_pane}-{evidence}")
+                        self.send.reset_mock()
+                        self.background = True
+                        uncertain = {"event_type": "observation_uncertain", "reason": "payload_limit",
+                                     "pane_id": "terminal_3" if same_pane else "terminal_4",
+                                     "kind": None, "turn_id": None, "conversation_id": None}
+                        sequence = [self.event(evidence), uncertain]
+                        def after_idle():
+                            if same_pane:
+                                self.send.assert_not_called()
+                        self.observe(*([] if replay else sequence), lambda: setattr(self, "background", False),
+                                     self.event("state_changed"), after_idle,
+                                     self.event("controller_question", question_token="fresh"),
+                                     replay=sequence if replay else ())
+                        self.send.assert_called_once()
+                        expected_question = same_pane or evidence == "controller_question"
+                        self.assertEqual("--question-token" in self.send.call_args.args[0], expected_question)
+                        self.assertEqual("fresh" in self.send.call_args.args[0], same_pane)
 
     def test_failure_or_lost_fence_while_uncertain_expires(self):
         self.claude()
@@ -174,7 +210,7 @@ class AttentionTests(unittest.TestCase):
                      self.event("turn_completed"))
         self.send.assert_not_called()
 
-    def test_structured_reason_controls_live_question_delivery(self):
+    def test_pi_controller_question_delivers_with_empty_detail(self):
         self.target["provider"] = self.live_target["provider"] = "pi"
         self.agent.update(state="Waiting", wait_needs_a_person=True, wait_reason="permission",
                           detail="request_user_input", waiting_on="Continue?")
@@ -182,29 +218,16 @@ class AttentionTests(unittest.TestCase):
         self.observe(replay=[self.event("needs_input", wait_reason="question")])
         self.send.assert_not_called()
         self.agent.update(wait_reason="question", detail=None)
-        self.observe(self.event("needs_input", wait_reason="question"))
+        self.observe(self.event("controller_question", wait_reason="question"))
         self.send.assert_called_once()
 
-    def test_worker_and_missing_full_ref_cannot_arm(self):
-        with patch.object(attention, "read_json", return_value=[
-                {"is_plugin": False, "id": 3, "metadata": {"yinz.lifecycle.worker": {}}}]):
-            self.assertIsNone(attention.capture(self.owner))
-        with patch.dict(os.environ, YINZ_PANE_REF=""):
-            self.assertIsNone(attention.capture(self.owner))
-
-    def test_initial_watch_timeout_reaps_partial_snapshot(self):
-        child = subprocess.Popen([sys.executable, "-c",
-                                  'import signal, sys; print("{", end="", flush=True); signal.pause()'],
-                                 stdout=subprocess.PIPE)
-        try:
-            with patch.object(subprocess, "Popen", return_value=child), \
-                    patch.object(attention, "STARTUP_TIMEOUT", 0.2), \
-                    patch.object(attention, "read_json", return_value=[{"is_plugin": False, "id": 3}]):
-                self.assertIsNone(attention.capture(self.owner))
-            self.assertIsNotNone(child.returncode)
-        finally:
-            child.kill()
-            child.wait()
+    def test_capture_without_reference_or_guarded_response_skips_observation(self):
+        with patch.object(attention, "read_json", side_effect=subprocess.TimeoutExpired("yinz", 5)) as read:
+            self.assertIsNone(attention.capture(self.owner, ""))
+            read.assert_not_called()
+            self.assertIsNone(attention.capture(self.owner, self.reference))
+            read.assert_called_once_with(["yinz", "--session", "dev", "agent", "capture-controller",
+                                          "terminal_3", "--pane-ref", self.reference, "--json"])
 
     def test_only_correlated_completion_sends_once(self):
         self.observe(self.event("state_changed"), self.event("turn_completed", pane_id="terminal_4"),
@@ -215,14 +238,17 @@ class AttentionTests(unittest.TestCase):
         self.observe(self.event("turn_completed"))
         self.send.assert_called_once()
         self.assertEqual(self.send.call_args.args[0], [
-            "yinz", "action", "notify", "--", "dev/1: Plan approval needed. Review the plan"])
+            "yinz", "agent", "notify-if-yielded", "--pane-ref", "123456abcdef",
+            "--fence", json.dumps(self.target), "--input-revision", "17", "--json", "--",
+            "dev/1: Plan approval needed. Review the plan"])
 
-    def test_question_then_completion_and_permission_prompt(self):
+    def test_named_tool_and_permission_waits_do_not_arm_delivery(self):
         self.agent.update(state="Waiting", wait_needs_a_person=True, detail="Bash")
         self.observe(self.event("needs_input"))
         self.send.assert_not_called()
         self.agent["detail"] = "request_user_input"
         self.observe(self.event("needs_input"))
+        self.send.assert_not_called()
         self.agent.update(state="Idle")
         self.observe(self.event("turn_completed"))
         self.send.assert_called_once()
@@ -242,7 +268,7 @@ class AttentionTests(unittest.TestCase):
             return self.read(cmd)
 
         with patch.object(attention, "read_json", side_effect=read):
-            self.observe(self.event("state_changed"), replay=[self.event("needs_input"), self.event("turn_completed")])
+            self.observe(self.event("state_changed"), replay=[self.event("controller_question"), self.event("turn_completed")])
         self.assertEqual(status, [])
         self.send.assert_called_once()
 
@@ -324,14 +350,107 @@ class AttentionTests(unittest.TestCase):
                 pipe.send("notifying")
                 self.assertEqual(receive(pipe), "blocked")
                 (self.root / "attempt-finished").touch()
+                return self.success
             self.send.side_effect = notify
             self.observe(self.event("turn_completed"))
             self.assertEqual(receive(pipe), "committed")
             self.send.assert_called_once()
 
+    def test_handoff_retains_each_controller_and_rolls_over_only_when_current(self):
+        original_owner = self.owner
+        controllers = [(original_owner, self.reference),
+                       ({"paneId": "terminal_4", "session": "elsewhere"}, "abcdef123456")]
+        for index in [0, 1, 0]:
+            self.owner, self.reference = controllers[index]
+            self.records[-1] = {"control": self.owner}
+            self.target["pane_id"] = self.live_target["pane_id"] = self.owner["paneId"]
+            self.observe(self.event("controller_question", pane_id=self.owner["paneId"]))
+        self.assertEqual(self.send.call_count, 2)
+        saved = self.receipt.read_text()
+        self.assertEqual(len(json.loads(saved)["keys"]), 2)
+        self.observe(self.event("turn_completed"), handoff_id="next")
+        self.assertEqual(self.receipt.read_text(), saved)
+        self.handoff["id"] = "next"
+        self.observe(self.event("turn_completed"), handoff_id="next")
+        self.assertEqual(self.send.call_count, 3)
+        rolled = json.loads(self.receipt.read_text())
+        self.assertEqual(rolled["handoff_id"], "next")
+        self.assertEqual(len(rolled["keys"]), 1)
+        self.observe(self.event("turn_completed"))
+        self.assertEqual(json.loads(self.receipt.read_text()), rolled)
+
+    def test_legacy_receipt_survives_controller_handover(self):
+        old = [self.reference, "original", "control", "this-turn", "approval"]
+        self.receipt.write_text(json.dumps(old))
+        self.observe(self.event("turn_completed"))
+        self.send.assert_not_called()
+        self.target["turn"] = self.live_target["turn"] = "next-turn"
+        self.observe(self.event("turn_completed"))
+        self.target["turn"] = self.live_target["turn"] = "this-turn"
+        self.observe(self.event("turn_completed"))
+        self.send.assert_called_once()
+        self.assertIn(old, json.loads(self.receipt.read_text())["keys"])
+
     def test_failed_delivery_consumes_request(self):
         self.send.side_effect = subprocess.TimeoutExpired("yinz", 5)
         with self.assertRaises(subprocess.TimeoutExpired):
+            self.observe(self.event("turn_completed"))
+        self.observe(self.event("turn_completed"))
+        self.send.assert_called_once()
+
+    def test_claude_aggregate_and_wrong_turn_questions_are_silent(self):
+        self.claude()
+        for replay in (True, False):
+            evidence = [self.event("needs_input", wait_reason="question"),
+                        self.event("controller_question", provider_prompt_id="background"),
+                        self.event("controller_question", provider_prompt_id=None),
+                        self.event("controller_question", question_token="")]
+            self.observe(*([] if replay else evidence), replay=evidence if replay else ())
+        self.send.assert_not_called()
+
+    def test_refused_question_restores_previous_receipt_and_requires_new_evidence(self):
+        receipt = self.root / ".swamp/lifecycle-attention/issue-dev-1"
+        previous = json.dumps(["another-ref", "original", "control", "turn-B", "approval"])
+        receipt.write_text(previous)
+        refused = subprocess.CompletedProcess([], 1, '{"outcome":"rejected","server_instance":"original"}')
+        self.send.side_effect = [refused, self.success]
+        self.claude()
+        self.observe(self.event("controller_question"), self.event("state_changed"))
+        self.assertEqual(receipt.read_text(), previous)
+        self.observe(self.event("controller_question", question_token="replacement"))
+        self.observe(self.event("controller_question", question_token="replacement"))
+        self.assertEqual(self.send.call_count, 2)
+        self.assertIn("replacement", self.send.call_args.args[0])
+
+    def test_idle_refusal_requires_fresh_state(self):
+        refused = subprocess.CompletedProcess([], 1, '{"outcome":"rejected","server_instance":"original"}')
+        self.send.side_effect = [refused, self.success]
+        self.observe(self.event("turn_completed"), self.event("turn_completed"),
+                     lambda: self.send.assert_called_once(), self.event("state_changed"))
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_server_fence_refusal_expires_observation(self):
+        self.send.return_value = subprocess.CompletedProcess([], 1, '{"outcome":"target_changed","server_instance":"new"}')
+        self.observe(self.event("turn_completed"), self.event("state_changed"), self.event("turn_completed"))
+        self.send.assert_called_once()
+        self.assertEqual((self.root / ".swamp/lifecycle-attention/issue-dev-1").read_text(), "")
+
+    def test_duplicate_observers_share_one_receipt(self):
+        start = Barrier(2)
+
+        def deliver():
+            start.wait(timeout=5)
+            return attention.deliver(self.root, "issue-dev-1", self.owner, self.target, "approval",
+                                     None, self.root / ".git/yinz-lifecycle", "dev/1", self.reference)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            observers = [pool.submit(deliver) for _ in range(2)]
+            self.assertEqual([observer.result(timeout=10) for observer in observers], ["done", "done"])
+        self.send.assert_called_once()
+
+    def test_unconfirmed_enqueue_retains_receipt(self):
+        self.send.return_value = subprocess.CompletedProcess([], 1, '{"outcome":"failed","server_instance":"original"}')
+        with self.assertRaises(attention.LifecycleError):
             self.observe(self.event("turn_completed"))
         self.observe(self.event("turn_completed"))
         self.send.assert_called_once()

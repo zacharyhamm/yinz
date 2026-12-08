@@ -332,6 +332,12 @@ impl AgentHost for RecordingHost {
     ) -> yinz_runtime::errors::prelude::Result<()> {
         unreachable!("unexpected host operation")
     }
+    fn resolve_pane_ref(
+        &self,
+        _: &yinz_types::internal_ids::SupervisorId,
+    ) -> yinz_runtime::errors::prelude::Result<Option<PaneId>> {
+        Ok(None)
+    }
     fn instance_id(&self) -> uuid::Uuid {
         unreachable!("unexpected host operation")
     }

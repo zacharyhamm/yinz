@@ -131,6 +131,20 @@ impl EventJournal {
         json!({"v":1,"host":host,"session":session,"epoch":self.epoch,"sequence":sequence,"filters":filters}).to_string()
     }
 
+    pub(crate) fn pane_cursor(&self, host: &impl AgentHost, pane: PaneId) -> Result<String> {
+        let host_id = host.host_id().context("agent journal needs the host id")?;
+        let filters = EventSubscription {
+            panes: vec![pane.to_string()],
+            ..Default::default()
+        };
+        Ok(self.cursor(
+            &json!(host_id),
+            host.session_name(),
+            self.sequence,
+            &filters,
+        ))
+    }
+
     fn decorate(
         &self,
         mut value: Value,

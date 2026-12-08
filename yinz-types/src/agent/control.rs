@@ -126,6 +126,24 @@ pub struct CloseoutFence {
     pub turn: String,
 }
 
+/// The stable part of a controller snapshot. Input is guarded by the specific yield.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerTarget {
+    pub server_instance: String,
+    #[serde(with = "pane_string")]
+    pub pane_id: PaneId,
+    pub provider: String,
+    pub conversation: String,
+    pub turn: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControllerYield {
+    Question { token: String },
+    Completion { input_revision: u64 },
+}
+
 pub const CLOSEOUT_CAPABILITY: &str = "agent-controller-closeout-v1";
 
 /// Keyboard bytes, a mode-sensitive physical key, or encoded xterm mouse reports.
@@ -412,6 +430,16 @@ pub enum AgentRequest {
     Usage {
         provider: String,
     },
+    CaptureController {
+        pane_ref: crate::internal_ids::SupervisorId,
+        pane_id: PaneId,
+    },
+    NotifyIfYielded {
+        pane_ref: crate::internal_ids::SupervisorId,
+        target: ControllerTarget,
+        expected: ControllerYield,
+        message: String,
+    },
     CloseoutSupport,
     CloseoutSnapshot {
         pane_id: PaneId,
@@ -606,6 +634,9 @@ pub struct AgentResponse {
     pub retained_submission: Option<RetainedSubmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closeout_target: Option<CloseoutFence>,
+    /// Replay boundary for a successful capture, filtered to the controller pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ProviderUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

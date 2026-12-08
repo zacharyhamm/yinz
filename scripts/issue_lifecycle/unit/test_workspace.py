@@ -50,8 +50,7 @@ with pathlib.Path(os.environ["TEST_VAULT_LOG"]).open("a") as log:
     log.write(json.dumps(entry) + "\\n")
 if args[:3] == ["workflow", "run", "yinz-issue-drive"] and "ATTENTION_FIXTURE" in os.environ:
     root = pathlib.Path(os.environ["ATTENTION_FIXTURE"])
-    assert (root / "initial-watch").exists()
-    assert (root / "fenced").exists()
+    assert (root / "captured").exists()
     if "TEST_YIELD" in os.environ:
         (root / "replay").write_text(os.environ["TEST_YIELD"])
 if args[:2] == ["vault", "read-secret"]:
@@ -416,7 +415,9 @@ else:
         self.env.update(YINZ_SESSION_NAME="old", YINZ_PANE_ID="92", YINZ_PANE_REF="123456abcdef",
                         ATTENTION_FIXTURE=str(self.root))
         event = {"event_type": replay or "turn_completed", "pane_id": "terminal_3",
-                 "conversation_id": "c", "turn_id": "t", "kind": "pi" if replay == "needs_input" else "codex"}
+                 "conversation_id": "c", "turn_id": "t", "kind": "pi" if replay == "controller_question" else "codex"}
+        if replay == "controller_question":
+            event["question_token"] = "question-1"
         if replay:
             self.env["TEST_YIELD"] = json.dumps({"payload": event})
         owner = {"session": "dev", "paneId": "terminal_3"}
@@ -429,30 +430,29 @@ else:
             "results": [state, handoff, {"control": owner}]}))
         yinz = self.bin / "yinz"
         yinz.write_text(f"""#!{sys.executable}
-import json, os, signal, sys
+import json, os, sys
 from pathlib import Path
 root = Path(os.environ["ATTENTION_FIXTURE"])
 args = sys.argv[1:]
-if args[:2] not in (["action", "context"], ["action", "notify"]):
+if args[:2] not in (["action", "context"], ["agent", "notify-if-yielded"]):
     assert args[:2] == ["--session", "dev"], args
     args = args[2:]
 args, flags = args[:2], args[2:]
 if args == ["action", "context"]:
     (root / "resolved").touch(exist_ok=False)
     result = {{"session": "dev", "pane": {{"pane_id": 3}}}}
-elif args == ["action", "list-panes"]:
-    result = [{{"id": 3, "is_plugin": False}}]
+elif args == ["agent", "capture-controller"]:
+    assert flags == ["terminal_3", "--pane-ref", "123456abcdef", "--json"], flags
+    (root / "captured").touch(exist_ok=False)
+    result = {{"outcome": "ok", "watch_cursor": "pre-dispatch", "closeout_target": {{
+        "pane_id": "terminal_3", "provider": {event["kind"]!r}, "conversation": "c",
+        "turn": "t", "server_instance": "s", "input_revision": 4}}}}
 elif args == ["agent", "closeout-snapshot"]:
     assert flags == ["terminal_3", "--json"], flags
-    (root / "fenced").touch()
     result = {{"closeout_target": {{"pane_id": "terminal_3", "provider": {event["kind"]!r}, "conversation": "c",
                                    "turn": "t", "server_instance": "s", "input_revision": 4}}}}
 elif args == ["agent", "watch"]:
     assert flags[:3] == ["--pane", "terminal_3", "--json"], flags
-    if flags[3:] == []:
-        (root / "initial-watch").touch(exist_ok=False)
-        print(json.dumps({{"payload": {{"event_type": "ready", "cursor": "pre-dispatch"}}}}), flush=True)
-        signal.pause()
     assert flags[3:] == ["--cursor", "pre-dispatch"]
     with (root / "events").open() as events:
         if (root / "replay").exists():
@@ -463,13 +463,16 @@ elif args == ["agent", "watch"]:
     sys.exit(0)
 elif args == ["agent", "status"]:
     assert flags == ["terminal_3", "--conversation", "c", "--json"], flags
-    agent = ({{"state": "Waiting", "detail": None, "wait_reason": "question", "wait_needs_a_person": True}}
-             if {replay == "needs_input"} else {{"state": "Idle"}})
-    result = {{"agents": [{{"pane_id": "terminal_3", "agent": agent}}]}}
-elif args == ["action", "notify"]:
-    assert os.environ["YINZ_PANE_REF"] == "123456abcdef"
-    (root / "delivery").write_text(sys.argv[-1])
-    sys.exit(0)
+    assert {replay != "controller_question"}
+    result = {{"agents": [{{"pane_id": "terminal_3", "agent": {{"state": "Idle"}}, "input_revision": 8}}]}}
+elif args == ["agent", "notify-if-yielded"]:
+    assert flags[:3] == ["--pane-ref", os.environ["YINZ_PANE_REF"], "--fence"]
+    assert json.loads(flags[3]) == {{"pane_id": "terminal_3", "provider": {event["kind"]!r},
+                                     "conversation": "c", "turn": "t", "server_instance": "s"}}
+    assert flags[4:8] == {(["--question-token", "question-1"] if replay == "controller_question"
+                          else ["--input-revision", "8"]) + ["--json", "--"]!r}
+    (root / "delivery").write_text(flags[8])
+    result = {{"outcome": "ok", "server_instance": "s"}}
 else:
     sys.exit(1)
 print(json.dumps(result))
@@ -505,7 +508,7 @@ print(json.dumps(result))
         issues.mkdir(parents=True)
         with (issues / f"{digest}.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            self.check_controller_yield("needs_input", held_issue=lock)
+            self.check_controller_yield("controller_question", held_issue=lock)
 
     def test_completion_during_dispatch_replays_at_handoff(self):
         self.check_controller_yield("turn_completed")
@@ -524,15 +527,50 @@ print(json.dumps(result))
             dispatched = next(call["input"]["drive"] for call in reversed(self.calls()) if "input" in call)
             self.assertEqual(dispatched, inputs)
 
-    def test_missing_ready_cursor_preserves_resolved_driver_and_handoff(self):
+    def test_moved_controller_skips_observer_and_returns_handoff(self):
+        owner = {"session": "dev", "paneId": "terminal_3"}
+        self.env.update(YINZ_PANE_REF="123456abcdef")
+        supervisor = self.root / "terminal-3-owner"
+        supervisor.write_text(self.env["YINZ_PANE_REF"])
+        yinz = self.bin / "yinz"
+        yinz.write_text(f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+owner = Path({str(supervisor)!r})
+args = sys.argv[1:]
+if args == ["action", "context"]:
+    assert owner.read_text() == "123456abcdef"
+    owner.write_text("abcdef123456")
+    print(json.dumps({{"session": "dev", "pane": {{"pane_id": 3}}}}))
+elif args == ["--session", "dev", "agent", "capture-controller", "terminal_3",
+              "--pane-ref", "123456abcdef", "--json"]:
+    assert args[-2] != owner.read_text()
+    owner.with_suffix(".declined").touch()
+    print(json.dumps({{"outcome": "target_changed"}}))
+    sys.exit(1)
+else:
+    sys.exit(2)
+""")
+        yinz.chmod(0o755)
+        handoff = {"id": "stop", "status": "current", "decision": "blocked", "presentation": "Choose a provider"}
+        self.env["TEST_DATA_JSON"] = json.dumps({"results": [handoff]})
+        result = self.launch("drive")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(supervisor.with_suffix(".declined").exists())
+        self.assertEqual(json.loads(result.stdout), handoff)
+        self.assertEqual(self.runs()[-1][2]["drive"]["control"], owner)
+        self.assertFalse((self.control / ".swamp/lifecycle-attention").exists())
+
+    def test_missing_capture_cursor_preserves_resolved_driver_and_handoff(self):
         self.env.update(YINZ_SESSION_NAME="old", YINZ_PANE_ID="92", YINZ_PANE_REF="123456abcdef")
         yinz = self.bin / "yinz"
         yinz.write_text(f"""#!{sys.executable}
 import json, sys
 responses = {{
     ("action", "context"): {{"session": "dev", "pane": {{"pane_id": 3}}}},
-    ("--session", "dev", "action", "list-panes", "--json"): [{{"id": 3, "is_plugin": False}}],
-    ("--session", "dev", "agent", "watch", "--pane", "terminal_3", "--json"): {{"payload": {{"event_type": "ready"}}}},
+    ("--session", "dev", "agent", "capture-controller", "terminal_3", "--pane-ref", "123456abcdef", "--json"):
+        {{"outcome":"ok", "closeout_target":{{"pane_id":"terminal_3", "provider":"pi", "conversation":"c",
+                                             "turn":"t", "server_instance":"s"}}}},
 }}
 print(json.dumps(responses[tuple(sys.argv[1:])]))
 """)

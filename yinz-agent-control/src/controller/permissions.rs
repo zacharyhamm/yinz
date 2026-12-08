@@ -29,11 +29,11 @@ impl super::AgentController {
             })
         {
             if agent.state != AgentState::Waiting || !agent.wait_needs_a_person {
+                agent.wait_reason = Some(yinz_types::agent::AgentWaitReason::Permission);
                 agent.detail = None;
                 agent.waiting_on = Some(DETAIL.into());
             }
             agent.state = AgentState::Waiting;
-            agent.wait_reason = Some(yinz_types::agent::AgentWaitReason::Permission);
             agent.wait_needs_a_person = true;
         }
     }

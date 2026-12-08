@@ -68,20 +68,32 @@ approval, merge authorization and a CI waiver are separate decisions.
 
 ### Human-intervention notifications
 
-Before dispatch, the launcher saves the control pane’s watch cursor and turn.
+Before dispatch, the launcher sends the invoking pane’s full reference and expected
+terminal ID to its session. The server checks ownership and the worker marker,
+then captures the turn and pane watch cursor in the same screen dispatch.
+If capture is unavailable, the launcher still returns the handoff.
 When the final handoff asks for a decision or reports a blocker, the observer
 replays events since that cursor, then follows the live stream. A replay gap
 expires the observation. A Claude background acknowledgement preserves a pending
 completion while the controller remains on the pinned turn. An uncertain outcome
-clears earlier yield evidence. The observer waits for a fresh structured question
+clears earlier yield evidence, including when a payload limit leaves only the
+watched pane’s ID. The observer waits for a fresh structured question
 or confirmed completion on that turn.
 
 A question waiting for a person, or a completed turn at the idle prompt with all
 background work finished, can trigger one in-app notification for the handoff and
 turn. The observer takes the shared issue lock before the delivery receipt lock,
 rechecks the current handoff, lifecycle state, driver owner, turn and live status,
-and holds both locks through the notification attempt. The
-driver records the controller even when the issue still needs a worker provider.
+and holds both locks through the bounded `yinz agent notify-if-yielded` request.
+The owning server resolves the full pane ref and checks the controller identity
+in the same screen dispatch that enqueues the toast. A foreground question token
+expires on intervening pane input or a changed wait. A completion requires the
+input revision from the latest live idle read and no pending background work.
+The receipt keeps every controller’s claim for the current handoff. A refusal
+restores the previous receipt. A lost reply retains the new claim so a returning
+controller cannot duplicate a notification that may already have been enqueued.
+
+The driver records the controller even when the issue still needs a worker provider.
 Older drivers use the owner in their worker settings. Resolving
 the handoff during the turn keeps it quiet. Worker activity and intermediate
 handoffs stay quiet.

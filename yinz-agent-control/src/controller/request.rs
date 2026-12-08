@@ -47,6 +47,11 @@ fn valid_mouse_reports(mut bytes: &[u8]) -> bool {
 
 pub(in crate::controller) enum Completion {
     Close(close_completed::AgentClose),
+    Notify {
+        pane: PaneId,
+        message: String,
+        client: Reply,
+    },
     Refresh,
     Recover {
         pane: PaneId,
@@ -195,6 +200,31 @@ impl super::AgentController {
         // existing control state machine (which keeps its asynchronous identity fences).
         let mut web_command = false;
         let (request, instance_matches) = match request {
+            CaptureController { pane_ref, pane_id } => {
+                let response = self
+                    .capture_controller(host, &pane_ref, pane_id)
+                    .unwrap_or_else(AgentResponse::new);
+                self.agent_reply(host, &client, response);
+                return None;
+            },
+            NotifyIfYielded {
+                pane_ref,
+                target,
+                expected,
+                message,
+            } => {
+                match self.check_controller_yield(host, &pane_ref, &target, &expected) {
+                    Ok(()) => {
+                        return Some(Completion::Notify {
+                            pane: target.pane_id,
+                            message,
+                            client,
+                        })
+                    },
+                    Err(outcome) => self.agent_reply(host, &client, AgentResponse::new(outcome)),
+                }
+                return None;
+            },
             WebPeerGuarded {
                 expected_instance,
                 pane_id,
@@ -389,7 +419,12 @@ impl super::AgentController {
                 .map(Completion::Close);
         }
         let (pane, expected) = match &request {
-            WebGuarded { .. } | WebPeerGuarded { .. } => unreachable!("lowered above"),
+            CaptureController { .. }
+            | NotifyIfYielded { .. }
+            | WebGuarded { .. }
+            | WebPeerGuarded { .. } => {
+                unreachable!("handled above")
+            },
             Restart {
                 pane_id,
                 prompt,
@@ -845,6 +880,8 @@ impl super::AgentController {
             | SpawnStackSupport
             | SpawnPlacementSupport
             | SpawnSuppressedSupport
+            | CaptureController { .. }
+            | NotifyIfYielded { .. }
             | CloseoutSupport
             | CloseoutSnapshot { .. }
             | CloseoutClose { .. }

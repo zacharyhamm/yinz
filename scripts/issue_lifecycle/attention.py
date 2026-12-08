@@ -8,7 +8,6 @@ import select
 import signal
 import subprocess
 import sys
-import time
 
 from issue_lifecycle.git_ops import LifecycleError, canonical_repo, issue_lock
 from issue_lifecycle.observations import state_digest
@@ -24,31 +23,32 @@ LABELS = {
     "authorize_closeout": "Close-out decision needed",
     "blocked": "Lifecycle blocked",
 }
-QUESTIONS = {"AskUserQuestion", "request_user_input", "ask_question", "ExitPlanMode"}
 ERRORS = (LifecycleError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
-STARTUP_TIMEOUT = 5
 
 
-def read_json(command):
+def read_json(command, *, env=None):
     result = subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True, timeout=5)
+                            capture_output=True, text=True, timeout=5, env=env)
     return json.loads(result.stdout)
 
 
-def fence(identity):
-    snapshot = read_json(["yinz", "--session", identity["session"], "agent", "closeout-snapshot",
-                          identity["paneId"], "--json"])["closeout_target"]
+def stable_target(snapshot):
     # A user can type or answer a permission prompt without starting a new
     # turn. Only the stable owner, pane, conversation and turn identify it.
     return {field: snapshot[field] for field in
             ("server_instance", "pane_id", "provider", "conversation", "turn")}
 
 
+def fence(identity):
+    snapshot = read_json(["yinz", "--session", identity["session"], "agent", "closeout-snapshot",
+                          identity["paneId"], "--json"])
+    return stable_target(snapshot["closeout_target"])
+
+
 @contextmanager
-def watch(identity, cursor=None):
-    command = ["yinz", "--session", identity["session"], "agent", "watch", "--pane", identity["paneId"], "--json"]
-    if cursor is not None:
-        command.extend(["--cursor", cursor])
+def watch(identity, cursor):
+    command = ["yinz", "--session", identity["session"], "agent", "watch", "--pane", identity["paneId"],
+               "--json", "--cursor", cursor]
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as stream:
         try:
             yield stream.stdout
@@ -56,55 +56,32 @@ def watch(identity, cursor=None):
             stream.kill()
 
 
-def ready_cursor(stream):
-    """Bound the entire snapshot read, including an incomplete JSON line."""
-    deadline = time.monotonic() + STARTUP_TIMEOUT
-    pending = b""
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
-            raise TimeoutError("control watch timed out before ready")
-        chunk = os.read(stream.fileno(), 65536)
-        if not chunk:
-            raise ValueError("control watch closed before ready")
-        *lines, pending = (pending + chunk).split(b"\n")
-        for line in lines:
-            event = json.loads(line)["payload"]
-            if event["event_type"] == "ready":
-                cursor = event["cursor"]
-                if not isinstance(cursor, str) or not cursor:
-                    raise ValueError("control watch returned an empty cursor")
-                return cursor
-
-
-def capture(identity):
-    """Capture a replay boundary and pin the invoking turn before dispatch."""
-    if not identity or not os.environ.get("YINZ_PANE_REF"):
+def capture(identity, reference):
+    """Pin the invoking controller and replay boundary in one screen dispatch."""
+    if not identity or not reference:
         return None
     try:
         pane = identity["paneId"]
-        panes = read_json(["yinz", "--session", identity["session"], "action", "list-panes", "--json"])
-        if not any(not row["is_plugin"] and f'terminal_{row["id"]}' == pane
-                   and "yinz.lifecycle.worker" not in row.get("metadata", {}) for row in panes):
-            return None
-        with watch(identity) as stream:
-            cursor = ready_cursor(stream)
-        target = fence(identity)
-        if target["pane_id"] == pane and target["turn"] and target["conversation"]:
+        reply = read_json(["yinz", "--session", identity["session"], "agent", "capture-controller",
+                           pane, "--pane-ref", reference, "--json"])
+        target = stable_target(reply["closeout_target"])
+        cursor = reply["watch_cursor"]
+        if (reply["outcome"] == "ok" and target["pane_id"] == pane and all(target.values())
+                and isinstance(cursor, str) and cursor):
             return target, cursor
     except ERRORS as error:
         print(f"issue-lifecycle: control turn unavailable: {error}", file=sys.stderr)
     return None
 
 
-def arm(control, name, identity, observation, handoff, issue_key):
+def arm(control, name, identity, reference, observation, handoff, issue_key):
     if not observation or handoff.get("decision") not in LABELS:
         return
     target, cursor = observation
     # The observer owns the subscription after the launcher exits. Release the
     # controlling turn only once the subscription has crossed its snapshot boundary.
     args = [sys.executable, "-m", "issue_lifecycle.attention", str(control), name,
-            json.dumps(identity), json.dumps(target), handoff["id"], cursor, issue_key]
+            json.dumps(identity), json.dumps(target), handoff["id"], cursor, issue_key, reference]
     try:
         directory = control / ".swamp" / "lifecycle-attention"
         directory.mkdir(parents=True, exist_ok=True)
@@ -127,18 +104,18 @@ def event_action(event, target):
     kind = event["event_type"]
     if kind in {"gap", "conversation_replaced", "pane_closed", "pane_replaced"}:
         return "expire"
+    if kind == "observation_uncertain" and event.get("reason") == "payload_limit":
+        return "uncertain" if event.get("pane_id") == target["pane_id"] else None
     if (event.get("pane_id"), event.get("conversation_id"), event.get("kind")) != (
             target["pane_id"], target["conversation"], target["provider"]):
         return None
     turn = event.get("provider_prompt_id" if target["provider"] == "claude" else "turn_id")
     if kind == "submission_acknowledged" and turn != target["turn"]:
         return "check_fence" if target["provider"] == "claude" else "expire"
-    if kind == "needs_input" and (turn is None or turn == target["turn"]):
-        # The pane snapshot and live status independently verify the controller
-        # is still on this turn and waiting on a structured question.
-        return "question" if event.get("wait_reason") in (None, "question") else None
     if turn != target["turn"]:
         return None
+    if kind == "controller_question" and isinstance(event.get("question_token"), str) and event["question_token"]:
+        return "question"
     if kind == "turn_completed":
         return "completed"
     if kind == "observation_uncertain":
@@ -164,52 +141,74 @@ def current_handoff(root, name, identity, handoff_id):
     return None
 
 
-def deliver(root, name, identity, target, handoff_id, question, lock_directory, issue_key):
-    # Multiple launcher invocations can return the same handoff in one turn.
-    # Claim it before issuing the best-effort notification, even on delivery error.
-    key = json.dumps([os.environ["YINZ_PANE_REF"], target["server_instance"], target["conversation"],
-                      target["turn"], handoff_id])
+def write_receipt(receipt, value):
+    receipt.seek(0)
+    receipt.truncate()
+    receipt.write(value)
+    receipt.flush()
+
+
+def delivered_keys(previous, handoff_id):
+    if not previous:
+        return []
+    saved = json.loads(previous)
+    if isinstance(saved, list):
+        # Previous launchers saved the five-part key directly.
+        return [saved] if saved[-1] == handoff_id else []
+    return saved["keys"] if saved["handoff_id"] == handoff_id else []
+
+
+def deliver(root, name, identity, target, handoff_id, question_token, lock_directory, issue_key, reference):
+    key = [reference, target["server_instance"], target["conversation"], target["turn"], handoff_id]
     with (issue_lock(lock_directory, issue_key),
           (root / ".swamp" / "lifecycle-attention" / name).open("a+") as receipt):
         fcntl.flock(receipt, fcntl.LOCK_EX)
         receipt.seek(0)
-        if receipt.read() == key:
-            return True
+        previous = receipt.read()
+        keys = delivered_keys(previous, handoff_id)
+        if key in keys:
+            return "done"
         handoff = current_handoff(root, name, identity, handoff_id)
         if not handoff or fence(identity) != target:
-            return True
-        status = read_json(["yinz", "--session", identity["session"], "agent", "status", identity["paneId"],
-                            "--conversation", target["conversation"], "--json"])
-        row = next((r for r in status["agents"] if r["pane_id"] == target["pane_id"]), {})
-        agent = row.get("agent", {})
-        if question:
-            is_question = (agent["wait_reason"] == "question" if "wait_reason" in agent
-                           else agent.get("detail") in QUESTIONS)
-            if not (agent.get("state") == "Waiting" and agent.get("wait_needs_a_person")
-                    and is_question):
-                return False
-        elif agent.get("state") != "Idle" or row.get("background") or row.get("background_tasks"):
-            return False
+            return "done"
+        if question_token:
+            guard = ["--question-token", question_token]
+        else:
+            status = read_json(["yinz", "--session", identity["session"], "agent", "status", identity["paneId"],
+                                "--conversation", target["conversation"], "--json"])
+            row = next((r for r in status["agents"] if r["pane_id"] == target["pane_id"]), {})
+            if (row.get("agent", {}).get("state") != "Idle" or row.get("background")
+                    or row.get("background_tasks") or row.get("input_revision") is None):
+                return "wait_for_state"
+            guard = ["--input-revision", str(row["input_revision"])]
         issue = (handoff.get("lifecycle") or handoff["state"])["issue"]
         reason = " ".join(handoff["reason"].split())
         if len(reason) > 240:
             reason = reason[:239] + "…"
         message = f'{issue["workspace"]}/{issue["itemId"]}: {LABELS[handoff["decision"]]}. {reason}'
-        receipt.seek(0)
-        receipt.truncate()
-        receipt.write(key)
-        receipt.flush()
-        # Omit --session and --pane-id so the supervisor resolves the full
-        # inherited pane ref again at delivery, including after a pane move.
-        subprocess.run(["yinz", "action", "notify", "--", message], check=True, timeout=5,
-                       stdout=subprocess.DEVNULL)
-        return True
+        # A lost reply can follow a successful enqueue. Roll back this claim only
+        # for outcomes that precede enqueueing, including CLI routing refusals.
+        write_receipt(receipt, json.dumps({"handoff_id": handoff_id, "keys": [*keys, key]}))
+        result = subprocess.run(["yinz", "agent", "notify-if-yielded", "--pane-ref", reference,
+                                 "--fence", json.dumps(target), *guard, "--json", "--", message],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        reply = json.loads(result.stdout)
+        outcome = reply.get("outcome")
+        if outcome in {"target_changed", "rejected", "status_unavailable"}:
+            write_receipt(receipt, previous)
+            if outcome != "rejected" or reply.get("server_instance") != target["server_instance"]:
+                return "done"
+            return "stale_question" if question_token else "wait_for_state"
+        if outcome != "ok":
+            raise LifecycleError(reply.get("message") or "guarded notification delivery was not confirmed")
+        return "done"
 
 
-def observe(root, name, identity, target, handoff_id, cursor, issue_key):
+def observe(root, name, identity, target, handoff_id, cursor, issue_key, reference):
     _, common = canonical_repo(root)
     ready = False
     pending = None
+    question_token = None
     with watch(identity, cursor) as stream:
         for line in stream:
             event = json.loads(line)["payload"]
@@ -219,8 +218,9 @@ def observe(root, name, identity, target, handoff_id, cursor, issue_key):
                 if action == "check_fence":
                     if fence(identity) != target:
                         pending = "expire"
-                elif action:
+                elif action and not (pending == "wait_for_state" and action == "completed"):
                     pending = action
+                    question_token = event.get("question_token") if action == "question" else None
             if kind == "ready":
                 # A lifecycle decision can already hold the issue lock during replay.
                 print("ready", flush=True)
@@ -230,16 +230,20 @@ def observe(root, name, identity, target, handoff_id, cursor, issue_key):
             if pending == "expire":
                 return
             if pending in {None, "uncertain"}:
-                if (kind in {"ready", "state_changed", "background_changed", "observation_uncertain"}
-                        and fence(identity) != target):
+                pane_uncertain = kind == "observation_uncertain" and event.get("pane_id") == target["pane_id"]
+                if (pane_uncertain or kind in {"ready", "state_changed", "background_changed"}) and fence(identity) != target:
                     return
                 continue
             # Uncertainty supersedes all previous yield evidence. Only a new
             # correlated completion or question can arm another delivery attempt.
+            if pending == "wait_for_state" and kind not in {"state_changed", "background_changed"}:
+                continue
             if action or kind in {"ready", "state_changed", "background_changed"}:
-                if deliver(root, name, identity, target, handoff_id, pending == "question",
-                           common / "yinz-lifecycle", issue_key):
+                result = deliver(root, name, identity, target, handoff_id, question_token,
+                                 common / "yinz-lifecycle", issue_key, reference)
+                if result == "done":
                     return
+                pending = None if result == "stale_question" else result
 
 
 if __name__ == "__main__":

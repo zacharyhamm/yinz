@@ -130,8 +130,17 @@ impl std::fmt::Display for RequestFailed {
 impl std::error::Error for RequestFailed {}
 
 fn run_inner(paths: &yinz_runtime::RuntimePaths, command: Agent, opts: &CliArgs) -> Result<i32> {
-    let (explicit, caller) =
-        crate::remote_commands::pane_target(paths, opts.session.clone().map(Into::into))?;
+    let (explicit, caller) = if let Agent::NotifyIfYielded { pane_ref, .. } = &command {
+        if crate::remote_commands::selected().is_some() || opts.session.is_some() {
+            bail!("notify-if-yielded selects the owning session through --pane-ref");
+        }
+        let (session, pane) =
+            yinz_process::pane_context::resolve_pane_ref(pane_ref, paths.socket_dir())
+                .context("resolve controller pane reference")?;
+        (Some(session), Some(pane))
+    } else {
+        crate::remote_commands::pane_target(paths, opts.session.clone().map(Into::into))?
+    };
     let explicit = explicit.map(|session| session.into_string());
     let session = match explicit {
         Some(session) => session,
@@ -239,6 +248,43 @@ fn request(mut command: Agent, stdin: &mut impl Read) -> Result<(AgentRequest, b
         | Agent::Archive(_)
         | Agent::Register { .. } => {
             bail!("archive and registration use background services")
+        },
+        Agent::CaptureController {
+            pane_ref,
+            target,
+            json,
+        } => (
+            AgentRequest::CaptureController {
+                pane_ref: pane_ref.into(),
+                pane_id: target,
+            },
+            json,
+        ),
+        Agent::NotifyIfYielded {
+            pane_ref,
+            fence,
+            question_token,
+            input_revision,
+            message,
+            json,
+        } => {
+            use yinz_types::agent::control::ControllerYield;
+            let expected = match (question_token, input_revision) {
+                (Some(token), None) if !token.is_empty() => ControllerYield::Question { token },
+                (None, Some(input_revision)) => ControllerYield::Completion { input_revision },
+                _ => bail!("supply a question token or a completion input revision"),
+            };
+            timeout = Duration::from_secs(5);
+            (
+                AgentRequest::NotifyIfYielded {
+                    pane_ref: pane_ref.into(),
+                    target: serde_json::from_str(&fence)
+                        .context("parse controller identity fence")?,
+                    expected,
+                    message,
+                },
+                json,
+            )
         },
         Agent::CloseoutSupport { json } => (AgentRequest::CloseoutSupport, json),
         Agent::CloseoutSnapshot { target, json } => {
@@ -994,6 +1040,9 @@ fn write_response(response: &AgentResponse, json: bool, out: &mut impl Write) ->
             serde_json::to_string_pretty(fence).context("encode controller closeout identity")?
         )
         .context("write controller closeout identity")?;
+    }
+    if let Some(cursor) = &response.watch_cursor {
+        writeln!(out, "Watch cursor: {cursor}").context("write controller watch cursor")?;
     }
     if let Some(launch) = &response.launch {
         writeln!(

@@ -5163,6 +5163,7 @@ fn test_server_messages() {
             launch_features: vec!["pane-metadata".into()],
             retained_submission: None,
             closeout_target: None,
+            watch_cursor: None,
             outcome,
             agents: vec![status.clone()],
             spawned: Some(yinz_types::agent::SpawnedAgent {
@@ -6747,12 +6748,19 @@ fn closeout_agent_control_json_roundtrip_is_additive() {
             fence: fence.clone()
         }
     ));
+    test_client_roundtrip!(ClientToServerMsg::AgentControl(
+        AgentRequest::CaptureController {
+            pane_id: fence.pane_id,
+            pane_ref: "123456abcdef".into()
+        }
+    ));
     test_server_roundtrip!(ServerToClientMsg::AgentControl(AgentResponse {
         closeout_target: Some(fence),
+        watch_cursor: Some("replay-boundary".into()),
         ..Default::default()
     }));
     let legacy: AgentResponse = serde_json::from_value(serde_json::json!({"outcome":"ok", "agents":[], "spawned":null, "output":null,"message":null,"acknowledged":false,"turn_id":null})).unwrap();
-    assert!(legacy.closeout_target.is_none());
+    assert!(legacy.closeout_target.is_none() && legacy.watch_cursor.is_none());
 }
 
 #[test]
@@ -6938,4 +6946,28 @@ fn native_promotion_ticket_roundtrip() {
         pane_to_focus: None,
     });
     assert!(CliAssets::default().native_promotion.is_none());
+}
+
+#[test]
+fn notify_if_yielded_agent_control_roundtrip() {
+    use yinz_types::agent::control::{AgentRequest, ControllerTarget, ControllerYield};
+    for expected in [
+        ControllerYield::Question { token: "q".into() },
+        ControllerYield::Completion { input_revision: 4 },
+    ] {
+        test_client_roundtrip!(ClientToServerMsg::AgentControl(
+            AgentRequest::NotifyIfYielded {
+                pane_ref: "123456abcdef".into(),
+                target: ControllerTarget {
+                    pane_id: "terminal_7".parse().unwrap(),
+                    server_instance: "s".into(),
+                    provider: "pi".into(),
+                    conversation: "c".into(),
+                    turn: "t".into()
+                },
+                expected,
+                message: "Review".into()
+            }
+        ));
+    }
 }

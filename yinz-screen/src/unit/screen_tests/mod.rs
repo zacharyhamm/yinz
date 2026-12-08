@@ -353,6 +353,15 @@ impl TerminalProcesses for FakeInputOutput {
 }
 
 impl TerminalSupervision for FakeInputOutput {
+    fn terminal_for_pane_ref(
+        &self,
+        reference: &yinz_types::internal_ids::SupervisorId,
+    ) -> Result<Option<TerminalId>> {
+        Ok(self.pane_source.lock().unwrap().as_ref()
+            .filter(|source| matches!(&source.reference, yinz_bus::os_input_output::TerminalSourceRef::Supervisor(id) if id == reference))
+            .map(|source| source.terminal_id))
+    }
+
     fn terminal_source_ref(
         &self,
         terminal_id: TerminalId,

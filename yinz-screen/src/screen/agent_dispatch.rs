@@ -151,6 +151,10 @@ impl yinz_agent_control::controller::dispatch::AgentSession for Screen {
     ) {
         (&mut self.agents, &mut self.core)
     }
+    fn enqueue_controller_toast(&mut self, pane: PaneId, message: String) -> Result<()> {
+        self.receive_toast(message, Some(pane), None, None, None)
+            .context("enqueue controller notification")
+    }
     fn complete_close(&mut self, close: AgentClose) {
         self.complete_agent_close(close);
     }

@@ -222,6 +222,7 @@ impl super::AgentController {
                         last_report: Instant::now(),
                         ended_turn,
                         closeout_turn: if event.hook == "UserPromptSubmit" && !notification {
+                            self.controller_questions.remove(&pane);
                             hook.and_then(|hook| {
                                 Provider::for_kind(&event.kind)
                                     .closeout_id(hook.turn_id.as_deref(), hook.prompt_id.as_deref())
@@ -431,6 +432,7 @@ impl super::AgentController {
     ) {
         self.warped_agent_inputs.remove(&pane);
         self.claude.restored_observers.retire(pane);
+        self.controller_questions.remove(&pane);
         let previous = self.agent_lifecycle.remove(&pane);
         log::debug!(
             "agent lifecycle removed session={:?} pane={pane:?} reason={reason} previous={:?}",

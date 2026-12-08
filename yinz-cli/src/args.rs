@@ -780,6 +780,8 @@ impl Agent {
             | Agent::List { json, .. }
             | Agent::CloseCompleted { json, .. }
             | Agent::CloseoutSupport { json }
+            | Agent::CaptureController { json, .. }
+            | Agent::NotifyIfYielded { json, .. }
             | Agent::CloseoutSnapshot { json, .. }
             | Agent::CloseoutClose { json, .. }
             | Agent::Status { json, .. }
@@ -903,6 +905,34 @@ pub enum Agent {
     List {
         #[clap(long)]
         project: Option<String>,
+        #[clap(long)]
+        json: bool,
+    },
+    /// Capture the invoking controller turn and its pane watch cursor together.
+    CaptureController {
+        #[clap(value_parser = parse_agent_target)]
+        target: yinz_types::pane_id::PaneId,
+        #[clap(long)]
+        pane_ref: String,
+        #[clap(long)]
+        json: bool,
+    },
+    /// Notify the referenced controller if its observed question or idle completion is still current.
+    NotifyIfYielded {
+        #[clap(long)]
+        pane_ref: String,
+        /// Controller snapshot identity as JSON.
+        #[clap(long)]
+        fence: String,
+        #[clap(
+            long,
+            required_unless_present = "input_revision",
+            conflicts_with = "input_revision"
+        )]
+        question_token: Option<String>,
+        #[clap(long, required_unless_present = "question_token")]
+        input_revision: Option<u64>,
+        message: String,
         #[clap(long)]
         json: bool,
     },

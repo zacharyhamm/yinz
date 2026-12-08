@@ -867,18 +867,15 @@ impl AgentController {
         host: &mut impl AgentHost,
         pane: PaneId,
         hook: Option<&HookEvent>,
-    ) -> Option<bool> {
+    ) -> bool {
         if hook.is_some_and(|hook| {
             hook.hook_event_name == yinz_types::agent::claude_permissions::EVENT
                 || permissions::owned_notification(hook)
         }) {
             if let Some(visible) = self.claude_visible(host, pane) {
-                return Some(!matches!(
-                    self.stage_agent(host, pane, Some(visible), false, false),
-                    reports::AgentUpdate::Missing
-                ));
+                self.stage_agent(host, pane, Some(visible), false, false);
             }
-            return Some(true);
+            return true;
         }
         if hook.is_some_and(|hook| {
             (matches!(hook.hook_event_name.as_str(), "Interrupt" | "StopFailure")
@@ -894,7 +891,7 @@ impl AgentController {
         }
         // Transcript acceptance can arrive while Claude is already asking permission.
         // It registers a turn, but says nothing about whether that wait was answered.
-        if hook.is_some_and(|hook| {
+        hook.is_some_and(|hook| {
             hook.claude_recovered_after.is_some()
                 && hook.hook_event_name == "UserPromptSubmit"
                 && host
@@ -905,10 +902,7 @@ impl AgentController {
                             && agent.session_id.as_deref() == Some(&hook.session_id)
                             && agent.state == AgentState::Waiting
                     })
-        }) {
-            return Some(true);
-        }
-        None
+        })
     }
 }
 
