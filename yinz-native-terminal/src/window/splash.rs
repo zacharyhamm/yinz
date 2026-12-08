@@ -114,16 +114,25 @@ impl Splash {
 }
 
 impl App {
-    pub(super) fn splash_frame_presented(
+    pub(super) fn frame_presented(
         &mut self,
         now: Instant,
         showing_splash: bool,
+        notice: Option<&RowScene>,
     ) -> Result<()> {
+        // A tiny surface can swap with no room to show its recovery controls.
+        if !showing_splash && notice.is_none_or(|scene| !scene.rects.is_empty()) {
+            self.recovery_frame_presented(now);
+        }
         if let Some(splash) = &mut self.splash {
             if showing_splash {
                 splash.presented(now);
             }
-        } else if self.awaiting_live_presentation && self.connection_geometry.received_frame {
+        } else if self.awaiting_live_presentation
+            && notice.is_none()
+            && self.connection_geometry.received_frame
+            && !self.recovery_blocks_input()
+        {
             self.awaiting_live_presentation = false;
             if let Some(surfaces) = &self.surfaces {
                 surfaces.window.set_ime_allowed(true);

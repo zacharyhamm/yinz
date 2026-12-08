@@ -3756,12 +3756,11 @@ impl App {
             size,
             origin,
         );
-        let switch = if splash.is_none() {
+        let notice = if splash.is_none() {
             self.switch_overlay(size, origin)
         } else {
             None
         };
-        let notice = splash.as_deref().or(switch.as_ref());
         let trail_active = self.sample_cursor_trail(Instant::now(), preedit.as_ref());
         if let Some(surfaces) = &mut self.surfaces {
             surfaces.renderer.draw_retained(
@@ -3772,7 +3771,8 @@ impl App {
                     origin,
                     margins: &margins,
                     trail: trail_active.then_some(&self.trail_mesh),
-                    notice,
+                    notice: notice.as_ref(),
+                    splash: splash.as_deref(),
                     layer: scrolling.then_some(&self.scroll_layer),
                 },
             );
@@ -3792,12 +3792,7 @@ impl App {
                 .context("present native terminal frame")?;
             let presented = Instant::now();
             self.pacer.drawn(presented);
-            self.splash_frame_presented(presented, splash.is_some())?;
-            // A tiny surface can swap successfully with no room to draw its notice.
-            // Only an actual notice arms its keys. The replacement frame has no notice.
-            if splash.is_none() && notice.is_none_or(|notice| !notice.rects.is_empty()) {
-                self.recovery_frame_presented(presented);
-            }
+            self.frame_presented(presented, splash.is_some(), notice.as_ref())?;
             if trail_active || scrolling {
                 self.pacer.schedule();
             }
@@ -4319,7 +4314,7 @@ impl App {
     }
 
     fn send_modifiers_if_ready(&self) -> Result<()> {
-        if !self.pane_ready() {
+        if self.awaiting_live_presentation || self.recovery_blocks_input() {
             return Ok(());
         }
         use yinz_types::keys::KeyModifier;

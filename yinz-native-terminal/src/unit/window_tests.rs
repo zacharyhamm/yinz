@@ -129,15 +129,15 @@ fn switch_peer() -> (
 
 #[cfg(unix)]
 fn switch_app(opts: CliArgs) -> App {
-    let mut app = startup_app(opts, None);
+    let mut app = startup_app(opts, None, Options::default());
     // Switch tests begin with an already-visible source pane.
     app.splash = None;
-    app.splash_frame_presented(Instant::now(), false).unwrap();
+    app.frame_presented(Instant::now(), false, None).unwrap();
     app
 }
 
 #[cfg(unix)]
-fn startup_app(opts: CliArgs, duration_secs: Option<u64>) -> App {
+fn startup_app(opts: CliArgs, duration_secs: Option<u64>, options: Options) -> App {
     let args = TerminalArgs {
         duration_secs,
         session_name: Some("source".into()),
@@ -151,7 +151,7 @@ fn startup_app(opts: CliArgs, duration_secs: Option<u64>) -> App {
         crate::testing::paths(),
         args,
         opts,
-        (config, Options::default()),
+        (config, options),
         Arc::new(|_| true),
         Clipboard::in_memory,
     )
@@ -11868,7 +11868,7 @@ fn startup_splash_animates_until_the_live_session_is_revealed() {
 fn check_splash_presentation(hold_alt: bool) {
     use crate::testing::painter::Painter;
     use yinz_client::splash::{DURATION, FRAME_INTERVAL};
-    let mut app = startup_app(Default::default(), None);
+    let mut app = startup_app(Default::default(), None, Options::default());
     let (sender, mut peer) = switch_peer();
     app.sender = Some(sender);
     let change_modifiers = |app: &mut App, state: ModifiersState| {
@@ -11961,7 +11961,7 @@ fn check_splash_presentation(hold_alt: bool) {
         ClientToServerMsg::RequestSessionList
     ));
     let reveal = presented + DURATION;
-    app.splash_frame_presented(reveal, false).unwrap();
+    app.frame_presented(reveal, false, None).unwrap();
     assert!(app.pane_ready());
     let expected = hold_alt
         .then_some(yinz_types::keys::KeyModifier::Alt)
@@ -11971,7 +11971,7 @@ fn check_splash_presentation(hold_alt: bool) {
         peer.recv_client_msg().msg().unwrap().0,
         ClientToServerMsg::ModifiersHeld { modifiers } if modifiers == expected
     ));
-    app.splash_frame_presented(reveal + FRAME_INTERVAL, false)
+    app.frame_presented(reveal + FRAME_INTERVAL, false, None)
         .unwrap();
     if hold_alt {
         change_modifiers(&mut app, ModifiersState::empty());
@@ -11990,8 +11990,55 @@ fn check_splash_presentation(hold_alt: bool) {
 
 #[cfg(unix)]
 #[test]
+fn startup_splash_waits_for_replacement_presentation() {
+    let mut app = startup_app(Default::default(), None, Options::default());
+    app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
+    app.recovery = Some(Recovery::new(
+        "host".into(),
+        Replacements::default().reattach(),
+    ));
+    let (sender, _source) = switch_peer();
+    app.sender = Some(sender);
+    let now = Instant::now();
+    app.frame_presented(now, true, None).unwrap();
+    app.event(
+        WindowEvent::ModifiersChanged(ModifiersState::ALT.into()),
+        || panic!(),
+    )
+    .unwrap();
+    app.lose_connection("lost link".into(), now);
+    assert!(app.splash_scene(now, None, (768, 384), (0, 0)).is_none());
+    let notice = app.switch_overlay((768, 384), (0, 0)).unwrap();
+    app.frame_presented(now, false, Some(&notice)).unwrap();
+    assert!(app.awaiting_live_presentation);
+
+    let (sender, mut replacement) = switch_peer();
+    app.sender = Some(sender);
+    app.handshake = session::Handshake::Selected(Default::default(), None);
+    app.handle_message(destination_frame(), || panic!())
+        .unwrap();
+    assert!(matches!(
+        replacement.recv_client_msg().msg().unwrap().0,
+        ClientToServerMsg::RenderFrameAck { .. }
+    ));
+    assert!(!app.pane_ready());
+    app.frame_presented(now, false, None).unwrap();
+    assert!(app.pane_ready());
+    assert!(matches!(replacement.recv_client_msg().msg().unwrap().0,
+        ClientToServerMsg::ModifiersHeld { modifiers } if modifiers == [yinz_types::keys::KeyModifier::Alt].into_iter().collect()
+    ));
+    app.frame_presented(now, false, None).unwrap();
+    app.send(ClientToServerMsg::RequestSessionList).unwrap();
+    assert!(matches!(
+        replacement.recv_client_msg().msg().unwrap().0,
+        ClientToServerMsg::RequestSessionList
+    ));
+}
+
+#[cfg(unix)]
+#[test]
 fn startup_splash_resizes_and_yields_to_small_windows_and_errors() {
-    let mut app = startup_app(Default::default(), None);
+    let mut app = startup_app(Default::default(), None, Options::default());
     let now = Instant::now();
     let scene = |app: &mut App, cols, rows| {
         app.splash_scene(now, Some(Size { rows, cols }), (800, 600), (0, 0))
@@ -12001,7 +12048,7 @@ fn startup_splash_resizes_and_yields_to_small_windows_and_errors() {
     assert!(scene(&mut app, 12, 8).is_none());
     assert!(scene(&mut app, 80, 28).is_none());
 
-    let mut app = startup_app(Default::default(), None);
+    let mut app = startup_app(Default::default(), None, Options::default());
     app.enter_startup_error(anyhow!("startup failed"));
     assert!(scene(&mut app, 80, 28).is_none());
     assert!(app.switch_overlay((800, 600), (0, 0)).is_some());
@@ -12017,8 +12064,36 @@ fn startup_splash_resizes_and_yields_to_small_windows_and_errors() {
 
 #[cfg(unix)]
 #[test]
+fn disabled_startup_splash_forwards_modifiers_before_first_frame() {
+    let options = Options {
+        disable_splash_screen: Some(true),
+        ..Default::default()
+    };
+    let mut app = startup_app(Default::default(), None, options);
+    app.connection_geometry.received_frame = false;
+    let (sender, mut peer) = switch_peer();
+    app.sender = Some(sender);
+
+    for (state, expected) in [
+        (
+            ModifiersState::ALT,
+            Some(yinz_types::keys::KeyModifier::Alt),
+        ),
+        (ModifiersState::empty(), None),
+    ] {
+        app.event(WindowEvent::ModifiersChanged(state.into()), || panic!())
+            .unwrap();
+        assert!(matches!(
+            peer.recv_client_msg().msg().unwrap().0,
+            ClientToServerMsg::ModifiersHeld { modifiers } if modifiers == expected.into_iter().collect()
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn startup_splash_skips_duration_bounded_captures() {
-    let app = startup_app(Default::default(), Some(1));
+    let app = startup_app(Default::default(), Some(1), Options::default());
     assert!(app.splash.is_none());
     assert!(app.pane_ready());
 }

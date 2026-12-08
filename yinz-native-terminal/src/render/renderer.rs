@@ -40,6 +40,7 @@ pub struct Frame<'a> {
     pub margins: &'a [crate::render::scene::Rect],
     pub layer: Option<&'a crate::render::scroll_animation::ScrollLayer>,
     pub trail: Option<&'a crate::render::cursor_trail::TrailMesh>,
+    pub splash: Option<&'a crate::render::scene::RowScene>,
     pub notice: Option<&'a crate::render::scene::RowScene>,
 }
 
@@ -351,50 +352,65 @@ impl Renderer {
             if let Some(layer) = layer {
                 self.draw_layer_images(&layer.images, viewport, origin, ImageDepth::AboveText);
             }
+            if let Some(splash) = frame.splash {
+                self.draw_overlay(splash, &atlases, viewport, origin);
+            }
             if let Some(opacity) = transparency.fade() {
                 self.fade_everything(opacity, viewport);
             }
             if let Some(notice) = frame.notice {
-                self.layer_vertices.clear();
-                push_solid_vertices(&mut self.layer_vertices, &notice.rects);
-                draw_pass(
-                    &self.gl,
-                    &self.layer_solid,
-                    &self.layer_vertices,
-                    SOLID_STRIDE,
-                    viewport,
-                    origin,
-                );
-                self.layer_vertices.clear();
-                push_glyph_vertices(&mut self.layer_vertices, &notice.glyphs, atlases.mask);
-                self.gl
-                    .bind_texture(glow::TEXTURE_2D, Some(self.mask_atlas.texture));
-                draw_pass(
-                    &self.gl,
-                    &self.layer_glyph,
-                    &self.layer_vertices,
-                    GLYPH_STRIDE,
-                    viewport,
-                    origin,
-                );
-                self.layer_vertices.clear();
-                push_glyph_vertices(
-                    &mut self.layer_vertices,
-                    &notice.color_glyphs,
-                    atlases.color,
-                );
-                self.gl
-                    .bind_texture(glow::TEXTURE_2D, Some(self.color_atlas.texture));
-                draw_pass(
-                    &self.gl,
-                    &self.layer_color,
-                    &self.layer_vertices,
-                    GLYPH_STRIDE,
-                    viewport,
-                    origin,
-                );
+                self.draw_overlay(notice, &atlases, viewport, origin);
             }
             self.gl.bind_vertex_array(None);
+        }
+    }
+
+    unsafe fn draw_overlay(
+        &mut self,
+        overlay: &crate::render::scene::RowScene,
+        atlases: &Atlases<'_>,
+        viewport: (f32, f32),
+        origin: (f32, f32),
+    ) {
+        unsafe {
+            self.layer_vertices.clear();
+            push_solid_vertices(&mut self.layer_vertices, &overlay.rects);
+            draw_pass(
+                &self.gl,
+                &self.layer_solid,
+                &self.layer_vertices,
+                SOLID_STRIDE,
+                viewport,
+                origin,
+            );
+            self.layer_vertices.clear();
+            push_glyph_vertices(&mut self.layer_vertices, &overlay.glyphs, atlases.mask);
+            self.gl
+                .bind_texture(glow::TEXTURE_2D, Some(self.mask_atlas.texture));
+            draw_pass(
+                &self.gl,
+                &self.layer_glyph,
+                &self.layer_vertices,
+                GLYPH_STRIDE,
+                viewport,
+                origin,
+            );
+            self.layer_vertices.clear();
+            push_glyph_vertices(
+                &mut self.layer_vertices,
+                &overlay.color_glyphs,
+                atlases.color,
+            );
+            self.gl
+                .bind_texture(glow::TEXTURE_2D, Some(self.color_atlas.texture));
+            draw_pass(
+                &self.gl,
+                &self.layer_color,
+                &self.layer_vertices,
+                GLYPH_STRIDE,
+                viewport,
+                origin,
+            );
         }
     }
 

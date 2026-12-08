@@ -2828,7 +2828,16 @@ fn opacity_modes_apply_alpha_per_layer() {
             Margins::default(),
         );
         let mut retained = RetainedScene::new();
-        let mut draw = |transparency: Transparency, with_notice: bool| {
+        let plain = Frame::default();
+        let diagnostic = Frame {
+            notice: Some(&notice),
+            ..plain
+        };
+        let splash = Frame {
+            splash: Some(&notice),
+            ..plain
+        };
+        let mut draw = |transparency: Transparency, overlay: Frame| {
             retained.set_transparency(transparency);
             retained.refresh(
                 SceneInputs {
@@ -2851,7 +2860,7 @@ fn opacity_modes_apply_alpha_per_layer() {
                     margins: &rects,
                     layer: Some(&layer),
                     trail: Some(&mesh),
-                    notice: with_notice.then_some(&notice),
+                    ..overlay
                 },
             );
             read_framebuffer(renderer)
@@ -2878,7 +2887,7 @@ fn opacity_modes_apply_alpha_per_layer() {
             (origin.1 + panel.y + 1) as u32,
         );
 
-        let opaque = draw(Transparency::OPAQUE, false);
+        let opaque = draw(Transparency::OPAQUE, plain);
         let clear = [40, 40, 40, 255];
         let expected = [
             ("text ink", [220, 220, 220, 255]),
@@ -2899,7 +2908,7 @@ fn opacity_modes_apply_alpha_per_layer() {
         }
         let trail_pixel = px(&opaque, cell(2, 6).0, cell(2, 6).1);
         assert_ne!(trail_pixel, clear, "the trail is drawn at its probe");
-        let opaque_notice = draw(Transparency::OPAQUE, true);
+        let opaque_notice = draw(Transparency::OPAQUE, diagnostic);
         assert_eq!(
             px(&opaque_notice, notice_probe.0, notice_probe.1),
             [35, 29, 23, 255]
@@ -2911,13 +2920,13 @@ fn opacity_modes_apply_alpha_per_layer() {
             mode(1.0, OpacityMode::Everything),
             mode(1.0, OpacityMode::Background),
         ] {
-            assert_eq!(draw(full, false), opaque, "{full:?}");
-            assert_eq!(draw(full, true), opaque_notice, "{full:?}");
+            assert_eq!(draw(full, plain), opaque, "{full:?}");
+            assert_eq!(draw(full, diagnostic), opaque_notice, "{full:?}");
         }
 
         // Background mode: only the default background and default padding
         // show through; every other layer stays solid.
-        let background = draw(mode(0.5, OpacityMode::Background), false);
+        let background = draw(mode(0.5, OpacityMode::Background), plain);
         let see_through = px(&background, cell(1, 9).0, cell(1, 9).1);
         let has_alpha = see_through[3] < 255;
         for channel in 0..3 {
@@ -2937,7 +2946,7 @@ fn opacity_modes_apply_alpha_per_layer() {
 
         // Everything mode: every layer, including padding, the trail and the
         // overlay layer, is scaled evenly by the opacity.
-        let everything = draw(mode(0.5, OpacityMode::Everything), false);
+        let everything = draw(mode(0.5, OpacityMode::Everything), plain);
         for (name, at) in probes {
             let (before, after) = (px(&opaque, at.0, at.1), px(&everything, at.0, at.1));
             let channels = if has_alpha { 4 } else { 3 };
@@ -2950,6 +2959,16 @@ fn opacity_modes_apply_alpha_per_layer() {
             }
         }
 
+        let startup = draw(mode(0.5, OpacityMode::Everything), splash);
+        let sample = px(&startup, notice_probe.0, notice_probe.1);
+        for (actual, expected) in
+            sample
+                .into_iter()
+                .zip([18, 15, 12, if has_alpha { 128 } else { 255 }])
+        {
+            assert!(actual.abs_diff(expected) <= 1, "splash pixel {sample:?}");
+        }
+
         // The Yinz switch notice is drawn after the fade and stays solid in
         // every mode, so failure guidance remains readable.
         for transparency in [
@@ -2957,7 +2976,11 @@ fn opacity_modes_apply_alpha_per_layer() {
             mode(0.5, OpacityMode::Everything),
         ] {
             assert_eq!(
-                px(&draw(transparency, true), notice_probe.0, notice_probe.1),
+                px(
+                    &draw(transparency, diagnostic),
+                    notice_probe.0,
+                    notice_probe.1
+                ),
                 [35, 29, 23, 255],
                 "{transparency:?}"
             );
