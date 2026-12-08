@@ -487,7 +487,8 @@ plugin configuration or secrets.
     **Latest**. Previous and original runs open as stored runs, marked by
     `&bind=0` in the hash: they are read without the live agent, show a
     "stored run" banner and offer no actions.
-- **Composer**: a prompt box with a **Past prompts** sheet. Prompting is hidden
+- The **Composer** has a prompt box and a **Past prompts** sheet. Press **Enter**
+  to send the draft or **Shift+Enter** to insert a newline. Prompting is hidden
   when no live agent is bound and disabled with the native reason when
   `can_prompt` is false. A message sent while an earlier prompt to the same agent
   still awaits acknowledgement stays at "Sending…" until native releases it. A

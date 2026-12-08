@@ -4798,15 +4798,26 @@ async function composerKeyboard(open) {
   await until('enabled composer', () => page.evaluate(() => { const e = document.getElementById('composer-input'); return e && !e.disabled; }));
   await page.evaluate(() => document.activeElement && document.activeElement.blur());
   await tabUntil(page, 'composer-input', { max: 120 });
-  const draft = 'Run the focused tests';
-  await page.keyboard.type(draft);
+  const draft = 'Run the focused tests\nReport the results';
+  await page.keyboard.type('Run the focused tests');
+  const input = page.locator('#composer-input');
+  await input.dispatchEvent('keydown', { key: 'Enter', isComposing: true });
+  await input.dispatchEvent('keydown', { key: 'Enter', repeat: true });
+  await page.keyboard.press('Shift+Enter');
+  await page.keyboard.type('Report the results');
+  check(await valueOf(page, '#composer-input') === draft && fx.count('/api/agent/prompt') === 0,
+    'Shift+Enter did not preserve the multiline draft');
   await page.keyboard.press('Tab');
   check((await activeId(page)) === 'composer-send', 'Tab from the composer did not reach Send');
+  await page.keyboard.press('Shift+Tab');
+  check((await activeId(page)) === 'composer-input', 'Shift+Tab from Send did not reach the composer');
   await page.keyboard.press('Enter');
   await until('prompt request', () => fx.count('/api/agent/prompt') === 1);
   const body = fx.bodies('/api/agent/prompt')[0];
   check(body.text === draft && JSON.stringify(body.agent) === JSON.stringify(REF7) && UUID.test(body.submission_id), 'prompt body mismatch');
   await until('draft cleared after submitted', async () => (await valueOf(page, '#composer-input')) === '');
+  await input.press('Enter');
+  check(await input.inputValue() === '' && fx.count('/api/agent/prompt') === 1, 'Enter changed or submitted an empty draft');
   // Past prompts sheet by keyboard, with focus restored to its opener.
   await page.focus('#composer-input');
   await page.keyboard.press('Shift+Tab');
@@ -4823,6 +4834,9 @@ async function composerKeyboard(open) {
   check(!(await exists(page, '#sheet-prompts')), 'prompts sheet still open');
   check((await activeId(page)) === 'composer-prompts', 'focus not restored to Past prompts');
   check(fx.count('/api/agent/prompt') === 1, 'picking a prompt sent it');
+  await tabUntil(page, 'composer-send', { max: 3 });
+  await page.keyboard.press('Enter');
+  await until('Send button submits the picked prompt', () => fx.bodies('/api/agent/prompt')[1]?.text === 'Commit the change');
 }
 
 async function answerQuestion(open) {

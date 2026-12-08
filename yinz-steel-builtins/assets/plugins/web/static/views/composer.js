@@ -141,6 +141,15 @@ export function Composer({ env, live, target, enabled, onTargetChanged }) {
   }
   const blocked = !target || !enabled || !canPrompt;
   const sendProblem = target ? env.submissions.sendProblem(target, { canPrompt: canPrompt && enabled, reason }) : 'No live agent.';
+  const sendDisabled = blocked || !!sendProblem;
+
+  function onKeyDown(event) {
+    if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
+    // Some IMEs report keyCode 229 while committing text even after compositionend.
+    if (event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    if (!event.repeat && !sendDisabled) void send();
+  }
 
   return html`<div class="composer" id="composer">
     ${persistence ? html`<p class="submission-panel submission-persistence" id="submission-persistence" role="alert">
@@ -182,9 +191,9 @@ export function Composer({ env, live, target, enabled, onTargetChanged }) {
       <label class="visually-hidden" for="composer-input">Prompt</label>
       <textarea id="composer-input" class="composer-input" rows=${rowsFor(draft)} value=${draft} disabled=${blocked}
         autocomplete="off" autocapitalize="sentences" spellcheck="true"
-        onInput=${(e) => target && env.submissions.setDraft(target, e.currentTarget.value)}></textarea>
+        onKeyDown=${onKeyDown} onInput=${(e) => target && env.submissions.setDraft(target, e.currentTarget.value)}></textarea>
       <button type="button" class=${cx('button', 'button-primary', 'composer-send')} id="composer-send"
-        disabled=${blocked || !!sendProblem} title=${sendProblem || 'Send'} onClick=${send}>Send</button>
+        disabled=${sendDisabled} title=${sendProblem || 'Send'} onClick=${send}>Send</button>
     </div>
     ${prompts && !blocked ? html`<${PromptsSheet} env=${env} onPick=${pick} onClose=${() => setPrompts(false)} />` : null}
   </div>`;
