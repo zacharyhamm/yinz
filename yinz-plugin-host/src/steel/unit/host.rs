@@ -472,7 +472,8 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
                 | "notification-policy.scm"
                 | "palette-table.scm"
                 | "marker-project.scm"
-                | "web-custom.scm" => PaneDeclaration::None,
+                | "web-custom.scm"
+                | "web-sections.scm" => PaneDeclaration::None,
                 other => panic!("{folder}/{other} has no expected pane declaration"),
             };
             let source = std::fs::read_to_string(&path).unwrap();
@@ -483,7 +484,7 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
         }
     }
     assert_eq!(
-        checked, 16,
+        checked, 17,
         "every fixture and example entry file was classified"
     );
 }

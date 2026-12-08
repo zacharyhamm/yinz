@@ -556,3 +556,57 @@
     (yinz-web-page "/login" "text/html; charset=utf-8" (lambda () (yinz-web-hook "document" (%web-app-context "login"))))
     (set! %web-app-installed #t))
   json-null)
+
+;; ---------------------------------------------------------------- sections
+;; Opt-in sections add a navigation entry, #/s/<id> deep links and a
+;; same-origin module to the standard app. Only id, label and module enter the
+;; public bootstrap; error messages are fixed and never echo input.
+(define %web-app-sections '())
+(define %web-app-max-sections 8)
+(define (%web-app-section-id? id)
+  (and (string? id) (regex-match? (regex "^[a-z][a-z0-9-]{0,31}$") id)))
+(define (%web-app-section-label? label)
+  (and (%web-app-text? label 128 '()) (>= (string-length label) 1) (<= (string-length label) 32)
+    (not (%web-app-blank? label))))
+(define (%web-app-section-module? path)
+  (and (string? path) (<= (utf8-length path) 256)
+    (regex-match?
+      (regex "^/static/plugins/(?:[A-Za-z0-9_~-][A-Za-z0-9._~-]*/)+[A-Za-z0-9_~-][A-Za-z0-9._~-]*\\.js$")
+      path)))
+(define (%web-app-with-sections config sections)
+  (define base (hash-remove config "sections"))
+  (if (null? sections) base
+    (hash-insert base "sections"
+      (map (lambda (s) (hash "id" (vector-ref s 0) "label" (vector-ref s 1) "module" (vector-ref s 2))) sections))))
+(define (yinz-web-agent-section id options)
+  (when %web-republishing (error "hook mutation during publication"))
+  (unless %web-app-installed (error "standard agent app is not installed"))
+  (unless (hash? options) (error "invalid section options"))
+  (define label (%async-get options "label" #f))
+  (define module (%async-get options "module" #f))
+  (unless (%web-app-section-id? id) (error "invalid section id"))
+  (unless (%web-app-section-label? label) (error "invalid section label"))
+  (unless (%web-app-section-module? module) (error "invalid section module"))
+  (define entry (vector id label module))
+  (define existing? (ormap (lambda (s) (equal? id (vector-ref s 0))) %web-app-sections))
+  (when (and (not existing?) (>= (length %web-app-sections) %web-app-max-sections))
+    (error "too many sections"))
+  (define next (if existing?
+      (map (lambda (s) (if (equal? id (vector-ref s 0)) entry s)) %web-app-sections)
+      (append %web-app-sections (list entry))))
+  (define previous-config %web-app-config)
+  (define previous-sections %web-app-sections)
+  (set! %web-app-sections next)
+  (set! %web-app-config (%web-app-with-sections previous-config next))
+  ;; Publication is page by page, so a later page can fail after an earlier one
+  ;; was sent. Roll Scheme state back, restore the host when possible, and
+  ;; re-raise the original failure.
+  (with-handler
+    (lambda (failure)
+      (set! %web-app-sections previous-sections)
+      (set! %web-app-config previous-config)
+      (with-handler (lambda (_) (yinz-log "web section: restoring publication failed"))
+        (%web-republish %web-pages))
+      (raise-error failure))
+    (%web-republish %web-pages))
+  json-null)

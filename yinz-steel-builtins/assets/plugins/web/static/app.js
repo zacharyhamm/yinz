@@ -4,10 +4,11 @@ import {
   saveReturn, setNotice, takeNotice, logoutNotice, createPoller,
 } from './api.js';
 import { createSubmissions } from './submission.js';
-import { cardDetail, detailCardRow, peerRow, parseHash, entryState, groupHash } from './app-route.js';
+import { cardDetail, detailCardRow, peerRow, parseHash, entryState, groupHash, validSectionPath } from './app-route.js';
 import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, usePoller, cx } from './views/ui.js';
 import { groupAgents, visibleListCardControl, visibleListPosition, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
+import { SectionPage } from './views/section.js';
 import { useNotifications } from './views/notifications.js';
 import { useSiriOperation } from './views/siri.js';
 import { TimelineCache } from './timeline.js';
@@ -85,6 +86,18 @@ markEntry();
 const wideLayout = window.matchMedia('(min-width: 720px)');
 const desktopLayout = window.matchMedia('(min-width: 1100px)');
 const currentTier = () => desktopLayout.matches ? 'desktop' : wideLayout.matches ? 'split' : 'phone';
+const tiers = {
+  current: currentTier,
+  subscribe(listener) {
+    wideLayout.addEventListener('change', listener);
+    desktopLayout.addEventListener('change', listener);
+    return () => {
+      wideLayout.removeEventListener('change', listener);
+      desktopLayout.removeEventListener('change', listener);
+    };
+  },
+};
+const sectionById = (id) => config.sections.find((section) => section.id === id);
 
 // Promoting a preview to its detail URL keeps the mounted controls. A change
 // of run keeps the controls only when the mounted store has already retargeted.
@@ -263,7 +276,7 @@ function AgentPages({ route, env }) {
       desktop=${desktop} resizePosition=${position?.route === route ? position : null} consumeResizePosition=${consumeResizePosition}
       peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer} />`}
     ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit}
-      showBack=${!wide}
+      showBack=${!wide} sectionReturn=${explicit ? route.sectionReturn : null}
       groupKey=${wide ? selected?.key : detailGroupKey}
       setWaitingForLaunch=${setDetailWait} reportRetarget=${visit.retarget}
       storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}
@@ -275,11 +288,18 @@ function currentRoute() {
   const hash = window.location.hash;
   const state = window.history.state;
   const home = hash === '#/' ? state?.yinzHome : undefined;
+  const parsed = parseHash(hash, config.sections);
+  // A Timeline opened from a section returns to it while that entry lasts.
+  const origin = parsed.view === 'detail' ? state?.yinzSection : null;
+  const originSection = origin && typeof origin === 'object' ? sectionById(origin.id) : null;
+  const sectionReturn = originSection && (origin.path === '' || validSectionPath(origin.path))
+    ? { id: originSection.id, label: originSection.label, path: origin.path } : null;
   return {
-    ...parseHash(hash),
+    ...parsed,
     hash,
     entry: state?.yinzIndex,
     lineage: state?.yinzLineage,
+    sectionReturn,
     preferredGroupKey: home?.preferredGroupKey,
     // Request IDs start over on reload. The first successful read can settle this entry.
     homeAfter: home ? (home.documentId === documentId ? home.after : 0) : undefined,
@@ -295,6 +315,8 @@ function App({ initialNotice }) {
   const [logoutProgress, setLogoutProgress] = useState('');
   const handleHash = useRef(null);
   const navigationVersion = useRef(0);
+  const shownView = useRef(route.view);
+  shownView.current = route.view;
   useLayoutEffect(() => {
     let outgoingScroll;
     let sameHashFrame = 0;
@@ -311,7 +333,9 @@ function App({ initialNotice }) {
       const position = capturedScroll ?? (pushed ? visibleListPosition() : null);
       if (position) listScroll.set(previousEntry, position);
       lastHash = hash;
-      setRoute({ ...currentRoute(), navigation: { pushed, position: listScroll.get(lastEntry) } });
+      // `from` names the view being left, so views can move focus when the
+      // control that navigated is gone (sections, and Agents or Timeline after one).
+      setRoute({ ...currentRoute(), navigation: { pushed, position: listScroll.get(lastEntry), from: shownView.current } });
     }
     function onPop() {
       // Native restoration runs after popstate, while the outgoing group is still rendered.
@@ -347,17 +371,20 @@ function App({ initialNotice }) {
     notice,
     clearNotice: () => setNoticeText(''),
     toast: (text) => setToast({ text: String(text), at: Date.now() }),
-    pushHash: (hash, lineage) => {
+    pushHash: (hash, lineage, section) => {
       window.location.hash = hash;
-      if (lineage) window.history.replaceState({ ...window.history.state, yinzLineage: lineage }, '', hash);
+      if (lineage || section) {
+        const marks = { ...(lineage ? { yinzLineage: lineage } : {}), ...(section ? { yinzSection: section } : {}) };
+        window.history.replaceState({ ...window.history.state, ...marks }, '', hash);
+      }
       handleHash.current?.();
     },
     replaceHash: (hash, { homeAfter, preferredGroupKey } = {}) => {
       const state = { ...window.history.state };
       if (window.location.hash === hash && homeAfter === undefined && !state.yinzHome) return;
       if (window.location.hash !== hash) {
-        const before = parseHash(window.location.hash);
-        const after = parseHash(hash);
+        const before = parseHash(window.location.hash, config.sections);
+        const after = parseHash(hash, config.sections);
         const sameDetail = before.view === 'detail' && after.view === 'detail' &&
           before.id === after.id && before.bind === after.bind;
         if (!sameDetail) listScroll.delete(lastEntry);
@@ -380,8 +407,11 @@ function App({ initialNotice }) {
       toLogin(logoutNotice({ ...r, all }));
     },
   };
+  const section = route.view === 'section' ? sectionById(route.id) : null;
   return html`<div class="app">
-    <${AgentPages} route=${route} env=${env} />
+    ${section
+      ? html`<${SectionPage} env=${env} route=${route} section=${section} tiers=${tiers} />`
+      : html`<${AgentPages} route=${route} env=${env} />`}
     <div class="toast-stack">
       <div class=${cx('toast', toast && 'toast-visible')} id="toast" role="status">${toast?.text || ''}</div>
       <div class=${cx('toast logout-progress', logoutProgress && 'toast-visible')} id="logout-progress" role="status">${logoutProgress}</div>

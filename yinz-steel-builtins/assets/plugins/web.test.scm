@@ -98,7 +98,9 @@
             "\"list_ms\":3000" "\"tail_ms\":2000" "\"usage_ms\":60000" "\"screen_ms\":250"
             "\"quick_keys\":[\"1\",\"2\",\"3\",\"enter\",\"esc\",\"up\",\"down\"]" "\"get_ms\":10000" "\"post_ms\":45000"))
         (assert (not (w-contains? body "<script>x")))
-        (assert (not (w-contains? body "do-not-publish")))) '("/" "/login"))
+        (assert (not (w-contains? body "do-not-publish")))
+        ;; The default app registers no sections, so its bootstrap has no key for them.
+        (assert (not (w-contains? body "\"sections\"")))) '("/" "/login"))
     (assert (w-contains? (w-page "/") "<div id=\"app\"></div>"))
     (assert (w-contains? (w-page "/") "<script src=\"/static/app.js\" type=\"module\"></script>"))
     (for-each (lambda (part) (assert (w-contains? (w-page "/login") part) part))
@@ -546,3 +548,36 @@
     (define healthy (w-get "/api/prompts"))
     (w-ok (hash "prompts" '()))
     (assert-equal (w-status healthy) 200)))
+
+;; The section fixture waits for RunCommands like any file plugin, so it loads
+;; only after the permission result arrives.
+(define (w-load-sections configuration)
+  (test-load-plugin "./testing-fixtures/web-sections.scm"
+    (hash "grants" '("RunCommands") "configuration" configuration
+      "replies" (hash "RequestPluginPermissions" json-null "HttpAssets" json-null "HttpPublish" json-null)))
+  (test-stub "HttpRespond" json-null)
+  (test-stub "AgentView" json-null)
+  (test-stub "Subscribe" json-null)
+  (test-stub "SetTimeout" json-null))
+
+(test "a section wrapper publishes nested assets and registered sections only" (lambda ()
+    (w-load-sections (hash "title" "Lab" "secret" "do-not-publish"))
+    (assert-equal (t-named "HttpPublish") '())
+    (assert-equal (t-named "HttpAssets") '())
+    (test-event (hash "PermissionRequestResult" "Granted"))
+    (assert-equal (map (lambda (c) (hash-ref (hash-ref c "HttpAssets") "prefix")) (t-named "HttpAssets"))
+      '("/static/" "/static/plugins/fixture/"))
+    (assert-equal (hash-ref (hash-ref (cadr (t-named "HttpAssets")) "HttpAssets") "directory") "static/web-sections")
+    ;; Installation, then one republication per registered section.
+    (assert-equal (length (t-named "HttpPublish")) (* 2 9))
+    (for-each (lambda (path)
+        (define body (w-page path))
+        (for-each (lambda (part) (assert (w-contains? body part) part))
+          (list "\"sections\":[" "\"id\":\"fixture\"" "\"label\":\"Fixture\"" "\"module\":\"/static/plugins/fixture/main.js\""
+            "\"id\":\"fixture-broken\"" "\"module\":\"/static/plugins/fixture/broken.js\""
+            "\"label\":\"Fixture section with long name 8\"" "\"title\":\"Lab\""))
+        (assert (not (w-contains? body "do-not-publish")))
+        (assert (not (w-contains? body "secret")))) '("/" "/login"))
+    (define id (w-get "/api/fixture-section/status"))
+    (assert-equal (w-status id) 200)
+    (assert-equal (w-body id) (hash "label" "phone"))))

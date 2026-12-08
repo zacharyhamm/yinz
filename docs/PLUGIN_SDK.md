@@ -1444,7 +1444,127 @@ send `HttpAssets`, `HttpPublish` and `AgentView`.
 Each define or wrap republishes both pages. Wrappers apply to later requests;
 wrapping `agent-list` or `agent-row` changes `/api/agents` replies, not cached
 data in open browsers. Additional files need their own prefix through
-`yinz-web-assets` (`/static/` belongs to the app); add stylesheets by wrapping
+`yinz-web-assets`. `/static/` belongs to the app, but a nested prefix under
+`/static/plugins/<name>/` is yours: the longest matching prefix wins, so the
+app's files stay served. Add stylesheets by wrapping
 `document` and appending to `ctx`'s `styles`. The native CSP still applies:
 same-origin external scripts only, no inline scripts or styles, and
 `form-action 'none'`, so forms submit through `fetch`.
+
+#### Adding a section
+
+A wrapper can add its own page to the app, with an entry in the app's
+navigation and deep links of its own. Agents stays the default destination and
+is listed first.
+
+```scheme
+(define (load configuration)
+  (yinz-then (yinz-wait-for-permissions '("RunCommands")) (lambda (_)
+    (yinz-web-agent-app configuration)
+    (yinz-web-assets "/static/plugins/lab/" "static/lab")
+    (yinz-web-agent-section "lab"
+      (hash "label" "Lab" "module" "/static/plugins/lab/main.js")))))
+;; Section data goes through authenticated routes, like every /api path.
+(yinz-web-route "GET" "/api/lab/runs" (lambda (request) (yinz-web-json (hash "runs" '()))))
+```
+
+`(yinz-web-agent-section id options)` registers a section and republishes both
+pages. Call it after `yinz-web-agent-app`; before installation it raises
+`standard agent app is not installed`, and from a hook during publication it
+raises `hook mutation during publication`. Its arguments must be:
+
+- `id`: 1–32 characters matching `^[a-z][a-z0-9-]*$`. It names the section's
+  links, `#/s/<id>` and `#/s/<id>/<path>`.
+- `label`: the navigation text, 1–32 characters, not blank, with no control
+  characters.
+- `module`: a frozen same-origin path under `/static/plugins/`, such as
+  `/static/plugins/lab/main.js`. Each segment uses `A-Z a-z 0-9 . _ ~ -`
+  and cannot start with `.`, so `.` and `..` are rejected. The path ends in
+  `.js` and is at most 256 bytes. Absolute URLs, `//`, queries, fragments and
+  backslashes are rejected.
+
+A plugin can register up to eight sections. Registering an existing id again
+replaces it in place, keeping its position, so a retried `load` is
+deterministic. Errors are fixed messages that never repeat the input. Only
+each section's id, label and module enter the public page bootstrap (as
+`sections`, present only when at least one section exists). No other
+configuration is published, and the builtin `web` plugin registers none.
+
+Publication sends one page at a time. If publishing fails, the call raises the
+original error, keeps the previous section list and bootstrap, and republishes
+the previous pages so that pages already sent are restored. If that restoring
+publication fails too, it is logged and the pages converge at the next
+successful publication, as with hook changes.
+
+Assets count against the four-prefix budget of `yinz-web-assets`, and the
+app's `/static/` is one of them. Prefixes under `/static/` also stay inside the
+listener's public rate limit. Style a section by wrapping `document` and
+appending a stylesheet to `styles`; the CSP allows no inline styles.
+
+The app loads the module on demand with `import()`, which the unchanged CSP
+(`script-src 'self'`) allows for same-origin files. The module exports
+`mount`:
+
+```js
+// static/lab/main.js
+export function mount(element, ctx) {
+  const list = element.ownerDocument.createElement('ul');
+  element.append(list);
+  async function load() {
+    const reply = await ctx.api.get('/api/lab/runs');
+    if (!reply.ok || ctx.signal.aborted) return;
+    list.replaceChildren(...reply.data.runs.map((run) => {
+      const item = element.ownerDocument.createElement('li');
+      item.textContent = run.name;
+      return item;
+    }));
+  }
+  load();
+  return {
+    update({ path }) { /* ctx.route.path is already path */ },
+    unmount() { list.remove(); },
+  };
+}
+```
+
+`mount(element, ctx)` may return nothing, a cleanup function, or an object with
+optional `unmount()` and `update({ path })`. When only the subpath changes, the
+app calls `update`; without it, the app unmounts the module and mounts it
+again. Leaving the section unmounts it. `ctx` is frozen and is the only
+supported interface; importing the app's own modules is possible because they
+are same-origin, but they are not a stable API.
+
+| `ctx` member | Meaning |
+|---|---|
+| `api.get(path, options)`, `api.post(path, body, options)` | The signed-in app's requests: same token, authorization generation and 401 handling, so an expired sign-in returns to `/login` and back. `path` must start with `/api/`; `options` accepts only `signal` and `timeoutMs` (1–300 s). Results are `{ ok, status, data, … }` as in the app. |
+| `section` | `{ id, label }`. |
+| `route.path` | The current subpath, exactly as stored in the URL (`''` at `#/s/<id>`). |
+| `navigate(path, { replace })` | Push (or replace) `#/s/<id>/<path>`; `''` opens the section's root. Throws `TypeError` for a path outside the grammar below. |
+| `openAgents()` | Open Agents. |
+| `openTimeline({ id, run, bind })` | Open an agent's Timeline as the built-in cards do (`bind` defaults to `true`; `false` reads a stored run). The Timeline shows **Back to** the section at every width. |
+| `config.title` | The app title. |
+| `visibility` | `isHidden()` and `subscribe(listener)` for page visibility; subscriptions end at unmount. |
+| `toast(text)` | Show the app's toast. |
+| `signal` | An `AbortSignal` that aborts at unmount. It is passed to every `ctx.api` request. |
+
+After unmount, `navigate`, `openAgents`, `openTimeline`, `toast` and new
+`visibility` subscriptions do nothing, so a stale module cannot navigate.
+
+Subpaths are `/`-separated segments of `A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + ,
+; = : @` and `%XX` escapes with two hex digits, at most 1024 characters, with no
+empty segments. Browsers store these characters unchanged, so reload, browser
+Back and Forward, and signing in again restore the exact path. Build segments
+with `encodeURIComponent` and read them with `decodeURIComponent`.
+
+Section links behave like the built-in views: they use the same history
+entries, the same in-app Back and the same sign-out return. A link to an
+unregistered id, or with a malformed path, opens Agents. If the module fails
+to load, does not export `mount`, or throws from `mount`, `update` or cleanup,
+the page shows an error with **Back to Agents** and **Reload** instead of a
+blank app. Browsers cache a failed module load for the page, so recovery is a
+reload.
+
+When the user enters a section, from the navigation or by Back or Forward,
+the app focuses the section's main region (`#section-main`). Loads, reloads
+and subpath changes leave focus alone, so a module that wants a different
+starting point can focus it in `mount`.

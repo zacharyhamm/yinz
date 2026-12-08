@@ -32,6 +32,42 @@ function boundedInt(value, fallback, min, max) {
   return Number.isInteger(value) && value >= min && value <= max ? value : fallback;
 }
 
+// Plugin sections (see yinz-web-agent-section). The SDK validates registrations;
+// these checks repeat its rules because a wrapper can rewrite the bootstrap.
+export const MAX_SECTIONS = 8;
+const SECTION_ID = /^[a-z][a-z0-9-]{0,31}$/;
+const SECTION_MODULE = /^\/static\/plugins\/(?:[A-Za-z0-9_~-][A-Za-z0-9._~-]*\/)+[A-Za-z0-9_~-][A-Za-z0-9._~-]*\.js$/;
+// C0, DEL and C1 controls, as in the SDK's text checks.
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+export function validSectionId(id) {
+  return typeof id === 'string' && SECTION_ID.test(id);
+}
+
+function validSectionLabel(label) {
+  if (typeof label !== 'string') return false;
+  const length = [...label].length;
+  return length >= 1 && length <= 32 && !CONTROL.test(label) && label.trim() !== '';
+}
+
+function validSectionModule(module) {
+  return typeof module === 'string' && module.length <= 256 && SECTION_MODULE.test(module);
+}
+
+function normalizeSections(raw) {
+  if (!Array.isArray(raw)) return [];
+  const sections = [];
+  for (const entry of raw) {
+    if (sections.length >= MAX_SECTIONS) break;
+    if (!entry || typeof entry !== 'object') continue;
+    const { id, label, module } = entry;
+    if (!validSectionId(id) || !validSectionLabel(label) || !validSectionModule(module)) continue;
+    if (sections.some((section) => section.id === id)) continue;
+    sections.push(Object.freeze({ id, label, module }));
+  }
+  return Object.freeze(sections);
+}
+
 /** Accept only the public bootstrap whitelist; anything malformed falls back to defaults. */
 export function normalizeConfig(raw) {
   const c = raw && typeof raw === 'object' ? raw : {};
@@ -54,6 +90,7 @@ export function normalizeConfig(raw) {
       get_ms: boundedInt(timeouts.get_ms, d.timeouts.get_ms, 1000, 120000),
       post_ms: boundedInt(timeouts.post_ms, d.timeouts.post_ms, 1000, 300000),
     },
+    sections: normalizeSections(c.sections),
   };
 }
 

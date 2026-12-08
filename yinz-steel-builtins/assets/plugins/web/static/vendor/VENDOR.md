@@ -70,8 +70,8 @@ sed -e 's|from"preact"|from"./preact.module.js"|' \
     -e '/^\/\/# sourceMappingURL=hooks\.module\.js\.map$/d' package/hooks/dist/hooks.module.js > hooks.module.js
 ```
 
-The resulting import graph uses relative specifiers only and contains no dynamic
-imports, `eval` or `new Function` (checked by `yinz-steel-builtins/src/unit/web/api.test.mjs`).
+The vendored files use relative specifiers only and contain no dynamic imports,
+`eval` or `new Function` (checked by `yinz-steel-builtins/src/unit/web/api.test.mjs`).
 
 The xterm ESM build uses the registered `yinz-xterm-style` element for its three
 dynamic stylesheets so the renderer can install constructed stylesheets under

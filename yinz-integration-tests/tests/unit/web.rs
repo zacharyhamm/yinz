@@ -2231,20 +2231,9 @@ fn web_builtin_manage_agent_routes() {
     session.quit();
 }
 
-#[test]
-#[ignore = "needs the test-only Playwright package and Firefox; see docs/PLUGIN_TESTING.md"]
-fn web_builtin_browser_phone_flows() {
-    use std::{
-        process::{Command, Stdio},
-        sync::mpsc,
-    };
-    // A real Playwright Firefox drives the builtin frontend on the same default-builtin HTTP
-    // session as web_builtin_production_http: the native listener, password login, bearer
-    // sessions, logout, frozen pages and assets stay live. run.mjs intercepts only the agent-data
-    // routes with labelled deterministic fixtures, replaying each bearer against the live
-    // /api/session. Ignored by default, so the unfiltered integration suite and `cargo x ci check`
-    // never need the tooling; when selected with `--run-ignored only`, missing tooling fails with
-    // the provisioning command and never skips.
+/// The worktree root, the browser package and the provisioned Playwright browsers.
+/// Missing tooling fails with the provisioning command and never skips.
+fn browser_tooling() -> (PathBuf, PathBuf, std::ffi::OsString) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -2271,38 +2260,26 @@ fn web_builtin_browser_phone_flows() {
             root.display()
         )
     });
+    (root, package, browsers)
+}
 
-    yinz_integration_tests::test_env::init();
-    let dir = private_data();
-    set(dir.path());
-    let checkout = tempfile::tempdir().unwrap();
-    let docs = checkout.path().join("docs");
-    std::fs::create_dir(&docs).unwrap();
-    std::fs::write(
-        docs.join("guide & notes.md"),
-        "First line\n<b>File contents</b>\n",
-    )
-    .unwrap();
-    seed_run(
-        dir.path(),
-        "retained-session",
-        1,
-        Some(checkout.path()),
-        "See [the guide](docs/guide%20%26%20notes.md#L2) and docs/missing.md.",
-    );
-    let records = Records::new(dir.path().to_owned());
-    let mut session = TestRunner::new(TERMINAL_SIZE)
-        .with_data_dir(dir.path().to_owned())
-        .with_config("web { enabled true; port 0; }")
-        .start();
-    let _terminal = claim_first_terminal_and_wait_for_prompt(&session);
-    let addr = records.serving(session.session_name());
-    wait_public(addr, "/", r#"<div id="app"></div>"#);
-    wait_public(addr, "/login", r#"id="login-form""#);
-
+/// Run run.mjs against `addr`, quit the session and assert that every scenario passed.
+fn run_browser_checks(
+    tooling: (PathBuf, PathBuf, std::ffi::OsString),
+    addr: SocketAddr,
+    arguments: &[&str],
+    mut session: yinz_integration_tests::TestSession,
+    records: Records,
+) {
+    use std::{
+        process::{Command, Stdio},
+        sync::mpsc,
+    };
+    let (root, package, browsers) = tooling;
     let mut child = Command::new("node")
         .arg(package.join("run.mjs"))
         .arg(format!("http://{addr}"))
+        .args(arguments)
         .current_dir(&root)
         .env("PLAYWRIGHT_BROWSERS_PATH", &browsers)
         .env_remove("YINZ_WEB_PASSWORD")
@@ -2323,10 +2300,11 @@ fn web_builtin_browser_phone_flows() {
     let waiter = std::thread::spawn(move || {
         let _ = done.send(child.wait_with_output());
     });
-    // run.mjs bounds every wait itself; this deadline only reaps a wedged browser. SIGTERM lets
-    // it close Firefox before exiting.
+    // run.mjs bounds every wait itself; this deadline only reaps a wedged browser, so it sits
+    // well above the default suite's runtime (about 10 minutes on a busy machine; split it with
+    // YINZ_WEB_BROWSER_SHARD=k/n). SIGTERM lets it close Firefox before exiting.
     let output = finished
-        .recv_timeout(Duration::from_secs(600))
+        .recv_timeout(Duration::from_secs(1200))
         .unwrap_or_else(|_| {
             let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
             finished
@@ -2345,6 +2323,152 @@ fn web_builtin_browser_phone_flows() {
         "browser phone flows failed ({}):\n{stdout}\n{stderr}",
         output.status
     );
+}
+
+#[test]
+#[ignore = "needs the test-only Playwright package and Firefox; see docs/PLUGIN_TESTING.md"]
+fn web_builtin_browser_phone_flows() {
+    // A real Playwright Firefox drives the builtin frontend on the same default-builtin HTTP
+    // session as web_builtin_production_http: the native listener, password login, bearer
+    // sessions, logout, frozen pages and assets stay live. run.mjs intercepts only the agent-data
+    // routes with labelled deterministic fixtures, replaying each bearer against the live
+    // /api/session. Ignored by default, so the unfiltered integration suite and `cargo x ci check`
+    // never need the tooling; when selected with `--run-ignored only`, missing tooling fails with
+    // the provisioning command and never skips.
+    let tooling = browser_tooling();
+
+    yinz_integration_tests::test_env::init();
+    let dir = private_data();
+    set(dir.path());
+    let checkout = tempfile::tempdir().unwrap();
+    let docs = checkout.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(
+        docs.join("guide & notes.md"),
+        "First line\n<b>File contents</b>\n",
+    )
+    .unwrap();
+    seed_run(
+        dir.path(),
+        "retained-session",
+        1,
+        Some(checkout.path()),
+        "See [the guide](docs/guide%20%26%20notes.md#L2) and docs/missing.md.",
+    );
+    let records = Records::new(dir.path().to_owned());
+    let session = TestRunner::new(TERMINAL_SIZE)
+        .with_data_dir(dir.path().to_owned())
+        .with_config("web { enabled true; port 0; }")
+        .start();
+    let _terminal = claim_first_terminal_and_wait_for_prompt(&session);
+    let addr = records.serving(session.session_name());
+    wait_public(addr, "/", r#"<div id="app"></div>"#);
+    wait_public(addr, "/login", r#"id="login-form""#);
+    run_browser_checks(tooling, addr, &[], session, records);
+}
+
+/// The checkout's plugin-section fixture as a `file:` web plugin with RunCommands cached.
+fn section_fixture_session(dir: &Path) -> (yinz_integration_tests::TestSession, Records) {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("yinz-steel-builtins/assets/plugins/testing-fixtures/web-sections.scm");
+    let url = format!("file:{}", source.display());
+    let cache_path = yinz_integration_tests::test_env::paths()
+        .permissions_cache()
+        .to_path_buf();
+    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+    let mut cache = yinz_config::permission::PermissionCache::from_path(cache_path);
+    cache.cache(
+        yinz_runtime::plugin_location::parse_plugin_location(&url, None)
+            .unwrap()
+            .to_string(),
+        vec![yinz_types::data::PermissionType::RunCommands],
+    );
+    cache.write_to_file().unwrap();
+    let records = Records::new(dir.to_owned());
+    let session = TestRunner::new(TERMINAL_SIZE)
+        .with_data_dir(dir.to_owned())
+        .with_config(&format!("web {{ enabled true; port 0; plugin {url:?}; }}"))
+        .start();
+    (session, records)
+}
+
+/// The fixture publishes '/' and '/login' once per registration, so earlier
+/// snapshots are served in between. Wait for the last registration on both pages.
+fn wait_sections_published(addr: SocketAddr) {
+    for path in ["/", "/login"] {
+        wait_public(addr, path, r#""id":"filler-8""#);
+    }
+}
+
+#[test]
+fn web_sections_fixture_publishes_bootstrap_nested_assets_and_authenticated_routes() {
+    yinz_integration_tests::test_env::init();
+    let dir = private_data();
+    set(dir.path());
+    let (mut session, records) = section_fixture_session(dir.path());
+    claim_first_terminal_and_wait_for_prompt(&session);
+    let addr = records.serving(session.session_name());
+    wait_sections_published(addr);
+    let page = get(addr, "/");
+    for part in [
+        r#""sections":["#,
+        r#""id":"fixture""#,
+        r#""label":"Fixture""#,
+        r#""module":"/static/plugins/fixture/main.js""#,
+        r#""id":"fixture-broken""#,
+    ] {
+        assert!(page.contains(part), "{part} missing from:\n{page}");
+    }
+    // The native policy is unchanged for a page that registers sections.
+    let csp = "content-security-policy: default-src 'none'; script-src 'self'; worker-src 'self'; \
+               style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; \
+               manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
+    assert!(
+        page.to_ascii_lowercase()
+            .contains(&csp.to_ascii_lowercase()),
+        "{page}"
+    );
+    // Nested asset prefixes resolve by longest match beside the app's /static/.
+    let module = get(addr, "/static/plugins/fixture/main.js");
+    assert!(module.starts_with("HTTP/1.1 200"), "{module}");
+    assert!(
+        module.contains("export function mount(element, ctx)"),
+        "{module}"
+    );
+    let app = get(addr, "/static/app.js");
+    assert!(
+        app.starts_with("HTTP/1.1 200") && app.contains("SectionPage"),
+        "{app}"
+    );
+    assert!(get(addr, "/static/plugins/fixture/missing.js").starts_with("HTTP/1.1 404"));
+    // Section data stays behind the native bearer check.
+    let anonymous = api(addr, "GET", "/api/fixture-section/status", None, "");
+    assert!(anonymous.starts_with("HTTP/1.1 401"), "{anonymous}");
+    let token = login(addr);
+    let signed = api(addr, "GET", "/api/fixture-section/status", Some(&token), "");
+    assert!(signed.starts_with("HTTP/1.1 200"), "{signed}");
+    assert!(signed.ends_with(r#"{"label":"Phone"}"#), "{signed}");
+    session.quit();
+    records.empty();
+}
+
+#[test]
+#[ignore = "needs the test-only Playwright package and Firefox; see docs/PLUGIN_TESTING.md"]
+fn web_builtin_browser_phone_flows_plugin_sections() {
+    // The same live listener and native login as web_builtin_browser_phone_flows, with
+    // the plugin-section fixture wrapping the standard app. run.mjs --suite=sections
+    // leaves /api/fixture-section/* live and intercepts the usual agent-data routes.
+    let tooling = browser_tooling();
+    yinz_integration_tests::test_env::init();
+    let dir = private_data();
+    set(dir.path());
+    let (session, records) = section_fixture_session(dir.path());
+    let _terminal = claim_first_terminal_and_wait_for_prompt(&session);
+    let addr = records.serving(session.session_name());
+    wait_sections_published(addr);
+    run_browser_checks(tooling, addr, &["--suite=sections"], session, records);
 }
 
 fn startup_recovery(method: &str, path: &str, unpublished: bool) {

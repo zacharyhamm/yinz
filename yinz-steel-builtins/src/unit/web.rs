@@ -37,6 +37,13 @@ const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 const ENTRY_MODULES: &[&str] = &["app.js", "login.js"];
 /// JavaScript files intentionally shipped without being imported from an entry module.
 const UNREACHABLE_MODULES: &[&str] = &["sw.js"];
+/// The one audited non-literal `import(`: plugin section modules, whose URLs come
+/// from the normalized bootstrap. See `views/section.js`.
+const AUDITED_DYNAMIC_IMPORT: (&str, &str) = (
+    "views/section.js",
+    "const importSection = (url) => import(url);",
+);
+const NON_LITERAL_IMPORT: &str = "<non-literal dynamic import>";
 
 fn static_dir() -> PathBuf {
     asset_dir().join("web/static")
@@ -298,10 +305,12 @@ fn module_specifiers(source: &str) -> Vec<String> {
     let mut specifiers = Vec::new();
     for pattern in patterns {
         for capture in Regex::new(pattern).unwrap().captures_iter(source) {
-            let specifier = capture.iter().skip(1).flatten().next().map_or_else(
-                || "<non-literal dynamic import>".to_owned(),
-                |m| m.as_str().to_owned(),
-            );
+            let specifier = capture
+                .iter()
+                .skip(1)
+                .flatten()
+                .next()
+                .map_or_else(|| NON_LITERAL_IMPORT.to_owned(), |m| m.as_str().to_owned());
             specifiers.push(specifier);
         }
     }
@@ -345,6 +354,11 @@ fn import_graph(entries: &[&str]) -> Result<BTreeMap<String, Vec<String>>, Strin
         }
         let imports = module_specifiers(&read_static(&module))
             .iter()
+            // Only the audited section loader may import a computed URL; its
+            // single occurrence is pinned by the test below.
+            .filter(|specifier| {
+                !(module == AUDITED_DYNAMIC_IMPORT.0 && *specifier == NON_LITERAL_IMPORT)
+            })
             .map(|specifier| resolve_specifier(&module, specifier))
             .collect::<Result<Vec<_>, _>>()?;
         pending.extend(imports.iter().cloned());
@@ -360,12 +374,44 @@ fn import_graph_is_relative_confined_and_complete() {
     assert_eq!(graph["vendor/hooks.module.js"], ["vendor/preact.module.js"]);
     assert!(graph["views/ui.js"].contains(&"vendor/htm.module.js".to_owned()));
     let reachable: BTreeSet<&str> = graph.keys().map(String::as_str).collect();
+    for module in ["section-host.js", "views/section.js", "views/shell.js"] {
+        assert!(reachable.contains(module), "{module} is not reachable");
+    }
     for path in script_files() {
         assert!(
             reachable.contains(path.as_str()) || UNREACHABLE_MODULES.contains(&path.as_str()),
             "{path} is shipped but not imported from {ENTRY_MODULES:?}"
         );
     }
+}
+
+#[test]
+fn the_only_non_literal_import_is_the_audited_section_loader() {
+    let (audited, definition) = AUDITED_DYNAMIC_IMPORT;
+    let call = Regex::new(r"\bimport\s*\(").unwrap();
+    for path in script_files() {
+        let source = read_static(&path);
+        let calls: Vec<usize> = call.find_iter(&source).map(|found| found.start()).collect();
+        if path != audited {
+            assert!(calls.is_empty(), "{path} uses a dynamic import");
+            continue;
+        }
+        let start = source.find(definition).expect("importSection definition");
+        assert_eq!(calls.len(), 1, "{path} has more than the audited import(");
+        assert!(
+            (start..start + definition.len()).contains(&calls[0]),
+            "{path}: import( outside importSection"
+        );
+        assert_eq!(
+            module_specifiers(&source)
+                .iter()
+                .filter(|specifier| *specifier == NON_LITERAL_IMPORT)
+                .count(),
+            1
+        );
+    }
+    // Outside the audited module, the same specifier still fails resolution.
+    assert!(resolve_specifier("views/list.js", NON_LITERAL_IMPORT).is_err());
 }
 
 #[test]

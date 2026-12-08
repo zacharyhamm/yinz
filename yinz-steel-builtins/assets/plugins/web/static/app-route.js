@@ -2,10 +2,12 @@
 //   #/                                         default agents page
 //   #/g/<encoded JSON [session, group id]>       tab-group agents page
 //   #/a/<encodeURIComponent(id)>?run=<run>&tab=timeline|term|details[&bind=0]
+//   #/s/<section id>[/<path>]                    registered plugin section
 // `bind=0` marks stored-run browsing (previous/original run links), which reads
 // the run without the live agent binding. Routes never carry credentials.
 
 import { isScopedPeer, targetOf, validTarget } from './submission.js';
+import { validSectionId } from './api.js';
 
 export { isScopedPeer };
 
@@ -84,8 +86,40 @@ export function groupHash(key) {
   return `#/g/${encodeURIComponent(key)}`;
 }
 
-export function parseHash(hash) {
+// Section subpaths: '/'-separated segments of URL-safe ASCII and strict %XX
+// escapes. None of these characters is in the WHATWG fragment percent-encode
+// set, so browsers store the hash verbatim and reload or re-login restores the
+// exact path. encodeURIComponent output always matches, and decodeURIComponent
+// never throws on it.
+const SECTION_SEGMENT = /^(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})+$/;
+export const MAX_SECTION_PATH = 1024;
+
+export function validSectionPath(path) {
+  return typeof path === 'string' && path.length >= 1 && path.length <= MAX_SECTION_PATH &&
+    path.split('/').every((segment) => SECTION_SEGMENT.test(segment));
+}
+
+export function sectionHash(id, path = '') {
+  if (!validSectionId(id)) throw new TypeError('invalid section id');
+  if (path === '') return `#/s/${id}`;
+  if (!validSectionPath(path)) throw new TypeError('invalid section path');
+  return `#/s/${id}/${path}`;
+}
+
+function parseSection(text, sections) {
+  const m = /^#\/s\/([^/]*)(?:\/(.*))?$/s.exec(text);
+  if (!m) return null;
+  const [, id, path = ''] = m;
+  const registered = Array.isArray(sections) && sections.some((section) => section?.id === id);
+  if (!registered || !validSectionId(id)) return { view: 'list' };
+  if (m[2] !== undefined && !validSectionPath(path)) return { view: 'list' };
+  return { view: 'section', id, path };
+}
+
+export function parseHash(hash, sections = []) {
   const text = typeof hash === 'string' ? hash : '';
+  const section = parseSection(text, sections);
+  if (section) return section;
   const group = /^#\/g\/([^/?#]+)$/.exec(text);
   if (group) {
     try {

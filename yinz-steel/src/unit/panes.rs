@@ -9,6 +9,9 @@ pub(super) struct Harness {
     pub runtime: Runtime,
     pub commands: Arc<Mutex<Vec<(Value, Value)>>>,
     pub failure: Arc<Mutex<Option<String>>>,
+    /// One-shot failure: `(command, skip)` lets `skip` dispatches of `command`
+    /// through, fails the next one and then clears itself.
+    pub fail_once: Arc<Mutex<Option<(String, usize)>>>,
     pub info: Arc<Mutex<Value>>,
     now: Arc<AtomicU64>,
 }
@@ -18,6 +21,8 @@ impl Harness {
         let sent = commands.clone();
         let failure = Arc::new(Mutex::new(None::<String>));
         let failing = failure.clone();
+        let fail_once = Arc::new(Mutex::new(None::<(String, usize)>));
+        let failing_once = fail_once.clone();
         let info = Arc::new(Mutex::new(json!({"id":7,"is_plugin":false,"exited":false})));
         let pane_info = info.clone();
         let now = Arc::new(AtomicU64::new(0));
@@ -42,6 +47,21 @@ impl Harness {
                 if failing.lock().unwrap().as_deref() == Some(name) {
                     anyhow::bail!("{name} dispatch failed");
                 }
+                {
+                    let mut once = failing_once.lock().unwrap();
+                    let hit = match once.as_mut() {
+                        Some((once_name, skip)) if once_name.as_str() == name => {
+                            let hit = *skip == 0;
+                            *skip = skip.saturating_sub(1);
+                            hit
+                        },
+                        _ => false,
+                    };
+                    if hit {
+                        *once = None;
+                        anyhow::bail!("{name} dispatch failed once");
+                    }
+                }
                 Ok(match name {
                     "OpenCommandPane" | "OpenCommandPaneFloating" => json!({"Terminal":7}),
                     "GetPaneInfo" => pane_info.lock().unwrap().clone(),
@@ -65,6 +85,7 @@ impl Harness {
             runtime,
             commands,
             failure,
+            fail_once,
             info,
             now,
         }

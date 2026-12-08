@@ -158,7 +158,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   opacity: 0; pointer-events: none; transition: opacity 0.2s, transform 0.2s;
 }
 .toast-visible { opacity: 1; transform: none; }
-.toast:not(.toast-visible), .desktop-workbench + .toast-stack .logout-progress {
+.toast:not(.toast-visible), :is(.desktop-workbench, .section-workbench) + .toast-stack .logout-progress {
   position: absolute; clip-path: inset(50%);
 }
 .connecting { padding: 48px 16px; display: grid; gap: 12px; text-align: center; }
@@ -823,3 +823,41 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   overflow-wrap: anywhere;
 }
 [aria-disabled="true"].workbench-siri-action, #workbench-push[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
+
+/* Plugin sections. Below desktop: header, Menu and the module. At desktop the
+   command bar stays above the module. The nav strip scrolls rather than grow
+   the bar, so the trailing commands stay in view with every allowed section. */
+.section-view { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
+.section-main {
+  flex: 1; min-width: 0;
+  padding: 0 var(--safe-right) var(--safe-bottom) var(--safe-left);
+}
+.section-mount { min-width: 0; }
+.section-workbench {
+  --command-height: 54px;
+  display: grid;
+  height: 100vh; height: 100dvh;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(calc(var(--command-height) + var(--top-chrome)), auto) minmax(0, 1fr);
+}
+.section-workbench:has(> .workbench-bar > .workbench-confirm) {
+  grid-template-rows: max-content minmax(min(1rem, 15dvh), 1fr);
+}
+@media (pointer: fine) {
+  .section-workbench { --command-height: 40px; }
+}
+.section-workbench > .section-main { grid-area: 2 / 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.menu-sections { display: grid; gap: 8px; }
+.section-nav-item[aria-current="page"] { border-color: var(--accent); font-weight: 600; }
+.workbench-sections {
+  display: flex; gap: inherit; align-items: center;
+  flex: 0 1 auto; min-width: calc(2 * var(--ctrl)); max-height: 100%;
+  overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+}
+.workbench-sections::-webkit-scrollbar { display: none; }
+.workbench-sections > .button {
+  flex: none; max-width: 16ch; min-width: var(--ctrl); min-height: var(--ctrl);
+  padding: 0 6px; line-height: calc(var(--ctrl) - 2px);
+  overflow: hidden; text-overflow: ellipsis;
+}
+.workbench-sections > .button:focus-visible { outline-offset: -3px; }

@@ -4,7 +4,7 @@ import {
 } from '../api.js';
 import { ToolsReader } from '../timeline.js';
 import { sameTarget, targetOf, validTarget } from '../submission.js';
-import { controlTarget, detailHash, detailListRow, isPeerDetail, isScopedPeer, validGroupId } from '../app-route.js';
+import { controlTarget, detailHash, detailListRow, isPeerDetail, isScopedPeer, sectionHash, validGroupId } from '../app-route.js';
 import {
   html, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, useNow,
   ServerHtml, StateBadge, UsageColumn, Banner, paneTitle, responseText, cx,
@@ -335,16 +335,22 @@ function OverflowSheet({ env, live, target, onClose, onInterrupt, onKeys, onMana
   <//>`;
 }
 
+// Navigations whose focus handoff already ran, so a remounted view keeps focus.
+const focusedNavigations = new WeakSet();
+
 function chooseTab(route, live) {
   if (route.tab) return route.tab;
   return live && live.state === 'waiting' ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route, implicit, showBack, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch }) {
+export function DetailView({ env, route, implicit, showBack, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch }) {
   const peerRejected = peerStatus === 'rejected';
   const pane = useRef(null);
   useLayoutEffect(() => {
-    if (!implicit && document.activeElement?.closest('.agent-card')) pane.current.focus({ preventScroll: true });
+    // A Timeline opened from a section replaced the control that opened it.
+    const fromSection = !implicit && route.navigation?.from === 'section' && !focusedNavigations.has(route.navigation);
+    if (fromSection) focusedNavigations.add(route.navigation);
+    if (!implicit && (fromSection || document.activeElement?.closest('.agent-card'))) pane.current.focus({ preventScroll: true });
   }, [implicit]);
   const scoped = isPeerDetail(route.id);
   const recoverScoped = route.bind && isScopedPeer(route.id);
@@ -741,9 +747,10 @@ export function DetailView({ env, route, implicit, showBack, groupKey, reportRet
 
   // Return through history when the entry behind this one is the app's; otherwise
   // replace this entry with the list rather than adding one.
+  // A Timeline opened from a section falls back to that section.
   const back = () => {
     if (env.canGoBack()) window.history.back();
-    else env.replaceHash('#/');
+    else env.replaceHash(sectionReturn ? sectionHash(sectionReturn.id, sectionReturn.path) : '#/');
   };
 
   const preview = sheet?.type === 'file' && sheet.entry === entry ? sheet : null;
@@ -753,7 +760,8 @@ export function DetailView({ env, route, implicit, showBack, groupKey, reportRet
     aria-label="Agent detail" tabindex="-1" ref=${pane}>
     <header class="app-header detail-header" id="detail-header">
       <div class="header-row detail-summary">
-        ${showBack && html`<button type="button" class="icon-button" id="detail-back" aria-label="Back" onClick=${back}>‹</button>`}
+        ${(showBack || sectionReturn) && html`<button type="button" class="icon-button" id="detail-back"
+          aria-label=${sectionReturn ? `Back to ${sectionReturn.label}` : 'Back'} title=${sectionReturn ? `Back to ${sectionReturn.label}` : null} onClick=${back}>‹</button>`}
         <div class="header-main">
           <h1 class="header-title" title=${title}>${title}</h1>
           ${live ? html`<${StateBadge} row=${live} />` : null}

@@ -1,6 +1,8 @@
 import { ageText, describeError, freshnessText } from '../api.js';
+import { SectionNav } from './shell.js';
 import { SiriContent } from './siri.js';
 import { cx, html, useLayoutEffect, useRef, useState } from './ui.js';
+import { Fragment } from '../vendor/preact.module.js';
 
 function statusLabels(state, now) {
   if (!state || (state.loading && !state.data && !state.error)) return ['Connecting…', 'Connecting'];
@@ -31,7 +33,12 @@ const bellIcon = 'M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4';
 // The smaller bell leaves room for a progress or retry mark.
 const compactBell = 'M13 7a4 4 0 0 0-8 0c0 5-3 6-3 8h14c0-2-3-3-3-8M8 19h2';
 
-export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, nextWaiting, start }) {
+// mode="section" is an explicit opt-in from SectionPage. The agents poller does
+// not run on section pages, so that mode omits the agents-only controls. Never
+// infer it from absent poller props: state starts null and start is routinely
+// null on Agents pages.
+export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, nextWaiting, start, mode = 'agents', section }) {
+  const agentsMode = mode !== 'section';
   const { enabled, busy, support, needsCheck, message, toggle: togglePush } = env.push;
   const pushDetails = support || (message && needsCheck && enabled !== null
     ? `Push was last confirmed ${enabled ? 'on' : 'off'}. ${message}` : message);
@@ -72,7 +79,7 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
     if (abandonConfirm) setConfirmRoute(null);
     if (document.activeElement !== document.body) return;
     const target = restoreLogoutFocus ? progress.current ?? logoutAll.current
-      : restorePushFocus ? (busy ? refreshButton.current : pushButton.current)
+      : restorePushFocus ? (busy && agentsMode ? refreshButton.current : pushButton.current)
       : restoreAbandonedFocus ? openers[disclosure.name].current : null;
     target?.focus({ preventScroll: true });
   }, [route, open, pushDetails, confirm, logoutProgress]);
@@ -153,6 +160,9 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
     : enabled ? bellIcon : `${bellIcon}M3 3l18 18`;
   return html`<header id="workbench-bar" class="workbench-bar" aria-label="Yinz commands">
     <h1 class="workbench-title" title=${env.config.title}>${env.config.title}</h1>
+    <${SectionNav} env=${env} current=${agentsMode ? 'agents' : section} agentsHome=${agentsMode && route?.view === 'list'}
+      className="workbench-sections" onNavigate=${() => dismiss(false)} />
+    ${agentsMode ? html`<${Fragment}>
     ${session ? html`<span class="badge workbench-session" title=${session} aria-label=${`Serving session: ${session}`}>${session}</span>` : null}
     <button type="button" class=${cx('button workbench-status', stale && 'freshness-stale')} id="workbench-connection" ref=${metadataButton}
       aria-expanded=${String(open === 'metadata')} title=${status}
@@ -188,6 +198,7 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
       aria-haspopup="dialog" onClick=${start}><span class="workbench-full-label">+ Start agent</span><span class="workbench-short-label">+ Start</span>
       <span class="workbench-compact-label">Start</span>
       <${CommandIcon} className="workbench-icon-label" path="M12 5v14M5 12h14" /></button>
+    <//>` : null}
     <div class="workbench-disclosure">
       <button type="button" class="button" id="workbench-push" ref=${pushButton} aria-disabled=${busy ? 'true' : undefined}
         aria-label=${busy ? 'Checking Push…' : !support && needsCheck ? pushLabel : undefined} aria-expanded=${support ? String(open === 'push') : undefined}

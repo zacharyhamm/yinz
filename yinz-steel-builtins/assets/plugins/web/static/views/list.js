@@ -1,11 +1,10 @@
 // Agents pages: one session-scoped tab group at a time.
 import { describeError, freshnessText } from '../api.js';
 import { html, useState, useEffect, useLayoutEffect, useRef, useNow, ServerHtml, RowBadges, paneTitle, stateLabel, QuickKeys, Banner, responseText, cx } from './ui.js';
-import { Sheet, ConfirmSheet } from './sheets.js';
+import { Sheet } from './sheets.js';
 import { cardDetail, controlTarget, detailHash, groupHash, isScopedPeer, validGroupId } from '../app-route.js';
 import { StartSheet, LaunchWait } from './manage.js';
-import { SiriSetup } from './siri.js';
-import { Notifications } from './notifications.js';
+import { ShellMenu } from './shell.js';
 import { WorkbenchBar } from './topbar.js';
 import { Fragment } from '../vendor/preact.module.js';
 
@@ -403,6 +402,11 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     if (historyTop !== undefined || (pushed && !detail)) {
       listScrollPort().scrollTo({ top: historyTop ?? 0, behavior: 'instant' });
     }
+    // Leaving a section unmounts the control that was used, including at #/.
+    if (navigation.from === 'section' && !detail) {
+      main.current.focus({ preventScroll: true });
+      return;
+    }
     if (detail || groupKey === undefined) return;
     if (pageKey === previous || picker || menu || confirmAll) return;
     if (pushed && jump?.key === pageKey) {
@@ -576,20 +580,8 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     ${picker ? html`<${Sheet} id="sheet-groups" title="Switch group" onClose=${() => setPicker(false)} fallbackFocusRef=${main}>
       <${GroupLinks} groups=${groups} markers=${markers} pageKey=${pageKey} onPick=${() => setPicker(false)} />
     <//>` : null}
-    ${!desktop && menu ? html`<${Sheet} id="sheet-menu" title="Menu" onClose=${() => setMenu(false)}>
-      <div class="menu-list">
-        <button type="button" class="button menu-item" onClick=${() => { setMenu(false); setSiri(true); }}>Add to Siri</button>
-        <${Notifications} push=${env.push} />
-        ${!env.logoutProgress ? html`
-          <button type="button" class="button menu-item" id="logout" onClick=${() => { setMenu(false); env.logout(false); }}>Log out</button>
-          <button type="button" class="button menu-item" id="logout-all" onClick=${() => { setMenu(false); setConfirmAll(true); }}>Log out everywhere</button>
-        ` : null}
-      </div>
-    <//>` : null}
-    ${!desktop && siri ? html`<${SiriSetup} operation=${env.siri} onClose=${() => setSiri(false)} />` : null}
-    ${!desktop && confirmAll ? html`<${ConfirmSheet} id="sheet-logout-all" title="Log out everywhere?" danger=${true}
-      message="Every signed-in device, including this one, will need the password again."
-      confirmLabel="Log out everywhere" confirmId="logout-all-confirm" onClose=${() => setConfirmAll(false)} onConfirm=${() => env.logout(true)} />` : null}
+    <${ShellMenu} env=${env} current="agents" agentsHome=${!detail} desktop=${desktop}
+      menu=${menu} setMenu=${setMenu} siri=${siri} setSiri=${setSiri} confirmAll=${confirmAll} setConfirmAll=${setConfirmAll} />
   </div>`;
   return html`<${Fragment}>
     ${desktop ? html`<${WorkbenchBar} env=${env} route=${route} state=${state} now=${now} stale=${stale}

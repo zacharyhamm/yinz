@@ -474,5 +474,6 @@ default `web` alias (`yinz:web`, `shared true`). It serves the mobile agent app
 described in [WEB.md](WEB.md#builtin-mobile-app). To change its title, redefine
 the `web` alias with a `title` setting. To customize it further, point
 `web { plugin "…" }` at your own plugin, which calls
-[`yinz-web-agent-app`](PLUGIN_SDK.md#standard-agent-app) and wraps its hooks.
+[`yinz-web-agent-app`](PLUGIN_SDK.md#standard-agent-app) and wraps its hooks
+or [adds sections](PLUGIN_SDK.md#adding-a-section).
 Unlike the builtin, a custom web plugin must request `RunCommands`.

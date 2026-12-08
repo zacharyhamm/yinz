@@ -1,13 +1,18 @@
 #!/usr/bin/env node
 // Phone-flow browser checks for the builtin yinz web app (test-only; never shipped).
 //
-//   node run.mjs <base-url> [filter]   password from YINZ_WEB_PASSWORD or one stdin line;
-//                                      filter (or YINZ_WEB_BROWSER_FILTER) selects scenario names
+//   node run.mjs <base-url> [--suite=default|sections] [filter]
+//                                      password from YINZ_WEB_PASSWORD or one stdin line;
+//                                      filter (or YINZ_WEB_BROWSER_FILTER) selects scenario names;
+//                                      the sections suite expects testing-fixtures/web-sections.scm;
+//                                      YINZ_WEB_BROWSER_SHARD=k/n runs every n-th scenario
 //   PLAYWRIGHT_BROWSERS_PATH=<dir>     required: the provisioned Playwright Firefox
 //
 // LIVE (real server): /login and / pages, /static/** assets and module graph,
 // POST /api/login, GET /api/session, POST /api/logout and /api/logout-all.
 // The phone file preview scenario also uses live /api/history and /api/file.
+// The sections suite also uses the live /api/fixture-section/status route and the
+// fixture's frozen /static/plugins/fixture/ modules.
 // INTERCEPTED (page.route fixtures, labelled `intercepted` below): the agent-data routes
 // /api/agents, /api/history, /api/hit, /api/event, /api/tools, /api/usage, /api/prompts and
 // /api/agent/*. Each intercepted request first replays its Authorization header against the
@@ -990,10 +995,27 @@ async function waitPolls(page, fx, n = 2) {
 const results = [];
 const RESULTS_DIR = path.join(REPO, 'target', 'web-browser-results');
 
-const FILTER = process.argv[3] || process.env.YINZ_WEB_BROWSER_FILTER || '';
+// `--suite=sections` runs the plugin-section scenarios against the section fixture.
+const OPTIONS = process.argv.slice(3);
+const SUITE = (OPTIONS.find((arg) => arg.startsWith('--suite=')) || '--suite=default').slice('--suite='.length);
+if (!['default', 'sections'].includes(SUITE)) setupFailure(`unknown suite ${SUITE}`);
+const FILTER = OPTIONS.find((arg) => !arg.startsWith('--')) || process.env.YINZ_WEB_BROWSER_FILTER || '';
+// YINZ_WEB_BROWSER_SHARD=k/n runs every n-th scenario starting at k (1-based), so a
+// long suite can be split into runs that each fit a tool or CI timeout.
+const SHARD = (() => {
+  const text = process.env.YINZ_WEB_BROWSER_SHARD || '';
+  if (!text) return null;
+  const m = /^(\d+)\/(\d+)$/.exec(text);
+  if (!m || +m[1] < 1 || +m[1] > +m[2]) setupFailure('YINZ_WEB_BROWSER_SHARD must be k/n with 1 <= k <= n');
+  return { index: +m[1] - 1, count: +m[2] };
+})();
+let scenarioIndex = 0;
 
 async function scenario(name, fn, launchOptions) {
   if (FILTER && !name.includes(FILTER)) return;
+  const index = scenarioIndex;
+  scenarioIndex += 1;
+  if (SHARD && index % SHARD.count !== SHARD.index) return;
   const opened = [];
   let isolatedBrowser;
   const open = async (options) => {
@@ -6396,6 +6418,362 @@ async function logoutFlows(open) {
 }
 
 // ---------------------------------------------------------------------------------------
+// Plugin sections (--suite=sections runs against testing-fixtures/web-sections.scm; the
+// default suite checks that the builtin app without sections is unchanged).
+// LIVE in the sections suite: /api/fixture-section/status and the fixture's frozen
+// /static/plugins/fixture/ modules.
+
+const SECTION_LABELS = ['Agents', 'Fixture', 'Broken fixture',
+  ...[3, 4, 5, 6, 7, 8].map((n) => `Fixture section with long name ${n}`)];
+const ENCODED = encodeURIComponent('café ü');
+const activeIs = (page, selector) => page.evaluate((s) => {
+  const active = document.activeElement;
+  return !!active && active !== document.body && active.matches(s);
+}, selector);
+
+async function navLabels(page, scope) {
+  return page.evaluate((s) => [...document.querySelectorAll(`${s} .section-nav-item`)].map((n) => n.textContent), scope);
+}
+
+async function fixtureReady(page, path = '') {
+  await until(`fixture section at ${JSON.stringify(path)}`, async () =>
+    await textOf(page, '#fixture-path') === path && ((await textOf(page, '#fixture-status')) || '').startsWith('Signed in as '), 15000);
+}
+
+async function focusedOn(page, id, what) {
+  await until(what, async () => await activeId(page) === id);
+}
+
+function longList(fx) {
+  fx.rows = [row(fx, AGENT_ID, 'waiting'),
+    ...Array.from({ length: 14 }, (_, i) => row(fx, `live:dev:${20 + i}`, 'busy', { title: `Long list agent ${20 + i}` }))];
+}
+
+async function sectionsPhoneNavigation(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 844 } });
+  longList(fx);
+  await openList(page);
+  const home = hashOf(page);
+  await page.evaluate(() => window.scrollTo(0, 400));
+  const top = await page.evaluate(() => document.scrollingElement.scrollTop);
+  check(top > 100, `the long list did not scroll (${top})`);
+  await page.click('#menu-button');
+  await sheetReady(page, 'sheet-menu', 'menu open');
+  check(JSON.stringify(await navLabels(page, '#sheet-menu')) === JSON.stringify(SECTION_LABELS), 'menu does not list Agents then sections');
+  check(await page.locator('#sheet-menu [data-section-home]').getAttribute('aria-current') === 'page', 'Agents is not current');
+  await page.click('#sheet-menu [data-section-nav="fixture"]');
+  await until('fixture section route', () => hashOf(page) === '#/s/fixture');
+  await fixtureReady(page);
+  await focusedOn(page, 'section-main', 'menu entry focuses the section');
+  check(!await exists(page, '#sheet-menu'), 'menu stayed open after navigating');
+  check(await page.title() === 'Fixture · yinz', `section title ${await page.title()}`);
+  await page.keyboard.press('Tab');
+  check(await activeId(page) === 'fixture-runs', 'Tab from the section did not reach the module');
+  await noHorizontalOverflow(page, 'phone section');
+  await touchTargets(page, 'phone section');
+
+  await page.click('#fixture-runs');
+  await fixtureReady(page, 'runs/42');
+  check(hashOf(page) === '#/s/fixture/runs/42', `subpath hash ${hashOf(page)}`);
+  check(await activeId(page) === 'fixture-runs', 'a subpath change moved focus');
+  check(await textOf(page, '#fixture-mounts') === 'Mounted 1', 'a subpath change remounted the module');
+  await page.click('#fixture-encoded');
+  await fixtureReady(page, ENCODED);
+  check(await page.evaluate(() => location.hash) === `#/s/fixture/${ENCODED}`, 'the browser re-encoded the section hash');
+  check(await textOf(page, '#fixture-segments') === JSON.stringify(['café ü']), 'decoded segment differs');
+
+  await page.goBack();
+  await fixtureReady(page, 'runs/42');
+  await page.goBack();
+  await fixtureReady(page, '');
+  await page.goBack();
+  await until('Back returns to Agents', async () => hashOf(page) === home && await exists(page, 'li.agent-card'));
+  await focusedOn(page, 'main', 'leaving a section focuses the list');
+  await until('list scroll restored', async () => Math.abs(await page.evaluate(() => document.scrollingElement.scrollTop) - top) < 2);
+  await page.goForward();
+  await fixtureReady(page, '');
+  await focusedOn(page, 'section-main', 'Forward into a section focuses it');
+  await page.goForward();
+  await fixtureReady(page, 'runs/42');
+  await page.goForward();
+  await fixtureReady(page, ENCODED);
+  // Reload restores the exact stored path and moves no focus.
+  await page.reload();
+  await fixtureReady(page, ENCODED);
+  check(await page.evaluate(() => document.activeElement === document.body), 'reload moved focus');
+  await page.goBack();
+  await fixtureReady(page, 'runs/42');
+  await page.goBack();
+  await fixtureReady(page, '');
+
+  await page.click('#fixture-timeline');
+  await until('Timeline opened from the section', async () => hashOf(page) === detailHash() && await exists(page, '#timeline .event'));
+  check(await page.locator('#detail-back').getAttribute('aria-label') === 'Back to Fixture', 'detail Back does not name the section');
+  await until('Timeline focuses its pane', () => activeIs(page, '.detail-page'));
+  await page.click('#detail-back');
+  await fixtureReady(page, '');
+  await focusedOn(page, 'section-main', 'Back to the section focuses it');
+  await page.click('#fixture-agents');
+  await until('openAgents shows Agents', async () => hashOf(page) === home && await exists(page, 'li.agent-card'));
+  await focusedOn(page, 'main', 'openAgents focuses the list');
+  await page.goBack();
+  await fixtureReady(page, '');
+  await page.click('#section-back');
+  await until('section Back returns to Agents', async () => hashOf(page) === home && await exists(page, 'li.agent-card'));
+  await focusedOn(page, 'main', 'section Back focuses the list');
+}
+
+async function sectionsPhoneLinksAndSignOut(open) {
+  const { context, page } = await open({ viewport: { width: 390, height: 844 } });
+  const deep = `#/s/fixture/${ENCODED}`;
+  await openApp(page, deep, { remember: true });
+  await fixtureReady(page, ENCODED);
+  check(await page.evaluate(() => document.activeElement === document.body), 'a direct link moved focus');
+  await page.click('#section-back');
+  await until('direct-link Back replaces the entry with Agents', async () =>
+    hashOf(page).startsWith('#/g/') && await exists(page, 'li.agent-card'));
+
+  await page.goto(`${ORIGIN}/${deep}`);
+  await fixtureReady(page, ENCODED);
+  await page.click('#menu-button');
+  await sheetReady(page, 'sheet-menu', 'section menu open');
+  check(await page.locator('#sheet-menu [data-section-nav="fixture"]').getAttribute('aria-current') === 'page', 'section is not current in the menu');
+  await assertTrap(page, 'sheet-menu');
+  await page.click('#sheet-menu #logout');
+  await waitLogin(page);
+  await signIn(page, { remember: true });
+  await until('re-login restores the encoded section hash', () => hashOf(page) === deep);
+  await fixtureReady(page, ENCODED);
+
+  // Another tab's sign-out reaches this section through the storage event.
+  const other = await context.newPage();
+  await other.goto(`${ORIGIN}/#/s/fixture/runs/42`);
+  await fixtureReady(other, 'runs/42');
+  await page.click('#menu-button');
+  await page.click('#sheet-menu #logout');
+  await waitLogin(page);
+  await waitLogin(other);
+  await signIn(other, { remember: true });
+  await until('the other tab returns to its section', () => hashOf(other) === '#/s/fixture/runs/42');
+  await fixtureReady(other, 'runs/42');
+
+  // A revoked bearer turns the next section request into the app's 401 handling.
+  await revokeLive(other);
+  await other.click('#fixture-refresh');
+  await waitLogin(other);
+  await signIn(other);
+  await until('401 return restores the section', () => hashOf(other) === '#/s/fixture/runs/42');
+  await fixtureReady(other, 'runs/42');
+  await other.close();
+
+  await signIn(page);
+  await page.goto(`${ORIGIN}/#/s/nope`);
+  await until('an unregistered section opens Agents', async () => hashOf(page).startsWith('#/g/') && await exists(page, 'li.agent-card'));
+  for (const [hash, what] of [['#/s/fixture-broken', 'module load failure'], ['#/s/fixture/throw', 'mount failure']]) {
+    await page.goto(`${ORIGIN}/${hash}`);
+    await textUntil(page, '#section-error', 'could not be shown.', `${what} is contained`);
+    check(!await exists(page, '#fixture-heading'), `${what} left module content`);
+    await page.click('#section-error-agents');
+    await until(`${what}: Back to Agents`, async () => hashOf(page).startsWith('#/g/') && await exists(page, 'li.agent-card'));
+    await focusedOn(page, 'main', `${what}: Back to Agents focuses the list`);
+  }
+  await page.goto(`${ORIGIN}/#/s/fixture`);
+  await fixtureReady(page, '');
+  await page.click('#fixture-throw');
+  await textUntil(page, '#section-error', 'Fixture could not be shown.', 'an update failure is contained');
+  await noHorizontalOverflow(page, 'section error');
+  await touchTargets(page, 'section error');
+}
+
+async function sectionsSplit(open) {
+  const { page } = await open({ viewport: { width: 900, height: 800 } });
+  await openList(page);
+  await page.click('#menu-button');
+  await sheetReady(page, 'sheet-menu', 'split menu open');
+  await page.click('#sheet-menu [data-section-nav="fixture"]');
+  await fixtureReady(page, '');
+  await focusedOn(page, 'section-main', 'split menu entry focuses the section');
+  check(await exists(page, '#section-header') && !await exists(page, '#workbench-bar'), 'split section chrome');
+  await noHorizontalOverflow(page, 'split section');
+  await page.click('#fixture-timeline');
+  await until('split list and Timeline', async () => await exists(page, '.split-view .list-page') && await exists(page, '#timeline .event'));
+  check(await page.locator('#detail-back').getAttribute('aria-label') === 'Back to Fixture', 'split Timeline lacks Back to the section');
+  await until('split Timeline focuses its pane', () => activeIs(page, '.detail-page'));
+  await page.click('#detail-back');
+  await fixtureReady(page, '');
+  await page.click('#fixture-timeline');
+  await until('split Timeline again', () => exists(page, '#detail-back'));
+  await page.click(`${cardSelector('live:dev:8')} a.agent-open-area`);
+  await until('another card opens without Back', async () =>
+    decodeURIComponent(hashOf(page)).includes('live:dev:8') && !await exists(page, '#detail-back'));
+}
+
+async function trailingControlsVisible(page, where, ids) {
+  const bad = await page.evaluate((ids) => ids.filter((id) => {
+    const node = document.getElementById(id);
+    if (!node) return true;
+    const r = node.getBoundingClientRect();
+    return r.width < 1 || r.left < 0 || r.right > innerWidth;
+  }), ids);
+  check(!bad.length, `${where}: commands outside the viewport: ${bad.join(', ')}`);
+}
+
+async function sectionsDesktop(open) {
+  const { page } = await open({ viewport: { width: 1280, height: 800 } });
+  await openList(page);
+  check(JSON.stringify(await navLabels(page, '#workbench-bar')) === JSON.stringify(SECTION_LABELS), 'bar does not list Agents then sections');
+  check(await page.locator('#workbench-bar [data-section-home]').getAttribute('aria-current') === 'page', 'Agents is not current in the bar');
+  await page.click('#workbench-bar [data-section-nav="fixture"]');
+  await fixtureReady(page, '');
+  await focusedOn(page, 'section-main', 'bar entry focuses the section');
+  check(await page.locator('#workbench-bar [data-section-nav="fixture"]').getAttribute('aria-current') === 'page', 'Fixture is not current');
+  for (const absent of ['#menu-button', '#list-refresh', '#start-agent', '#switch-group', '#workbench-connection', '#section-header']) {
+    check(!await exists(page, absent), `section mode rendered ${absent}`);
+  }
+  await noHorizontalOverflow(page, 'desktop section');
+
+  await page.click('#workbench-bar [data-section-nav="fixture-broken"]');
+  await textUntil(page, '#section-error', 'Broken fixture could not be shown.', 'broken section through the bar');
+  await focusedOn(page, 'section-main', 'switching sections focuses the section');
+  await page.click('#workbench-bar [data-section-nav="fixture"]');
+  await fixtureReady(page, '');
+  await focusedOn(page, 'section-main', 'switching back focuses the section');
+
+  await page.click('#workbench-siri');
+  await page.locator('#workbench-siri-panel').waitFor();
+  await page.keyboard.press('Escape');
+  await until('Siri closes and returns focus', async () => !await exists(page, '#workbench-siri-panel') && await activeId(page) === 'workbench-siri');
+  await page.click('#logout-all');
+  await page.locator('.workbench-confirm').getByRole('button', { name: 'Cancel' }).click();
+  await focusedOn(page, 'logout-all', 'cancelled Revoke all restores focus');
+
+  // Crossing the desktop boundary from bar or header controls keeps focus in the section.
+  const mountsBefore = await textOf(page, '#fixture-mounts');
+  await page.focus('#workbench-siri');
+  await page.setViewportSize({ width: 1000, height: 800 });
+  await page.locator('#section-header').waitFor();
+  await focusedOn(page, 'section-main', 'narrowing from the bar keeps focus');
+  await page.focus('#section-back');
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.locator('#workbench-bar').waitFor();
+  await focusedOn(page, 'section-main', 'widening from the header keeps focus');
+  check(await textOf(page, '#fixture-mounts') === mountsBefore, 'a tier change remounted the module');
+
+  await page.click('#fixture-timeline');
+  await until('desktop Timeline', async () => await exists(page, '#timeline .event') && await exists(page, '#workbench-bar') && await exists(page, '.list-page'));
+  check(await page.locator('#detail-back').getAttribute('aria-label') === 'Back to Fixture', 'desktop Timeline lacks Back to the section');
+  await page.click('#detail-back');
+  await fixtureReady(page, '');
+  await page.click('#fixture-timeline');
+  await until('desktop Timeline again', () => exists(page, '#detail-back'));
+  await page.goBack();
+  await fixtureReady(page, '');
+  await focusedOn(page, 'section-main', 'browser Back from the Timeline focuses the section');
+  await page.click('#workbench-bar [data-section-home]');
+  await until('Agents through the bar', () => exists(page, 'li.agent-card'));
+  await focusedOn(page, 'main', 'the Agents nav button focuses the list');
+
+  // The narrowest desktop bar holds every allowed section without hiding commands.
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await noHorizontalOverflow(page, '1100px Agents bar with eight sections');
+  await trailingControlsVisible(page, '1100px Agents bar', ['list-refresh', 'start-agent', 'workbench-push', 'workbench-siri', 'logout', 'logout-all']);
+  await page.goBack();
+  await fixtureReady(page, '');
+  await noHorizontalOverflow(page, '1100px section bar with eight sections');
+  await trailingControlsVisible(page, '1100px section bar', ['workbench-push', 'workbench-siri', 'logout', 'logout-all']);
+  await page.click('#workbench-bar [data-section-nav="filler-8"]');
+  await until('the last section through the scrolled strip', async () => hashOf(page) === '#/s/filler-8' && await exists(page, '#fixture-heading'));
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goBack();
+  await fixtureReady(page, '');
+
+  // Sign-out progress appears inline in the bar only, then re-login restores the section.
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  await page.route('**/api/logout', async (route) => {
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  });
+  await page.click('#logout');
+  await page.locator('#workbench-logout-progress').waitFor();
+  check(await page.locator('#logout-progress').evaluate((node) => getComputedStyle(node).clipPath) !== 'none', 'desktop sign-out also showed the progress toast');
+  release();
+  await waitLogin(page);
+  await signIn(page);
+  await until('re-login restores the section', () => hashOf(page) === '#/s/fixture');
+  await fixtureReady(page, '');
+}
+
+async function defaultNoSections(open) {
+  const { page } = await open({ viewport: { width: 390, height: 844 } });
+  await openList(page);
+  await page.click('#menu-button');
+  await sheetReady(page, 'sheet-menu', 'menu open');
+  check(!await exists(page, '.section-nav, [data-section-nav], [data-section-home]'), 'default menu shows section navigation');
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.locator('#workbench-bar').waitFor();
+  check(!await exists(page, '.section-nav, [data-section-nav], [data-section-home]'), 'default bar shows section navigation');
+  await page.goto(`${ORIGIN}/#/s/fixture`);
+  await until('a section link opens Agents', async () => hashOf(page).startsWith('#/g/') && await exists(page, 'li.agent-card'));
+  check(!await exists(page, '#section-main'), 'default app rendered a section page');
+}
+
+async function desktopBarBeforeData(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  fx.rows = [];
+  fx.fail.set('/api/agents', { mode: 'hold', times: 1 });
+  await page.goto(`${ORIGIN}/#/`, { waitUntil: 'commit' });
+  await signIn(page);
+  await until('first /api/agents held', () => fx.held.length === 1);
+  await page.locator('#workbench-bar').waitFor();
+  await textUntil(page, '#workbench-connection', 'Connecting', 'connection status before data');
+  check(await exists(page, '#list-refresh') && await exists(page, '#start-agent'), 'agents controls missing before data');
+  check(!await page.locator('#start-agent').isDisabled(), 'Start agent disabled before data');
+  const route = fx.held.shift();
+  await route.fulfill({ status: 200, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }, body: JSON.stringify(agents(fx)) });
+  await until('first response delivered', async () => !((await textOf(page, '#workbench-connection')) || '').includes('Connecting'));
+  check(await exists(page, '#list-refresh') && await exists(page, '#start-agent') && await exists(page, '#workbench-connection'), 'agents controls missing after data');
+  await page.click('#start-agent');
+  const sheet = page.locator('#sheet-start');
+  await sheet.getByLabel('Provider').selectOption('codex');
+  await sheet.getByLabel('Project').selectOption('Review');
+  await sheet.getByLabel('Worktree').selectOption('/review');
+  await sheet.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await textUntil(page, '.banner', 'Waiting for codex', 'launch in progress');
+  check(await exists(page, '#start-agent') && await page.locator('#start-agent').isDisabled(), 'Start agent was removed during a launch');
+  check(await exists(page, '#workbench-connection') && await exists(page, '#list-refresh'), 'agents controls missing during a launch');
+}
+
+async function menuSheetAcrossGroupsAndTiers(open) {
+  const { page } = await open({ viewport: { width: 390, height: 844 } });
+  await openApp(page, groupRoute('browser-check', 0));
+  await until('agent cards', () => exists(page, 'li.agent-card'));
+  for (const sheet of ['sheet-menu', 'sheet-logout-all']) {
+    await switchGroup(page, 'browser-check', 0);
+    await page.click('#menu-button');
+    if (sheet === 'sheet-logout-all') await page.click('#sheet-menu #logout-all');
+    await sheetReady(page, sheet, `${sheet} open`);
+    await page.evaluate((hash) => { location.hash = hash; }, groupRoute('peer', 0));
+    await until('group changed under the sheet', async () => hashOf(page) === groupRoute('peer', 0) && await exists(page, cardSelector('live:peer:9')));
+    check(await exists(page, `#${sheet}`), `${sheet} closed on a group change`);
+    check(await focusInside(page, sheet), `${sheet} lost focus on a group change`);
+    check(await activeId(page) !== 'main', 'the list took focus from an open sheet');
+    await page.keyboard.press('Escape');
+    await until(`${sheet} closes`, async () => !await exists(page, `#${sheet}`));
+  }
+  await page.click('#menu-button');
+  await sheetReady(page, 'sheet-menu', 'menu open before widening');
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.locator('#workbench-bar').waitFor();
+  await until('desktop closes the menu', async () => !await exists(page, '#sheet-menu'));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator('#list-header').waitFor();
+  check(!await exists(page, '#sheet-menu'), 'narrowing reopened the menu');
+}
+
+// ---------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------
 // Desktop Tab Groups panel, All | Waiting filter and compact cards (>= 1100px)
@@ -6836,6 +7214,16 @@ async function main() {
     }
     return;
   }
+  if (SUITE === 'sections') {
+    await scenario('sections phone navigation, focus, reload and history', sectionsPhoneNavigation);
+    await scenario('sections phone direct links, sign-out, 401 and failures', sectionsPhoneLinksAndSignOut);
+    await scenario('sections split Timeline round trip', sectionsSplit);
+    await scenario('sections desktop bar, focus, capacity and sign-out', sectionsDesktop);
+    return;
+  }
+  await scenario('default app has no section navigation', defaultNoSections);
+  await scenario('desktop bar stays in agents mode before data', desktopBarBeforeData);
+  await scenario('Menu sheet state survives a group change and closes on desktop', menuSheetAcrossGroupsAndTiers);
   await scenario('keyboard-only login, session-only token, repeated entry', keyboardLogin);
   await scenario('remembered login across tabs and contexts', rememberedLogin);
   await scenario('grouped chat question at phone width', answerQuestion);
@@ -6985,9 +7373,11 @@ try {
   const names = results.map((r) => r.name).join('; ');
   if (expect !== undefined && !/^[1-9]\d*$/.test(expect)) {
     console.log(`FAIL harness: YINZ_WEB_BROWSER_EXPECT must be a positive integer, not ${JSON.stringify(expect)}`);
-  } else if (FILTER && !results.length) {
-    // A filter that matches nothing must not pass vacuously.
-    console.log(`FAIL: no browser scenarios matched filter ${JSON.stringify(FILTER)}`);
+  } else if ((FILTER || SHARD) && !results.length) {
+    // A filter or shard that selects nothing must not pass vacuously.
+    const selection = [FILTER && `filter ${JSON.stringify(FILTER)}`,
+      SHARD && `shard ${SHARD.index + 1}/${SHARD.count}`].filter(Boolean).join(' and ');
+    console.log(`FAIL: no browser scenarios matched ${selection}`);
   } else if (expect !== undefined && results.length !== Number(expect)) {
     console.log(`FAIL: expected ${expect} browser scenarios for filter ${JSON.stringify(FILTER)}, matched ${results.length}: ${names}`);
   } else {

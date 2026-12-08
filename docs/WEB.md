@@ -364,6 +364,22 @@ plugin configuration or secrets.
   **Next**. Cards are more compact, with smaller quick keys for mouse pointers.
   **Log out** signs out this device. To revoke every sign-in, choose **Log out all**,
   then **Yes** next to **Revoke all?**.
+- **Plugin sections** (`#/s/<id>` and `#/s/<id>/<path>`) appear only when a
+  configured wrapper plugin registers them
+  ([Adding a section](PLUGIN_SDK.md#adding-a-section)); the builtin app has
+  none and shows no section navigation. Agents stays first and is the default.
+  Below 1100 CSS pixels, **Menu** lists Agents and each section, and a section
+  page has a header with **Back**, its label and **Menu**. At 1100 CSS pixels
+  and wider, the command bar lists them after the title; a long list scrolls
+  inside the bar. On a section page the bar keeps **Push**, **Siri**, **Log out**
+  and **Log out all**, and omits the Agents status, **Refresh**, **Next** and
+  **+ Start agent** because Agents is not refreshed there.
+  Section links survive reload, browser Back and Forward, and signing in again.
+  A link to an unknown section opens Agents. A Timeline opened from a section
+  shows **Back to** the section at every width. Entering a section focuses its
+  main region; leaving it for Agents or a Timeline focuses the list or the
+  Timeline pane. If a section cannot load, the page says so and offers
+  **Back to Agents** and **Reload**.
 - Choose **+ Start agent** in the command bar or **+** in the Agents header,
   even when the list is empty. Choose a provider,
   a registered project, and a checkout by branch and path. A detached checkout
@@ -560,7 +576,9 @@ their own `Retry-After` values.
 
 The app has no build step and loads only same-origin module scripts under the
 native CSP (`script-src 'self'`, `form-action 'none'`). It uses no inline
-script, inline style, `eval` or import map. The bootstrap is an inert JSON
+script, inline style, `eval` or import map. Plugin sections are same-origin
+modules under `/static/plugins/`, loaded on demand through the app's single
+audited `import()` with the same CSP. The bootstrap is an inert JSON
 script. Server-rendered `*html` fields are inserted through a single component;
 every other value is rendered as text. Preact 10.29.8 with its hooks and htm
 3.1.1 and xterm.js 6.0.0 are vendored as separate modules in `web/static/vendor/`, with licenses
@@ -730,13 +748,14 @@ are recorded in the implementation evidence, not here.
 | SDK installation and JSON checks | `cargo x test -p yinz-steel -E 'test(/web/)'` | Steel runtime | Host command sink |
 | Static tree | `cargo x test -p yinz-steel-builtins -E 'test(/web_tests::/)'` | Shipped `web/static` files: installation, served-file allowlist and limits, page and manifest references, import graph, vendor provenance and digests, the single HTML sink, CSP-safe templates | — |
 | Retained builtin assets | `cargo x test -p yinz-runtime -E 'test(nested_static_assets_survive_exchange_without_unserved_records)'` | Nested `web/static` files across installation exchange | Temporary data directory |
-| Frontend logic | `node --test yinz-steel-builtins/src/unit/web/{api,timeline,submission}.test.mjs` | `api.js`, `timeline.js`, `submission.js` | Injected fetch, storage, clocks and timers |
+| Frontend logic | `node --test yinz-steel-builtins/src/unit/web/{api,section,timeline,submission,push}.test.mjs` | `api.js`, `app-route.js`, `section-host.js`, `timeline.js`, `submission.js`, `push.js` | Injected fetch, storage, clocks, timers and section modules |
+| Plugin sections | `cargo x integration-test -E 'test(web_sections_)' -j 16` | Listener, auth, plugin host and the `testing-fixtures/web-sections.scm` wrapper: sections bootstrap, nested `/static/plugins/` assets, authenticated section route, unchanged CSP | Fake PTY |
 | Production HTTP | `cargo x integration-test -E 'test(web_builtin_production_http)' -j 16` | Listener, password and bearer auth, plugin host, worker and the default builtin from this checkout | Pane OS and processes (TestRunner's fake PTY) |
 | Startup recovery | `cargo x integration-test -E 'test(web_startup_)' -j 16` | Production listener/pulse/host/publication, GET/login/HEAD recovery, finite budget, real 60-second unpublished deadline, native auth/subscriptions | Disposable builtin fault; fake PTY |
 | Live update and rollback | `cargo x test -p yinz -E 'test(web_startup_live_update_)' -j 4` | Real source/destination binaries, headless inventory, paused restoration, pages/assets and existing browser identity | Disposable local installation |
 | Custom app compatibility | `cargo x integration-test -- -E 'test(enabled_health_starting_rename_clear_and_terminal_usable) \| test(missing_invalid_password_then_write_binds_and_config_waits_for_next_start) \| test(web_transport_authenticated_steel_and_native_frozen_site) \| test(web_sdk_authenticated_routes_pages_assets_and_failures)' -j 16` | Existing auth, permission, publication, reload/stop and startup-only configuration callers | Disposable sessions; fake PTY |
 | Deferred load readiness | `cargo x test -- -p yinz-steel -E 'test(web_startup_load_completion_waits_for_its_deferred_and_rejects_failure)'` | Successful and failed deferred load completion consumed by host readiness | Confined runtime |
-| Browser flows | `web_builtin_browser_phone_flows`, see below | Headless Firefox via Playwright, frozen pages, native login | Agent-data API, intercepted with fixed fixtures |
+| Browser flows | `web_builtin_browser_phone_flows` and `web_builtin_browser_phone_flows_plugin_sections`, see below | Headless Firefox via Playwright, frozen pages, native login; the sections test also runs the fixture's modules and live section route | Agent-data API, intercepted with fixed fixtures |
 
 Against the fake PTY, the production test records native behavior rather than
 success paths: keys return HTTP `200` with outcome `status_unavailable` (the
@@ -745,8 +764,9 @@ process cannot be verified, so nothing is delivered); a prompt with a wrong
 `{"ok":true}` with a terminal attached and `409 unavailable` "No terminal
 attached" after detaching.
 
-The browser test needs a pinned, test-only Playwright package and a Firefox
-build in this worktree's `target/`. Neither is shipped or installed with Yinz.
+The browser tests need a pinned, test-only Playwright package and a Firefox
+build in this worktree's `target/`. The filter selects both tests: the default
+app (no sections) and the section fixture at phone, split and desktop widths. Neither is shipped or installed with Yinz.
 The test is ignored by default, so `cargo x ci check` does not run it; select it
 with `--run-ignored only`:
 

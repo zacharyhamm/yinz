@@ -6,7 +6,9 @@ import path from 'node:path';
 import { FakeClock, FakeFetch, LogStorage, STATIC_DIR, flush, response, staticUrl } from './fakes.mjs';
 
 const api = await import(staticUrl('api.js'));
-const { cardDetail, controlTarget, detailCardRow, detailHash, detailListRow, groupHash, parseHash } = await import(staticUrl('app-route.js'));
+const {
+  cardDetail, controlTarget, detailCardRow, detailHash, detailListRow, groupHash, parseHash, sectionHash, validSectionPath,
+} = await import(staticUrl('app-route.js'));
 const {
   KEYS, createApi, createPoller, createTokenStore, safeStorage, requestUrl, parseRetryAfter,
   describeError, normalizeConfig, saveReturn, takeReturn, logoutNotice, freshnessText,
@@ -504,6 +506,67 @@ test('bootstrap config accepts only the whitelist', () => {
   assert.deepEqual(c.quick_keys, ['esc', '1']);
   assert.equal('secret' in c, false);
   assert.deepEqual(normalizeConfig(null).timeouts, { get_ms: 10000, post_ms: 45000 });
+  assert.deepEqual(normalizeConfig(null).sections, []);
+  assert.deepEqual(normalizeConfig({ sections: 'nope' }).sections, []);
+});
+
+test('bootstrap sections keep valid, unique entries up to the limit', () => {
+  const ok = (id, label = 'Lab', module = `/static/plugins/${id}/main.js`) => ({ id, label, module });
+  const sections = normalizeConfig({
+    sections: [
+      ok('lab', 'Swamp Lab'),
+      { ...ok('extra'), secret: 'dropped' },
+      ok('lab', 'Duplicate'),
+      ok('Upper'), ok('-lead'), ok('a'.repeat(33)), ok(7),
+      ok('blank', '   '), ok('ctl', 'bad\u0007'), ok('c1', 'bad\u0085'), ok('long', 'x'.repeat(33)), ok('wide', '🙂'.repeat(32)),
+      ok('abs', 'L', 'https://evil.example/static/plugins/x/main.js'), ok('proto', 'L', '//evil.example/static/plugins/x/main.js'),
+      ok('app', 'L', '/static/app.js'), ok('flat', 'L', '/static/plugins/main.js'), ok('up', 'L', '/static/plugins/x/../app.js'),
+      ok('dot', 'L', '/static/plugins/./x/main.js'), ok('query', 'L', '/static/plugins/x/main.js?v=1'),
+      ok('css', 'L', '/static/plugins/x/main.css'), ok('huge', 'L', `/static/plugins/x/${'a'.repeat(240)}.js`),
+      null, 'string',
+      ...['s1', 's2', 's3', 's4', 's5', 's6', 's7'].map((id) => ok(id)),
+    ],
+  }).sections;
+  assert.deepEqual(sections.map((s) => s.id), ['lab', 'extra', 'wide', 's1', 's2', 's3', 's4', 's5']);
+  assert.deepEqual(sections[0], { id: 'lab', label: 'Swamp Lab', module: '/static/plugins/lab/main.js' });
+  assert.equal('secret' in sections[1], false);
+  assert.ok(Object.isFrozen(sections) && Object.isFrozen(sections[0]));
+});
+
+test('section routes round-trip exact URL-safe subpaths for registered ids only', () => {
+  const sections = [{ id: 'lab' }, { id: 'x-2' }];
+  const storage = safeStorage(() => new LogStorage());
+  assert.deepEqual(parseHash('#/s/lab', sections), { view: 'section', id: 'lab', path: '' });
+  assert.equal(sectionHash('lab'), '#/s/lab');
+  const texts = ['café ü', 'a b', 'x/y', '"<>`', '?#%', '界🙂'];
+  const segments = texts.map((text) => encodeURIComponent(text));
+  const paths = ['runs/42', "!$&'()*+,;=:@~-._", 'A/b/C%2F%20', segments.join('/'), 'x'.repeat(1024)];
+  for (const route of paths) {
+    const hash = sectionHash('x-2', route);
+    assert.deepEqual(parseHash(hash, sections), { view: 'section', id: 'x-2', path: route });
+    // Browsers keep these hashes verbatim, so location.hash reads back unchanged.
+    const url = new URL('https://phone.example/');
+    url.hash = hash;
+    assert.equal(url.hash, hash);
+    assert.equal(saveReturn(storage, hash), true);
+    assert.equal(takeReturn(storage), hash);
+  }
+  assert.deepEqual(parseHash(sectionHash('lab', segments.join('/')), sections).path.split('/').map(decodeURIComponent), texts);
+  for (const bad of ['café', 'a b', 'a"b', 'a<b', 'a`b', 'a?b', 'a#b', 'a//b', '/a', 'a/', '%', '%2', '%zz', 'a\\b', 'a^b', 'a{b}',
+    'a|b', 'a[b]', 'x'.repeat(1025), '\u0000']) {
+    assert.equal(validSectionPath(bad), false, bad);
+    assert.throws(() => sectionHash('lab', bad), TypeError);
+    assert.deepEqual(parseHash(`#/s/lab/${bad}`, sections), { view: 'list' }, bad);
+  }
+  assert.throws(() => sectionHash('Lab'), TypeError);
+  for (const hash of ['#/s/nope', '#/s/lab/', '#/s/', '#/s', '#/s/LAB', '#/s/lab?x=1']) {
+    assert.deepEqual(parseHash(hash, sections), { view: 'list' }, hash);
+  }
+  // Without registrations every section hash opens Agents.
+  assert.deepEqual(parseHash('#/s/lab'), { view: 'list' });
+  // Existing routes are unchanged.
+  assert.deepEqual(parseHash(groupHash('["s",0]'), sections), { view: 'list', groupKey: '["s",0]' });
+  assert.equal(parseHash(detailHash({ id: 'a', run: 'r' }), sections).view, 'detail');
 });
 
 // ---- static tree policy -------------------------------------------------------
@@ -539,7 +602,10 @@ test('static import graph resolves to local files with relative specifiers only'
     seen.add(file);
     assert.ok(fs.existsSync(file), `missing module ${path.relative(STATIC_DIR, file)}`);
     const source = fs.readFileSync(file, 'utf8');
+    const relative = path.relative(STATIC_DIR, file);
     for (const spec of specifiers(source)) {
+      // The section loader is the one audited computed import (views/section.js).
+      if (spec === 'dynamic:url' && relative === path.join('views', 'section.js')) continue;
       assert.ok(!spec.startsWith('dynamic:'), `dynamic import in ${file}: ${spec}`);
       assert.match(spec, /^\.\.?\//, `non-relative specifier ${spec} in ${path.relative(STATIC_DIR, file)}`);
       const target = path.resolve(path.dirname(file), spec);
@@ -549,6 +615,7 @@ test('static import graph resolves to local files with relative specifiers only'
     }
   }
   for (const m of ['api.js', 'timeline.js', 'submission.js', 'views/ui.js', 'views/list.js', 'views/detail.js', 'views/sheets.js',
+    'section-host.js', 'views/section.js', 'views/shell.js',
     'vendor/preact.module.js', 'vendor/hooks.module.js', 'vendor/htm.module.js']) {
     assert.ok(seen.has(path.join(STATIC_DIR, m)), `${m} not reachable from entries`);
   }
@@ -571,10 +638,20 @@ test('static tree stays within served limits and CSP policy', () => {
     assert.ok(served.includes(path.join(STATIC_DIR, required)), `missing ${required}`);
   }
   const app = served.filter((f) => /\.m?js$/.test(f) && !f.includes(`${path.sep}vendor${path.sep}`));
+  const sectionLoader = path.join(STATIC_DIR, 'views', 'section.js');
   for (const f of [...app, ...served.filter((f) => f.includes(`${path.sep}vendor${path.sep}`) && f.endsWith('.js'))]) {
     const s = fs.readFileSync(f, 'utf8');
     assert.ok(!/\beval\s*\(|new\s+Function\s*\(/.test(s), `eval/new Function in ${f}`);
-    assert.ok(!/import\s*\(/.test(s), `dynamic import in ${f}`);
+    const imports = [...s.matchAll(/import\s*\(/g)];
+    if (f !== sectionLoader) {
+      assert.equal(imports.length, 0, `dynamic import in ${f}`);
+      continue;
+    }
+    // Exactly one, inside the audited importSection definition.
+    const definition = 'const importSection = (url) => import(url);';
+    const start = s.indexOf(definition);
+    assert.equal(imports.length, 1, `dynamic imports in ${f}`);
+    assert.ok(start >= 0 && imports[0].index > start && imports[0].index < start + definition.length, `import( outside importSection in ${f}`);
   }
   for (const f of app) {
     const s = fs.readFileSync(f, 'utf8');
@@ -612,7 +689,8 @@ test('static tree stays within served limits and CSP policy', () => {
 
 test('view modules import without a DOM; DOM entry points parse as ES modules', async () => {
   const { execFileSync } = await import('node:child_process');
-  for (const m of ['push.js', 'views/notifications.js', 'views/ui.js', 'views/sheets.js', 'views/list.js', 'views/detail.js', 'views/composer.js', 'views/keys.js', 'app-route.js']) {
+  for (const m of ['push.js', 'views/notifications.js', 'views/ui.js', 'views/sheets.js', 'views/list.js', 'views/detail.js', 'views/composer.js', 'views/keys.js', 'app-route.js',
+    'section-host.js', 'views/section.js', 'views/shell.js']) {
     const mod = await import(staticUrl(m));
     assert.ok(Object.keys(mod).length > 0, m);
   }

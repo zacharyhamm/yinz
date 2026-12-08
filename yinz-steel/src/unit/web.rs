@@ -641,3 +641,302 @@ fn scoped_timer_failure_never_erases_an_unrelated_global_failure() {
     );
     assert_eq!(h.value("%async-operations"), json!({}));
 }
+
+/// The bootstrap JSON in a published page's `yinz-config` script.
+fn page_config(page: &Value) -> Value {
+    let body = page["body"].as_str().unwrap();
+    let start = body.find(r#"id="yinz-config""#).unwrap();
+    let open = start + body[start..].find('>').unwrap() + 1;
+    let close = open + body[open..].find("</script>").unwrap();
+    serde_json::from_str(&body[open..close]).unwrap()
+}
+fn last_page(h: &Harness, path: &str) -> Value {
+    h.sent("HttpPublish")
+        .into_iter()
+        .rev()
+        .find(|page| page["path"] == path)
+        .unwrap()
+}
+const FIXTURE_SECTION: &str = r#"(yinz-web-agent-section "fixture" (hash "label" "Fixture" "module" "/static/plugins/fixture/main.js"))"#;
+
+#[test]
+fn web_sections_require_the_installed_app_outside_publication() {
+    let mut h = Harness::new("");
+    let error = h.runtime.eval(FIXTURE_SECTION).unwrap_err().to_string();
+    assert!(
+        error.contains("standard agent app is not installed"),
+        "{error}"
+    );
+    assert!(h.sent("HttpPublish").is_empty());
+    h.eval("(yinz-web-agent-app (hash))");
+    for path in ["/", "/login"] {
+        assert!(page_config(&last_page(&h, path)).get("sections").is_none());
+    }
+    // A hook that registers a section while pages render hits the publication guard.
+    h.eval(
+        r#"(define guard-error #f)
+      (yinz-web-hook-wrap! "head" (lambda (next context)
+        (unless guard-error
+          (set! guard-error (with-handler (lambda (failure) (%async-error failure))
+            (yinz-web-agent-section "inner" (hash "label" "Inner" "module" "/static/plugins/inner/main.js"))
+            "accepted")))
+        (next context)))"#,
+    );
+    let guard = h.value("guard-error");
+    assert!(
+        guard
+            .as_str()
+            .unwrap()
+            .contains("hook mutation during publication"),
+        "{guard}"
+    );
+    assert_eq!(h.value("%web-app-sections"), json!([]));
+}
+
+#[test]
+fn web_sections_validate_with_fixed_messages_replace_in_place_and_cap_at_eight() {
+    let mut h = Harness::new(r#"(yinz-web-agent-app (hash "title" "Lab"))"#);
+    let published = h.sent("HttpPublish").len();
+    let long = "a".repeat(240);
+    let rejected = [
+        (
+            r#""Upper""#,
+            r#""L""#,
+            r#""/static/plugins/x/main.js""#,
+            "invalid section id",
+        ),
+        (
+            r#""-lead""#,
+            r#""L""#,
+            r#""/static/plugins/x/main.js""#,
+            "invalid section id",
+        ),
+        (
+            r#""abcdefghijklmnopqrstuvwxyz0123456""#,
+            r#""L""#,
+            r#""/static/plugins/x/main.js""#,
+            "invalid section id",
+        ),
+        (
+            r#"7"#,
+            r#""L""#,
+            r#""/static/plugins/x/main.js""#,
+            "invalid section id",
+        ),
+        (
+            r#""ok""#,
+            r#""""#,
+            r#""/static/plugins/x/main.js""#,
+            "invalid section label",
+        ),
+        (
+            r#""ok""#,
+            r#""   ""#,
+            r#""/static/plugins/x/main.js""#,
+            "invalid section label",
+        ),
+        (
+            r#""ok""#,
+            "\"bad\u{7}label\"",
+            r#""/static/plugins/x/main.js""#,
+            "invalid section label",
+        ),
+        (
+            r#""ok""#,
+            r#""abcdefghijklmnopqrstuvwxyz0123456""#,
+            r#""/static/plugins/x/main.js""#,
+            "invalid section label",
+        ),
+        (
+            r#""ok""#,
+            r#""L""#,
+            r#""https://evil.example/static/plugins/x/main.js""#,
+            "invalid section module",
+        ),
+        (
+            r#""ok""#,
+            r#""L""#,
+            r#""//evil.example/static/plugins/x/main.js""#,
+            "invalid section module",
+        ),
+        (
+            r#""ok""#,
+            r#""L""#,
+            r#""/static/app.js""#,
+            "invalid section module",
+        ),
+        (
+            r#""ok""#,
+            r#""L""#,
+            r#""/static/plugins/main.js""#,
+            "invalid section module",
+        ),
+        (
+            r#""ok""#,
+            r#""L""#,
+            r#""/static/plugins/x/../app.js""#,
+            "invalid section module",
+        ),
+        (
+            r#""ok""#,
+            r#""L""#,
+            r#""/static/plugins/./x/main.js""#,
+            "invalid section module",
+        ),
+        (
+            r#""ok""#,
+            r#""L""#,
+            r#""/static/plugins/x//main.js""#,
+            "invalid section module",
+        ),
+        (
+            r#""ok""#,
+            r#""L""#,
+            r#""/static/plugins/x/main.js?v=1""#,
+            "invalid section module",
+        ),
+        (
+            r#""ok""#,
+            r#""L""#,
+            r#""/static/plugins/x/main.js#top""#,
+            "invalid section module",
+        ),
+        (
+            r#""ok""#,
+            r#""L""#,
+            r#""/static/plugins/x\\main.js""#,
+            "invalid section module",
+        ),
+        (
+            r#""ok""#,
+            r#""L""#,
+            r#""/static/plugins/x/main.css""#,
+            "invalid section module",
+        ),
+        (
+            r#""ok""#,
+            r#""L""#,
+            &format!(r#""/static/plugins/x/{long}.js""#),
+            "invalid section module",
+        ),
+        (r#""ok""#, r#""L""#, r#"#f"#, "invalid section module"),
+    ];
+    for (id, label, module, message) in rejected {
+        let source =
+            format!(r#"(yinz-web-agent-section {id} (hash "label" {label} "module" {module}))"#);
+        let error = h.runtime.eval(&source).unwrap_err().to_string();
+        assert!(error.contains(message), "{source}: {error}");
+        for echoed in ["Upper", "evil", "bad\u{7}", "-lead", "v=1", "main.css"] {
+            assert!(!error.contains(echoed), "{source} echoed input: {error}");
+        }
+    }
+    assert!(h
+        .runtime
+        .eval(r#"(yinz-web-agent-section "ok" "not options")"#)
+        .unwrap_err()
+        .to_string()
+        .contains("invalid section options"));
+    assert_eq!(h.sent("HttpPublish").len(), published);
+    assert_eq!(h.value("%web-app-sections"), json!([]));
+
+    h.eval(FIXTURE_SECTION);
+    h.eval(r#"(yinz-web-agent-section "second" (hash "label" "<Second> & co" "module" "/static/plugins/second/v1.0/main.js" "secret" "x"))"#);
+    let pages = h.sent("HttpPublish");
+    assert_eq!(pages.len(), published + 4);
+    let sections = json!([
+        {"id":"fixture","label":"Fixture","module":"/static/plugins/fixture/main.js"},
+        {"id":"second","label":"<Second> & co","module":"/static/plugins/second/v1.0/main.js"},
+    ]);
+    for path in ["/", "/login"] {
+        let page = last_page(&h, path);
+        let config = page_config(&page);
+        assert_eq!(config["sections"], sections, "{path}");
+        assert_eq!(config["title"], "Lab");
+        let body = page["body"].as_str().unwrap();
+        assert!(body.contains(r#"\u003cSecond\u003e \u0026 co"#), "{body}");
+        assert!(!body.contains("secret"), "{body}");
+    }
+    // Replacement keeps order.
+    h.eval(r#"(yinz-web-agent-section "fixture" (hash "label" "Renamed" "module" "/static/plugins/fixture/v2.js"))"#);
+    let config = page_config(&last_page(&h, "/"));
+    assert_eq!(config["sections"][0]["id"], "fixture");
+    assert_eq!(config["sections"][0]["label"], "Renamed");
+    assert_eq!(
+        config["sections"][0]["module"],
+        "/static/plugins/fixture/v2.js"
+    );
+    assert_eq!(config["sections"][1]["id"], "second");
+    h.eval(
+        r#"(for-each (lambda (i)
+        (yinz-web-agent-section (string-append "s" (number->string i))
+          (hash "label" "Section" "module" "/static/plugins/s/main.js"))) (range 0 6))"#,
+    );
+    let published = h.sent("HttpPublish").len();
+    let error = h
+        .runtime
+        .eval(r#"(yinz-web-agent-section "ninth" (hash "label" "Ninth" "module" "/static/plugins/n/main.js"))"#)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("too many sections"), "{error}");
+    assert_eq!(h.sent("HttpPublish").len(), published);
+    // Replacing an existing id is allowed at the limit.
+    h.eval(r#"(yinz-web-agent-section "s5" (hash "label" "Last" "module" "/static/plugins/s/main.js"))"#);
+    let config = page_config(&last_page(&h, "/"));
+    assert_eq!(config["sections"].as_array().unwrap().len(), 8);
+    assert_eq!(config["sections"][7]["label"], "Last");
+}
+
+#[test]
+fn web_section_publication_failures_roll_back_and_restore_previous_pages() {
+    let mut h = Harness::new("(yinz-web-agent-app (hash))");
+    h.eval("(define config-before %web-app-config)");
+    // (a) Every publication fails: nothing changes and a retry succeeds.
+    *h.failure.lock().unwrap() = Some("HttpPublish".into());
+    let error = h.runtime.eval(FIXTURE_SECTION).unwrap_err().to_string();
+    assert!(error.contains("HttpPublish dispatch failed"), "{error}");
+    h.eval("(define config-unchanged (equal? config-before %web-app-config))");
+    assert_eq!(h.value("config-unchanged"), true);
+    assert_eq!(h.value("%web-app-sections"), json!([]));
+    *h.failure.lock().unwrap() = None;
+
+    // (b) Only the second page fails: '/' was sent with sections, so the
+    // restoring publication sends both pages again without them.
+    let before = h.sent("HttpPublish").len();
+    *h.fail_once.lock().unwrap() = Some(("HttpPublish".into(), 1));
+    let error = h.runtime.eval(FIXTURE_SECTION).unwrap_err().to_string();
+    assert!(
+        error.contains("HttpPublish dispatch failed once"),
+        "{error}"
+    );
+    let sent = h.sent("HttpPublish");
+    let attempts: Vec<_> = sent[before..]
+        .iter()
+        .map(|page| {
+            (
+                page["path"].clone(),
+                page_config(page).get("sections").is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        attempts,
+        vec![
+            (json!("/"), true),
+            (json!("/login"), true),
+            (json!("/"), false),
+            (json!("/login"), false),
+        ]
+    );
+    h.eval("(define config-unchanged (equal? config-before %web-app-config))");
+    assert_eq!(h.value("config-unchanged"), true);
+    assert_eq!(h.value("%web-app-sections"), json!([]));
+    assert_eq!(h.value("%web-republishing"), false);
+
+    h.eval(FIXTURE_SECTION);
+    for path in ["/", "/login"] {
+        assert_eq!(
+            page_config(&last_page(&h, path))["sections"][0]["id"],
+            "fixture"
+        );
+    }
+}

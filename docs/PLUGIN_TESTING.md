@@ -331,7 +331,11 @@ explicit stubs for `HttpRespond`, `AgentView`, `HttpAssets` and `HttpPublish`.
 It drives routes with `test-web` and answers agent views with correlated
 `agent-view-response` messages, so no native agent code runs. It covers
 installation, escaped pages and bootstrap, enrichment, strict query and body
-validation, error mapping, `405` handling, wrappers and sanitized failures:
+validation, error mapping, `405` handling, wrappers and sanitized failures.
+The `testing-fixtures/web-sections.scm` wrapper registers plugin sections; its
+case answers the stubbed `RequestPluginPermissions` with a granted
+`PermissionRequestResult` and checks nested assets, the published sections and
+an authenticated section route:
 
 ```sh
 cargo x test -p yinz-plugin-host -E 'test(scheme_builtin_web_)'
@@ -341,11 +345,13 @@ yinz plugins test web
 `migrated_builtins_load_through_the_real_host_dispatcher` loads the installed
 builtin through the real host dispatcher and publishes its tree to a site handle.
 `cargo x test -p yinz-steel -E 'test(/web/)'` covers the SDK side: definition-only
-evaluation, once-per-runtime installation with retry after failure, and
-duplicate JSON key detection. `cargo x test -p yinz-steel-builtins -E 'test(/web_tests::/)'`
+evaluation, once-per-runtime installation with retry after failure, section
+registration and its rollback after a failed publication, and duplicate JSON
+key detection. `cargo x test -p yinz-steel-builtins -E 'test(/web_tests::/)'`
 checks the shipped static tree: whole-tree installation, the served-file
 allowlist and limits, page and manifest references, the import graph, vendor
-provenance and digests, the single server-HTML sink and CSP-safe templates.
+provenance and digests, the single audited section `import()`, the single
+server-HTML sink and CSP-safe templates.
 `nested_static_assets_survive_exchange_without_unserved_records` in yinz-runtime
 checks that nested `web/static` files are retained across installation exchange.
 
@@ -353,7 +359,7 @@ The frontend's DOM-free modules have Node tests with injected fetch, storage,
 clocks and timers. They need no installed packages:
 
 ```sh
-node --test yinz-steel-builtins/src/unit/web/{api,timeline,submission}.test.mjs
+node --test yinz-steel-builtins/src/unit/web/{api,section,timeline,submission,push}.test.mjs
 ```
 
 To inspect reconstructed terminal cells and the next PTY update with the vendored xterm, run the Node-backed pane test:
@@ -372,6 +378,10 @@ its `node_modules/` is ignored, and neither it nor the browser is installed with
 Yinz. The test is `#[ignore]`d, so the unfiltered integration suite and
 `cargo x ci check` skip it; select it with `--run-ignored only`. Selected without
 its tooling, it fails with the provisioning command instead of skipping.
+`web_builtin_browser_phone_flows_plugin_sections` runs the same tooling with
+`run.mjs --suite=sections` against the `web-sections.scm` fixture, and the same
+filter selects it. `web_sections_fixture_publishes_bootstrap_nested_assets_and_authenticated_routes`
+checks that fixture over HTTP without a browser.
 
 The browser fixture mirrors the default agent-row and agent-header structures
 and is paired with the real Scheme route tests for preview boundaries, Unicode, escaping and raw
@@ -430,7 +440,10 @@ is not acceptance verification, and baseline JSON is optional context for final
 logs, never a substitute for deterministic assertions. For a diagnostic subset,
 `YINZ_WEB_BROWSER_FILTER` selects scenario names; leave it unset for acceptance.
 A filter that matches no scenario fails. Set `YINZ_WEB_BROWSER_EXPECT=N` as well
-to require exactly N matching scenarios.
+to require exactly N matching scenarios. To split the long default suite into
+shorter runs, `YINZ_WEB_BROWSER_SHARD=k/n` runs every n-th scenario starting at
+the k-th, after any filter; running all n shards covers the suite. A shard that
+selects no scenario also fails.
 
 Provision both inside this worktree before running it:
 
