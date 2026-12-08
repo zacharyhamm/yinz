@@ -3,13 +3,23 @@
 (define (wizard-focused?)
   (t-any (lambda (pane) (and (equal? (t-get pane "plugin_url" #f) "yinz:configuration")
         (hash-ref pane "is_focused"))) (s-panes)))
+;; Pane updates reach the test through the plugin thread, so they can trail the prompt's render.
+(define (first-terminal-id)
+  (test-wait-for "first terminal is listed" (lambda () (t-any s-terminal? (s-panes))))
+  (hash-ref (t-find s-terminal? (s-panes)) "id"))
+;; The wizard closes before it focuses the pane it opened, and the first terminal already shows
+;; a prompt, so typing must wait for that pane to take focus; otherwise early keys land in the
+;; first terminal.
+(define (other-terminal-focused? first-terminal)
+  (t-any (lambda (pane) (and (s-terminal? pane) (hash-ref pane "is_focused")
+        (not (equal? (hash-ref pane "id") first-terminal)))) (s-panes)))
 (for-each (lambda (preset)
     (test (string-append "first-run " preset " preset browses relative folders and opens the selected project")
       (hash "grants" '("RunCommands")) (lambda ()
         (define home (s-fixture (hash "project/marker" "") (hash)))
         (s-start (hash "columns" 160 "rows" 40))
         (test-wait-for-text "yinz-test>")
-        (define first-terminal (hash-ref (t-find s-terminal? (s-panes)) "id"))
+        (define first-terminal (first-terminal-id))
         (s-load "yinz:configuration" (hash "configuration" (hash "is_setup_wizard" "true")))
         (test-wait-for-text "How would you like to interact with Yinz?")
         (s-key "Ctrl p") (s-key "e")
@@ -40,11 +50,7 @@
         (s-key "Tab") (s-key "Tab") (s-key "Enter")
         (test-wait-for "wizard closes after opening a terminal" (lambda ()
             (not (t-any (lambda (pane) (equal? (t-get pane "plugin_url" #f) "yinz:configuration")) (s-panes)))))
-        ;; The first terminal already shows a prompt, so typing must wait for the project
-        ;; terminal to take focus; otherwise early keys land in the first terminal.
-        (test-wait-for "project terminal takes focus" (lambda ()
-            (t-any (lambda (pane) (and (s-terminal? pane) (hash-ref pane "is_focused")
-                  (not (equal? (hash-ref pane "id") first-terminal)))) (s-panes))))
+        (test-wait-for "project terminal takes focus" (lambda () (other-terminal-focused? first-terminal)))
         (s-text "test -f marker && printf 'PROJECT_%s\\n' READY") (s-key "Enter")
         (test-wait-for-text "PROJECT_READY")))) '("default" "unlock-first"))
 
@@ -54,6 +60,7 @@
         (hash "codex" "printf 'AGENT_ROOT=%s\\n' \"$PWD\"\nprintf 'AGENT_BRANCH=%s\\n' \"$(git symbolic-ref --short HEAD)\"\nif git rev-parse --verify HEAD >/dev/null 2>&1; then printf 'UNEXPECTED_COMMIT\\n'; else printf 'UNBORN_MAIN\\n'; fi\nIFS= read -r line\nprintf 'AGENT_INPUT=%s\\n' \"$line\"\nexec /bin/sh\n")))
     (s-start (hash "columns" 160 "rows" 40))
     (test-wait-for-text "yinz-test>")
+    (define first-terminal (first-terminal-id))
     (s-load "yinz:configuration" (hash "configuration" (hash "is_setup_wizard" "true")))
     (test-wait-for-text "How would you like to interact with Yinz?")
     (s-key "Ctrl p") (s-key "e")
@@ -75,5 +82,7 @@
     (test-wait-for-text (string-append "AGENT_ROOT=" home "/parent 目录/new 项目"))
     (test-wait-for-text "AGENT_BRANCH=main")
     (test-wait-for-text "UNBORN_MAIN")
+    ;; The agent can print these lines before the wizard focuses its pane.
+    (test-wait-for "agent pane takes focus" (lambda () (other-terminal-focused? first-terminal)))
     (s-text "focused") (s-key "Enter")
     (test-wait-for-text "AGENT_INPUT=focused")))
