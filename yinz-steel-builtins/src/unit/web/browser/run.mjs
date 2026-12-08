@@ -7527,6 +7527,27 @@ async function actionToolbarInterrupt(open) {
   await idle(page);
   check(keys() === 0, 'Cancel or Escape sent a key');
 
+  // Leaving the toolbar cancels an armed Interrupt without taking focus back,
+  // so a later click where Send keys was is never a stale confirmation.
+  for (const leave of ['pointer', 'keyboard', 'tab']) {
+    await page.click('#toolbar-interrupt');
+    await until(`arm before leaving by ${leave}`, async () => await activeId(page) === 'toolbar-interrupt-cancel');
+    if (leave === 'pointer') await page.click('#composer-input');
+    else if (leave === 'keyboard') await page.keyboard.press('Tab');
+    else await page.click('#tab-term');
+    await until(`leaving by ${leave} disarms`, async () => !(await exists(page, '#toolbar-interrupt-confirm, #toolbar-interrupt-cancel')));
+    await nextFrame(page);
+    check(!(await toolbarHasFocus(page)), `leaving by ${leave} pulled focus back into the toolbar`);
+    check(await page.getAttribute('#toolbar-interrupt', 'tabindex') === '0', `leaving by ${leave} lost Interrupt's tab stop `);
+  }
+  await page.click('#tab-timeline');
+  await page.click('#toolbar-keys');
+  await sheetReady(page, 'sheet-keys', 'Send keys after leaving an armed Interrupt');
+  await page.keyboard.press('Escape');
+  await until('Send keys closes', async () => !(await exists(page, '#sheet-keys')));
+  await idle(page);
+  check(keys() === 0, 'leaving an armed Interrupt or clicking Send keys sent Esc');
+
   await page.click('#toolbar-interrupt');
   await page.click('#toolbar-interrupt-confirm');
   await until('one Esc', () => keys() === 1);
@@ -7679,6 +7700,35 @@ async function actionToolbarLaunch(open) {
   await page.locator('.banners').getByRole('button', { name: 'Dismiss' }).click();
   await forgetPendingLaunch(page);
 
+  // A sent but unconfirmed launch names its action, keeps its saved submission
+  // and offers Check launch. A later toolbar action clears the report.
+  fx.fail.set('/api/agent/dupe', { mode: 'abort', times: 1 });
+  await page.click('#toolbar-dupe');
+  await textUntil(page, '.action-bar [role="alert"]', 'Dupe was not confirmed. Cannot reach yinz. The launch is saved',
+    'unconfirmed Dupe');
+  check(await savedPendingLaunch(page) !== null && await exists(page, '#toolbar-check-launch'),
+    'an unconfirmed Dupe lost its saved launch or Check launch');
+  await page.click('#toolbar-interrupt');
+  await until('a later toolbar action clears the launch error', async () =>
+    !(await exists(page, '.action-bar [role="alert"], #toolbar-check-launch')));
+  await page.click('#toolbar-interrupt-cancel');
+  await forgetPendingLaunch(page);
+
+  fx.fail.set('/api/agent/fork', { mode: 'abort', times: 1 });
+  await page.click('#toolbar-fork');
+  await page.locator('#toolbar-fork-strip [data-provider="cursor"]').click();
+  await textUntil(page, '.action-bar [role="alert"]', 'Fork was not confirmed.', 'unconfirmed Fork');
+  await until('an unconfirmed Fork closes its strip', async () =>
+    !(await exists(page, '#toolbar-fork-strip')) && await activeId(page) === 'toolbar-fork');
+  await idle(page);
+  const unconfirmed = posts();
+  await page.click('#toolbar-check-launch');
+  await page.locator('#sheet-start').getByRole('button', { name: 'Check launch' }).waitFor();
+  check(posts() === unconfirmed && !(await exists(page, '.action-bar [role="alert"]')), 'Check launch posted or kept the error');
+  await page.keyboard.press('Escape');
+  await until('recovery closes back to the toolbar', async () => !(await exists(page, '#sheet-start')) && await toolbarHasFocus(page));
+  await forgetPendingLaunch(page);
+
   await page.evaluate((key) => {
     window.__yinzOriginalSetItem = Storage.prototype.setItem;
     Storage.prototype.setItem = function (name, value) {
@@ -7727,6 +7777,43 @@ async function actionToolbarLaunch(open) {
       check(await savedPendingLaunch(p) === null, 'the verified launch kept its receipt');
     }
   }
+}
+
+// The implicit preview's tab switch pushes an entry. The toolbar and a pending
+// toolbar launch carry across it; a real history change still resets them.
+async function actionToolbarImplicitTabs(open) {
+  const viewport = { width: 1024, height: 720 };
+  const { page } = await open({ viewport });
+  await openList(page);
+  await page.locator('.action-toolbar').waitFor();
+  check(!hashOf(page).startsWith('#/a/'), `the preview is not implicit: ${hashOf(page)}`);
+  await page.click('#toolbar-fork');
+  await page.locator('#toolbar-fork-strip [data-provider]').first().waitFor();
+  await page.click('#tab-details');
+  await until('the implicit tab switch pushes the detail route', () => hashOf(page).startsWith('#/a/'));
+  await nextFrame(page);
+  check(await exists(page, '#toolbar-fork-strip') && await page.getAttribute('#toolbar-fork', 'aria-expanded') === 'true',
+    'the implicit tab switch closed the Fork strip');
+  await page.goBack();
+  await until('history returns to the preview', () => !hashOf(page).startsWith('#/a/'));
+  await page.locator('.action-toolbar').waitFor();
+  await nextFrame(page);
+  check(!(await exists(page, '#toolbar-fork-strip')), 'a history change kept the Fork strip');
+
+  const { page: p, fx } = await open({ viewport });
+  await openList(p);
+  await p.locator('.action-toolbar').waitFor();
+  await holdResponse(p, '/api/agent/dupe');
+  await p.click('#toolbar-dupe');
+  await waitForHeldResponse(p);
+  await p.click('#tab-details');
+  await until('the implicit tab switch with a pending Dupe', () => hashOf(p).startsWith('#/a/'));
+  await nextFrame(p);
+  check(await p.getAttribute('#toolbar-dupe', 'aria-busy') === 'true', 'the implicit tab switch dropped the pending Dupe');
+  await textUntil(p, '.action-bar [role="status"]', 'Starting a duplicate', 'pending Dupe after the tab switch');
+  await releaseResponse(p);
+  await textUntil(p, '.banners', 'Waiting for codex', 'Dupe wait after the implicit tab switch');
+  check(fx.count('/api/agent/dupe') === 1, 'the implicit tab switch posted the Dupe again');
 }
 
 async function actionToolbarFits(open, enlarged = false) {
@@ -7952,6 +8039,7 @@ async function main() {
   await scenario('action toolbar inline Interrupt', actionToolbarInterrupt);
   await scenario('action toolbar Focus outcomes for local and peer agents', actionToolbarFocus);
   await scenario('action toolbar Dupe and Fork persistence', actionToolbarLaunch);
+  await scenario('action toolbar implicit preview tab switch', actionToolbarImplicitTabs);
   await scenario('action toolbar fits split and desktop widths', actionToolbarFits);
   await scenario('action toolbar fits with enlarged text', (open) => actionToolbarFits(open, true), {
     firefoxUserPrefs: { 'font.minimum-size.x-western': 24 },

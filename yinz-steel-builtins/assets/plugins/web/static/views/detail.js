@@ -369,9 +369,12 @@ function ForkStrip({ env, kind, busy, tab, onChoose, onRetry, onCancel }) {
 /**
  * Direct agent actions at 720 px and wider: one tab stop with arrow-key
  * movement. The parent keys this component by agent identity, run and history
- * entry, so an armed Interrupt or an open Fork strip never carries over.
+ * entry (an implicit preview's own tab push keeps the entry's scope), so an
+ * open Fork strip never carries over. An armed Interrupt also ends when focus
+ * or a pointer leaves the toolbar.
  */
-function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, setSheet, entry, stopRef, hadFocusRef, launch, startLaunch }) {
+function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, setSheet, entry, stopRef, hadFocusRef, launch, startLaunch,
+  dismissLaunchError }) {
   const bar = useRef(null);
   const mounted = useRef(true);
   const [armed, setArmed] = useState(false);
@@ -423,9 +426,12 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, set
     const active = document.activeElement;
     if (wanted && (!active || active === document.body || node.contains(active))) wanted.focus();
     const current = node.querySelector(`${TOOLBAR_CONTROL}[tabindex="0"]`);
-    const first = node.querySelector(TOOLBAR_CONTROL);
-    stopRef.current = current ?? first;
-    if (!current && first) setStop(first.id);
+    // A replacement focused just above has not re-rendered as the stop yet.
+    const focused = document.activeElement?.matches?.(TOOLBAR_CONTROL) && node.contains(document.activeElement)
+      ? document.activeElement : null;
+    const fallback = focused ?? node.querySelector(TOOLBAR_CONTROL);
+    stopRef.current = current ?? fallback;
+    if (!current && fallback) setStop(fallback.id);
   });
 
   const tab = (id) => (stop === id ? 0 : -1);
@@ -451,6 +457,24 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, set
   function disarm() {
     focusNext('toolbar-interrupt');
     setArmed(false);
+  }
+
+  // Leaving the toolbar, by focus or by pointer, cancels an armed Interrupt, so
+  // a later click on Send Esc is never a stale confirmation. Focus stays put.
+  function leave() {
+    setStop((value) => value.startsWith('toolbar-interrupt-') ? 'toolbar-interrupt' : value);
+    setArmed(false);
+  }
+  useLayoutEffect(() => {
+    if (!armed) return undefined;
+    const outside = (event) => { if (!bar.current.contains(event.target)) leave(); };
+    document.addEventListener('pointerdown', outside, true);
+    return () => document.removeEventListener('pointerdown', outside, true);
+  }, [armed]);
+
+  function onFocusOut(event) {
+    // A control replaced under focus reports no relatedTarget and stays armed.
+    if (armed && event.relatedTarget && !bar.current.contains(event.relatedTarget)) leave();
   }
 
   function confirmInterrupt(event) {
@@ -485,7 +509,16 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, set
   async function choose(kind, serverInstance) {
     if (launching) return;
     const outcome = await startLaunch('fork', kind, serverInstance);
-    if (mounted.current && (outcome === 'launched' || outcome === 'recover')) closeStrip();
+    // After a failure with a saved launch, the chips could only recover it.
+    if (mounted.current && (outcome === 'launched' || outcome === 'recover'
+      || (outcome === 'error' && savedLaunch(env.session)))) closeStrip();
+  }
+
+  function checkLaunch() {
+    const { operation } = launch;
+    focusNext(operation === 'fork' ? 'toolbar-fork' : 'toolbar-dupe');
+    dismissLaunchError();
+    recover(operation);
   }
 
   function onKeyDown(event) {
@@ -514,6 +547,9 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, set
     if (event.detail > 1) {
       event.preventDefault();
       event.stopPropagation();
+    } else if (event.target.closest?.(TOOLBAR_CONTROL)) {
+      // A launch error belongs to the attempt it reports, not to later actions.
+      dismissLaunchError();
     }
   }
 
@@ -525,7 +561,7 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, set
   const control = (id) => ({ id, 'data-roving': true, tabindex: tab(id) });
   return html`<div class="action-bar" ref=${bar}>
     <div role="toolbar" aria-label="Agent actions" class="action-toolbar" onKeyDown=${onKeyDown} onFocusIn=${onFocusIn}
-      onClickCapture=${onClickCapture}>
+      onFocusOut=${onFocusOut} onClickCapture=${onClickCapture}>
       <div class="action-group" role="group" aria-label="Live controls">
         <button type="button" class="button action-focus" ...${control('toolbar-focus')} title=${focusLabel === 'Focus' ? null : focusLabel}
           aria-disabled=${unselectable || focusPending ? 'true' : null} aria-busy=${focusPending ? 'true' : null}
@@ -554,7 +590,9 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, set
       </div>` : null}
     </div>
     ${manage && launching ? html`<p class="action-status" role="status">${launch.operation === 'fork' ? 'Starting a fork…' : 'Starting a duplicate…'}</p>` : null}
-    ${manage && launch?.phase === 'error' ? html`<p class="action-status error-text" role="alert">${launch.message}</p>` : null}
+    ${manage && launch?.phase === 'error' ? html`<p class="action-status error-text" role="alert">${launch.message}</p>
+      ${launch.saved ? html`<button type="button" class="link-button" id="toolbar-check-launch" aria-haspopup="dialog"
+        onClick=${checkLaunch}>Check launch</button>` : null}` : null}
     ${!manage ? html`<p class="action-note">${session
       ? `Move, Dupe, Fork and Close belong to session ${session}.`
       : 'Move, Dupe, Fork and Close belong to the peer session.'}</p>` : null}
@@ -610,9 +648,22 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const launchLock = useRef(false);
   const launchContext = useRef(null);
   const entry = window.history.state?.yinzIndex;
+  // The implicit preview's own tab switch pushes a history entry. The toolbar
+  // and a toolbar launch carry across that push, as they do across a replaced
+  // hash on a detail route; any other entry change starts a new scope.
+  const tabPush = useRef(null);
+  const actionScope = useRef({ entry, id: 0 });
+  if (actionScope.current.entry !== entry) {
+    const previous = actionScope.current;
+    const push = tabPush.current;
+    const carried = push !== null && push.from === previous.entry && push.to === entry;
+    actionScope.current = { entry, id: carried ? previous.id : previous.id + 1 };
+    tabPush.current = null;
+  }
+  const actionEntry = actionScope.current.id;
   useLayoutEffect(() => {
     if (pendingLaunch && pendingLaunch.entry !== entry) setPendingLaunch(null);
-    if (inlineLaunch && inlineLaunch.entry !== entry) setInlineLaunch(null);
+    if (inlineLaunch && inlineLaunch.scope !== actionEntry) setInlineLaunch(null);
     // A reader under a file preview has no entry and survives, as it does alone.
     if (sheet && Object.hasOwn(sheet, 'entry') && sheet.entry !== entry) setSheet(sheet.type === 'file' ? sheet.returnTo : null);
   }, [entry]);
@@ -756,7 +807,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   }, [wide]);
 
   const toolbarKey = wide && actions && currentRef
-    ? JSON.stringify([currentRef.id, currentRef.kind, currentRef.session_id, store?.run ?? null, entry]) : null;
+    ? JSON.stringify([currentRef.id, currentRef.kind, currentRef.session_id, store?.run ?? null, actionEntry]) : null;
   useLayoutEffect(() => {
     if (!toolbarHadFocus.current) return;
     toolbarHadFocus.current = false;
@@ -765,7 +816,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     (toolbarStop.current ?? overflowButton.current ?? pane.current)?.focus({ preventScroll: true });
   }, [toolbarKey]);
 
-  launchContext.current = { entry, manage, currentRef, toolbar: toolbarKey !== null };
+  launchContext.current = { entry, scope: actionEntry, manage, currentRef, toolbar: toolbarKey !== null };
   useEffect(() => {
     setInlineLaunch((value) => value && !sameTarget(value.agent, currentRef) ? null : value);
   }, [currentRef?.id, currentRef?.kind, currentRef?.session_id]);
@@ -774,8 +825,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     if (launchLock.current || !manage) return 'busy';
     launchLock.current = true;
     const agent = currentRef;
-    const launchEntry = entry;
-    const record = { operation, agent, entry: launchEntry, phase: 'pending', message: '' };
+    const launchScope = actionEntry;
+    const record = { operation, agent, scope: launchScope, phase: 'pending', message: '', saved: false };
     setInlineLaunch(record);
     let outcome = null;
     try {
@@ -793,29 +844,37 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     const now = launchContext.current;
     const clear = () => setInlineLaunch((value) => value === record ? null : value);
     // A dropped reply leaves the saved launch for Check launch, as StartSheet does.
-    if (now.entry !== launchEntry || !now.manage || !sameTarget(agent, now.currentRef)) {
+    if (now.scope !== launchScope || !now.manage || !sameTarget(agent, now.currentRef)) {
       clear();
       return 'dropped';
     }
     if (outcome.recover) {
       clear();
-      setSheet({ type: operation, agent, entry: launchEntry });
+      setSheet({ type: operation, agent, entry: now.entry });
       return 'recover';
     }
     if (outcome.launch) {
       clear();
-      setPendingLaunch({ launch: outcome.launch, entry: launchEntry });
+      setPendingLaunch({ launch: outcome.launch, entry: now.entry });
       refreshAgents();
       return 'launched';
     }
-    const message = describeError(outcome.reply);
+    // A failed POST keeps its saved submission: say so, and offer Check launch.
+    const saved = !!savedLaunch(env.session);
+    const action = operation === 'fork' ? 'Fork' : 'Dupe';
+    const message = saved
+      ? `${action} was not confirmed. ${describeError(outcome.reply)} The launch is saved; check it before starting another.`
+      : `${action} did not start. ${describeError(outcome.reply)}`;
     if (now.toolbar) {
-      setInlineLaunch((value) => value === record ? { ...record, phase: 'error', message } : value);
+      setInlineLaunch((value) => value === record ? { ...record, phase: 'error', message, saved } : value);
     } else {
       clear();
       env.toast(message);
     }
     return 'error';
+  }
+  function dismissLaunchError() {
+    setInlineLaunch((value) => value?.phase === 'error' ? null : value);
   }
   const scope = useMemo(() => actions && currentRef ? { target: currentRef } : null,
     [actions, store?.run, currentRef?.id, currentRef?.kind, currentRef?.session_id]);
@@ -913,7 +972,10 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
 
   function setTab(next) {
     const navigate = implicit ? env.pushHash : env.replaceHash;
+    const push = implicit ? { from: actionScope.current.entry, to: undefined } : null;
+    tabPush.current = push;
     navigate(detailHash({ id: route.id, run: store ? store.run : route.run, tab: next, bind: route.bind }));
+    if (push) push.to = window.history.state?.yinzIndex;
   }
 
   function captureNavigation() {
@@ -1085,7 +1147,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       ${toolbarKey !== null ? html`<${ActionToolbar} key=${toolbarKey} env=${env} live=${live} target=${currentRef} manage=${manage}
         interrupt=${interrupt} onTargetGone=${onTargetGone} setSheet=${setSheet} entry=${entry}
         stopRef=${toolbarStop} hadFocusRef=${toolbarHadFocus}
-        launch=${inlineLaunch && sameTarget(inlineLaunch.agent, currentRef) ? inlineLaunch : null} startLaunch=${startInlineLaunch} />` : null}
+        launch=${inlineLaunch && sameTarget(inlineLaunch.agent, currentRef) ? inlineLaunch : null} startLaunch=${startInlineLaunch}
+        dismissLaunchError=${dismissLaunchError} />` : null}
       <section id="detail-information" class="detail-information" aria-label="Agent information" tabindex="0" hidden=${!informationOpen}>
         <div class="information-body">
           ${store && store.meta.header_html ? html`<${ServerHtml} html=${store.meta.header_html} class="header-html" id="detail-header-html" />`

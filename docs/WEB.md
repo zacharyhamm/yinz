@@ -409,7 +409,9 @@ plugin configuration or secrets.
   While a saved launch exists, Dupe and Fork open **Check launch** and
   **Forget launch** instead of starting another agent, so either action can be
   recovered from the same browser tab. A toolbar launch keeps its wait when the
-  window narrows.
+  window narrows or when you switch the Timeline, Term or Details tab. If a
+  toolbar Dupe or Fork is sent but not confirmed, its error names the action,
+  says the launch is saved and offers **Check launch**.
 - In a serving-session agent's **More actions** menu (phones) or action toolbar
   (720px and wider), **Move agent** (**Move**) shows its
   location and lets you choose a group and tab by name and ID. You can also
@@ -481,7 +483,9 @@ plugin configuration or secrets.
   (**Focus → <session>** for peers; unavailable when the pane cannot be
   selected), **Interrupt** and **Send keys**. The first Interrupt click turns
   it into **Cancel** and **Send Esc**. Only Send Esc sends a single `Esc`.
-  Cancel, Escape, a change of agent or leaving the toolbar cancels it. For
+  Cancel, Escape inside the toolbar, a change of agent, moving focus out of
+  the toolbar or clicking anywhere outside it cancels it. Switching the
+  Timeline, Term or Details tab therefore cancels it too. For
   agents in the serving session it also shows **Move**, **Dupe**, **Fork ▾**
   (an inline provider choice with **Cancel**) and **Close**. Send keys, Move
   and Close open their sheets. Peers show a note that management belongs to
