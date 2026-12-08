@@ -163,6 +163,55 @@ fn touch_is_persisted_despite_recent_other_login() {
         .unwrap();
     assert_eq!(row.last_seen_ms, deadline + 60000);
 }
+
+#[test]
+fn touches_within_the_persist_interval_do_not_rewrite_the_store() {
+    let (t, v) = fixture();
+    let mut s = Store::default();
+    let (token, _) = issue(&mut s, t.path(), &v, 1000, false);
+    let path = t.path().join("web/sessions.json");
+    let ino = || std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap());
+    let issued = ino();
+    let persisted = |at| {
+        read(t.path(), &v)
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|r| r.token_hash == hash(&token))
+            .unwrap()
+            .last_seen_ms
+            == at
+    };
+    for now in [1001, 30_000, 1000 + TOUCH_PERSIST_MS - 1] {
+        let info = s.authenticate(t.path(), &v, &token, now).unwrap().unwrap();
+        assert_eq!(
+            info.last_seen_ms, 1000,
+            "touch at {now} reports the persisted time"
+        );
+    }
+    // atomic_write replaces the file, so an unchanged inode means no rewrite.
+    assert_eq!(ino(), issued);
+    assert!(persisted(1000));
+    let renewed = 1000 + TOUCH_PERSIST_MS;
+    let info = s
+        .authenticate(t.path(), &v, &token, renewed)
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.last_seen_ms, renewed);
+    assert_ne!(ino(), issued);
+    assert!(persisted(renewed));
+    // Idle expiry follows the persisted touch: the session survives one idle window
+    // after the renewal and expires at its end.
+    let idle = 12 * 3600000;
+    assert!(s
+        .authenticate(t.path(), &v, &token, renewed + idle - 1)
+        .unwrap()
+        .is_some());
+    assert!(s
+        .authenticate(t.path(), &v, &token, renewed + 2 * idle)
+        .unwrap()
+        .is_none());
+}
 #[test]
 fn invalid_versions_duplicates_timestamps_and_size_are_rejected() {
     let (t, v) = fixture();

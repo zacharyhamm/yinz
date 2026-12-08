@@ -235,12 +235,14 @@ and independent public IDs. It is owned, private (0600), nonsymlink, at most
 sessions survive; login evicts the oldest last-seen session with a stable ID tie
 break. Absolute expiry uses `session_days` (default 30). Idle expiry is twelve
 hours without remember and fourteen days with remember, capped by absolute expiry.
-Equality at either deadline expires the session. Authentication persists advancing
-last-seen timestamps under the same lock used by session mutations and push expiry
+Equality at either deadline expires the session. Authentication persists the
+last-seen timestamp under the same lock used by session mutations and push expiry
 checks before accepting activity. Independent processes therefore see renewed idle
-deadlines when checking or pruning push subscriptions. This writes the session
-snapshot for each advancing touch; write failures reject authentication. Touches
-cannot restore externally revoked rows.
+deadlines when checking or pruning push subscriptions. A touch rewrites the session
+snapshot only when it is at least sixty seconds past the persisted timestamp, so the
+persisted value, and the idle deadline derived from it, lag the latest activity by
+less than a minute. Write failures reject authentication. Touches cannot restore
+externally revoked rows.
 Password rotation/revocation works across independent server caches and takeover.
 
 Argon2id runs off the async executor: one active verification and two waiters;

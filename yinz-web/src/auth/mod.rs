@@ -163,23 +163,26 @@ impl Auth {
     }
 
     pub fn authenticate(&self, bearer: Option<&str>) -> Result<SessionInfo, AuthError> {
-        let password::PasswordState::Ready(v) = password::read_state(&self.data_dir) else {
+        let Some(token) = bearer.filter(|t| sessions::valid_token(t)) else {
+            // A missing password takes precedence over a malformed credential.
+            return Err(match password::read_state(&self.data_dir) {
+                password::PasswordState::Ready(_) => AuthError::Unauthenticated,
+                _ => AuthError::PasswordNotReady,
+            });
+        };
+        let touch = self
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch(&self.data_dir, None, token, self.clock.now_ms())
+            .map_err(|_| AuthError::StoreUnavailable)?;
+        let sessions::Touch::Ready { info, live } = touch else {
             return Err(AuthError::PasswordNotReady);
         };
-        let token = bearer
-            .filter(|t| sessions::valid_token(t))
-            .ok_or(AuthError::Unauthenticated)?;
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let info = store
-            .authenticate(&self.data_dir, &v.verifier_id, token, self.clock.now_ms())
-            .map_err(|_| AuthError::StoreUnavailable)?;
-        let snapshot = store
-            .snapshot(&self.data_dir, &v.verifier_id)
-            .map_err(|_| AuthError::StoreUnavailable)?;
         self.limits
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain_sessions(snapshot.sessions.iter().map(|r| r.id.as_str()));
+            .retain_sessions(live.iter().map(String::as_str));
         info.ok_or(AuthError::Unauthenticated)
     }
 

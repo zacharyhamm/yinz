@@ -13,6 +13,19 @@ use std::{
 use yinz_runtime::errors::prelude::*;
 
 const MAX_BYTES: u64 = 256 * 1024;
+/// Minimum advance of `last_seen_ms` before an authenticated request rewrites the store.
+pub(crate) const TOUCH_PERSIST_MS: i64 = 60_000;
+/// The outcome of [`Store::touch`].
+pub(crate) enum Touch {
+    /// No usable password is configured.
+    NotReady,
+    /// The password is ready. `info` is the authenticated session, if any, and
+    /// `live` lists the session IDs remaining in the store.
+    Ready {
+        info: Option<SessionInfo>,
+        live: Vec<String>,
+    },
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Row {
@@ -207,6 +220,8 @@ impl Store {
         }
         result
     }
+    /// [`Store::touch`] against a verifier the caller already read.
+    #[cfg(test)]
     pub fn authenticate(
         &mut self,
         data: &Path,
@@ -214,32 +229,64 @@ impl Store {
         token: &str,
         now: i64,
     ) -> Result<Option<SessionInfo>> {
+        Ok(match self.touch(data, Some(verifier), token, now)? {
+            Touch::Ready { info, .. } => info,
+            Touch::NotReady => None,
+        })
+    }
+    /// Validates `token` against the current password and session store under the
+    /// persistent lock and records the activity. `expected` rejects the token when
+    /// the password rotated after the caller chose its verifier.
+    pub fn touch(
+        &mut self,
+        data: &Path,
+        expected: Option<&str>,
+        token: &str,
+        now: i64,
+    ) -> Result<Touch> {
         // Push expiry checks and other processes only see persisted timestamps.
         // Publish the touch before accepting activity, under their same lock, so
         // pruning cannot race a renewal or mistake buffered activity for expiry.
         let _lock = password::lock(&data.join("web"))?;
-        if !matches!(password::read_state(data),password::PasswordState::Ready(v) if v.verifier_id==verifier)
-        {
+        let password::PasswordState::Ready(v) = password::read_state(data) else {
             self.cache = None;
-            return Ok(None);
+            return Ok(Touch::NotReady);
+        };
+        if expected.is_some_and(|expected| expected != v.verifier_id) {
+            self.cache = None;
+            return Ok(Touch::Ready {
+                info: None,
+                live: vec![],
+            });
         }
-        let mut s = self.snapshot(data, verifier)?;
+        let mut s = self.snapshot(data, &v.verifier_id)?;
         let h = hash(token);
         let Some(row) = s
             .sessions
             .iter_mut()
             .find(|r| r.token_hash == h && r.valid(now))
         else {
-            return Ok(None);
+            return Ok(Touch::Ready {
+                info: None,
+                live: s.sessions.into_iter().map(|r| r.id).collect(),
+            });
         };
-        let changed = now > row.last_seen_ms;
-        row.last_seen_ms = row.last_seen_ms.max(now);
+        // Idle windows last hours, so persisting every touch would add two fsyncs to
+        // each request for no observable gain. A persisted timestamp lags the latest
+        // activity by less than TOUCH_PERSIST_MS; the first touch past that renews it.
+        let changed = now >= row.last_seen_ms.saturating_add(TOUCH_PERSIST_MS);
+        if changed {
+            row.last_seen_ms = now;
+        }
         let info = row.info();
         if changed {
             write(data, &s)?;
             self.cache = None;
         }
-        Ok(Some(info))
+        Ok(Touch::Ready {
+            info: Some(info),
+            live: s.sessions.into_iter().map(|r| r.id).collect(),
+        })
     }
     // Caller holds the persistent password lock and has checked the current verifier.
     pub fn issue(
