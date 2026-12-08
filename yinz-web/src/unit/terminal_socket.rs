@@ -31,6 +31,8 @@ struct Fake {
     inputs: Watched<Vec<WebTerminalInput>>,
     input_outcome: Mutex<AgentOutcome>,
     quiesced: AtomicBool,
+    /// Each read's `wait_ms`, in order.
+    waits: Watched<Vec<u32>>,
 }
 
 fn frame(cursor: &str, data: &str, snapshot: bool) -> TerminalFrame {
@@ -62,6 +64,7 @@ impl Fake {
             inputs: Watched::default(),
             input_outcome: Mutex::new(AgentOutcome::Ok),
             quiesced: AtomicBool::new(false),
+            waits: Watched::default(),
         });
         (fake, frames)
     }
@@ -71,10 +74,12 @@ struct FakeTerminal {
     frames: Mutex<std_mpsc::Receiver<AgentResponse>>,
     inputs: Watched<Vec<WebTerminalInput>>,
     input_outcome: AgentOutcome,
+    waits: Watched<Vec<u32>>,
 }
 
 impl TerminalSession for FakeTerminal {
     fn read(&self, after: Option<String>, wait_ms: u32) -> AgentResponse {
+        self.waits.lock().push(wait_ms);
         let frames = self.frames.lock().unwrap();
         frames
             .recv_timeout(Duration::from_millis(wait_ms.into()))
@@ -123,6 +128,7 @@ impl Backend for Fake {
             frames: Mutex::new(self.frames.lock().unwrap().take().expect("one terminal")),
             inputs: self.inputs.clone(),
             input_outcome: *self.input_outcome.lock().unwrap(),
+            waits: self.waits.clone(),
         }))
     }
 }
@@ -255,6 +261,17 @@ async fn next_json(client: &mut Client) -> serde_json::Value {
     .expect("socket message")
 }
 
+/// The admitted first frame, after checking the empty read that settles its snapshot.
+async fn first_frame(client: &mut Client) -> serde_json::Value {
+    let first = next_json(client).await;
+    assert_eq!(first["type"], "frame", "{first}");
+    let settled = next_json(client).await;
+    assert_eq!(settled["terminal"]["cursor"], first["terminal"]["cursor"]);
+    assert_eq!(settled["terminal"]["data"], "");
+    assert_eq!(settled["terminal"]["snapshot"], false);
+    first
+}
+
 /// The close code the server sends, skipping any data before it.
 async fn close_code(client: &mut Client) -> u16 {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -284,8 +301,7 @@ async fn terminal_socket_streams_frames_and_writes_input_in_order() {
     let served = serve(backend.clone()).await;
     let mut client = connect(served.addr).await;
     hello(&mut client, &served.token, Some("g:0")).await;
-    let first = next_json(&mut client).await;
-    assert_eq!(first["type"], "frame");
+    let first = first_frame(&mut client).await;
     assert_eq!(first["terminal"]["cursor"], "g:0");
     assert_eq!(first["terminal"]["snapshot"], true);
     {
@@ -409,7 +425,7 @@ async fn terminal_socket_reports_failed_input_and_stops_writing() {
     let served = serve(backend.clone()).await;
     let mut client = connect(served.addr).await;
     hello(&mut client, &served.token, None).await;
-    assert_eq!(next_json(&mut client).await["type"], "frame");
+    first_frame(&mut client).await;
     client.send(input("x")).await.unwrap();
     let error = next_json(&mut client).await;
     assert_eq!(
@@ -429,7 +445,7 @@ async fn terminal_socket_pings_past_the_idle_timeout_and_closes_on_stop() {
     .await;
     let mut client = connect(served.addr).await;
     hello(&mut client, &served.token, None).await;
-    assert_eq!(next_json(&mut client).await["type"], "frame");
+    first_frame(&mut client).await;
     // Several idle timeouts pass with only pings, which the client answers while reading.
     let pings = tokio::time::timeout(Duration::from_secs(10), async {
         let mut pings = 0;
@@ -463,7 +479,7 @@ async fn terminal_socket_limits_open_sockets_per_session() {
             .get_or_insert_with(|| std_mpsc::channel().1);
         let mut client = connect(served.addr).await;
         hello(&mut client, &served.token, None).await;
-        assert_eq!(next_json(&mut client).await["type"], "frame");
+        first_frame(&mut client).await;
         open.push(client);
     }
     let mut client = connect(served.addr).await;
@@ -494,5 +510,48 @@ async fn terminal_socket_limits_open_sockets_per_session() {
             other => panic!("socket did not reopen: {other:?}"),
         }
     }
+    served.server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_socket_settles_multipart_snapshots_without_waiting() {
+    let (backend, frames) = Fake::new();
+    let mut part = frame("part:1", "cGFydA==", true);
+    part.snapshot_continues = true;
+    *backend.gate.lock().unwrap() = Gate::Frame(part);
+    let served = serve(backend.clone()).await;
+    let mut client = connect(served.addr).await;
+    frames.send(ok(frame("capture", "ZW5k", false))).unwrap();
+    hello(&mut client, &served.token, None).await;
+    assert_eq!(next_json(&mut client).await["terminal"]["cursor"], "part:1");
+    let body: serde_json::Value = serde_json::from_str(
+        backend.gate_requests.lock().unwrap()[0]
+            .body
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(body.get("after").is_none(), "{body}");
+    let last = next_json(&mut client).await;
+    assert_eq!(
+        (&last["terminal"]["cursor"], &last["terminal"]["data"]),
+        (&"capture".into(), &"ZW5k".into())
+    );
+    // The read after the final part reaches the client at once, though empty, so the
+    // client can release input. Only then does the stream wait for output.
+    let settled = next_json(&mut client).await;
+    assert_eq!(
+        (&settled["terminal"]["cursor"], &settled["terminal"]["data"]),
+        (&"capture".into(), &"".into())
+    );
+    let waits = backend.waits.clone();
+    let waits = tokio::task::spawn_blocking(move || {
+        waits.wait_until("a waiting read", Duration::from_secs(10), |waits| {
+            (waits.len() >= 3).then(|| waits[..3].to_vec())
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(waits, [1, 1, READ_WAIT_MS]);
     served.server.stop();
 }

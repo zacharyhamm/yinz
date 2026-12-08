@@ -951,6 +951,105 @@ fn query(path: &str, pairs: &[(&str, &str)]) -> String {
     format!("{path}?{encoded}")
 }
 
+/// The native terminal socket against the builtin plugin's gate route: a multipart
+/// snapshot and its settling read, live output, and a guarded write's refusal.
+fn terminal_socket_streams_the_builtin_terminal(
+    addr: SocketAddr,
+    token: &str,
+    reference: &serde_json::Value,
+    terminal: &yinz_integration_tests::FakePtyHandle,
+    session: &yinz_integration_tests::TestSession,
+) {
+    use serde_json::json;
+    use tungstenite::{client::IntoClientRequest, Message};
+    let mut request = format!("ws://{addr}/api/agent/term/socket")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("origin", format!("http://{addr}").parse().unwrap());
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let (mut socket, response) = tungstenite::client::client(request, stream).unwrap();
+    assert_eq!(response.status(), 101);
+    let hello = json!({"token": token, "agent": reference});
+    socket.send(Message::text(hello.to_string())).unwrap();
+    let next = |socket: &mut tungstenite::WebSocket<std::net::TcpStream>| loop {
+        match socket.read().unwrap() {
+            Message::Text(text) => {
+                return serde_json::from_str::<serde_json::Value>(text.as_str()).unwrap()
+            },
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected terminal socket message: {other:?}"),
+        }
+    };
+    let decode = |frame: &serde_json::Value| {
+        base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            frame["terminal"]["data"].as_str().unwrap(),
+        )
+        .unwrap()
+    };
+    let mut snapshot = Vec::new();
+    loop {
+        let frame = next(&mut socket);
+        assert_eq!(frame["type"], "frame", "{frame}");
+        assert_eq!(
+            frame["terminal"]["snapshot"],
+            snapshot.is_empty(),
+            "{frame}"
+        );
+        snapshot.extend(decode(&frame));
+        if frame["terminal"]["snapshot_continues"] == false {
+            break;
+        }
+    }
+    assert!(String::from_utf8(snapshot)
+        .unwrap()
+        .contains("WEB MULTIPART COMPLETE"));
+    let settled = next(&mut socket);
+    assert_eq!(settled["terminal"]["snapshot"], false, "{settled}");
+    let update = b"STREAMED TERM UPDATE\r\n";
+    terminal.output(update);
+    session.wait_until("streamed terminal update", |s| {
+        s.contains("STREAMED TERM UPDATE")
+    });
+    let mut streamed = decode(&settled);
+    while !streamed
+        .windows(update.len())
+        .any(|window| window == update)
+    {
+        let frame = next(&mut socket);
+        assert_eq!(frame["terminal"]["snapshot"], false, "{frame}");
+        streamed.extend(decode(&frame));
+    }
+    // The fake PTY's process is unmanaged, so the guarded write is refused and the
+    // socket reports why before closing.
+    let input = json!({"type": "input", "data": "eA=="});
+    socket.send(Message::text(input.to_string())).unwrap();
+    let error = next(&mut socket);
+    assert_eq!(
+        (&error["type"], &error["source"], &error["outcome"]),
+        (
+            &json!("error"),
+            &json!("input"),
+            &json!("status_unavailable")
+        ),
+        "{error}"
+    );
+    let close = loop {
+        match socket.read() {
+            Ok(Message::Close(frame)) => break frame.map(|frame| u16::from(frame.code)),
+            Ok(_) => continue,
+            Err(error) => panic!("terminal socket ended without a close: {error}"),
+        }
+    };
+    assert_eq!(close, Some(4500));
+    assert!(terminal.stdin_bytes().is_empty());
+}
+
 #[test]
 fn web_builtin_production_http() {
     use serde_json::json;
@@ -1371,6 +1470,8 @@ fn web_builtin_production_http() {
         body["after"] = frame["cursor"].clone();
     }
     assert!(String::from_utf8(snapshot).unwrap().contains(marker));
+
+    terminal_socket_streams_the_builtin_terminal(addr, &token, &reference, &terminal, &session);
 
     let input = call_ok(
         addr,

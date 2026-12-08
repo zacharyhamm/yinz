@@ -307,10 +307,11 @@ fn frame_message(frame: &TerminalFrame) -> Message {
     )
 }
 
-/// Reports a failed read or write before closing, as the polling client would show it.
-async fn fail(sink: &mut Sink, response: &AgentResponse) -> End {
+/// Reports a failed `read` or `input` before closing, as the polling client would show it.
+async fn fail(sink: &mut Sink, response: &AgentResponse, source: &'static str) -> End {
     let message = serde_json::json!({
         "type": "error",
+        "source": source,
         "outcome": response.outcome,
         "message": response.message,
     });
@@ -371,7 +372,7 @@ async fn serve(state: &Arc<State>, sink: &mut Sink, stream: &mut Stream) -> End 
     if sink.send(frame_message(&first)).await.is_err() {
         return End::Gone;
     }
-    relay(state, &session, terminal, first.cursor, sink, stream).await
+    relay(state, &session, terminal, &first, sink, stream).await
 }
 
 async fn authenticate(state: &Arc<State>, token: Zeroizing<String>) -> Result<SessionInfo, Close> {
@@ -399,7 +400,7 @@ enum Refusal {
 async fn fail_or_close(sink: &mut Sink, refusal: Refusal) -> End {
     match refusal {
         Refusal::Close(close) => close.into(),
-        Refusal::Response(response) => fail(sink, &response).await,
+        Refusal::Response(response) => fail(sink, &response, "read").await,
     }
 }
 
@@ -427,7 +428,13 @@ async fn admit(
         segments: path.segments,
         query: vec![],
         headers: vec![("content-type".into(), "application/json".into())],
-        body: Some(serde_json::json!({"agent": agent, "after": after}).to_string()),
+        body: Some(
+            match after {
+                Some(after) => serde_json::json!({"agent": agent, "after": after}),
+                None => serde_json::json!({"agent": agent}),
+            }
+            .to_string(),
+        ),
         auth: WebAuth {
             session: session.id.clone(),
             label: session.label.clone(),
@@ -472,18 +479,29 @@ async fn admit(
     }
 }
 
-/// Reads frames until the owning screen refuses or the receiver goes away. Timed-out
-/// reads with no output are not forwarded.
+/// Whether the client needs the read after `frame` even when it is empty. After a
+/// snapshot and its parts, the client withholds input until it has followed the
+/// capture cursor to live output, so that read must neither wait nor be dropped.
+fn settles(frame: &TerminalFrame, continued: bool) -> bool {
+    frame.snapshot || frame.snapshot_continues || continued
+}
+
+/// Reads frames after `first` until the owning screen refuses or the receiver goes
+/// away. Timed-out reads with no output are not forwarded, except to settle a snapshot.
 async fn read_frames(
     terminal: Arc<dyn TerminalSession>,
-    mut after: String,
+    first: TerminalFrame,
     frames: mpsc::Sender<AgentResponse>,
 ) {
+    let mut after = first.cursor.clone();
+    let mut settle = settles(&first, false);
+    let mut continued = first.snapshot_continues;
     loop {
         let reader = terminal.clone();
         let cursor = after.clone();
+        let wait_ms = if settle { 1 } else { READ_WAIT_MS };
         let Ok(response) =
-            tokio::task::spawn_blocking(move || reader.read(Some(cursor), READ_WAIT_MS)).await
+            tokio::task::spawn_blocking(move || reader.read(Some(cursor), wait_ms)).await
         else {
             let mut response = AgentResponse::new(AgentOutcome::Failed);
             response.message = Some("terminal reader stopped".into());
@@ -491,11 +509,15 @@ async fn read_frames(
             return;
         };
         match (&response.outcome, &response.terminal) {
-            (AgentOutcome::Ok, Some(frame)) if !frame.snapshot && frame.data.is_empty() => {
+            (AgentOutcome::Ok, Some(frame))
+                if !settle && !frame.snapshot && frame.data.is_empty() =>
+            {
                 after.clone_from(&frame.cursor);
             },
             (AgentOutcome::Ok, Some(frame)) => {
                 after.clone_from(&frame.cursor);
+                settle = settles(frame, continued);
+                continued = frame.snapshot_continues;
                 if frames.send(response).await.is_err() {
                     return;
                 }
@@ -542,7 +564,7 @@ async fn relay(
     state: &Arc<State>,
     session: &SessionInfo,
     terminal: Arc<dyn TerminalSession>,
-    after: String,
+    first: &TerminalFrame,
     sink: &mut Sink,
     stream: &mut Stream,
 ) -> End {
@@ -552,7 +574,7 @@ async fn relay(
     let (input, input_rx) = mpsc::channel(INPUT_BACKLOG);
     let (failures_tx, mut failures) = mpsc::channel(1);
     let _tasks = Tasks(vec![
-        tokio::spawn(read_frames(terminal.clone(), after, frames_tx)),
+        tokio::spawn(read_frames(terminal.clone(), first.clone(), frames_tx)),
         tokio::spawn(write_input(terminal, input_rx, failures_tx)),
     ]);
     // Any traffic resets the listener's idle timer; pings keep a quiet socket open.
@@ -589,11 +611,11 @@ async fn relay(
                             return End::Gone;
                         }
                     },
-                    _ => return fail(sink, &response).await,
+                    _ => return fail(sink, &response, "read").await,
                 },
                 None => return close(code::FAILED, "terminal unavailable").into(),
             },
-            Some(response) = failures.recv() => return fail(sink, &response).await,
+            Some(response) = failures.recv() => return fail(sink, &response, "input").await,
             _ = ping.tick() => {
                 if sink.send(Message::Ping(Bytes::new())).await.is_err() {
                     return End::Gone;
