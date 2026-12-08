@@ -7668,6 +7668,9 @@ async function actionToolbarLaunch(open) {
 
   await holdResponse(page, '/api/agent/launch-choices');
   await page.click('#toolbar-fork');
+  // The loading status renders on click, before the reply arrives; wait for the
+  // reply itself to reach the hold before releasing it.
+  await waitForHeldResponse(page);
   await textUntil(page, '#toolbar-fork-strip [role="status"]', 'Loading providers', 'held provider choices');
   check(await page.getAttribute('#toolbar-fork', 'aria-expanded') === 'true'
     && await page.getAttribute('#toolbar-fork', 'aria-controls') === 'toolbar-fork-strip', 'Fork does not expose its strip');
