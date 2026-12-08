@@ -71,6 +71,7 @@ pub(super) fn agent_report(
             // `--detail` is the tool hint; a script that wants to say what it is
             // blocked on says it there, and the hook road fills this in itself.
             waiting_on: None,
+            wait_reason: None,
             // A script that troubles itself to say `waiting` is saying a person
             // is wanted; there is no permission mode here to answer for it.
             wait_needs_a_person: state == AgentState::Waiting,

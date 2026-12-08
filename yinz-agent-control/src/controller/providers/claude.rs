@@ -311,6 +311,7 @@ impl super::super::AgentController {
                 .map_or_else(|| visible.clone(), |w| w.parent.clone());
             if lifecycle.prompt_id.is_none() && !lifecycle.claude.notifications.is_empty() {
                 parent.state = AgentState::Idle;
+                parent.wait_reason = None;
                 parent.detail = None;
             }
             parent
@@ -319,6 +320,7 @@ impl super::super::AgentController {
             visible.state = parent.state;
             visible.detail = parent.detail.clone();
             visible.waiting_on = parent.waiting_on.clone();
+            visible.wait_reason = parent.wait_reason;
             visible.wait_needs_a_person = parent.wait_needs_a_person;
             if visible.state == AgentState::Idle
                 && (lifecycle.claude.background.is_some()
@@ -338,6 +340,7 @@ impl super::super::AgentController {
             visible.state = waiting.state;
             visible.detail = waiting.detail.clone();
             visible.waiting_on = waiting.waiting_on.clone();
+            visible.wait_reason = waiting.wait_reason;
             visible.wait_needs_a_person = waiting.wait_needs_a_person;
         }
         host.set_agent(pane, Some(visible));

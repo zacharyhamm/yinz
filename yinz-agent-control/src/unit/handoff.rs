@@ -16,6 +16,7 @@ fn adoption_remaps_consumption_and_permission_thresholds_independently() {
                     source: AgentSource::Reported,
                     detail: None,
                     waiting_on: None,
+                    wait_reason: None,
                     wait_needs_a_person: true,
                     cwd: None,
                     session_id: Some(conversation.clone()),

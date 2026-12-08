@@ -68,24 +68,28 @@ approval, merge authorization and a CI waiver are separate decisions.
 
 ### Human-intervention notifications
 
-After saving a human-intervention handoff, `drive` sends an in-app Yinz
-notification to its saved control session and pane. This applies to
-`authorize_plan_revision`, `approve_plan`, `address_review_findings`,
-`authorize_merge` and `blocked` (and a legacy
-`approve_review_fixes` saved before repair planning was retired),
-including every repeated return of an unchanged handoff. Direct behavior calls
-and launcher calls use the same driver path. Automatic transitions, completion
-and worker dialogs do not independently send these notifications.
+Before dispatch, the launcher saves the control pane’s watch cursor and turn.
+When the final handoff asks for a decision or reports a blocker, the observer
+replays events since that cursor, then follows the live stream. A replay gap
+expires the observation. A Claude background acknowledgement preserves a pending
+completion while the controller remains on the pinned turn. An uncertain outcome
+clears earlier yield evidence. The observer waits for a fresh structured question
+or confirmed completion on that turn.
 
-The notification identifies the issue, decision and a concise reason. Activating
-the toast or its history entry focuses the control pane, switching tabs when
-needed. Sending it does not change focus. Explicit control settings on resume
-update the target; a worker pane or the currently focused pane is never used as
-a substitute. Missing control identity or delivery failure is logged, and the
-five-second delivery deadline preserves the saved handoff and lifecycle result.
-Normal notification policy and timeout settings apply, as does the existing
-missing-pane behavior if the control pane disappears. The controller must still
-present the handoff evidence and obtain the actual decision.
+A question waiting for a person, or a completed turn at the idle prompt with all
+background work finished, can trigger one in-app notification for the handoff and
+turn. The observer takes the shared issue lock before the delivery receipt lock,
+rechecks the current handoff, lifecycle state, driver owner, turn and live status,
+and holds both locks through the notification attempt. The
+driver records the controller even when the issue still needs a worker provider.
+Older drivers use the owner in their worker settings. Resolving
+the handoff during the turn keeps it quiet. Worker activity and intermediate
+handoffs stay quiet.
+
+Activation focuses the control pane. Delivery uses the pane’s full Yinz ref and
+requires live agent reporting. Missing correlation or delivery failure leaves
+the handoff available in the launcher output. Observer errors are recorded in
+the control checkout’s `.swamp/lifecycle-attention/errors.log`.
 
 ## One control checkout
 
@@ -439,8 +443,11 @@ Older pending tasks and plans are described under [Legacy states](#legacy-states
 
 ## Pane tasks
 
-The launcher captures control `YINZ_SESSION_NAME` and `YINZ_PANE_ID` for `drive`,
-`agent` and `restart-agent`. Stored identity is `control: {session, paneId}`.
+For `drive`, `agent` and `restart-agent`, the launcher resolves `YINZ_PANE_REF`
+with `yinz action context` to obtain the controller’s current session and
+terminal pane ID. With no full ref, it uses `YINZ_SESSION_NAME` and
+`YINZ_PANE_ID`. An unresolved full ref disables automatic inference for that
+invocation. Explicit `control: {session, paneId}` takes precedence.
 Each new worker queries that pane's current tab immediately before spawning with
 `--stack-for <control-pane>`. Across issues, workers join a separate tiled stack
 owned by that controller. The active layout places the stack in one slot.

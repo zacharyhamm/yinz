@@ -1004,6 +1004,7 @@ fn waiting_agent_bell_tracks_all_panes_and_moves_between_tabs() {
         source: AgentSource::Reported,
         detail: None,
         waiting_on: None,
+        wait_reason: None,
         wait_needs_a_person: true,
         cwd: None,
         session_id: None,

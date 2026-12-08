@@ -2,7 +2,6 @@ import {
   type CompletionDependencies,
   completionDependencies,
 } from "./issue_completion.ts";
-import { yinzCommand, type YinzRunner } from "./yinz_agent.ts";
 /** Assign pane work and consume acknowledged Swamp evidence independently of chat. */
 import { join } from "node:path";
 import { z } from "npm:zod@4.6.7";
@@ -343,7 +342,6 @@ export type IssueAgentContext = Context & {
 };
 
 export interface IssueAgentDependencies extends CompletionDependencies {
-  notificationRunner: YinzRunner;
   withIssue: typeof withIssue;
   inspect: typeof inspect;
   reopenAgenda: typeof reopenAgenda;
@@ -380,7 +378,6 @@ export function abortableSleep(ms: number, signal: AbortSignal) {
   });
 }
 export const defaultDependencies: IssueAgentDependencies = {
-  notificationRunner: yinzCommand,
   withIssue,
   reportAgendaStatus,
   inspect,

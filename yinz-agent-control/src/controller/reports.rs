@@ -230,7 +230,9 @@ impl super::AgentController {
         hook: Option<&HookEvent>,
     ) -> Result<bool> {
         use yinz_types::agent::report::AgentReportState;
-        use yinz_types::agent::{hook_state_for, waiting_detail, waiting_needs_a_person};
+        use yinz_types::agent::{
+            hook_state_for, hook_wait_reason, waiting_detail, waiting_needs_a_person,
+        };
         let pane = report.pane_id;
         if report.kind == "claude"
             && let Some(applied) = self.apply_claude_permission_report(host, pane, hook)
@@ -305,6 +307,7 @@ impl super::AgentController {
                 parent.state = raw.state;
                 parent.detail = raw.detail.clone();
                 parent.waiting_on = raw.waiting_on.clone();
+                parent.wait_reason = raw.wait_reason;
                 parent.wait_needs_a_person = raw.wait_needs_a_person;
             }
             if let Some(workers) = &workers {
@@ -312,6 +315,7 @@ impl super::AgentController {
                 parent.state = workers.parent.state;
                 parent.detail = workers.parent.detail.clone();
                 parent.waiting_on = workers.parent.waiting_on.clone();
+                parent.wait_reason = workers.parent.wait_reason;
                 parent.wait_needs_a_person = workers.parent.wait_needs_a_person;
             }
             if parent.kind != report.kind
@@ -337,15 +341,18 @@ impl super::AgentController {
                 if hook_state_for(&report.kind, hook) == Some(AgentState::Waiting)
                     && waiting_needs_a_person(hook)
                 {
+                    let workers = workers.get_or_insert_with(|| WorkerWaits {
+                        parent: parent.clone(),
+                        waits: Default::default(),
+                        wait_reasons: Default::default(),
+                    });
+                    workers.waits.insert(id.clone(), waiting_detail(hook));
                     workers
-                        .get_or_insert_with(|| WorkerWaits {
-                            parent: parent.clone(),
-                            waits: Default::default(),
-                        })
-                        .waits
-                        .insert(id.clone(), waiting_detail(hook));
+                        .wait_reasons
+                        .insert(id.clone(), hook_wait_reason(hook));
                 } else if release && let Some(workers) = &mut workers {
                     workers.waits.remove(id);
+                    workers.wait_reasons.remove(id);
                 }
             }
             Some(parent)
@@ -400,10 +407,7 @@ impl super::AgentController {
             {
                 workers.parent = parent.clone();
                 let mut waiting = parent;
-                waiting.state = AgentState::Waiting;
-                waiting.wait_needs_a_person = true;
-                waiting.waiting_on = workers.waits.values().next().cloned().flatten();
-                waiting.detail = None;
+                workers.apply_to(&mut waiting);
                 visible = Some(waiting);
             } else {
                 workers.waits.clear();

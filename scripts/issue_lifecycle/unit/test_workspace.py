@@ -1,7 +1,10 @@
 """Exercise vault configuration and launcher dispatch without touching a real vault."""
 
+import fcntl
+import hashlib
 import json
 import os
+import select
 from pathlib import Path
 import subprocess
 import sys
@@ -45,6 +48,12 @@ if "--stdin" in args:
     entry["input"] = json.load(sys.stdin)
 with pathlib.Path(os.environ["TEST_VAULT_LOG"]).open("a") as log:
     log.write(json.dumps(entry) + "\\n")
+if args[:3] == ["workflow", "run", "yinz-issue-drive"] and "ATTENTION_FIXTURE" in os.environ:
+    root = pathlib.Path(os.environ["ATTENTION_FIXTURE"])
+    assert (root / "initial-watch").exists()
+    assert (root / "fenced").exists()
+    if "TEST_YIELD" in os.environ:
+        (root / "replay").write_text(os.environ["TEST_YIELD"])
 if args[:2] == ["vault", "read-secret"]:
     assert args[2:4] == ["default", "AGENDA_WORKSPACE"]
     print(pathlib.Path(os.environ["TEST_VAULT_VALUE"]).read_text())
@@ -79,7 +88,7 @@ else:
                     "TEST_CANONICAL_ROOT": str(self.control),
                     "SWAMP_SERVER_URL": "http://must-not-use.invalid", "SWAMP_REPO_DIR": "/wrong"}
         # Tests opt in to an invoking pane; a Yinz pane running the suite must not leak one.
-        for key in ("YINZ_SESSION_NAME", "YINZ_PANE_ID"):
+        for key in ("YINZ_SESSION_NAME", "YINZ_PANE_ID", "YINZ_PANE_REF"):
             self.env.pop(key, None)
 
     def launch(self, command="status", *args, cwd=None, stdin=None):
@@ -395,6 +404,146 @@ else:
                 if command == "drive":
                     dispatched = dispatched["drive"]
                 self.assertEqual(dispatched["control"], {"session": "dev", "paneId": "terminal_0"})
+
+    def check_controller_yield(self, replay=None, held_issue=None):
+        # Real launcher/observer processes and a controlled provider event stream.
+        for name in ("events", "delivery"):
+            os.mkfifo(self.root / name)
+        events = os.open(self.root / "events", os.O_RDWR)
+        delivery = os.open(self.root / "delivery", os.O_RDWR)
+        self.addCleanup(os.close, events)
+        self.addCleanup(os.close, delivery)
+        self.env.update(YINZ_SESSION_NAME="old", YINZ_PANE_ID="92", YINZ_PANE_REF="123456abcdef",
+                        ATTENTION_FIXTURE=str(self.root))
+        event = {"event_type": replay or "turn_completed", "pane_id": "terminal_3",
+                 "conversation_id": "c", "turn_id": "t", "kind": "pi" if replay == "needs_input" else "codex"}
+        if replay:
+            self.env["TEST_YIELD"] = json.dumps({"payload": event})
+        owner = {"session": "dev", "paneId": "terminal_3"}
+        state = {"phase": "planning", "issue": {"workspace": "work", "itemId": 7}}
+        handoff = {"id": "approval", "status": "current", "presentation": "Review plan",
+                   "decision": "approve_plan", "reason": "Plan ready", "state": state}
+        queue = self.root / "queue"
+        queue.write_text(json.dumps({"handoff": [handoff]}))
+        self.env.update(TEST_QUEUE=str(queue), TEST_DATA_JSON=json.dumps({
+            "results": [state, handoff, {"control": owner}]}))
+        yinz = self.bin / "yinz"
+        yinz.write_text(f"""#!{sys.executable}
+import json, os, signal, sys
+from pathlib import Path
+root = Path(os.environ["ATTENTION_FIXTURE"])
+args = sys.argv[1:]
+if args[:2] not in (["action", "context"], ["action", "notify"]):
+    assert args[:2] == ["--session", "dev"], args
+    args = args[2:]
+args, flags = args[:2], args[2:]
+if args == ["action", "context"]:
+    (root / "resolved").touch(exist_ok=False)
+    result = {{"session": "dev", "pane": {{"pane_id": 3}}}}
+elif args == ["action", "list-panes"]:
+    result = [{{"id": 3, "is_plugin": False}}]
+elif args == ["agent", "closeout-snapshot"]:
+    assert flags == ["terminal_3", "--json"], flags
+    (root / "fenced").touch()
+    result = {{"closeout_target": {{"pane_id": "terminal_3", "provider": {event["kind"]!r}, "conversation": "c",
+                                   "turn": "t", "server_instance": "s", "input_revision": 4}}}}
+elif args == ["agent", "watch"]:
+    assert flags[:3] == ["--pane", "terminal_3", "--json"], flags
+    if flags[3:] == []:
+        (root / "initial-watch").touch(exist_ok=False)
+        print(json.dumps({{"payload": {{"event_type": "ready", "cursor": "pre-dispatch"}}}}), flush=True)
+        signal.pause()
+    assert flags[3:] == ["--cursor", "pre-dispatch"]
+    with (root / "events").open() as events:
+        if (root / "replay").exists():
+            print((root / "replay").read_text(), flush=True)
+        print(json.dumps({{"payload": {{"event_type": "ready", "cursor": "now"}}}}), flush=True)
+        for event in events:
+            print(event, end="", flush=True)
+    sys.exit(0)
+elif args == ["agent", "status"]:
+    assert flags == ["terminal_3", "--conversation", "c", "--json"], flags
+    agent = ({{"state": "Waiting", "detail": None, "wait_reason": "question", "wait_needs_a_person": True}}
+             if {replay == "needs_input"} else {{"state": "Idle"}})
+    result = {{"agents": [{{"pane_id": "terminal_3", "agent": agent}}]}}
+elif args == ["action", "notify"]:
+    assert os.environ["YINZ_PANE_REF"] == "123456abcdef"
+    (root / "delivery").write_text(sys.argv[-1])
+    sys.exit(0)
+else:
+    sys.exit(1)
+print(json.dumps(result))
+""")
+        yinz.chmod(0o755)
+        result = self.launch("drive")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        if held_issue:
+            # The subscription must cross ready even with a replayed yield and
+            # a lifecycle writer already inside the issue lock.
+            self.assertNotIn("could not observe", result.stderr)
+            self.assertFalse(select.select([delivery], [], [], 0)[0])
+            fcntl.flock(held_issue, fcntl.LOCK_UN)
+        self.assertEqual(json.loads(result.stdout), handoff)
+        dispatched = next(call["input"]["drive"] for call in self.calls() if "input" in call)
+        self.assertEqual(dispatched["control"], owner)
+        if not replay:
+            self.assertFalse(select.select([delivery], [], [], 0)[0])
+            os.write(events, (json.dumps({"payload": event}) + "\n").encode())
+        self.assertTrue(select.select([delivery], [], [], 10)[0],
+                        (self.control / ".swamp/lifecycle-attention/errors.log").read_text())
+        self.assertEqual(os.read(delivery, 512).decode(), "work/7: Plan approval needed. Plan ready")
+
+    def test_controller_yield_delivers_after_launcher_exits(self):
+        self.check_controller_yield()
+
+    def test_question_during_dispatch_replays_at_handoff(self):
+        common = self.control / ".git"
+        self.control = self.origin  # A linked control checkout has a .git file.
+        (self.control / ".swamp.yaml").write_text("tools: []\n")
+        digest = hashlib.sha256(b"work/7").hexdigest()
+        issues = common / "yinz-lifecycle/issues"
+        issues.mkdir(parents=True)
+        with (issues / f"{digest}.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.check_controller_yield("needs_input", held_issue=lock)
+
+    def test_completion_during_dispatch_replays_at_handoff(self):
+        self.check_controller_yield("turn_completed")
+
+    def test_unresolved_full_ref_skips_inference_and_preserves_explicit_control(self):
+        self.env.update(YINZ_SESSION_NAME="stale", YINZ_PANE_ID="3", YINZ_PANE_REF="123456abcdef")
+        yinz = self.bin / "yinz"
+        yinz.write_text("#!/bin/sh\nexit 1\n")
+        yinz.chmod(0o755)
+        for inputs in ({}, {"control": {"session": "explicit", "paneId": "terminal_2"}}):
+            path = self.root / "drive.json"
+            path.write_text(json.dumps(inputs))
+            result = self.launch("drive", "--input-file", str(path))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("cannot resolve control pane ref", result.stderr)
+            dispatched = next(call["input"]["drive"] for call in reversed(self.calls()) if "input" in call)
+            self.assertEqual(dispatched, inputs)
+
+    def test_missing_ready_cursor_preserves_resolved_driver_and_handoff(self):
+        self.env.update(YINZ_SESSION_NAME="old", YINZ_PANE_ID="92", YINZ_PANE_REF="123456abcdef")
+        yinz = self.bin / "yinz"
+        yinz.write_text(f"""#!{sys.executable}
+import json, sys
+responses = {{
+    ("action", "context"): {{"session": "dev", "pane": {{"pane_id": 3}}}},
+    ("--session", "dev", "action", "list-panes", "--json"): [{{"id": 3, "is_plugin": False}}],
+    ("--session", "dev", "agent", "watch", "--pane", "terminal_3", "--json"): {{"payload": {{"event_type": "ready"}}}},
+}}
+print(json.dumps(responses[tuple(sys.argv[1:])]))
+""")
+        yinz.chmod(0o755)
+        handoff = {"id": "stop", "status": "current", "decision": "blocked", "presentation": "Choose a provider"}
+        self.env["TEST_DATA_JSON"] = json.dumps({"results": [handoff]})
+        result = self.launch("drive")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("control turn unavailable", result.stderr)
+        self.assertEqual(json.loads(result.stdout), handoff)
+        self.assertEqual(self.runs()[-1][2]["drive"]["control"], {"session": "dev", "paneId": "terminal_3"})
 
     def test_drive_without_pane_environment_preserves_saved_settings(self):
         self.env.pop("YINZ_SESSION_NAME", None)

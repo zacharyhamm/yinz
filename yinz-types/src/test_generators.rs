@@ -1295,6 +1295,12 @@ pub fn agent_infos(tc: &hegel::TestCase) -> AgentInfo {
         ])),
         detail: optional_strings(tc),
         waiting_on: optional_strings(tc),
+        wait_reason: tc.draw(generators::sampled_from(vec![
+            None,
+            Some(crate::agent::AgentWaitReason::Question),
+            Some(crate::agent::AgentWaitReason::Permission),
+            Some(crate::agent::AgentWaitReason::Other),
+        ])),
         wait_needs_a_person: booleans(tc),
         cwd: optional_strings(tc),
         session_id: optional_strings(tc),

@@ -18,6 +18,7 @@ fn pane(state: AgentState) -> PaneInfo {
             source: AgentSource::Reported,
             detail: Some("`tool` [arg] **literal**".into()),
             waiting_on: Some("Which **option**_ [a]?".into()),
+            wait_reason: None,
             wait_needs_a_person: true,
             cwd: None,
             session_id: None,

@@ -28,6 +28,7 @@ impl Screen {
         }
         let mut agent = expected;
         agent.state = state;
+        agent.wait_reason = None;
         agent.detail = None;
         agent.waiting_on = None;
         agent.wait_needs_a_person = false;

@@ -188,8 +188,10 @@ fn parse_muse_hook_event(json: String) -> serde_json::Result<(HookEvent, String)
         return Ok((event, json));
     }
     event.hook_event_name = "Elicitation".to_owned();
+    event.notification_type = Some("permission_prompt".into());
     let mut raw: Value = serde_json::from_str(&json)?;
     raw["hook_event_name"] = "Elicitation".into();
+    raw["notification_type"] = "permission_prompt".into();
     Ok((event, serde_json::to_string(&raw)?))
 }
 

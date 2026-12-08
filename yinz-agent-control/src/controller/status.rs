@@ -162,6 +162,7 @@ impl super::AgentController {
             source: AgentSource::Detected,
             detail: None,
             waiting_on: None,
+            wait_reason: None,
             wait_needs_a_person: false,
             cwd: cwd.clone(),
             session_id: None,

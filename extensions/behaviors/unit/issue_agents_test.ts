@@ -344,7 +344,6 @@ function harness(
     agendaCompleted: false,
     controlTab: 0,
     placementCalls: [] as string[][],
-    notifications: [] as string[][],
     // Each entry replaces one successful control-pane listing.
     placementFailures: [] as { code: number; stdout: string; stderr: string }[],
     afterRun: () => {},
@@ -646,11 +645,6 @@ function harness(
     },
   };
   const dependencies: IssueAgentDependencies = {
-    notificationRunner: (args) => {
-      assert(resources.has("handoff"), "Persist handoff before notifying");
-      controls.notifications.push(args);
-      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
-    },
     withIssue: async (context, operation) => {
       assert(!issueLocked, "Nested issue lock");
       issueLocked = true;
@@ -2926,6 +2920,17 @@ function result(h: ReturnType<typeof harness>) {
 
 const savedChoice = { kind: "codex" as const, model: "custom", effort: "deep" };
 
+Deno.test("driver persists the controller before handing off a fresh issue without a worker choice", async () => {
+  const h = harness(createState(issue));
+  await h.drive.execute({ control: options.control }, h.context);
+  equal(result(h).decision, "blocked");
+  assert(result(h).reason.includes("provider"));
+  equal(DriverSchema.parse(h.resources.get("driver")), {
+    control: options.control,
+  });
+  equal(h.calls.length, 0);
+});
+
 for (const phase of ["triaging", "implementing"] as const) {
   Deno.test(`driver uses the saved worker choice for ${phase} roles and resumes`, async () => {
     const initial = phase === "triaging" ? createState(issue) : implementing();
@@ -3066,19 +3071,9 @@ Deno.test("driver takes planning through fresh review to a reusable approval han
   await h.drive.execute({}, h.context);
   equal(h.calls.length, 3);
   equal(result(h).id, handoff.id);
-  equal(h.controls.notifications.length, 2);
-  equal(h.controls.notifications[0], h.controls.notifications[1]);
-  equal(h.controls.notifications[0].slice(0, 6), [
-    "--session",
-    "development",
-    "action",
-    "notify",
-    "--pane-id",
-    "terminal_1",
-  ]);
   const control = { session: "development", paneId: "terminal_99" };
   await h.drive.execute({ control }, h.context);
-  equal(h.controls.notifications.at(-1)?.[5], control.paneId);
+  equal(result(h).id, handoff.id);
   equal((await loadState(h.context)).approval, undefined);
 });
 

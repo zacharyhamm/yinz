@@ -1,6 +1,6 @@
 //! Pane-owned agent tracking transferred between sessions. Live requests never travel.
 use super::control::{AgentOutcome, PromptDelivery, PromptObservation};
-use super::{AgentInfo, SpawnedAgent};
+use super::{AgentInfo, AgentState, AgentWaitReason, SpawnedAgent};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -24,7 +24,22 @@ pub struct AgentTrackingHandoff {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerWaits {
     pub parent: AgentInfo,
-    pub waits: std::collections::BTreeMap<String, Option<String>>,
+    pub waits: BTreeMap<String, Option<String>>,
+    /// Older handoffs carry only the display text for each worker.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wait_reasons: BTreeMap<String, AgentWaitReason>,
+}
+
+impl WorkerWaits {
+    pub fn apply_to(&self, agent: &mut AgentInfo) {
+        if let Some((worker, detail)) = self.waits.first_key_value() {
+            agent.state = AgentState::Waiting;
+            agent.wait_needs_a_person = true;
+            agent.waiting_on = detail.clone();
+            agent.wait_reason = self.wait_reasons.get(worker).copied();
+            agent.detail = None;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

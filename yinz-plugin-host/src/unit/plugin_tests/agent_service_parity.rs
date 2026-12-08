@@ -1404,6 +1404,7 @@ fn agent_service_claude_activity_uses_the_host_manifest_after_parent_and_worker_
         session_id: Some("conversation-1".into()),
         detail: None,
         waiting_on: None,
+        wait_reason: None,
         wait_needs_a_person: false,
         cwd: None,
         run_id: None,

@@ -510,6 +510,7 @@ fn test_client_messages() {
             source: AgentSource::Reported,
             detail: None,
             waiting_on: None,
+            wait_reason: None,
             wait_needs_a_person: false,
             cwd: None,
             session_id: None,
@@ -1529,6 +1530,7 @@ fn test_client_messages() {
                     source: AgentSource::Reported,
                     detail: None,
                     waiting_on: Some("approval".to_owned()),
+                    wait_reason: None,
                     wait_needs_a_person: true,
                     cwd: Some("/work".to_owned()),
                     session_id: Some("agent-session".to_owned()),
@@ -4222,15 +4224,16 @@ fn test_client_messages() {
         action: Action::SetPaneAgent {
             pane_id: PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(3)),
             agent: Some(AgentInfo {
-                kind: "claude".to_owned(),
+                kind: "pi".to_owned(),
                 state: AgentState::Waiting,
                 source: AgentSource::Reported,
-                detail: Some("Bash cargo".to_owned()),
-                waiting_on: Some("Bash cargo".to_owned()),
+                detail: None,
+                waiting_on: Some("Continue?".to_owned()),
+                wait_reason: Some(yinz_types::agent::AgentWaitReason::Question),
                 wait_needs_a_person: true,
                 cwd: Some("/work".to_owned()),
                 session_id: Some("s1".to_owned()),
-                run_id: Some("claude:s1".to_owned()),
+                run_id: Some("pi:s1".to_owned()),
             }),
         },
         terminal_id: None,
@@ -5118,6 +5121,7 @@ fn test_server_messages() {
             source: AgentSource::Reported,
             detail: Some("approval".into()),
             waiting_on: Some("run command".into()),
+            wait_reason: Some(yinz_types::agent::AgentWaitReason::Permission),
             wait_needs_a_person: true,
             cwd: Some("/repo/review-auth".into()),
             session_id: Some("conversation-7".into()),
@@ -6574,6 +6578,11 @@ fn warp_agent_tracking_roundtrip_preserves_provider_evidence() {
             }),
             worker_waits: Some(WorkerWaits {
                 parent: agent.clone(),
+                wait_reasons: [(
+                    "worker".into(),
+                    yinz_types::agent::AgentWaitReason::Permission,
+                )]
+                .into(),
                 waits: [("worker".into(), Some("permission".into()))].into(),
             }),
             permission_wait: Some(PermissionWait {

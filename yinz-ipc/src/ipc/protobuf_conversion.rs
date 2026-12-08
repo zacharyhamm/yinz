@@ -4949,9 +4949,10 @@ fn agent_info_to_proto(
     agent: yinz_types::agent::AgentInfo,
 ) -> crate::client_server_contract::client_server_contract::AgentInfo {
     use crate::client_server_contract::client_server_contract::{
-        AgentInfo as ProtoAgentInfo, AgentSource as ProtoAgentSource, AgentState as ProtoAgentState,
+        AgentInfo as ProtoAgentInfo, AgentSource as ProtoAgentSource,
+        AgentState as ProtoAgentState, AgentWaitReason as ProtoWaitReason,
     };
-    use yinz_types::agent::{AgentSource, AgentState};
+    use yinz_types::agent::{AgentSource, AgentState, AgentWaitReason};
     let state = match agent.state {
         AgentState::Busy => ProtoAgentState::Busy,
         AgentState::Waiting => ProtoAgentState::Waiting,
@@ -4970,6 +4971,11 @@ fn agent_info_to_proto(
         source: source as i32,
         detail: agent.detail,
         waiting_on: agent.waiting_on,
+        wait_reason: agent.wait_reason.map(|reason| match reason {
+            AgentWaitReason::Question => ProtoWaitReason::Question as i32,
+            AgentWaitReason::Permission => ProtoWaitReason::Permission as i32,
+            AgentWaitReason::Other => ProtoWaitReason::Other as i32,
+        }),
         wait_needs_a_person: agent.wait_needs_a_person,
         cwd: agent.cwd,
         session_id: agent.session_id,
@@ -4982,8 +4988,9 @@ fn agent_info_from_proto(
 ) -> Result<yinz_types::agent::AgentInfo> {
     use crate::client_server_contract::client_server_contract::{
         AgentSource as ProtoAgentSource, AgentState as ProtoAgentState,
+        AgentWaitReason as ProtoWaitReason,
     };
-    use yinz_types::agent::{AgentSource, AgentState};
+    use yinz_types::agent::{AgentSource, AgentState, AgentWaitReason};
     let state = match ProtoAgentState::try_from(proto.state) {
         Ok(ProtoAgentState::Busy) => AgentState::Busy,
         Ok(ProtoAgentState::Waiting) => AgentState::Waiting,
@@ -5004,6 +5011,13 @@ fn agent_info_from_proto(
         source,
         detail: proto.detail,
         waiting_on: proto.waiting_on,
+        wait_reason: proto
+            .wait_reason
+            .map(|reason| match ProtoWaitReason::try_from(reason) {
+                Ok(ProtoWaitReason::Question) => AgentWaitReason::Question,
+                Ok(ProtoWaitReason::Permission) => AgentWaitReason::Permission,
+                _ => AgentWaitReason::Other,
+            }),
         wait_needs_a_person: proto.wait_needs_a_person,
         cwd: proto.cwd,
         session_id: proto.session_id,

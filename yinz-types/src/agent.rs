@@ -113,6 +113,16 @@ pub enum AgentSource {
     Detected,
 }
 
+/// What kind of input the agent is waiting for, independently of its display text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Display)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum AgentWaitReason {
+    Question,
+    Permission,
+    Other,
+}
+
 /// The agent running in a pane: what it is, what it is doing, and who said so.
 ///
 /// Carried on `PaneInfo::agent`, so every reader of the pane manifest — plugins, `yinz
@@ -139,6 +149,9 @@ pub struct AgentInfo {
     /// this names a question to somebody who has to answer it.
     #[serde(default)]
     pub waiting_on: Option<String>,
+    /// Absent for older or manually reported records without a classified wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<AgentWaitReason>,
     /// Whether this wait is one a person has to answer, when the state is `Waiting`.
     ///
     /// `false` where the permission mode is about to answer the prompt itself — see

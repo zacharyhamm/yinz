@@ -139,6 +139,7 @@ impl super::AgentController {
                     "source":agent.as_ref().map(|a| a.source.to_string()),
                     "control":self.agent_status(host, pane, None).map(|s| json!({"ready":s.ready,"prompt_supported":s.prompt_supported,"status_available":s.status_available,"not_ready_reason":s.not_ready_reason})),
                     "state":agent.as_ref().map(|a| a.state.to_string().to_lowercase()),
+                    "wait_reason":agent.as_ref().and_then(|a| a.wait_reason),
                     "needs_input":agent.as_ref().is_some_and(|a| a.is_waiting_on_a_person()),
                     "submission_id":null,"turn_id":null,"background":background,"projects":[]}),
                 )
@@ -196,7 +197,9 @@ impl super::AgentController {
                 json!({}),
             );
             if state["needs_input"] == true
-                && previous.as_ref().is_none_or(|p| p["needs_input"] != true)
+                && previous.as_ref().is_none_or(|p| {
+                    p["needs_input"] != true || p["wait_reason"] != state["wait_reason"]
+                })
             {
                 self.publish_agent_event(host, pane, "needs_input", json!({}));
             }

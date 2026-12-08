@@ -53,6 +53,7 @@ fn live(kind: &str, session_id: Option<&str>) -> WebLiveAgent {
             source: yinz_types::agent::AgentSource::Reported,
             detail: None,
             waiting_on: None,
+            wait_reason: None,
             wait_needs_a_person: false,
             cwd: None,
             session_id: session_id.map(str::to_owned),

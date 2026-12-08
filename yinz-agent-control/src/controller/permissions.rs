@@ -33,6 +33,7 @@ impl super::AgentController {
                 agent.waiting_on = Some(DETAIL.into());
             }
             agent.state = AgentState::Waiting;
+            agent.wait_reason = Some(yinz_types::agent::AgentWaitReason::Permission);
             agent.wait_needs_a_person = true;
         }
     }
@@ -156,10 +157,7 @@ impl super::AgentController {
                 .get(&pane)
                 .filter(|w| !w.waits.is_empty())
         {
-            agent.state = AgentState::Waiting;
-            agent.wait_needs_a_person = true;
-            agent.waiting_on = workers.waits.values().next().cloned().flatten();
-            agent.detail = None;
+            workers.apply_to(&mut agent);
         }
         if agent.state != AgentState::Waiting
             && let Some(waiting) = lifecycle
@@ -171,6 +169,7 @@ impl super::AgentController {
             agent.state = waiting.state;
             agent.detail = waiting.detail.clone();
             agent.waiting_on = waiting.waiting_on.clone();
+            agent.wait_reason = waiting.wait_reason;
             agent.wait_needs_a_person = waiting.wait_needs_a_person;
         }
         self.aggregate_claude_state(pane, &mut agent);
@@ -273,6 +272,7 @@ impl super::AgentController {
         };
         agent.detail = None;
         agent.waiting_on = None;
+        agent.wait_reason = None;
         agent.wait_needs_a_person = false;
         if let Some(lifecycle) = self.agent_lifecycle.get_mut(&pane) {
             lifecycle.claude.activity.parent = Some(agent.clone());
@@ -296,9 +296,7 @@ impl super::AgentController {
                 .get(&pane)
                 .filter(|w| !w.waits.is_empty())
         {
-            visible.state = AgentState::Waiting;
-            visible.wait_needs_a_person = true;
-            visible.waiting_on = workers.waits.values().next().cloned().flatten();
+            workers.apply_to(&mut visible);
         }
         if visible.state != AgentState::Waiting
             && let Some(waiting) = self.agent_lifecycle.get(&pane).and_then(|lifecycle| {

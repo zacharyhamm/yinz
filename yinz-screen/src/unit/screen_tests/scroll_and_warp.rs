@@ -4141,6 +4141,7 @@ fn warp_adopted_agent_exit_takes_precedence_over_transferred_state() {
                 source: AgentSource::Reported,
                 detail: Some("working".into()),
                 waiting_on: None,
+                wait_reason: None,
                 wait_needs_a_person: false,
                 cwd: Some("/work".into()),
                 session_id: Some("session".into()),

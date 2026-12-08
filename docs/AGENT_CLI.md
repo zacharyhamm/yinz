@@ -1017,6 +1017,9 @@ Unknown identities are null. Human and provider-generated turns have a null
 Tracked-turn uncertainty preserves both provider IDs, the submission ID, and the actual
 `outcome`. Submission timeout uncertainty uses that submission's tracked turn. Unknown
 provider IDs are null, even when a newer turn exists in the pane.
+Pane events and live agent status report `wait_reason` as `question`, `permission`,
+or `other` when the wait is classified. Older records can omit this field.
+A change between classified waits that need a person emits a fresh `needs_input`.
 The stream excludes prompt text, transcripts, final answer text, and raw hook JSON.
 
 Use repeated `--pane`, `--project`, `--kind`, and `--lifecycle-type` filters.

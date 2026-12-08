@@ -14,8 +14,8 @@ worktrees for development. `@yinz/issue-lifecycle` uses visible Yinz pane worker
 `@yinz/agent`; direct evidence methods never replace workers with headless or
 inline work. Operator actions belong to the controlling workflow. PR creation,
 fetch/push, remote merge, deployment and notifications to others need separate instructions.
-Human-intervention handoffs automatically send an in-app Yinz notification;
-activating it focuses the saved control pane.
+Yinz can notify the user when the controlling turn yields with a pending human
+handoff. Activating the notification focuses the control pane.
 
 ## Identity and setup
 
@@ -110,12 +110,9 @@ approvals a refresh would invalidate. Completed handoffs persist until
 superseded. `agent`/`resume-agent` are diagnostics; use the local Yinz agents
 skill for pane inspection/dialogs.
 
-Every return of `authorize_plan_revision`, `approve_plan`,
-`address_review_findings`, `authorize_merge`, `blocked` or
-a saved legacy `approve_review_fixes` sends a notification, including repeated
-returns of the same handoff. Delivery failure is logged without changing the
-handoff. Notifications request attention; the controller still presents the
-evidence and records the actual human decision.
+The launcher automatically observes the control turn for a blocking question
+or confirmed completion with a current human handoff. Continue authorized work
+and present the decision and evidence when user direction is needed.
 
 | Phase | Next action after pending work is resolved |
 | --- | --- |

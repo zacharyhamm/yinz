@@ -165,6 +165,7 @@ fn status_bar_wasm_plugin_events_and_timing_parity() {
         let pane = PaneInfo {
             agent: Some(AgentInfo {
                 state,
+                wait_reason: None,
                 wait_needs_a_person: true,
                 kind: "codex".into(),
                 source: AgentSource::Reported,
@@ -460,6 +461,7 @@ fn status_bar_mixed_agents_remain_static() {
     let agent = |state, wait_needs_a_person| PaneInfo {
         agent: Some(AgentInfo {
             state,
+            wait_reason: None,
             wait_needs_a_person,
             kind: "codex".into(),
             source: AgentSource::Reported,
@@ -523,6 +525,7 @@ fn status_bar_wasm_deno_theme_colors_follow_mode_updates() {
                 .map(|state| PaneInfo {
                     agent: Some(AgentInfo {
                         state,
+                        wait_reason: None,
                         wait_needs_a_person: true,
                         kind: "codex".into(),
                         source: AgentSource::Reported,

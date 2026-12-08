@@ -16,10 +16,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SOURCE = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(SOURCE / "scripts"))
+from issue_lifecycle.attention import current_handoff
 from issue_lifecycle.decisions import CHAINED
 from issue_lifecycle.observations import state_digest
 
@@ -72,7 +74,8 @@ class InstalledSwampSmokeTest(unittest.TestCase):
             "YINZ_PANE_ID": "0",
             "YINZ_SMOKE_CLOSEOUT_EVENTS": str(self.root / "closeout-events.jsonl"),
         }
-        for name in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+        for name in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
+                     "GIT_INDEX_FILE", "YINZ_PANE_REF"):
             self.env.pop(name, None)
         self.stub("cargo", '''import json, os, pathlib, subprocess, sys
 assert sys.argv[1:] == ["x", "ci", "check"], sys.argv
@@ -329,6 +332,17 @@ print(json.dumps(response))
             self.assertNotIn("state", handoff)
             cache[handoff["stateDigest"]] = state
         return cache[handoff["stateDigest"]]
+
+    def test_installed_provider_selection_blocker_belongs_to_invoking_pane(self):
+        issue = json.loads(self.lifecycle("start"))["issueName"]
+        handoff = json.loads(self.lifecycle("drive"))
+        self.assertEqual(handoff["decision"], "blocked")
+        self.assertIn("provider", handoff["reason"])
+        with patch.dict(os.environ, self.env, clear=True):
+            owner = {"session": "smoke", "paneId": "terminal_0"}
+            self.assertEqual(current_handoff(self.repo, issue, owner, handoff["id"]), handoff)
+            other = {**owner, "paneId": "terminal_1"}
+            self.assertIsNone(current_handoff(self.repo, issue, other, handoff["id"]))
 
     def test_installed_foreground_planning_handoff_and_resume(self):
         self.command(["swamp", "workflow", "validate", "yinz-issue-drive", "--json"])

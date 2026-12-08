@@ -276,6 +276,7 @@ fn web_agents_snapshot_tracks_moves_renames_and_project_group_names() {
                 source: AgentSource::Reported,
                 detail: None,
                 waiting_on: None,
+                wait_reason: None,
                 wait_needs_a_person: false,
                 cwd: None,
                 session_id: Some(format!("conversation-{id}")),

@@ -25,6 +25,7 @@ fn waiting() -> AgentInfo {
         source: AgentSource::Reported,
         detail: None,
         waiting_on: Some("approval".into()),
+        wait_reason: None,
         wait_needs_a_person: true,
         cwd: None,
         session_id: None,

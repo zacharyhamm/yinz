@@ -1840,6 +1840,7 @@ fn agent_report_sets_or_clears_without_reading_cwd() {
                 source: AgentSource::Reported,
                 detail: Some("rebasing".to_owned()),
                 waiting_on: None,
+                wait_reason: None,
                 wait_needs_a_person: true,
                 cwd: Some("/work/.worktrees/topic".to_owned()),
                 session_id: None,

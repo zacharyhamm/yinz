@@ -542,6 +542,7 @@ pub(crate) fn live(session: &str, state: AgentState, current_session: bool) -> W
             source: AgentSource::Reported,
             detail: None,
             waiting_on: Some("approve".into()),
+            wait_reason: None,
             wait_needs_a_person: true,
             cwd: None,
             session_id: Some("conversation".into()),

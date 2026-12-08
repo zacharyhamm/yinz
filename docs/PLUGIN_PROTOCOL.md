@@ -478,7 +478,7 @@ interface ContextMenuContext {
 
 type AgentState = 'Busy' | 'Waiting' | 'Idle' | 'Exited';
 
-interface AgentInfo {kind: string; state: AgentState; source?: 'Spawned' | 'Registered' | 'Reported' | 'Detected'; detail?: string | null; waiting_on?: string | null; wait_needs_a_person?: boolean; cwd?: string | null; session_id?: string | null; run_id?: string | null;}
+interface AgentInfo {kind: string; state: AgentState; source?: 'Spawned' | 'Registered' | 'Reported' | 'Detected'; detail?: string | null; waiting_on?: string | null; wait_reason?: 'question' | 'permission' | 'other' | null; wait_needs_a_person?: boolean; cwd?: string | null; session_id?: string | null; run_id?: string | null;}
 
 interface AgentSpawnSpec {
   bubblewrap?: boolean;

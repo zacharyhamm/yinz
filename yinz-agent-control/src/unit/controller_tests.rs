@@ -46,6 +46,7 @@ impl RecordingHost {
                 source: AgentSource::Reported,
                 detail: None,
                 waiting_on: None,
+                wait_reason: None,
                 wait_needs_a_person: false,
                 cwd: None,
                 session_id: Some("old".into()),
@@ -670,6 +671,7 @@ fn expiry_preserves_wait_ownership_and_run_identity_through_handoff() {
         let waiting_agent = AgentInfo {
             state: AgentState::Waiting,
             waiting_on: Some("permission".into()),
+            wait_reason: None,
             wait_needs_a_person: true,
             ..parent.clone()
         };
@@ -722,6 +724,7 @@ fn expiry_preserves_wait_ownership_and_run_identity_through_handoff() {
             .insert(pane, permission.clone());
         let workers = WorkerWaits {
             parent: parent.clone(),
+            wait_reasons: Default::default(),
             waits: [("worker".into(), Some("question".into()))].into(),
         };
         agents.agent_worker_waits.insert(pane, workers.clone());
@@ -1016,6 +1019,7 @@ fn permission_enter_restores_the_raw_parent_and_preserves_worker_waits() {
             pane,
             WorkerWaits {
                 parent: host.current.clone(),
+                wait_reasons: Default::default(),
                 waits,
             },
         );
@@ -1167,6 +1171,7 @@ fn replacing_the_provider_retires_its_native_waits_and_blocks_old_replays() {
         .insert("question".into());
     let waits = WorkerWaits {
         parent: host.current.clone(),
+        wait_reasons: Default::default(),
         waits: [("worker".into(), Some("question".into()))].into(),
     };
     agents.agent_worker_waits.insert(pane, waits.clone());

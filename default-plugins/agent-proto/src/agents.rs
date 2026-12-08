@@ -535,6 +535,7 @@ pub fn registered_agent(kind: &str, cwd: Option<String>) -> AgentInfo {
         source: AgentSource::Registered,
         detail: None,
         waiting_on: None,
+        wait_reason: None,
         wait_needs_a_person: false,
         cwd,
         session_id: None,

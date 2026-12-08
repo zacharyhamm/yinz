@@ -73,6 +73,7 @@ fn mark_agent(tab: &mut Tab, id: PaneId) {
             source: AgentSource::Reported,
             detail: None,
             waiting_on: None,
+            wait_reason: None,
             wait_needs_a_person: false,
             cwd: None,
             session_id: None,

@@ -14,6 +14,7 @@ fn live_agent() -> LiveAgent {
                 source: AgentSource::Reported,
                 detail: None,
                 waiting_on: None,
+                wait_reason: None,
                 wait_needs_a_person: false,
                 cwd: None,
                 session_id: Some("provider-session".into()),

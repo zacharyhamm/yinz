@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
-    agent::{AgentInfo, AgentSource, AgentState},
+    agent::{AgentInfo, AgentSource, AgentState, AgentWaitReason},
     pane_id::PaneId,
 };
 
@@ -119,9 +119,13 @@ impl RestoredObservers {
                 state,
                 AgentState::Idle | AgentState::Busy | AgentState::Waiting
             )
-        }) && current.state != state
+        }) && (current.state != state
+            || (state == AgentState::Waiting
+                && current.wait_reason != Some(AgentWaitReason::Permission)))
         {
             current.state = state;
+            current.wait_reason =
+                (state == AgentState::Waiting).then_some(AgentWaitReason::Permission);
             current.detail = None;
             current.waiting_on =
                 (state == AgentState::Waiting).then(|| "approve Claude permission request".into());

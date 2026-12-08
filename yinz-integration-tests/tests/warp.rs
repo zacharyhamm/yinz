@@ -766,6 +766,7 @@ fn two_idle_agents_keep_their_records_after_a_whole_tab_warp_and_source_shutdown
             source: AgentSource::Reported,
             detail: Some(format!("{kind} finished")),
             waiting_on: None,
+            wait_reason: None,
             wait_needs_a_person: false,
             cwd: Some(format!("/work/{kind}")),
             session_id: Some(format!("{kind}-session")),

@@ -6,7 +6,7 @@
 //! the common Claude Code/Codex hook shape so the binary and the plugins that draw the result
 //! cannot drift apart.
 
-use super::{AgentInfo, AgentSource, AgentState};
+use super::{AgentInfo, AgentSource, AgentState, AgentWaitReason};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -1212,6 +1212,31 @@ pub fn hook_state(event: &HookEvent) -> Option<AgentState> {
     }
 }
 
+/// Classify a hook that has already been determined to be a wait.
+pub fn hook_wait_reason(event: &HookEvent) -> AgentWaitReason {
+    match (
+        event.hook_event_name.as_str(),
+        event.notification_type.as_deref(),
+    ) {
+        ("Elicitation", Some("permission_prompt")) => AgentWaitReason::Permission,
+        ("Elicitation", _)
+        | ("Notification", Some("elicitation_dialog" | "elicitation_url_dialog")) => {
+            AgentWaitReason::Question
+        },
+        ("PreToolUse", _)
+            if event
+                .tool_name
+                .as_deref()
+                .is_some_and(|tool| WAITING_TOOLS.contains(&tool)) =>
+        {
+            AgentWaitReason::Question
+        },
+        ("PermissionRequest" | super::claude_permissions::EVENT, _)
+        | ("Notification", Some("permission_prompt")) => AgentWaitReason::Permission,
+        _ => AgentWaitReason::Other,
+    }
+}
+
 /// Whether this event needs a person. Automatic permission approval is busy;
 /// explicit questions and elicitation always wait, regardless of approval mode.
 /// Missing or unknown modes, and unknown tools under `acceptEdits`, stay manual.
@@ -1526,6 +1551,7 @@ pub fn hook_outcome(kind: &str, event: &HookEvent) -> HookOutcome {
             waiting_on: (state == AgentState::Waiting)
                 .then(|| waiting_detail(event))
                 .flatten(),
+            wait_reason: (state == AgentState::Waiting).then(|| hook_wait_reason(event)),
             // Gated on the state for the same reason: a record that is not a wait has no
             // wait for anybody to answer. `waiting_needs_a_person` is the one place the
             // permission mode is read, so this is where its answer is written down.

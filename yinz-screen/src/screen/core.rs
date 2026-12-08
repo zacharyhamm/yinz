@@ -431,6 +431,7 @@ impl AgentHost for ScreenCore {
             detail: None,
             waiting_on: None,
             run_id: None,
+            wait_reason: None,
             wait_needs_a_person: false,
         };
         Ok(PreparedRestart {

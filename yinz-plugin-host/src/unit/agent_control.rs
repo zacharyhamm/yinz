@@ -182,6 +182,7 @@ fn agent_status(cwd: &std::path::Path) -> AgentStatus {
             source: yinz_types::agent::AgentSource::Spawned,
             detail: None,
             waiting_on: None,
+            wait_reason: None,
             wait_needs_a_person: false,
             cwd: None,
             session_id: None,

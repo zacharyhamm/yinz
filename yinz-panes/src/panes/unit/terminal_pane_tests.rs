@@ -2313,6 +2313,7 @@ pub fn waiting_agent_bell_persists_until_the_reported_wait_ends() {
         source: AgentSource::Reported,
         detail: None,
         waiting_on: Some("Bash rm".to_owned()),
+        wait_reason: None,
         wait_needs_a_person: true,
         cwd: None,
         session_id: Some("s1".to_owned()),
@@ -2557,6 +2558,7 @@ fn waiting_pulse_uses_elapsed_time_and_rearms_only_for_a_new_wait() {
         source: AgentSource::Reported,
         detail: None,
         waiting_on: Some("approval".into()),
+        wait_reason: None,
         wait_needs_a_person: true,
         cwd: None,
         session_id: None,
@@ -2614,6 +2616,7 @@ fn waiting_pulse_uses_elapsed_time_and_rearms_only_for_a_new_wait() {
             ..waiting.clone()
         }),
         Some(AgentInfo {
+            wait_reason: None,
             wait_needs_a_person: false,
             ..waiting.clone()
         }),
@@ -3135,6 +3138,7 @@ fn agent_restart_is_fresh_and_keeps_command_metadata() {
         run_id: Some("old-run".into()),
         detail: Some("old task".into()),
         waiting_on: Some("old question".into()),
+        wait_reason: None,
         wait_needs_a_person: true,
         cwd: Some("/work".into()),
     }));
@@ -3244,6 +3248,7 @@ fn restart_refusal_keeps_held_state_and_explicit_replacements_work() {
         run_id: Some("old-run".into()),
         detail: Some("old task".into()),
         waiting_on: Some("old question".into()),
+        wait_reason: None,
         wait_needs_a_person: true,
         cwd: Some("/work".into()),
     }));
@@ -3578,6 +3583,7 @@ fn changing_provider_does_not_inherit_another_providers_session() {
                 run_id: None,
                 detail: None,
                 waiting_on: None,
+                wait_reason: None,
                 wait_needs_a_person: false,
                 cwd: None,
             };
@@ -3661,6 +3667,7 @@ fn resurrected_agent_retry_preserves_session_but_explicit_fresh_clears_it() {
             source: AgentSource::Reported,
             detail: None,
             waiting_on: None,
+            wait_reason: None,
             wait_needs_a_person: false,
             cwd: None,
             session_id: Some("saved".into()),
@@ -3811,6 +3818,7 @@ fn osc7501_prefers_display_but_preserves_agent_identity_and_completion_state() {
         source: AgentSource::Reported,
         detail: Some("tool".into()),
         waiting_on: None,
+        wait_reason: None,
         wait_needs_a_person: false,
         cwd: None,
         session_id: Some("conversation".into()),
@@ -3902,6 +3910,7 @@ fn osc7501_incompatible_child_cannot_hide_compatible_root() {
         source: AgentSource::Reported,
         detail: None,
         waiting_on: None,
+        wait_reason: None,
         wait_needs_a_person: false,
         cwd: None,
         session_id: None,
@@ -3930,6 +3939,7 @@ fn osc7501_frame_status_matches_manifest_with_retained_history() {
             source: AgentSource::Reported,
             detail: None,
             waiting_on: None,
+            wait_reason: None,
             wait_needs_a_person: false,
             cwd: None,
             session_id: None,

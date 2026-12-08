@@ -1,6 +1,5 @@
 import { automaticOutcome, completeIssue } from "./issue_completion.ts";
 import { closeoutPresentation } from "./issue_closeout.ts";
-import { notifyHandoff } from "./issue_notifications.ts";
 import {
   handoffMatchesState,
   handoffStateFields,
@@ -147,6 +146,7 @@ const AutomaticRevisionSchema = z.object({
   recoveryId: z.uuid().optional(),
 }).strict();
 export const DriverSchema = z.object({
+  control: ControlIdentitySchema.optional(),
   agent: Settings.optional(),
   assignmentId: z.uuid().optional(),
   implementation: AgentTaskSchema.optional(),
@@ -974,6 +974,15 @@ async function drive(
   );
   const rawDriver = await context.readResource("driver");
   let driver = DriverSchema.parse(rawDriver ?? {});
+  // Recovery and worker selection can themselves yield an actionable blocker.
+  const control = input.control ?? input.agent?.control;
+  if (
+    control && (driver.control?.session !== control.session ||
+      driver.control.paneId !== control.paneId)
+  ) {
+    driver.control = control;
+    handles.push(await context.writeResource("driver", "driver", driver));
+  }
 
   async function task() {
     const raw = await context.readResource("agent-task");
@@ -1104,13 +1113,6 @@ async function drive(
     // Publish the handle even when cached so this invocation returns a concrete result.
     handles.push(await context.writeResource("handoff", "handoff", result));
     context.logger.info("{handoff}", { handoff: result.presentation });
-    await notifyHandoff(
-      context,
-      result,
-      input.control ?? input.agent?.control ?? driver.agent?.control ??
-        assignment?.config.control,
-      dependencies.notificationRunner,
-    );
     // Swamp requires unique output names even when a foreground invocation has
     // written several versions of state, driver and agent-task along the way.
     return { dataHandles: uniqueHandles(handles) };

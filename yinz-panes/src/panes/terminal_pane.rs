@@ -587,6 +587,7 @@ impl TerminalPaneOps for TerminalPane {
         self.clear_waiting_pulse();
         if let Some(agent) = self.agent.as_mut() {
             agent.state = AgentState::Exited;
+            agent.wait_reason = None;
             agent.detail = None;
         }
         if let Some(notification_end) = self.notification_end.as_mut()
@@ -691,6 +692,7 @@ impl TerminalPaneOps for TerminalPane {
             self.clear_waiting_pulse();
             if let Some(agent) = self.agent.as_mut() {
                 agent.state = AgentState::Busy;
+                agent.wait_reason = None;
                 if fresh_agent {
                     agent.session_id = None;
                     agent.run_id = None;
@@ -2369,6 +2371,7 @@ fn agent_from_run(invoked_with: Option<&Run>) -> Option<AgentInfo> {
     if let Some(saved) = &run_command.resume_agent {
         let mut agent = saved.clone();
         agent.state = AgentState::Busy;
+        agent.wait_reason = None;
         agent.source = AgentSource::Spawned;
         agent.detail = None;
         agent.waiting_on = None;
@@ -2403,6 +2406,7 @@ fn agent_from_run(invoked_with: Option<&Run>) -> Option<AgentInfo> {
         source: AgentSource::Spawned,
         detail: None,
         waiting_on: None,
+        wait_reason: None,
         wait_needs_a_person: false,
         cwd: run_command
             .cwd

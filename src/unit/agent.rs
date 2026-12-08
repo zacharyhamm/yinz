@@ -211,6 +211,7 @@ fn successful_read_prints_only_terminal_text_and_json_keeps_metadata() {
             source: AgentSource::Reported,
             detail: None,
             waiting_on: None,
+            wait_reason: None,
             wait_needs_a_person: false,
             cwd: None,
             session_id: Some("conversation-7".into()),

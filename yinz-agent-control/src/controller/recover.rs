@@ -96,6 +96,7 @@ impl super::AgentController {
                 parent.state = AgentState::Idle;
                 parent.detail = None;
                 parent.waiting_on = None;
+                parent.wait_reason = None;
                 parent.wait_needs_a_person = false;
             }
             if lifecycle.kind == "claude" {

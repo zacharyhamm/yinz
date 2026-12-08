@@ -882,6 +882,14 @@ message AgentInfo {
   optional string waiting_on = 7;
   optional string run_id = 8;
   bool wait_needs_a_person = 9;
+  optional AgentWaitReason wait_reason = 10;
+}
+
+enum AgentWaitReason {
+  AGENT_WAIT_REASON_UNSPECIFIED = 0;
+  AGENT_WAIT_REASON_QUESTION = 1;
+  AGENT_WAIT_REASON_PERMISSION = 2;
+  AGENT_WAIT_REASON_OTHER = 3;
 }
 
 enum AgentState {

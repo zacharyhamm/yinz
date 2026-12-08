@@ -40,6 +40,7 @@ fn waiting_agent_bells_render_in_both_tab_bars_pane_titles_and_stack_labels() {
                 source: AgentSource::Reported,
                 detail: None,
                 waiting_on: None,
+                wait_reason: None,
                 wait_needs_a_person: true,
                 cwd: None,
                 session_id: None,

@@ -496,6 +496,10 @@ fn muse_notifications_are_translated_to_the_wait_they_name() {
     };
     let agent = agent.as_ref().unwrap();
     assert_eq!(agent.kind, "muse");
+    assert_eq!(
+        agent.wait_reason,
+        Some(yinz_types::agent::AgentWaitReason::Permission)
+    );
     assert_eq!(agent.state, AgentState::Waiting);
     assert!(agent.wait_needs_a_person);
     assert_eq!(broadcast.kind, "muse");

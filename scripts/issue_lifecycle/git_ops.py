@@ -28,8 +28,12 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import uuid
 
-from config import verification_settings as configured_verification
-from workspace import agenda_workspace, local_environment
+if __package__:
+    from .config import verification_settings as configured_verification
+    from .workspace import agenda_workspace, local_environment
+else:  # Direct JSON-protocol entry point.
+    from config import verification_settings as configured_verification
+    from workspace import agenda_workspace, local_environment
 
 
 class LifecycleError(Exception):
@@ -591,22 +595,27 @@ def claim_target(request):
 
 
 @contextmanager
-def issue_idle(directory, issue_key):
-    """Yield whether another issue's lifecycle lock is free, holding it while True."""
+def issue_lock(directory, issue_key, *, blocking=True):
+    """Hold the same exclusive lock as withIssue, or yield False on a nonblocking miss."""
     issues = directory / "issues"
-    issues.mkdir(exist_ok=True)
-    # The same lock withIssue holds for the whole of each lifecycle method.
+    issues.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(issue_key.encode()).hexdigest()
     with (issues / f"{digest}.lock").open("a+") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if blocking:
+                raise
             yield False
             return
         try:
             yield True
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def issue_idle(directory, issue_key):
+    return issue_lock(directory, issue_key, blocking=False)
 
 
 def _claim_locked(directory, owners, issue_key, worktree, branch):

@@ -114,6 +114,7 @@ fn report(state: AgentState, session_id: Option<&str>) -> AgentInfo {
         detail: None,
         waiting_on: None,
         // A wait a person must answer is the common case.
+        wait_reason: None,
         wait_needs_a_person: state == AgentState::Waiting,
         cwd: Some("/work".to_owned()),
         session_id: session_id.map(str::to_owned),

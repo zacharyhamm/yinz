@@ -88,6 +88,7 @@ fn production_observer_after_claude_adoption() {
             cwd: None,
             detail: None,
             waiting_on: None,
+            wait_reason: None,
             wait_needs_a_person: false,
         }),
     };

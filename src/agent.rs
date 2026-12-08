@@ -1145,6 +1145,10 @@ fn write_response(response: &AgentResponse, json: bool, out: &mut impl Write) ->
             }
         }
         if status.agent.state == yinz_types::agent::AgentState::Waiting {
+            if let Some(reason) = status.agent.wait_reason {
+                writeln!(out, "  wait_reason: {reason}")
+                    .context("cannot write agent wait reason")?;
+            }
             writeln!(out, "  needs_person: {}", status.agent.wait_needs_a_person)
                 .context("cannot write agent waiting reason")?;
         }

@@ -10,6 +10,7 @@ fn agent() -> AgentInfo {
         source: AgentSource::Reported,
         detail: None,
         waiting_on: None,
+        wait_reason: None,
         wait_needs_a_person: true,
         cwd: None,
         session_id: None,

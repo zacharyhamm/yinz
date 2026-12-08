@@ -16247,6 +16247,10 @@ fn claude_permission_registry_native_enter_preserves_worker_question() {
     let agent = screen.agent_status_for_test().agent;
     assert_eq!(agent.state, AgentState::Waiting);
     assert_eq!(agent.waiting_on.as_deref(), Some("a question"));
+    assert_eq!(
+        agent.wait_reason,
+        Some(yinz_types::agent::AgentWaitReason::Question)
+    );
     assert!(agent.wait_needs_a_person);
 }
 

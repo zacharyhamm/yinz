@@ -534,6 +534,41 @@ fn lifecycle_identical_human_prompt_does_not_inherit_a_submission_id() {
 }
 
 #[test]
+fn lifecycle_pi_question_and_permission_publish_distinct_waits() {
+    let (mut screen, messages, _writes) = setup("pi");
+    report_kind(&mut screen, "pi", hook("SessionStart"));
+    start(&mut screen, &messages, Default::default());
+    report_kind(&mut screen, "pi", hook("UserPromptSubmit"));
+    for (name, reason) in [
+        ("Elicitation", "question"),
+        ("PermissionRequest", "permission"),
+        ("Elicitation", "question"),
+    ] {
+        report_kind(
+            &mut screen,
+            "pi",
+            HookEvent {
+                message: Some("Continue?".into()),
+                ..hook(name)
+            },
+        );
+        let status = screen.agent_status_for_test();
+        assert!(status.agent.is_waiting_on_a_person());
+        assert_eq!(status.agent.detail, None);
+        assert_eq!(json!(status.agent.wait_reason), reason);
+        let updates = events(&mut screen, &messages);
+        assert!(
+            updates
+                .iter()
+                .any(|e| e["event_type"] == "needs_input" && e["wait_reason"] == reason),
+            "{updates:?}"
+        );
+    }
+    report_kind(&mut screen, "pi", hook("ElicitationResult"));
+    assert_eq!(screen.agent_status_for_test().agent.wait_reason, None);
+}
+
+#[test]
 fn lifecycle_wait_needs_a_person_and_stale_hook_rejection() {
     let (mut screen, messages, _writes) = setup("codex");
     report(&mut screen, hook("SessionStart"));

@@ -1534,6 +1534,8 @@ pub struct AgentInfo {
     pub run_id: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(bool, tag="9")]
     pub wait_needs_a_person: bool,
+    #[prost(enumeration="AgentWaitReason", optional, tag="10")]
+    pub wait_reason: ::core::option::Option<i32>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -3107,6 +3109,38 @@ impl AnsiCode {
             "BRIGHT_MAGENTA" => Some(Self::BrightMagenta),
             "BRIGHT_CYAN" => Some(Self::BrightCyan),
             "BRIGHT_WHITE" => Some(Self::BrightWhite),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum AgentWaitReason {
+    Unspecified = 0,
+    Question = 1,
+    Permission = 2,
+    Other = 3,
+}
+impl AgentWaitReason {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            AgentWaitReason::Unspecified => "AGENT_WAIT_REASON_UNSPECIFIED",
+            AgentWaitReason::Question => "AGENT_WAIT_REASON_QUESTION",
+            AgentWaitReason::Permission => "AGENT_WAIT_REASON_PERMISSION",
+            AgentWaitReason::Other => "AGENT_WAIT_REASON_OTHER",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "AGENT_WAIT_REASON_UNSPECIFIED" => Some(Self::Unspecified),
+            "AGENT_WAIT_REASON_QUESTION" => Some(Self::Question),
+            "AGENT_WAIT_REASON_PERMISSION" => Some(Self::Permission),
+            "AGENT_WAIT_REASON_OTHER" => Some(Self::Other),
             _ => None,
         }
     }

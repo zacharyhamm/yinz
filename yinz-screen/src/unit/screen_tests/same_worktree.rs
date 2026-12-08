@@ -21,6 +21,7 @@ fn agent(cwd: Option<&std::path::Path>) -> AgentInfo {
         source: AgentSource::Reported,
         detail: None,
         waiting_on: None,
+        wait_reason: None,
         wait_needs_a_person: false,
         cwd: cwd.map(|path| path.to_str().unwrap().into()),
         session_id: None,
@@ -190,6 +191,7 @@ fn same_worktree_titles_follow_each_viewers_focus_and_clear_after_agent_changes(
     );
     let waiting = AgentInfo {
         state: AgentState::Waiting,
+        wait_reason: None,
         wait_needs_a_person: true,
         ..agent(Some(repo.path()))
     };

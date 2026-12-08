@@ -40,6 +40,7 @@ impl AgentController {
         {
             if let AgentReportState::Set(agent) = &mut report.state {
                 agent.state = AgentState::Busy;
+                agent.wait_reason = None;
             }
             if let Some(event) = &mut report.event {
                 event.state = Some(AgentState::Busy);

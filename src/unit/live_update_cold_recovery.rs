@@ -120,6 +120,7 @@ fn idle_codex() -> yinz_types::agent::AgentInfo {
         source: yinz_types::agent::AgentSource::Reported,
         detail: None,
         waiting_on: None,
+        wait_reason: None,
         wait_needs_a_person: false,
         cwd: None,
         session_id: Some("conversation".into()),

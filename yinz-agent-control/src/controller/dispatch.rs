@@ -74,6 +74,7 @@ fn recover(session: &mut impl AgentSession, pane: PaneId, agent: &AgentInfo, rev
         idle.state = AgentState::Idle;
         idle.detail = None;
         idle.waiting_on = None;
+        idle.wait_reason = None;
         idle.wait_needs_a_person = false;
         session
             .publish_report(pane, idle)

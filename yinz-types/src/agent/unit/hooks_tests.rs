@@ -747,6 +747,7 @@ fn a_reported_record_is_complete_and_an_end_is_an_end() {
             source: AgentSource::Reported,
             detail: Some("Bash cargo".to_owned()),
             waiting_on: None,
+            wait_reason: None,
             wait_needs_a_person: false,
             cwd: Some("/work".to_owned()),
             session_id: Some("s1".to_owned()),
@@ -899,6 +900,10 @@ fn a_record_says_whether_its_wait_wants_a_person() {
             };
             assert_eq!(info.state, expected);
             assert_eq!(info.wait_needs_a_person, kind != "claude");
+            assert_eq!(
+                info.wait_reason,
+                (kind != "claude").then_some(AgentWaitReason::Permission)
+            );
         }
     }
 
@@ -914,7 +919,9 @@ fn a_record_says_whether_its_wait_wants_a_person() {
             permission_mode: Some(mode.to_owned()),
             ..event("PreToolUse")
         };
-        assert!(reported(&asking).wait_needs_a_person, "{mode}");
+        let info = reported(&asking);
+        assert!(info.wait_needs_a_person, "{mode}");
+        assert_eq!(info.wait_reason, Some(AgentWaitReason::Question));
     }
 
     // And nothing that is not a wait carries one, whatever the mode around it.
@@ -926,6 +933,7 @@ fn a_record_says_whether_its_wait_wants_a_person() {
         let info = reported(&busy);
         assert_ne!(info.state, AgentState::Waiting);
         assert!(!info.wait_needs_a_person, "{name}");
+        assert_eq!(info.wait_reason, None);
     }
 }
 
