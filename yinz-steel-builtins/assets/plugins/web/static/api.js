@@ -394,6 +394,8 @@ export function createApi({
   setTimeout: setTimer = globalThis.setTimeout,
   clearTimeout: clearTimer = globalThis.clearTimeout,
   AbortController: Controller = globalThis.AbortController,
+  WebSocket: Socket = globalThis.WebSocket,
+  origin = globalThis.location?.origin,
   onUnauthenticated = () => {},
 }) {
   let authGeneration = 0;
@@ -495,6 +497,28 @@ export function createApi({
     },
     post(path, body, options = {}) {
       return request('POST', path, { ...options, body });
+    },
+    /**
+     * Open a same-origin WebSocket. Browsers cannot attach headers to it, so the
+     * token goes in the first message, merged into `hello`. Returns null without a
+     * token or WebSocket support. `unauthenticated()` runs the normal 401 handling
+     * once for the generation the socket was opened in.
+     */
+    socket(path, hello) {
+      if (!sameOriginPath(path)) throw new Error('same-origin relative path required');
+      const token = tokens.get();
+      if (!token || !Socket || !origin) return null;
+      const gen = authGeneration;
+      const url = new URL(path, origin);
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      let ws;
+      try {
+        ws = new Socket(url.href);
+      } catch {
+        return null;
+      }
+      ws.addEventListener('open', () => ws.send(JSON.stringify({ ...hello, token })), { once: true });
+      return { ws, unauthenticated: () => unauthenticated(gen, 'unauthenticated') };
     },
     /**
      * Native session check before the app is used. A 401 runs the normal

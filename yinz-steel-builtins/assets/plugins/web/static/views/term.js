@@ -23,6 +23,15 @@ function registerTerminalStyles() {
 }
 
 const maxInputBytes = 16 * 1024;
+// Without the stream, input is written at once but at most this often, so writes
+// and the reads that follow them stay within the session's request budget.
+const minWriteGapMs = 40;
+
+// The native terminal stream and its close codes (docs/WEB.md#terminal-socket).
+const streamPath = '/api/agent/term/socket';
+const pollCodes = new Set([4400, 4403, 4429]);
+const retryCodes = new Set([1001, 1013]);
+const maxRetryMs = 30000;
 
 // The terminal palette in yinz-config/assets/themes/swamp.kdl.
 const swampTheme = {
@@ -70,9 +79,13 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
   const session = useRef(null);
   const [ready, setReady] = useState(false);
   const [warning, setWarning] = useState('');
+  const [streamError, setStreamError] = useState('');
   const [sizeWarning, setSizeWarning] = useState('');
+  // The stream carries frames and input outside component state. Polling takes over
+  // when the server or the plugin refuses it.
+  const [polling, setPolling] = useState(false);
   const [state, refresh] = usePoller({
-    key: 'term', intervalMs: env.config.poll.screen_ms, env,
+    key: 'term', intervalMs: env.config.poll.screen_ms, env, enabled: polling,
     run: async ({ signal }) => {
       const active = session.current;
       for (;;) {
@@ -82,52 +95,23 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
         const response = r.data?.response;
         const frame = response?.terminal;
         if (!r.ok || response?.outcome !== 'ok' || !frame) {
-          active.accepting = false;
-          setReady(false);
-          if (r.status === 409 || response?.outcome === 'target_changed') {
-            active.uncertain = true;
-            active.queue.length = 0;
-            onTargetGone();
-          }
+          active.pause();
+          if (r.status === 409 || response?.outcome === 'target_changed') active.targetGone();
           return r;
         }
-        if (frame.snapshot) {
-          active.accepting = false;
-          setReady(false);
-          active.term.reset();
-          active.term.resize(frame.cols, frame.rows);
-        }
-        if (frame.data) {
-          const bytes = Uint8Array.from(atob(frame.data), (c) => c.charCodeAt(0));
-          await new Promise((done) => active.term.write(bytes, done));
-        }
-        if (signal.aborted || session.current !== active) return r;
-        active.cursor = frame.cursor;
-        if (frame.snapshot_continues) {
-          active.replay = 'parts';
-          continue;
-        }
-        // The last part ends at capture time. Follow its live cursor even
-        // when a retry or replacement snapshot intervenes.
-        if (active.replay === 'parts' || (active.replay === 'live' && frame.snapshot)) {
-          active.replay = 'live';
-          continue;
-        }
-        active.replay = null;
-        active.accepting = !active.uncertain;
-        setReady(active.accepting);
-        active.scheduleWrite();
-        return r;
+        if (await active.apply(frame, () => !signal.aborted && session.current === active) !== 'more') return r;
       }
     },
   });
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
 
   useLayoutEffect(() => {
     registerTerminalStyles();
     const term = new Terminal({ scrollback: 2000, fontSize: 14, theme: swampTheme, allowProposedApi: true, screenReaderMode: true });
     useNativeCharacterWidths(term);
     const controller = new AbortController();
-    const active = { term, cursor: null, replay: null, accepting: false, uncertain: false, queue: [], sending: false };
+    const active = { term, cursor: null, replay: null, accepting: false, uncertain: false, queue: [], sending: false, polling: false };
     session.current = active;
     term.open(host.current);
     const fontFamily = getComputedStyle(host.current).fontFamily;
@@ -179,37 +163,170 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
     observer.observe(scroll);
     fit();
 
-    let timer;
-    function scheduleWrite() {
-      if (!active.accepting || active.sending || timer || !active.queue.length) return;
-      // Coalesce repeats and mouse motion within the listener's per-token budget.
-      timer = setTimeout(writeNext, 80);
+    function pause() {
+      active.accepting = false;
+      setReady(false);
     }
-    active.scheduleWrite = scheduleWrite;
+    active.pause = pause;
+    active.targetGone = () => {
+      active.uncertain = true;
+      active.queue.length = 0;
+      onTargetGone();
+    };
+    function stopInput(reason) {
+      active.uncertain = true;
+      active.queue.length = 0;
+      pause();
+      setWarning('Input stopped. The terminal may have received partial input. ' + reason);
+    }
+    // Writes one frame. 'more' means another read must follow before input resumes:
+    // the next snapshot part, or the live catch-up after the last one. 'stale' means
+    // the view moved on while writing.
+    active.apply = async (frame, current) => {
+      if (frame.snapshot) {
+        pause();
+        term.reset();
+        term.resize(frame.cols, frame.rows);
+      }
+      if (frame.data) {
+        const bytes = Uint8Array.from(atob(frame.data), (c) => c.charCodeAt(0));
+        await new Promise((done) => term.write(bytes, done));
+      }
+      if (!current()) return 'stale';
+      active.cursor = frame.cursor;
+      if (frame.snapshot_continues) {
+        active.replay = 'parts';
+        return 'more';
+      }
+      // The last part ends at capture time. Follow its live cursor even
+      // when a retry or replacement snapshot intervenes.
+      if (active.replay === 'parts' || (active.replay === 'live' && frame.snapshot)) {
+        active.replay = 'live';
+        return 'more';
+      }
+      active.replay = null;
+      active.accepting = !active.uncertain;
+      setReady(active.accepting);
+      scheduleWrite();
+      return 'live';
+    };
+
+    // The stream sends frames as the pane produces output and takes input in order.
+    // A close for the connection's lifetime, an update or a dropped network resumes
+    // from the cursor; a valid cursor continues as a delta without a reset.
+    let stream = null;
+    let retries = 0;
+    let retryTimer = null;
+    function poll() {
+      active.polling = true;
+      setPolling(true);
+    }
+    function connect() {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      if (controller.signal.aborted || stream || active.polling) return;
+      const opened = env.api.socket?.(streamPath, { agent: target, ...(active.cursor && { after: active.cursor }) });
+      if (!opened) {
+        poll();
+        return;
+      }
+      stream = opened;
+      const { ws } = opened;
+      const current = () => stream === opened && session.current === active;
+      // A stream the server answered resumes after a failure. One it closed
+      // unanswered, or whose upgrade failed, falls back to polling.
+      let answered = false;
+      // Frames are written one at a time, in arrival order.
+      let chain = Promise.resolve();
+      ws.addEventListener('message', (event) => {
+        let message = null;
+        try {
+          message = JSON.parse(event.data);
+        } catch { /* Ignored; the server closes a stream it cannot continue. */ }
+        chain = chain.then(async () => {
+          if (!current()) return;
+          if (message?.type === 'frame' && message.terminal) {
+            answered = true;
+            retries = 0;
+            setStreamError('');
+            await active.apply(message.terminal, current);
+          } else if (message?.type === 'error') {
+            answered = true;
+            // The close that follows decides whether to resume or stop.
+            if (message.source === 'input') stopInput(responseText(message));
+            else {
+              pause();
+              setStreamError(responseText(message));
+            }
+          }
+        });
+      });
+      ws.addEventListener('close', ({ code }) => {
+        chain = chain.then(() => {
+          if (stream !== opened) return;
+          stream = null;
+          pause();
+          if (controller.signal.aborted) return;
+          if (code === 4409) active.targetGone();
+          else if (code === 4401) opened.unauthenticated();
+          else if (pollCodes.has(code) || (!answered && !retryCodes.has(code))) poll();
+          else retryTimer = setTimeout(connect, Math.min(maxRetryMs, 500 * 2 ** retries++));
+        });
+      });
+    }
+    // A foreground return retries a waiting stream at once.
+    const unsubscribe = env.visibility.subscribe(() => {
+      if (retryTimer && !env.visibility.isHidden()) {
+        retries = 0;
+        connect();
+      }
+    });
+    active.reconnect = () => {
+      if (active.polling) {
+        refreshRef.current();
+        return;
+      }
+      const previous = stream;
+      stream = null;
+      previous?.ws.close();
+      retries = 0;
+      connect();
+    };
+
+    let timer = null;
+    let lastWrite = -Infinity;
+    function encode(item) {
+      if (item.terminalKey) return item.terminalKey;
+      const encoded = btoa(item.bytes);
+      return item.mouse ? { mouse: encoded } : encoded;
+    }
+    function scheduleWrite() {
+      if (!active.accepting) return;
+      // Quick keys keep their route, after the input queued ahead of them.
+      while (stream?.ws.readyState === WebSocket.OPEN && !active.sending && active.queue[0]?.key === undefined && active.queue.length) {
+        stream.ws.send(JSON.stringify({ type: 'input', data: encode(active.queue.shift()) }));
+      }
+      if (active.sending || timer || !active.queue.length) return;
+      timer = setTimeout(writeNext, Math.max(0, lastWrite + minWriteGapMs - Date.now()));
+    }
     async function writeNext() {
       timer = null;
       if (!active.accepting || !active.queue.length) return;
       active.sending = true;
+      lastWrite = Date.now();
       const item = active.queue.shift();
       const key = item.key !== undefined;
-      let body;
-      if (key) body = { keys: [item.key] };
-      else if (item.terminalKey) body = { data: item.terminalKey };
-      else {
-        const encoded = btoa(item.bytes);
-        body = { data: item.mouse ? { mouse: encoded } : encoded };
-      }
+      const body = key ? { keys: [item.key] } : { data: encode(item) };
       try {
         const r = await env.api.post(key ? '/api/agent/keys' : '/api/agent/term/input',
           { agent: target, ...body }, { signal: controller.signal });
         if (controller.signal.aborted) return;
         if (!r.ok || r.data?.response?.outcome !== 'ok') {
-          active.uncertain = true;
-          active.accepting = false;
-          active.queue.length = 0;
-          setReady(false);
-          setWarning('Input stopped. The terminal may have received partial input. ' + (r.ok ? responseText(r.data?.response) : describeError(r)));
+          stopInput(r.ok ? responseText(r.data?.response) : describeError(r));
           if (r.status === 409 || r.data?.response?.outcome === 'target_changed') onTargetGone();
+        } else if (active.polling) {
+          // Read the echo now instead of at the next poll.
+          refreshRef.current({ afterInflight: true });
         }
       } finally {
         active.sending = false;
@@ -249,12 +366,18 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
     });
     term.onData((text) => send(new TextEncoder().encode(text), false));
     term.onBinary((text) => send(Uint8Array.from(text, (c) => c.charCodeAt(0)), true));
+    connect();
     return () => {
       active.accepting = false;
       active.queue.length = 0;
       session.current = null;
       clearTimeout(timer);
+      clearTimeout(retryTimer);
+      unsubscribe();
       controller.abort();
+      const open = stream;
+      stream = null;
+      open?.ws.close();
       observer.disconnect();
       document.adoptedStyleSheets = document.adoptedStyleSheets.filter((sheet) => sheet !== layout);
       term.dispose();
@@ -262,12 +385,12 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
   }, []);
 
   const response = state?.data?.response;
-  const error = warning || (state?.error ? describeError(state.error) : response && response.outcome !== 'ok' && responseText(response)) || sizeWarning;
+  const error = warning || streamError || (state?.error ? describeError(state.error) : response && response.outcome !== 'ok' && responseText(response)) || sizeWarning;
   function reconnect() {
     const active = session.current;
     active.uncertain = false;
     setWarning('');
-    refresh();
+    active.reconnect();
   }
   return html`<div class="screen-panel">
     <div class="screen-feedback" role="region" aria-label="Terminal status" tabindex="0">

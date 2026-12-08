@@ -288,9 +288,11 @@ Server messages are JSON text:
 
 - `{"type":"frame","terminal":{...}}` carries a terminal frame, in the same shape
   as the polling response. The first frame is the plugin's answer. Later frames
-  arrive as the pane produces output. An idle stream sends nothing but pings.
-- `{"type":"error","outcome":"...","message":"..."}` reports a failed read or
-  write just before the socket closes.
+  arrive as the pane produces output. After a snapshot, or its last part, the next
+  read follows at once even when it is empty, so the client can release input.
+  Otherwise an idle stream sends nothing but pings.
+- `{"type":"error","source":"read","outcome":"...","message":"..."}` reports a
+  failed read, and `"source":"input"` a failed write, just before the socket closes.
 
 The client sends `{"type":"input","data":...}`, where `data` is the `data` value
 of a terminal input request. Input is written in order, one request at a time.
@@ -344,7 +346,7 @@ plugins {
 ```
 
 Each page embeds a public bootstrap object with the title, poll intervals
-(list 3 s, timeline 2 s, terminal 250 ms, usage 60 s), the list's quick keys and
+(list 3 s, timeline 2 s, terminal 250 ms when polling, usage 60 s), the list's quick keys and
 request timeouts (10 s for reads, 45 s for actions). It never contains other
 plugin configuration or secrets.
 
@@ -550,7 +552,11 @@ plugin configuration or secrets.
     the desktop pane pauses Term and its input until the pane returns to the
     bottom and processes its buffered output. Large snapshots load in parts.
     Typing and quick keys become available after the final part has rendered.
-    A failed poll pauses queued input until the terminal has caught up.
+    Term streams output and typing over the [terminal socket](#terminal-socket).
+    It resumes from its cursor when the socket closes, and polls instead when the
+    socket or the web plugin refuses the stream. Polling writes input at once,
+    at most every 40 ms, and reads the echo right after each write.
+    A failed read pauses queued input until the terminal has caught up.
     If a write fails, check the terminal for
     partial input and use **Reconnect** to resume typing.
   - **Details** (phones; the Inspector's Info tab wider) shows run details with

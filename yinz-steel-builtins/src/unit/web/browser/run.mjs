@@ -123,6 +123,10 @@ class Fixture {
     this.held = [];
     this.log = [];
     this.problems = [];
+    // Terminal sockets. The listener refuses them with 4403 unless termStream is set,
+    // so other terminal scenarios exercise the polling fallback.
+    this.termStream = false;
+    this.sockets = [];
   }
   count(pathname, method) {
     return this.log.filter((e) => e.path === pathname && (!method || e.method === method)).length;
@@ -453,6 +457,45 @@ function agentRoute(fx, entry) {
   return [404, { error: { code: 'not_found' } }];
 }
 
+// The native terminal socket (docs/WEB.md#terminal-socket), answered from the same
+// frames as the polling route. Each socket records its first message and inputs.
+function termSocket(fx, ws) {
+  const socket = { ws, hello: null, inputs: [] };
+  const frame = (after) => {
+    const [, reply] = agentRoute(fx, { method: 'POST', path: '/api/agent/term', body: { agent: socket.hello.agent, ...(after && { after }) } });
+    const terminal = reply.response.terminal;
+    ws.send(JSON.stringify({ type: 'frame', terminal }));
+    return terminal;
+  };
+  ws.onMessage((text) => {
+    let message;
+    try {
+      message = JSON.parse(text);
+    } catch {
+      fx.problems.push('terminal socket message is not JSON');
+      return;
+    }
+    if (socket.hello) {
+      if (message.type !== 'input' || Object.keys(message).length !== 2) fx.problems.push(`bad terminal socket input ${text.slice(0, 80)}`);
+      socket.inputs.push(message.data);
+      return;
+    }
+    socket.hello = message;
+    fx.sockets.push(socket);
+    if (!exactKeys(message, message.after ? ['token', 'agent', 'after'] : ['token', 'agent'])
+        || typeof message.token !== 'string' || !validRef(message.agent)) {
+      fx.problems.push(`bad terminal socket hello ${Object.keys(message)}`);
+    }
+    if (!fx.termStream) {
+      ws.close({ code: 4403, reason: 'stream refused' });
+      return;
+    }
+    // After a snapshot the listener sends the read that settles it, even when empty.
+    const first = frame(message.after);
+    if (first.snapshot) frame(first.cursor);
+  });
+}
+
 function fixtureReply(fx, entry) {
   const q = entry.query;
   switch (entry.path) {
@@ -666,6 +709,7 @@ async function openContext(options = {}, activeBrowser = browser) {
   await context.exposeBinding('__yinzCheckReport', (_source, kind, detail) => guard.add(`${kind}: ${detail}`));
   await context.addInitScript(INIT);
   await context.route((u) => u.origin === ORIGIN && isPublicPageOrAsset(u.pathname), continuePublicRequest);
+  await context.routeWebSocket((u) => u.pathname === '/api/agent/term/socket', (ws) => termSocket(fx, ws));
   await context.route((u) => u.origin === ORIGIN && intercepted(u.pathname)
     && !(options.liveHistory && u.pathname === '/api/history'), (route) => handle(context, route, fx));
   if (options.systemFixtures) {
@@ -1737,10 +1781,55 @@ async function terminalViewport(open) {
   await promptVisible('final row follows the restored output height');
 }
 
+async function terminalStream(open) {
+  const { page, fx } = await open();
+  fx.termStream = true;
+  await openApp(page, detailHash('run-7', 'screen'));
+  await textUntil(page, '.xterm-rows', '2. No', 'stream opens a populated terminal');
+  const quickKey = page.locator('.screen-keys .quick-key').first();
+  await until('stream releases input after its settling read', () => quickKey.isEnabled());
+  const [first] = fx.sockets;
+  check(JSON.stringify(first.hello.agent) === JSON.stringify(REF7) && !('after' in first.hello), 'wrong stream target or cursor');
+  const stream = (socket) => Buffer.concat(socket.inputs.filter((data) => typeof data === 'string').map((data) => Buffer.from(data, 'base64'))).toString();
+  await page.locator('.xterm-screen').click();
+  await page.keyboard.type('abc');
+  await page.keyboard.press('Control+c');
+  await until('typing streams in order', () => stream(first) === 'abc'
+    && JSON.stringify(first.inputs.at(-1)) === JSON.stringify({ bare_key: { Char: 'c' }, key_modifiers: ['Ctrl'] }));
+  await page.click('.screen-keys [data-key="enter"]');
+  await until('quick keys keep their route', () => fx.count('/api/agent/keys') === 1);
+  first.ws.send(JSON.stringify({ type: 'frame', terminal: { cols: 120, rows: 24, snapshot: false, cursor: '1-41',
+    data: Buffer.from('\r\nStreamed line').toString('base64') } }));
+  await textUntil(page, '.xterm-rows', 'Streamed line', 'pushed output rendered');
+
+  // The connection's lifetime ends: resume from the cursor without a reset.
+  await first.ws.close({ code: 1001, reason: 'connection lifetime' });
+  await until('stream resumed', () => fx.sockets.length === 2);
+  check(fx.sockets[1].hello.after === '1-41', 'resumed stream lost its cursor');
+  await textUntil(page, '.xterm-rows', 'Legacy mode', 'resumed delta rendered');
+  check((await textOf(page, '.xterm-rows')).includes('Streamed line'), 'resume reset the terminal');
+  await until('input resumes', () => quickKey.isEnabled());
+
+  // A failed write stops input until Reconnect; output resumes on its own.
+  fx.sockets[1].ws.send(JSON.stringify({ type: 'error', source: 'input', outcome: 'rejected', message: 'pane gone quiet' }));
+  await fx.sockets[1].ws.close({ code: 4500, reason: 'terminal unavailable' });
+  await textUntil(page, '.screen-feedback', 'Input stopped', 'failed write reported');
+  await until('stream retried after the failure', () => fx.sockets.length === 3);
+  check(await quickKey.isDisabled(), 'retried stream released input after a failed write');
+  await page.getByRole('button', { name: 'Reconnect' }).click();
+  await until('reconnected stream', () => fx.sockets.length === 4);
+  await until('input after Reconnect', () => quickKey.isEnabled());
+  await page.locator('.xterm-helper-textarea').focus();
+  await page.keyboard.type('z');
+  await until('fresh input on the new stream', () => stream(fx.sockets[3]) === 'z');
+  check(fx.count('/api/agent/term') === 0 && fx.count('/api/agent/term/input') === 0, 'the stream fell back to polling');
+}
+
 async function terminalInteraction(open, width, scheme) {
   const { page, fx } = await open({ viewport: { width, height: 640 }, colorScheme: scheme });
   await openApp(page, detailHash('run-7', 'screen'));
   await textUntil(page, '.xterm-rows', '2. No', 'legacy route opens a populated terminal');
+  check(fx.sockets.length === 1 && fx.count('/api/agent/term') > 0, 'a refused stream did not fall back to polling');
   await until('screen reader can read ? Allow edit', () =>
     page.getByRole('listitem').filter({ hasText: '? Allow edit' }).isVisible());
   await terminalFits(page);
@@ -9425,6 +9514,7 @@ async function main() {
     await scenario(`compact detail ${width}px ${scheme}`, (open) => compactDetail(open, width, scheme));
   }
   await scenario('interactive terminal viewport pinning', terminalViewport);
+  await scenario('interactive terminal stream', terminalStream);
   for (const width of [320, 390]) for (const scheme of ['light', 'dark']) {
     await scenario(`interactive terminal ${width}px ${scheme}`, (open) => terminalInteraction(open, width, scheme));
   }

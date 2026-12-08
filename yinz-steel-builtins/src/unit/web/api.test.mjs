@@ -159,6 +159,40 @@ test('bearer only in the Authorization header of same-origin relative requests',
   assert.equal(fetch.calls.length, 1);
 });
 
+test('sockets carry the token in the first message, never the URL', () => {
+  const { tokens, fetch, events } = setup();
+  const opened = [];
+  class FakeSocket extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = url;
+      this.sent = [];
+      opened.push(this);
+    }
+    send(text) {
+      this.sent.push(text);
+    }
+  }
+  const make = (origin) => createApi({ fetch: fetch.fetch, tokens, WebSocket: FakeSocket, origin, onUnauthenticated: (e) => events.push(e) });
+  const client = make('https://phone.example:8443');
+  const socket = client.socket('/api/agent/term/socket', { agent: { id: 'a' }, token: 'ignored' });
+  assert.equal(socket.ws.url, 'wss://phone.example:8443/api/agent/term/socket');
+  assert.ok(!socket.ws.url.includes('yzw1'));
+  assert.deepEqual(socket.ws.sent, []);
+  socket.ws.dispatchEvent(new Event('open'));
+  socket.ws.dispatchEvent(new Event('open'));
+  assert.deepEqual(socket.ws.sent.map((text) => JSON.parse(text)), [{ agent: { id: 'a' }, token: 'yzw1_token' }]);
+  assert.equal(make('http://127.0.0.1:7419').socket('/s', {}).ws.url, 'ws://127.0.0.1:7419/s');
+  assert.throws(() => client.socket('//evil.example/s', {}), /same-origin/);
+  // A rejected socket runs the sign-in handling once, for its own generation.
+  socket.unauthenticated();
+  socket.unauthenticated();
+  assert.equal(events.length, 1);
+  assert.equal(tokens.get(), null);
+  assert.equal(client.socket('/s', {}), null, 'no token, no socket');
+  assert.equal(opened.length, 2);
+});
+
 test('token storage: remember uses localStorage and removes the other store', () => {
   const { local, session, tokens } = setup({ token: null });
   session.map.set(KEYS.token, 'yzw1_old');
