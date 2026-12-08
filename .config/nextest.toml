@@ -39,13 +39,16 @@ filter = 'binary(nested_fullscreen) + binary(nested_sessions) + binary(nested_ha
 threads-required = 4
 
 # Playwright Firefox phone flows (yinz-steel-builtins/src/unit/web/browser/run.mjs) drive one
-# session through the full phone, layout and keyboard matrix. Allow the harness
-# its ten-minute total and thirty-second browser shutdown before nextest intervenes. The test
-# is #[ignore]d, so this applies only when it is selected with `--run-ignored only`.
+# session through the full phone, layout and keyboard matrix: about 680 seconds of scenarios
+# at load 3, which outgrew an eleven-minute kill. run_browser_checks in
+# yinz-integration-tests/tests/unit/web.rs reaps a wedged browser after 1500 seconds and
+# allows 30 more for Firefox to shut down; 26 minutes leaves that reaper, which reports the
+# scenarios that finished, to act before nextest does. The test is #[ignore]d, so this
+# applies only when it is selected with `--run-ignored only`.
 [[profile.default.overrides]]
 filter = 'binary(app) & test(=web::web_builtin_browser_phone_flows)'
 threads-required = 4
-slow-timeout = { period = "60s", terminate-after = 11 }
+slow-timeout = { period = "60s", terminate-after = 26 }
 
 # `cargo x test` - the unit and plugin suites, not the whole-app integration tests.
 #

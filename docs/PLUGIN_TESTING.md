@@ -380,7 +380,8 @@ Yinz. The test is `#[ignore]`d, so the unfiltered integration suite and
 its tooling, it fails with the provisioning command instead of skipping.
 `web_builtin_browser_phone_flows_plugin_sections` runs the same tooling with
 `run.mjs --suite=sections` against the `web-sections.scm` fixture, and the same
-filter selects it. `web_sections_fixture_publishes_bootstrap_nested_assets_and_authenticated_routes`
+filter selects it. It always runs its whole short suite: the scenario
+selection variables below apply only to the default suite. `web_sections_fixture_publishes_bootstrap_nested_assets_and_authenticated_routes`
 checks that fixture over HTTP without a browser.
 
 The browser fixture mirrors the default agent-row and agent-header structures
@@ -449,7 +450,10 @@ is not acceptance verification, and baseline JSON is optional context for final
 logs, never a substitute for deterministic assertions. For a diagnostic subset,
 `YINZ_WEB_BROWSER_FILTER` selects scenario names; leave it unset for acceptance.
 A filter that matches no scenario fails. Set `YINZ_WEB_BROWSER_EXPECT=N` as well
-to require exactly N matching scenarios. To split the long default suite into
+to require exactly N matching scenarios. The unfiltered default suite takes about
+12 minutes. Each result line shows its scenario's elapsed time, and the test
+echoes the lines as they finish, so a timed-out run shows the scenario that was
+still running. To split the long default suite into
 shorter runs, `YINZ_WEB_BROWSER_SHARD=k/n` runs every n-th scenario starting at
 the k-th, after any filter; running all n shards covers the suite. A shard that
 selects no scenario also fails.

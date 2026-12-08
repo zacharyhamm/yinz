@@ -1027,6 +1027,7 @@ async function scenario(name, fn, launchOptions) {
   const index = scenarioIndex;
   scenarioIndex += 1;
   if (SHARD && index % SHARD.count !== SHARD.index) return;
+  const started = Date.now();
   const opened = [];
   let isolatedBrowser;
   const open = async (options) => {
@@ -1065,8 +1066,10 @@ async function scenario(name, fn, launchOptions) {
     contexts.delete(c.context);
   }
   await isolatedBrowser?.close();
-  results.push({ name, ok: !error, error });
-  console.log(`${error ? 'FAIL' : 'PASS'} ${name}${error ? `: ${error}` : ''}`);
+  const seconds = (Date.now() - started) / 1000;
+  results.push({ name, ok: !error, error, seconds });
+  // The elapsed time shows which scenarios dominate the suite's nextest budget.
+  console.log(`${error ? 'FAIL' : 'PASS'} ${name} (${seconds.toFixed(1)}s)${error ? `: ${error}` : ''}`);
 }
 
 async function keyboardLogin(open) {
@@ -8150,7 +8153,8 @@ try {
   } else if (expect !== undefined && results.length !== Number(expect)) {
     console.log(`FAIL: expected ${expect} browser scenarios for filter ${JSON.stringify(FILTER)}, matched ${results.length}: ${names}`);
   } else {
-    console.log(`${failed.length ? 'FAIL' : 'PASS'}: ${results.length - failed.length}/${results.length} browser scenarios passed`);
+    const total = results.reduce((sum, r) => sum + r.seconds, 0);
+    console.log(`${failed.length ? 'FAIL' : 'PASS'}: ${results.length - failed.length}/${results.length} browser scenarios passed in ${total.toFixed(0)}s`);
     exitCode = failed.length ? 1 : 0;
   }
 } catch (e) {

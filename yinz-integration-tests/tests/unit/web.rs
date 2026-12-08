@@ -2263,11 +2263,29 @@ fn browser_tooling() -> (PathBuf, PathBuf, std::ffi::OsString) {
     (root, package, browsers)
 }
 
+/// Which run.mjs suite a browser test drives.
+#[derive(Clone, Copy, PartialEq)]
+enum BrowserSuite {
+    /// The long default suite; it honours the inherited scenario selection.
+    Default,
+    /// The short plugin-section suite.
+    Sections,
+}
+
+/// Selection knobs that apply only to the default suite. `-E 'test(web_builtin_browser_phone_flows)'`
+/// also selects the sections test, and a default-suite filter, count or shard would match
+/// none of its scenarios and fail it, so the sections suite always runs whole.
+const DEFAULT_SUITE_SELECTION: [&str; 3] = [
+    "YINZ_WEB_BROWSER_FILTER",
+    "YINZ_WEB_BROWSER_EXPECT",
+    "YINZ_WEB_BROWSER_SHARD",
+];
+
 /// Run run.mjs against `addr`, quit the session and assert that every scenario passed.
 fn run_browser_checks(
     tooling: (PathBuf, PathBuf, std::ffi::OsString),
     addr: SocketAddr,
-    arguments: &[&str],
+    suite: BrowserSuite,
     mut session: yinz_integration_tests::TestSession,
     records: Records,
 ) {
@@ -2276,13 +2294,20 @@ fn run_browser_checks(
         sync::mpsc,
     };
     let (root, package, browsers) = tooling;
-    let mut child = Command::new("node")
+    let mut command = Command::new("node");
+    command
         .arg(package.join("run.mjs"))
         .arg(format!("http://{addr}"))
-        .args(arguments)
         .current_dir(&root)
         .env("PLAYWRIGHT_BROWSERS_PATH", &browsers)
-        .env_remove("YINZ_WEB_PASSWORD")
+        .env_remove("YINZ_WEB_PASSWORD");
+    if suite == BrowserSuite::Sections {
+        command.arg("--suite=sections");
+        for name in DEFAULT_SUITE_SELECTION {
+            command.env_remove(name);
+        }
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2296,15 +2321,36 @@ fn run_browser_checks(
         .write_all(b"integration password\n")
         .unwrap();
     let pid = nix::unistd::Pid::from_raw(child.id().try_into().unwrap());
+    // Echo each scenario result as run.mjs prints it, with its elapsed time, so a nextest
+    // timeout shows how far the suite got and which scenario was running.
+    let mut stdout_pipe = std::io::BufReader::new(child.stdout.take().unwrap());
+    let echo = std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut text = String::new();
+        let mut line = Vec::new();
+        while matches!(stdout_pipe.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            let shown = String::from_utf8_lossy(&line);
+            if shown.contains("integration password") {
+                println!("[browser output line withheld: it contained the password]");
+            } else {
+                print!("{shown}");
+            }
+            text.push_str(&shown);
+            line.clear();
+        }
+        text
+    });
     let (done, finished) = mpsc::channel();
     let waiter = std::thread::spawn(move || {
         let _ = done.send(child.wait_with_output());
     });
     // run.mjs bounds every wait itself; this deadline only reaps a wedged browser, so it sits
-    // well above the default suite's runtime (about 10 minutes on a busy machine; split it with
-    // YINZ_WEB_BROWSER_SHARD=k/n). SIGTERM lets it close Firefox before exiting.
+    // well above the default suite's runtime: 152 scenarios took about 680 seconds of scenario
+    // time at load 3, no single one over 25 seconds. Split it with YINZ_WEB_BROWSER_SHARD=k/n.
+    // SIGTERM lets it close Firefox before exiting. The nextest override for this test in
+    // .config/nextest.toml must stay above this deadline plus the SIGTERM grace.
     let output = finished
-        .recv_timeout(Duration::from_secs(1200))
+        .recv_timeout(Duration::from_secs(1500))
         .unwrap_or_else(|_| {
             let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
             finished
@@ -2313,14 +2359,14 @@ fn run_browser_checks(
         })
         .expect("browser checks output");
     waiter.join().unwrap();
+    let stdout = echo.join().unwrap();
     session.quit();
     records.empty();
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stdout.contains("integration password") && !stderr.contains("integration password"));
     assert!(
         output.status.success() && stdout.contains("browser scenarios passed"),
-        "browser phone flows failed ({}):\n{stdout}\n{stderr}",
+        "browser phone flows failed ({}); run.mjs output is echoed above:\n{stderr}",
         output.status
     );
 }
@@ -2364,7 +2410,7 @@ fn web_builtin_browser_phone_flows() {
     let addr = records.serving(session.session_name());
     wait_public(addr, "/", r#"<div id="app"></div>"#);
     wait_public(addr, "/login", r#"id="login-form""#);
-    run_browser_checks(tooling, addr, &[], session, records);
+    run_browser_checks(tooling, addr, BrowserSuite::Default, session, records);
 }
 
 /// The checkout's plugin-section fixture as a `file:` web plugin with RunCommands cached.
@@ -2459,7 +2505,8 @@ fn web_sections_fixture_publishes_bootstrap_nested_assets_and_authenticated_rout
 fn web_builtin_browser_phone_flows_plugin_sections() {
     // The same live listener and native login as web_builtin_browser_phone_flows, with
     // the plugin-section fixture wrapping the standard app. run.mjs --suite=sections
-    // leaves /api/fixture-section/* live and intercepts the usual agent-data routes.
+    // leaves /api/fixture-section/* live and intercepts the usual agent-data routes. It ignores
+    // the default suite's YINZ_WEB_BROWSER_FILTER, _EXPECT and _SHARD (DEFAULT_SUITE_SELECTION).
     let tooling = browser_tooling();
     yinz_integration_tests::test_env::init();
     let dir = private_data();
@@ -2468,7 +2515,7 @@ fn web_builtin_browser_phone_flows_plugin_sections() {
     let _terminal = claim_first_terminal_and_wait_for_prompt(&session);
     let addr = records.serving(session.session_name());
     wait_sections_published(addr);
-    run_browser_checks(tooling, addr, &["--suite=sections"], session, records);
+    run_browser_checks(tooling, addr, BrowserSuite::Sections, session, records);
 }
 
 fn startup_recovery(method: &str, path: &str, unpublished: bool) {
