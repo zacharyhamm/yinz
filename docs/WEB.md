@@ -342,8 +342,9 @@ plugin configuration or secrets.
   The terminal picker stays available. These controls use the same local pane
   and hook setup described above.
 - At 720 CSS pixels and wider, the current group stays on the left while
-  **Timeline** and **Term** open on the right. The **Inspector** button in the
-  detail header opens the Right Inspector, whose **Info** tab holds the agent
+  **Timeline** and **Term** open on the right. **Inspector**, the panel icon at
+  the right end of the detail title row, opens the Right Inspector and moves
+  focus to it. Its **Info** tab holds the agent
   information, usage, run details and lineage. Below 1100 CSS pixels it is a
   drawer over the detail: it starts closed and closes with Escape, its ✕, a
   click outside it, or when focus or typing moves outside it. A group initially
@@ -353,9 +354,12 @@ plugin configuration or secrets.
   Use **Back** in the phone detail header to return to Agents.
 - At 1100 CSS pixels and wider, the Right Inspector is a third column beside
   the detail with its own scrollport. It opens by default at 1280 CSS pixels and
-  wider and starts closed between 1100 and 1279; **Inspector** shows or hides
-  it. Your choice lasts across agents until the window crosses one of these
-  widths, which restores that width's default. Opening or closing it never adds
+  wider and starts closed between 1100 and 1279; the **Inspector** panel icon
+  shows or hides it. While the column is open, pressing Tab from that icon
+  reaches **Go to inspector**, which moves focus into the column, and Escape in
+  the column returns focus to the icon without closing it. Your choice lasts
+  across agents until the window crosses one of these widths, which restores
+  that width's default. Opening or closing it never adds
   a history entry, and the Timeline keeps its reading position and Term its fit.
 - At 1100 CSS pixels and wider, the command bar stays in view as you scroll
   either pane. It shows the configured title, serving Yinz session and Agents
@@ -432,7 +436,7 @@ plugin configuration or secrets.
   recorded history stays available. Yinz refuses a close that would also close other panes. Peer agents retain their existing controls.
 - **Agent detail** (`#/a/<id>?run=<run>&tab=timeline|term|details`): a compact
   title and labelled live state, **Back** on phones, **Agent information** (ⓘ)
-  on phones or **Inspector** at 720px and wider, live
+  on phones or **Inspector** (the panel icon) at 720px and wider, live
   actions (**More actions** on phones, the action toolbar at 720px and wider)
   and the tabs: Timeline, Term and Details on phones, Timeline and Term wider.
   Agent information starts collapsed on phones. Open it for the command

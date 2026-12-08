@@ -8460,10 +8460,38 @@ async function rightInspectorBookmarks(open) {
   await until('Back to the details entry at 1024px', () => hashOf(page) === details);
   await expectInspector(page, true, 'Back into a details entry opens the drawer');
   check(await focusOutside() && await activeId(page) === before, 'the automatic drawer moved focus on Back');
+  // Typing into a control the automatic drawer covers closes it; a lone modifier does not.
   await setInspector(page, false);
+  await page.goForward();
+  await until('Forward to the plain entry at 1024px', () => hashOf(page) === detailHash());
+  await page.focus('#composer-input');
+  await page.goBack();
+  await until('Back to the details entry with the composer focused', () => hashOf(page) === details);
+  await expectInspector(page, true, 'Back with the composer focused opens the drawer');
+  check(await activeId(page) === 'composer-input', 'the automatic drawer moved focus from the composer');
+  await page.keyboard.press('Shift');
+  await expectInspector(page, true, 'a lone modifier keeps the automatic drawer open');
+  await page.keyboard.press('x');
+  await expectInspector(page, false, 'typing into the covered composer closes the drawer');
+  check(await activeId(page) === 'composer-input' && await page.inputValue('#composer-input') === 'x',
+    'the keystroke that closed the drawer did not reach the composer');
+  await focusNotObscured(page, 'composer after typing');
+  await page.fill('#composer-input', '');
   await page.click('#inspector-toggle');
   await expectInspector(page, true);
   check(await activeId(page) === 'inspector-tab-info', 'the toggle did not move focus into the drawer');
+  // A retarget replacing an explicit details entry keeps the user's close.
+  await page.setViewportSize({ width: 1100, height: 720 });
+  check(hashOf(page) === details, 'the 1100px check left the details entry');
+  await expectInspector(page, true, 'a tab=details entry at 1100px opens the column');
+  await setInspector(page, false);
+  fx.retarget = true;
+  await fixturePoll(page, fx);
+  await textUntil(page, '#banner-retargeted', 'new run', 'retarget on the details entry');
+  await until('the retarget replaces the details entry', () => hashOf(page) === detailHash('run-7b', 'details'));
+  await expectInspector(page, false, 'a retarget keeps the closed column closed');
+  await fixturePoll(page, fx);
+  await expectInspector(page, false, 'a later poll keeps the closed column closed');
 }
 
 async function rightInspectorDrawer(open) {
@@ -8481,6 +8509,7 @@ async function rightInspectorDrawer(open) {
     await page.click('#inspector-toggle');
     await expectInspector(page, true, `${at}: toggle opens the drawer`);
     check(await activeId(page) === 'inspector-tab-info', `${at}: the drawer did not focus the Info tab`);
+    check(!await exists(page, '#inspector-skip'), `${at}: the drawer offers Go to inspector`);
     await step(`${at} opened`);
     await noHorizontalOverflow(page, `${at} drawer`);
     await page.keyboard.press('Escape');
@@ -8548,14 +8577,40 @@ async function rightInspectorDrawer(open) {
     await page.keyboard.press('Escape');
     await expectInspector(page, false);
   }
-  // Column mode does not overlay, so focus leaving it keeps it open.
+  // The column follows the detail in tab order, so the keyboard reaches it from
+  // the toggle: opening moves focus in, Go to inspector enters an open column and
+  // Escape returns to the toggle. It does not overlay, so leaving keeps it open.
   for (const width of [1100, 1440]) {
+    const at = `${width}px column`;
     await page.setViewportSize({ width, height: 720 });
-    await setInspector(page, true);
-    await page.focus('#inspector-tab-info');
+    await expectInspector(page, width >= 1280, `${at}: default`);
+    if (width >= 1280) {
+      await page.focus('#inspector-toggle');
+    } else {
+      check(!await exists(page, '#inspector-skip'), `${at}: the closed column offers Go to inspector`);
+      await page.focus('#inspector-toggle');
+      await page.keyboard.press('Enter');
+      await expectInspector(page, true, `${at}: Enter on the toggle opens the column`);
+      check(await activeId(page) === 'inspector-tab-info', `${at}: opening did not focus the Info tab`);
+      await step(`${at} opened`);
+      await page.keyboard.press('Escape');
+      await expectInspector(page, true, `${at}: Escape keeps the column open`);
+      check(await activeId(page) === 'inspector-toggle', `${at}: Escape did not return focus to the toggle`);
+    }
+    await page.keyboard.press('Tab');
+    check(await activeId(page) === 'inspector-skip', `${at}: Tab from the toggle did not reach Go to inspector`);
+    check(await page.locator('#inspector-skip').evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return r.width >= 44 && r.height >= 44 && el.textContent === 'Go to inspector';
+    }), `${at}: Go to inspector is not a visible control while focused`);
+    await step(`${at} Go to inspector`);
+    await noClippedControls(page, `${at} Go to inspector`);
+    await page.keyboard.press('Enter');
+    check(await activeId(page) === 'inspector-tab-info', `${at}: Go to inspector did not focus the Info tab`);
+    await expectInspector(page, true);
     await page.keyboard.press('Shift+Tab');
-    await expectInspector(page, true, `${width}px: Shift+Tab out of the column keeps it open`);
-    await step(`${width}px column Shift+Tab`);
+    await expectInspector(page, true, `${at}: Shift+Tab out of the column keeps it open`);
+    await step(`${at} Shift+Tab`);
   }
   // Focus inside the drawer across a tier change lands on the toggle or the page.
   await page.setViewportSize({ width: 1024, height: 720 });

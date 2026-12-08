@@ -21,6 +21,19 @@ export function InspectorToggle({ open, onToggle }) {
   </button>`;
 }
 
+/** Move focus to the inspector's active tab. */
+export function focusInspector() {
+  document.querySelector(`#${INSPECTOR_ID} [role="tab"][aria-selected="true"]`)?.focus({ preventScroll: true });
+}
+
+/**
+ * The open column follows the whole detail page in tab order, so the header
+ * offers a direct way into it. It stays invisible until it holds focus.
+ */
+export function InspectorSkip() {
+  return html`<button type="button" class="button inspector-skip" id="inspector-skip" onClick=${focusInspector}>Go to inspector</button>`;
+}
+
 function refocusToggle() {
   const active = document.activeElement;
   if (active && active !== document.body) return;
@@ -46,7 +59,7 @@ const MODIFIER_KEYS = new Set(['Alt', 'AltGraph', 'Control', 'Meta', 'Shift', 'C
 
 /**
  * `mode` is 'column' or 'drawer'. `focusRequest` is set only by the toggle;
- * the drawer then moves focus to the active tab, and `consumeFocus` clears it so
+ * opening then moves focus to the active tab, and `consumeFocus` clears it so
  * a later render or remount never replays it. Automatic opens never move focus.
  */
 export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tabs, onClick }) {
@@ -64,7 +77,7 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
     wasOpen.current = open;
     if (open && focusRequest) {
       consumeFocus();
-      if (drawer && !was) document.getElementById(`inspector-tab-${active.id}`)?.focus({ preventScroll: true });
+      if (!was) document.getElementById(`inspector-tab-${active.id}`)?.focus({ preventScroll: true });
     }
     // The closed inspector renders no content, so focus inside it falls to body.
     // Focus lost elsewhere (a tier change) belongs to app.js.
@@ -105,11 +118,13 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
     };
   }, [drawer, open]);
 
+  // Escape closes the drawer. The non-modal column stays open and Escape only
+  // returns focus to the toggle, so keyboard users get back as directly as in.
   function onKeyDown(event) {
-    if (drawer && event.key === 'Escape' && !event.defaultPrevented) {
-      event.preventDefault();
-      setOpen(false);
-    }
+    if (event.key !== 'Escape' || event.defaultPrevented) return;
+    event.preventDefault();
+    if (drawer) setOpen(false);
+    else document.getElementById(TOGGLE_ID)?.focus({ preventScroll: true });
   }
 
   function onTabKey(event) {

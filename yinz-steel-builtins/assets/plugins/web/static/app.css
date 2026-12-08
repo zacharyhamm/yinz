@@ -278,11 +278,17 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   flex: 0 1 auto; min-height: var(--header-min);
   display: flex; flex-direction: column;
 }
-.detail-summary { flex: none; }
+.detail-summary { flex: none; position: relative; }
 .detail-summary .header-title { font-size: 18px; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .detail-summary .state-badge { max-width: 55%; padding: 2px 5px; overflow-wrap: anywhere; }
 #detail-information-toggle, #inspector-toggle { flex: none; }
 #inspector-toggle { display: grid; place-items: center; }
+/* Skip control into the open column: hidden until focused, then over the row's end. */
+.inspector-skip:not(:focus) {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+}
+.inspector-skip:focus { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 2; white-space: nowrap; }
 
 /* Action toolbar (720 px and wider): wraps rather than overflowing, and keeps
    44 px controls. Interrupt and its armed Cancel share one slot width, so a

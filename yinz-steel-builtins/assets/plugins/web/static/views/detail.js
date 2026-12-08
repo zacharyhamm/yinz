@@ -19,7 +19,7 @@ import { Sheet, ConfirmSheet } from './sheets.js';
 import { Composer, StaleSubmissions } from './composer.js';
 import { TermPanel } from './term.js';
 import { KeysSheet } from './keys.js';
-import { Inspector, InspectorToggle } from './inspector.js';
+import { Inspector, InspectorSkip, InspectorToggle } from './inspector.js';
 
 const KIND_LABELS = { prompt: 'You', message: 'Agent', result: 'Result', plan: 'Plan', question: 'Question', step: 'Step', summary: 'Summary', tool_call: 'Tool call', tool_result: 'Tool result', tools: 'Tools' };
 const PEER_HANDOFF_MS = 10000;
@@ -1200,7 +1200,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
           ${live ? html`<${StateBadge} row=${live} />` : null}
         </div>
         ${inspector ? html`<${InspectorToggle} open=${inspector.open}
-          onToggle=${() => { if (beforeResize.current) beforeResize.current(); inspector.setOpen(!inspector.open, { focus: true }); }} />`
+          onToggle=${() => { if (beforeResize.current) beforeResize.current(); inspector.setOpen(!inspector.open, { focus: true }); }} />
+          ${columnOpen ? html`<${InspectorSkip} />` : null}`
         : html`<button type="button" class="icon-button" id="detail-information-toggle"
           aria-label=${`${informationOpen ? 'Hide' : 'Show'} agent information`} aria-expanded=${String(informationOpen)} aria-controls="detail-information"
           onClick=${() => { if (beforeResize.current) beforeResize.current(); setInformationOpen((open) => !open); }}>
