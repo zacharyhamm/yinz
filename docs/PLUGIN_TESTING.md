@@ -342,6 +342,20 @@ cargo x test -p yinz-plugin-host -E 'test(scheme_builtin_web_)'
 yinz plugins test web
 ```
 
+For `testing-fixtures/web-annotations.scm`, stub `RequestPluginPermissions`,
+grant both `RunCommands` and `ReadApplicationState`, and deliver
+`PermissionRequestResult` after load. Publication begins after that event.
+Use the same HTTP stubs and correlated AgentView replies. The Scheme cases
+inspect nested public row copies, Timeline destinations and the live header.
+The HTTP case caches both grants for the file plugin, reports an agent in a
+tagged pane and checks the rendered issue alongside the absence of private
+markers on authenticated responses and both unauthenticated pages.
+
+```sh
+cargo x test -- -p yinz-plugin-host -E 'test(scheme_builtin_web_unit)' --no-tests fail
+cargo x integration-test -- -E 'test(web_agents_annotations_http)' -j 16 --no-tests fail
+```
+
 `migrated_builtins_load_through_the_real_host_dispatcher` loads the installed
 builtin through the real host dispatcher and publishes its tree to a site handle.
 `cargo x test -p yinz-steel -E 'test(/web/)'` covers the SDK side: definition-only

@@ -18151,17 +18151,22 @@ fn web_agents_snapshot_matches_palette_and_supports_detached_peers_and_exited_ex
 
     let (mut screen, _, _) = setup("codex");
     report(&mut screen, hook("SessionStart"));
+    screen
+        .update_pane_metadata(PANE, "swamp.issue".into(), Some("local".into()))
+        .unwrap();
     screen.log_and_report_session_state().unwrap();
     let mut peer = screen.core.peer_sessions_cache[&screen.core.session_name].clone();
     peer.name = "web-peer".into();
     peer.is_current_session = false;
     peer.web_peer_instance = Some(uuid::Uuid::new_v4().to_string());
     let position = TabPosition::new(4);
-    let pane = peer.panes.panes[&TabPosition::new(0)]
+    let mut pane = peer.panes.panes[&TabPosition::new(0)]
         .iter()
         .find(|pane| pane.id == PANE)
         .unwrap()
         .clone();
+    pane.metadata
+        .insert("swamp.issue".into(), "original".into());
     peer.tabs = vec![
         TabInfo {
             tab_id: TabId::new(4),
@@ -18205,6 +18210,7 @@ fn web_agents_snapshot_matches_palette_and_supports_detached_peers_and_exited_ex
         .iter()
         .find(|row| !row.current_session && row.pane.id == PANE)
         .unwrap();
+    assert_eq!(original.pane.metadata["swamp.issue"], "original");
     let original_ref = web_agents_reference(original);
     for action in [
         yinz_bus::web::WebManageAction::Close,
@@ -18235,6 +18241,9 @@ fn web_agents_snapshot_matches_palette_and_supports_detached_peers_and_exited_ex
     replacement.web_peer_instance = Some(uuid::Uuid::new_v4().to_string());
     replacement.panes.panes =
         HashMap::from([(position, vec![peer.panes.panes[&position][0].clone()])]);
+    replacement.panes.panes.get_mut(&position).unwrap()[0]
+        .metadata
+        .insert("swamp.issue".into(), "replacement".into());
     replacement.tabs[1].group = Some(TabGroupInfo {
         id: 0,
         name: "Replacement Default".into(),
@@ -18290,6 +18299,9 @@ fn web_agents_snapshot_matches_palette_and_supports_detached_peers_and_exited_ex
         .iter()
         .find(|row| row.tab_group_session == replacement.name)
         .unwrap();
+    assert_eq!(local.pane.metadata["swamp.issue"], "local");
+    assert_eq!(remote.pane.metadata["swamp.issue"], "original");
+    assert_eq!(reused.pane.metadata["swamp.issue"], "replacement");
     let replacement_ref = web_agents_reference(reused);
     assert_ne!(original_ref.id, replacement_ref.id);
     assert_eq!(original_ref.session_id, replacement_ref.session_id);
@@ -18352,7 +18364,16 @@ fn web_agents_snapshot_matches_palette_and_supports_detached_peers_and_exited_ex
     assert_eq!(converged.tab_group_session, renamed_key);
     assert_eq!(converged.tab_group, Some(moved));
     assert!(converged.matches(&original_ref));
-    assert!(republished.iter().any(|row| row.matches(&replacement_ref)));
+    assert_eq!(converged.pane.metadata["swamp.issue"], "original");
+    assert_eq!(
+        republished
+            .iter()
+            .find(|row| row.matches(&replacement_ref))
+            .unwrap()
+            .pane
+            .metadata["swamp.issue"],
+        "replacement"
+    );
     let (tx, rx) = channels::bounded(1);
     screen.web_focus_agent(
         web_agents_reference(converged),
@@ -21759,4 +21780,78 @@ fn web_agents_unsupported_slash_commands_fail_without_writing_input() {
         assert!(response.message.unwrap().contains("unsupported"));
         assert!(finish_paste(&writes).is_empty());
     }
+}
+
+#[test]
+fn web_agents_snapshot_annotation_pane_lifetime() {
+    let (mut screen, _, _writes) = setup("codex");
+    let set = |screen: &mut Screen, value: Option<&str>| {
+        screen
+            .update_pane_metadata(PANE, "swamp.issue".into(), value.map(Into::into))
+            .unwrap();
+    };
+    let snapshot = |screen: &mut Screen| {
+        web_agents_snapshot(screen)
+            .into_iter()
+            .find(|a| a.pane.id == PANE)
+    };
+    report(&mut screen, hook("SessionStart"));
+    set(&mut screen, Some("first"));
+    let original = snapshot(&mut screen).unwrap();
+    let tab = screen.tab_containing_pane_mut(PANE).unwrap();
+    let mut command = tab.pane_run_command(PANE).unwrap();
+    tab.hold_pane(PANE, Some(0), false, command.clone());
+    *command.args.last_mut().unwrap() = "claude".into();
+    screen.run_command_in_pane_with_id(TerminalId::new(7), command.clone(), false);
+    let spawned = snapshot(&mut screen).unwrap();
+    assert_eq!(spawned.pane.agent.as_ref().unwrap().kind, "claude");
+    assert!(spawned.pane.agent.as_ref().unwrap().session_id.is_none());
+    assert_eq!(spawned.pane.metadata["swamp.issue"], "first");
+    report_kind(
+        &mut screen,
+        "claude",
+        HookEvent {
+            session_id: "second".into(),
+            ..hook("SessionStart")
+        },
+    );
+    let reported = snapshot(&mut screen).unwrap();
+    assert_ne!(reported.run, original.run);
+    assert_eq!(
+        reported.pane.agent.as_ref().unwrap().session_id.as_deref(),
+        Some("second")
+    );
+    assert_eq!(reported.pane.metadata, original.pane.metadata);
+    set(&mut screen, Some("updated"));
+    assert_eq!(
+        snapshot(&mut screen).unwrap().pane.metadata["swamp.issue"],
+        "updated"
+    );
+    set(&mut screen, None);
+    assert!(snapshot(&mut screen).unwrap().pane.metadata.is_empty());
+    set(&mut screen, Some("removed-with-pane"));
+    screen.close_pane_explicitly(PANE, None);
+    assert!(snapshot(&mut screen).is_none());
+    screen
+        .core
+        .tabs
+        .get_mut(&TabId::new(0))
+        .unwrap()
+        .new_pane(
+            PANE,
+            None,
+            Some(Run::Command(command)),
+            false,
+            true,
+            NewPanePlacement::default(),
+            Some(CLIENT),
+            None,
+        )
+        .unwrap();
+    assert!(snapshot(&mut screen).unwrap().pane.metadata.is_empty());
+    set(&mut screen, Some("fresh"));
+    assert_eq!(
+        snapshot(&mut screen).unwrap().pane.metadata["swamp.issue"],
+        "fresh"
+    );
 }

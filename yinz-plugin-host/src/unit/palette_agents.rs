@@ -618,7 +618,13 @@ fn web_agent_launch_offers_the_primary_worktree_with_separate_git_metadata() {
     );
     let host = Host::new(false, true, false);
     let request = |body: serde_json::Value| {
-        web_agents::handle(&body.to_string(), ClientId::new(1), &host.senders, &data)
+        web_agents::handle(
+            &body.to_string(),
+            true,
+            ClientId::new(1),
+            &host.senders,
+            &data,
+        )
     };
     let choices = request(json!({"op":"launch_choices", "project":"project"}));
     assert_eq!(
@@ -658,7 +664,13 @@ fn web_agent_launch_creates_the_first_worktree_for_a_bare_repository() {
     register_project(&data, "bare", bare.path());
     let host = Host::new(false, true, false);
     let request = |body: serde_json::Value| {
-        web_agents::handle(&body.to_string(), ClientId::new(1), &host.senders, &data)
+        web_agents::handle(
+            &body.to_string(),
+            true,
+            ClientId::new(1),
+            &host.senders,
+            &data,
+        )
     };
     let choices = request(json!({"op": "launch_choices", "project": "bare"}));
     assert_eq!(choices["ok"]["worktrees"], json!([]), "{choices}");
@@ -719,8 +731,9 @@ fn web_agent_launch_rechecks_the_repository_after_reserving_a_pane() {
             to_pty: Some(SenderWithContext::new(tx)),
             ..host.senders.clone()
         };
-        let request =
-            |senders: &ThreadSenders| web_agents::handle(&input, ClientId::new(1), senders, &data);
+        let request = |senders: &ThreadSenders| {
+            web_agents::handle(&input, true, ClientId::new(1), senders, &data)
+        };
         thread::scope(|scope| {
             let pending = scope.spawn(move || request(&senders));
             let (reserve, _) = rx.recv_timeout(Duration::from_secs(10)).unwrap();

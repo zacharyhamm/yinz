@@ -939,14 +939,14 @@ handler that survives terminal detach. Operations reject unknown fields. No nati
 
 | `op` | Fields | `ok` payload |
 | --- | --- | --- |
-| `list` | none | `{session, now_ms, counts:{waiting,busy,idle}, agents:[row]}` |
+| `list` | optional `pane_annotation_keys` | `{session, now_ms, counts:{waiting,busy,idle}, agents:[row]}` |
 | `launch_choices` | optional registered `project` | `{server_instance, providers, projects, worktrees:[{branch,path}]}` with a null branch for a detached checkout |
 | `launch` | `submission_id`, `kind`, `project`, `checkout` | `{session, pane_id, kind}` |
 | `launch_status` | `submission_id`, `agent:AgentRef` | `{session, pane_id, agent}` |
 | `destinations` | `agent:AgentRef` | `{groups:[{id,name,tabs:[{id,name,incarnation}]}], current_group, current_tab, allow_new_group}` |
 | `move` | `agent:AgentRef`, `destination` | `{"ok":true}` |
 | `close` | `agent:AgentRef` | `{"ok":true}` |
-| `history` | `run`, optional `agent` (live lookup), `query` (default empty), `from`, `worker`, `before`, `after_revision`, `tz` | History page below |
+| `history` | `run`, optional `agent` (live lookup), `query` (default empty), `from`, `worker`, `before`, `after_revision`, `tz`, `pane_annotation_keys` | History page below |
 | `hit` | `run`, `revision`, optional `tz` | History page with context/latest navigation |
 | `event` | `run`, `revision`, optional `tz` | `{header:string, markdown:string, tool:string}` |
 | `tools` | `run`, either `revisions` (1–30) or `range` with optional `before`, optional `tz` | Reader; range mode also includes `page` |
@@ -961,6 +961,28 @@ handler that survives terminal detach. Operations reject unknown fields. No nati
 | `terminal_input` | `agent:AgentRef`, `data` as base64 keyboard bytes, a native `KeyWithModifier`, or `{"mouse":"<base64>"}` (1–32768 encoded bytes per batch) | `{response:AgentResponse}` |
 | `keys` | `agent:AgentRef`, `keys` (1–8) | `{response:AgentResponse}` |
 | `focus` | `agent:AgentRef` | `true` |
+
+Only `list` and `history` accept `pane_annotation_keys`. Supply an array of
+zero to eight distinct case-sensitive strings, each at most 128 ASCII bytes
+and matching `[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+` in full. Each selects a
+literal top-level pane key. Invalid selectors, including JSON null, return
+`invalid` before lookup. Other operations reject this field.
+
+The admitted caller's `ReadApplicationState` grant enables selected values
+on the native list row or History's resolved `live` object. Without the grant
+the normal view succeeds with the projection omitted. The host reads the pane
+in that snapshot for a unique local id or scoped peer detail id. Peer data
+reflects its published checkpoint. A retargeted History page uses the live
+row it displays. Stored, absent or ambiguous targets have no projection.
+
+The optional `pane_annotations` object preserves JSON types, including explicit
+null. In native row order and then selector order, the host admits complete
+entries of up to 32 levels and 4 KiB of compact JSON after escaping. The object
+may occupy 8 KiB and the added fields together may occupy 64 KiB including
+their framing. Missing or oversized entries are skipped independently. An empty
+object is omitted. The standard Scheme app exposes this native reply field to
+list and header wrappers and strips it from browser data. See
+[the Scheme contract](PLUGIN_SDK.md#pane-annotations-in-web-hooks).
 
 Launch accepts `{type:"existing",path}` or `{type:"new",branch}`. Use the advertised
 `server_instance`, a period, and a fresh random nonce as the submission ID. After

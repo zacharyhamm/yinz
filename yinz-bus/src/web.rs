@@ -78,6 +78,8 @@ pub struct AgentViewCall {
     pub client: ClientId,
     pub generation: Option<u64>,
     pub id: String,
+    /// Captured from the acting plugin when this generation submits the call.
+    pub can_read_pane_metadata: bool,
     /// The JSON operation (`{"op":"list"}`, …).
     pub request: String,
 }

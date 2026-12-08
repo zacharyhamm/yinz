@@ -2413,12 +2413,12 @@ fn web_builtin_browser_phone_flows() {
     run_browser_checks(tooling, addr, BrowserSuite::Default, session, records);
 }
 
-/// The checkout's plugin-section fixture as a `file:` web plugin with RunCommands cached.
-fn section_fixture_session(dir: &Path) -> (yinz_integration_tests::TestSession, Records) {
+fn configured_fixture_url(name: &str, grants: Vec<yinz_types::data::PermissionType>) -> String {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
-        .join("yinz-steel-builtins/assets/plugins/testing-fixtures/web-sections.scm");
+        .join("yinz-steel-builtins/assets/plugins/testing-fixtures")
+        .join(name);
     let url = format!("file:{}", source.display());
     let cache_path = yinz_integration_tests::test_env::paths()
         .permissions_cache()
@@ -2429,9 +2429,17 @@ fn section_fixture_session(dir: &Path) -> (yinz_integration_tests::TestSession, 
         yinz_runtime::plugin_location::parse_plugin_location(&url, None)
             .unwrap()
             .to_string(),
-        vec![yinz_types::data::PermissionType::RunCommands],
+        grants,
     );
     cache.write_to_file().unwrap();
+    url
+}
+
+fn section_fixture_session(dir: &Path) -> (yinz_integration_tests::TestSession, Records) {
+    let url = configured_fixture_url(
+        "web-sections.scm",
+        vec![yinz_types::data::PermissionType::RunCommands],
+    );
     let records = Records::new(dir.to_owned());
     let session = TestRunner::new(TERMINAL_SIZE)
         .with_data_dir(dir.to_owned())
@@ -3071,6 +3079,114 @@ fn web_startup_permission_selected_modal_denial_remains_terminal_and_private() {
                 assert!(reply.body.is_empty());
             }
         }
+    }
+    session.quit();
+    records.empty();
+}
+
+#[test]
+fn web_agents_annotations_http() {
+    use yinz_types::data::{LayoutInfo, PermissionType};
+    yinz_integration_tests::test_env::init();
+    let dir = private_data();
+    set(dir.path());
+    let run = seed_retained_run(dir.path(), "retained-session", 1);
+    let url = configured_fixture_url(
+        "web-annotations.scm",
+        vec![
+            PermissionType::RunCommands,
+            PermissionType::ReadApplicationState,
+        ],
+    );
+    let layout = r##"layout {
+        pane metadata=r#"{"swamp.issue":{"id":"SW<&347","audit":"selected-private-1897"},"other.secret":{"audit":"unselected-private-4209"}}"#
+    }"##;
+    let records = Records::new(dir.path().to_owned());
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_data_dir(dir.path().to_owned())
+        .with_layout(LayoutInfo::Stringified(layout.into()))
+        .with_config(&format!("web {{ enabled true; port 0; plugin {url:?}; }}"))
+        .start();
+    let terminal = session.expect_pty_spawn();
+    terminal.output(b"ANNOTATION FIXTURE READY\r\n");
+    session.wait_until("tagged pane rendered", |grid| {
+        grid.contains("ANNOTATION FIXTURE READY")
+    });
+    let addr = records.serving(session.session_name());
+    wait_public(addr, "/", r#"<div id="app"></div>"#);
+    let token = login(addr);
+    report_codex_session_start(&session, &terminal);
+    let check_private = |body: &str| {
+        for marker in [
+            "pane_annotations",
+            "pane_annotation_keys",
+            "swamp.issue",
+            "other.secret",
+            "selected-private-1897",
+            "unselected-private-4209",
+        ] {
+            assert!(!body.contains(marker), "unexpected {marker} in response");
+        }
+    };
+    let read = |path: &str| {
+        let reply = call(addr, "GET", path, Some(&token), "");
+        assert_eq!(reply.status, 200, "{reply}");
+        check_private(reply.text());
+        reply.json()
+    };
+    wait_http("reported agent appears in configured list", || {
+        read("/api/agents")["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["ref"]["session_id"] == "web-native")
+    });
+    let list = read("/api/agents");
+    let row = &list["agents"][0];
+    let id = row["id"].as_str().unwrap();
+    let href = format!("#/a/{}?run=codex%3Aweb-native", id.replace(':', "%3A"));
+    assert_eq!(
+        row["ref"],
+        serde_json::json!({"id":id,"kind":"codex","session_id":"web-native"})
+    );
+    assert_eq!(row["tab_group_session"], session.session_name());
+    assert_eq!(row["run"], run.id);
+    assert_eq!(row["timeline_href"], format!("{href}&tab=timeline"));
+    assert_eq!(row["badges"][0]["text"], "SW<&347");
+    assert!(row["html"].as_str().unwrap().contains("SW&lt;&amp;347"));
+    let mut public = row.clone();
+    public.as_object_mut().unwrap().remove("copies");
+    public.as_object_mut().unwrap().remove("html");
+    assert_eq!(row["copies"]["source_row"], public);
+    assert_eq!(row["copies"]["list"][0], public);
+    assert_eq!(row["copies"]["vector"][0], public);
+    let page = read(&query("/api/history", &[("run", &run.id), ("agent", id)]));
+    assert_eq!(page["live"]["ref"], row["ref"]);
+    assert!(page["header_html"].as_str().unwrap().contains(&format!(
+        "href=\"{href}&amp;tab=timeline\">SW&lt;&amp;347</a>"
+    )));
+    for path in [
+        query("/api/history", &[("run", &run.id)]),
+        query("/api/hit", &[("run", &run.id), ("revision", "1")]),
+    ] {
+        let stored = read(&path);
+        assert!(stored["live"].is_null());
+        assert!(!stored["header_html"].as_str().unwrap().contains("SW&lt;"));
+    }
+    for path in [
+        "/api/agents?pane_annotation_keys=other.secret",
+        "/api/history?run=run&pane_annotation_keys=other.secret",
+    ] {
+        assert_eq!(
+            call(addr, "GET", path, Some(&token), "").error_code(400),
+            "invalid"
+        );
+    }
+    for path in ["/", "/login"] {
+        let reply = fetch(addr, "GET", path, "");
+        assert_page(&reply);
+        check_private(reply.text());
+        assert!(!reply.text().contains("SW&lt;"));
     }
     session.quit();
     records.empty();

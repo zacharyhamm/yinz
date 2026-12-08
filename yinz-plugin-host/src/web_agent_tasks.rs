@@ -45,6 +45,7 @@ pub(super) fn dispatch(
             let _native_task = native_task;
             let reply = crate::yinz_exports::web_agents::handle(
                 &call.request,
+                call.can_read_pane_metadata,
                 call.client,
                 &senders,
                 &data,

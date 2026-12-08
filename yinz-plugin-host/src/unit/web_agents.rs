@@ -235,10 +235,10 @@ fn web_agents_launch_pins_the_provider_at_reservation_and_replays_the_receipt() 
         });
 
         let request = launch_request(KIND);
-        let first = handle(&request, ClientId::new(1), &host.senders, &data);
+        let first = handle(&request, true, ClientId::new(1), &host.senders, &data);
         assert_eq!(first["ok"]["kind"], KIND, "{first}");
         assert_eq!(first["ok"]["pane_id"], "terminal_0", "{first}");
-        let retry = handle(&request, ClientId::new(1), &host.senders, &data);
+        let retry = handle(&request, true, ClientId::new(1), &host.senders, &data);
         assert_eq!(retry, first);
         let commands = host.commands.lock();
         assert_eq!(commands.len(), 1);
@@ -265,6 +265,7 @@ fn web_agents_launch_rejects_unknown_kinds_before_reserving_and_starts_builtins(
     let host = Host::new(false, true, false);
     let rejected = handle(
         &launch_request("web-unknown-provider"),
+        true,
         ClientId::new(1),
         &host.senders,
         &data,
@@ -280,6 +281,7 @@ fn web_agents_launch_rejects_unknown_kinds_before_reserving_and_starts_builtins(
     let host = Host::new(false, true, false);
     let started = handle(
         &launch_request("cursor"),
+        true,
         ClientId::new(1),
         &host.senders,
         &data,
@@ -313,7 +315,7 @@ fn web_agents_launch_conflicts_with_cli_in_either_order_and_recovers_its_own_rec
             let host = Host::new(false, true, false);
             let client = ClientId::new(1);
             let request = launch_request("codex");
-            let web = || handle(&request, client, &host.senders, &data);
+            let web = || handle(&request, true, client, &host.senders, &data);
             let cli = || {
                 launch(
                     format!("{}.web-launch", yinz_bus::agent_launch::server_instance()),
@@ -380,7 +382,8 @@ fn web_agents_source_launch_replays_lookup_errors() {
             }
             let request = request.to_string();
             thread::scope(|scope| {
-                let first = scope.spawn(|| handle(&request, ClientId::new(1), &senders, &data));
+                let first =
+                    scope.spawn(|| handle(&request, true, ClientId::new(1), &senders, &data));
                 let (ScreenInstruction::WebLiveAgents { reply }, _) =
                     rx.recv_timeout(Duration::from_secs(10)).unwrap()
                 else {
@@ -398,7 +401,7 @@ fn web_agents_source_launch_replays_lookup_errors() {
                 // Holding the sender open without a snapshot exercises the real timeout.
                 assert_eq!(first.join().unwrap()["error"]["code"], expected);
                 assert_eq!(
-                    handle(&request, ClientId::new(1), &senders, &data)["error"]["code"],
+                    handle(&request, true, ClientId::new(1), &senders, &data)["error"]["code"],
                     expected
                 );
                 assert!(rx.try_recv().is_err(), "replay requested another snapshot");
@@ -456,9 +459,9 @@ fn web_agents_source_launch_revalidates_the_transport_and_replays_the_change() {
             });
             let mut senders = host.senders.clone();
             senders.to_screen = Some(SenderWithContext::new(tx));
-            let first = handle(&request, ClientId::new(1), &senders, &data);
+            let first = handle(&request, true, ClientId::new(1), &senders, &data);
             assert_eq!(first["error"]["code"], "target_changed", "{first}");
-            let replay = handle(&request, ClientId::new(1), &senders, &data);
+            let replay = handle(&request, true, ClientId::new(1), &senders, &data);
             assert_eq!(replay["error"]["code"], "target_changed", "{replay}");
         });
         assert!(host.commands.lock().is_empty());
@@ -479,7 +482,7 @@ fn web_agents_launch_status_rejects_reused_pane_with_same_conversation() {
     let request = launch_request("codex");
     let submission = serde_json::from_str::<Value>(&request).unwrap();
     let submission_id = submission["submission_id"].as_str().unwrap();
-    let started = handle(&request, client, &host.senders, &data);
+    let started = handle(&request, true, client, &host.senders, &data);
     let receipt = status(submission_id, &host.senders, &data).launch.unwrap();
     let pane_id = receipt.spawned.unwrap().pane_id;
     let PaneId::Terminal(terminal) = pane_id else {
@@ -500,6 +503,7 @@ fn web_agents_launch_status_rejects_reused_pane_with_same_conversation() {
             verification.clone(),
             vec![row.clone()],
             &data,
+            true,
             host.senders.clone(),
         )
     };
@@ -527,7 +531,7 @@ fn web_agents_launch_status_rejects_reused_pane_with_same_conversation() {
     assert_eq!(verify()["error"]["code"], "target_changed");
 }
 
-fn live(session: &str, state: AgentState, current_session: bool) -> WebLiveAgent {
+pub(crate) fn live(session: &str, state: AgentState, current_session: bool) -> WebLiveAgent {
     let id = format!("live:{session}:7");
     let pane = PaneInfo {
         id: PaneId::Terminal(TerminalId::new(7)),
@@ -589,6 +593,7 @@ fn with_snapshot(input: Value, agents: Vec<WebLiveAgent>, data: &DataAccess) -> 
         input,
         agents,
         data,
+        true,
         ThreadSenders {
             context: Some(crate::test_env::test_context()),
             ..Default::default()
@@ -599,6 +604,7 @@ fn with_snapshot_from(
     input: Value,
     agents: Vec<WebLiveAgent>,
     data: &DataAccess,
+    can_read_pane_metadata: bool,
     mut senders: ThreadSenders,
 ) -> Value {
     let (tx, rx) = channels::unbounded();
@@ -612,7 +618,13 @@ fn with_snapshot_from(
             };
             reply.send(agents).unwrap();
         });
-        handle(&input.to_string(), ClientId::new(1), &senders, data)
+        handle(
+            &input.to_string(),
+            can_read_pane_metadata,
+            ClientId::new(1),
+            &senders,
+            data,
+        )
     })
 }
 #[test]
@@ -667,6 +679,7 @@ fn web_agents_validation_rejects_bad_operations_and_bounds_without_dispatch() {
         assert_eq!(
             handle(
                 &request.to_string(),
+                true,
                 ClientId::new(1),
                 &ThreadSenders {
                     context: Some(crate::test_env::test_context()),
@@ -851,6 +864,7 @@ fn web_agents_list_isolates_peer_labels_for_aliased_rows() {
                 json!({"op":"list"}),
                 agents,
                 &data,
+                true,
                 ThreadSenders {
                     context: Some(serving.clone()),
                     ..Default::default()
@@ -956,7 +970,13 @@ fn web_agents_controls_keep_complete_guard_and_uncertain_submission_and_sanitize
                     reply.send(response).unwrap();
                 }
             });
-            let response = handle(&request.to_string(), ClientId::new(1), &senders, &data);
+            let response = handle(
+                &request.to_string(),
+                true,
+                ClientId::new(1),
+                &senders,
+                &data,
+            );
             match op {
                 "prompt" => {
                     assert_eq!(response["ok"]["response"]["outcome"], "timed_out");
@@ -1133,7 +1153,13 @@ fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_u
                     protocol::write_msg(&mut stream, value).unwrap();
                 });
             }
-            let response = handle(&request.to_string(), ClientId::new(1), &senders, &data);
+            let response = handle(
+                &request.to_string(),
+                true,
+                ClientId::new(1),
+                &senders,
+                &data,
+            );
             let envelope = json!({"id":"history","reply":response}).to_string();
             assert!(envelope.len() <= MAX_RESPONSE_BODY);
             let decoded = steel
@@ -1213,7 +1239,13 @@ fn web_agents_permission_reply_requires_the_current_run() {
                 .send(AgentResponse::new(AgentOutcome::TargetChanged))
                 .unwrap();
         });
-        let response = handle(&request.to_string(), ClientId::new(1), &senders, &data);
+        let response = handle(
+            &request.to_string(),
+            true,
+            ClientId::new(1),
+            &senders,
+            &data,
+        );
         assert_eq!(response["error"]["code"], "target_changed", "{response}");
     });
 }
@@ -1306,6 +1338,7 @@ fn web_agents_stored_history_without_live_snapshot_and_missing_event_error() {
     let (_dir, data) = data();
     let reply = handle(
         r#"{"op":"history","run":"old"}"#,
+        true,
         ClientId::new(1),
         &ThreadSenders {
             context: Some(crate::test_env::test_context()),
@@ -1316,6 +1349,7 @@ fn web_agents_stored_history_without_live_snapshot_and_missing_event_error() {
     assert_eq!(reply["ok"]["run"], "old");
     let reply = handle(
         r#"{"op":"event","run":"old","revision":1}"#,
+        true,
         ClientId::new(1),
         &ThreadSenders {
             context: Some(crate::test_env::test_context()),
@@ -1414,6 +1448,7 @@ fn history_navigation_page(
         Some(agents) => with_snapshot(request.clone(), agents, data),
         None => handle(
             &request.to_string(),
+            true,
             ClientId::new(1),
             &ThreadSenders {
                 context: Some(crate::test_env::test_context()),
@@ -1982,7 +2017,13 @@ fn web_agents_peer_controls_keep_wire_guard_and_retry_id_on_disconnect() {
                     IpcRecv::Msg(ClientToServerMsg::ClientExited, _)
                 ));
             });
-            let response = handle(&request.to_string(), ClientId::new(1), &senders, &data);
+            let response = handle(
+                &request.to_string(),
+                true,
+                ClientId::new(1),
+                &senders,
+                &data,
+            );
             if op == "prompt" {
                 assert_eq!(response["ok"]["response"]["submission_id"], "peer-retry");
                 assert!(response["ok"]["response"]["message"]
@@ -2095,6 +2136,7 @@ fn web_agents_archive_adapter_pages_ties_nulls_workers_search_tools_and_live_del
         request["tz"] = json!("UTC");
         let response = handle(
             &request.to_string(),
+            true,
             ClientId::new(1),
             &ThreadSenders {
                 context: Some(crate::test_env::test_context()),
@@ -2179,6 +2221,7 @@ fn web_agents_archive_adapter_pages_ties_nulls_workers_search_tools_and_live_del
     let utc = call(json!({"op":"history","run":"archive"}));
     let local = handle(
         r#"{"op":"history","run":"archive","tz":"America/Los_Angeles"}"#,
+        true,
         ClientId::new(1),
         &ThreadSenders {
             context: Some(crate::test_env::test_context()),
@@ -2312,7 +2355,7 @@ fn web_agents_peer_focus_requires_one_positive_reply_from_the_scanned_socket() {
                     }
                 })
             });
-            let response = handle(&input.to_string(), ClientId::new(1), &senders, &data);
+            let response = handle(&input.to_string(), true, ClientId::new(1), &senders, &data);
             screen.join().unwrap();
             if let Some(probe) = probe {
                 probe.join().unwrap();
@@ -2426,5 +2469,295 @@ fn web_agents_slash_command_routing_preserves_text_and_complete_target() {
         assert_eq!(agent.session_id, "conversation");
         assert_eq!(routed, text);
         assert_eq!(submission_id, "command-route");
+    }
+}
+
+#[test]
+fn web_agents_annotations_projection_validates_before_dispatch() {
+    let exact = format!("x.{}", "a".repeat(126));
+    for mut op in [json!({"op":"list"}), json!({"op":"history","run":"r"})] {
+        for bad in [
+            Value::Null,
+            json!("a.b"),
+            json!({}),
+            json!([null]),
+            json!(["a.b", "a.b"]),
+            json!(["a"]),
+            json!([".b"]),
+            json!(["a."]),
+            json!(["a..b"]),
+            json!(["a.*"]),
+            json!(["a.é"]),
+            json!([format!("{exact}x")]),
+            json!((0..9).map(|n| format!("a.{n}")).collect::<Vec<_>>()),
+        ] {
+            op["pane_annotation_keys"] = bad;
+            assert_eq!(
+                Operation::parse(&op.to_string()).unwrap_err().code,
+                "invalid",
+                "{op}"
+            );
+        }
+        for valid in [
+            json!([]),
+            json!([exact, "A_-9.x-Y.z"]),
+            json!((0..8).map(|n| format!("a.{n}")).collect::<Vec<_>>()),
+        ] {
+            op["pane_annotation_keys"] = valid;
+            Operation::parse(&op.to_string()).unwrap();
+        }
+    }
+    for bad in [
+        json!({"op":"hit","run":"r","revision":1,"pane_annotation_keys":[]}),
+        json!({"op":"list","can_read_pane_metadata":true}),
+    ] {
+        assert_eq!(
+            Operation::parse(&bad.to_string()).unwrap_err().code,
+            "invalid"
+        );
+    }
+}
+
+#[test]
+fn web_agents_annotations_projection_uses_the_resolved_row_for_list_and_history() {
+    let (_dir, data) = history_navigation_data();
+    let mut local = live("alias", AgentState::Idle, true);
+    let mut peer = live("alias", AgentState::Idle, false);
+    peer.tab_group_session = "renamed".into();
+    let mut replacement = live("alias", AgentState::Idle, false);
+    replacement.pane.agent.as_mut().unwrap().session_id = Some("replacement-conversation".into());
+    replacement.run = Some("replacement".into());
+    for (a, marker) in [
+        (&mut local, "local"),
+        (&mut peer, "peer"),
+        (&mut replacement, "replacement"),
+    ] {
+        a.pane.metadata.insert(
+            "swamp.issue".into(),
+            json!({"owner":marker,"flags":[true,1,null]}),
+        );
+        a.pane
+            .metadata
+            .insert("other.private".into(), json!("unrequested"));
+    }
+    for a in [&mut local, &mut peer] {
+        a.pane.agent.as_mut().unwrap().session_id = None;
+        a.run = None;
+    }
+    let mut legacy = peer.clone();
+    legacy.peer_instance = None;
+    let keys = json!(["swamp.issue", "missing.key"]);
+    let selected = json!({"op":"list","pane_annotation_keys":keys});
+    let mut snapshot = vec![local.clone(), peer.clone(), replacement.clone(), legacy];
+    for _ in 0..2 {
+        snapshot.reverse();
+        let list = with_snapshot(selected.clone(), snapshot.clone(), &data);
+        for row in list["ok"]["agents"].as_array().unwrap() {
+            let id = row["ref"]["id"].as_str().unwrap();
+            assert_eq!(row["id"], local.id);
+            let owner = if row["current_session"] == true {
+                &local
+            } else if id.is_empty() {
+                assert!(row.get("pane_annotations").is_none());
+                continue;
+            } else if Some(id) == peer.peer_detail_id().as_deref() {
+                &peer
+            } else {
+                &replacement
+            };
+            assert_eq!(
+                row["pane_annotations"],
+                json!({"swamp.issue":owner.pane.metadata["swamp.issue"]})
+            );
+            assert_eq!(row["can_prompt"], owner.run.is_some());
+            let page = history_navigation_page(
+                json!({"op":"history","agent":id,"run":"run","query":"needle","pane_annotation_keys":keys}),
+                Some(snapshot.clone()),
+                &data,
+            );
+            assert_eq!(page["live"]["ref"], row["ref"]);
+            assert_eq!(page["live"]["pane_annotations"], row["pane_annotations"]);
+            assert_eq!(page["retargeted"], owner.run.is_some());
+        }
+    }
+    for a in [local, peer] {
+        let id = a.peer_detail_id().unwrap_or_else(|| a.id.clone());
+        let history = json!({"op":"history","agent":id,"run":"run","pane_annotation_keys":keys});
+        let dup = vec![a.clone(), a.clone()];
+        let list = with_snapshot(selected.clone(), dup.clone(), &data);
+        assert!(list["ok"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r.get("pane_annotations").is_none()));
+        for rows in [dup, vec![]] {
+            assert!(history_navigation_page(history.clone(), Some(rows), &data)["live"].is_null());
+        }
+        for op in [selected.clone(), history.clone()] {
+            let reply = with_snapshot_from(
+                op.clone(),
+                vec![a.clone()],
+                &data,
+                false,
+                ThreadSenders {
+                    context: Some(crate::test_env::test_context()),
+                    ..Default::default()
+                },
+            );
+            let row = if op["op"] == "list" {
+                &reply["ok"]["agents"][0]
+            } else {
+                &reply["ok"]["live"]
+            };
+            assert_eq!(row["ref"]["id"], id);
+            assert!(row.get("pane_annotations").is_none());
+        }
+        let mut returned = a;
+        returned.pane.metadata.clear();
+        let page = history_navigation_page(history, Some(vec![returned.clone()]), &data);
+        assert_eq!(page["live"]["ref"]["id"], id);
+        assert!(page["live"].get("pane_annotations").is_none());
+        let list = with_snapshot(selected.clone(), vec![returned], &data);
+        assert_eq!(list["ok"]["agents"][0]["ref"]["id"], id);
+        assert!(list["ok"]["agents"][0].get("pane_annotations").is_none());
+    }
+    for request in [
+        json!({"op":"history","run":"run","pane_annotation_keys":keys}),
+        json!({"op":"hit","run":"run","revision":101}),
+    ] {
+        assert!(history_navigation_page(request, None, &data)["live"].is_null());
+    }
+}
+
+#[test]
+fn web_agents_annotations_projection_limits_entries_before_the_steel_bridge() {
+    let (_dir, data) = history_navigation_data();
+    let mut peer = live("peer", AgentState::Idle, false);
+    let nested = |depth| (1..depth).fold(json!(null), |v, _| Value::Array(vec![v]));
+    let exact = format!("{}é\n", "x".repeat(4090));
+    assert_eq!(json!(exact).to_string().len(), 4096);
+    for (key, value) in [
+        ("k.d32", nested(32)),
+        ("k.d33", nested(33)),
+        ("k.deep", nested(70)),
+        ("k.exact", json!(exact)),
+        ("k.large", json!(format!("{exact}x"))),
+        ("k.null", Value::Null),
+    ] {
+        peer.pane.metadata.insert(key.into(), value);
+    }
+    let keys = json!([
+        "k.d32",
+        "k.d33",
+        "k.deep",
+        "k.large",
+        "k.exact",
+        "k.null",
+        "k.missing"
+    ]);
+    for op in [
+        json!({"op":"list","pane_annotation_keys":keys}),
+        json!({"op":"history","run":"run","query":"needle","agent":peer.peer_detail_id(),"pane_annotation_keys":keys}),
+    ] {
+        let local = live("local", AgentState::Idle, true);
+        let reply = with_snapshot(op.clone(), vec![local, peer.clone()], &data);
+        assert!(reply.get("ok").is_some(), "{reply}");
+        yinz_steel::to_scheme(&reply).unwrap();
+        let row = if op["op"] == "list" {
+            let rows = reply["ok"]["agents"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            rows.iter().find(|r| r["current_session"] == false).unwrap()
+        } else {
+            &reply["ok"]["live"]
+        };
+        assert_eq!(
+            row["pane_annotations"],
+            json!({"k.d32":nested(32),"k.exact":exact,"k.null":null})
+        );
+    }
+}
+
+#[test]
+fn web_agents_annotations_projection_admits_whole_entries_in_budget_order() {
+    let mut a = live("local", AgentState::Idle, true);
+    let keys = ["k.z", "k.a", "k.s"].map(str::to_owned);
+    a.pane
+        .metadata
+        .insert(keys[0].clone(), json!("x".repeat(4094)));
+    let base = json!({"k.z":a.pane.metadata["k.z"],"k.a":""})
+        .to_string()
+        .len();
+    let project = |a: &WebLiveAgent, keys: &[String], remaining: &mut usize| {
+        let mut row = json!({"id":"x"});
+        let before = row.to_string().len();
+        let budget = *remaining;
+        project_annotations(&mut row, a, keys, remaining);
+        assert_eq!(row.to_string().len() - before, budget - *remaining);
+        row
+    };
+    for extra in [0, 1] {
+        let mut remaining = ANNOTATION_RESPONSE_BYTES;
+        a.pane
+            .metadata
+            .insert(keys[1].clone(), json!("y".repeat(8192 - base + extra)));
+        a.pane.metadata.insert(keys[2].clone(), json!(null));
+        let row = project(&a, &keys, &mut remaining);
+        if extra == 0 {
+            assert_eq!(row["pane_annotations"].to_string().len(), 8192);
+            assert!(row["pane_annotations"].get("k.s").is_none());
+        } else {
+            assert!(row["pane_annotations"].get("k.a").is_none());
+            assert_eq!(row["pane_annotations"].get("k.s"), Some(&Value::Null));
+            let row = project(&a, &[keys[1].clone(), keys[0].clone()], &mut remaining);
+            assert!(row["pane_annotations"].get("k.z").is_none());
+        }
+    }
+    // Construct eight sorted rows with exactly 8192 incremental bytes each.
+    let (_dir, data) = data();
+    let empty_b = json!({"k.z":a.pane.metadata["k.z"],"k.a":""});
+    let overhead = json!({"id":"x","pane_annotations":empty_b})
+        .to_string()
+        .len()
+        - json!({"id":"x"}).to_string().len();
+    a.pane
+        .metadata
+        .insert(keys[1].clone(), json!("y".repeat(8192 - overhead)));
+    for extra in [0, 1] {
+        let mut rows = Vec::new();
+        for i in (0..9).rev() {
+            let mut row = a.clone();
+            row.id = format!("live:local:{i}");
+            row.pane.id = PaneId::Terminal(TerminalId::new(i));
+            if i != 7 || extra == 0 {
+                row.pane.metadata.remove("k.s");
+            }
+            if i == 7 && extra == 1 {
+                row.pane
+                    .metadata
+                    .insert(keys[1].clone(), json!("y".repeat(8193 - overhead)));
+            }
+            rows.push(row);
+        }
+        let result = with_snapshot(
+            json!({"op":"list","pane_annotation_keys":keys}),
+            rows,
+            &data,
+        );
+        let rows = result["ok"]["agents"].as_array().unwrap();
+        let mut bytes = 0;
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row["id"], format!("live:local:{i}"));
+            let mut ordinary = row.clone();
+            ordinary.as_object_mut().unwrap().remove("pane_annotations");
+            bytes += row.to_string().len() - ordinary.to_string().len();
+        }
+        assert!(bytes <= 65536);
+        if extra == 0 {
+            assert_eq!(bytes, 65536);
+            assert!(rows[8].get("pane_annotations").is_none());
+        } else {
+            assert!(rows[7]["pane_annotations"].get("k.a").is_none());
+            assert_eq!(rows[7]["pane_annotations"].get("k.s"), Some(&Value::Null));
+        }
     }
 }

@@ -141,6 +141,7 @@ fn web_agent_ref_round_trips_through_json() {
 #[test]
 fn web_agent_view_call_debug_hides_the_request() {
     let call = AgentViewCall {
+        can_read_pane_metadata: false,
         plugin_id: PluginId::new(3),
         client: ClientId::new(1),
         generation: Some(2),

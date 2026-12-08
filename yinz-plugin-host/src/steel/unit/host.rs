@@ -473,6 +473,7 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
                 | "palette-table.scm"
                 | "marker-project.scm"
                 | "web-custom.scm"
+                | "web-annotations.scm"
                 | "web-sections.scm" => PaneDeclaration::None,
                 other => panic!("{folder}/{other} has no expected pane declaration"),
             };
@@ -484,7 +485,7 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
         }
     }
     assert_eq!(
-        checked, 17,
+        checked, 18,
         "every fixture and example entry file was classified"
     );
 }

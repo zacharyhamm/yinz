@@ -1206,9 +1206,8 @@ pub type PaneMetadataMap = BTreeMap<String, serde_json::Value>;
 pub const MAX_PANE_METADATA_BYTES: usize = 64 * 1024;
 pub const MAX_SESSION_METADATA_BYTES: usize = 4 * 1024 * 1024;
 
-/// The compact JSON size retained for a nonempty annotation map. The envelope
-/// and other panes also need to fit through the plugin bridge.
-pub fn pane_metadata_bytes(map: &PaneMetadataMap) -> Result<usize, &'static str> {
+/// Entry depth is counted from one, including the outermost value.
+pub fn pane_metadata_value_fits_depth(value: &serde_json::Value) -> bool {
     fn fits_depth(value: &serde_json::Value, depth: usize) -> bool {
         depth <= 32
             && match value {
@@ -1221,10 +1220,16 @@ pub fn pane_metadata_bytes(map: &PaneMetadataMap) -> Result<usize, &'static str>
                 _ => true,
             }
     }
+    fits_depth(value, 1)
+}
+
+/// The compact JSON size retained for a nonempty annotation map. The envelope
+/// and other panes also need to fit through the plugin bridge.
+pub fn pane_metadata_bytes(map: &PaneMetadataMap) -> Result<usize, &'static str> {
     if map.is_empty() {
         return Ok(0);
     }
-    if !map.values().all(|value| fits_depth(value, 1)) {
+    if !map.values().all(pane_metadata_value_fits_depth) {
         return Err("pane metadata exceeds 32 levels of nesting");
     }
     struct Size(usize);

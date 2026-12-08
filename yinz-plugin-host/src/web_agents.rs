@@ -80,7 +80,10 @@ struct WebLaunch {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
-    List {},
+    List {
+        #[serde(default)]
+        pane_annotation_keys: Vec<String>,
+    },
     LaunchChoices {
         project: Option<String>,
     },
@@ -109,6 +112,8 @@ enum Operation {
         agent: WebAgentRef,
     },
     History {
+        #[serde(default)]
+        pane_annotation_keys: Vec<String>,
         agent: Option<String>,
         run: String,
         from: Option<u64>,
@@ -276,6 +281,16 @@ impl Operation {
             return Err(invalid("request exceeds 64 KiB"));
         }
         let op: Self = serde_json::from_str(input).map_err(|e| invalid(e.to_string()))?;
+        if let Self::List {
+            pane_annotation_keys,
+        }
+        | Self::History {
+            pane_annotation_keys,
+            ..
+        } = &op
+        {
+            validate_annotation_keys(pane_annotation_keys)?;
+        }
         match &op {
             Self::History {
                 agent,
@@ -486,7 +501,7 @@ impl Operation {
                     .validate()
                     .map_err(invalid)?;
             },
-            Self::List {} | Self::Prompts {} => {},
+            Self::List { .. } | Self::Prompts {} => {},
         }
         Ok(op)
     }
@@ -494,11 +509,14 @@ impl Operation {
 
 pub(crate) fn handle(
     input: &str,
+    can_read_pane_metadata: bool,
     client: ClientId,
     senders: &ThreadSenders,
     data: &DataAccess,
 ) -> Value {
-    match Operation::parse(input).and_then(|op| execute(op, client, senders, data)) {
+    match Operation::parse(input)
+        .and_then(|op| execute(op, can_read_pane_metadata, client, senders, data))
+    {
         Ok(value) => json!({"ok":value}),
         Err(e) => json!({"error":{"code":e.code,"message":e.message}}),
     }
@@ -592,6 +610,69 @@ fn row(live: &WebLiveAgent, label: Option<&palette::AgentLabels>) -> Value {
         row["detail_id"] = json!(id);
     }
     row
+}
+
+const ANNOTATION_VALUE_BYTES: usize = 4096;
+const ANNOTATION_ROW_BYTES: usize = 8192;
+const ANNOTATION_RESPONSE_BYTES: usize = 65536;
+
+fn validate_annotation_keys(keys: &[String]) -> Result<()> {
+    if keys.len() > 8
+        || keys.iter().enumerate().any(|(offset, key)| {
+            key.len() > 128
+                || !key.contains('.')
+                || keys[..offset].contains(key)
+                || !key.split('.').all(|segment| {
+                    !segment.is_empty()
+                        && segment
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                })
+        })
+    {
+        return Err(invalid("invalid pane annotation selectors"));
+    }
+    Ok(())
+}
+
+fn project_annotations(
+    row: &mut Value,
+    live: &WebLiveAgent,
+    keys: &[String],
+    remaining: &mut usize,
+) {
+    let mut selected = serde_json::Map::new();
+    let mut object_bytes = 2; // {}
+    for key in keys {
+        let Some(value) = live.pane.metadata.get(key) else {
+            continue;
+        };
+        if !yinz_types::data::pane_metadata_value_fits_depth(value) {
+            continue;
+        }
+        // A fixed-size writer bounds serialization even for unchecked peer values.
+        let mut scratch = [0u8; ANNOTATION_VALUE_BYTES];
+        let mut writer = io::Cursor::new(scratch.as_mut_slice());
+        if serde_json::to_writer(&mut writer, value).is_err() {
+            continue;
+        }
+        // Selector grammar excludes characters that require JSON escaping.
+        let entry = key.len() + 3 + writer.position() as usize + usize::from(!selected.is_empty());
+        let cost = entry
+            + if selected.is_empty() {
+                r#","pane_annotations":{}"#.len()
+            } else {
+                0
+            };
+        if object_bytes + entry <= ANNOTATION_ROW_BYTES && cost <= *remaining {
+            selected.insert(key.clone(), value.clone());
+            object_bytes += entry;
+            *remaining -= cost;
+        }
+    }
+    if !selected.is_empty() {
+        row["pane_annotations"] = Value::Object(selected);
+    }
 }
 
 fn unique_live<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
@@ -1407,6 +1488,7 @@ impl CheckoutIdentity {
 
 fn execute(
     op: Operation,
+    can_read_pane_metadata: bool,
     client: ClientId,
     senders: &ThreadSenders,
     data: &DataAccess,
@@ -1453,7 +1535,9 @@ fn execute(
             manage(agent, WebManageAction::Move(destination), client, senders)
         },
         Operation::Close { agent } => manage(agent, WebManageAction::Close, client, senders),
-        Operation::List {} => {
+        Operation::List {
+            pane_annotation_keys,
+        } => {
             refresh_web_peers(senders);
             let live = snapshot(senders)?;
             let sources = live
@@ -1494,6 +1578,7 @@ fn execute(
                     ambiguous.insert(id);
                 }
             }
+            let mut remaining = ANNOTATION_RESPONSE_BYTES;
             let agents: Vec<_> = live
                 .iter()
                 .map(|(a, label)| {
@@ -1510,6 +1595,10 @@ fn execute(
                         row["prompt_unavailable"] = json!(
                             "Agent identity is ambiguous. Refresh Agents and reopen the card."
                         );
+                    } else if can_read_pane_metadata
+                        && (a.current_session || row.get("detail_id").is_some())
+                    {
+                        project_annotations(&mut row, a, &pane_annotation_keys, &mut remaining);
                     }
                     row
                 })
@@ -1691,6 +1780,7 @@ fn execute(
             )
         },
         Operation::History {
+            pane_annotation_keys,
             agent,
             mut run,
             mut from,
@@ -1749,6 +1839,18 @@ fn execute(
                 agent.as_deref(),
                 !query.is_empty(),
             )?;
+            if can_read_pane_metadata
+                && let Some(live) = live.as_ref()
+                && page["live"].is_object()
+            {
+                let mut remaining = ANNOTATION_RESPONSE_BYTES;
+                project_annotations(
+                    &mut page["live"],
+                    live,
+                    &pane_annotation_keys,
+                    &mut remaining,
+                );
+            }
             if query.is_empty()
                 && let Some(id) = agent
                 && let Some(live) = live
@@ -1872,4 +1974,4 @@ fn execute(
 
 #[cfg(test)]
 #[path = "unit/web_agents.rs"]
-mod tests;
+pub(crate) mod tests;

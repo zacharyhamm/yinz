@@ -115,6 +115,7 @@ fn web_agents_native_snapshot_blocks_quiescence_and_paused_calls_never_dispatch(
         ..Default::default()
     };
     let call = AgentViewCall {
+        can_read_pane_metadata: false,
         plugin_id: crate::PluginId::new(8),
         client: crate::ClientId::new(2),
         generation: Some(91),

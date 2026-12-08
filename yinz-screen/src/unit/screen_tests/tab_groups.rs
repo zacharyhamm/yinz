@@ -287,6 +287,9 @@ fn web_agents_snapshot_tracks_moves_renames_and_project_group_names() {
         PaneId::Terminal(TerminalId::new(3)),
         "Shared Project".into(),
     );
+    screen
+        .update_pane_metadata(pane, "swamp.issue".into(), Some("moving".into()))
+        .unwrap();
     let before = web_agents_snapshot(&mut screen);
     assert_eq!(before.len(), 3);
     for row in &before {
@@ -306,6 +309,7 @@ fn web_agents_snapshot_tracks_moves_renames_and_project_group_names() {
         );
     }
     let agent = before.iter().find(|row| row.pane.id == pane).unwrap();
+    assert_eq!(agent.pane.metadata["swamp.issue"], "moving");
     let reference = web_agents_reference(agent);
     screen
         .tab_group_action(
@@ -350,7 +354,15 @@ fn web_agents_snapshot_tracks_moves_renames_and_project_group_names() {
     screen.settle_tabs().unwrap();
     let moved = web_agents_snapshot(&mut screen);
     assert_eq!(moved.len(), 3);
-    assert!(moved.iter().any(|row| row.matches(&reference)));
+    assert_eq!(
+        moved
+            .iter()
+            .find(|row| row.matches(&reference))
+            .unwrap()
+            .pane
+            .metadata["swamp.issue"],
+        "moving"
+    );
     assert!(moved.iter().all(|row| row.tab_group
         == Some(TabGroupInfo {
             id: 0,

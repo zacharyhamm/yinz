@@ -457,6 +457,10 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                     .send_to_plugin(PluginInstruction::Web(
                         yinz_bus::web::WebInstruction::AgentView(Box::new(
                             yinz_bus::web::AgentViewCall {
+                                can_read_pane_metadata: permissions::has_permission(
+                                    env,
+                                    yinz_types::data::PermissionType::ReadApplicationState,
+                                ),
                                 plugin_id: env.plugin_id,
                                 client: env.client_id,
                                 generation: env.generation,

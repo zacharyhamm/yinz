@@ -9188,7 +9188,7 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
   (define id (hash-ref request "id"))
   (define correlation (string-append "native-" (number->string id)))
   (set! pending (hash-insert pending correlation id))
-  (yinz-command (hash "AgentView" (hash "id" correlation "request" "{\"op\":\"list\"}"))) #f)
+  (yinz-command (hash "AgentView" (hash "id" correlation "request" "{\"op\":\"list\",\"pane_annotation_keys\":[\"swamp.issue\"]}"))) #f)
 (define (update event)
   (when (and (hash? event) (hash-contains? event "CustomMessage"))
     (define message (hash-ref event "CustomMessage"))
@@ -9201,6 +9201,32 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
             "body" (yinz-json-string (hash-ref result "reply")))))))))) #f)
 "#;
     let (mut test, plugin, generation) = web_transport_fixture(HANDLER);
+    let instance = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(plugin, None)
+        .unwrap();
+    instance
+        .lock()
+        .unwrap()
+        .env()
+        .permissions
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .insert(PermissionType::ReadApplicationState);
+    let mut tagged = crate::yinz_exports::web_agents::tests::live(
+        "local",
+        yinz_types::agent::AgentState::Idle,
+        true,
+    );
+    tagged
+        .pane
+        .metadata
+        .insert("swamp.issue".into(), "held-generation".into());
     let next_call = |test: &TestBridge| loop {
         let (instruction, _) = test
             .receiver::<PluginInstruction>()
@@ -9220,7 +9246,7 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
             break reply;
         }
     };
-    let deliver = |test: &mut TestBridge| {
+    let deliver = |test: &mut TestBridge, expected: Option<&str>| {
         loop {
             let (instruction, _) = test
                 .receiver::<PluginInstruction>()
@@ -9238,6 +9264,13 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
             if !matches!(&event,Event::CustomMessage(name,_) if name=="agent-view-response") {
                 continue;
             }
+            let Event::CustomMessage(_, payload) = &event else {
+                unreachable!()
+            };
+            let value: serde_json::Value = serde_json::from_str(payload).unwrap();
+            let row = &value["reply"]["ok"]["agents"][0];
+            assert_eq!(row["id"], tagged.id);
+            assert_eq!(row["pane_annotations"]["swamp.issue"].as_str(), expected);
             let (shutdown, _) = tokio::sync::mpsc::channel(1);
             test.bridge
                 .plugin_replies(id, generation, vec![(client, event, reply)], shutdown)
@@ -9284,11 +9317,11 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
     test.wait_for_executor(plugin);
     let call = next_call(&test);
     assert_eq!(call.generation, Some(replacement));
-    release.send(vec![]).unwrap();
+    release.send(vec![tagged.clone()]).unwrap();
     yinz_bus::global_async_runtime::get_tokio_runtime()
         .block_on(job)
         .unwrap();
-    deliver(&mut test);
+    deliver(&mut test, Some("held-generation"));
     assert!(
         matches!(
             new.try_recv(),
@@ -9305,16 +9338,17 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
         shutdown,
     )
     .unwrap();
-    next_snapshot(&test).send(vec![]).unwrap();
+    next_snapshot(&test).send(vec![tagged.clone()]).unwrap();
     yinz_bus::global_async_runtime::get_tokio_runtime()
         .block_on(job)
         .unwrap();
-    deliver(&mut test);
+    deliver(&mut test, None);
     let yinz_types::web::WebReply::Response(response) = new.try_recv().unwrap() else {
         panic!("native response")
     };
     let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-    assert_eq!(body["ok"]["agents"], serde_json::json!([]));
+    assert_eq!(body["ok"]["agents"][0]["id"], tagged.id);
+    assert!(body["ok"]["agents"][0].get("pane_annotations").is_none());
 }
 
 #[test]

@@ -940,3 +940,143 @@ fn web_section_publication_failures_roll_back_and_restore_previous_pages() {
         );
     }
 }
+
+#[test]
+fn standard_app_annotation_install_validates_before_registration_and_retries() {
+    let mut h = Harness::new("");
+    for options in [
+        "json-null",
+        "#f",
+        r#""a.b""#,
+        "(hash)",
+        "'(1)",
+        "'(a.b)",
+        "'(\"a.b\" . 3)",
+        "'(\"a.b\" \"a.b\")",
+        "'(\"a.b\") '()",
+        "'(\"a\")",
+        "'(\"a..b\")",
+        "'(\"a.*\")",
+        "'(\".x\")",
+        "'(\"y.\")",
+        "'(\"a.é\")",
+        "'(\"a.b\\n\")",
+        "(list (string-append \"a.\" (make-string 127 #\\x)))",
+        "'(\"a.1\" \"a.2\" \"a.3\" \"a.4\" \"a.5\" \"a.6\" \"a.7\" \"a.8\" \"a.9\")",
+    ] {
+        assert!(
+            h.runtime
+                .eval(&format!("(yinz-web-agent-app (hash) {options})"))
+                .is_err(),
+            "{options}"
+        );
+        assert!(h.value("%web-routes").as_array().unwrap().is_empty());
+        assert!(h.sent("HttpPublish").is_empty());
+        assert!(h.sent("HttpAssets").is_empty());
+    }
+    *h.failure.lock().unwrap() = Some("HttpPublish".into());
+    assert!(h
+        .runtime
+        .eval(r#"(yinz-web-agent-app (hash) '("old.key"))"#)
+        .is_err());
+    *h.failure.lock().unwrap() = None;
+    h.eval(r#"(yinz-web-agent-app (hash) '("New-1.key_x")) (yinz-web-agent-app (hash) #f)"#);
+    h.runtime.web(request(1, "GET", "/api/agents")).unwrap();
+    let view = h.sent("AgentView").pop().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(view["request"].as_str().unwrap()).unwrap(),
+        json!({"op":"list","pane_annotation_keys":["New-1.key_x"]})
+    );
+}
+
+#[test]
+fn standard_app_annotation_disabled_preserves_wrapper_members_in_both_first_installs() {
+    for options in ["", "'()"] {
+        let mut h = Harness::new("");
+        h.eval(&format!("(yinz-web-agent-app (hash) {options})"));
+        h.eval(r#"
+          (yinz-web-hook-wrap! "agent-list" (lambda (next rows)
+            (map (lambda (r) (hash-insert r "wrapper" (hash "pane_annotations" "public"))) (next rows))))
+          (yinz-web-hook-wrap! "agent-row" (lambda (_ row) (hash-ref (hash-ref row "wrapper") "pane_annotations")))"#);
+        h.runtime.web(request(1, "GET", "/api/agents")).unwrap();
+        let view = h.sent("AgentView").pop().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(view["request"].as_str().unwrap()).unwrap(),
+            json!({"op":"list"})
+        );
+        h.event(json!({"CustomMessage":["agent-view-response",json!({"id":view["id"],"reply":{"ok":{"agents":[{"id":"row"}]}}}).to_string()]}));
+        let response = h.sent("HttpRespond").pop().unwrap();
+        let envelope: Value = serde_json::from_str(response["response"].as_str().unwrap()).unwrap();
+        assert_eq!(envelope["status"], 200, "{envelope}");
+        let body: Value = serde_json::from_str(envelope["body"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            body["agents"][0],
+            json!({"id":"row","wrapper":{"pane_annotations":"public"},"html":"public"})
+        );
+    }
+}
+
+#[test]
+fn standard_app_annotation_history_budget_uses_the_public_skeleton() {
+    let h = Harness::new(
+        r#"
+      (yinz-web-agent-app (hash) '("swamp.issue"))
+      (define base (hash "header" (hash "details" "") "live" (hash)
+        "events" (list (hash "kind" "message" "markdown" "**fits**"))))
+      (define expected (%web-app-page base #f))
+      (set! %web-app-max-response-bytes (+ 1 (utf8-length (yinz-json-string expected))))
+      (define enriched (hash-insert base "live" (hash "pane_annotations" (hash "swamp.issue" (make-string 2000 #\x)))))
+      (define actual (%web-app-page enriched #t))
+    "#,
+    );
+    let expected = h.value("expected");
+    assert!(expected["events"][0]["html"]
+        .as_str()
+        .unwrap()
+        .contains("<strong>fits</strong>"));
+    assert_eq!(h.value("actual"), expected);
+}
+
+#[test]
+fn standard_app_annotation_list_keeps_filtered_order_and_duplicate_rows_private() {
+    let mut h = Harness::new(
+        r#"
+      (yinz-web-agent-app (hash) '("swamp.issue"))
+      (yinz-web-hook-wrap! "agent-list" (lambda (next rows)
+        (define visible (reverse (filter (lambda (r) (not (hash-contains? r "hidden"))) (next rows))))
+        (map (lambda (r) (hash-insert r "badge" (hash-ref (hash-ref r "pane_annotations") "swamp.issue")))
+          (cons (car visible) visible))))
+      (yinz-web-hook-wrap! "agent-row" (lambda (_ row)
+        (if (hash-contains? row "pane_annotations") (error "private row") (hash-ref row "badge"))))"#,
+    );
+    let make_request = |id: u64, h: &mut Harness| {
+        h.runtime.web(request(id, "GET", "/api/agents")).unwrap();
+        let view = h.sent("AgentView").pop().unwrap();
+        let rows = json!([{"id":"a","pane_annotations":{"swamp.issue":"one"}},
+            {"hidden":true}, {"id":"b","pane_annotations":{"swamp.issue":"two"}}]);
+        h.event(json!({"CustomMessage":["agent-view-response",json!({"id":view["id"],"reply":{"ok":{"agents":rows}}}).to_string()]}));
+        let response = h.sent("HttpRespond").pop().unwrap();
+        serde_json::from_str::<Value>(response["response"].as_str().unwrap()).unwrap()
+    };
+    let reply = make_request(1, &mut h);
+    assert_eq!(reply["status"], 200, "{reply}");
+    let body: Value = serde_json::from_str(reply["body"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        body["agents"],
+        json!([{"id":"b","html":"two","badge":"two"},
+        {"id":"b","html":"two","badge":"two"},{"id":"a","html":"one","badge":"one"}])
+    );
+
+    // A wrapper can create arbitrarily deep copies even though native entries are bounded.
+    h.eval(
+        r#"(yinz-web-hook-wrap! "agent-list" (lambda (_ rows)
+      (let loop ((n 70) (copy (car rows)))
+        (if (= n 0) (list (hash "copy" copy)) (loop (- n 1) (list copy))))))"#,
+    );
+    let failed = make_request(2, &mut h);
+    assert_eq!(failed["status"], 500);
+    assert!(!failed["body"]
+        .as_str()
+        .unwrap()
+        .contains("pane_annotations"));
+}

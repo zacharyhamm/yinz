@@ -459,6 +459,9 @@ its own entries in `metadata`.
 (yinz-remove-pane-metadata! pane "swamp.issue")
 ```
 
+The configured web app can request individual qualified entries for its
+[private render hooks](#pane-annotations-in-web-hooks).
+
 Both operations return `#t` when the entry changes and `#f` when it already
 has the requested value or the removed key was absent. A missing pane raises
 an error. Setting `json-null` keeps the key with a null value.
@@ -1250,6 +1253,104 @@ reinstalls everything. Only `title` is read from the configuration (1–64
 characters, not blank, no control characters; otherwise `yinz`). The page
 bootstrap is a fixed public object of title, poll intervals, quick keys and
 request timeouts.
+
+#### Pane annotations in web hooks
+
+Pass a proper list of keys as the optional second argument to
+`yinz-web-agent-app`. The first install validates the keys before registering
+routes or publishing pages. Each key names one literal top-level pane entry.
+Supply up to eight distinct, case-sensitive ASCII strings of at most 128 bytes
+each. Use at least two dot-separated segments matching `[A-Za-z0-9_-]+`.
+Omission and `'()` both keep the ordinary request and wrapper contracts.
+A configured file plugin needs `RunCommands` to serve the app and
+`ReadApplicationState` to receive selected entries. With only the first
+grant, it can still render the ordinary views.
+
+On opt-in, an `agent-list` row and the `live` row passed to `agent-header`
+can contain a string-keyed `pane_annotations` hash. Values keep their JSON
+types. Use `hash-contains?` to distinguish a present `json-null` from an
+absent key. Missing or inaccessible entries and entries that exceed a limit
+are skipped. An empty projection omits the field.
+
+The host considers the native sorted rows in order and tries each key in
+declaration order. Compact UTF-8 JSON after escaping may use up to 4 KiB per
+value, 8 KiB for one projection object and 64 KiB across all added response
+fields including punctuation. Entry depth starts at one and may reach 32.
+An entry that does not fit leaves room for later keys and rows.
+
+Selection uses the live pane captured for the row, even before a conversation
+or run exists. Moves and in-place command respawns retain the pane's tags.
+A writer tracking an issue per run updates or removes the old tag on
+reassignment. Closing a pane removes its tags. A new pane with the same
+terminal number supplies its own current entries. Peer values come from the
+last available checkpoint for a unique instance-scoped selector. List and
+History can observe different snapshots. Ambiguous and unscoped peers,
+stored-only history and hit pages supply no annotations.
+
+The standard app reserves `pane_annotations` throughout an opted-in list
+wrapper's returned rows. After all list wrappers finish, it removes that
+member from every hash, including copies nested in arrays, before calling
+`agent-row` and serializing the rows. Other fields survive, including
+deliberately derived badges and links. History passes the private live row to
+`agent-header` and publishes its ordinary live fields, including pending
+questions and permissions. Selectors and private maps stay out of the standard
+public bootstrap. A wrapper controls anything it explicitly publishes.
+
+This configured plugin derives a badge and an escaped Timeline anchor. It
+preserves each row's native identity, including `id`, `ref`, `run` and peer
+`detail_id`. The list card already supplies its own anchor. A bound local
+link can follow a replacement run. A scoped peer uses its full detail selector.
+Both can omit the run until one is available. An unscoped peer with a retained
+run uses its public id and `bind=0`, the fragment spelling of the JavaScript
+section API's `bind: false`. That link stays on its archive. An unscoped
+peer without a run has no destination.
+
+```scheme
+(define (field object key)
+  (and (hash? object) (hash-contains? object key) (hash-ref object key)))
+(define (issue-id row)
+  (define id (field (field (field row "pane_annotations") "swamp.issue") "id"))
+  (and (string? id) (not (equal? id "")) id))
+(define (component text)
+  (define hex "0123456789ABCDEF")
+  (apply string-append
+    (map (lambda (b)
+        (if (or (<= 65 b 90) (<= 97 b 122) (<= 48 b 57) (member b '(45 46 95 126)))
+          (string (integer->char b))
+          (string #\% (string-ref hex (quotient b 16)) (string-ref hex (modulo b 16)))))
+      (bytes->list (string->bytes text)))))
+(define (timeline row)
+  (define detail (field row "detail_id"))
+  (define scoped (and (not (field row "current_session")) (string? detail)
+      (regex-match? (regex "^peer-detail:v1:[0-9a-f]{64}$") detail)))
+  (define bound (or (field row "current_session") scoped))
+  (define id (if scoped detail (field row "id")))
+  (define run (field row "run"))
+  (define has-run (and (string? run) (not (equal? run ""))))
+  (and (string? id) (or bound has-run)
+    (string-append "#/a/" (component id) "?"
+      (if has-run (string-append "run=" (component run) "&") "")
+      "tab=timeline" (if bound "" "&bind=0"))))
+(define (decorate row)
+  (define href (timeline row))
+  (define linked (if href (hash-insert row "timeline_href" href) row))
+  (define issue (issue-id row))
+  (if issue (hash-insert linked "badges" (list (hash "text" issue "tone" "info"))) linked))
+(define (install configuration)
+  (yinz-web-agent-app configuration '("swamp.issue"))
+  (yinz-web-hook-wrap! "agent-list" (lambda (next rows) (map decorate (next rows))))
+  (yinz-web-hook-wrap! "agent-header" (lambda (next context)
+      (define row (field context "live"))
+      (define issue (issue-id row))
+      (define href (timeline row))
+      (list (next context) (and issue href (yinz-h "a" (hash "href" href) issue))))))
+(define (load configuration)
+  (yinz-then (yinz-wait-for-permissions '("RunCommands" "ReadApplicationState"))
+    (lambda (_) (install configuration) #f)))
+```
+
+The [tested wrapper](../yinz-steel-builtins/assets/plugins/testing-fixtures/web-annotations.scm)
+also composes a second list wrapper that keeps nested copies of the source row.
 
 #### Routes
 

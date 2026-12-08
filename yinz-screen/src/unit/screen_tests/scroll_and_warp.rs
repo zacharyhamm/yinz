@@ -5583,9 +5583,10 @@ fn pane_metadata_growth_shares_capacity_with_pending_layouts() {
     assert!(update(
         &mut screen,
         "x",
-        Some(serde_json::Value::Array(vec![value]))
+        Some(serde_json::Value::Array(vec![value.clone()]))
     )
     .is_err());
+    assert_eq!(screen.get_pane_info(id).unwrap().metadata["x"], value);
 }
 
 #[test]
