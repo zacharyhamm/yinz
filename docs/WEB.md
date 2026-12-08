@@ -288,9 +288,10 @@ Server messages are JSON text:
 
 - `{"type":"frame","terminal":{...}}` carries a terminal frame, in the same shape
   as the polling response. The first frame is the plugin's answer. Later frames
-  arrive as the pane produces output. After a snapshot, or its last part, the next
-  read follows at once even when it is empty, so the client can release input.
-  Otherwise an idle stream sends nothing but pings.
+  arrive as the pane produces output. After the first frame, a snapshot, or a
+  snapshot's last part, the next read follows at once even when it is empty, so the
+  client can release input. A resumed client may be mid-snapshot, so the socket
+  settles its first frame too. Otherwise an idle stream sends nothing but pings.
 - `{"type":"error","source":"read","outcome":"...","message":"..."}` reports a
   failed read, and `"source":"input"` a failed write, just before the socket closes.
 
@@ -304,7 +305,9 @@ Each read and write still passes the owning screen's agent guard. Every five
 seconds the socket checks that its session is still valid, without touching it,
 and that no live update has quiesced the session. A logout therefore closes the
 socket within five seconds. A session store that cannot be read closes it with
-`1013`, not `4401`. The server pings at half the idle timeout. Each web
+`1013`, not `4401`. The server pings at half the idle timeout. Those pings keep
+the connection's idle timer fresh, so a peer that sends nothing back, not even a
+pong, for six ping periods is dropped without a close frame. Each web
 session may hold four sockets, with sixteen in total. A socket also holds its
 connection's place under the connection limit and its five-minute lifetime.
 
@@ -555,7 +558,10 @@ plugin configuration or secrets.
     Typing and quick keys become available after the final part has rendered.
     Term streams output and typing over the [terminal socket](#terminal-socket).
     It resumes from its cursor when the socket closes, and polls instead when the
-    socket or the web plugin refuses the stream. Polling writes input at once,
+    socket or the web plugin refuses the stream. The stream sends input at most
+    every 12 ms, coalescing what waits, to stay within the socket's input rate. A
+    read the owning screen rejects, such as one paused by desktop scrollback,
+    retries every second. Polling writes input at once,
     at most every 40 ms, and reads the echo right after each write.
     A failed read pauses queued input until the terminal has caught up.
     If a write fails, check the terminal for

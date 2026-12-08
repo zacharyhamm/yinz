@@ -25,6 +25,8 @@ struct RecordingHost {
     events: RefCell<Vec<serde_json::Value>>,
     /// Bytes of PTY output the fake web terminal log has recorded, under cursor `g:<n>`.
     web_output: std::cell::Cell<u64>,
+    /// Whether the desktop pane holds its output back in scrollback.
+    output_paused: std::cell::Cell<bool>,
 }
 
 fn web_offset(after: Option<&str>) -> u64 {
@@ -58,12 +60,13 @@ impl RecordingHost {
             replies: Default::default(),
             events: Default::default(),
             web_output: Default::default(),
+            output_paused: Default::default(),
         }
     }
 }
 impl AgentHost for RecordingHost {
     fn terminal_output_paused(&self, _pane: PaneId) -> bool {
-        false
+        self.output_paused.get()
     }
 
     fn web_terminal_frame(
@@ -1319,13 +1322,24 @@ fn terminal_waits_hold_until_output_deadline_or_target_change() {
     assert_eq!(last(&host).outcome, AgentOutcome::TargetChanged);
     host.pane = pane;
 
+    // A pane that pauses in desktop scrollback answers its reader at once, with the
+    // rejection an immediate read would report, instead of at the deadline.
+    assert!(agents
+        .handle(&mut host, wait("g:3"), client.clone(), start)
+        .is_none());
+    host.output_paused.set(true);
+    agents.release_web_terminal_waits(&mut host, start);
+    assert_eq!(replies(&host), 5);
+    assert_eq!(last(&host).outcome, AgentOutcome::Rejected);
+    host.output_paused.set(false);
+
     // Detaching the client drops its parked reads without a reply.
     assert!(agents
         .handle(&mut host, wait("g:3"), client.clone(), start)
         .is_none());
     agents.detach_web_terminal_waits(ClientId::from(2));
     assert!(agents.web_terminal_waits.is_empty());
-    assert_eq!(replies(&host), 4);
+    assert_eq!(replies(&host), 5);
 
     // Past the cap, a read is answered at once instead of parking.
     for _ in 0..super::request::MAX_TERMINAL_WAITS {
@@ -1333,10 +1347,10 @@ fn terminal_waits_hold_until_output_deadline_or_target_change() {
             .handle(&mut host, wait("g:3"), client.clone(), start)
             .is_none());
     }
-    assert_eq!(replies(&host), 4);
+    assert_eq!(replies(&host), 5);
     assert!(agents
         .handle(&mut host, wait("g:3"), client.clone(), start)
         .is_none());
-    assert_eq!(replies(&host), 5);
+    assert_eq!(replies(&host), 6);
     assert_eq!(last(&host).terminal.unwrap().data, "");
 }

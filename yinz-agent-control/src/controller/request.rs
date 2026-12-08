@@ -67,7 +67,8 @@ pub(in crate::controller) enum Completion {
 pub(in crate::controller) const MAX_TERMINAL_WAITS: usize = 32;
 
 /// A `TerminalWait` read held until its pane has output past `after`, its deadline
-/// passes, or the pane goes away. Release replays it as a guarded `Terminal` read, so
+/// passes, the pane pauses in desktop scrollback, or the pane goes away. Release
+/// replays it as a guarded `Terminal` read, so
 /// identity, scrollback and snapshot handling match an immediate read.
 pub(in crate::controller) struct TerminalWait {
     client: Reply,
@@ -90,8 +91,11 @@ impl super::AgentController {
         let ready: Vec<_> = self
             .web_terminal_waits
             .extract_if(.., |wait| {
+                // A pane paused in desktop scrollback holds its output back, so tell the
+                // reader now instead of at the deadline. The replayed read reports it.
                 now >= wait.deadline
                     || host.web_terminal_has_update(wait.pane, wait.after.as_deref())
+                    || host.terminal_output_paused(wait.pane)
             })
             .collect();
         for wait in ready {

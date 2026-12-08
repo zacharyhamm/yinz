@@ -70,6 +70,9 @@ const NO_FRAME_RETRY: Duration = Duration::from_millis(50);
 const UNHELD_READ: Duration = Duration::from_millis(READ_WAIT_MS as u64 / 2);
 const UNHELD_RETRY: Duration = Duration::from_millis(250);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Ping periods without any message from the peer, pongs included, before the socket
+/// treats the peer as gone.
+const PEER_TIMEOUT_PINGS: u32 = 6;
 
 /// Close codes the client maps to its states. 1001 resumes; 1013 retries later.
 mod code {
@@ -240,8 +243,14 @@ impl From<Close> for End {
 impl Job {
     /// Runs the socket until it ends or `stop` asks it to close with 1001.
     pub(crate) async fn run(self, stop: CancellationToken) {
-        let Ok(upgraded) = self.upgrade.await else {
-            return;
+        let upgraded = match self.upgrade.await {
+            Ok(upgraded) => upgraded,
+            Err(error) => {
+                Err::<(), _>(error)
+                    .context("take over an upgraded terminal socket")
+                    .non_fatal();
+                return;
+            },
         };
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE))
@@ -514,7 +523,10 @@ async fn read_frames(
     frames: mpsc::Sender<AgentResponse>,
 ) {
     let mut after = first.cursor.clone();
-    let mut settle = settles(&first, false);
+    // A resumed client may have been replaying a multipart snapshot on its last socket,
+    // so `first` can be the final part, after which the client waits for the next read.
+    // This socket never saw the parts before it: settle after `first` regardless.
+    let mut settle = settles(&first, true);
     let mut continued = first.snapshot_continues;
     loop {
         let reader = terminal.clone();
@@ -614,6 +626,10 @@ async fn relay(
     // Any traffic resets the listener's idle timer; pings keep a quiet socket open.
     let ping_period = (state.settings.header_timeout / 2).max(Duration::from_millis(100));
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
+    // The pings are writes, so they refresh that idle timer themselves. A peer that sent
+    // nothing back, not even a pong, for this long has vanished: release its place.
+    let peer_timeout = ping_period * PEER_TIMEOUT_PINGS;
+    let mut heard = tokio::time::Instant::now();
     let mut validity = tokio::time::interval_at(
         tokio::time::Instant::now() + VALIDITY_INTERVAL,
         VALIDITY_INTERVAL,
@@ -623,17 +639,32 @@ async fn relay(
         tokio::select! {
             message = stream.next() => match message {
                 Some(Ok(Message::Text(text))) => {
+                    heard = tokio::time::Instant::now();
                     let Ok(ClientMessage::Input { data }) = serde_json::from_str(text.as_str()) else {
                         return close(code::INVALID, "invalid message").into();
                     };
                     if data.validate().is_err() {
                         return close(code::INVALID, "invalid input").into();
                     }
-                    if bucket.spend(state.auth.now_ms()).is_err() || input.try_send(data).is_err() {
+                    if bucket.spend(state.auth.now_ms()).is_err() {
                         return close(code::RATE_LIMITED, "input rate limited").into();
                     }
+                    match input.try_send(data) {
+                        Ok(()) => {},
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            return close(code::RATE_LIMITED, "input rate limited").into();
+                        },
+                        // The writer stopped at a failed write. Report that failure, which
+                        // stops the client's input, rather than a rate limit, which does not.
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            return match failures.recv().await {
+                                Some(response) => fail(sink, &response, "input").await,
+                                None => close(code::FAILED, "terminal unavailable").into(),
+                            };
+                        },
+                    }
                 },
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => heard = tokio::time::Instant::now(),
                 Some(Ok(Message::Close(_))) => return close(code::NORMAL, "closed").into(),
                 Some(Ok(_)) => return close(code::INVALID, "expected text").into(),
                 Some(Err(_)) | None => return End::Gone,
@@ -651,6 +682,9 @@ async fn relay(
             },
             Some(response) = failures.recv() => return fail(sink, &response, "input").await,
             _ = ping.tick() => {
+                if heard.elapsed() >= peer_timeout {
+                    return End::Gone;
+                }
                 if sink.send(Message::Ping(Bytes::new())).await.is_err() {
                     return End::Gone;
                 }

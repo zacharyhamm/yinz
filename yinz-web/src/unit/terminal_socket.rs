@@ -556,3 +556,42 @@ async fn terminal_socket_settles_multipart_snapshots_without_waiting() {
     assert_eq!(waits, [1, 1, READ_WAIT_MS]);
     served.server.stop();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_socket_settles_the_first_frame_of_a_resumed_stream() {
+    let (backend, _frames) = Fake::new();
+    // A client resuming a multipart snapshot can receive its final part first. That
+    // part is no snapshot, and the client still withholds input until the next read.
+    *backend.gate.lock().unwrap() = Gate::Frame(frame("g:9", "ZW5k", false));
+    let served = serve(backend.clone()).await;
+    let mut client = connect(served.addr).await;
+    hello(&mut client, &served.token, Some("part:2")).await;
+    let first = first_frame(&mut client).await;
+    assert_eq!(
+        (&first["terminal"]["snapshot"], &first["terminal"]["data"]),
+        (&false.into(), &"ZW5k".into())
+    );
+    served.server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_socket_drops_a_peer_that_stops_answering_pings() {
+    let (backend, _frames) = Fake::new();
+    let served = serve_with(backend, |settings| {
+        settings.header_timeout = Duration::from_millis(300);
+    })
+    .await;
+    let mut client = connect(served.addr).await;
+    hello(&mut client, &served.token, None).await;
+    first_frame(&mut client).await;
+    // From here the raw connection is read without answering pings. The server's own
+    // pings keep the listener's idle timer fresh, so only the missing pongs end it.
+    let raw = client.get_mut();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut buffer = [0; 256];
+        while raw.read(&mut buffer).await.is_ok_and(|read| read > 0) {}
+    })
+    .await;
+    assert!(ended.is_ok(), "a silent peer kept its socket");
+    served.server.stop();
+}

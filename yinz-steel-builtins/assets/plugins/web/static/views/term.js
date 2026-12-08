@@ -35,6 +35,13 @@ const maxRetryMs = 30000;
 // A stream that stayed up this long after its first frame resumes without backoff. One
 // that fails sooner, such as a peer that cannot hold reads, backs off as it repeats.
 const stableStreamMs = 10000;
+// A read the owning screen rejected, such as a pane paused in desktop scrollback,
+// retries at this steady pace: it clears when the desktop returns, not with time.
+const rejectedRetryMs = 1000;
+// Each socket message spends one of the listener's input tokens (100 per second,
+// burst 200). Wheel and motion reports can come faster, so the stream sends at most
+// this often and input that waits coalesces into the queued batch.
+const minStreamGapMs = 12;
 // WebSocket.OPEN, without the global: browsers without WebSocket poll instead.
 const socketOpen = 1;
 
@@ -110,6 +117,9 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
   });
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
+  // The effect below outlives renders; call the parent's current handler.
+  const onTargetGoneRef = useRef(onTargetGone);
+  onTargetGoneRef.current = onTargetGone;
 
   useLayoutEffect(() => {
     registerTerminalStyles();
@@ -176,7 +186,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
     active.targetGone = () => {
       active.uncertain = true;
       active.queue.length = 0;
-      onTargetGone();
+      onTargetGoneRef.current();
     };
     function stopInput(reason) {
       active.uncertain = true;
@@ -241,6 +251,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
       // A stream the server answered resumes after a failure. One it closed
       // unanswered, or whose upgrade failed, falls back to polling.
       let answered = false;
+      let rejected = false;
       let firstFrameAt = null;
       // Frames are written one at a time, in arrival order. A step that throws must
       // not skip later frames or the close: resume from the cursor before it instead.
@@ -267,6 +278,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
             // The close that follows decides whether to resume or stop.
             if (message.source === 'input') stopInput(responseText(message));
             else {
+              rejected = message.outcome === 'rejected';
               pause();
               setStreamError(responseText(message));
             }
@@ -283,7 +295,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
           if (code === 4409) active.targetGone();
           else if (code === 4401) opened.unauthenticated();
           else if (pollCodes.has(code) || (!answered && !retryCodes.has(code))) poll();
-          else retryTimer = setTimeout(connect, Math.min(maxRetryMs, 500 * 2 ** retries++));
+          else retryTimer = setTimeout(connect, rejected ? rejectedRetryMs : Math.min(maxRetryMs, 500 * 2 ** retries++));
         });
       });
     }
@@ -308,6 +320,8 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
 
     let timer = null;
     let lastWrite = -Infinity;
+    let streamTimer = null;
+    let lastStreamSend = -Infinity;
     function encode(item) {
       if (item.terminalKey) return item.terminalKey;
       const encoded = btoa(item.bytes);
@@ -317,6 +331,15 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
       if (!active.accepting) return;
       // Quick keys keep their route, after the input queued ahead of them.
       while (stream?.ws.readyState === socketOpen && !active.sending && active.queue[0]?.key === undefined && active.queue.length) {
+        const wait = lastStreamSend + minStreamGapMs - Date.now();
+        if (wait > 0) {
+          streamTimer ??= setTimeout(() => {
+            streamTimer = null;
+            scheduleWrite();
+          }, wait);
+          return;
+        }
+        lastStreamSend = Date.now();
         stream.ws.send(JSON.stringify({ type: 'input', data: encode(active.queue.shift()) }));
       }
       if (active.sending || timer || !active.queue.length) return;
@@ -336,7 +359,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
         if (controller.signal.aborted) return;
         if (!r.ok || r.data?.response?.outcome !== 'ok') {
           stopInput(r.ok ? responseText(r.data?.response) : describeError(r));
-          if (r.status === 409 || r.data?.response?.outcome === 'target_changed') onTargetGone();
+          if (r.status === 409 || r.data?.response?.outcome === 'target_changed') onTargetGoneRef.current();
         } else if (active.polling) {
           // Read the echo now instead of at the next poll.
           refreshRef.current({ afterInflight: true });
@@ -385,6 +408,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
       active.queue.length = 0;
       session.current = null;
       clearTimeout(timer);
+      clearTimeout(streamTimer);
       clearTimeout(retryTimer);
       unsubscribe();
       controller.abort();
