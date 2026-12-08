@@ -320,13 +320,18 @@
   (hash-insert payload "html" (%web-app-html "screen" (hash "text" (if (string? output) output "")))))
 (define (%web-app-same payload) payload)
 
-;; The SDK's terminal input handler. The stream grants input only while this handler
-;; would serve a terminal write: a plugin that replaces or removes the input route keeps
-;; deciding each write there, and the socket refuses input.
+;; The SDK's terminal read and input handlers. The socket a stream admits reads and
+;; writes the terminal without either route. So the stream is admitted only while the
+;; read handler would serve a terminal read, and grants input only while the input
+;; handler would serve a terminal write: a plugin that replaces or removes a route keeps
+;; deciding there, and the browser polls or writes through it.
+(define %web-app-read-handler #f)
 (define %web-app-input-handler #f)
-(define (%web-app-own-input?)
-  (define selected (%web-select (hash "method" "POST" "segments" '("api" "agent" "term" "input"))))
-  (and selected %web-app-input-handler (eq? (vector-ref (vector-ref selected 1) 3) %web-app-input-handler)))
+(define (%web-app-own? segments handler)
+  (define selected (%web-select (hash "method" "POST" "segments" segments)))
+  (and selected handler (eq? (vector-ref (vector-ref selected 1) 3) handler)))
+(define (%web-app-own-read?) (%web-app-own? '("api" "agent" "term") %web-app-read-handler))
+(define (%web-app-own-input?) (%web-app-own? '("api" "agent" "term" "input") %web-app-input-handler))
 
 (define (%web-app-routes keys)
   (define opted-in? (pair? keys))
@@ -389,18 +394,22 @@
   (%web-app-post "/api/agent/question/answer" "answer_question"
     (hash "agent" %web-app-agent-ref "run" %web-app-identity "submission" (%web-app-keep hash?))
     (%web-app-require "agent" "run" "submission") %web-app-same)
-  (%web-app-post "/api/agent/term" "terminal" (hash "agent" %web-app-agent-ref "after" %web-app-identity)
-    (%web-app-require "agent") %web-app-same)
+  (set! %web-app-read-handler
+    (%web-app-post "/api/agent/term" "terminal" (hash "agent" %web-app-agent-ref "after" %web-app-identity)
+      (%web-app-require "agent") %web-app-same))
   (set! %web-app-input-handler
     (%web-app-post "/api/agent/term/input" "terminal_input"
       (hash "agent" %web-app-agent-ref "data" %web-app-terminal-input)
       (%web-app-require "agent" "data") %web-app-same))
-  ;; Answering this read admits the native terminal socket for streamed output. Its
-  ;; `input` field grants streamed input too, which bypasses the input route.
-  (%web-app-post "/api/agent/term/stream" "terminal_stream"
-    (hash "agent" %web-app-agent-ref "after" %web-app-identity)
-    (%web-app-require "agent")
-    (lambda (payload) (hash-insert payload "input" (%web-app-own-input?))))
+  ;; Answering this read admits the native terminal socket for streamed output, which
+  ;; bypasses the read route. Its `input` field grants streamed input too, which
+  ;; bypasses the input route.
+  (let ((admit (%web-app-post "/api/agent/term/stream" "terminal_stream"
+                 (hash "agent" %web-app-agent-ref "after" %web-app-identity)
+                 (%web-app-require "agent")
+                 (lambda (payload) (hash-insert payload "input" (%web-app-own-input?))))))
+    (yinz-web-route "POST" "/api/agent/term/stream" (lambda (request)
+      (if (%web-app-own-read?) (admit request) (yinz-web-error 403 "stream_refused")))))
   (%web-app-post "/api/agent/screen" "screen" (hash "agent" %web-app-agent-ref "lines" %web-app-lines)
     %web-app-screen %web-app-screen-html)
   (%web-app-post "/api/agent/keys" "keys" (hash "agent" %web-app-agent-ref "keys" %web-app-key-list)

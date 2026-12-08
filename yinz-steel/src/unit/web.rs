@@ -1126,3 +1126,39 @@ fn standard_app_stream_grants_input_only_through_its_own_input_route() {
     h.eval("(remove-input)");
     assert_eq!(stream(&mut h), json!(false));
 }
+
+#[test]
+fn standard_app_stream_is_admitted_only_through_its_own_read_route() {
+    let mut h = Harness::new("(yinz-web-agent-app (hash))");
+    let mut id = 0;
+    // How many agent views the streams have asked for so far, and each refusal.
+    let mut stream = |h: &mut Harness| {
+        id += 1;
+        let mut req = request(id, "POST", "/api/agent/term/stream");
+        req["headers"] = json!({"content-type":"application/json"});
+        req["body"] =
+            json!(json!({"agent":{"id":"a","kind":"codex","session_id":"s"}}).to_string());
+        h.runtime.web(req).unwrap();
+        let refusals = h
+            .sent("HttpRespond")
+            .iter()
+            .map(|response| {
+                let envelope: Value =
+                    serde_json::from_str(response["response"].as_str().unwrap()).unwrap();
+                let body: Value = serde_json::from_str(envelope["body"].as_str().unwrap()).unwrap();
+                (envelope["status"].clone(), body["error"]["code"].clone())
+            })
+            .collect::<Vec<_>>();
+        (h.sent("AgentView").len(), refusals)
+    };
+    let refused = (json!(403), json!("stream_refused"));
+    // The SDK's own read route serves the same output, so the stream asks for its view.
+    assert_eq!(stream(&mut h), (1, vec![]));
+    // The socket reads the terminal without the read route. A plugin that replaces that
+    // route decides each read there, so the stream is refused and the browser polls.
+    h.eval(r#"(define remove-read (yinz-web-route "POST" "/api/agent/term" (lambda (_) (yinz-web-error 403 "no_terminal"))))"#);
+    assert_eq!(stream(&mut h), (1, vec![refused.clone()]));
+    // So does one that removes it: the method fallback answers reads instead.
+    h.eval("(remove-read)");
+    assert_eq!(stream(&mut h), (1, vec![refused.clone(), refused]));
+}

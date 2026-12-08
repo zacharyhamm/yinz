@@ -46,6 +46,9 @@ const rejectedRetryMs = 1000;
 const minStreamGapMs = 12;
 // WebSocket.OPEN, without the global: browsers without WebSocket poll instead.
 const socketOpen = 1;
+// Gaps and stream ages are measured on the monotonic clock. A wall clock that steps
+// back would hold input for the size of the step.
+const elapsedMs = () => performance.now();
 
 // The terminal palette in yinz-config/assets/themes/swamp.kdl.
 const swampTheme = {
@@ -201,7 +204,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
     }
     // Writes one frame. 'more' means another read must follow before input resumes:
     // the next snapshot part, or the live catch-up after the last one. 'stale' means
-    // the view moved on while writing.
+    // the view moved on while writing: to another read, or away from this terminal.
     active.apply = async (frame, current) => {
       if (frame.snapshot) {
         pause();
@@ -212,18 +215,24 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
         const bytes = Uint8Array.from(atob(frame.data), (c) => c.charCodeAt(0));
         await new Promise((done) => term.write(bytes, done));
       }
-      if (!current()) return 'stale';
+      if (session.current !== active) return 'stale';
+      // The frame is in the terminal even when its read was dropped while it was
+      // written, as a hidden page drops its stream. Record it, or the next read would
+      // resume from the cursor before it and write it twice.
+      const live = current();
       active.cursor = frame.cursor;
       if (frame.snapshot_continues) {
         active.replay = 'parts';
-        return 'more';
+        return live ? 'more' : 'stale';
       }
       // The last part ends at capture time. Follow its live cursor even
       // when a retry or replacement snapshot intervenes.
       if (active.replay === 'parts' || (active.replay === 'live' && frame.snapshot)) {
         active.replay = 'live';
-        return 'more';
+        return live ? 'more' : 'stale';
       }
+      // Only the read that is still current releases input.
+      if (!live) return 'stale';
       active.replay = null;
       active.holding = false;
       active.accepting = !active.uncertain;
@@ -296,7 +305,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
             answered = true;
             streamed = true;
             if (firstFrameAt === null) {
-              firstFrameAt = Date.now();
+              firstFrameAt = elapsedMs();
               // Only the plugin's answer, the first frame, carries the grant.
               active.streamInput = message.input === true;
             }
@@ -327,7 +336,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
             pause();
           }
           if (controller.signal.aborted) return;
-          if (firstFrameAt !== null && Date.now() - firstFrameAt >= stableStreamMs) retries = 0;
+          if (firstFrameAt !== null && elapsedMs() - firstFrameAt >= stableStreamMs) retries = 0;
           if (code === 4409) active.targetGone();
           else if (code === 4401) opened.unauthenticated();
           else if (pollCodes.has(code) || (!answered && !streamed && !retryCodes.has(code))) poll();
@@ -386,7 +395,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
       if (!active.accepting || active.holding) return;
       // Quick keys keep their route, after the input queued ahead of them.
       while (active.streamInput && stream?.ws.readyState === socketOpen && !active.sending && active.queue[0]?.key === undefined && active.queue.length) {
-        const wait = lastStreamSend + minStreamGapMs - Date.now();
+        const wait = lastStreamSend + minStreamGapMs - elapsedMs();
         if (wait > 0) {
           streamTimer ??= setTimeout(() => {
             streamTimer = null;
@@ -394,17 +403,17 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
           }, wait);
           return;
         }
-        lastStreamSend = Date.now();
+        lastStreamSend = elapsedMs();
         stream.ws.send(JSON.stringify({ type: 'input', data: encode(active.queue.shift()) }));
       }
       if (active.sending || timer || !active.queue.length) return;
-      timer = setTimeout(writeNext, Math.max(0, lastWrite + minWriteGapMs - Date.now()));
+      timer = setTimeout(writeNext, Math.max(0, lastWrite + minWriteGapMs - elapsedMs()));
     }
     async function writeNext() {
       timer = null;
       if (!active.accepting || active.holding || !active.queue.length) return;
       active.sending = true;
-      lastWrite = Date.now();
+      lastWrite = elapsedMs();
       const item = active.queue.shift();
       const key = item.key !== undefined;
       const body = key ? { keys: [item.key] } : { data: encode(item) };

@@ -35,6 +35,8 @@ struct Fake {
     quiesced: AtomicBool,
     /// Each read's `wait_ms`, in order.
     waits: Watched<Vec<u32>>,
+    /// Terminals the listener has let go of, which it does once their socket has ended.
+    released: Watched<usize>,
 }
 
 fn frame(cursor: &str, data: &str, snapshot: bool) -> TerminalFrame {
@@ -68,6 +70,7 @@ impl Fake {
             input_outcome: Mutex::new(AgentOutcome::Ok),
             quiesced: AtomicBool::new(false),
             waits: Watched::default(),
+            released: Watched::default(),
         });
         (fake, frames)
     }
@@ -78,6 +81,13 @@ struct FakeTerminal {
     inputs: Watched<Vec<WebTerminalInput>>,
     input_outcome: AgentOutcome,
     waits: Watched<Vec<u32>>,
+    released: Watched<usize>,
+}
+
+impl Drop for FakeTerminal {
+    fn drop(&mut self) {
+        *self.released.lock() += 1;
+    }
 }
 
 impl TerminalSession for FakeTerminal {
@@ -138,6 +148,7 @@ impl Backend for Fake {
             inputs: self.inputs.clone(),
             input_outcome: *self.input_outcome.lock().unwrap(),
             waits: self.waits.clone(),
+            released: self.released.clone(),
         }))
     }
 }
@@ -474,6 +485,71 @@ async fn terminal_socket_pings_past_the_idle_timeout_and_closes_on_stop() {
     assert_eq!(next_json(&mut client).await["terminal"]["data"], "eA==");
     served.server.stop();
     assert_eq!(close_code(&mut client).await, code::GOING_AWAY);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_socket_writes_input_that_crossed_its_lifetime_close() {
+    let (backend, _frames) = Fake::new();
+    // An idle timeout this long sends no ping during the test, so the close is the next
+    // thing the server sends.
+    let served = serve_with(backend.clone(), |settings| {
+        settings.header_timeout = Duration::from_secs(60);
+    })
+    .await;
+    let mut client = connect(served.addr).await;
+    hello(&mut client, &served.token, None).await;
+    first_frame(&mut client).await;
+    served.server.stop();
+    // The close has arrived, but the client has not read it: a browser that sends just
+    // before it processes the close resumes without sending that input again.
+    let arrived = tokio::time::timeout(Duration::from_secs(10), client.get_ref().peek(&mut [0]))
+        .await
+        .expect("the server's close");
+    assert_eq!(arrived.unwrap(), 1);
+    client.send(input("late")).await.unwrap();
+    assert_eq!(close_code(&mut client).await, code::GOING_AWAY);
+    let inputs = backend.inputs.clone();
+    let written = tokio::task::spawn_blocking(move || {
+        inputs.wait_until(
+            "input sent before the close was read",
+            Duration::from_secs(10),
+            |inputs| (!inputs.is_empty()).then(|| inputs.clone()),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(written, [WebTerminalInput::Bytes(STANDARD.encode("late"))]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_socket_drops_a_peer_that_stops_reading() {
+    let (backend, frames) = Fake::new();
+    let served = serve_with(backend.clone(), |settings| {
+        settings.header_timeout = Duration::from_millis(300);
+    })
+    .await;
+    let mut client = connect(served.addr).await;
+    hello(&mut client, &served.token, None).await;
+    first_frame(&mut client).await;
+    // The peer keeps its connection open and reads nothing more. Output past what the
+    // connection's buffers hold then blocks the server's send, where neither the pings
+    // nor the peer timeout run: the send itself must give up on the peer.
+    let output = "A".repeat(1 << 20);
+    for _ in 0..32 {
+        frames.send(ok(frame("g:1", &output, false))).unwrap();
+    }
+    let released = backend.released.clone();
+    tokio::task::spawn_blocking(move || {
+        released.wait_until(
+            "a peer that stopped reading to lose its socket",
+            Duration::from_secs(10),
+            |released| (*released == 1).then_some(()),
+        )
+    })
+    .await
+    .unwrap();
+    drop(client);
+    served.server.stop();
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -283,6 +283,12 @@ budget; an exhausted budget closes the socket with `1013`. The listener then dis
 `POST /api/agent/term/stream` as that session, with body `{agent, after}`.
 The plugin admits the stream by answering it like `terminal`. A plugin that does
 not register the route refuses every stream, and the client polls instead.
+Streamed output reaches the browser without the plugin's `POST /api/agent/term`
+route, so admitting the stream must say that route would serve the same reads.
+The SDK admits it only while its own read route serves them. A plugin that
+replaces or removes that route gets `403 stream_refused` from the SDK's stream
+route, and the client polls through the plugin's route, until the plugin
+registers a stream route of its own.
 
 Admitting the stream admits its output. The socket also carries input only when
 the answer adds `"input": true`. Streamed input reaches the owning screen without
@@ -309,10 +315,14 @@ where `data` is the `data` value of a terminal input request. Input on a socket
 without the grant is refused with `4403`. Input is written in order, one request at a time.
 A failed write reports an error, closes the socket and drops later input. Each
 socket accepts 100 input messages per second, burst 200, and at most 64 queued
-messages. Messages are at most 64 KiB. A message the socket refuses, because it is
+messages. A message the socket refuses, because it is
 malformed, over either limit, or sent during a live update, is reported as a
-failed write before the close. Input already queued when a socket closes is still
-written, unless its session has ended or a live update has begun.
+failed write before the close. Messages are at most 64 KiB; a larger one drops
+the connection without a report or a close frame. Input already queued when a
+socket closes is still written, unless its session has ended or a live update
+has begun. So is input that crosses a `1001` close on the wire: the client
+resumes without sending it again, so the socket keeps taking input for up to a
+second after that close, until the client's own close arrives.
 
 Each read and write still passes the owning screen's agent guard. Every five
 seconds the socket checks that its session is still valid, without touching it,
@@ -320,7 +330,9 @@ and that no live update has quiesced the session. A logout therefore closes the
 socket within five seconds. A session store that cannot be read closes it with
 `1013`, not `4401`. The server pings at half the idle timeout. Those pings keep
 the connection's idle timer fresh, so a peer that sends nothing back, not even a
-pong, for six ping periods is dropped without a close frame. Each web
+pong, for six ping periods is dropped without a close frame. So is a peer that
+stops reading: one that has not taken a message within the same six ping
+periods. Each web
 session may hold four sockets, with sixteen in total. A socket also holds its
 connection's place under the connection limit and its five-minute lifetime.
 

@@ -233,7 +233,8 @@ const fn close(code: u16, reason: &'static str) -> Close {
     Close { code, reason }
 }
 
-/// How a socket ends: a close frame to send, or a peer that is already gone.
+/// How a socket ends: a close frame to send, or a peer that is already gone or has
+/// stopped reading.
 enum End {
     Close(Close),
     Gone,
@@ -263,23 +264,48 @@ impl Job {
         let socket: Socket =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
                 .await;
-        let (mut sink, mut stream) = socket.split();
+        let (socket, mut stream) = socket.split();
+        let mut sink = Sink {
+            socket,
+            patience: peer_timeout(&self.state),
+        };
+        // Outlives `serve`, which `stop` drops mid-flight. See below.
+        let mut intake = None;
         let end = tokio::select! {
             biased;
             _ = stop.cancelled() => End::Close(close(code::GOING_AWAY, "connection lifetime")),
-            end = serve(&self.state, &mut sink, &mut stream) => end,
+            end = serve(&self.state, &mut sink, &mut stream, &mut intake) => end,
         };
-        if let End::Close(Close { code, reason }) = end {
+        if let End::Close(Close {
+            code: status,
+            reason,
+        }) = end
+        {
+            // The client resumes after a 1001 without sending anything again, so input it
+            // sent before it saw that close is written here or lost. After any other close
+            // the client has stopped its own input, or the socket has refused it.
+            let mut late = intake.as_mut().filter(|_| status == code::GOING_AWAY);
             let frame = CloseFrame {
-                code: CloseCode::from(code),
+                code: CloseCode::from(status),
                 reason: reason.into(),
             };
             let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
                 let _ = sink.send(Message::Close(Some(frame))).await;
                 // Wait briefly for the peer's close so the TCP close is orderly.
                 while let Some(Ok(message)) = stream.next().await {
-                    if matches!(message, Message::Close(_)) {
-                        break;
+                    match message {
+                        Message::Close(_) => break,
+                        // The close frame is out, so a refusal cannot be reported. Take
+                        // nothing after it, as a refusal ends an open socket.
+                        Message::Text(text) => {
+                            let refused = late
+                                .as_mut()
+                                .is_some_and(|intake| intake.accept(text.as_str()).is_err());
+                            if refused {
+                                late = None;
+                            }
+                        },
+                        _ => {},
                     }
                 }
             })
@@ -288,8 +314,40 @@ impl Job {
     }
 }
 
-type Sink = SplitSink<Socket, Message>;
 type Stream = SplitStream<Socket>;
+
+/// The socket's sending half. A peer that has not taken a message for as long as the
+/// socket waits to hear from it has stopped reading. Without that bound a blocked send
+/// would hold the socket's loop, and with it the pings, the peer timeout and the session
+/// checks, until the connection's lifetime ends.
+struct Sink {
+    socket: SplitSink<Socket, Message>,
+    patience: Duration,
+}
+
+/// The peer is gone, or has stopped reading.
+struct Unsent;
+
+impl Sink {
+    async fn send(&mut self, message: Message) -> Result<(), Unsent> {
+        match tokio::time::timeout(self.patience, self.socket.send(message)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) => Err(Unsent),
+        }
+    }
+}
+
+/// How often the socket pings. Any traffic resets the listener's idle timer, so pings
+/// keep a quiet socket open.
+fn ping_period(state: &State) -> Duration {
+    (state.settings.header_timeout / 2).max(Duration::from_millis(100))
+}
+
+/// How long the socket waits on a peer, to hear anything from it or to have it take a
+/// message, before treating it as gone.
+fn peer_timeout(state: &State) -> Duration {
+    ping_period(state) * PEER_TIMEOUT_PINGS
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -373,7 +431,12 @@ async fn refuse_input(sink: &mut Sink, message: &'static str, close: Close) -> E
     close.into()
 }
 
-async fn serve(state: &Arc<State>, sink: &mut Sink, stream: &mut Stream) -> End {
+async fn serve(
+    state: &Arc<State>,
+    sink: &mut Sink,
+    stream: &mut Stream,
+    late: &mut Option<Intake>,
+) -> End {
     // The listener drops a connection idle for its header timeout. Expire first, so the
     // client learns why instead of seeing the connection reset.
     let first_message = FIRST_MESSAGE_TIMEOUT.min(state.settings.header_timeout / 2);
@@ -430,7 +493,7 @@ async fn serve(state: &Arc<State>, sink: &mut Sink, stream: &mut Stream) -> End 
     if sink.send(admission_message(&admission)).await.is_err() {
         return End::Gone;
     }
-    relay(state, &session, terminal, &admission, sink, stream).await
+    relay(state, &session, terminal, &admission, sink, stream, late).await
 }
 
 async fn authenticate(state: &Arc<State>, token: Zeroizing<String>) -> Result<SessionInfo, Close> {
@@ -617,9 +680,10 @@ async fn read_frames(
 /// Writes input in arrival order, one screen request at a time, and reports the first
 /// failure. Later input is dropped after a failure, as the polling client stops.
 ///
-/// The socket does not abort the writer when it ends. Its end drops the sender, so the
-/// writer finishes the input it already accepted and then stops: a resumable close,
-/// such as the connection's lifetime, does not lose typing the client has already sent.
+/// The socket does not abort the writer when it ends. Its end drops the sender, which
+/// its [`Intake`] holds, so the writer finishes the input it already accepted and then
+/// stops: a resumable close, such as the connection's lifetime, does not lose typing
+/// the client has already sent.
 /// `halt` drops what remains once the session has ended, and a live update refuses it.
 async fn write_input(
     terminal: Arc<dyn TerminalSession>,
@@ -654,6 +718,70 @@ async fn write_input(
     }
 }
 
+/// A socket's input side: what admits one message to the writer. It outlives the relay
+/// loop, so [`Job::run`] can still take input that crossed a 1001 close on the wire.
+struct Intake {
+    state: Arc<State>,
+    /// Whether the plugin granted streamed input.
+    granted: bool,
+    bucket: Bucket,
+    writer: mpsc::Sender<WebTerminalInput>,
+    halt: CancellationToken,
+}
+
+/// Why [`Intake::accept`] did not queue a message.
+enum Refused {
+    /// The failed write to report, and the close that follows it.
+    Report(&'static str, Close),
+    /// The writer stopped at a failed write, which its own report describes.
+    WriterStopped,
+}
+
+impl Intake {
+    fn accept(&mut self, text: &str) -> Result<(), Refused> {
+        let Ok(ClientMessage::Input { data }) = serde_json::from_str(text) else {
+            let closing = close(code::INVALID, "invalid message");
+            return Err(Refused::Report("Invalid terminal socket message", closing));
+        };
+        // The plugin admitted output only. Its input route decides each write.
+        if !self.granted {
+            let closing = close(code::REFUSED, "input refused");
+            return Err(Refused::Report(
+                "This terminal does not take input over its stream",
+                closing,
+            ));
+        }
+        if let Err(message) = data.validate() {
+            return Err(Refused::Report(
+                message,
+                close(code::INVALID, "invalid input"),
+            ));
+        }
+        if self.bucket.spend(self.state.auth.now_ms()).is_err() {
+            let closing = close(code::RATE_LIMITED, "input rate limited");
+            return Err(Refused::Report("Terminal input exceeded its rate", closing));
+        }
+        // The polling route refuses writes during a live update; so does the socket,
+        // for each message rather than at its next validity check.
+        if self.state.backend.quiesced() {
+            self.halt.cancel();
+            let closing = close(code::TRY_AGAIN, "updating");
+            return Err(Refused::Report("The session is updating", closing));
+        }
+        match self.writer.try_send(data) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let closing = close(code::RATE_LIMITED, "input rate limited");
+                Err(Refused::Report(
+                    "Terminal input is arriving faster than the terminal accepts it",
+                    closing,
+                ))
+            },
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(Refused::WriterStopped),
+        }
+    }
+}
+
 /// Aborts the socket's reader task when the socket ends. See [`write_input`] for why
 /// the writer is left to finish.
 struct Reader(tokio::task::JoinHandle<()>);
@@ -670,6 +798,7 @@ async fn relay(
     admission: &Admission,
     sink: &mut Sink,
     stream: &mut Stream,
+    late: &mut Option<Intake>,
 ) -> End {
     // One frame in flight: the next read starts after the previous frame is sent, so a
     // slow browser holds output in the pane's log, where an overrun becomes a snapshot.
@@ -689,55 +818,37 @@ async fn relay(
         halt.clone(),
         state.backend.clone(),
     ));
-    // Any traffic resets the listener's idle timer; pings keep a quiet socket open.
-    let ping_period = (state.settings.header_timeout / 2).max(Duration::from_millis(100));
+    let ping_period = ping_period(state);
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
-    // The pings are writes, so they refresh that idle timer themselves. A peer that sent
-    // nothing back, not even a pong, for this long has vanished: release its place.
-    let peer_timeout = ping_period * PEER_TIMEOUT_PINGS;
+    // The pings are writes, so they refresh the listener's idle timer themselves. A peer
+    // that sent nothing back, not even a pong, for this long has vanished: release its
+    // place.
+    let peer_timeout = peer_timeout(state);
     let mut heard = tokio::time::Instant::now();
     let mut validity = tokio::time::interval_at(
         tokio::time::Instant::now() + VALIDITY_INTERVAL,
         VALIDITY_INTERVAL,
     );
-    let mut bucket = Bucket::new(state.auth.now_ms(), INPUT_RATE, INPUT_BURST);
+    let intake = late.insert(Intake {
+        state: state.clone(),
+        granted: admission.input,
+        bucket: Bucket::new(state.auth.now_ms(), INPUT_RATE, INPUT_BURST),
+        writer: input,
+        halt: halt.clone(),
+    });
     loop {
         tokio::select! {
             message = stream.next() => match message {
                 Some(Ok(Message::Text(text))) => {
                     heard = tokio::time::Instant::now();
-                    let Ok(ClientMessage::Input { data }) = serde_json::from_str(text.as_str()) else {
-                        let closing = close(code::INVALID, "invalid message");
-                        return refuse_input(sink, "Invalid terminal socket message", closing).await;
-                    };
-                    // The plugin admitted output only. Its input route decides each write.
-                    if !admission.input {
-                        let closing = close(code::REFUSED, "input refused");
-                        return refuse_input(sink, "This terminal does not take input over its stream", closing).await;
-                    }
-                    if let Err(message) = data.validate() {
-                        return refuse_input(sink, message, close(code::INVALID, "invalid input")).await;
-                    }
-                    if bucket.spend(state.auth.now_ms()).is_err() {
-                        let closing = close(code::RATE_LIMITED, "input rate limited");
-                        return refuse_input(sink, "Terminal input exceeded its rate", closing).await;
-                    }
-                    // The polling route refuses writes during a live update; so does the
-                    // socket, for each message rather than at its next validity check.
-                    if state.backend.quiesced() {
-                        halt.cancel();
-                        let closing = close(code::TRY_AGAIN, "updating");
-                        return refuse_input(sink, "The session is updating", closing).await;
-                    }
-                    match input.try_send(data) {
+                    match intake.accept(text.as_str()) {
                         Ok(()) => {},
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            let closing = close(code::RATE_LIMITED, "input rate limited");
-                            return refuse_input(sink, "Terminal input is arriving faster than the terminal accepts it", closing).await;
+                        Err(Refused::Report(message, closing)) => {
+                            return refuse_input(sink, message, closing).await;
                         },
-                        // The writer stopped at a failed write. Report that failure, which
-                        // says what happened to the input, rather than a rate limit.
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                        // Report that failure, which says what happened to the input,
+                        // rather than a rate limit.
+                        Err(Refused::WriterStopped) => {
                             return match failures.recv().await {
                                 Some(response) => fail(sink, &response, "input").await,
                                 None => close(code::FAILED, "terminal unavailable").into(),
