@@ -28,11 +28,10 @@ fn support(session: &Session) -> String {
     let output = session.success(&["--session", NAME, "agent", "launch-support", "--json"]);
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["output"], "agent-launch-transaction-v2");
-    assert_eq!(
-        value["launch_features"],
-        json!(["pane-metadata"]),
-        "{value}"
-    );
+    let features = value["launch_features"].as_array().unwrap();
+    for required in ["pane-metadata", "controller-ref"] {
+        assert!(features.contains(&json!(required)), "{value}");
+    }
     value["server_instance"].as_str().unwrap().to_owned()
 }
 fn spawn(session: &Session, launch_id: &str, file: &std::path::Path, extra: &[&str]) -> Value {

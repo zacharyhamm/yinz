@@ -1006,6 +1006,9 @@ To observe the invoking controller, use
 The server verifies the full reference and returns `closeout_target` and
 `watch_cursor` together. Resume with `agent watch --pane terminal_7 --cursor "$CURSOR" --json`
 in the same session. Capture requires a current controller turn and excludes lifecycle workers.
+For this command, `status_unavailable` means the server matched the pane ref and
+confirmed the pane has no worker marker but could not capture a turn or replay cursor. A ref lookup
+error returns `failed`.
 
 Without `--json`, `agent watch` prints the pane, event type, and state.
 `events --type` and `events --event-type` are aliases. Each JSON line has this shape:

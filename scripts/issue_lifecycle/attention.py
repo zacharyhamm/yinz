@@ -59,9 +59,9 @@ def watch(identity, cursor):
 
 
 def capture(identity, reference):
-    """Pin the invoking controller and replay boundary in one screen dispatch."""
+    """Return verified ownership and, when available, the turn and replay boundary."""
     if not identity or not reference:
-        return None, None
+        return False, None
     try:
         pane = identity["paneId"]
         reply = read_json(["yinz", "--session", identity["session"], "agent", "capture-controller",
@@ -69,14 +69,18 @@ def capture(identity, reference):
         outcome = reply["outcome"]
         if outcome != "ok":
             print(f"issue-lifecycle: control turn unavailable: {outcome}", file=sys.stderr)
-            return outcome, None
+            return outcome == "status_unavailable", None
         target = stable_target(reply["closeout_target"])
-        cursor = reply["watch_cursor"]
-        if target["pane_id"] == pane and all(target.values()) and isinstance(cursor, str) and cursor:
-            return outcome, (target, cursor)
+        if target["pane_id"] != pane or not all(target.values()):
+            raise ValueError("invalid controller capture target")
+        cursor = reply.get("watch_cursor")
+        if isinstance(cursor, str) and cursor:
+            return True, (target, cursor)
+        print("issue-lifecycle: control turn unavailable: missing watch cursor", file=sys.stderr)
+        return True, None
     except ERRORS as error:
         print(f"issue-lifecycle: control turn unavailable: {error}", file=sys.stderr)
-    return None, None
+    return False, None
 
 
 def arm(control, name, identity, reference, observation, handoff, issue_key):

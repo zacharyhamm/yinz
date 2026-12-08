@@ -1593,6 +1593,14 @@ fn capture_controller_requires_the_original_pane_ref_and_excludes_workers() {
         pane_ref: PANE_REF.into(),
         pane_id: PANE,
     };
+    screen.core.bus.os_input = None;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    screen.agent_control_with_reply(
+        request.clone(),
+        crate::screen::agent_control::Reply::Host(sender),
+    );
+    assert_eq!(receiver.try_recv().unwrap().outcome, AgentOutcome::Failed);
+
     // The launcher resolved terminal_7. The original pane then moved,
     // and this session assigned terminal_7 to a different supervisor.
     set_controller_source(&mut screen, &messages, "000000000000");

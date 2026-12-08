@@ -225,9 +225,9 @@ class AttentionTests(unittest.TestCase):
 
     def test_capture_without_reference_or_guarded_response_skips_observation(self):
         with patch.object(attention, "read_json", side_effect=subprocess.TimeoutExpired("yinz", 5)) as read:
-            self.assertEqual(attention.capture(self.owner, ""), (None, None))
+            self.assertEqual(attention.capture(self.owner, ""), (False, None))
             read.assert_not_called()
-            self.assertEqual(attention.capture(self.owner, self.reference), (None, None))
+            self.assertEqual(attention.capture(self.owner, self.reference), (False, None))
             read.assert_called_once_with(["yinz", "--session", "dev", "agent", "capture-controller",
                                           "terminal_3", "--pane-ref", self.reference, "--json"], check=False)
 

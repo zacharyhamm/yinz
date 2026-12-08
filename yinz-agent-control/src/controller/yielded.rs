@@ -25,7 +25,7 @@ impl AgentController {
             || host
                 .resolve_pane_ref(reference)
                 .to_log()
-                .map_err(|_| AgentOutcome::StatusUnavailable)?
+                .map_err(|_| AgentOutcome::Failed)?
                 != Some(pane)
         {
             return Err(AgentOutcome::TargetChanged);
