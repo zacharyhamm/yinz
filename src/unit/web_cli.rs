@@ -80,8 +80,15 @@ fn cli_status_stays_local_and_loads_config_without_layout() {
     assert!(out.contains("enabled=true bind=127.0.0.1:4321"), "{out}");
     assert!(out.contains("--https=9443"));
     assert!(out.contains("configured-only"));
-    assert!(!out.contains("phc"));
-    assert!(!out.contains("verifier_id"));
+    // The data directory is printed verbatim, and its random temporary name can itself
+    // contain these markers, so check only the output that the status code generates.
+    let generated = [t.path().to_path_buf(), t.path().canonicalize().unwrap()]
+        .iter()
+        .fold(out.clone(), |text, data| {
+            text.replace(&*data.to_string_lossy(), "<data-dir>")
+        });
+    assert!(!generated.contains("phc"), "{out}");
+    assert!(!generated.contains("verifier_id"), "{out}");
 }
 
 #[test]

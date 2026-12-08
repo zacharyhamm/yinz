@@ -9,6 +9,7 @@
         (define home (s-fixture (hash "project/marker" "") (hash)))
         (s-start (hash "columns" 160 "rows" 40))
         (test-wait-for-text "yinz-test>")
+        (define first-terminal (hash-ref (t-find s-terminal? (s-panes)) "id"))
         (s-load "yinz:configuration" (hash "configuration" (hash "is_setup_wizard" "true")))
         (test-wait-for-text "How would you like to interact with Yinz?")
         (s-key "Ctrl p") (s-key "e")
@@ -39,7 +40,11 @@
         (s-key "Tab") (s-key "Tab") (s-key "Enter")
         (test-wait-for "wizard closes after opening a terminal" (lambda ()
             (not (t-any (lambda (pane) (equal? (t-get pane "plugin_url" #f) "yinz:configuration")) (s-panes)))))
-        (test-wait-for-text "yinz-test>")
+        ;; The first terminal already shows a prompt, so typing must wait for the project
+        ;; terminal to take focus; otherwise early keys land in the first terminal.
+        (test-wait-for "project terminal takes focus" (lambda ()
+            (t-any (lambda (pane) (and (s-terminal? pane) (hash-ref pane "is_focused")
+                  (not (equal? (hash-ref pane "id") first-terminal)))) (s-panes))))
         (s-text "test -f marker && printf 'PROJECT_%s\\n' READY") (s-key "Enter")
         (test-wait-for-text "PROJECT_READY")))) '("default" "unlock-first"))
 
