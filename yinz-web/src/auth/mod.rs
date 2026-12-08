@@ -236,6 +236,17 @@ impl Auth {
             retry_after_s: None,
         }
     }
+    /// Whether session `id` is still live under the current password, without recording
+    /// activity. Long-lived connections poll this to notice logout, rotation and expiry
+    /// from any process sharing the data directory.
+    pub fn still_valid(&self, id: &str) -> bool {
+        let password::PasswordState::Ready(v) = password::read_state(&self.data_dir) else {
+            return false;
+        };
+        let now = self.clock.now_ms();
+        sessions::read(&self.data_dir, &v.verifier_id)
+            .is_ok_and(|s| s.sessions.iter().any(|r| r.id == id && r.valid(now)))
+    }
     pub fn touch(&self, s: &SessionInfo) -> Result<(), RateLimited> {
         self.limits.lock().unwrap_or_else(|e| e.into_inner()).api(
             &s.id,

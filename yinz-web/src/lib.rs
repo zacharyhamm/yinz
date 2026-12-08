@@ -19,6 +19,7 @@ pub mod server;
 mod service;
 mod siri;
 mod site;
+mod terminal_socket;
 
 pub use server::{
     Backend, DispatchFuture, TerminalRefusal, TerminalSession, WebServer, WebSettings, WebStatus,

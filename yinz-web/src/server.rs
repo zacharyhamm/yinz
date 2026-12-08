@@ -167,6 +167,7 @@ impl WebServer {
             settings,
             backend,
             funnel_warning: std::sync::Mutex::new(None),
+            terminal_sockets: Default::default(),
         });
         rt.spawn(crate::listener::run(state, cancel.clone(), status));
         WebServer {

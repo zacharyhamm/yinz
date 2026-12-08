@@ -206,19 +206,39 @@ pub(crate) async fn run(
                                 let io = TokioIo::new(IdleIo::new(stream, state.settings.header_timeout, idle.clone()));
                                 let service_state = state.clone();
                                 let admission = generation.clone();
+                                let (socket_tx, mut socket_rx) = tokio::sync::oneshot::channel();
+                                let socket: crate::terminal_socket::Slot = Arc::new(Mutex::new(Some(socket_tx)));
                                 let service = service_fn(move |req| {
                                     let active = idle.begin();
-                                    let future = service::serve(req, service_state.clone(), peer, admission.clone(), instance.clone());
+                                    let future = service::serve(req, service_state.clone(), peer, admission.clone(), instance.clone(), socket.clone());
                                     async move { let _active = active; future.await }
                                 });
                                 let mut builder = http1::Builder::new();
                                 builder.timer(TokioTimer::new()).keep_alive(true).half_close(false).max_buf_size(16 * 1024).max_headers(64).header_read_timeout(state.settings.header_timeout);
-                                let connection = builder.serve_connection(io, service);
+                                let connection = builder.serve_connection(io, service).with_upgrades();
                                 tokio::pin!(connection);
+                                let lifetime = tokio::time::sleep(Duration::from_secs(300));
+                                tokio::pin!(lifetime);
                                 tokio::select! {
-                                    _ = &mut connection => return,
+                                    _ = &mut connection => {
+                                        // Hyper finishes the connection when it hands an upgrade
+                                        // over. The socket keeps this task's permit, generation
+                                        // and lifetime, and closes with 1001 when they end.
+                                        let Ok(job) = socket_rx.try_recv() else { return };
+                                        let stop = CancellationToken::new();
+                                        let run = job.run(stop.clone());
+                                        tokio::pin!(run);
+                                        tokio::select! {
+                                            _ = &mut run => return,
+                                            _ = generation.cancelled() => {},
+                                            _ = &mut lifetime => {},
+                                        }
+                                        stop.cancel();
+                                        let _ = tokio::time::timeout(DRAIN, run).await;
+                                        return;
+                                    },
                                     _ = generation.cancelled() => {},
-                                    _ = tokio::time::sleep(Duration::from_secs(300)) => {},
+                                    _ = &mut lifetime => {},
                                 }
                                 connection.as_mut().graceful_shutdown();
                                 let _ = tokio::time::timeout(DRAIN, connection).await;

@@ -1,0 +1,618 @@
+//! The native terminal socket: one browser's live view of one agent's terminal.
+//!
+//! Browsers cannot set headers on a WebSocket, so the upgrade carries no credentials.
+//! It is admitted on Origin alone, and its first message must present the bearer token
+//! within [`FIRST_MESSAGE_TIMEOUT`], or half the listener's idle timeout if that is
+//! shorter. The web plugin then admits the stream by answering
+//! its `POST /api/agent/term/stream` route for the same agent. After that, output and
+//! input go straight to the owning screen through [`crate::Backend::open_terminal`],
+//! without a plugin round trip or per-message authentication.
+//!
+//! The upgraded connection keeps its listener permit, generation and lifetime, so a
+//! socket closes with 1001 at the connection limit and the client resumes from its
+//! cursor on a new one.
+use crate::{
+    auth::{limiter::Bucket, AuthError, SessionInfo},
+    policy, request,
+    service::{self, Body, State},
+    TerminalSession,
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use bytes::Bytes;
+use futures_util::{
+    stream::{SplitSink, SplitStream},
+    SinkExt, StreamExt,
+};
+use http::{header::HeaderMap, HeaderValue, Response, StatusCode};
+use hyper::upgrade::{OnUpgrade, Upgraded};
+use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
+use tokio_tungstenite::{
+    tungstenite::{
+        handshake::derive_accept_key,
+        protocol::{frame::coding::CloseCode, CloseFrame, Role, WebSocketConfig},
+        Message,
+    },
+    WebSocketStream,
+};
+use tokio_util::sync::CancellationToken;
+use yinz_types::{
+    agent::control::{AgentOutcome, AgentResponse, TerminalFrame, WebTerminalInput},
+    web::{WebAuth, WebMethod, WebReply, WebRequest},
+};
+use zeroize::Zeroizing;
+
+/// The socket's upgrade path. A GET with WebSocket upgrade headers.
+pub(crate) const PATH: &str = "/api/agent/term/socket";
+/// The plugin route whose answer admits a stream.
+const GATE: &str = "/api/agent/term/stream";
+const FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the owning screen holds a read with no new output.
+const READ_WAIT_MS: u32 = 15_000;
+/// How often an open socket re-checks its session and the update state.
+const VALIDITY_INTERVAL: Duration = Duration::from_secs(5);
+/// Matches the largest API request body; input batches are at most 32 KiB of base64.
+const MAX_MESSAGE: usize = 64 * 1024;
+const PER_SESSION: usize = 4;
+const TOTAL: usize = 16;
+/// Input messages per second for one socket. Typing, repeats and mouse motion fit.
+const INPUT_RATE: u32 = 100;
+const INPUT_BURST: u32 = 200;
+/// Input waiting for the owning screen before the socket refuses more.
+const INPUT_BACKLOG: usize = 64;
+/// A pane mid-escape cannot snapshot yet. Retry shortly.
+const NO_FRAME_RETRY: Duration = Duration::from_millis(50);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Close codes the client maps to its states. 1001 resumes; 1013 retries later.
+mod code {
+    pub const NORMAL: u16 = 1000;
+    pub const GOING_AWAY: u16 = 1001;
+    pub const TRY_AGAIN: u16 = 1013;
+    pub const INVALID: u16 = 4400;
+    pub const UNAUTHENTICATED: u16 = 4401;
+    pub const REFUSED: u16 = 4403;
+    pub const TARGET_CHANGED: u16 = 4409;
+    pub const RATE_LIMITED: u16 = 4429;
+    pub const FAILED: u16 = 4500;
+}
+
+/// The connection task's slot for an upgraded request's socket loop.
+pub(crate) type Slot = Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Job>>>>;
+
+/// Open sockets per web session, bounded per session and in total.
+#[derive(Default)]
+pub(crate) struct Registry(std::sync::Mutex<HashMap<String, usize>>);
+
+struct Registration {
+    state: Arc<State>,
+    id: String,
+}
+
+impl Registration {
+    fn new(state: &Arc<State>, id: &str) -> Option<Self> {
+        let mut open = state
+            .terminal_sockets
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if open.values().sum::<usize>() >= TOTAL
+            || open.get(id).copied().unwrap_or(0) >= PER_SESSION
+        {
+            return None;
+        }
+        *open.entry(id.to_owned()).or_default() += 1;
+        Some(Self {
+            state: state.clone(),
+            id: id.to_owned(),
+        })
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let mut open = self
+            .state
+            .terminal_sockets
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = open.get_mut(&self.id) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.id);
+            }
+        }
+    }
+}
+
+/// An accepted upgrade, run by the connection task once Hyper releases the connection.
+pub(crate) struct Job {
+    upgrade: OnUpgrade,
+    state: Arc<State>,
+}
+
+fn has_token(headers: &HeaderMap, name: &str, token: &str) -> bool {
+    headers.get_all(name).iter().any(|value| {
+        value.to_str().is_ok_and(|value| {
+            value
+                .split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case(token))
+        })
+    })
+}
+
+/// The `Sec-WebSocket-Accept` value for a valid version 13 upgrade request.
+fn accept_key(headers: &HeaderMap) -> Option<String> {
+    if !has_token(headers, "connection", "upgrade") || !has_token(headers, "upgrade", "websocket") {
+        return None;
+    }
+    if policy::single(headers, "sec-websocket-version").ok()?? != "13" {
+        return None;
+    }
+    let key = policy::single(headers, "sec-websocket-key").ok()??;
+    (STANDARD.decode(key).ok()?.len() == 16).then(|| derive_accept_key(key.as_bytes()))
+}
+
+/// Answers the upgrade GET. Credentials arrive in the first message, so this checks
+/// only the request's origin and form before handing the connection to its task.
+pub(crate) fn upgrade(
+    parts: &mut http::request::Parts,
+    peer: SocketAddr,
+    state: &Arc<State>,
+    slot: &Slot,
+) -> (Response<Body>, bool) {
+    if let Err(status) = policy::same_origin(&parts.headers, peer, &state.settings) {
+        return (service::error(status, "request_rejected"), true);
+    }
+    let Some(accept) = accept_key(&parts.headers) else {
+        let mut response = service::error(StatusCode::UPGRADE_REQUIRED, "websocket_required");
+        response
+            .headers_mut()
+            .insert("upgrade", HeaderValue::from_static("websocket"));
+        response
+            .headers_mut()
+            .insert("sec-websocket-version", HeaderValue::from_static("13"));
+        return (response, true);
+    };
+    let Some(upgrade) = parts.extensions.remove::<OnUpgrade>() else {
+        return (
+            service::error(StatusCode::BAD_REQUEST, "websocket_required"),
+            true,
+        );
+    };
+    let job = Job {
+        upgrade,
+        state: state.clone(),
+    };
+    let sent = slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .is_some_and(|sender| sender.send(job).is_ok());
+    if !sent {
+        return (
+            service::error(StatusCode::BAD_REQUEST, "websocket_required"),
+            true,
+        );
+    }
+    let mut response = Response::new(Body::new(Bytes::new()));
+    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let headers = response.headers_mut();
+    headers.insert("upgrade", HeaderValue::from_static("websocket"));
+    headers.insert("connection", HeaderValue::from_static("Upgrade"));
+    if let Ok(accept) = HeaderValue::from_str(&accept) {
+        headers.insert("sec-websocket-accept", accept);
+    }
+    (response, false)
+}
+
+type Socket = WebSocketStream<TokioIo<Upgraded>>;
+
+struct Close {
+    code: u16,
+    reason: &'static str,
+}
+
+const fn close(code: u16, reason: &'static str) -> Close {
+    Close { code, reason }
+}
+
+/// How a socket ends: a close frame to send, or a peer that is already gone.
+enum End {
+    Close(Close),
+    Gone,
+}
+
+impl From<Close> for End {
+    fn from(close: Close) -> Self {
+        End::Close(close)
+    }
+}
+
+impl Job {
+    /// Runs the socket until it ends or `stop` asks it to close with 1001.
+    pub(crate) async fn run(self, stop: CancellationToken) {
+        let Ok(upgraded) = self.upgrade.await else {
+            return;
+        };
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
+        let socket: Socket =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
+                .await;
+        let (mut sink, mut stream) = socket.split();
+        let end = tokio::select! {
+            biased;
+            _ = stop.cancelled() => End::Close(close(code::GOING_AWAY, "connection lifetime")),
+            end = serve(&self.state, &mut sink, &mut stream) => end,
+        };
+        if let End::Close(Close { code, reason }) = end {
+            let frame = CloseFrame {
+                code: CloseCode::from(code),
+                reason: reason.into(),
+            };
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+                let _ = sink.send(Message::Close(Some(frame))).await;
+                // Wait briefly for the peer's close so the TCP close is orderly.
+                while let Some(Ok(message)) = stream.next().await {
+                    if matches!(message, Message::Close(_)) {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+    }
+}
+
+type Sink = SplitSink<Socket, Message>;
+type Stream = SplitStream<Socket>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hello {
+    token: String,
+    agent: serde_json::Value,
+    #[serde(default)]
+    after: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum ClientMessage {
+    Input { data: WebTerminalInput },
+}
+
+async fn next_text(stream: &mut Stream) -> Result<String, End> {
+    loop {
+        match stream.next().await {
+            Some(Ok(Message::Text(text))) => return Ok(text.as_str().to_owned()),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            Some(Ok(Message::Close(_))) => return Err(close(code::NORMAL, "closed").into()),
+            Some(Ok(_)) => return Err(close(code::INVALID, "expected text").into()),
+            Some(Err(_)) | None => return Err(End::Gone),
+        }
+    }
+}
+
+fn frame_message(frame: &TerminalFrame) -> Message {
+    Message::Text(
+        serde_json::json!({"type": "frame", "terminal": frame})
+            .to_string()
+            .into(),
+    )
+}
+
+/// Reports a failed read or write before closing, as the polling client would show it.
+async fn fail(sink: &mut Sink, response: &AgentResponse) -> End {
+    let message = serde_json::json!({
+        "type": "error",
+        "outcome": response.outcome,
+        "message": response.message,
+    });
+    if sink
+        .send(Message::Text(message.to_string().into()))
+        .await
+        .is_err()
+    {
+        return End::Gone;
+    }
+    match response.outcome {
+        AgentOutcome::TargetChanged => close(code::TARGET_CHANGED, "target changed"),
+        _ => close(code::FAILED, "terminal unavailable"),
+    }
+    .into()
+}
+
+async fn serve(state: &Arc<State>, sink: &mut Sink, stream: &mut Stream) -> End {
+    // The listener drops a connection idle for its header timeout. Expire first, so the
+    // client learns why instead of seeing the connection reset.
+    let first_message = FIRST_MESSAGE_TIMEOUT.min(state.settings.header_timeout / 2);
+    let hello = match tokio::time::timeout(first_message, next_text(stream)).await {
+        Err(_) => return close(code::UNAUTHENTICATED, "authentication timeout").into(),
+        Ok(Err(end)) => return end,
+        Ok(Ok(text)) => text,
+    };
+    let Ok(Hello {
+        token,
+        agent,
+        after,
+    }) = serde_json::from_str::<Hello>(&hello)
+    else {
+        return close(code::INVALID, "invalid first message").into();
+    };
+    drop(Zeroizing::new(hello));
+    let token = Zeroizing::new(token);
+    let session = match authenticate(state, token).await {
+        Ok(session) => session,
+        Err(close) => return close.into(),
+    };
+    let Some(_registration) = Registration::new(state, &session.id) else {
+        return close(code::RATE_LIMITED, "too many terminal sockets").into();
+    };
+    let first = match admit(state, &session, &agent, after).await {
+        Ok(frame) => frame,
+        Err(response) => return fail_or_close(sink, response).await,
+    };
+    let backend = state.backend.clone();
+    let terminal: Arc<dyn TerminalSession> =
+        match tokio::task::spawn_blocking(move || backend.open_terminal(agent)).await {
+            Ok(Ok(terminal)) => Arc::from(terminal),
+            Ok(Err(refusal)) if refusal.code == "target_changed" => {
+                return close(code::TARGET_CHANGED, "target changed").into()
+            },
+            Ok(Err(_)) => return close(code::REFUSED, "terminal refused").into(),
+            Err(_) => return close(code::FAILED, "terminal unavailable").into(),
+        };
+    if sink.send(frame_message(&first)).await.is_err() {
+        return End::Gone;
+    }
+    relay(state, &session, terminal, first.cursor, sink, stream).await
+}
+
+async fn authenticate(state: &Arc<State>, token: Zeroizing<String>) -> Result<SessionInfo, Close> {
+    let auth = state.auth.clone();
+    let session =
+        match service::file_work(state, move || auth.authenticate(Some(token.as_str()))).await {
+            Ok(Ok(session)) => session,
+            Ok(Err(AuthError::Unauthenticated)) => {
+                return Err(close(code::UNAUTHENTICATED, "unauthenticated"))
+            },
+            Ok(Err(_)) | Err(_) => return Err(close(code::TRY_AGAIN, "sessions unavailable")),
+        };
+    if state.auth.touch(&session).is_err() {
+        return Err(close(code::RATE_LIMITED, "rate limited"));
+    }
+    Ok(session)
+}
+
+/// Why admission failed: a close code, or the owning screen's refusal to report first.
+enum Refusal {
+    Close(Close),
+    Response(AgentResponse),
+}
+
+async fn fail_or_close(sink: &mut Sink, refusal: Refusal) -> End {
+    match refusal {
+        Refusal::Close(close) => close.into(),
+        Refusal::Response(response) => fail(sink, &response).await,
+    }
+}
+
+/// Asks the web plugin to admit the stream by dispatching its gate route as this
+/// session. A successful answer carries the stream's first frame.
+async fn admit(
+    state: &Arc<State>,
+    session: &SessionInfo,
+    agent: &serde_json::Value,
+    after: Option<String>,
+) -> Result<TerminalFrame, Refusal> {
+    if state.backend.quiesced() {
+        return Err(Refusal::Close(close(code::TRY_AGAIN, "updating")));
+    }
+    let Ok(path) = request::normalize(GATE, None) else {
+        return Err(Refusal::Close(close(code::FAILED, "invalid gate")));
+    };
+    let timeout = state.settings.post_timeout;
+    let request = WebRequest {
+        id: state
+            .request_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        method: WebMethod::Post,
+        path: path.path,
+        segments: path.segments,
+        query: vec![],
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: Some(serde_json::json!({"agent": agent, "after": after}).to_string()),
+        auth: WebAuth {
+            session: session.id.clone(),
+            label: session.label.clone(),
+        },
+        deadline_ms: state
+            .auth
+            .now_ms()
+            .saturating_add(timeout.as_millis() as i64),
+    };
+    let reply = match tokio::time::timeout(timeout, state.backend.dispatch(request)).await {
+        Ok(Some(WebReply::Response(reply))) => reply,
+        Ok(Some(WebReply::Unavailable { .. }) | None) | Err(_) => {
+            return Err(Refusal::Close(close(code::TRY_AGAIN, "unavailable")))
+        },
+        Ok(Some(WebReply::Failed(_))) => {
+            return Err(Refusal::Close(close(code::FAILED, "plugin failed")))
+        },
+    };
+    match reply.status {
+        200 => {},
+        409 => {
+            return Err(Refusal::Close(close(
+                code::TARGET_CHANGED,
+                "target changed",
+            )))
+        },
+        503 => return Err(Refusal::Close(close(code::TRY_AGAIN, "unavailable"))),
+        _ => return Err(Refusal::Close(close(code::REFUSED, "stream refused"))),
+    }
+    #[derive(Deserialize)]
+    struct Answer {
+        response: AgentResponse,
+    }
+    let Ok(Answer { response }) = serde_json::from_str::<Answer>(&reply.body) else {
+        return Err(Refusal::Close(close(code::REFUSED, "stream refused")));
+    };
+    match (&response.outcome, response.terminal.clone()) {
+        (AgentOutcome::Ok, Some(frame)) => Ok(frame),
+        // Mid-escape: the pane cannot snapshot yet; the client retries.
+        (AgentOutcome::Ok, None) => Err(Refusal::Close(close(code::TRY_AGAIN, "terminal busy"))),
+        _ => Err(Refusal::Response(response)),
+    }
+}
+
+/// Reads frames until the owning screen refuses or the receiver goes away. Timed-out
+/// reads with no output are not forwarded.
+async fn read_frames(
+    terminal: Arc<dyn TerminalSession>,
+    mut after: String,
+    frames: mpsc::Sender<AgentResponse>,
+) {
+    loop {
+        let reader = terminal.clone();
+        let cursor = after.clone();
+        let Ok(response) =
+            tokio::task::spawn_blocking(move || reader.read(Some(cursor), READ_WAIT_MS)).await
+        else {
+            let mut response = AgentResponse::new(AgentOutcome::Failed);
+            response.message = Some("terminal reader stopped".into());
+            let _ = frames.send(response).await;
+            return;
+        };
+        match (&response.outcome, &response.terminal) {
+            (AgentOutcome::Ok, Some(frame)) if !frame.snapshot && frame.data.is_empty() => {
+                after.clone_from(&frame.cursor);
+            },
+            (AgentOutcome::Ok, Some(frame)) => {
+                after.clone_from(&frame.cursor);
+                if frames.send(response).await.is_err() {
+                    return;
+                }
+            },
+            (AgentOutcome::Ok, None) => tokio::time::sleep(NO_FRAME_RETRY).await,
+            _ => {
+                let _ = frames.send(response).await;
+                return;
+            },
+        }
+    }
+}
+
+/// Writes input in arrival order, one screen request at a time, and reports the first
+/// failure. Later input is dropped after a failure, as the polling client stops.
+async fn write_input(
+    terminal: Arc<dyn TerminalSession>,
+    mut input: mpsc::Receiver<WebTerminalInput>,
+    failures: mpsc::Sender<AgentResponse>,
+) {
+    while let Some(data) = input.recv().await {
+        let writer = terminal.clone();
+        let response = tokio::task::spawn_blocking(move || writer.input(data))
+            .await
+            .unwrap_or_else(|_| AgentResponse::new(AgentOutcome::Failed));
+        if response.outcome != AgentOutcome::Ok {
+            let _ = failures.send(response).await;
+            return;
+        }
+    }
+}
+
+/// Aborts the socket's reader and writer tasks when the socket ends.
+struct Tasks(Vec<tokio::task::JoinHandle<()>>);
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+async fn relay(
+    state: &Arc<State>,
+    session: &SessionInfo,
+    terminal: Arc<dyn TerminalSession>,
+    after: String,
+    sink: &mut Sink,
+    stream: &mut Stream,
+) -> End {
+    // One frame in flight: the next read starts after the previous frame is sent, so a
+    // slow browser holds output in the pane's log, where an overrun becomes a snapshot.
+    let (frames_tx, mut frames) = mpsc::channel(1);
+    let (input, input_rx) = mpsc::channel(INPUT_BACKLOG);
+    let (failures_tx, mut failures) = mpsc::channel(1);
+    let _tasks = Tasks(vec![
+        tokio::spawn(read_frames(terminal.clone(), after, frames_tx)),
+        tokio::spawn(write_input(terminal, input_rx, failures_tx)),
+    ]);
+    // Any traffic resets the listener's idle timer; pings keep a quiet socket open.
+    let ping_period = (state.settings.header_timeout / 2).max(Duration::from_millis(100));
+    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
+    let mut validity = tokio::time::interval_at(
+        tokio::time::Instant::now() + VALIDITY_INTERVAL,
+        VALIDITY_INTERVAL,
+    );
+    let mut bucket = Bucket::new(state.auth.now_ms(), INPUT_RATE, INPUT_BURST);
+    loop {
+        tokio::select! {
+            message = stream.next() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    let Ok(ClientMessage::Input { data }) = serde_json::from_str(text.as_str()) else {
+                        return close(code::INVALID, "invalid message").into();
+                    };
+                    if data.validate().is_err() {
+                        return close(code::INVALID, "invalid input").into();
+                    }
+                    if bucket.spend(state.auth.now_ms()).is_err() || input.try_send(data).is_err() {
+                        return close(code::RATE_LIMITED, "input rate limited").into();
+                    }
+                },
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
+                Some(Ok(Message::Close(_))) => return close(code::NORMAL, "closed").into(),
+                Some(Ok(_)) => return close(code::INVALID, "expected text").into(),
+                Some(Err(_)) | None => return End::Gone,
+            },
+            response = frames.recv() => match response {
+                Some(response) => match &response.terminal {
+                    Some(frame) if response.outcome == AgentOutcome::Ok => {
+                        if sink.send(frame_message(frame)).await.is_err() {
+                            return End::Gone;
+                        }
+                    },
+                    _ => return fail(sink, &response).await,
+                },
+                None => return close(code::FAILED, "terminal unavailable").into(),
+            },
+            Some(response) = failures.recv() => return fail(sink, &response).await,
+            _ = ping.tick() => {
+                if sink.send(Message::Ping(Bytes::new())).await.is_err() {
+                    return End::Gone;
+                }
+            },
+            _ = validity.tick() => {
+                if state.backend.quiesced() {
+                    return close(code::TRY_AGAIN, "updating").into();
+                }
+                let auth = state.auth.clone();
+                let id = session.id.clone();
+                if !service::file_work(state, move || auth.still_valid(&id)).await.unwrap_or(false) {
+                    return close(code::UNAUTHENTICATED, "session ended").into();
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "unit/terminal_socket.rs"]
+mod tests;

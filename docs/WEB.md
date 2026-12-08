@@ -262,6 +262,61 @@ Health is excluded. Every limiter denial returns `429` and positive `Retry-After
 Passwords, bearer tokens/hashes, Authorization and native auth bodies never enter
 plugin requests or logs. Plugins receive only the public session ID and label.
 
+### Terminal socket
+
+`GET /api/agent/term/socket` upgrades to a WebSocket that streams one live agent's
+terminal frames and carries its input. It replaces terminal polling when the active
+web plugin allows it, and the polling routes remain the fallback.
+
+Browsers cannot attach headers to a WebSocket, so the upgrade carries no
+credentials. It must pass the same Origin and fetch-metadata checks as a POST, or
+it gets `403`. A request without valid version 13 upgrade headers gets `426`.
+The first text message must arrive within five seconds, or half the connection's
+idle timeout if that is shorter:
+
+```json
+{"token":"yzw1_...","agent":{"id":"...","kind":"codex","session_id":"..."},"after":"3:1024"}
+```
+
+The token is authenticated once, and charged once against the session's API
+budget. The listener then dispatches the plugin route
+`POST /api/agent/term/stream` as that session, with body `{agent, after}`.
+The plugin admits the stream by answering it like `terminal`. A plugin that does
+not register the route refuses every stream, and the client polls instead.
+
+Server messages are JSON text:
+
+- `{"type":"frame","terminal":{...}}` carries a terminal frame, in the same shape
+  as the polling response. The first frame is the plugin's answer. Later frames
+  arrive as the pane produces output. An idle stream sends nothing but pings.
+- `{"type":"error","outcome":"...","message":"..."}` reports a failed read or
+  write just before the socket closes.
+
+The client sends `{"type":"input","data":...}`, where `data` is the `data` value
+of a terminal input request. Input is written in order, one request at a time.
+A failed write reports an error, closes the socket and drops later input. Each
+socket accepts 100 input messages per second, burst 200, and at most 64 queued
+messages. Messages are at most 64 KiB.
+
+Each read and write still passes the owning screen's agent guard. Every five
+seconds the socket checks that its session is still valid, without touching it,
+and that no live update has quiesced the session. A logout therefore closes the
+socket within five seconds. The server pings at half the idle timeout. Each web
+session may hold four sockets, with sixteen in total. A socket also holds its
+connection's place under the connection limit and its five-minute lifetime.
+
+| Close code | Meaning | Client action |
+|---|---|---|
+| 1000 | The client closed the socket | None |
+| 1001 | Connection lifetime or listener shutdown | Reconnect with the last cursor |
+| 1013 | Updating, unavailable, or the terminal is mid-escape | Retry shortly |
+| 4400 | Malformed message | Fall back to polling |
+| 4401 | Unauthenticated, or the session ended | Sign in again |
+| 4403 | The plugin refused the stream | Fall back to polling |
+| 4409 | The agent's target changed | Treat the target as gone |
+| 4429 | Too many sockets, or input over its rate | Fall back to polling |
+| 4500 | The terminal failed | Reconnect or poll |
+
 ## Builtin mobile app
 
 The default web plugin is the builtin `web` plugin (`yinz:web`, through the

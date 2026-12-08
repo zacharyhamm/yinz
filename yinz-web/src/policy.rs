@@ -123,40 +123,7 @@ pub(crate) fn check(
         return Err(StatusCode::FORBIDDEN);
     }
     if *method == Method::POST {
-        if single(headers, "sec-fetch-site")?.is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
-        {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let supplied = single(headers, "origin")?
-            .and_then(origin)
-            .ok_or(StatusCode::FORBIDDEN)?;
-        let expected = format!(
-            "{}://{}",
-            if loopback(&host.host) {
-                "http"
-            } else {
-                "https"
-            },
-            host.text
-        );
-        let forwarded = if peer.ip().is_loopback() {
-            single(headers, "x-forwarded-host")?
-                .map(authority)
-                .transpose()?
-                .map(|h| format!("https://{}", h.text))
-        } else {
-            None
-        };
-        if supplied != expected
-            && forwarded.as_ref() != Some(&supplied)
-            && !settings
-                .allowed_origins
-                .iter()
-                .filter_map(|o| origin(o))
-                .any(|o| o == supplied)
-        {
-            return Err(StatusCode::FORBIDDEN);
-        }
+        same_origin(headers, peer, settings)?;
         let content_type =
             single(headers, "content-type")?.ok_or(StatusCode::UNSUPPORTED_MEDIA_TYPE)?;
         if !content_type
@@ -166,6 +133,52 @@ pub(crate) fn check(
         {
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
+    }
+    Ok(())
+}
+
+/// Requires a same-site browser request from this site's own origin: the Host as the
+/// browser addressed it, a loopback proxy's `X-Forwarded-Host`, or a configured origin.
+/// Applies to every POST and to the terminal socket's upgrade, which carries no
+/// credentials until its first message.
+pub(crate) fn same_origin(
+    headers: &HeaderMap,
+    peer: SocketAddr,
+    settings: &WebSettings,
+) -> Result<(), StatusCode> {
+    if single(headers, "sec-fetch-site")?.is_some_and(|s| s.eq_ignore_ascii_case("cross-site")) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let host = authority(single(headers, "host")?.ok_or(StatusCode::BAD_REQUEST)?)?;
+    let supplied = single(headers, "origin")?
+        .and_then(origin)
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let expected = format!(
+        "{}://{}",
+        if loopback(&host.host) {
+            "http"
+        } else {
+            "https"
+        },
+        host.text
+    );
+    let forwarded = if peer.ip().is_loopback() {
+        single(headers, "x-forwarded-host")?
+            .map(authority)
+            .transpose()?
+            .map(|h| format!("https://{}", h.text))
+    } else {
+        None
+    };
+    if supplied != expected
+        && forwarded.as_ref() != Some(&supplied)
+        && !settings
+            .allowed_origins
+            .iter()
+            .filter_map(|o| origin(o))
+            .any(|o| o == supplied)
+    {
+        return Err(StatusCode::FORBIDDEN);
     }
     Ok(())
 }

@@ -18,6 +18,7 @@ pub(crate) struct State {
     pub io_work: Arc<tokio::sync::Semaphore>,
     pub backend: Arc<dyn Backend>,
     pub funnel_warning: std::sync::Mutex<Option<tokio::time::Instant>>,
+    pub terminal_sockets: crate::terminal_socket::Registry,
 }
 
 // Admission waits are cancellable futures; a canceled running file operation retains its
@@ -144,6 +145,7 @@ pub(crate) async fn serve(
     peer: SocketAddr,
     admission: CancellationToken,
     instance: String,
+    socket: crate::terminal_socket::Slot,
 ) -> Result<Response<Body>, Infallible> {
     let head = req.method() == Method::HEAD;
     let api = request::normalize(req.uri().path(), req.uri().query())
@@ -161,23 +163,28 @@ pub(crate) async fn serve(
     let _request_guard = lifetime.clone().drop_guard();
     let result = tokio::time::timeout(timeout, async {
         tokio::select! {biased; _=admission.cancelled()=> (error(StatusCode::SERVICE_UNAVAILABLE,"not_serving"),true),
-            result=handle(req,&state,peer,admission.clone(),lifetime,deadline_ms,&instance)=>result}
+            result=handle(req,&state,peer,admission.clone(),lifetime,deadline_ms,&instance,&socket)=>result}
     }).await;
     let (response, close) =
         result.unwrap_or_else(|_| (error(StatusCode::GATEWAY_TIMEOUT, "timeout"), true));
     Ok(finish(response, head, api, close))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the connection's per-request context; grouping it adds a type used once"
+)]
 async fn handle(
     req: Request<Incoming>,
-    state: &State,
+    state: &Arc<State>,
     peer: SocketAddr,
     admission: CancellationToken,
     lifetime: CancellationToken,
     deadline_ms: i64,
     instance: &str,
+    socket: &crate::terminal_socket::Slot,
 ) -> (Response<Body>, bool) {
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     if parts.headers.contains_key("tailscale-funnel-request") {
         let mut warning = state
             .funnel_warning
@@ -246,7 +253,7 @@ async fn handle(
     let native = match normalized.path.as_str() {
         "/api/login" | "/api/logout" | "/api/logout-all" | "/api/siri/code"
         | "/api/siri/revoke" | "/api/siri/pair" | "/api/siri/command" => Some("POST"),
-        "/api/session" => Some("GET"),
+        "/api/session" | crate::terminal_socket::PATH => Some("GET"),
         "/api/push" => Some(if post { "POST" } else { "GET" }),
         _ => None,
     };
@@ -263,6 +270,10 @@ async fn handle(
             retry(error(StatusCode::SERVICE_UNAVAILABLE, "updating"), 1),
             true,
         );
+    }
+    // The socket authenticates with its first message: browsers cannot attach headers.
+    if normalized.path == crate::terminal_socket::PATH {
+        return crate::terminal_socket::upgrade(&mut parts, peer, state, socket);
     }
     let session = if normalized.path.starts_with("/api/")
         && !matches!(

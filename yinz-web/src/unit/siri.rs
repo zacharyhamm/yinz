@@ -194,6 +194,7 @@ impl Phone {
             io_work: Arc::new(tokio::sync::Semaphore::new(4)),
             backend: backend.clone(),
             funnel_warning: Default::default(),
+            terminal_sockets: Default::default(),
         };
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
