@@ -951,8 +951,8 @@ fn query(path: &str, pairs: &[(&str, &str)]) -> String {
     format!("{path}?{encoded}")
 }
 
-/// The native terminal socket against the builtin plugin's gate route: a multipart
-/// snapshot and its settling read, live output, and a guarded write's refusal.
+/// The native terminal socket against the builtin plugin's gate route: its input grant,
+/// a multipart snapshot and its settling read, live output, and a guarded write's refusal.
 fn terminal_socket_streams_the_builtin_terminal(
     addr: SocketAddr,
     token: &str,
@@ -996,6 +996,13 @@ fn terminal_socket_streams_the_builtin_terminal(
     loop {
         let frame = next(&mut socket);
         assert_eq!(frame["type"], "frame", "{frame}");
+        // The builtin plugin keeps the SDK's input route, so its answer grants input.
+        let grant = if snapshot.is_empty() {
+            json!(true)
+        } else {
+            json!(null)
+        };
+        assert_eq!(frame["input"], grant, "{frame}");
         assert_eq!(
             frame["terminal"]["snapshot"],
             snapshot.is_empty(),

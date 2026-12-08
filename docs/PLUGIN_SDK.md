@@ -1395,7 +1395,7 @@ as JSON, with only the listed `*html` fields added.
 | `POST /api/agent/screen` | `agent`, optional `lines` (1–200, default 80) | `screen` | `html` from the response's `output` |
 | `POST /api/agent/term` | `agent`, optional `after` cursor | `terminal` | none |
 | `POST /api/agent/term/input` | `agent`, `data` (base64 keyboard bytes, `{"mouse":"<base64>"}` for mouse reports, or a key such as `{"bare_key":"Enter","key_modifiers":["Shift"]}`) | `terminal_input` | none |
-| `POST /api/agent/term/stream` | `agent`, optional `after` cursor | `terminal_stream` | none; a successful reply admits the native terminal socket for that agent, so a hook that refuses it keeps the browser on polling |
+| `POST /api/agent/term/stream` | `agent`, optional `after` cursor | `terminal_stream` | `input`: true while the SDK's own `term/input` route serves terminal writes. A successful reply admits the native terminal socket for that agent, so a hook that refuses it keeps the browser on polling. Socket input bypasses `term/input`, so replacing or removing that route sets `input` to false and the browser writes through it instead; see [WEB.md](WEB.md#terminal-socket) |
 | `POST /api/agent/question/answer` | `agent`, `run`, `submission` with the live question token and ordered answers (`id`, zero-based `choices`, optional `text`) | `answer_question` | none |
 | `POST /api/agent/keys` | `agent`, `keys` (1–8 native key names) | `keys` | none |
 

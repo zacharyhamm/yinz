@@ -126,6 +126,8 @@ class Fixture {
     // Terminal sockets. The listener refuses them with 4403 unless termStream is set,
     // so other terminal scenarios exercise the polling fallback.
     this.termStream = false;
+    // Whether an admitted stream grants input, as the SDK's own input route does.
+    this.termStreamInput = true;
     this.sockets = [];
   }
   count(pathname, method) {
@@ -459,12 +461,13 @@ function agentRoute(fx, entry) {
 
 // The native terminal socket (docs/WEB.md#terminal-socket), answered from the same
 // frames as the polling route. Each socket records its first message and inputs.
+// The first frame carries the socket's input grant, `fx.termStreamInput`.
 function termSocket(fx, ws) {
-  const socket = { ws, hello: null, inputs: [] };
-  const frame = (after) => {
+  const socket = { ws, hello: null, inputs: [], input: fx.termStreamInput };
+  const frame = (after, grant) => {
     const [, reply] = agentRoute(fx, { method: 'POST', path: '/api/agent/term', body: { agent: socket.hello.agent, ...(after && { after }) } });
     const terminal = reply.response.terminal;
-    ws.send(JSON.stringify({ type: 'frame', terminal }));
+    ws.send(JSON.stringify({ type: 'frame', terminal, ...(grant && { input: socket.input }) }));
     return terminal;
   };
   ws.onMessage((text) => {
@@ -477,6 +480,7 @@ function termSocket(fx, ws) {
     }
     if (socket.hello) {
       if (message.type !== 'input' || Object.keys(message).length !== 2) fx.problems.push(`bad terminal socket input ${text.slice(0, 80)}`);
+      if (!socket.input) fx.problems.push('input on a stream that did not grant it');
       socket.inputs.push(message.data);
       return;
     }
@@ -491,7 +495,7 @@ function termSocket(fx, ws) {
       return;
     }
     // After a snapshot the listener sends the read that settles it, even when empty.
-    const first = frame(message.after);
+    const first = frame(message.after, true);
     if (first.snapshot) frame(first.cursor);
   });
 }
@@ -1823,6 +1827,18 @@ async function terminalStream(open) {
   await page.keyboard.type('z');
   await until('fresh input on the new stream', () => stream(fx.sockets[3]) === 'z');
   check(fx.count('/api/agent/term') === 0 && fx.count('/api/agent/term/input') === 0, 'the stream fell back to polling');
+
+  // A plugin that keeps its own input route admits output only. Output still streams,
+  // and typing goes through that route, which decides each write.
+  fx.termStreamInput = false;
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await until('output-only stream', () => fx.sockets.length === 5);
+  await until('input after an output-only stream opens', () => quickKey.isEnabled());
+  await page.locator('.xterm-helper-textarea').focus();
+  await page.keyboard.type('q');
+  await until('typing takes the input route', () => fx.bodies('/api/agent/term/input')
+    .some((body) => body.data === Buffer.from('q').toString('base64')));
+  check(fx.sockets[4].inputs.length === 0 && fx.count('/api/agent/term') === 0, 'an output-only stream sent input or polled');
 }
 
 async function terminalInteraction(open, width, scheme) {

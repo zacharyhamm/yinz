@@ -1095,3 +1095,34 @@ fn standard_app_annotation_list_keeps_filtered_order_and_duplicate_rows_private(
         assert_eq!(h.value("rendered"), 0, "{invalid}");
     }
 }
+
+#[test]
+fn standard_app_stream_grants_input_only_through_its_own_input_route() {
+    let mut h = Harness::new("(yinz-web-agent-app (hash))");
+    let mut id = 0;
+    let mut stream = |h: &mut Harness| {
+        id += 1;
+        let mut req = request(id, "POST", "/api/agent/term/stream");
+        req["headers"] = json!({"content-type":"application/json"});
+        req["body"] =
+            json!(json!({"agent":{"id":"a","kind":"codex","session_id":"s"}}).to_string());
+        h.runtime.web(req).unwrap();
+        let view = h.sent("AgentView").pop().unwrap();
+        let reply = json!({"response":{"outcome":"ok","terminal":{"cursor":"c"}}});
+        h.event(json!({"CustomMessage":["agent-view-response",json!({"id":view["id"],"reply":{"ok":reply}}).to_string()]}));
+        let response = h.sent("HttpRespond").pop().unwrap();
+        let envelope: Value = serde_json::from_str(response["response"].as_str().unwrap()).unwrap();
+        assert_eq!(envelope["status"], 200, "{envelope}");
+        let body: Value = serde_json::from_str(envelope["body"].as_str().unwrap()).unwrap();
+        assert_eq!(body["response"]["terminal"]["cursor"], "c", "{body}");
+        body["input"].clone()
+    };
+    // The SDK's own input route writes each message as the socket would.
+    assert_eq!(stream(&mut h), json!(true));
+    // A plugin that replaces the input route decides each write there.
+    h.eval(r#"(define remove-input (yinz-web-route "POST" "/api/agent/term/input" (lambda (_) (yinz-web-error 403 "read_only"))))"#);
+    assert_eq!(stream(&mut h), json!(false));
+    // So does one that removes it: the method fallback answers instead.
+    h.eval("(remove-input)");
+    assert_eq!(stream(&mut h), json!(false));
+}

@@ -24,6 +24,8 @@ enum Gate {
 
 struct Fake {
     gate: Mutex<Gate>,
+    /// The `input` field of the gate's answer. `None` leaves it out.
+    gate_input: Mutex<Option<serde_json::Value>>,
     gate_requests: Mutex<Vec<WebRequest>>,
     refusal: Mutex<Option<TerminalRefusal>>,
     /// Frames the owning screen answers, in order. An idle read times out empty.
@@ -58,6 +60,7 @@ impl Fake {
         let (frames, receiver) = std_mpsc::channel();
         let fake = Arc::new(Fake {
             gate: Mutex::new(Gate::Frame(frame("g:0", "c25hcHNob3Q=", true))),
+            gate_input: Mutex::new(Some(true.into())),
             gate_requests: Mutex::default(),
             refusal: Mutex::default(),
             frames: Mutex::new(Some(receiver)),
@@ -96,7 +99,13 @@ impl Backend for Fake {
         let reply = (request.path == GATE).then(|| {
             self.gate_requests.lock().unwrap().push(request);
             let (status, body) = match self.gate.lock().unwrap().clone() {
-                Gate::Frame(frame) => (200, serde_json::json!({"response": ok(frame)})),
+                Gate::Frame(frame) => {
+                    let mut body = serde_json::json!({"response": ok(frame)});
+                    if let Some(input) = self.gate_input.lock().unwrap().clone() {
+                        body["input"] = input;
+                    }
+                    (200, body)
+                },
                 Gate::Status(status) => (status, serde_json::json!({"error": {"code": "x"}})),
             };
             WebReply::Response(WebResponse {
@@ -304,6 +313,7 @@ async fn terminal_socket_streams_frames_and_writes_input_in_order() {
     let first = first_frame(&mut client).await;
     assert_eq!(first["terminal"]["cursor"], "g:0");
     assert_eq!(first["terminal"]["snapshot"], true);
+    assert_eq!(first["input"], true);
     {
         // The plugin admitted the stream as this session, for this agent and cursor.
         let requests = backend.gate_requests.lock().unwrap();
@@ -593,5 +603,68 @@ async fn terminal_socket_drops_a_peer_that_stops_answering_pings() {
     })
     .await;
     assert!(ended.is_ok(), "a silent peer kept its socket");
+    served.server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_socket_reports_refused_input_before_closing() {
+    let (backend, _frames) = Fake::new();
+    let served = serve(backend.clone()).await;
+    // Malformed input closes with 4400, after an input error that stops the client's
+    // typing instead of dropping it silently.
+    let mut client = connect(served.addr).await;
+    hello(&mut client, &served.token, None).await;
+    first_frame(&mut client).await;
+    let empty = serde_json::json!({"type": "input", "data": ""});
+    client
+        .send(Message::Text(empty.to_string().into()))
+        .await
+        .unwrap();
+    let error = next_json(&mut client).await;
+    assert_eq!(
+        (error["type"].as_str(), error["source"].as_str()),
+        (Some("error"), Some("input")),
+        "{error}"
+    );
+    assert_eq!(close_code(&mut client).await, code::INVALID);
+    assert!(backend.inputs.lock().is_empty());
+    served.server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_socket_takes_input_only_when_the_plugin_grants_it() {
+    let (backend, frames) = Fake::new();
+    let served = serve(backend.clone()).await;
+    // An answer without the grant, one that predates it, or a non-boolean value admits
+    // output only. The client learns so from the first frame.
+    for (step, grant) in [None, Some(false.into()), Some("true".into())]
+        .into_iter()
+        .enumerate()
+    {
+        *backend.gate_input.lock().unwrap() = grant.clone();
+        backend
+            .frames
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| std_mpsc::channel().1);
+        let mut client = connect(served.addr).await;
+        hello(&mut client, &served.token, None).await;
+        let first = first_frame(&mut client).await;
+        assert_eq!(first["input"], false, "grant {grant:?}");
+        if step == 0 {
+            // Output still streams. Later steps read from a closed fake, which is idle.
+            frames.send(ok(frame("g:5", "eA==", false))).unwrap();
+            assert_eq!(next_json(&mut client).await["terminal"]["data"], "eA==");
+        }
+        client.send(input("x")).await.unwrap();
+        let error = next_json(&mut client).await;
+        assert_eq!(
+            (error["type"].as_str(), error["source"].as_str()),
+            (Some("error"), Some("input")),
+            "{error}"
+        );
+        assert_eq!(close_code(&mut client).await, code::REFUSED);
+    }
+    assert!(backend.inputs.lock().is_empty());
     served.server.stop();
 }

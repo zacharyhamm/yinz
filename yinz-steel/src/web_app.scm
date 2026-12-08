@@ -180,10 +180,12 @@
       (%web-app-handle op (if (string? fields) fields (check fields)) enrich)))
   (yinz-web-route "*" path %web-app-method-not-allowed))
 (define (%web-app-post path op spec check enrich)
-  (yinz-web-route "POST" path (lambda (request)
+  (define handler (lambda (request)
       (define fields (%web-app-body request spec))
       (%web-app-handle op (if (string? fields) fields (check fields)) enrich)))
-  (yinz-web-route "*" path %web-app-method-not-allowed))
+  (yinz-web-route "POST" path handler)
+  (yinz-web-route "*" path %web-app-method-not-allowed)
+  handler)
 
 ;; Enrichment adds only documented *html fields to native payloads.
 (define (%web-app-html hook . arguments) (yinz-html (apply yinz-web-hook (cons hook arguments))))
@@ -318,6 +320,14 @@
   (hash-insert payload "html" (%web-app-html "screen" (hash "text" (if (string? output) output "")))))
 (define (%web-app-same payload) payload)
 
+;; The SDK's terminal input handler. The stream grants input only while this handler
+;; would serve a terminal write: a plugin that replaces or removes the input route keeps
+;; deciding each write there, and the socket refuses input.
+(define %web-app-input-handler #f)
+(define (%web-app-own-input?)
+  (define selected (%web-select (hash "method" "POST" "segments" '("api" "agent" "term" "input"))))
+  (and selected %web-app-input-handler (eq? (vector-ref (vector-ref selected 1) 3) %web-app-input-handler)))
+
 (define (%web-app-routes keys)
   (define opted-in? (pair? keys))
   (define (select fields)
@@ -381,13 +391,16 @@
     (%web-app-require "agent" "run" "submission") %web-app-same)
   (%web-app-post "/api/agent/term" "terminal" (hash "agent" %web-app-agent-ref "after" %web-app-identity)
     (%web-app-require "agent") %web-app-same)
-  (%web-app-post "/api/agent/term/input" "terminal_input"
-    (hash "agent" %web-app-agent-ref "data" %web-app-terminal-input)
-    (%web-app-require "agent" "data") %web-app-same)
-  ;; Answering this read admits the native terminal socket for streamed output and input.
+  (set! %web-app-input-handler
+    (%web-app-post "/api/agent/term/input" "terminal_input"
+      (hash "agent" %web-app-agent-ref "data" %web-app-terminal-input)
+      (%web-app-require "agent" "data") %web-app-same))
+  ;; Answering this read admits the native terminal socket for streamed output. Its
+  ;; `input` field grants streamed input too, which bypasses the input route.
   (%web-app-post "/api/agent/term/stream" "terminal_stream"
     (hash "agent" %web-app-agent-ref "after" %web-app-identity)
-    (%web-app-require "agent") %web-app-same)
+    (%web-app-require "agent")
+    (lambda (payload) (hash-insert payload "input" (%web-app-own-input?))))
   (%web-app-post "/api/agent/screen" "screen" (hash "agent" %web-app-agent-ref "lines" %web-app-lines)
     %web-app-screen %web-app-screen-html)
   (%web-app-post "/api/agent/keys" "keys" (hash "agent" %web-app-agent-ref "keys" %web-app-key-list)

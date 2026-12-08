@@ -32,6 +32,8 @@ const streamPath = '/api/agent/term/socket';
 const pollCodes = new Set([4400, 4403, 4429]);
 const retryCodes = new Set([1001, 1013]);
 const maxRetryMs = 30000;
+// Consecutive failed resumes, about thirty seconds of backoff, before polling instead.
+const maxResumeAttempts = 6;
 // A stream that stayed up this long after its first frame resumes without backoff. One
 // that fails sooner, such as a peer that cannot hold reads, backs off as it repeats.
 const stableStreamMs = 10000;
@@ -126,7 +128,10 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
     const term = new Terminal({ scrollback: 2000, fontSize: 14, theme: swampTheme, allowProposedApi: true, screenReaderMode: true });
     useNativeCharacterWidths(term);
     const controller = new AbortController();
-    const active = { term, cursor: null, replay: null, accepting: false, uncertain: false, queue: [], sending: false, polling: false };
+    // `holding` queues input across a planned stream rollover without sending it.
+    // `streamInput` is the open stream's grant to carry input. Without it, input takes
+    // the plugin's input route, which decides each write.
+    const active = { term, cursor: null, replay: null, accepting: false, holding: false, uncertain: false, queue: [], sending: false, polling: false, streamInput: false };
     session.current = active;
     term.open(host.current);
     const fontFamily = getComputedStyle(host.current).fontFamily;
@@ -220,6 +225,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
         return 'more';
       }
       active.replay = null;
+      active.holding = false;
       active.accepting = !active.uncertain;
       setReady(active.accepting);
       scheduleWrite();
@@ -232,32 +238,50 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
     let stream = null;
     let retries = 0;
     let retryTimer = null;
+    // Whether any stream in this view has answered. After one has, an unanswered close
+    // is a transient failure (a dropped network, a restarting listener), not a server
+    // that cannot stream.
+    let streamed = false;
+    // A stream released, or a reconnect deferred, while the page was hidden.
+    let resumeOnShow = false;
     function poll() {
       active.polling = true;
+      setStreamError('');
       setPolling(true);
     }
     function connect() {
       clearTimeout(retryTimer);
       retryTimer = null;
       if (controller.signal.aborted || stream || active.polling) return;
+      // Like the pollers, a hidden page holds no stream. Each reconnect authenticates,
+      // so a stream left open in a background tab would keep its session from idling out.
+      if (env.visibility.isHidden()) {
+        resumeOnShow = true;
+        return;
+      }
       const opened = env.api.socket?.(streamPath, { agent: target, ...(active.cursor && { after: active.cursor }) });
       if (!opened) {
         poll();
         return;
       }
       stream = opened;
+      active.streamInput = false;
       const { ws } = opened;
-      const current = () => stream === opened && session.current === active;
+      // Set when a step throws: later frames must not advance the cursor past it.
+      let broken = false;
+      const current = () => !broken && stream === opened && session.current === active;
       // A stream the server answered resumes after a failure. One it closed
-      // unanswered, or whose upgrade failed, falls back to polling.
+      // unanswered, or whose upgrade failed, falls back to polling unless an earlier
+      // stream in this view has answered.
       let answered = false;
       let rejected = false;
       let firstFrameAt = null;
       // Frames are written one at a time, in arrival order. A step that throws must
-      // not skip later frames or the close: resume from the cursor before it instead.
+      // not skip the close: resume from the cursor before it instead.
       let chain = Promise.resolve();
       const enqueue = (step) => {
         chain = chain.then(step).catch(() => {
+          broken = true;
           if (stream === opened) ws.close();
         });
       };
@@ -270,7 +294,12 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
           if (!current()) return;
           if (message?.type === 'frame' && message.terminal) {
             answered = true;
-            if (firstFrameAt === null) firstFrameAt = Date.now();
+            streamed = true;
+            if (firstFrameAt === null) {
+              firstFrameAt = Date.now();
+              // Only the plugin's answer, the first frame, carries the grant.
+              active.streamInput = message.input === true;
+            }
             setStreamError('');
             await active.apply(message.terminal, current);
           } else if (message?.type === 'error') {
@@ -289,19 +318,45 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
         enqueue(() => {
           if (stream !== opened) return;
           stream = null;
-          pause();
+          // A planned rollover keeps taking what the user types and sends it once the
+          // next stream has caught up. Any other close pauses input until a frame does.
+          if (code === 1001 && active.accepting && !controller.signal.aborted) {
+            active.holding = true;
+            setReady(false);
+          } else {
+            pause();
+          }
           if (controller.signal.aborted) return;
           if (firstFrameAt !== null && Date.now() - firstFrameAt >= stableStreamMs) retries = 0;
           if (code === 4409) active.targetGone();
           else if (code === 4401) opened.unauthenticated();
-          else if (pollCodes.has(code) || (!answered && !retryCodes.has(code))) poll();
-          else retryTimer = setTimeout(connect, rejected ? rejectedRetryMs : Math.min(maxRetryMs, 500 * 2 ** retries++));
+          else if (pollCodes.has(code) || (!answered && !streamed && !retryCodes.has(code))) poll();
+          else if (rejected) retryTimer = setTimeout(connect, rejectedRetryMs);
+          // Failures that keep repeating (a long outage, or a peer that cannot hold
+          // reads and fails each stream soon after its first frame) poll instead.
+          else if (retries >= maxResumeAttempts) poll();
+          else retryTimer = setTimeout(connect, Math.min(maxRetryMs, 500 * 2 ** retries++));
         });
       });
     }
-    // A foreground return retries a waiting stream at once.
+    // A hidden page releases its stream; a foreground return resumes it, or retries a
+    // waiting stream, at once.
     const unsubscribe = env.visibility.subscribe(() => {
-      if (retryTimer && !env.visibility.isHidden()) {
+      if (env.visibility.isHidden()) {
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+          resumeOnShow = true;
+        }
+        const open = stream;
+        if (open) {
+          stream = null;
+          pause();
+          open.ws.close();
+          resumeOnShow = true;
+        }
+      } else if (resumeOnShow || retryTimer) {
+        resumeOnShow = false;
         retries = 0;
         connect();
       }
@@ -328,9 +383,9 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
       return item.mouse ? { mouse: encoded } : encoded;
     }
     function scheduleWrite() {
-      if (!active.accepting) return;
+      if (!active.accepting || active.holding) return;
       // Quick keys keep their route, after the input queued ahead of them.
-      while (stream?.ws.readyState === socketOpen && !active.sending && active.queue[0]?.key === undefined && active.queue.length) {
+      while (active.streamInput && stream?.ws.readyState === socketOpen && !active.sending && active.queue[0]?.key === undefined && active.queue.length) {
         const wait = lastStreamSend + minStreamGapMs - Date.now();
         if (wait > 0) {
           streamTimer ??= setTimeout(() => {
@@ -347,7 +402,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
     }
     async function writeNext() {
       timer = null;
-      if (!active.accepting || !active.queue.length) return;
+      if (!active.accepting || active.holding || !active.queue.length) return;
       active.sending = true;
       lastWrite = Date.now();
       const item = active.queue.shift();

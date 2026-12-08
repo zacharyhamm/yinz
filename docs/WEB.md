@@ -284,10 +284,19 @@ budget; an exhausted budget closes the socket with `1013`. The listener then dis
 The plugin admits the stream by answering it like `terminal`. A plugin that does
 not register the route refuses every stream, and the client polls instead.
 
+Admitting the stream admits its output. The socket also carries input only when
+the answer adds `"input": true`. Streamed input reaches the owning screen without
+the plugin's `POST /api/agent/term/input` route, so that grant must say the route
+would accept the same writes. The SDK grants it only while its own input route
+serves those writes. A plugin that replaces or removes that route still streams
+output, and the client sends input through the plugin's route. Any other `input`
+value, or none, refuses streamed input.
+
 Server messages are JSON text:
 
 - `{"type":"frame","terminal":{...}}` carries a terminal frame, in the same shape
-  as the polling response. The first frame is the plugin's answer. Later frames
+  as the polling response. The first frame is the plugin's answer, and only it adds
+  `"input"`: true when the socket takes input, false otherwise. Later frames
   arrive as the pane produces output. After the first frame, a snapshot, or a
   snapshot's last part, the next read follows at once even when it is empty, so the
   client can release input. A resumed client may be mid-snapshot, so the socket
@@ -295,11 +304,15 @@ Server messages are JSON text:
 - `{"type":"error","source":"read","outcome":"...","message":"..."}` reports a
   failed read, and `"source":"input"` a failed write, just before the socket closes.
 
-The client sends `{"type":"input","data":...}`, where `data` is the `data` value
-of a terminal input request. Input is written in order, one request at a time.
+On a socket that takes input, the client sends `{"type":"input","data":...}`,
+where `data` is the `data` value of a terminal input request. Input on a socket
+without the grant is refused with `4403`. Input is written in order, one request at a time.
 A failed write reports an error, closes the socket and drops later input. Each
 socket accepts 100 input messages per second, burst 200, and at most 64 queued
-messages. Messages are at most 64 KiB.
+messages. Messages are at most 64 KiB. A message the socket refuses, because it is
+malformed, over either limit, or sent during a live update, is reported as a
+failed write before the close. Input already queued when a socket closes is still
+written, unless its session has ended or a live update has begun.
 
 Each read and write still passes the owning screen's agent guard. Every five
 seconds the socket checks that its session is still valid, without touching it,
@@ -318,7 +331,7 @@ connection's place under the connection limit and its five-minute lifetime.
 | 1013 | Updating, unavailable, rate limited, a late first message, or the terminal is mid-escape | Retry shortly |
 | 4400 | Malformed message | Fall back to polling |
 | 4401 | Unauthenticated, or the session ended | Sign in again |
-| 4403 | The plugin refused the stream | Fall back to polling |
+| 4403 | The plugin refused the stream, or input it did not grant | Fall back to polling |
 | 4409 | The agent's target changed | Treat the target as gone |
 | 4429 | Too many sockets, or input over its rate | Fall back to polling |
 | 4500 | The terminal failed | Reconnect or poll |
@@ -557,8 +570,11 @@ plugin configuration or secrets.
     bottom and processes its buffered output. Large snapshots load in parts.
     Typing and quick keys become available after the final part has rendered.
     Term streams output and typing over the [terminal socket](#terminal-socket).
-    It resumes from its cursor when the socket closes, and polls instead when the
-    socket or the web plugin refuses the stream. The stream sends input at most
+    It resumes from its cursor when the socket closes, keeping what you type
+    across the connection's lifetime rollover, and polls instead when the socket
+    or the web plugin refuses the stream, or when about thirty seconds of resumes
+    keep failing. A hidden page releases its stream and resumes it on return.
+    The stream sends input at most
     every 12 ms, coalescing what waits, to stay within the socket's input rate. A
     read the owning screen rejects, such as one paused by desktop scrollback,
     retries every second. Polling writes input at once,

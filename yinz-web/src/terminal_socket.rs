@@ -4,9 +4,14 @@
 //! It is admitted on Origin alone, and its first message must present the bearer token
 //! within [`FIRST_MESSAGE_TIMEOUT`], or half the listener's idle timeout if that is
 //! shorter. The web plugin then admits the stream by answering
-//! its `POST /api/agent/term/stream` route for the same agent. After that, output and
-//! input go straight to the owning screen through [`crate::Backend::open_terminal`],
-//! without a plugin round trip or per-message authentication.
+//! its `POST /api/agent/term/stream` route for the same agent. After that, output goes
+//! straight from the owning screen through [`crate::Backend::open_terminal`], without a
+//! plugin round trip or per-message authentication.
+//!
+//! Input takes the same path only when the plugin's answer grants it with
+//! `"input": true`. Admitting a read does not admit writes: a plugin may refuse
+//! `/api/agent/term/input` while it still serves output. Without that grant the socket
+//! refuses input, and the client writes through the plugin's input route instead.
 //!
 //! The upgraded connection keeps its listener permit, generation and lifetime, so a
 //! socket closes with 1001 at the connection limit and the client resumes from its
@@ -321,19 +326,32 @@ fn frame_message(frame: &TerminalFrame) -> Message {
     )
 }
 
-/// Reports a failed `read` or `input` before closing, as the polling client would show it.
-async fn fail(sink: &mut Sink, response: &AgentResponse, source: &'static str) -> End {
+/// The plugin's answer, which also tells the client whether this socket carries input.
+fn admission_message(admission: &Admission) -> Message {
+    Message::Text(
+        serde_json::json!({"type": "frame", "terminal": admission.frame, "input": admission.input})
+            .to_string()
+            .into(),
+    )
+}
+
+/// Sends a failed `read` or `input` as the polling client would show it. False when the
+/// peer is gone.
+async fn report(sink: &mut Sink, response: &AgentResponse, source: &'static str) -> bool {
     let message = serde_json::json!({
         "type": "error",
         "source": source,
         "outcome": response.outcome,
         "message": response.message,
     });
-    if sink
-        .send(Message::Text(message.to_string().into()))
+    sink.send(Message::Text(message.to_string().into()))
         .await
-        .is_err()
-    {
+        .is_ok()
+}
+
+/// Reports a failed `read` or `input` before closing.
+async fn fail(sink: &mut Sink, response: &AgentResponse, source: &'static str) -> End {
+    if !report(sink, response, source).await {
         return End::Gone;
     }
     match response.outcome {
@@ -341,6 +359,18 @@ async fn fail(sink: &mut Sink, response: &AgentResponse, source: &'static str) -
         _ => close(code::FAILED, "terminal unavailable"),
     }
     .into()
+}
+
+/// Refuses an input message before closing with `close`. Reporting it as a failed write
+/// stops the client's input with a warning, as a refused polling write does, instead of
+/// losing that input, and whatever the client sent after it, without a word.
+async fn refuse_input(sink: &mut Sink, message: &'static str, close: Close) -> End {
+    let mut response = AgentResponse::new(AgentOutcome::Rejected);
+    response.message = Some(message.into());
+    if !report(sink, &response, "input").await {
+        return End::Gone;
+    }
+    close.into()
 }
 
 async fn serve(state: &Arc<State>, sink: &mut Sink, stream: &mut Stream) -> End {
@@ -352,7 +382,8 @@ async fn serve(state: &Arc<State>, sink: &mut Sink, stream: &mut Stream) -> End 
         // client discard its session, so ask it to retry instead.
         Err(_) => return close(code::TRY_AGAIN, "authentication timeout").into(),
         Ok(Err(end)) => return end,
-        // Zeroized on every path, including a message that fails to parse.
+        // This copy is zeroized on every path, including a message that fails to parse.
+        // The frame buffer it was read from belongs to the WebSocket and is not cleared.
         Ok(Ok(text)) => Zeroizing::new(text),
     };
     let Ok(Hello {
@@ -372,8 +403,8 @@ async fn serve(state: &Arc<State>, sink: &mut Sink, stream: &mut Stream) -> End 
     let Some(_registration) = Registration::new(state, &session.id) else {
         return close(code::RATE_LIMITED, "too many terminal sockets").into();
     };
-    let first = match admit(state, &session, &agent, after).await {
-        Ok(frame) => frame,
+    let admission = match admit(state, &session, &agent, after).await {
+        Ok(admission) => admission,
         Err(response) => return fail_or_close(sink, response).await,
     };
     let backend = state.backend.clone();
@@ -396,10 +427,10 @@ async fn serve(state: &Arc<State>, sink: &mut Sink, stream: &mut Stream) -> End 
                 return close(code::FAILED, "terminal unavailable").into();
             },
         };
-    if sink.send(frame_message(&first)).await.is_err() {
+    if sink.send(admission_message(&admission)).await.is_err() {
         return End::Gone;
     }
-    relay(state, &session, terminal, &first, sink, stream).await
+    relay(state, &session, terminal, &admission, sink, stream).await
 }
 
 async fn authenticate(state: &Arc<State>, token: Zeroizing<String>) -> Result<SessionInfo, Close> {
@@ -433,14 +464,22 @@ async fn fail_or_close(sink: &mut Sink, refusal: Refusal) -> End {
     }
 }
 
+/// The plugin's admission: the stream's first frame, and whether it granted input.
+struct Admission {
+    frame: TerminalFrame,
+    input: bool,
+}
+
 /// Asks the web plugin to admit the stream by dispatching its gate route as this
-/// session. A successful answer carries the stream's first frame.
+/// session. A successful answer carries the stream's first frame. Input is granted only
+/// by an explicit `"input": true`, so an answer that predates the field, or a plugin
+/// that refuses its input route, keeps input on that route.
 async fn admit(
     state: &Arc<State>,
     session: &SessionInfo,
     agent: &serde_json::Value,
     after: Option<String>,
-) -> Result<TerminalFrame, Refusal> {
+) -> Result<Admission, Refusal> {
     if state.backend.quiesced() {
         return Err(Refusal::Close(close(code::TRY_AGAIN, "updating")));
     }
@@ -496,12 +535,15 @@ async fn admit(
     #[derive(Deserialize)]
     struct Answer {
         response: AgentResponse,
+        #[serde(default)]
+        input: Option<serde_json::Value>,
     }
-    let Ok(Answer { response }) = serde_json::from_str::<Answer>(&reply.body) else {
+    let Ok(Answer { response, input }) = serde_json::from_str::<Answer>(&reply.body) else {
         return Err(Refusal::Close(close(code::REFUSED, "stream refused")));
     };
+    let input = input == Some(serde_json::Value::Bool(true));
     match (&response.outcome, response.terminal.clone()) {
-        (AgentOutcome::Ok, Some(frame)) => Ok(frame),
+        (AgentOutcome::Ok, Some(frame)) => Ok(Admission { frame, input }),
         // Mid-escape: the pane cannot snapshot yet; the client retries.
         (AgentOutcome::Ok, None) => Err(Refusal::Close(close(code::TRY_AGAIN, "terminal busy"))),
         _ => Err(Refusal::Response(response)),
@@ -574,12 +616,28 @@ async fn read_frames(
 
 /// Writes input in arrival order, one screen request at a time, and reports the first
 /// failure. Later input is dropped after a failure, as the polling client stops.
+///
+/// The socket does not abort the writer when it ends. Its end drops the sender, so the
+/// writer finishes the input it already accepted and then stops: a resumable close,
+/// such as the connection's lifetime, does not lose typing the client has already sent.
+/// `halt` drops what remains once the session has ended, and a live update refuses it.
 async fn write_input(
     terminal: Arc<dyn TerminalSession>,
     mut input: mpsc::Receiver<WebTerminalInput>,
     failures: mpsc::Sender<AgentResponse>,
+    halt: CancellationToken,
+    backend: Arc<dyn crate::Backend>,
 ) {
     while let Some(data) = input.recv().await {
+        if halt.is_cancelled() {
+            return;
+        }
+        if backend.quiesced() {
+            let mut response = AgentResponse::new(AgentOutcome::Rejected);
+            response.message = Some("The session is updating".into());
+            let _ = failures.send(response).await;
+            return;
+        }
         let writer = terminal.clone();
         let response = tokio::task::spawn_blocking(move || writer.input(data))
             .await
@@ -596,13 +654,12 @@ async fn write_input(
     }
 }
 
-/// Aborts the socket's reader and writer tasks when the socket ends.
-struct Tasks(Vec<tokio::task::JoinHandle<()>>);
-impl Drop for Tasks {
+/// Aborts the socket's reader task when the socket ends. See [`write_input`] for why
+/// the writer is left to finish.
+struct Reader(tokio::task::JoinHandle<()>);
+impl Drop for Reader {
     fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
-        }
+        self.0.abort();
     }
 }
 
@@ -610,7 +667,7 @@ async fn relay(
     state: &Arc<State>,
     session: &SessionInfo,
     terminal: Arc<dyn TerminalSession>,
-    first: &TerminalFrame,
+    admission: &Admission,
     sink: &mut Sink,
     stream: &mut Stream,
 ) -> End {
@@ -619,10 +676,19 @@ async fn relay(
     let (frames_tx, mut frames) = mpsc::channel(1);
     let (input, input_rx) = mpsc::channel(INPUT_BACKLOG);
     let (failures_tx, mut failures) = mpsc::channel(1);
-    let _tasks = Tasks(vec![
-        tokio::spawn(read_frames(terminal.clone(), first.clone(), frames_tx)),
-        tokio::spawn(write_input(terminal, input_rx, failures_tx)),
-    ]);
+    let halt = CancellationToken::new();
+    let _reader = Reader(tokio::spawn(read_frames(
+        terminal.clone(),
+        admission.frame.clone(),
+        frames_tx,
+    )));
+    tokio::spawn(write_input(
+        terminal,
+        input_rx,
+        failures_tx,
+        halt.clone(),
+        state.backend.clone(),
+    ));
     // Any traffic resets the listener's idle timer; pings keep a quiet socket open.
     let ping_period = (state.settings.header_timeout / 2).max(Duration::from_millis(100));
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
@@ -641,21 +707,36 @@ async fn relay(
                 Some(Ok(Message::Text(text))) => {
                     heard = tokio::time::Instant::now();
                     let Ok(ClientMessage::Input { data }) = serde_json::from_str(text.as_str()) else {
-                        return close(code::INVALID, "invalid message").into();
+                        let closing = close(code::INVALID, "invalid message");
+                        return refuse_input(sink, "Invalid terminal socket message", closing).await;
                     };
-                    if data.validate().is_err() {
-                        return close(code::INVALID, "invalid input").into();
+                    // The plugin admitted output only. Its input route decides each write.
+                    if !admission.input {
+                        let closing = close(code::REFUSED, "input refused");
+                        return refuse_input(sink, "This terminal does not take input over its stream", closing).await;
+                    }
+                    if let Err(message) = data.validate() {
+                        return refuse_input(sink, message, close(code::INVALID, "invalid input")).await;
                     }
                     if bucket.spend(state.auth.now_ms()).is_err() {
-                        return close(code::RATE_LIMITED, "input rate limited").into();
+                        let closing = close(code::RATE_LIMITED, "input rate limited");
+                        return refuse_input(sink, "Terminal input exceeded its rate", closing).await;
+                    }
+                    // The polling route refuses writes during a live update; so does the
+                    // socket, for each message rather than at its next validity check.
+                    if state.backend.quiesced() {
+                        halt.cancel();
+                        let closing = close(code::TRY_AGAIN, "updating");
+                        return refuse_input(sink, "The session is updating", closing).await;
                     }
                     match input.try_send(data) {
                         Ok(()) => {},
                         Err(mpsc::error::TrySendError::Full(_)) => {
-                            return close(code::RATE_LIMITED, "input rate limited").into();
+                            let closing = close(code::RATE_LIMITED, "input rate limited");
+                            return refuse_input(sink, "Terminal input is arriving faster than the terminal accepts it", closing).await;
                         },
                         // The writer stopped at a failed write. Report that failure, which
-                        // stops the client's input, rather than a rate limit, which does not.
+                        // says what happened to the input, rather than a rate limit.
                         Err(mpsc::error::TrySendError::Closed(_)) => {
                             return match failures.recv().await {
                                 Some(response) => fail(sink, &response, "input").await,
@@ -691,13 +772,17 @@ async fn relay(
             },
             _ = validity.tick() => {
                 if state.backend.quiesced() {
+                    halt.cancel();
                     return close(code::TRY_AGAIN, "updating").into();
                 }
                 let auth = state.auth.clone();
                 let id = session.id.clone();
                 match service::file_work(state, move || auth.still_valid(&id)).await {
                     Ok(Some(true)) => {},
-                    Ok(Some(false)) => return close(code::UNAUTHENTICATED, "session ended").into(),
+                    Ok(Some(false)) => {
+                        halt.cancel();
+                        return close(code::UNAUTHENTICATED, "session ended").into();
+                    },
                     // An unreadable store says nothing about the session. 4401 would make
                     // the client discard it; reconnecting authenticates afresh.
                     Ok(None) | Err(()) => return close(code::TRY_AGAIN, "sessions unavailable").into(),
