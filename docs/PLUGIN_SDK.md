@@ -1335,7 +1335,10 @@ peer without a run has no destination.
   (define href (timeline row))
   (define linked (if href (hash-insert row "timeline_href" href) row))
   (define issue (issue-id row))
-  (if issue (hash-insert linked "badges" (list (hash "text" issue "tone" "info"))) linked))
+  (if issue
+    (hash-insert linked "badges"
+      (append (or (field row "badges") '()) (list (hash "text" issue "tone" "info"))))
+    linked))
 (define (install configuration)
   (yinz-web-agent-app configuration '("swamp.issue"))
   (yinz-web-hook-wrap! "agent-list" (lambda (next rows) (map decorate (next rows))))

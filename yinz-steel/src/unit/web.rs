@@ -1079,4 +1079,19 @@ fn standard_app_annotation_list_keeps_filtered_order_and_duplicate_rows_private(
         .as_str()
         .unwrap()
         .contains("pane_annotations"));
+
+    h.eval(
+        r#"(define rendered 0)
+        (define invalid-member #f)
+        (yinz-web-hook-wrap! "agent-list" (lambda (_ rows)
+          (list (car rows) (hash "html" invalid-member))))
+        (yinz-web-hook-wrap! "agent-row" (lambda (_ row) (set! rendered (+ rendered 1)) "ok"))"#,
+    );
+    for (id, invalid) in [(3, "'(1 . 2)"), (4, "(hash 'symbol 1)")] {
+        h.eval(&format!("(set! invalid-member {invalid})"));
+        let failed = make_request(id, &mut h);
+        assert_eq!(failed["status"], 500, "{invalid}");
+        assert_eq!(failed["body"], r#"{"error":{"code":"internal"}}"#);
+        assert_eq!(h.value("rendered"), 0, "{invalid}");
+    }
 }

@@ -236,6 +236,9 @@ pub(crate) fn register(engine: &mut Engine, diagnostics: Arc<Mutex<Diagnostics>>
         }
     });
     engine.register_fn("%web-json-string-bytes", json_string_bytes);
+    engine.register_fn("%web-validate-json", |value: SteelVal| {
+        crate::from_scheme(&value).map(drop).map_err(err)
+    });
     engine.register_fn("%web-json-unique-keys?", unique_keys);
     engine.register_fn("%web-validate-response", validate);
     engine.register_fn("%web-raise", |message: String| -> Result<SteelVal> {

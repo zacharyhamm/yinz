@@ -225,7 +225,10 @@
         (list->vector (map child (vector->list value))))
       ((mutable-vector? value) (error "agent-list result contains a mutable vector"))
       (else value)))
-  (clean rows 0))
+  (define public-rows (clean rows 0))
+  ;; Validate the entire list before agent-row can observe it or replace its html fields.
+  (%web-validate-json public-rows)
+  public-rows)
 (define (%web-app-agents payload opted-in?)
   (define rows (yinz-web-hook "agent-list" (hash-ref payload "agents")))
   (hash-insert payload "agents"

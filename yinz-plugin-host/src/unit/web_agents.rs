@@ -2548,11 +2548,32 @@ fn web_agents_annotations_projection_uses_the_resolved_row_for_list_and_history(
     legacy.peer_instance = None;
     let keys = json!(["swamp.issue", "missing.key"]);
     let selected = json!({"op":"list","pane_annotation_keys":keys});
+    let peer_id = peer.peer_detail_id().unwrap();
+    let replacement_id = replacement.peer_detail_id().unwrap();
+    let mut expected = [
+        (true, local.id.as_str()),
+        (false, peer_id.as_str()),
+        (false, replacement_id.as_str()),
+        (false, ""),
+    ];
+    expected.sort_unstable();
     let mut snapshot = vec![local.clone(), peer.clone(), replacement.clone(), legacy];
     for _ in 0..2 {
         snapshot.reverse();
         let list = with_snapshot(selected.clone(), snapshot.clone(), &data);
-        for row in list["ok"]["agents"].as_array().unwrap() {
+        let rows = list["ok"]["agents"].as_array().unwrap();
+        let mut identities: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row["current_session"].as_bool().unwrap(),
+                    row["ref"]["id"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        identities.sort_unstable();
+        assert_eq!(identities, expected);
+        for row in rows {
             let id = row["ref"]["id"].as_str().unwrap();
             assert_eq!(row["id"], local.id);
             let owner = if row["current_session"] == true {
@@ -2560,7 +2581,7 @@ fn web_agents_annotations_projection_uses_the_resolved_row_for_list_and_history(
             } else if id.is_empty() {
                 assert!(row.get("pane_annotations").is_none());
                 continue;
-            } else if Some(id) == peer.peer_detail_id().as_deref() {
+            } else if id == peer_id {
                 &peer
             } else {
                 &replacement
@@ -2585,11 +2606,12 @@ fn web_agents_annotations_projection_uses_the_resolved_row_for_list_and_history(
         let history = json!({"op":"history","agent":id,"run":"run","pane_annotation_keys":keys});
         let dup = vec![a.clone(), a.clone()];
         let list = with_snapshot(selected.clone(), dup.clone(), &data);
-        assert!(list["ok"]["agents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|r| r.get("pane_annotations").is_none()));
+        let rows = list["ok"]["agents"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["ref"]["id"], id);
+            assert!(row.get("pane_annotations").is_none());
+        }
         for rows in [dup, vec![]] {
             assert!(history_navigation_page(history.clone(), Some(rows), &data)["live"].is_null());
         }
