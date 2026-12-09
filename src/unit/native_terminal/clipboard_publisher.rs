@@ -367,39 +367,76 @@ fn native_clipboard_publisher_wayland_replacement_keeps_old_transfers() {
     assert_eq!(desktop.paste(false).as_deref(), Some("new"));
 }
 
-// (i) Handoff: served while detached, then adopted; or released at the deadline.
+// (i) Lease handoff (#333): served while released, then claimed and activated by a new
+// controller; or, unclaimed, the orphan retires at its deadline.
 #[test]
 #[ignore = "needs headless sway, Xwayland and wl-clipboard"]
 fn native_clipboard_publisher_handoff_adopts_or_releases() {
+    use yinz_client::update::resume::{Direction, ExecutableIdentity, Executables};
+    const CLIENT: u32 = 5;
     let desktop = Desktop::sway("handoff");
     let binding = FixtureBinding::wayland(&desktop.runtime, &desktop.socket_name).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let running = ExecutableIdentity::of_path(yinz()).unwrap();
+    let executables = Executables {
+        forward: running,
+        rollback: running,
+    };
+    let grant = |generation: u32| yinz_types::update_client::NativeClaim {
+        attempt: uuid::Uuid::from_u128(u128::from(generation)),
+        generation,
+        destination: yinz_types::session_update::ServerIdentity {
+            server_pid: 1,
+            server_instance: "handoff".into(),
+        },
+    };
+    let lease_for = |handle: &FixtureHandle, grace: Duration| {
+        let operation = uuid::Uuid::new_v4();
+        let lease = handle.prepare(operation, grace, root.path()).unwrap();
+        let mut record =
+            fx::write_leased_record(root.path(), operation, CLIENT, &lease, "", executables)
+                .unwrap();
+        let ticket = record.authorize(Direction::Forward, &grant(1)).unwrap();
+        (lease, record, ticket)
+    };
+
     let handle = FixtureHandle::new(yinz(), &binding).unwrap();
     handle.copy(Regular, "across the handoff");
     settle(&handle, Regular);
     let pid = publisher_pid(&handle);
-    let handoff = handle.detach(Duration::from_secs(10)).unwrap();
-    assert_eq!(handoff.pid(), pid);
+    let (lease, record, ticket) = lease_for(&handle, Duration::from_secs(120));
+    assert!(handle.release(&record.path(), CLIENT).is_ok());
     assert_eq!(desktop.paste(false).as_deref(), Some("across the handoff"));
-    let adopted = FixtureHandle::adopt(yinz(), &binding, handoff).unwrap();
+    let claim = fx::claim_lease(&lease, &ticket, &binding.desktop().unwrap()).unwrap();
+    assert_eq!(claim.pid(), pid);
+    assert_eq!(claim.owned(), vec![Regular]);
+    let adopted = claim.activate(&binding).unwrap();
     assert_eq!(adopted.pid(), Some(pid));
+    adopted.close_recovery().unwrap();
     assert_eq!(desktop.paste(false).as_deref(), Some("across the handoff"));
     adopted.copy(Regular, "after adoption");
     settle(&adopted, Regular);
     assert_eq!(desktop.paste(false).as_deref(), Some("after adoption"));
     drop(adopted);
-    wait_until("the adopted publisher to exit", || {
-        (!fx::process_exists(pid)).then_some(())
-    });
+    assert!(
+        fx::wait_child_exit(pid, WAIT),
+        "the adopted publisher exits after Shutdown"
+    );
+    let _ = record.discard();
 
     let handle = FixtureHandle::new(yinz(), &binding).unwrap();
     handle.copy(Regular, "abandoned");
     settle(&handle, Regular);
-    let handoff = handle.detach(Duration::from_secs(1)).unwrap();
+    let pid = publisher_pid(&handle);
+    let (lease, record, _ticket) = lease_for(&handle, Duration::from_millis(1500));
+    assert!(handle.release(&record.path(), CLIENT).is_ok());
     assert!(
-        handoff.wait_exit(WAIT),
-        "an unadopted publisher exits at its deadline"
+        fx::wait_child_exit(pid, WAIT),
+        "an unclaimed orphan retires at its deadline"
     );
-    assert_eq!(desktop.paste(false), None, "released");
+    assert!(!lease.endpoint.parent().unwrap().exists());
+    // Retiring destroys its own source, which clears only a selection it still holds.
+    assert_eq!(desktop.paste(false), None);
 }
 
 // Real windows: the production window, its backend choice and its binding.

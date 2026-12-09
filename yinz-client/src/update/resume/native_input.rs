@@ -62,8 +62,9 @@ use yinz_runtime::{errors::prelude::*, RuntimePaths};
 use yinz_types::{
     data::ClientId,
     update_client::{
-        self, NATIVE_ENTRY_ARG, NATIVE_EXPECT_ARG, NATIVE_INPUT_ENTRY_REVISION,
-        NATIVE_INPUT_SUPPORT_ARG, RESUME_ARG,
+        self, NATIVE_CLIPBOARD_PUBLISHER_LEASE_REVISION, NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG,
+        NATIVE_ENTRY_ARG, NATIVE_EXPECT_ARG, NATIVE_INPUT_ENTRY_REVISION, NATIVE_INPUT_SUPPORT_ARG,
+        RESUME_ARG,
     },
 };
 
@@ -94,6 +95,19 @@ pub fn support_report(native: bool) -> Result<String> {
         UNLEASED_RECORD_VERSIONS
             .map(|version| version.to_string())
             .join(",")
+    ))
+}
+
+/// The exact Linux clipboard publisher lease support this executable reports for
+/// [`NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG`]. Only a Linux build with the native terminal
+/// serves and claims publisher leases (#333); every other build refuses the probe.
+pub fn publisher_support_report(supported: bool) -> Result<String> {
+    anyhow::ensure!(
+        supported,
+        "this build does not support the native clipboard publisher lease"
+    );
+    Ok(format!(
+        r#"{{"publisher_lease":{NATIVE_CLIPBOARD_PUBLISHER_LEASE_REVISION}}}"#
     ))
 }
 
@@ -189,6 +203,9 @@ pub enum NativeInputError {
     /// that predates the probe, a build without native resume, another record or entry revision,
     /// or a probe that crashed. The report says which.
     UnsupportedExecutable(ProbeReport),
+    /// The executable's publisher lease probe did not print this build's exact report, so it
+    /// cannot claim a Linux clipboard publisher lease. Lease-free launches are unaffected.
+    UnsupportedPublisher(ProbeReport),
 }
 
 /// What a failed support probe reported. Output is truncated to a bounded length and decoded
@@ -258,6 +275,7 @@ impl NativeInputError {
             Self::UnsupportedRecord(_) => "unsupported-record",
             Self::ExecFailed(_) => "exec-failed",
             Self::UnsupportedExecutable(_) => "unsupported-executable",
+            Self::UnsupportedPublisher(_) => "unsupported-publisher",
         }
     }
 }
@@ -301,6 +319,11 @@ impl std::fmt::Display for NativeInputError {
             Self::UnsupportedExecutable(report) => write!(
                 f,
                 "native resume executable does not report this build's input support ({report})"
+            ),
+            Self::UnsupportedPublisher(report) => write!(
+                f,
+                "native resume executable does not report this build's clipboard publisher \
+                 lease support ({report})"
             ),
         }
     }
@@ -491,7 +514,8 @@ struct ConsumedMarker {
 
 /// The attempt a launcher authorized and the entry argv names. argv carries only these
 /// non-secret values; the full grant stays in the private attempt entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttemptTicket {
     pub direction: Direction,
     pub sequence: u64,
@@ -914,6 +938,106 @@ fn remove_directory(dir: &PinnedDir) -> EntryOutcome {
     }
 }
 
+/// The binding of a record for `operation` and `source_client`: the original's, or once it was
+/// consumed, the backup's with a bound consumption marker. Takes no claim and writes nothing.
+fn verify_record(
+    dir: &PinnedDir,
+    operation: uuid::Uuid,
+    source_client: ClientId,
+) -> Result<NativeBinding> {
+    let binding = match dir.open_entry(Entry::Original)? {
+        Some(file) => {
+            dir.verify(Entry::Original, &file)?;
+            let (binding, _) = read_bound(&file)?;
+            anyhow::ensure!(
+                binding.role == Role::Original,
+                NativeInputError::BindingMismatch(BindingField::Role)
+            );
+            binding
+        },
+        None => {
+            let (_, marker) = dir
+                .read_marker()?
+                .ok_or(NativeInputError::MissingWithoutConsumption)?;
+            let file = dir
+                .open_entry(Entry::Backup)?
+                .ok_or(NativeInputError::EntryMissing(Entry::Backup))?;
+            dir.verify(Entry::Backup, &file)?;
+            let (binding, _) = read_bound(&file)?;
+            anyhow::ensure!(
+                binding.role == Role::Backup,
+                NativeInputError::BindingMismatch(BindingField::Role)
+            );
+            anyhow::ensure!(
+                marker.operation == binding.operation
+                    && marker.source_client.get() == binding.source_client.get()
+                    && marker.state_sha256 == binding.state_sha256,
+                NativeInputError::Unsafe(Entry::Marker, "marker names another record")
+            );
+            binding
+        },
+    };
+    anyhow::ensure!(
+        binding.operation == operation,
+        NativeInputError::BindingMismatch(BindingField::Operation)
+    );
+    anyhow::ensure!(
+        binding.source_client.get() == source_client.get(),
+        NativeInputError::BindingMismatch(BindingField::SourceClient)
+    );
+    Ok(binding)
+}
+
+/// A read-only view of a record's current attempt, for a process that orders its own
+/// authority by #361's attempts without holding any claim: the Linux clipboard publisher
+/// (#333) accepts a lease claim or activation only for the current attempt.
+///
+/// It pins the record directory like [`BoundRecord::adopt`] and verifies the same record. It
+/// never takes the directory lock, an entry claim, or writes anything, so it never contends
+/// with [`BoundRecord::authorize`] or a live holder.
+pub struct AttemptWatch {
+    dir: PinnedDir,
+    operation: uuid::Uuid,
+    source_client: ClientId,
+    executables: Executables,
+}
+
+impl AttemptWatch {
+    pub fn open(path: &Path, operation: uuid::Uuid, source_client: ClientId) -> Result<Self> {
+        let dir = PinnedDir::of_original(path)?;
+        let binding = verify_record(&dir, operation, source_client)?;
+        Ok(Self {
+            dir,
+            operation,
+            source_client,
+            executables: binding.executables,
+        })
+    }
+
+    /// The executables the record binds.
+    pub fn executables(&self) -> Executables {
+        self.executables
+    }
+
+    /// The verified current attempt, or `None` before any attempt was authorized. The attempt
+    /// entry is read and checked as every entry reads it, and must name this record.
+    pub fn current(&self) -> Result<Option<AttemptTicket>> {
+        let Some((_, _, attempt)) = self.dir.read_attempt()? else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            attempt.operation == self.operation
+                && attempt.source_client.get() == self.source_client.get(),
+            NativeInputError::Unsafe(Entry::Attempt, "attempt names another record")
+        );
+        Ok(Some(AttemptTicket {
+            direction: attempt.direction,
+            sequence: attempt.sequence,
+            fingerprint: attempt.grant.fingerprint(),
+        }))
+    }
+}
+
 /// A bound record owned by its launcher between launches.
 ///
 /// A created record cleans up on Drop while it is still launcher-owned: after a failed exec the
@@ -998,46 +1122,7 @@ impl BoundRecord {
     /// never blocks a live holder.
     pub fn adopt(path: &Path, operation: uuid::Uuid, source_client: ClientId) -> Result<Self> {
         let dir = PinnedDir::of_original(path)?;
-        let binding = match dir.open_entry(Entry::Original)? {
-            Some(file) => {
-                dir.verify(Entry::Original, &file)?;
-                let (binding, _) = read_bound(&file)?;
-                anyhow::ensure!(
-                    binding.role == Role::Original,
-                    NativeInputError::BindingMismatch(BindingField::Role)
-                );
-                binding
-            },
-            None => {
-                let (_, marker) = dir
-                    .read_marker()?
-                    .ok_or(NativeInputError::MissingWithoutConsumption)?;
-                let file = dir
-                    .open_entry(Entry::Backup)?
-                    .ok_or(NativeInputError::EntryMissing(Entry::Backup))?;
-                dir.verify(Entry::Backup, &file)?;
-                let (binding, _) = read_bound(&file)?;
-                anyhow::ensure!(
-                    binding.role == Role::Backup,
-                    NativeInputError::BindingMismatch(BindingField::Role)
-                );
-                anyhow::ensure!(
-                    marker.operation == binding.operation
-                        && marker.source_client.get() == binding.source_client.get()
-                        && marker.state_sha256 == binding.state_sha256,
-                    NativeInputError::Unsafe(Entry::Marker, "marker names another record")
-                );
-                binding
-            },
-        };
-        anyhow::ensure!(
-            binding.operation == operation,
-            NativeInputError::BindingMismatch(BindingField::Operation)
-        );
-        anyhow::ensure!(
-            binding.source_client.get() == source_client.get(),
-            NativeInputError::BindingMismatch(BindingField::SourceClient)
-        );
+        let binding = verify_record(&dir, operation, source_client)?;
         Ok(Self {
             dir,
             operation,
@@ -1238,15 +1323,40 @@ impl PinnedExecutable {
     /// A mismatch is the typed [`NativeInputError::UnsupportedExecutable`], carrying the probe's
     /// exit status and bounded output.
     pub fn check_support(&self) -> Result<()> {
-        let output = Command::new(&self.path)
-            .arg(NATIVE_INPUT_SUPPORT_ARG)
-            .stdin(Stdio::null())
-            .output()
-            .context("probe native resume support")?;
-        let expected = format!("{}\n", support_report(true)?);
+        self.exact_probe(
+            NATIVE_INPUT_SUPPORT_ARG,
+            &support_report(true)?,
+            NativeInputError::UnsupportedExecutable,
+        )
+    }
+
+    /// Run the executable's clipboard publisher lease probe and require this build's exact
+    /// report, then the unchanged identity. A launcher that carries a publisher lease calls it
+    /// for both the forward and the rollback image before it releases the publisher. A
+    /// mismatch is the typed [`NativeInputError::UnsupportedPublisher`]. The input probe of
+    /// [`Self::check_support`] is unchanged, so lease-free launches of images without the
+    /// publisher lease keep working.
+    pub fn check_publisher_lease_support(&self) -> Result<()> {
+        self.exact_probe(
+            NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG,
+            &publisher_support_report(true)?,
+            NativeInputError::UnsupportedPublisher,
+        )
+    }
+
+    /// Run `self --<arg>` with stdin null, require success and byte-exact `expected` stdout,
+    /// then re-check the pinned identity.
+    fn exact_probe(
+        &self,
+        arg: &str,
+        expected: &str,
+        refusal: fn(ProbeReport) -> NativeInputError,
+    ) -> Result<()> {
+        let output = run_probe(&self.path, arg)?;
+        let expected = format!("{expected}\n");
         anyhow::ensure!(
             output.status.success() && output.stdout == expected.as_bytes(),
-            NativeInputError::UnsupportedExecutable(ProbeReport::of(&output))
+            refusal(ProbeReport::of(&output))
         );
         anyhow::ensure!(
             ExecutableIdentity::of_path(&self.path)? == self.identity,
@@ -1254,6 +1364,56 @@ impl PinnedExecutable {
         );
         Ok(())
     }
+}
+
+/// Run a support probe with stdin null, keeping at most [`PROBE_OUTPUT_LIMIT`] + 1 bytes of
+/// each output stream. The rest is drained and discarded, so a chatty probe cannot grow the
+/// launcher's memory, and the extra byte still marks the report as truncated.
+fn run_probe(path: &Path, arg: &str) -> Result<std::process::Output> {
+    use std::io::Read;
+    let mut child = Command::new(path)
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("probe native resume support")?;
+    let bounded = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = (&mut pipe)
+                    .take(PROBE_OUTPUT_LIMIT as u64 + 1)
+                    .read_to_end(&mut kept);
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+            kept
+        })
+    };
+    let stdout = bounded(
+        child
+            .stdout
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    );
+    let stderr = bounded(
+        child
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    );
+    let status = child
+        .wait()
+        .context("wait for native resume support probe")?;
+    Ok(std::process::Output {
+        status,
+        stdout: stdout
+            .join()
+            .map_err(|_| anyhow!("native resume probe reader panicked"))?,
+        stderr: stderr
+            .join()
+            .map_err(|_| anyhow!("native resume probe reader panicked"))?,
+    })
 }
 
 /// A verified bound input handed to the leased entry's callback.

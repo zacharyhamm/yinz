@@ -52,7 +52,7 @@ impl LiveClipboard {
                 .lock()
                 .map_err(|_| anyhow!("clipboard lock poisoned"))?;
             clipboard.serve_from(executable.to_owned());
-            clipboard.bind(binding.0.clone(), publisher);
+            clipboard.bind(binding.0.clone(), binding.1, publisher);
         }
         app.open_connection(None, Host::Embedding)?;
         Ok(Self {

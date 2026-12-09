@@ -1931,6 +1931,9 @@ fn native_graphical_startup_error_without_display_falls_back() {
 #[path = "native_terminal/clipboard_publisher.rs"]
 mod clipboard_publisher;
 #[cfg(target_os = "linux")]
+#[path = "native_terminal/clipboard_replacement.rs"]
+mod clipboard_replacement;
+#[cfg(target_os = "linux")]
 #[path = "native_terminal/desktop_fixture.rs"]
 mod desktop_fixture;
 #[path = "native_terminal/forwarded.rs"]

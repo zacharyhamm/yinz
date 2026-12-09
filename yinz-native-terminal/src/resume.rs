@@ -27,7 +27,19 @@ pub(crate) struct NativeResume {
     pub clipboard: ClipboardState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<crate::emulation::selection::SourceSelection>,
+    /// The Linux clipboard publisher lease (#333), only inside #361's bound v4 state. An image
+    /// without #333 refuses a leased state through `deny_unknown_fields` before it consumes
+    /// anything, and launchers probe for the lease before exec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_lease: Option<ClipboardLease>,
 }
+
+/// The lease a bound state may carry. Only Linux serves and claims leases; elsewhere any lease
+/// is decoded opaquely and refused by validation.
+#[cfg(target_os = "linux")]
+pub(crate) type ClipboardLease = crate::input::clipboard_publisher::lease::PublisherLease;
+#[cfg(not(target_os = "linux"))]
+pub(crate) type ClipboardLease = serde_json::Value;
 
 impl NativeResume {
     pub fn validate(&self) -> Result<()> {
@@ -83,12 +95,33 @@ impl NativeResume {
                 && !matches!(self.clipboard.primary, ClipboardText::TooLarge),
             "invalid oversized clipboard marker in native resume state"
         );
+        if let Some(lease) = &self.clipboard_lease {
+            #[cfg(target_os = "linux")]
+            lease.validate(self.operation)?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = lease;
+                bail!("a clipboard publisher lease is refused on this platform");
+            }
+            // The leased publisher keeps the offers; recorded text is observation only and
+            // never initializes, sets or replays a selection.
+            anyhow::ensure!(
+                !self.clipboard.memory,
+                "a clipboard publisher lease requires desktop clipboard state"
+            );
+        }
         Ok(())
     }
 
+    /// Decode and validate an unleased v3 record for #256's reopen. A lease never reaches
+    /// it, so its in-memory seeding never sees one.
     pub fn decode(claim: &yinz_client::update::resume::NativeClaim) -> Result<Self> {
         let state: Self = claim.decode()?;
         state.validate()?;
+        anyhow::ensure!(
+            state.clipboard_lease.is_none(),
+            "an unleased native resume record carries a clipboard publisher lease"
+        );
         Ok(state)
     }
 
@@ -114,6 +147,35 @@ impl NativeResume {
         let mut record = yinz_client::update::resume::NativeRecord::create(paths)?;
         self.write_with(|state| record.write(state))?;
         Ok(record)
+    }
+
+    /// Write #361's bound record for this state in a fresh private directory under `root`,
+    /// shedding optional state as [`Self::write`] does. A desktop observation that would
+    /// exceed the record limit is reduced to Indeterminate instead of failing the record, so
+    /// it can never veto a publisher lease.
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "bound writer for the #257 restart coordinator")
+    )]
+    pub fn write_bound_in(
+        mut self,
+        root: &std::path::Path,
+        executables: yinz_client::update::resume::Executables,
+    ) -> Result<yinz_client::update::resume::BoundRecord> {
+        self.validate()?;
+        let (operation, source_client) = (self.operation, self.source_client);
+        let mut record = None;
+        self.write_with(|state| {
+            record = Some(yinz_client::update::resume::BoundRecord::create_in(
+                root,
+                operation,
+                source_client,
+                executables,
+                state,
+            )?);
+            Ok(())
+        })?;
+        record.context("no bound native resume record was written")
     }
 
     /// Write the record, shedding optional state while it exceeds the record limit.

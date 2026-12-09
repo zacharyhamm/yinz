@@ -6,8 +6,16 @@
 //! The publisher serves X11 ([`x11`]) or Wayland data-control ([`wayland`]) for exactly the
 //! context the window was bound to (see [`super::clipboard_context`]). Outgoing transfers,
 //! retained offers and its lifetime are bounded; it exits when its controller shuts it down
-//! after an acknowledged `Idle`, when the control channel closes, or when a handoff is not
-//! adopted in time.
+//! after an acknowledged `Idle`, or when the control channel closes.
+//!
+//! Across a native executable replacement or rollback the same publisher changes controller
+//! through one operation-bound lease ([`lease`], #333): the source prepares and releases it,
+//! and a claimant for #361's current attempt claims and activates it. An unadopted lease
+//! retires the orphan at its single grace deadline.
+use self::lease::{
+    ClaimRequest, ClaimedReply, DesktopIdentity, Endpoint, LeaseState, LeaseStatus, PrepareRequest,
+    ProcessIdentity, PublisherLease, Refusal, ReleaseRequest, StatusRequest,
+};
 use self::protocol::{Frame, FrameReader, Kind, Next, Outcome, FRAME_DEADLINE, OFFER_LIMIT};
 use super::clipboard::ClipboardTarget;
 use super::clipboard_context::DesktopContext;
@@ -20,6 +28,7 @@ use nix::{
     unistd::Pid,
 };
 use std::{
+    collections::VecDeque,
     io::Read as _,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
@@ -30,10 +39,13 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
+use yinz_client::update::resume::{AttemptTicket, AttemptWatch};
 use yinz_runtime::errors::prelude::*;
+use yinz_types::data::ClientId;
 
 #[cfg(feature = "attachment-test-support")]
 pub(crate) mod fixture_clients;
+pub mod lease;
 pub(crate) mod protocol;
 mod wayland;
 mod x11;
@@ -82,22 +94,82 @@ pub(crate) trait Server {
     fn owned(&self) -> u8;
     fn transfers(&self) -> usize;
     fn next_deadline(&self) -> Option<Instant>;
+    /// Start a barrier behind every request made so far and return its token. The barrier
+    /// completes once the display server has processed those requests.
+    fn sync(&mut self) -> Result<u64>;
+    /// The newest completed barrier token.
+    fn synced(&self) -> u64;
+    /// The display server process, from `SO_PEERCRED` on the serving connection, or `None`
+    /// when the connection cannot name one (TCP, another pid namespace).
+    fn display_server(&self) -> Option<ProcessIdentity>;
     /// Release every selection before exiting.
     fn release_all(&mut self);
+    /// Stop serving new requests without clearing any selection: an owner that took a
+    /// selection, even at the retained offer's timestamp, keeps it. Accepted transfers keep
+    /// their deadlines.
+    fn retire_orphan(&mut self);
+}
+
+/// The display server behind a connected display socket, or `None` when it cannot be named.
+pub(crate) fn display_server_of(fd: BorrowedFd<'_>) -> Option<ProcessIdentity> {
+    use super::clipboard_context::{peer_of, Peer};
+    match peer_of(fd).ok()? {
+        Peer::Path(_) | Peer::Abstract(_) => {},
+        Peer::Unnamed | Peer::Network => return None,
+    }
+    let (_, pid) = lease::peer_credentials(fd).ok()?;
+    ProcessIdentity::of(pid).ok()
 }
 
 /// The publisher's control state machine around one server.
 pub(crate) struct Publisher<S> {
     server: S,
-    control: UnixStream,
+    context: DesktopContext,
+    /// The controller's channel; `None` while a released lease awaits its claimant.
+    control: Option<UnixStream>,
     reader: FrameReader,
     /// The id of the last Write fully processed; 0 before any.
     last_id: u32,
     idle_sent: bool,
-    /// Set while no controller is attached, until this deadline.
-    handoff: Option<Instant>,
     /// A canceled partial frame left the channel unreadable; serve until it closes.
     desynced: bool,
+    /// Barrier tokens of Settle requests not yet answered, oldest first.
+    settles: VecDeque<u64>,
+    lease: Option<Served>,
+    /// The orphan was retired: serve accepted transfers, then exit without releasing.
+    retired: bool,
+}
+
+/// The publisher's side of a lease.
+struct Served {
+    lease: PublisherLease,
+    /// Closed (and removed) at expiry in Active, and with the lease.
+    endpoint: Option<Endpoint>,
+    phase: Phase,
+    /// The single grace deadline, from ReleaseForExec; never restarted.
+    deadline: Option<Instant>,
+    watch: Option<AttemptWatch>,
+    pending: Vec<Pending>,
+}
+
+enum Phase {
+    Prepared,
+    Released,
+    Provisional(Claimant),
+    Active(AttemptTicket),
+}
+
+struct Claimant {
+    stream: UnixStream,
+    reader: FrameReader,
+    ticket: AttemptTicket,
+}
+
+/// An endpoint connection awaiting its first frame.
+struct Pending {
+    stream: UnixStream,
+    reader: FrameReader,
+    deadline: Instant,
 }
 
 enum Flow {
@@ -105,38 +177,113 @@ enum Flow {
     Exit,
 }
 
+/// How the serve loop ended.
+enum Exit {
+    /// Release every selection, as for an ordinary exit.
+    Release,
+    /// The orphan was already retired; release nothing.
+    Retired,
+}
+
+impl Served {
+    fn state(&self, now: Instant) -> LeaseStatus {
+        LeaseStatus {
+            state: match &self.phase {
+                Phase::Prepared => LeaseState::Prepared,
+                Phase::Released => LeaseState::Released,
+                Phase::Provisional(claimant) => LeaseState::Provisional(claimant.ticket.clone()),
+                Phase::Active(ticket) => LeaseState::Active(ticket.clone()),
+            },
+            remaining_ms: self.deadline.map(|deadline| {
+                u64::try_from(deadline.saturating_duration_since(now).as_millis())
+                    .unwrap_or(u64::MAX)
+            }),
+        }
+    }
+
+    /// The deadline the serve loop must wake for: the grace deadline while it can still
+    /// retire the orphan or close the endpoint.
+    fn wake_deadline(&self) -> Option<Instant> {
+        match self.phase {
+            Phase::Released | Phase::Provisional(_) => self.deadline,
+            Phase::Active(_) if self.endpoint.is_some() => self.deadline,
+            Phase::Active(_) | Phase::Prepared => None,
+        }
+    }
+}
+
+/// Write one small reply to an endpoint stream; a peer that does not read loses it.
+fn answer(stream: &mut UnixStream, frame: &Frame) {
+    if let Err(error) = protocol::write_frame(stream, frame, Instant::now() + FRAME_DEADLINE) {
+        log::warn!("could not answer a clipboard lease request: {error:#}");
+    }
+}
+
 impl<S: Server> Publisher<S> {
-    pub(crate) fn new(server: S, control: UnixStream) -> Result<Self> {
+    pub(crate) fn new(server: S, control: UnixStream, context: DesktopContext) -> Result<Self> {
         control
             .set_nonblocking(true)
             .context("make clipboard control nonblocking")?;
         Ok(Self {
             server,
-            control,
+            context,
+            control: Some(control),
             reader: FrameReader::default(),
             last_id: 0,
             idle_sent: false,
-            handoff: None,
             desynced: false,
+            settles: VecDeque::new(),
+            lease: None,
+            retired: false,
         })
     }
 
-    /// Serve until an exit rule applies, then release every selection.
+    /// Serve until an exit rule applies, then release every selection unless the orphan was
+    /// retired. A lease endpoint is removed on every exit.
     pub(crate) fn serve(mut self) -> Result<()> {
         let result = self.serve_until_exit();
-        self.server.release_all();
-        result
+        self.lease = None;
+        match result {
+            Ok(Exit::Retired) => Ok(()),
+            Ok(Exit::Release) => {
+                self.server.release_all();
+                Ok(())
+            },
+            Err(error) => {
+                if !self.retired {
+                    self.server.release_all();
+                }
+                Err(error)
+            },
+        }
     }
 
-    fn reply(&mut self, frame: Frame) -> Result<()> {
-        protocol::write_frame(&mut self.control, &frame, Instant::now() + FRAME_DEADLINE)
+    /// Reply on the controller's channel. A failed reply is a closed channel.
+    fn reply(&mut self, frame: Frame) -> Result<Flow> {
+        let Some(control) = self.control.as_mut() else {
+            return Ok(Flow::Continue);
+        };
+        match protocol::write_frame(control, &frame, Instant::now() + FRAME_DEADLINE) {
+            Ok(()) => Ok(Flow::Continue),
+            Err(error) => match self.control_closed() {
+                Flow::Exit => Err(error),
+                Flow::Continue => {
+                    log::warn!("the clipboard controller went away: {error:#}");
+                    Ok(Flow::Continue)
+                },
+            },
+        }
     }
 
     fn idle(&self) -> bool {
         self.server.owned() == 0 && self.server.transfers() == 0
     }
 
-    fn serve_until_exit(&mut self) -> Result<()> {
+    fn leased(&self) -> bool {
+        self.lease.is_some()
+    }
+
+    fn serve_until_exit(&mut self) -> Result<Exit> {
         let mut ready: Vec<(RawFd, PollFlags)> = Vec::new();
         loop {
             let mut lost = Vec::new();
@@ -144,87 +291,239 @@ impl<S: Server> Publisher<S> {
                 .service(&ready, Instant::now(), &mut lost)
                 .context("serve clipboard offers")?;
             for target in lost {
-                self.reply(Frame::new(
+                if let Flow::Exit = self.reply(Frame::new(
                     Kind::Lost,
                     protocol::target_byte(target),
                     0,
                     vec![],
-                ))?;
+                ))? {
+                    return Ok(Exit::Release);
+                }
+            }
+            if let Flow::Exit = self.answer_settles()? {
+                return Ok(Exit::Release);
             }
             let now = Instant::now();
-            if !self.desynced && self.reader.expired(now) {
-                // A canceled write never touches the current offers.
-                log::warn!("discarding a clipboard control frame that missed its deadline");
-                self.reader.cancel();
-                self.desynced = true;
-            }
-            match self.handoff {
-                Some(deadline) if now >= deadline => return Ok(()),
-                Some(_) if self.idle() => return Ok(()),
-                Some(_) => {},
-                None => {
-                    // While a controller is attached the publisher never exits on its own:
-                    // it reports Idle and waits for an acknowledging Shutdown.
-                    if !self.desynced && !self.idle_sent && self.idle() {
-                        self.reply(Frame::new(Kind::Idle, 0, self.last_id, vec![]))?;
-                        self.idle_sent = true;
+            if self.retired {
+                if self.server.transfers() == 0 {
+                    return Ok(Exit::Retired);
+                }
+            } else {
+                if self.control.is_some() && !self.desynced && self.reader.expired(now) {
+                    // A canceled write never touches the current offers.
+                    log::warn!("discarding a clipboard control frame that missed its deadline");
+                    self.reader.cancel();
+                    self.desynced = true;
+                }
+                self.expire_lease(now);
+                if self.retired {
+                    // Serve what remains, or exit, from the top.
+                    continue;
+                }
+                self.expire_pending(now);
+                // While a controller is attached and no lease exists, the publisher never
+                // exits on its own: it reports Idle and waits for an acknowledging Shutdown.
+                if !self.leased()
+                    && self.control.is_some()
+                    && !self.desynced
+                    && !self.idle_sent
+                    && self.idle()
+                {
+                    if let Flow::Exit =
+                        self.reply(Frame::new(Kind::Idle, 0, self.last_id, vec![]))?
+                    {
+                        return Ok(Exit::Release);
                     }
-                },
+                    self.idle_sent = true;
+                }
             }
-            let deadline = [
-                (!self.desynced).then(|| self.reader.deadline()).flatten(),
-                self.handoff,
-                self.server.next_deadline(),
-            ]
-            .into_iter()
-            .flatten()
-            .min();
+            let mut deadlines = vec![self.server.next_deadline()];
+            if self.control.is_some() && !self.desynced {
+                deadlines.push(self.reader.deadline());
+            }
+            if let Some(served) = &self.lease {
+                deadlines.push(served.wake_deadline());
+                deadlines.extend(served.pending.iter().map(|pending| Some(pending.deadline)));
+                if let Phase::Provisional(claimant) = &served.phase {
+                    deadlines.push(claimant.reader.deadline());
+                }
+            }
+            let deadline = deadlines.into_iter().flatten().min();
+            let (lease_fds, control_fd) = self.lease_descriptors();
             let descriptors = self.server.descriptors();
-            let control_fd = self.control.as_raw_fd();
             let polled = poll_descriptors(
-                std::iter::once((control_fd, PollFlags::POLLIN))
+                control_fd
+                    .map(|fd| (fd, PollFlags::POLLIN))
+                    .into_iter()
+                    .chain(lease_fds.iter().map(|fd| (*fd, PollFlags::POLLIN)))
                     .chain(descriptors.iter().copied())
                     .collect(),
                 deadline,
             )?;
-            let control_ready = polled
-                .iter()
-                .any(|(fd, events)| *fd == control_fd && !events.is_empty());
+            let ready_fd = |fd: RawFd| {
+                polled
+                    .iter()
+                    .any(|(polled, events)| *polled == fd && !events.is_empty())
+            };
+            let control_ready = control_fd.is_some_and(ready_fd);
+            let lease_ready: Vec<RawFd> =
+                lease_fds.into_iter().filter(|fd| ready_fd(*fd)).collect();
             ready = polled
-                .into_iter()
-                .filter(|(fd, events)| *fd != control_fd && !events.is_empty())
+                .iter()
+                .filter(|(fd, events)| {
+                    !events.is_empty()
+                        && Some(*fd) != control_fd
+                        && descriptors.iter().any(|(served, _)| served == fd)
+                })
+                .copied()
                 .collect();
             if control_ready && let Flow::Exit = self.read_control()? {
-                return Ok(());
+                return Ok(Exit::Release);
             }
+            if !lease_ready.is_empty() {
+                self.service_lease(&lease_ready)?;
+            }
+        }
+    }
+
+    /// The lease descriptors to poll (listener, pending connections, provisional claimant)
+    /// and the controller's channel.
+    fn lease_descriptors(&self) -> (Vec<RawFd>, Option<RawFd>) {
+        let control = self.control.as_ref().map(AsRawFd::as_raw_fd);
+        let mut fds = Vec::new();
+        if let Some(served) = &self.lease {
+            if let Some(endpoint) = &served.endpoint {
+                fds.push(endpoint.listener.as_raw_fd());
+            }
+            fds.extend(
+                served
+                    .pending
+                    .iter()
+                    .map(|pending| pending.stream.as_raw_fd()),
+            );
+            if let Phase::Provisional(claimant) = &served.phase {
+                fds.push(claimant.stream.as_raw_fd());
+            }
+        }
+        (fds, control)
+    }
+
+    fn answer_settles(&mut self) -> Result<Flow> {
+        let synced = self.server.synced();
+        while self.settles.front().is_some_and(|token| *token <= synced) {
+            self.settles.pop_front();
+            // The id names this process, so a controller can tell a Settled from a
+            // publisher it did not start or adopt.
+            let transfers = u8::try_from(self.server.transfers()).unwrap_or(u8::MAX);
+            let frame = Frame::new(
+                Kind::Settled,
+                0,
+                std::process::id(),
+                vec![self.server.owned(), transfers],
+            );
+            if let Flow::Exit = self.reply(frame)? {
+                return Ok(Flow::Exit);
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Apply the grace deadline: in Released or Provisional, retire the orphan and remove the
+    /// endpoint; in Active, only close the endpoint.
+    fn expire_lease(&mut self, now: Instant) {
+        let Some(served) = self.lease.as_mut() else {
+            return;
+        };
+        if !served.deadline.is_some_and(|deadline| now >= deadline) {
+            return;
+        }
+        match served.phase {
+            Phase::Active(_) => {
+                served.endpoint = None;
+                served.pending.clear();
+            },
+            Phase::Released | Phase::Provisional(_) => {
+                log::warn!("no claimant activated the clipboard publisher lease in time");
+                self.lease = None;
+                self.control = None;
+                self.server.retire_orphan();
+                self.retired = true;
+            },
+            Phase::Prepared => {},
+        }
+    }
+
+    fn expire_pending(&mut self, now: Instant) {
+        if let Some(served) = self.lease.as_mut() {
+            served.pending.retain(|pending| now < pending.deadline);
+            if let Phase::Provisional(claimant) = &served.phase
+                && claimant.reader.expired(now)
+            {
+                served.phase = Phase::Released;
+            }
+        }
+    }
+
+    /// The controller's channel closed or failed.
+    fn control_closed(&mut self) -> Flow {
+        self.control = None;
+        self.reader = FrameReader::default();
+        self.desynced = false;
+        let Some(served) = self.lease.as_mut() else {
+            // Control EOF: a partial frame is canceled and everything is released.
+            return Flow::Exit;
+        };
+        match served.phase {
+            // EOF before a recorded ReleaseForExec aborts the lease.
+            Phase::Prepared => {
+                self.lease = None;
+                Flow::Exit
+            },
+            // After ReleaseForExec, EOF means exec.
+            Phase::Released | Phase::Provisional(_) => Flow::Continue,
+            // The active controller died before CloseRecovery: wait for a recovery claimant
+            // within the original deadline.
+            Phase::Active(_) => {
+                served.phase = Phase::Released;
+                Flow::Continue
+            },
         }
     }
 
     fn read_control(&mut self) -> Result<Flow> {
         if self.desynced {
+            let Some(control) = self.control.as_mut() else {
+                return Ok(Flow::Continue);
+            };
             let mut discard = [0u8; 64 * 1024];
             loop {
-                match self.control.read(&mut discard) {
-                    Ok(0) => return Ok(Flow::Exit),
+                match control.read(&mut discard) {
+                    Ok(0) => return Ok(self.control_closed()),
                     Ok(_) => {},
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {},
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         return Ok(Flow::Continue)
                     },
-                    Err(_) => return Ok(Flow::Exit),
+                    Err(_) => return Ok(self.control_closed()),
                 }
             }
         }
         loop {
-            match self.reader.poll(&mut self.control, Instant::now())? {
-                Next::Frame(frame) => {
+            let Some(control) = self.control.as_mut() else {
+                return Ok(Flow::Continue);
+            };
+            match self.reader.poll(control, Instant::now()) {
+                Ok(Next::Frame(frame)) => {
                     if let Flow::Exit = self.handle(frame)? {
                         return Ok(Flow::Exit);
                     }
                 },
-                Next::Partial => return Ok(Flow::Continue),
-                // Control EOF: a partial frame is canceled and everything is released.
-                Next::Closed => return Ok(Flow::Exit),
+                Ok(Next::Partial) => return Ok(Flow::Continue),
+                Ok(Next::Closed) => return Ok(self.control_closed()),
+                Err(error) => {
+                    log::warn!("closing a malformed clipboard control channel: {error:#}");
+                    return Ok(self.control_closed());
+                },
             }
         }
     }
@@ -232,18 +531,25 @@ impl<S: Server> Publisher<S> {
     fn handle(&mut self, frame: Frame) -> Result<Flow> {
         match frame.kind {
             Kind::Write => {
+                let released = self.lease.as_ref().is_some_and(|served| {
+                    !matches!(served.phase, Phase::Prepared | Phase::Active(_))
+                });
                 let mut lost = Vec::new();
                 let outcome = match protocol::decode_target(frame.target) {
+                    // A released publisher takes no copy from the source it left.
+                    Some(_) if released => Outcome::Failed,
                     Some(target) => self.server.offer(target, frame.payload.into(), &mut lost),
                     None => Outcome::Failed,
                 };
                 for target in lost {
-                    self.reply(Frame::new(
+                    if let Flow::Exit = self.reply(Frame::new(
                         Kind::Lost,
                         protocol::target_byte(target),
                         0,
                         vec![],
-                    ))?;
+                    ))? {
+                        return Ok(Flow::Exit);
+                    }
                 }
                 self.last_id = frame.id;
                 self.idle_sent = false;
@@ -252,32 +558,332 @@ impl<S: Server> Publisher<S> {
                     frame.target,
                     frame.id,
                     vec![outcome as u8],
-                ))?;
+                ))
             },
             Kind::Settle => {
-                let owned = self.server.owned();
-                self.reply(Frame::new(Kind::Settled, 0, frame.id, vec![owned]))?;
+                let token = self.server.sync().context("start a clipboard barrier")?;
+                self.settles.push_back(token);
+                Ok(Flow::Continue)
             },
-            Kind::Handoff => {
-                self.handoff = Some(Instant::now() + Duration::from_millis(frame.id.into()));
+            Kind::Prepare => {
+                let reply = match self.prepare(&frame) {
+                    Ok(lease) => lease::json_frame(Kind::Prepared, &lease)?,
+                    Err(refusal) => lease::refused_frame(&refusal),
+                };
+                self.reply(reply)
             },
-            Kind::Adopt => {
-                self.handoff = None;
-                self.idle_sent = false;
-                // The adopting controller numbers its writes from 1: a later Idle names only
-                // writes it sent.
-                self.last_id = 0;
-                self.reply(ready_frame())?;
+            Kind::Cancel => {
+                let reply = match self.lease.as_ref().map(|served| &served.phase) {
+                    None => Frame::new(Kind::Cancelled, 0, 0, vec![]),
+                    Some(Phase::Prepared) => {
+                        // Dropping the lease removes the verified endpoint and directory.
+                        self.lease = None;
+                        self.idle_sent = false;
+                        Frame::new(Kind::Cancelled, 0, 0, vec![])
+                    },
+                    Some(_) => lease::refused_frame(&Refusal::Busy),
+                };
+                self.reply(reply)
+            },
+            Kind::ReleaseForExec => {
+                let reply = match self.release_for_exec(&frame) {
+                    Ok(()) => Frame::new(Kind::Released, 0, 0, vec![]),
+                    Err(refusal) => lease::refused_frame(&refusal),
+                };
+                self.reply(reply)
+            },
+            Kind::CloseRecovery => {
+                let reply = match self.lease.as_ref().map(|served| &served.phase) {
+                    None => Frame::new(Kind::Closed, 0, 0, vec![]),
+                    Some(Phase::Active(_)) => {
+                        // Ordinary Idle and Shutdown resume.
+                        self.lease = None;
+                        self.idle_sent = false;
+                        Frame::new(Kind::Closed, 0, 0, vec![])
+                    },
+                    Some(_) => lease::refused_frame(&Refusal::Busy),
+                };
+                self.reply(reply)
             },
             Kind::Release => {
                 if let Some(target) = protocol::decode_target(frame.target) {
                     self.server.release(target);
                 }
+                Ok(Flow::Continue)
             },
-            Kind::Shutdown => return Ok(Flow::Exit),
-            other => log::warn!("ignoring unexpected clipboard control frame {other:?}"),
+            Kind::Shutdown => Ok(Flow::Exit),
+            other => {
+                log::warn!("ignoring unexpected clipboard control frame {other:?}");
+                Ok(Flow::Continue)
+            },
         }
-        Ok(Flow::Continue)
+    }
+
+    fn prepare(&mut self, frame: &Frame) -> std::result::Result<PublisherLease, Refusal> {
+        if self.lease.is_some() {
+            return Err(Refusal::Busy);
+        }
+        let request: PrepareRequest = lease::decode(frame).map_err(|_| Refusal::Mismatch)?;
+        if request.operation.is_nil()
+            || !lease::valid_nonce(&request.nonce)
+            || request.grace_ms == 0
+            || u128::from(request.grace_ms) > lease::MAX_GRACE.as_millis()
+        {
+            return Err(Refusal::Mismatch);
+        }
+        let unsupported = |error: anyhow::Error| Refusal::Unsupported(format!("{error:#}"));
+        // An adopting controller supervises a publisher it did not spawn through a pidfd.
+        let control = self.control.as_ref().ok_or(Refusal::Unavailable)?;
+        drop(lease::peer_pidfd(control.as_fd()).map_err(unsupported)?);
+        let server = self.server.display_server().ok_or_else(|| {
+            Refusal::Unsupported("the display server's process cannot be identified".into())
+        })?;
+        let publisher = ProcessIdentity::current().map_err(unsupported)?;
+        let endpoint = Endpoint::create(&request.endpoint_root).map_err(unsupported)?;
+        let lease = PublisherLease {
+            revision: yinz_types::update_client::NATIVE_CLIPBOARD_PUBLISHER_LEASE_REVISION,
+            operation: request.operation,
+            endpoint: endpoint.path.clone(),
+            endpoint_dir: endpoint.dir_id,
+            endpoint_socket: endpoint.socket_id,
+            publisher,
+            desktop: DesktopIdentity {
+                context: self.context.clone(),
+                server,
+            },
+            nonce: request.nonce,
+            grace_ms: request.grace_ms,
+        };
+        self.lease = Some(Served {
+            lease: lease.clone(),
+            endpoint: Some(endpoint),
+            phase: Phase::Prepared,
+            deadline: None,
+            watch: None,
+            pending: Vec::new(),
+        });
+        Ok(lease)
+    }
+
+    fn release_for_exec(&mut self, frame: &Frame) -> std::result::Result<(), Refusal> {
+        let served = self.lease.as_mut().ok_or(Refusal::Busy)?;
+        if !matches!(served.phase, Phase::Prepared) {
+            return Err(Refusal::Busy);
+        }
+        let request: ReleaseRequest = lease::decode(frame).map_err(|_| Refusal::Mismatch)?;
+        let watch = AttemptWatch::open(
+            &request.original_record,
+            served.lease.operation,
+            ClientId::new(request.source_client),
+        )
+        .map_err(|error| {
+            log::warn!("refusing a clipboard lease release: {error:#}");
+            Refusal::Mismatch
+        })?;
+        served.watch = Some(watch);
+        served.phase = Phase::Released;
+        served.deadline = Some(Instant::now() + Duration::from_millis(served.lease.grace_ms));
+        Ok(())
+    }
+
+    /// Accept connections and read the ready lease streams.
+    fn service_lease(&mut self, ready: &[RawFd]) -> Result<()> {
+        let uid = nix::unistd::geteuid().as_raw();
+        let Some(served) = self.lease.as_mut() else {
+            return Ok(());
+        };
+        if let Some(endpoint) = &served.endpoint
+            && ready.contains(&endpoint.listener.as_raw_fd())
+        {
+            loop {
+                match endpoint.listener.accept() {
+                    Ok((stream, _)) => {
+                        // Another user's connection is closed unread.
+                        if lease::peer_credentials(stream.as_fd())
+                            .is_ok_and(|(peer, _)| peer == uid)
+                            && served.pending.len() < lease::MAX_PENDING
+                            && stream.set_nonblocking(true).is_ok()
+                        {
+                            served.pending.push(Pending {
+                                stream,
+                                reader: FrameReader::with_limit(lease::LEASE_FRAME_LIMIT),
+                                deadline: Instant::now() + FRAME_DEADLINE,
+                            });
+                        }
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {},
+                    Err(_) => break,
+                }
+            }
+        }
+        let mut first_frames = Vec::new();
+        let now = Instant::now();
+        served.pending.retain_mut(|pending| {
+            if !ready.contains(&pending.stream.as_raw_fd()) {
+                return true;
+            }
+            match pending.reader.poll(&mut pending.stream, now) {
+                Ok(Next::Partial) => true,
+                Ok(Next::Frame(frame)) => {
+                    first_frames.push((pending.stream.as_raw_fd(), frame));
+                    true
+                },
+                Ok(Next::Closed) | Err(_) => false,
+            }
+        });
+        for (fd, frame) in first_frames {
+            let Some(served) = self.lease.as_mut() else {
+                return Ok(());
+            };
+            let Some(position) = served
+                .pending
+                .iter()
+                .position(|pending| pending.stream.as_raw_fd() == fd)
+            else {
+                continue;
+            };
+            let pending = served.pending.remove(position);
+            self.first_frame(pending, frame);
+        }
+        let provisional = self.lease.as_ref().and_then(|served| match &served.phase {
+            Phase::Provisional(claimant) => Some(claimant.stream.as_raw_fd()),
+            _ => None,
+        });
+        if provisional.is_some_and(|fd| ready.contains(&fd)) {
+            self.read_provisional()?;
+        }
+        Ok(())
+    }
+
+    fn first_frame(&mut self, mut pending: Pending, frame: Frame) {
+        let Some(served) = self.lease.as_mut() else {
+            return;
+        };
+        match frame.kind {
+            Kind::Status => {
+                let reply = match lease::decode::<StatusRequest>(&frame) {
+                    Ok(request)
+                        if request.operation == served.lease.operation
+                            && lease::nonce_matches(&request.nonce, &served.lease.nonce) =>
+                    {
+                        lease::json_frame(Kind::LeaseStatus, &served.state(Instant::now()))
+                            .unwrap_or_else(|_| lease::refused_frame(&Refusal::Busy))
+                    },
+                    _ => lease::refused_frame(&Refusal::Mismatch),
+                };
+                answer(&mut pending.stream, &reply);
+            },
+            Kind::Claim => match self.claim(&frame) {
+                Ok(ticket) => {
+                    let claimed = ClaimedReply {
+                        pid: std::process::id(),
+                        owned: self.server.owned(),
+                    };
+                    let Ok(reply) = lease::json_frame(Kind::Claimed, &claimed) else {
+                        return;
+                    };
+                    answer(&mut pending.stream, &reply);
+                    if let Some(served) = self.lease.as_mut() {
+                        // Replacing an older provisional claimant closes its stream: fenced.
+                        served.phase = Phase::Provisional(Claimant {
+                            stream: pending.stream,
+                            reader: pending.reader,
+                            ticket,
+                        });
+                    }
+                    // Activate may already be buffered behind Claim.
+                    let _ = self.read_provisional();
+                },
+                Err(refusal) => answer(&mut pending.stream, &lease::refused_frame(&refusal)),
+            },
+            other => log::warn!("closing a clipboard lease connection that sent {other:?}"),
+        }
+    }
+
+    /// Check a Claim. A refusal changes neither the lease state nor its deadline.
+    fn claim(&self, frame: &Frame) -> std::result::Result<AttemptTicket, Refusal> {
+        let served = self.lease.as_ref().ok_or(Refusal::Busy)?;
+        let request: ClaimRequest = lease::decode(frame).map_err(|_| Refusal::Mismatch)?;
+        if request.operation != served.lease.operation
+            || !lease::nonce_matches(&request.nonce, &served.lease.nonce)
+        {
+            return Err(Refusal::Mismatch);
+        }
+        if request.desktop != served.lease.desktop {
+            return Err(Refusal::DesktopMismatch);
+        }
+        match &served.phase {
+            Phase::Prepared | Phase::Active(_) => return Err(Refusal::Busy),
+            Phase::Released | Phase::Provisional(_) => {},
+        }
+        let current = served
+            .watch
+            .as_ref()
+            .and_then(|watch| watch.current().ok().flatten());
+        if current.as_ref() != Some(&request.ticket) {
+            return Err(Refusal::Stale);
+        }
+        if let Phase::Provisional(existing) = &served.phase
+            && existing.ticket == request.ticket
+        {
+            return Err(Refusal::Busy);
+        }
+        Ok(request.ticket)
+    }
+
+    fn read_provisional(&mut self) -> Result<()> {
+        let Some(served) = self.lease.as_mut() else {
+            return Ok(());
+        };
+        let Phase::Provisional(claimant) = &mut served.phase else {
+            return Ok(());
+        };
+        match claimant.reader.poll(&mut claimant.stream, Instant::now()) {
+            Ok(Next::Partial) => Ok(()),
+            Ok(Next::Frame(frame)) if frame.kind == Kind::Activate => self.activate(),
+            // A provisional stream may send only Activate or close.
+            _ => {
+                served.phase = Phase::Released;
+                Ok(())
+            },
+        }
+    }
+
+    /// Install the provisional claimant as the controller if its attempt is still current,
+    /// checked in this same turn.
+    fn activate(&mut self) -> Result<()> {
+        let Some(served) = self.lease.as_mut() else {
+            return Ok(());
+        };
+        if !matches!(served.phase, Phase::Provisional(_)) {
+            return Ok(());
+        }
+        let Phase::Provisional(mut claimant) =
+            std::mem::replace(&mut served.phase, Phase::Released)
+        else {
+            return Ok(());
+        };
+        let current = served
+            .watch
+            .as_ref()
+            .and_then(|watch| watch.current().ok().flatten());
+        if current.as_ref() != Some(&claimant.ticket) {
+            answer(&mut claimant.stream, &lease::refused_frame(&Refusal::Stale));
+            return Ok(());
+        }
+        served.phase = Phase::Active(claimant.ticket);
+        claimant.reader.set_limit(OFFER_LIMIT);
+        // The adopting controller numbers its writes from 1: a later Idle names only writes
+        // it sent.
+        self.control = Some(claimant.stream);
+        self.reader = claimant.reader;
+        self.last_id = 0;
+        self.idle_sent = false;
+        self.desynced = false;
+        let mut payload = protocol::PROTOCOL.to_be_bytes().to_vec();
+        payload.push(self.server.owned());
+        self.reply(Frame::new(Kind::Ready, 0, std::process::id(), payload))?;
+        Ok(())
     }
 }
 
@@ -365,27 +971,27 @@ pub fn run() -> Result<()> {
     if let Err(error) = pinned_environment(&context) {
         return refuse(&mut control, error);
     }
-    match context {
+    match &context {
         DesktopContext::X11 { .. } => match x11::X11Server::connect() {
-            Ok(server) => serve(server, control),
+            Ok(server) => serve(server, control, context),
             Err(error) => refuse(&mut control, error),
         },
         DesktopContext::Wayland { seat, primary, .. } => {
-            match wayland::WaylandServer::connect(&seat, primary) {
-                Ok(server) => serve(server, control),
+            match wayland::WaylandServer::connect(seat, *primary) {
+                Ok(server) => serve(server, control, context),
                 Err(error) => refuse(&mut control, error),
             }
         },
     }
 }
 
-fn serve(server: impl Server, mut control: UnixStream) -> Result<()> {
+fn serve(server: impl Server, mut control: UnixStream, context: DesktopContext) -> Result<()> {
     protocol::write_frame(
         &mut control,
         &ready_frame(),
         Instant::now() + FRAME_DEADLINE,
     )?;
-    Publisher::new(server, control)?.serve()
+    Publisher::new(server, control, context)?.serve()
 }
 
 /// The controller pins exactly the display it was bound to; anything else is refused.
@@ -424,20 +1030,32 @@ pub(crate) enum SettleOutcome {
     Unavailable,
 }
 
-/// A publisher that keeps serving without a controller until it is adopted or its
-/// handoff deadline passes. Passing the descriptor across exec belongs to #333.
-#[derive(Debug)]
-pub(crate) struct PublisherHandoff {
-    pub control: OwnedFd,
-    pub pid: u32,
-}
-
 #[derive(Default)]
 enum Stop {
     #[default]
     Running,
     Shutdown,
-    Detach(Duration),
+}
+
+#[cfg_attr(
+    not(any(test, feature = "attachment-test-support")),
+    expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
+)]
+/// A lease step the worker performs on the publisher's channel.
+enum LeaseRequest {
+    Prepare(PrepareRequest),
+    Cancel,
+    Release(ReleaseRequest),
+    Close,
+}
+
+#[cfg_attr(
+    not(any(test, feature = "attachment-test-support")),
+    expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
+)]
+enum LeaseReply {
+    Prepared(PublisherLease),
+    Done,
 }
 
 #[derive(Default)]
@@ -451,9 +1069,14 @@ struct State {
     settle_requested: bool,
     settle_reply: Option<u8>,
     stop: Stop,
-    handoff: Option<PublisherHandoff>,
     worker_gone: bool,
     pid: Option<u32>,
+    /// Held while a lease is prepared: new copies coalesce in `pending` but are not sent.
+    gated: bool,
+    /// A lease is prepared or adopted and not yet canceled or closed.
+    leased: bool,
+    lease_request: Option<(LeaseRequest, Instant)>,
+    lease_reply: Option<std::result::Result<LeaseReply, Refusal>>,
 }
 
 struct Shared {
@@ -523,11 +1146,7 @@ pub(crate) struct PublisherHandle {
 
 impl PublisherHandle {
     pub(crate) fn new(executable: PathBuf, context: DesktopContext) -> Result<Self> {
-        Self::start(Worker::new(
-            Launcher::Executable(executable),
-            context,
-            None,
-        )?)
+        Self::start(Worker::new(Launcher::Executable(executable), context)?)
     }
 
     /// A controller whose publishers are scripted threads on the returned channels.
@@ -536,21 +1155,59 @@ impl PublisherHandle {
         context: DesktopContext,
         launch: impl Fn() -> UnixStream + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::start(Worker::new(
-            Launcher::Scripted(Arc::new(launch)),
-            context,
-            None,
-        )?)
+        Self::start(Worker::new(Launcher::Scripted(Arc::new(launch)), context)?)
     }
 
-    #[cfg(test)]
-    pub(crate) fn adopt_scripted(
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
+    )]
+    /// The controller of a publisher activated through a lease. Later spawns, after the
+    /// adopted publisher's lease closed and it exited, serve from the running image.
+    pub(crate) fn adopted(
         context: DesktopContext,
-        handoff: PublisherHandoff,
+        control: UnixStream,
+        reader: FrameReader,
+        pid: u32,
+        supervisor: Supervisor,
+        owned: u8,
     ) -> Result<Self> {
-        let launch =
-            Launcher::Scripted(Arc::new(|| panic!("an adopted controller must not spawn")));
-        Self::start(Worker::new(launch, context, Some(handoff))?)
+        Self::adopt_with(
+            Launcher::Executable(running_image()),
+            context,
+            control,
+            reader,
+            pid,
+            supervisor,
+            owned,
+        )
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
+    )]
+    fn adopt_with(
+        launcher: Launcher,
+        context: DesktopContext,
+        control: UnixStream,
+        reader: FrameReader,
+        pid: u32,
+        supervisor: Supervisor,
+        owned: u8,
+    ) -> Result<Self> {
+        control
+            .set_nonblocking(true)
+            .context("make clipboard control nonblocking")?;
+        let mut worker = Worker::new(launcher, context)?;
+        worker.running = Some(Running::new(supervisor, control, reader));
+        {
+            let mut state = worker.shared.lock();
+            state.pid = Some(pid);
+            state.owned = owned;
+            state.leased = true;
+        }
+        Self::start(worker)
     }
 
     fn start(worker: Worker) -> Result<Self> {
@@ -616,10 +1273,20 @@ impl PublisherHandle {
         self.shared.lock().pid
     }
 
+    /// Whether copies are held for a prepared lease.
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "observed by the publisher fixtures")
+    )]
+    pub(crate) fn held(&self) -> bool {
+        let state = self.shared.lock();
+        state.gated && state.pending.iter().any(Option::is_some)
+    }
+
     /// Wait for every submitted write, then confirm the owned targets with the publisher.
     #[cfg_attr(
         not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "settle seam for the #333 restart coordinator")
+        expect(dead_code, reason = "settle seam for the #257 restart coordinator")
     )]
     pub(crate) fn settle(&self, deadline: Instant) -> SettleOutcome {
         let settled = self.shared.wait_until(deadline, |state| {
@@ -659,47 +1326,117 @@ impl PublisherHandle {
         }
     }
 
-    /// Settle, then leave the publisher serving without a controller. It must be adopted
-    /// within `deadline`, or it releases its offers and exits.
     #[cfg_attr(
         not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "handoff seam for the #333 restart coordinator")
+        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
     )]
-    pub(crate) fn detach_for_handoff(mut self, deadline: Duration) -> Result<PublisherHandoff> {
-        match self.settle(Instant::now() + PASTE_SETTLE_DEADLINE) {
-            SettleOutcome::Settled { .. } => {},
-            other => bail!("the clipboard publisher did not settle before handoff: {other:?}"),
+    /// Run one lease step on the worker and wait for its result until `deadline`.
+    fn lease_call(
+        &self,
+        request: LeaseRequest,
+        deadline: Instant,
+    ) -> std::result::Result<LeaseReply, Refusal> {
+        {
+            let mut state = self.shared.lock();
+            if state.worker_gone {
+                return Err(Refusal::Unavailable);
+            }
+            if let LeaseRequest::Prepare(_) = request {
+                // The gate closes before the fence, so no copy can slip past it.
+                state.gated = true;
+            }
+            state.lease_reply = None;
+            state.lease_request = Some((request, deadline));
         }
-        self.shared.lock().stop = Stop::Detach(deadline);
         self.wake();
-        if let Some(worker) = self.worker.take() {
-            worker
-                .join()
-                .map_err(|_| anyhow!("clipboard publisher controller panicked"))?;
+        // The worker bounds its own exchange by `deadline`; the margin covers its reply.
+        let answered = self.shared.wait_until(deadline + FRAME_DEADLINE, |state| {
+            state.worker_gone || state.lease_reply.is_some()
+        });
+        let mut state = self.shared.lock();
+        match state.lease_reply.take() {
+            Some(reply) => reply,
+            None if answered => Err(Refusal::Unavailable),
+            None => Err(Refusal::TimedOut),
         }
-        self.shared
-            .lock()
-            .handoff
-            .take()
-            .context("no clipboard publisher was running to hand off")
     }
 
-    /// Take over a publisher another controller handed off. Unit tests adopt through
-    /// `adopt_scripted`; the graphical fixtures use this.
     #[cfg_attr(
-        not(feature = "attachment-test-support"),
-        expect(dead_code, reason = "handoff seam for the #333 restart coordinator")
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
     )]
-    pub(crate) fn adopt(
-        executable: PathBuf,
-        context: DesktopContext,
-        handoff: PublisherHandoff,
-    ) -> Result<Self> {
-        Self::start(Worker::new(
-            Launcher::Executable(executable),
-            context,
-            Some(handoff),
-        )?)
+    /// Close the write gate, settle strictly and prepare a lease on the live publisher.
+    /// Copies made from now on are held until [`Self::cancel_lease`]. On any refusal the gate
+    /// stays closed, so a first copy cannot spawn a publisher after a lease-free decision;
+    /// cancel to reopen it.
+    pub(crate) fn prepare_lease(
+        &self,
+        operation: uuid::Uuid,
+        grace: Duration,
+        endpoint_root: &Path,
+        deadline: Instant,
+    ) -> Result<PublisherLease> {
+        let request = PrepareRequest {
+            operation,
+            nonce: lease::new_nonce()?,
+            grace_ms: lease::grace_ms(grace),
+            endpoint_root: endpoint_root.to_owned(),
+        };
+        match self.lease_call(LeaseRequest::Prepare(request), deadline)? {
+            LeaseReply::Prepared(lease) => Ok(lease),
+            LeaseReply::Done => Err(Refusal::Unavailable.into()),
+        }
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
+    )]
+    /// End a prepared lease (or a refused preparation) and send the held copies in their
+    /// order. Refused once the publisher recorded ReleaseForExec.
+    pub(crate) fn cancel_lease(&self, deadline: Instant) -> Result<()> {
+        self.lease_call(LeaseRequest::Cancel, deadline)?;
+        Ok(())
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
+    )]
+    /// Hand the publisher to the exec: record ReleaseForExec for #361's record at
+    /// `original_record`, then stop this controller without Shutdown. The publisher is never
+    /// reaped or killed by this process afterwards. Refused with [`Refusal::NewerWrite`] while
+    /// a copy made during preparation is held.
+    pub(crate) fn release_for_exec(
+        &self,
+        original_record: &Path,
+        source_client: ClientId,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.lease_call(
+            LeaseRequest::Release(ReleaseRequest {
+                original_record: original_record.to_owned(),
+                source_client: source_client.get(),
+            }),
+            deadline,
+        )?;
+        anyhow::ensure!(
+            self.shared
+                .wait_until(deadline + FRAME_DEADLINE, |state| state.worker_gone),
+            "the clipboard publisher controller did not stop after release"
+        );
+        Ok(())
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
+    )]
+    /// On an adopted controller: end the lease, so ordinary Idle and Shutdown resume.
+    /// Idempotent.
+    pub(crate) fn close_recovery(&self, deadline: Instant) -> Result<()> {
+        self.lease_call(LeaseRequest::Close, deadline)?;
+        Ok(())
     }
 }
 
@@ -713,10 +1450,39 @@ impl Drop for PublisherHandle {
     }
 }
 
+/// How a controller supervises its publisher process.
+pub(crate) enum Supervisor {
+    /// A scripted test publisher: no process to reap.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "scripted publishers exist only in tests")
+    )]
+    Scripted,
+    /// The controller spawned it and reaps it by pid.
+    Child(Pid),
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
+    )]
+    /// An adopting controller: signals through the pidfd from `SO_PEERPIDFD`, and waits only
+    /// if the publisher is its own child (after a same-pid exec). A pid-based kill could
+    /// otherwise reach a reused pid.
+    Pidfd { pid: Pid, pidfd: OwnedFd },
+}
+
+impl Supervisor {
+    fn pid(&self) -> Option<u32> {
+        match self {
+            // A scripted publisher runs in this process.
+            Self::Scripted => Some(std::process::id()),
+            Self::Child(pid) | Self::Pidfd { pid, .. } => Some(pid.as_raw() as u32),
+        }
+    }
+}
+
 /// A running publisher as its controller sees it.
 struct Running {
-    /// None only for a scripted test publisher, which has no process to reap.
-    pid: Option<Pid>,
+    supervisor: Supervisor,
     control: UnixStream,
     reader: FrameReader,
     /// Sent writes awaiting Written: frame id, target and generation.
@@ -727,6 +1493,18 @@ struct Running {
 }
 
 impl Running {
+    fn new(supervisor: Supervisor, control: UnixStream, reader: FrameReader) -> Self {
+        Self {
+            supervisor,
+            control,
+            reader,
+            in_flight: Vec::new(),
+            last_sent: 0,
+            idle: None,
+            settle_sent: false,
+        }
+    }
+
     /// The publisher reported Idle for the last write sent, and every sent write is answered.
     fn idle_after_last_write(&self) -> bool {
         self.idle == Some(self.last_sent) && self.in_flight.is_empty()
@@ -749,14 +1527,12 @@ struct Worker {
     wake_receiver: UnixStream,
     running: Option<Running>,
     next_id: u32,
+    /// The publisher was released for exec: stop without Shutdown.
+    released: bool,
 }
 
 impl Worker {
-    fn new(
-        launcher: Launcher,
-        context: DesktopContext,
-        handoff: Option<PublisherHandoff>,
-    ) -> Result<Self> {
+    fn new(launcher: Launcher, context: DesktopContext) -> Result<Self> {
         let (wake_sender, wake_receiver) =
             UnixStream::pair().context("create clipboard publisher wake")?;
         wake_sender
@@ -765,7 +1541,7 @@ impl Worker {
         wake_receiver
             .set_nonblocking(true)
             .context("make publisher wake nonblocking")?;
-        let mut worker = Self {
+        Ok(Self {
             launcher,
             context,
             shared: Arc::new(Shared {
@@ -776,58 +1552,11 @@ impl Worker {
             wake_receiver,
             running: None,
             next_id: 1,
-        };
-        if let Some(handoff) = handoff {
-            worker.adopt(handoff)?;
-        }
-        Ok(worker)
+            released: false,
+        })
     }
 
-    fn adopt(&mut self, handoff: PublisherHandoff) -> Result<()> {
-        let mut control = UnixStream::from(handoff.control);
-        control
-            .set_nonblocking(true)
-            .context("make clipboard control nonblocking")?;
-        // A scripted test publisher hands off pid 0, which has no process to reap.
-        let pid = (handoff.pid != 0).then(|| Pid::from_raw(handoff.pid as i32));
-        let until = Instant::now() + FRAME_DEADLINE;
-        let result = (|| {
-            protocol::write_frame(&mut control, &Frame::new(Kind::Adopt, 0, 0, vec![]), until)?;
-            let mut reader = FrameReader::default();
-            loop {
-                let frame = protocol::read_frame(&mut control, &mut reader, until)?;
-                // Lost and Idle replies may have queued while no controller was attached.
-                if frame.kind == Kind::Ready {
-                    anyhow::ensure!(
-                        frame.id == handoff.pid,
-                        "the adopted clipboard publisher reported another process"
-                    );
-                    return Ok(reader);
-                }
-            }
-        })();
-        match result {
-            Ok(reader) => {
-                self.shared.lock().pid = Some(handoff.pid);
-                self.running = Some(Running {
-                    pid,
-                    control,
-                    reader,
-                    in_flight: Vec::new(),
-                    last_sent: 0,
-                    idle: None,
-                    settle_sent: false,
-                });
-                Ok(())
-            },
-            Err(error) => {
-                reap(pid, Duration::ZERO);
-                Err(error.context("adopt the clipboard publisher"))
-            },
-        }
-    }
-
-    fn launch(&self) -> Result<(UnixStream, Option<Pid>)> {
+    fn launch(&self) -> Result<(UnixStream, Supervisor)> {
         #[cfg_attr(
             not(test),
             expect(
@@ -838,7 +1567,7 @@ impl Worker {
         let executable = match &self.launcher {
             Launcher::Executable(executable) => executable,
             #[cfg(test)]
-            Launcher::Scripted(launch) => return Ok((launch(), None)),
+            Launcher::Scripted(launch) => return Ok((launch(), Supervisor::Scripted)),
         };
         let (control, peer) = UnixStream::pair().context("create clipboard publisher channel")?;
         let mut command = Command::new(executable);
@@ -869,13 +1598,13 @@ impl Worker {
         }
         let child = command.spawn().context("start the clipboard publisher")?;
         let pid = Pid::from_raw(child.id() as i32);
-        // The controller reaps by pid, as an adopting controller must.
+        // The controller reaps by pid.
         drop(child);
-        Ok((control, Some(pid)))
+        Ok((control, Supervisor::Child(pid)))
     }
 
     fn spawn(&mut self) -> Result<()> {
-        let (mut control, pid) = self.launch()?;
+        let (mut control, supervisor) = self.launch()?;
         let until = Instant::now() + FRAME_DEADLINE;
         let started = (|| -> Result<FrameReader> {
             control
@@ -897,21 +1626,13 @@ impl Worker {
         })();
         match started {
             Ok(reader) => {
-                self.shared.lock().pid = pid.map(|pid| pid.as_raw() as u32);
-                self.running = Some(Running {
-                    pid,
-                    control,
-                    reader,
-                    in_flight: Vec::new(),
-                    last_sent: 0,
-                    idle: None,
-                    settle_sent: false,
-                });
+                self.shared.lock().pid = supervisor.pid();
+                self.running = Some(Running::new(supervisor, control, reader));
                 Ok(())
             },
             Err(error) => {
                 drop(control);
-                reap(pid, SHUTDOWN_GRACE);
+                reap(supervisor, SHUTDOWN_GRACE);
                 Err(error)
             },
         }
@@ -922,7 +1643,7 @@ impl Worker {
         let Some(running) = self.running.take() else {
             return;
         };
-        reap(running.pid, SHUTDOWN_GRACE);
+        reap(running.supervisor, SHUTDOWN_GRACE);
         let failed = !running.in_flight.is_empty();
         for (_, target, generation) in running.in_flight {
             self.shared.acknowledge(target, generation);
@@ -931,6 +1652,7 @@ impl Worker {
         let owned = state.owned != 0;
         state.owned = 0;
         state.pid = None;
+        state.leased = false;
         if state.settle_requested {
             state.settle_requested = false;
             state.settle_reply = Some(0);
@@ -1053,7 +1775,7 @@ impl Worker {
             );
             let in_flight = std::mem::take(&mut running.in_flight);
             drop(running.control);
-            reap(running.pid, SHUTDOWN_GRACE);
+            reap(running.supervisor, SHUTDOWN_GRACE);
             for (_, target, generation) in in_flight {
                 self.shared.acknowledge(target, generation);
             }
@@ -1061,33 +1783,238 @@ impl Worker {
         let mut state = self.shared.lock();
         state.pid = None;
         state.owned = 0;
+        state.leased = false;
+    }
+
+    // ----- lease steps, run on this worker thread with a bounded exchange -----
+
+    /// Send one frame on the publisher's channel.
+    fn send(&mut self, frame: &Frame, deadline: Instant) -> std::result::Result<(), Refusal> {
+        let Some(running) = self.running.as_mut() else {
+            return Err(Refusal::Unavailable);
+        };
+        if let Err(error) = protocol::write_frame(&mut running.control, frame, deadline) {
+            self.lost_publisher(&format!("{error:#}"));
+            return Err(Refusal::Unavailable);
+        }
+        Ok(())
+    }
+
+    /// The next reply before `deadline`. A timeout leaves the publisher running.
+    fn next_reply(&mut self, deadline: Instant) -> std::result::Result<Frame, Refusal> {
+        loop {
+            let Some(running) = self.running.as_mut() else {
+                return Err(Refusal::Unavailable);
+            };
+            match running.reader.poll(&mut running.control, Instant::now()) {
+                Ok(Next::Frame(frame)) => return Ok(frame),
+                Ok(Next::Partial) => {
+                    if Instant::now() >= deadline {
+                        return Err(Refusal::TimedOut);
+                    }
+                    let _ = protocol::wait(&running.control, PollFlags::POLLIN, deadline);
+                },
+                Ok(Next::Closed) => {
+                    self.lost_publisher("its channel closed");
+                    return Err(Refusal::Unavailable);
+                },
+                Err(error) => {
+                    self.lost_publisher(&format!("{error:#}"));
+                    return Err(Refusal::Unavailable);
+                },
+            }
+        }
+    }
+
+    /// Read replies until one of `kinds`; every other reply is handled as usual.
+    fn await_reply(
+        &mut self,
+        kinds: &[Kind],
+        deadline: Instant,
+    ) -> std::result::Result<Frame, Refusal> {
+        loop {
+            let frame = self.next_reply(deadline)?;
+            if kinds.contains(&frame.kind) {
+                return Ok(frame);
+            }
+            self.handle_reply(frame);
+        }
+    }
+
+    /// The strict handoff fence: every sent write answered, then a Settled from the very
+    /// publisher this controller started or adopted. A lost publisher, another pid or a
+    /// stopped worker is [`Refusal::Unavailable`], unlike the ordinary settle.
+    fn fence(&mut self, deadline: Instant) -> std::result::Result<(), Refusal> {
+        let expected = self
+            .running
+            .as_ref()
+            .ok_or(Refusal::NothingToTransfer)?
+            .supervisor
+            .pid();
+        while self
+            .running
+            .as_ref()
+            .is_some_and(|running| !running.in_flight.is_empty())
+        {
+            let frame = self.next_reply(deadline)?;
+            self.handle_reply(frame);
+        }
+        self.send(&Frame::new(Kind::Settle, 0, 0, vec![]), deadline)?;
+        let settled = self.await_reply(&[Kind::Settled], deadline)?;
+        if let Some(running) = self.running.as_mut() {
+            running.settle_sent = false;
+        }
+        let owned = settled.payload.first().copied().unwrap_or(0);
+        let transfers = settled.payload.get(1).copied().unwrap_or(0);
+        {
+            let mut state = self.shared.lock();
+            state.owned = owned;
+            // A concurrent ordinary settle sees the same answer.
+            if state.settle_requested {
+                state.settle_requested = false;
+                state.settle_reply = Some(owned);
+                self.shared.changed.notify_all();
+            }
+        }
+        if Some(settled.id) != expected {
+            return Err(Refusal::Unavailable);
+        }
+        if owned == 0 && transfers == 0 {
+            return Err(Refusal::NothingToTransfer);
+        }
+        Ok(())
+    }
+
+    fn lease_step(
+        &mut self,
+        request: LeaseRequest,
+        deadline: Instant,
+    ) -> std::result::Result<LeaseReply, Refusal> {
+        match request {
+            LeaseRequest::Prepare(prepare) => {
+                if self.shared.lock().leased {
+                    return Err(Refusal::Busy);
+                }
+                self.fence(deadline)?;
+                let expected = self
+                    .running
+                    .as_ref()
+                    .and_then(|running| running.supervisor.pid());
+                let frame =
+                    lease::json_frame(Kind::Prepare, &prepare).map_err(|_| Refusal::Mismatch)?;
+                self.send(&frame, deadline)?;
+                let reply = self.await_reply(&[Kind::Prepared, Kind::LeaseRefused], deadline)?;
+                if reply.kind == Kind::LeaseRefused {
+                    return Err(lease::decode_refusal(&reply));
+                }
+                let prepared: PublisherLease =
+                    lease::decode(&reply).map_err(|_| Refusal::Unavailable)?;
+                if prepared.operation != prepare.operation
+                    || prepared.nonce != prepare.nonce
+                    || expected.is_some_and(|pid| pid != prepared.publisher.pid)
+                {
+                    return Err(Refusal::Mismatch);
+                }
+                self.shared.lock().leased = true;
+                Ok(LeaseReply::Prepared(prepared))
+            },
+            LeaseRequest::Cancel => {
+                let leased = self.shared.lock().leased;
+                if leased && self.running.is_some() {
+                    self.send(&Frame::new(Kind::Cancel, 0, 0, vec![]), deadline)?;
+                    let reply =
+                        self.await_reply(&[Kind::Cancelled, Kind::LeaseRefused], deadline)?;
+                    if reply.kind == Kind::LeaseRefused {
+                        return Err(lease::decode_refusal(&reply));
+                    }
+                }
+                let mut state = self.shared.lock();
+                state.leased = false;
+                // The held copies go out from the next turn, in their existing order.
+                state.gated = false;
+                Ok(LeaseReply::Done)
+            },
+            LeaseRequest::Release(release) => {
+                {
+                    let state = self.shared.lock();
+                    if !state.leased {
+                        return Err(Refusal::Busy);
+                    }
+                    if state.pending.iter().any(Option::is_some) {
+                        return Err(Refusal::NewerWrite);
+                    }
+                }
+                let frame = lease::json_frame(Kind::ReleaseForExec, &release)
+                    .map_err(|_| Refusal::Mismatch)?;
+                self.send(&frame, deadline)?;
+                let reply = self.await_reply(&[Kind::Released, Kind::LeaseRefused], deadline)?;
+                if reply.kind == Kind::LeaseRefused {
+                    return Err(lease::decode_refusal(&reply));
+                }
+                // Closing the channel now means exec to the publisher. It is never reaped or
+                // killed from here: a same-pid exec keeps it this process's child.
+                if let Some(running) = self.running.take() {
+                    drop(running.control);
+                }
+                self.released = true;
+                let mut state = self.shared.lock();
+                state.pid = None;
+                state.leased = false;
+                Ok(LeaseReply::Done)
+            },
+            LeaseRequest::Close => {
+                if self.running.is_some() {
+                    self.send(&Frame::new(Kind::CloseRecovery, 0, 0, vec![]), deadline)?;
+                    let reply = self.await_reply(&[Kind::Closed, Kind::LeaseRefused], deadline)?;
+                    if reply.kind == Kind::LeaseRefused {
+                        return Err(lease::decode_refusal(&reply));
+                    }
+                }
+                self.shared.lock().leased = false;
+                Ok(LeaseReply::Done)
+            },
+        }
     }
 
     fn run(mut self) {
         loop {
-            let (writes, settle, stop) = {
+            let (writes, settle, stop, lease_request) = {
                 let mut state = self.shared.lock();
-                let writes: Vec<_> = TARGETS
-                    .into_iter()
-                    .filter_map(|target| {
-                        state.pending[index(target)]
-                            .take()
-                            .map(|(generation, data)| (target, generation, data))
-                    })
-                    .collect();
+                let writes: Vec<_> = if state.gated {
+                    Vec::new()
+                } else {
+                    TARGETS
+                        .into_iter()
+                        .filter_map(|target| {
+                            state.pending[index(target)]
+                                .take()
+                                .map(|(generation, data)| (target, generation, data))
+                        })
+                        .collect()
+                };
                 let stop = std::mem::take(&mut state.stop);
-                (writes, state.settle_requested, stop)
+                (
+                    writes,
+                    state.settle_requested,
+                    stop,
+                    state.lease_request.take(),
+                )
             };
-            match stop {
-                Stop::Running => {},
-                Stop::Shutdown => {
-                    self.shutdown();
+            if let Stop::Shutdown = stop {
+                self.shutdown();
+                break;
+            }
+            if let Some((request, deadline)) = lease_request {
+                let reply = self.lease_step(request, deadline);
+                let mut state = self.shared.lock();
+                state.lease_reply = Some(reply);
+                self.shared.changed.notify_all();
+                drop(state);
+                if self.released {
+                    // Released for exec: stop without Shutdown.
                     break;
-                },
-                Stop::Detach(deadline) => {
-                    self.detach(deadline);
-                    break;
-                },
+                }
+                continue;
             }
             for (target, generation, data) in writes {
                 self.send_write(target, generation, data);
@@ -1114,7 +2041,8 @@ impl Worker {
                 }
             }
             // Shut down only for an Idle that names the last write sent while nothing is
-            // queued: a stale Idle is ignored and the newer write is served.
+            // queued and no lease is prepared or held: a stale Idle is ignored and the newer
+            // write is served.
             let idle = self
                 .running
                 .as_ref()
@@ -1122,7 +2050,10 @@ impl Worker {
             if idle {
                 let queued = {
                     let state = self.shared.lock();
-                    state.pending.iter().any(Option::is_some) || state.settle_requested
+                    state.pending.iter().any(Option::is_some)
+                        || state.settle_requested
+                        || state.gated
+                        || state.leased
                 };
                 if !queued {
                     self.shutdown();
@@ -1154,36 +2085,22 @@ impl Worker {
         state.worker_gone = true;
         self.shared.changed.notify_all();
     }
+}
 
-    fn detach(&mut self, deadline: Duration) {
-        let Some(mut running) = self.running.take() else {
-            return;
-        };
-        let millis = u32::try_from(deadline.as_millis()).unwrap_or(u32::MAX);
-        if let Err(error) = protocol::write_frame(
-            &mut running.control,
-            &Frame::new(Kind::Handoff, 0, millis, vec![]),
-            Instant::now() + FRAME_DEADLINE,
-        ) {
-            report!("could not hand off the clipboard publisher: {:#}", error);
-            drop(running.control);
-            reap(running.pid, SHUTDOWN_GRACE);
-            return;
-        }
-        let mut state = self.shared.lock();
-        state.pid = None;
-        state.handoff = Some(PublisherHandoff {
-            control: running.control.into(),
-            pid: running.pid.map_or(0, |pid| pid.as_raw() as u32),
-        });
+/// Wait up to `grace` for the publisher to exit, then kill it; reaps it when it is this
+/// process's child.
+fn reap(supervisor: Supervisor, grace: Duration) {
+    match supervisor {
+        Supervisor::Scripted => {},
+        Supervisor::Child(pid) => reap_child(pid, grace),
+        // A claimant in the publisher's own process (the in-process lease tests) never
+        // signals itself.
+        Supervisor::Pidfd { pid, .. } if pid == nix::unistd::getpid() => {},
+        Supervisor::Pidfd { pidfd, .. } => reap_pidfd(&pidfd, grace),
     }
 }
 
-/// Wait up to `grace` for `pid` to exit, then kill it; always reaps it.
-fn reap(pid: Option<Pid>, grace: Duration) {
-    let Some(pid) = pid else {
-        return;
-    };
+fn reap_child(pid: Pid, grace: Duration) {
     let deadline = Instant::now() + grace;
     loop {
         match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
@@ -1199,6 +2116,46 @@ fn reap(pid: Option<Pid>, grace: Duration) {
             // Exited (or already reaped).
             _ => return,
         }
+    }
+}
+
+/// A pidfd becomes readable when its process exits.
+fn pidfd_exited(pidfd: &OwnedFd, until: Instant) -> bool {
+    loop {
+        match protocol::wait(pidfd, PollFlags::POLLIN, until) {
+            Ok(true) => return true,
+            Ok(false) if Instant::now() < until => {},
+            _ => return false,
+        }
+    }
+}
+
+fn reap_pidfd(pidfd: &OwnedFd, grace: Duration) {
+    if !pidfd_exited(pidfd, Instant::now() + grace) {
+        // SAFETY: pidfd_send_signal reads only its arguments; a null info is allowed.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            );
+        }
+        if !pidfd_exited(pidfd, Instant::now() + SHUTDOWN_GRACE) {
+            return;
+        }
+    }
+    // Reap it only if it is this process's own child; anyone else's waitid is ECHILD.
+    // SAFETY: waitid writes only the siginfo it is given.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PIDFD,
+            pidfd.as_raw_fd() as libc::id_t,
+            &raw mut info,
+            libc::WEXITED | libc::WNOHANG,
+        );
     }
 }
 

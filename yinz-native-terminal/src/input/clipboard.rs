@@ -26,8 +26,15 @@ pub struct Clipboard {
     source: super::clipboard_helper::Source,
     #[cfg(target_os = "linux")]
     binding: Option<super::clipboard_context::Binding>,
+    /// The display server behind the window's own connection, when it can be named.
+    #[cfg(target_os = "linux")]
+    server: Option<super::clipboard_publisher::lease::ProcessIdentity>,
     #[cfg(target_os = "linux")]
     publisher: PublisherMode,
+    /// The window carries a publisher lease (#333): until it adopts the leased publisher or
+    /// abandons the lease, copies are held in [`Backend::Held`] and no other owner starts.
+    #[cfg(target_os = "linux")]
+    awaiting: bool,
 }
 
 /// The opt-in publisher setting and the executable that serves it.
@@ -89,6 +96,14 @@ enum Backend {
         handle: Box<super::clipboard_publisher::PublisherHandle>,
         context: super::clipboard_context::DesktopContext,
     },
+    /// A lease-carrying window before Activate: the newest copy per target, in submission
+    /// order, waits for the adopted publisher. Nothing here owns a desktop selection, so a
+    /// copy made while the claim is provisional cannot start a competing owner.
+    #[cfg(target_os = "linux")]
+    Held {
+        copies: [Option<(u64, String)>; 2],
+        next: u64,
+    },
 }
 
 fn system_or_memory() -> Backend {
@@ -128,11 +143,15 @@ impl Clipboard {
             #[cfg(target_os = "linux")]
             binding: None,
             #[cfg(target_os = "linux")]
+            server: None,
+            #[cfg(target_os = "linux")]
             publisher: PublisherMode {
                 enabled: false,
                 executable: super::clipboard_publisher::running_image(),
                 fallback: false,
             },
+            #[cfg(target_os = "linux")]
+            awaiting: false,
         }
     }
 
@@ -140,15 +159,119 @@ impl Clipboard {
     /// paste reads use this context from now on; with the publisher enabled, copies go to
     /// a publisher serving exactly this context.
     #[cfg(target_os = "linux")]
-    pub(crate) fn bind(&mut self, binding: super::clipboard_context::Binding, publisher: bool) {
+    pub(crate) fn bind(
+        &mut self,
+        binding: super::clipboard_context::Binding,
+        server: Option<super::clipboard_publisher::lease::ProcessIdentity>,
+        publisher: bool,
+    ) {
         use super::clipboard_context::Binding;
         self.source = match &binding {
             Binding::Bound(context) => context.source(),
             Binding::Refused(_) => super::clipboard_helper::Source::Unknown,
         };
         self.binding = Some(binding);
+        self.server = server;
         self.publisher.enabled = publisher;
         self.apply_mode();
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
+    )]
+    /// Mark this window as carrying a publisher lease, before it binds: its copies are held
+    /// until [`Self::adopt`] or [`Self::abandon_adoption`].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn await_adoption(&mut self) {
+        self.awaiting = true;
+        self.apply_mode();
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
+    )]
+    /// The desktop identity a lease claim presents: the bound context and the display server
+    /// behind the window's own connection. `None` makes the window ineligible for a lease.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn desktop_identity(
+        &self,
+    ) -> Option<super::clipboard_publisher::lease::DesktopIdentity> {
+        match (&self.binding, self.server) {
+            (Some(super::clipboard_context::Binding::Bound(context)), Some(server)) => {
+                Some(super::clipboard_publisher::lease::DesktopIdentity {
+                    context: context.clone(),
+                    server,
+                })
+            },
+            _ => None,
+        }
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
+    )]
+    /// Install the activated leased publisher. It never spawns a second publisher or falls
+    /// back to an in-process provider for this window. Copies held while awaiting go to it in
+    /// their order.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn adopt(
+        &mut self,
+        handle: super::clipboard_publisher::PublisherHandle,
+        context: super::clipboard_context::DesktopContext,
+    ) {
+        let held = self.take_held();
+        self.awaiting = false;
+        self.backend = Backend::Publisher {
+            handle: Box::new(handle),
+            context,
+        };
+        self.publisher.fallback = false;
+        for (target, text) in held {
+            self.write(target, &text);
+        }
+    }
+
+    /// Give up a lease this window will not adopt: bind as an ordinary window, then send the
+    /// held copies there in their order.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "lease abandonment seam for the #257 restart coordinator"
+        )
+    )]
+    pub(crate) fn abandon_adoption(&mut self) {
+        if !self.awaiting {
+            return;
+        }
+        let held = self.take_held();
+        self.awaiting = false;
+        self.backend = memory();
+        self.publisher.fallback = true;
+        self.apply_mode();
+        for (target, text) in held {
+            self.write(target, &text);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_held(&mut self) -> Vec<(ClipboardTarget, String)> {
+        let Backend::Held { copies, .. } = &mut self.backend else {
+            return Vec::new();
+        };
+        let mut held: Vec<_> = [ClipboardTarget::Regular, ClipboardTarget::Primary]
+            .into_iter()
+            .zip(copies.iter_mut())
+            .filter_map(|(target, slot)| slot.take().map(|(order, text)| (order, target, text)))
+            .collect();
+        held.sort_by_key(|(order, ..)| *order);
+        held.into_iter()
+            .map(|(_, target, text)| (target, text))
+            .collect()
     }
 
     /// Serve publisher processes from `executable` instead of the running image.
@@ -173,6 +296,17 @@ impl Clipboard {
     #[cfg(target_os = "linux")]
     fn apply_mode(&mut self) {
         use super::clipboard_context::Binding;
+        if self.awaiting {
+            if !matches!(self.backend, Backend::Held { .. }) {
+                // The in-process provider stops owning before the leased publisher arrives.
+                self.backend = Backend::Held {
+                    copies: [None, None],
+                    next: 0,
+                };
+            }
+            log::info!("native clipboard binding awaits a leased publisher");
+            return;
+        }
         let Some(binding) = self.binding.clone() else {
             return;
         };
@@ -290,6 +424,16 @@ impl Clipboard {
             handle.submit(target, text);
             return;
         }
+        #[cfg(target_os = "linux")]
+        if let Backend::Held { copies, next } = &mut self.backend {
+            let slot = match target {
+                ClipboardTarget::Regular => 0,
+                ClipboardTarget::Primary => 1,
+            };
+            *next += 1;
+            copies[slot] = Some((*next, text.to_owned()));
+            return;
+        }
         match target {
             ClipboardTarget::Primary if cfg!(freedesktop) => self.set_primary(text),
             _ => self.set(text),
@@ -302,6 +446,11 @@ impl Clipboard {
         #[cfg(target_os = "linux")]
         if let Backend::Publisher { handle, context } = &self.backend {
             return publisher_paste(handle, context, target, &self.publisher.executable);
+        }
+        #[cfg(target_os = "linux")]
+        if let Backend::Held { .. } = &self.backend {
+            report!("the clipboard is being handed to this window; nothing was pasted");
+            return PasteRead::Now(None);
         }
         PasteRead::Now(match target {
             ClipboardTarget::Primary if cfg!(freedesktop) => self.get_primary(),
@@ -340,7 +489,9 @@ impl Clipboard {
                 clipboard.push_str(text);
             },
             #[cfg(target_os = "linux")]
-            Backend::Publisher { handle, .. } => handle.submit(ClipboardTarget::Regular, text),
+            Backend::Publisher { .. } | Backend::Held { .. } => {
+                self.write(ClipboardTarget::Regular, text)
+            },
         }
     }
 
@@ -351,7 +502,7 @@ impl Clipboard {
             Backend::System(clipboard) => reported(clipboard.get_text(), true),
             Backend::Memory { clipboard, .. } => (!clipboard.is_empty()).then(|| clipboard.clone()),
             #[cfg(target_os = "linux")]
-            Backend::Publisher { .. } => None,
+            Backend::Publisher { .. } | Backend::Held { .. } => None,
         }
     }
 
@@ -360,7 +511,7 @@ impl Clipboard {
             Backend::System(clipboard) => primary_text(clipboard),
             Backend::Memory { primary, .. } => (!primary.is_empty()).then(|| primary.clone()),
             #[cfg(target_os = "linux")]
-            Backend::Publisher { .. } => None,
+            Backend::Publisher { .. } | Backend::Held { .. } => None,
         }
     }
 
@@ -372,7 +523,9 @@ impl Clipboard {
                 primary.push_str(text);
             },
             #[cfg(target_os = "linux")]
-            Backend::Publisher { handle, .. } => handle.submit(ClipboardTarget::Primary, text),
+            Backend::Publisher { .. } | Backend::Held { .. } => {
+                self.write(ClipboardTarget::Primary, text)
+            },
         }
     }
 
@@ -388,6 +541,12 @@ impl Clipboard {
     #[cfg(all(target_os = "linux", feature = "attachment-test-support"))]
     pub(crate) fn in_memory_mode(&self) -> bool {
         matches!(self.backend, Backend::Memory { .. })
+    }
+
+    /// Whether copies are held for a leased publisher this window has not adopted yet.
+    #[cfg(all(target_os = "linux", any(test, feature = "attachment-test-support")))]
+    pub(crate) fn holding(&self) -> bool {
+        matches!(self.backend, Backend::Held { .. })
     }
 }
 

@@ -18,7 +18,7 @@ pub(crate) const ZWLR_DATA_CONTROL: &str = "zwlr_data_control_manager_v1";
 /// Where the window's clipboard is served and read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "backend")]
-pub(crate) enum DesktopContext {
+pub enum DesktopContext {
     X11 {
         /// A DISPLAY value that reaches the window's X server.
         display: String,
@@ -370,11 +370,18 @@ pub(crate) fn probe_wayland(connection: &wayland_client::Connection) -> Result<W
     })
 }
 
-/// Bind the clipboard of a window whose event loop is `event_loop`.
+/// Bind the clipboard of a window whose event loop is `event_loop`. Also returns the display
+/// server behind the window's own connection, from `SO_PEERCRED` on the descriptor this
+/// already inspects, without a protocol round trip. `None` (TCP, an unnamed peer, another pid
+/// namespace or an unreadable start time) makes the window ineligible for a publisher lease
+/// and changes nothing else.
 pub(crate) fn bind_window(
     event_loop: &winit::event_loop::ActiveEventLoop,
     env: &DisplayEnv,
-) -> Binding {
+) -> (
+    Binding,
+    Option<crate::input::clipboard_publisher::lease::ProcessIdentity>,
+) {
     use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
     let backend = if winit::platform::x11::ActiveEventLoopExtX11::is_x11(event_loop) {
         WindowBackend::X11
@@ -383,7 +390,12 @@ pub(crate) fn bind_window(
     };
     let handle = match event_loop.display_handle() {
         Ok(handle) => handle.as_raw(),
-        Err(error) => return Binding::Refused(format!("no display handle: {error}")),
+        Err(error) => {
+            return (
+                Binding::Refused(format!("no display handle: {error}")),
+                None,
+            )
+        },
     };
     match (backend, handle) {
         (WindowBackend::Wayland, RawDisplayHandle::Wayland(handle)) => {
@@ -396,21 +408,42 @@ pub(crate) fn bind_window(
                 )
             };
             let connection = wayland_client::Connection::from_backend(backend);
-            let peer = peer_of(connection.backend().poll_fd());
+            let display = connection.backend();
+            let fd = display.poll_fd();
+            let peer = peer_of(fd);
+            let server = crate::input::clipboard_publisher::display_server_of(fd);
             let globals = probe_wayland(&connection);
-            derive(WindowBackend::Wayland, peer, env, Some(globals))
+            (
+                derive(WindowBackend::Wayland, peer, env, Some(globals)),
+                server,
+            )
         },
         (WindowBackend::X11, RawDisplayHandle::Xlib(handle)) => {
             let Some(display) = handle.display else {
-                return Binding::Refused("winit exposed no Xlib display".into());
+                return (
+                    Binding::Refused("winit exposed no Xlib display".into()),
+                    None,
+                );
             };
-            derive(WindowBackend::X11, xlib_peer(display), env, None)
+            match xlib_fd(display) {
+                Ok(fd) => {
+                    // SAFETY: the descriptor stays open for as long as winit's display, which
+                    // outlives this synchronous inspection.
+                    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+                    let server = crate::input::clipboard_publisher::display_server_of(fd);
+                    (derive(WindowBackend::X11, peer_of(fd), env, None), server)
+                },
+                Err(error) => (derive(WindowBackend::X11, Err(error), env, None), None),
+            }
         },
-        (_, other) => Binding::Refused(format!("unexpected display handle {other:?}")),
+        (_, other) => (
+            Binding::Refused(format!("unexpected display handle {other:?}")),
+            None,
+        ),
     }
 }
 
-fn xlib_peer(display: std::ptr::NonNull<std::ffi::c_void>) -> Result<Peer> {
+fn xlib_fd(display: std::ptr::NonNull<std::ffi::c_void>) -> Result<std::os::fd::RawFd> {
     let xlib = x11_dl::xlib::Xlib::open().context("load Xlib for the window's display")?;
     // SAFETY: winit's live Xlib display; XConnectionNumber only reads its descriptor.
     let fd = unsafe { (xlib.XConnectionNumber)(display.as_ptr().cast()) };
@@ -418,9 +451,7 @@ fn xlib_peer(display: std::ptr::NonNull<std::ffi::c_void>) -> Result<Peer> {
         fd >= 0,
         "the window's X11 display has no connection descriptor"
     );
-    // SAFETY: the descriptor stays open for as long as winit's display, which outlives
-    // this synchronous inspection.
-    peer_of(unsafe { BorrowedFd::borrow_raw(fd) })
+    Ok(fd)
 }
 
 #[cfg(test)]

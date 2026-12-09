@@ -1255,3 +1255,76 @@ fn native_input_check_support_reports_why_an_executable_is_unsupported() {
         .check_support()
         .unwrap();
 }
+
+/// #333's lease launchers probe both images for the publisher lease exactly, as for native
+/// input; any other answer is UnsupportedPublisher and nothing is released.
+#[test]
+fn native_input_publisher_lease_probe_is_exact() {
+    let root = tempfile::tempdir().unwrap();
+    let probe = |name: &str, body: &str| -> Result<()> {
+        let path = root.path().join(name);
+        yinz_test_support::write_warm_script(&path, body);
+        PinnedExecutable::open(&path)
+            .unwrap()
+            .check_publisher_lease_support()
+    };
+    let unsupported = |result: Result<()>| match refusal(result) {
+        NativeInputError::UnsupportedPublisher(report) => report,
+        other => panic!("expected an unsupported publisher, got {other:?}"),
+    };
+    let older = unsupported(probe(
+        "older",
+        "echo \"error: unexpected argument '$1' found\" >&2\nexit 2",
+    ));
+    assert_eq!(older.exit_code, Some(2));
+    assert_eq!(
+        older.stderr,
+        "error: unexpected argument '--native-clipboard-publisher-support' found\n"
+    );
+    let plain = probe(
+        "plain",
+        "echo 'Error: this build does not support the native clipboard publisher lease' >&2\nexit 1",
+    );
+    let report = entry_failure_report(plain.as_ref().unwrap_err());
+    assert_eq!(
+        report.lines().last(),
+        Some("code=unsupported-publisher"),
+        "{report}"
+    );
+    assert_eq!(refusal(plain).code(), "unsupported-publisher");
+    let newer = unsupported(probe("newer", r#"echo '{"publisher_lease":2}'"#));
+    assert_eq!(newer.stdout, "{\"publisher_lease\":2}\n");
+    // The native-input report is not a publisher report.
+    unsupported(probe(
+        "input-only",
+        &format!("echo '{}'", support_report(true).unwrap()),
+    ));
+    assert!(publisher_support_report(false).is_err());
+    let exact = publisher_support_report(true).unwrap();
+    assert_eq!(exact, "{\"publisher_lease\":1}");
+    probe("exact", &format!("echo '{exact}'")).unwrap();
+}
+
+/// The publisher's read-only view of #361's current attempt: no lock, no claim.
+#[test]
+fn native_input_attempt_watch_follows_the_current_attempt() {
+    let (_root, mut record) = fresh();
+    let watch = AttemptWatch::open(&record.path(), operation(), client()).unwrap();
+    assert_eq!(watch.executables(), record.executables());
+    assert_eq!(watch.current().unwrap(), None);
+    let first = record
+        .authorize(Direction::Forward, &grant(1, "a"))
+        .unwrap();
+    assert_eq!(watch.current().unwrap(), Some(first.clone()));
+    // A live holder does not block the watch.
+    let input = open_input(&record.path(), &first).unwrap();
+    assert_eq!(watch.current().unwrap(), Some(first.clone()));
+    let second = record
+        .authorize(Direction::Rollback, &grant(2, "a"))
+        .unwrap();
+    assert_ne!(first, second);
+    assert_eq!(watch.current().unwrap(), Some(second));
+    drop(input);
+    assert!(AttemptWatch::open(&record.path(), operation(), ClientId::new(8)).is_err());
+    assert!(AttemptWatch::open(&record.path(), uuid::Uuid::from_u128(1), client()).is_err());
+}

@@ -1,6 +1,8 @@
 //! Private control frames between a window and its clipboard publisher:
 //! `[kind u8][target u8][id u32][len u32][payload]`, big-endian, payload at most
-//! [`OFFER_LIMIT`]. Only the inherited socket pair carries them.
+//! [`OFFER_LIMIT`]. The inherited socket pair carries them, and so does an activated lease
+//! stream (#333). Lease frames carry JSON payloads of at most
+//! [`super::lease::LEASE_FRAME_LIMIT`].
 use crate::input::clipboard::ClipboardTarget;
 use std::{
     io::{self, Write},
@@ -25,10 +27,21 @@ pub(crate) enum Kind {
     Hello = 1,
     Write = 2,
     Settle = 3,
-    Handoff = 4,
-    Adopt = 5,
+    // 4 and 5 were the raw Handoff and Adopt frames, replaced by the lease; never reused.
     Release = 6,
     Shutdown = 7,
+    /// Lease requests on the source controller's channel (#333).
+    Prepare = 8,
+    Cancel = 9,
+    ReleaseForExec = 10,
+    /// The first frame on a lease endpoint connection.
+    Claim = 11,
+    /// The only frame a provisional claimant may send.
+    Activate = 12,
+    /// On the activated controller's channel: end the lease.
+    CloseRecovery = 13,
+    /// The first frame on a lease endpoint connection.
+    Status = 14,
     // Replies from the publisher.
     Ready = 0x81,
     Written = 0x82,
@@ -37,6 +50,14 @@ pub(crate) enum Kind {
     Idle = 0x85,
     /// The publisher could not serve the context named by Hello; the payload is the reason.
     Refused = 0x86,
+    Prepared = 0x87,
+    Cancelled = 0x88,
+    Released = 0x89,
+    Claimed = 0x8a,
+    /// A lease step was refused; the payload is the JSON [`super::lease::Refusal`].
+    LeaseRefused = 0x8b,
+    Closed = 0x8c,
+    LeaseStatus = 0x8d,
 }
 
 impl Kind {
@@ -45,16 +66,28 @@ impl Kind {
             1 => Self::Hello,
             2 => Self::Write,
             3 => Self::Settle,
-            4 => Self::Handoff,
-            5 => Self::Adopt,
             6 => Self::Release,
             7 => Self::Shutdown,
+            8 => Self::Prepare,
+            9 => Self::Cancel,
+            10 => Self::ReleaseForExec,
+            11 => Self::Claim,
+            12 => Self::Activate,
+            13 => Self::CloseRecovery,
+            14 => Self::Status,
             0x81 => Self::Ready,
             0x82 => Self::Written,
             0x83 => Self::Lost,
             0x84 => Self::Settled,
             0x85 => Self::Idle,
             0x86 => Self::Refused,
+            0x87 => Self::Prepared,
+            0x88 => Self::Cancelled,
+            0x89 => Self::Released,
+            0x8a => Self::Claimed,
+            0x8b => Self::LeaseRefused,
+            0x8c => Self::Closed,
+            0x8d => Self::LeaseStatus,
             _ => return None,
         })
     }
@@ -144,10 +177,17 @@ pub(crate) fn encode_header(kind: Kind, target: u8, id: u32, len: usize) -> [u8;
 /// Incremental frame decoding with the frame deadline. A frame cut by its deadline is
 /// canceled: its bytes are discarded and the reader stops, because the stream can no
 /// longer be resynchronized.
-#[derive(Default)]
 pub(crate) struct FrameReader {
     buffer: Vec<u8>,
     started: Option<Instant>,
+    /// The largest payload this reader accepts.
+    limit: usize,
+}
+
+impl Default for FrameReader {
+    fn default() -> Self {
+        Self::with_limit(OFFER_LIMIT)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -160,6 +200,20 @@ pub(crate) enum Next {
 }
 
 impl FrameReader {
+    /// A reader that refuses payloads above `limit` and never buffers more than one such frame.
+    pub(crate) fn with_limit(limit: usize) -> Self {
+        Self {
+            buffer: Vec::new(),
+            started: None,
+            limit: limit.min(OFFER_LIMIT),
+        }
+    }
+
+    /// Change the payload limit, for a lease stream that becomes a controller channel.
+    pub(crate) fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.min(OFFER_LIMIT);
+    }
+
     /// When the frame in progress is canceled, if one is in progress.
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.started.map(|started| started + FRAME_DEADLINE)
@@ -179,7 +233,7 @@ impl FrameReader {
         let len =
             u32::from_be_bytes(self.buffer[6..10].try_into().context("frame length")?) as usize;
         anyhow::ensure!(
-            len <= OFFER_LIMIT,
+            len <= self.limit,
             "clipboard control frame exceeds its limit"
         );
         if self.buffer.len() < HEADER + len {
@@ -200,7 +254,7 @@ impl FrameReader {
         let mut chunk = [0u8; 64 * 1024];
         loop {
             // Never buffer beyond the largest frame.
-            let room = (HEADER + OFFER_LIMIT).saturating_sub(self.buffer.len());
+            let room = (HEADER + self.limit).saturating_sub(self.buffer.len());
             if room == 0 {
                 return Ok(Next::Partial);
             }

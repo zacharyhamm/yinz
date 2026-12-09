@@ -133,6 +133,7 @@ impl App {
             },
             clipboard: ClipboardState::unavailable(),
             selection: self.selection.source_selection(&self.state),
+            clipboard_lease: None,
         };
         state.validate()?;
         let read = self

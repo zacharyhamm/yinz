@@ -2633,14 +2633,17 @@ impl App {
     fn bind_clipboard(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "linux")]
         {
-            let binding = match &self.display_env {
+            let (binding, server) = match &self.display_env {
                 Some(env) => crate::input::clipboard_context::bind_window(event_loop, env),
-                None => crate::input::clipboard_context::Binding::Refused(
-                    "no display environment was captured before the event loop".into(),
+                None => (
+                    crate::input::clipboard_context::Binding::Refused(
+                        "no display environment was captured before the event loop".into(),
+                    ),
+                    None,
                 ),
             };
             if let Ok(mut clipboard) = self.clipboard.lock() {
-                clipboard.bind(binding, self.settings.clipboard_publisher_enabled());
+                clipboard.bind(binding, server, self.settings.clipboard_publisher_enabled());
             }
         }
         #[cfg(not(target_os = "linux"))]

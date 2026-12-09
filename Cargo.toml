@@ -69,6 +69,11 @@ curl-sys = { workspace = true, optional = true }
 # the `e2e` feature that also compiles the module using it.
 ssh2 = { version = "0.9.1", optional = true }
 
+[[example]]
+# Test-only fixture for src/unit/native_terminal/clipboard_replacement.rs (#333).
+name = "clipboard_lease_fixture"
+required-features = ["native-terminal"]
+
 [[test]]
 name = "agent_report"
 path = "src/tests/agent_report.rs"
@@ -86,7 +91,7 @@ rand = { workspace = true }
 regex = { workspace = true }
 vte = { workspace = true }
 # The agent_report test starts reporters in their own session and finds the socket directory by uid.
-nix = { workspace = true, features = ["process", "user"] }
+nix = { workspace = true, features = ["process", "signal", "user"] }
 
 [workspace]
 exclude = ["vendor/vte"]

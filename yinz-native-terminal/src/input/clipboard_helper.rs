@@ -125,7 +125,7 @@ pub(crate) struct ImageId {
 
 // The private reader channel carries this identity for both Wayland selections.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct WaylandSeat {
+pub struct WaylandSeat {
     pub(crate) global: u32,
     pub(crate) name: String,
 }

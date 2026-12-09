@@ -7,7 +7,7 @@ use yinz_test_support::{default_timeout, Watched};
 const REGULAR: ClipboardTarget = ClipboardTarget::Regular;
 const PRIMARY: ClipboardTarget = ClipboardTarget::Primary;
 
-fn context() -> DesktopContext {
+pub(super) fn context() -> DesktopContext {
     DesktopContext::Wayland {
         socket: "/run/test/wayland-1".into(),
         seat: WaylandSeat {
@@ -25,7 +25,7 @@ fn pair() -> (UnixStream, UnixStream) {
     (left, right)
 }
 
-fn soon() -> Instant {
+pub(super) fn soon() -> Instant {
     Instant::now() + Duration::from_secs(5)
 }
 
@@ -93,10 +93,16 @@ fn clipboard_publisher_partial_frames_expire_and_eof_cancels_them() {
 
 /// A server whose offers succeed or fail as scripted.
 #[derive(Default)]
-struct FakeServer {
-    offers: [Option<Arc<[u8]>>; 2],
-    fail: bool,
-    released: Arc<Mutex<bool>>,
+pub(super) struct FakeServer {
+    pub(super) offers: [Option<Arc<[u8]>>; 2],
+    pub(super) fail: bool,
+    pub(super) released: Arc<Mutex<bool>>,
+    pub(super) retired: Arc<Mutex<bool>>,
+    /// Barriers complete only when the test allows them, standing in for a compositor.
+    pub(super) withhold_sync: bool,
+    pub(super) barriers: u64,
+    /// The display server identity; the test process stands in for it.
+    pub(super) anonymous: bool,
 }
 
 impl Server for FakeServer {
@@ -140,14 +146,34 @@ impl Server for FakeServer {
     fn next_deadline(&self) -> Option<Instant> {
         None
     }
+    fn sync(&mut self) -> Result<u64> {
+        self.barriers += 1;
+        Ok(self.barriers)
+    }
+    fn synced(&self) -> u64 {
+        if self.withhold_sync {
+            0
+        } else {
+            self.barriers
+        }
+    }
+    fn display_server(&self) -> Option<lease::ProcessIdentity> {
+        (!self.anonymous)
+            .then(|| lease::ProcessIdentity::current().ok())
+            .flatten()
+    }
     fn release_all(&mut self) {
         *self.released.lock().unwrap() = true;
     }
+    fn retire_orphan(&mut self) {
+        *self.retired.lock().unwrap() = true;
+        self.offers = [None, None];
+    }
 }
 
-fn serve_fake(server: FakeServer) -> (UnixStream, std::thread::JoinHandle<Result<()>>) {
+pub(super) fn serve_fake(server: FakeServer) -> (UnixStream, std::thread::JoinHandle<Result<()>>) {
     let (controller, publisher) = pair();
-    let thread = std::thread::spawn(move || Publisher::new(server, publisher)?.serve());
+    let thread = std::thread::spawn(move || Publisher::new(server, publisher, context())?.serve());
     (controller, thread)
 }
 
@@ -171,9 +197,15 @@ fn clipboard_publisher_reports_idle_and_exits_only_on_shutdown() {
         Frame::new(Kind::Written, 0, 1, vec![Outcome::Owned as u8])
     );
     send(&mut control, Kind::Settle, 0, 0, &[]);
+    // Settled names this publisher's process and reports the owned mask and transfers.
     assert_eq!(
         receive(&mut control, &mut reader),
-        Frame::new(Kind::Settled, 0, 0, vec![protocol::mask([REGULAR])])
+        Frame::new(
+            Kind::Settled,
+            0,
+            std::process::id(),
+            vec![protocol::mask([REGULAR]), 0]
+        )
     );
     // Releasing the last offer makes it idle again, naming the last write.
     send(&mut control, Kind::Release, 0, 0, &[]);
@@ -197,7 +229,7 @@ fn clipboard_publisher_canceled_write_keeps_the_earlier_offer_until_control_clos
     };
     let (offers_tx, offers_rx) = mpsc::channel();
     let thread = std::thread::spawn(move || {
-        let mut publisher = Publisher::new(server, publisher).unwrap();
+        let mut publisher = Publisher::new(server, publisher, context()).unwrap();
         let result = publisher.serve_until_exit();
         offers_tx
             .send(publisher.server.offers[0].as_deref().map(<[u8]>::to_vec))
@@ -220,38 +252,6 @@ fn clipboard_publisher_canceled_write_keeps_the_earlier_offer_until_control_clos
     thread.join().unwrap().unwrap();
     assert_eq!(offers_rx.recv().unwrap().as_deref(), Some(&b"offer A"[..]));
     assert!(*released.lock().unwrap());
-}
-
-#[test]
-fn clipboard_publisher_handoff_exits_without_adopt_and_continues_after_it() {
-    for adopt in [false, true] {
-        let released = Arc::new(Mutex::new(false));
-        let (mut control, thread) = serve_fake(FakeServer {
-            released: released.clone(),
-            ..Default::default()
-        });
-        let mut reader = FrameReader::default();
-        assert_eq!(receive(&mut control, &mut reader).kind, Kind::Idle);
-        send(&mut control, Kind::Write, 0, 1, b"kept");
-        assert_eq!(receive(&mut control, &mut reader).kind, Kind::Written);
-        send(&mut control, Kind::Handoff, 0, 300, &[]);
-        if adopt {
-            send(&mut control, Kind::Adopt, 0, 0, &[]);
-            let ready = receive(&mut control, &mut reader);
-            assert_eq!(ready.kind, Kind::Ready);
-            assert_eq!(ready.id, std::process::id());
-            std::thread::sleep(Duration::from_millis(500));
-            assert!(!thread.is_finished(), "an adopted publisher keeps serving");
-            send(&mut control, Kind::Shutdown, 0, 0, &[]);
-        }
-        let limit = Instant::now() + Duration::from_secs(5);
-        while !thread.is_finished() && Instant::now() < limit {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(thread.is_finished(), "adopt={adopt}");
-        thread.join().unwrap().unwrap();
-        assert!(*released.lock().unwrap());
-    }
 }
 
 /// A scripted publisher: answers Hello with Ready, then runs `script`.
@@ -454,72 +454,19 @@ fn clipboard_publisher_shuts_down_only_after_an_idle_naming_its_last_write() {
 }
 
 #[test]
-fn clipboard_publisher_detaches_for_handoff_and_is_adopted() {
-    let (frames_tx, frames_rx) = mpsc::channel();
-    let launch = scripted(move |publisher, reader| {
-        while let Ok(frame) = protocol::read_frame(publisher, reader, soon()) {
-            frames_tx.send((frame.kind, frame.id)).unwrap();
-            match frame.kind {
-                Kind::Write => send(publisher, Kind::Written, frame.target, frame.id, &[0]),
-                Kind::Settle => send(publisher, Kind::Settled, 0, 0, &[protocol::mask([REGULAR])]),
-                Kind::Adopt => send(
-                    publisher,
-                    Kind::Ready,
-                    0,
-                    0,
-                    &protocol::PROTOCOL.to_be_bytes(),
-                ),
-                Kind::Shutdown => return,
-                _ => {},
-            }
-        }
-    });
-    let handle = PublisherHandle::scripted(context(), launch).unwrap();
-    handle.submit(REGULAR, "kept");
-    let handoff = handle
-        .detach_for_handoff(Duration::from_millis(1500))
-        .unwrap();
-    // The controller returns once its frames are written; the script records them afterwards.
-    let receive_frames = |count: usize| -> Vec<_> {
-        (0..count)
-            .map(|_| frames_rx.recv_timeout(default_timeout()).unwrap())
-            .collect()
-    };
-    assert_eq!(
-        receive_frames(3),
-        vec![(Kind::Write, 1), (Kind::Settle, 0), (Kind::Handoff, 1500)]
-    );
-    let adopted = PublisherHandle::adopt_scripted(context(), handoff).unwrap();
-    assert_eq!(receive_frames(1), vec![(Kind::Adopt, 0)]);
-    adopted.submit(REGULAR, "after");
-    assert!(adopted.waiter(REGULAR).wait(soon()));
-    drop(adopted);
-    assert_eq!(
-        receive_frames(2),
-        vec![(Kind::Write, 1), (Kind::Shutdown, 0)]
-    );
-}
-
-#[test]
 fn clipboard_publisher_adopted_controller_ignores_a_stale_idle_for_a_reused_id() {
     let (control, _publisher) = pair();
     let mut worker = Worker::new(
         Launcher::Scripted(Arc::new(|| panic!("the test installs its publisher"))),
         context(),
-        None,
     )
     .unwrap();
     // An adopted controller's first write reuses id 1, which the publisher's Idle named for the
     // previous controller's last write. That Idle arrives before the new write is answered.
-    worker.running = Some(Running {
-        pid: None,
-        control,
-        reader: FrameReader::default(),
-        in_flight: vec![(1, REGULAR, 1)],
-        last_sent: 1,
-        idle: None,
-        settle_sent: false,
-    });
+    let mut running = Running::new(Supervisor::Scripted, control, FrameReader::default());
+    running.in_flight = vec![(1, REGULAR, 1)];
+    running.last_sent = 1;
+    worker.running = Some(running);
     worker.handle_reply(Frame::new(Kind::Idle, 0, 1, vec![]));
     worker.handle_reply(Frame::new(Kind::Written, 0, 1, vec![Outcome::Owned as u8]));
     let running = worker.running.as_ref().unwrap();
@@ -531,26 +478,6 @@ fn clipboard_publisher_adopted_controller_ignores_a_stale_idle_for_a_reused_id()
     // The Idle sent after the write is answered still permits shutdown.
     worker.handle_reply(Frame::new(Kind::Idle, 0, 1, vec![]));
     assert!(worker.running.as_ref().unwrap().idle_after_last_write());
-}
-
-#[test]
-fn clipboard_publisher_adopt_restarts_the_idle_write_ids() {
-    let (mut control, thread) = serve_fake(FakeServer::default());
-    let mut reader = FrameReader::default();
-    assert_eq!(receive(&mut control, &mut reader).kind, Kind::Idle);
-    send(&mut control, Kind::Write, 0, 5, b"kept");
-    assert_eq!(receive(&mut control, &mut reader).kind, Kind::Written);
-    send(&mut control, Kind::Handoff, 0, 5_000, &[]);
-    send(&mut control, Kind::Adopt, 0, 0, &[]);
-    assert_eq!(receive(&mut control, &mut reader).kind, Kind::Ready);
-    // After adoption, Idle names no write of the adopting controller, not the earlier write 5.
-    send(&mut control, Kind::Release, 0, 0, &[]);
-    assert_eq!(
-        receive(&mut control, &mut reader),
-        Frame::new(Kind::Idle, 0, 0, vec![])
-    );
-    send(&mut control, Kind::Shutdown, 0, 0, &[]);
-    thread.join().unwrap().unwrap();
 }
 
 #[test]
@@ -575,7 +502,7 @@ fn clipboard_publisher_refused_binding_keeps_the_window_s_own_provider() {
     let mut clipboard = Clipboard::in_memory();
     clipboard.write(REGULAR, "before");
     clipboard.write(PRIMARY, "selected");
-    clipboard.bind(Binding::Refused("no data-control".into()), true);
+    clipboard.bind(Binding::Refused("no data-control".into()), None, true);
     assert_eq!(clipboard.get().as_deref(), Some("before"));
     assert_eq!(clipboard.get_primary().as_deref(), Some("selected"));
     clipboard.write(REGULAR, "after");
@@ -682,4 +609,335 @@ impl NonblockingForTest for std::fs::File {
         )
         .unwrap();
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// #333: the write gate, the strict fence and lease preparation on the controller.
+
+/// A launcher whose publisher is a real [`Publisher`] around `server` on a thread. Each
+/// write's text is reported on the returned channel in the order the publisher served it.
+fn real_publisher(
+    fail: bool,
+) -> (
+    impl Fn() -> UnixStream + Send + Sync + 'static,
+    mpsc::Receiver<(ClipboardTarget, String)>,
+) {
+    let (served_tx, served_rx) = mpsc::channel();
+    let served_tx = Arc::new(Mutex::new(served_tx));
+    let launch = move || {
+        let (controller, mut publisher) = pair();
+        let served_tx = served_tx.clone();
+        std::thread::spawn(move || {
+            let mut reader = FrameReader::default();
+            let hello = protocol::read_frame(&mut publisher, &mut reader, soon()).unwrap();
+            assert_eq!(hello.kind, Kind::Hello);
+            protocol::write_frame(&mut publisher, &ready_frame(), soon()).unwrap();
+            let server = RecordingServer {
+                inner: FakeServer {
+                    fail,
+                    ..FakeServer::default()
+                },
+                served: served_tx,
+            };
+            let _ = Publisher::new(server, publisher, context()).and_then(Publisher::serve);
+        });
+        controller
+    };
+    (launch, served_rx)
+}
+
+struct RecordingServer {
+    inner: FakeServer,
+    served: Arc<Mutex<mpsc::Sender<(ClipboardTarget, String)>>>,
+}
+
+impl Server for RecordingServer {
+    fn service(
+        &mut self,
+        ready: &[(RawFd, PollFlags)],
+        now: Instant,
+        lost: &mut Vec<ClipboardTarget>,
+    ) -> Result<()> {
+        self.inner.service(ready, now, lost)
+    }
+    fn descriptors(&self) -> Vec<(RawFd, PollFlags)> {
+        self.inner.descriptors()
+    }
+    fn offer(
+        &mut self,
+        target: ClipboardTarget,
+        data: Arc<[u8]>,
+        lost: &mut Vec<ClipboardTarget>,
+    ) -> Outcome {
+        let _ = self
+            .served
+            .lock()
+            .unwrap()
+            .send((target, String::from_utf8_lossy(&data).into_owned()));
+        self.inner.offer(target, data, lost)
+    }
+    fn release(&mut self, target: ClipboardTarget) {
+        self.inner.release(target);
+    }
+    fn owned(&self) -> u8 {
+        self.inner.owned()
+    }
+    fn transfers(&self) -> usize {
+        self.inner.transfers()
+    }
+    fn next_deadline(&self) -> Option<Instant> {
+        self.inner.next_deadline()
+    }
+    fn sync(&mut self) -> Result<u64> {
+        self.inner.sync()
+    }
+    fn synced(&self) -> u64 {
+        self.inner.synced()
+    }
+    fn display_server(&self) -> Option<lease::ProcessIdentity> {
+        self.inner.display_server()
+    }
+    fn release_all(&mut self) {
+        self.inner.release_all();
+    }
+    fn retire_orphan(&mut self) {
+        self.inner.retire_orphan();
+    }
+}
+
+fn lease_refusal(error: &anyhow::Error) -> lease::Refusal {
+    lease::refusal(error)
+        .cloned()
+        .unwrap_or_else(|| panic!("untyped lease error: {error:#}"))
+}
+
+fn operation() -> uuid::Uuid {
+    uuid::Uuid::from_u128(0x333)
+}
+
+/// Copies made after preparation starts are held, never sent: release is refused with
+/// NewerWrite, and cancel delivers the held copies in their order.
+#[test]
+fn clipboard_publisher_lease_gate_holds_copies_until_cancel() {
+    let root = tempfile::tempdir().unwrap();
+    let (launch, served) = real_publisher(false);
+    let handle = PublisherHandle::scripted(context(), launch).unwrap();
+    handle.submit(REGULAR, "before");
+    assert_eq!(
+        served.recv_timeout(default_timeout()).unwrap(),
+        (REGULAR, "before".into())
+    );
+    let lease = handle
+        .prepare_lease(operation(), Duration::from_secs(30), root.path(), soon())
+        .unwrap();
+    assert_eq!(lease.publisher.pid, std::process::id());
+    handle.submit(PRIMARY, "held primary");
+    handle.submit(REGULAR, "held regular");
+    assert!(handle.held());
+    let record = root.path().join("absent");
+    let error = handle
+        .release_for_exec(&record, ClientId::new(7), soon())
+        .unwrap_err();
+    assert_eq!(lease_refusal(&error), lease::Refusal::NewerWrite);
+    assert!(served.try_recv().is_err());
+    handle.cancel_lease(soon()).unwrap();
+    assert!(!lease.endpoint.parent().unwrap().exists());
+    // Each target's newest held copy is sent once the gate reopens.
+    let mut delivered = vec![
+        served.recv_timeout(default_timeout()).unwrap(),
+        served.recv_timeout(default_timeout()).unwrap(),
+    ];
+    delivered.sort_by_key(|(target, _)| index(*target));
+    assert_eq!(
+        delivered,
+        vec![
+            (REGULAR, "held regular".into()),
+            (PRIMARY, "held primary".into())
+        ]
+    );
+    assert!(!handle.held());
+    assert_eq!(
+        handle.settle(soon()),
+        SettleOutcome::Settled {
+            owned: vec![REGULAR, PRIMARY]
+        }
+    );
+}
+
+/// A gate closed by a refused preparation stays closed: a first copy cannot start a
+/// publisher after the decision. Without a publisher there is nothing to transfer.
+#[test]
+fn clipboard_publisher_lease_refusals_keep_the_gate_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let (launch, served) = real_publisher(false);
+    let handle = PublisherHandle::scripted(context(), launch).unwrap();
+    let error = handle
+        .prepare_lease(operation(), Duration::from_secs(30), root.path(), soon())
+        .unwrap_err();
+    assert_eq!(lease_refusal(&error), lease::Refusal::NothingToTransfer);
+    handle.submit(REGULAR, "after the decision");
+    assert!(handle.held());
+    assert_eq!(handle.pid(), None);
+    assert!(served.try_recv().is_err());
+    handle.cancel_lease(soon()).unwrap();
+    assert_eq!(
+        served.recv_timeout(default_timeout()).unwrap(),
+        (REGULAR, "after the decision".into())
+    );
+
+    // A publisher that owns nothing (its copy failed) has nothing to transfer either.
+    let (launch, _served) = real_publisher(true);
+    let failing = PublisherHandle::scripted(context(), launch).unwrap();
+    failing.submit(REGULAR, "refused copy");
+    failing.waiter(REGULAR).wait(soon());
+    let error = failing
+        .prepare_lease(operation(), Duration::from_secs(30), root.path(), soon())
+        .unwrap_err();
+    assert_eq!(lease_refusal(&error), lease::Refusal::NothingToTransfer);
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+/// The strict fence requires a Settled from the very publisher the controller started: a
+/// Settled naming another process is Unavailable, unlike the ordinary settle.
+#[test]
+fn clipboard_publisher_lease_fence_requires_the_controller_s_own_publisher() {
+    let root = tempfile::tempdir().unwrap();
+    let handle = PublisherHandle::scripted(
+        context(),
+        scripted(|publisher, reader| {
+            while let Ok(frame) = protocol::read_frame(publisher, reader, soon()) {
+                match frame.kind {
+                    Kind::Write => send(
+                        publisher,
+                        Kind::Written,
+                        frame.target,
+                        frame.id,
+                        &[Outcome::Owned as u8],
+                    ),
+                    // This Settled names another process than the one the controller runs.
+                    Kind::Settle => send(publisher, Kind::Settled, 0, 4242, &[1, 0]),
+                    _ => {},
+                }
+            }
+        }),
+    )
+    .unwrap();
+    handle.submit(REGULAR, "copy");
+    assert!(handle.waiter(REGULAR).wait(soon()));
+    let error = handle
+        .prepare_lease(operation(), Duration::from_secs(30), root.path(), soon())
+        .unwrap_err();
+    assert_eq!(lease_refusal(&error), lease::Refusal::Unavailable);
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+/// A lease-carrying window holds its copies (newest per target, in order) until it adopts the
+/// leased publisher or abandons the lease; nothing in between owns a selection or pastes.
+#[test]
+fn clipboard_publisher_lease_window_holds_copies_until_adoption() {
+    use crate::input::clipboard::Clipboard;
+    let mut clipboard = Clipboard::in_memory();
+    clipboard.await_adoption();
+    assert!(clipboard.holding());
+    clipboard.write(PRIMARY, "first primary");
+    clipboard.write(REGULAR, "regular");
+    clipboard.write(PRIMARY, "newest primary");
+    assert_eq!(clipboard.get(), None);
+    assert_eq!(clipboard.get_primary(), None);
+    assert!(clipboard.desktop_identity().is_none());
+    let (launch, served) = real_publisher(false);
+    let handle = PublisherHandle::scripted(context(), launch).unwrap();
+    clipboard.adopt(handle, context());
+    assert!(!clipboard.holding());
+    let mut delivered = vec![
+        served.recv_timeout(default_timeout()).unwrap(),
+        served.recv_timeout(default_timeout()).unwrap(),
+    ];
+    delivered.sort_by_key(|(target, _)| index(*target));
+    assert_eq!(
+        delivered,
+        vec![
+            (REGULAR, "regular".into()),
+            (PRIMARY, "newest primary".into())
+        ]
+    );
+    assert!(served.try_recv().is_err());
+
+    // Abandoning sends the held copies to the window's ordinary provider.
+    let mut abandoned = Clipboard::in_memory();
+    abandoned.await_adoption();
+    abandoned.write(REGULAR, "kept");
+    abandoned.abandon_adoption();
+    assert!(!abandoned.holding());
+    assert_eq!(abandoned.get().as_deref(), Some("kept"));
+}
+
+/// A barrier's wl_display.sync queued behind a full display socket is not lost: the flush
+/// that would block is recorded, the display descriptor is polled for POLLOUT, and a later
+/// flush delivers every queued request once the compositor reads again.
+#[test]
+fn clipboard_publisher_wayland_output_waits_for_a_full_display_socket() {
+    use std::io::Read as _;
+    use wayland_client::{protocol::wl_callback, Connection, Dispatch, QueueHandle};
+    struct Barriers;
+    impl Dispatch<wl_callback::WlCallback, u64> for Barriers {
+        fn event(
+            _: &mut Self,
+            _: &wl_callback::WlCallback,
+            _: wl_callback::Event,
+            _: &u64,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    let (client, mut compositor) = UnixStream::pair().unwrap();
+    nix::sys::socket::setsockopt(&client, nix::sys::socket::sockopt::SndBuf, &4096).unwrap();
+    let connection = Connection::from_socket(client).unwrap();
+    let queue = connection.new_event_queue::<Barriers>();
+    let output = wayland::DisplayOutput::new(connection);
+    assert_eq!(output.descriptor().1, PollFlags::POLLIN);
+    // The compositor stops reading; barriers accumulate until the socket is full.
+    let mut barriers = 0u64;
+    while !output.pending() {
+        barriers += 1;
+        assert!(barriers < 1_000_000, "the display socket never filled");
+        output
+            .connection()
+            .display()
+            .sync(&queue.handle(), barriers);
+        output.flush().unwrap();
+    }
+    assert_eq!(
+        output.descriptor().1,
+        PollFlags::POLLIN | PollFlags::POLLOUT
+    );
+    // The compositor drains; POLLOUT readiness drives the flush that completes delivery.
+    compositor.set_nonblocking(true).unwrap();
+    // wl_display.sync is 12 bytes: object, opcode and size, and the new callback.
+    let expected = barriers as usize * 12;
+    let mut received = 0usize;
+    let mut buffer = [0u8; 65536];
+    let end = Instant::now() + default_timeout();
+    while received < expected {
+        assert!(
+            Instant::now() < end,
+            "received {received} of {expected} bytes"
+        );
+        match compositor.read(&mut buffer) {
+            Ok(count) => received += count,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let (fd, events) = output.descriptor();
+                let ready = poll_descriptors(vec![(fd, events)], Some(soon())).unwrap();
+                if ready[0].1.contains(PollFlags::POLLOUT) {
+                    output.flush().unwrap();
+                }
+            },
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert_eq!(received, expected);
+    output.flush().unwrap();
+    assert!(!output.pending());
+    assert_eq!(output.descriptor().1, PollFlags::POLLIN);
 }

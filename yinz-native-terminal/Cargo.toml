@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 libc = { workspace = true }
 signal-hook = { workspace = true }
-nix = { workspace = true, features = ["fs", "poll", "resource"] }
+nix = { workspace = true, features = ["fs", "poll", "process", "resource", "signal", "socket", "user"] }
 yinz-key-codec = { workspace = true }
 yinz-session = { workspace = true }
 yinz-types = { workspace = true }

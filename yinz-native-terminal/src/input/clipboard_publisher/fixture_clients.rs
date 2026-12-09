@@ -1,8 +1,10 @@
 //! Clients and drivers for the private graphical publisher fixtures. Every helper here is an
 //! independent desktop client or a raw control driver; none reuses the publisher's serving
 //! code.
+use super::lease;
+pub use super::lease::{DesktopIdentity, LeaseState, LeaseStatus, ProcessIdentity, PublisherLease};
 use super::protocol::{self, Frame, FrameReader, Kind};
-use super::{PublisherHandle, PublisherHandoff, SettleOutcome};
+use super::{PublisherHandle, SettleOutcome};
 use crate::input::clipboard::ClipboardTarget;
 use crate::input::clipboard_context::{self, Binding, DesktopContext, DisplayEnv, WindowBackend};
 use std::{
@@ -10,7 +12,7 @@ use std::{
         fd::{AsFd, OwnedFd},
         unix::{net::UnixStream, process::CommandExt},
     },
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -29,25 +31,25 @@ use x11rb::{
 use yinz_runtime::errors::prelude::*;
 
 /// A clipboard binding derived from a real connection to a fixture display, through the same
-/// derivation a window uses for its own connection.
+/// derivation a window uses for its own connection, with the display server behind it.
 #[derive(Clone, Debug)]
-pub struct FixtureBinding(pub(crate) Binding);
+pub struct FixtureBinding(pub(crate) Binding, pub(crate) Option<ProcessIdentity>);
 
 impl FixtureBinding {
     pub fn x11(display: &str) -> Result<Self> {
         let (connection, _) =
             x11rb::connect(Some(display)).context("connect the fixture binding to X11")?;
-        let peer = clipboard_context::peer_of(connection.stream().as_fd());
+        let fd = connection.stream().as_fd();
+        let peer = clipboard_context::peer_of(fd);
+        let server = super::display_server_of(fd);
         let env = DisplayEnv {
             display: Some(display.into()),
             ..Default::default()
         };
-        Ok(Self(clipboard_context::derive(
-            WindowBackend::X11,
-            peer,
-            &env,
-            None,
-        )))
+        Ok(Self(
+            clipboard_context::derive(WindowBackend::X11, peer, &env, None),
+            server,
+        ))
     }
 
     pub fn wayland(runtime_dir: &Path, name: &str) -> Result<Self> {
@@ -55,23 +57,24 @@ impl FixtureBinding {
             .context("connect the fixture binding to Wayland")?;
         let connection = wayland_client::Connection::from_socket(stream)
             .context("open the fixture Wayland connection")?;
-        let peer = clipboard_context::peer_of(connection.backend().poll_fd());
+        let display = connection.backend();
+        let fd = display.poll_fd();
+        let peer = clipboard_context::peer_of(fd);
+        let server = super::display_server_of(fd);
         let globals = clipboard_context::probe_wayland(&connection);
         let env = DisplayEnv {
             wayland_display: Some(name.into()),
             runtime_dir: Some(runtime_dir.into()),
             ..Default::default()
         };
-        Ok(Self(clipboard_context::derive(
-            WindowBackend::Wayland,
-            peer,
-            &env,
-            Some(globals),
-        )))
+        Ok(Self(
+            clipboard_context::derive(WindowBackend::Wayland, peer, &env, Some(globals)),
+            server,
+        ))
     }
 
     pub fn refused(reason: &str) -> Self {
-        Self(Binding::Refused(reason.into()))
+        Self(Binding::Refused(reason.into()), None)
     }
 
     pub fn describe(&self) -> serde_json::Value {
@@ -86,6 +89,16 @@ impl FixtureBinding {
             Binding::Bound(context) => Ok(context),
             Binding::Refused(reason) => bail!("the fixture binding was refused: {reason}"),
         }
+    }
+
+    /// The identity a window on this binding presents to a lease claim.
+    pub fn desktop(&self) -> Result<DesktopIdentity> {
+        Ok(DesktopIdentity {
+            context: self.context()?.clone(),
+            server: self
+                .1
+                .context("the fixture display server cannot be identified")?,
+        })
     }
 }
 
@@ -298,31 +311,36 @@ pub fn process_exists(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
-/// The window's controller, driven directly for the #333 handoff seam.
-pub struct FixtureHandle(Option<PublisherHandle>, PathBuf, DesktopContext);
+/// The window's controller, driven directly for the #333 lease seams.
+pub struct FixtureHandle(Option<PublisherHandle>);
 
-/// A detached publisher awaiting adoption.
-pub struct FixtureHandoff(PublisherHandoff);
+/// A provisional claim on a fixture lease.
+pub struct FixtureClaim(lease::Provisional);
 
-impl FixtureHandoff {
+impl FixtureClaim {
     pub fn pid(&self) -> u32 {
-        self.0.pid
+        self.0.pid()
     }
 
-    /// Wait for a publisher nobody adopted to exit; reaps it.
-    pub fn wait_exit(&self, timeout: Duration) -> bool {
-        wait_exit(nix::unistd::Pid::from_raw(self.0.pid as i32), timeout)
+    pub fn owned(&self) -> Vec<ClipboardTarget> {
+        self.0.owned()
+    }
+
+    /// Activate and control the publisher from here.
+    pub fn activate(self, binding: &FixtureBinding) -> Result<FixtureHandle> {
+        Ok(FixtureHandle(Some(
+            self.0.activate(binding.context()?.clone())?,
+        )))
     }
 }
 
 impl FixtureHandle {
     pub fn new(executable: &Path, binding: &FixtureBinding) -> Result<Self> {
         let context = binding.context()?.clone();
-        Ok(Self(
-            Some(PublisherHandle::new(executable.into(), context.clone())?),
+        Ok(Self(Some(PublisherHandle::new(
             executable.into(),
             context,
-        ))
+        )?)))
     }
 
     fn handle(&self) -> &PublisherHandle {
@@ -337,6 +355,11 @@ impl FixtureHandle {
         self.handle().pid()
     }
 
+    /// Whether a copy is held for a prepared lease.
+    pub fn held(&self) -> bool {
+        self.handle().held()
+    }
+
     /// Settle within `timeout`; the owned targets, or a description of the failure.
     pub fn settle(&self, timeout: Duration) -> std::result::Result<Vec<ClipboardTarget>, String> {
         match self.handle().settle(Instant::now() + timeout) {
@@ -345,32 +368,70 @@ impl FixtureHandle {
         }
     }
 
-    pub fn detach(mut self, deadline: Duration) -> Result<FixtureHandoff> {
+    pub fn prepare(
+        &self,
+        operation: uuid::Uuid,
+        grace: Duration,
+        endpoint_root: &Path,
+    ) -> Result<PublisherLease> {
+        self.handle().prepare_lease(
+            operation,
+            grace,
+            endpoint_root,
+            Instant::now() + Duration::from_secs(5),
+        )
+    }
+
+    pub fn cancel(&self) -> Result<()> {
+        self.handle()
+            .cancel_lease(Instant::now() + Duration::from_secs(5))
+    }
+
+    /// Release for exec, then drop the controller without Shutdown.
+    pub fn release(
+        mut self,
+        record: &Path,
+        source_client: u32,
+    ) -> std::result::Result<(), (Self, anyhow::Error)> {
         let handle = self.0.take().expect("live fixture handle");
-        handle.detach_for_handoff(deadline).map(FixtureHandoff)
+        match handle.release_for_exec(
+            record,
+            yinz_types::data::ClientId::new(source_client),
+            Instant::now() + Duration::from_secs(5),
+        ) {
+            Ok(()) => Ok(()),
+            Err(error) => Err((Self(Some(handle)), error)),
+        }
     }
 
-    pub fn adopt(
-        executable: &Path,
-        binding: &FixtureBinding,
-        handoff: FixtureHandoff,
-    ) -> Result<Self> {
-        let context = binding.context()?.clone();
-        Ok(Self(
-            Some(PublisherHandle::adopt(
-                executable.into(),
-                context.clone(),
-                handoff.0,
-            )?),
-            executable.into(),
-            context,
-        ))
+    pub fn close_recovery(&self) -> Result<()> {
+        self.handle()
+            .close_recovery(Instant::now() + Duration::from_secs(5))
     }
+}
 
-    pub fn context(&self) -> serde_json::Value {
-        let _ = &self.1;
-        serde_json::to_value(&self.2).unwrap_or_default()
-    }
+/// Claim `lease` for `ticket` from a window on `desktop`.
+pub fn claim_lease(
+    lease: &PublisherLease,
+    ticket: &yinz_client::update::resume::AttemptTicket,
+    desktop: &DesktopIdentity,
+) -> Result<FixtureClaim> {
+    lease::claim(lease, ticket, desktop).map(FixtureClaim)
+}
+
+/// The lease's state as the publisher reports it.
+pub fn lease_status(lease: &PublisherLease) -> Result<LeaseStatus> {
+    lease::status(lease)
+}
+
+/// The typed refusal in a lease error, as its JSON name.
+pub fn lease_refusal(error: &anyhow::Error) -> Option<String> {
+    lease::refusal(error)
+        .and_then(|refusal| serde_json::to_value(refusal).ok())
+        .map(|value| match value {
+            serde_json::Value::String(name) => name,
+            other => other.to_string(),
+        })
 }
 
 /// What an independent X11 reader saw.
@@ -567,6 +628,20 @@ pub fn x11_stall_incr(display: &str, target: ClipboardTarget, hold: Duration) ->
 
 /// Take `target` on `display` as a competing owner, which serves nothing.
 pub fn x11_take(display: &str, target: ClipboardTarget) -> Result<()> {
+    x11_hold(display, target).map(drop)
+}
+
+/// An independent X11 owner of a selection, until dropped.
+pub struct X11Owner(Reader);
+
+impl X11Owner {
+    pub fn window(&self) -> u32 {
+        self.0.window
+    }
+}
+
+/// Take `target` as an independent X11 client and keep it.
+pub fn x11_hold(display: &str, target: ClipboardTarget) -> Result<X11Owner> {
     let reader = Reader::connect(display)?;
     reader.connection.change_property8(
         x11rb::protocol::xproto::PropMode::APPEND,
@@ -597,5 +672,109 @@ pub fn x11_take(display: &str, target: ClipboardTarget) -> Result<()> {
         owner == reader.window,
         "the competing owner did not take the selection"
     );
-    Ok(())
+    Ok(X11Owner(reader))
+}
+
+/// Whether child `pid` exited within `timeout`; reaps it. Only for this process's children.
+pub fn wait_child_exit(pid: u32, timeout: Duration) -> bool {
+    wait_exit(nix::unistd::Pid::from_raw(pid as i32), timeout)
+}
+
+/// A lease-carrying window's clipboard (#333): the production [`Clipboard`] marked as awaiting
+/// adoption before it binds, so copies made while its claim is provisional are held and no
+/// competing owner starts.
+pub struct LeaseWindow(crate::input::clipboard::Clipboard);
+
+impl LeaseWindow {
+    pub fn new(binding: &FixtureBinding, executable: &Path) -> Self {
+        let mut clipboard = crate::input::clipboard::Clipboard::in_memory();
+        clipboard.serve_from(executable.to_owned());
+        clipboard.await_adoption();
+        clipboard.bind(binding.0.clone(), binding.1, true);
+        Self(clipboard)
+    }
+
+    /// The identity this window presents to a claim, from its own display connection.
+    pub fn desktop(&self) -> Option<DesktopIdentity> {
+        self.0.desktop_identity()
+    }
+
+    pub fn copy(&mut self, target: ClipboardTarget, text: &str) {
+        self.0.write(target, text);
+    }
+
+    pub fn holding(&self) -> bool {
+        self.0.holding()
+    }
+
+    /// Activate `claim` and install the leased publisher; held copies go to it.
+    pub fn adopt(&mut self, claim: FixtureClaim, binding: &FixtureBinding) -> Result<()> {
+        let context = binding.context()?.clone();
+        let handle = claim.0.activate(context.clone())?;
+        self.0.adopt(handle, context);
+        Ok(())
+    }
+
+    fn handle(&self) -> Result<&PublisherHandle> {
+        self.0
+            .publisher()
+            .context("the lease window has no adopted publisher")
+    }
+
+    pub fn publisher_pid(&self) -> Option<u32> {
+        self.0.publisher().and_then(PublisherHandle::pid)
+    }
+
+    pub fn settle(&self, timeout: Duration) -> std::result::Result<Vec<ClipboardTarget>, String> {
+        match self
+            .handle()
+            .map_err(|error| format!("{error:#}"))?
+            .settle(Instant::now() + timeout)
+        {
+            SettleOutcome::Settled { owned } => Ok(owned),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    pub fn close_recovery(&self) -> Result<()> {
+        self.handle()?
+            .close_recovery(Instant::now() + Duration::from_secs(5))
+    }
+}
+
+/// Write #361's bound record for a leased native state: the leased CLI fixture state, renamed
+/// to `operation` and `source_client`, carrying `lease` and `observation` as the regular
+/// selection's recorded text. Written by the production bound writer, so an oversized
+/// observation is shed.
+pub fn write_leased_record(
+    root: &Path,
+    operation: uuid::Uuid,
+    source_client: u32,
+    lease: &PublisherLease,
+    observation: &str,
+    executables: yinz_client::update::resume::Executables,
+) -> Result<yinz_client::update::resume::BoundRecord> {
+    let mut state: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../src/unit/fixtures/client-resume-native-leased-state.json"
+    ))
+    .context("parse the leased fixture state")?;
+    state["operation"] = serde_json::to_value(operation)?;
+    state["source_client"] = source_client.into();
+    state["grant"]["operation"] = serde_json::to_value(operation)?;
+    state["grant"]["source_client"] = source_client.into();
+    state["clipboard"]["regular"] = serde_json::json!({ "text": observation });
+    state["clipboard_lease"] = serde_json::to_value(lease)?;
+    let state: crate::resume::NativeResume =
+        serde_json::from_value(state).context("decode the leased fixture state")?;
+    state.write_bound_in(root, executables)
+}
+
+/// The lease and recorded regular observation in a bound record, through the production
+/// bound decoder.
+pub fn bound_lease(
+    input: &yinz_client::update::resume::NativeInput,
+) -> Result<(Option<PublisherLease>, serde_json::Value)> {
+    let state = crate::resume::NativeResume::decode_bound(input)?;
+    let observation = serde_json::to_value(&state.clipboard.regular)?;
+    Ok((state.clipboard_lease, observation))
 }

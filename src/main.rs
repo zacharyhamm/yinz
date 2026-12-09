@@ -130,6 +130,22 @@ fn main() {
         }
         return;
     }
+    if std::env::args().nth(1).as_deref()
+        == Some(yinz_types::update_client::NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG)
+    {
+        // Only Linux native builds serve and claim the #333 publisher lease.
+        match yinz_client::update::resume::publisher_support_report(cfg!(all(
+            feature = "native-terminal",
+            target_os = "linux"
+        ))) {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("Error: {error:#}");
+                std::process::exit(1);
+            },
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some(yinz_types::session_update::CAPABILITIES_ARG) {
         if let Err(error) = serde_json::to_writer(std::io::stdout(), &live_update::capabilities()) {
             eprintln!("Error: {error}");

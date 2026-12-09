@@ -2,7 +2,7 @@
 //! only after the server confirms ownership, so a failed acquisition or a canceled write
 //! leaves the earlier offer served. Offers above the connection's core request size use INCR;
 //! BIG-REQUESTS is never enabled, so that size is also the negotiated single-request size.
-use super::{protocol::Outcome, Server, MAX_TRANSFERS, TRANSFER_DEADLINE};
+use super::{lease::ProcessIdentity, protocol::Outcome, Server, MAX_TRANSFERS, TRANSFER_DEADLINE};
 use crate::input::clipboard::ClipboardTarget;
 use nix::poll::PollFlags;
 use std::{
@@ -86,6 +86,11 @@ pub(crate) struct X11Server {
     transfers: Vec<Incr>,
     /// Events read while waiting for a timestamp, handled on the next service.
     backlog: VecDeque<Event>,
+    /// Barrier tokens: every offer is confirmed in its own turn, so a barrier completes when
+    /// it starts.
+    barriers: u64,
+    /// The window was destroyed to retire the orphan.
+    retired: bool,
 }
 
 impl X11Server {
@@ -140,6 +145,8 @@ impl X11Server {
             offers: [None, None],
             transfers: Vec::new(),
             backlog: VecDeque::new(),
+            barriers: 0,
+            retired: false,
         })
     }
 
@@ -498,11 +505,47 @@ impl Server for X11Server {
             .min()
     }
 
+    fn sync(&mut self) -> Result<u64> {
+        // offer() confirms ownership with a checked GetSelectionOwner in the same turn, so
+        // the processed writes are already the barrier.
+        self.barriers += 1;
+        Ok(self.barriers)
+    }
+
+    fn synced(&self) -> u64 {
+        self.barriers
+    }
+
+    fn display_server(&self) -> Option<ProcessIdentity> {
+        use std::os::fd::BorrowedFd;
+        // SAFETY: the connection owns the descriptor for as long as `self`.
+        super::display_server_of(unsafe {
+            BorrowedFd::borrow_raw(self.connection.stream().as_raw_fd())
+        })
+    }
+
     fn release_all(&mut self) {
+        if self.retired {
+            return;
+        }
         for target in [ClipboardTarget::Regular, ClipboardTarget::Primary] {
             self.release(target);
         }
         // Destroying the window releases anything the server still records for it.
+        let _ = self.connection.destroy_window(self.window);
+        let _ = self.connection.flush();
+    }
+
+    fn retire_orphan(&mut self) {
+        if self.retired {
+            return;
+        }
+        self.retired = true;
+        // Only the window goes: the server clears a selection only while this window still
+        // owns it. No SetSelectionOwner(None) with the cached timestamp, which would also
+        // clear a competitor that took the selection at that same timestamp. Accepted INCR
+        // transfers write to their requestors' windows and keep their deadlines.
+        self.offers = [None, None];
         let _ = self.connection.destroy_window(self.window);
         let _ = self.connection.flush();
     }

@@ -3,10 +3,10 @@ pub mod native_input;
 
 use super::{read_bounded, run_resume};
 pub use native_input::{
-    discard_unclaimed, entry_failure_report, input_error, open_input, support_report, Admitted,
-    AttemptTicket, BoundRecord, CleanupOutcome, Direction, EntryArgs, EntryOutcome,
-    ExecutableIdentity, Executables, NativeBinding, NativeInput, NativeInputError,
-    PinnedExecutable, ProbeReport, Relinquished, Role, ENTRY_CODE_PREFIX,
+    discard_unclaimed, entry_failure_report, input_error, open_input, publisher_support_report,
+    support_report, Admitted, AttemptTicket, AttemptWatch, BoundRecord, CleanupOutcome, Direction,
+    EntryArgs, EntryOutcome, ExecutableIdentity, Executables, NativeBinding, NativeInput,
+    NativeInputError, PinnedExecutable, ProbeReport, Relinquished, Role, ENTRY_CODE_PREFIX,
 };
 use nix::{
     fcntl::{openat, Flock, FlockArg, OFlag},

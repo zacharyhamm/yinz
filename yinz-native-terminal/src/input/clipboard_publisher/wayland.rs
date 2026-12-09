@@ -2,10 +2,11 @@
 //! compositor offers it, else wlr-data-control. Each paste gets its own nonblocking
 //! descriptor written from the publisher's poll loop, so a stalled client only holds its own
 //! transfer slot until the transfer deadline while every other client keeps being served.
-use super::{protocol::Outcome, Server, MAX_TRANSFERS, TRANSFER_DEADLINE};
+use super::{lease::ProcessIdentity, protocol::Outcome, Server, MAX_TRANSFERS, TRANSFER_DEADLINE};
 use crate::input::{clipboard::ClipboardTarget, clipboard_helper::WaylandSeat};
 use nix::poll::PollFlags;
 use std::{
+    cell::Cell,
     os::fd::{AsRawFd, OwnedFd, RawFd},
     sync::Arc,
     time::Instant,
@@ -14,7 +15,7 @@ use wayland_client::{
     backend::{ObjectId, WaylandError},
     event_created_child,
     globals::{registry_queue_init, GlobalListContents},
-    protocol::{wl_registry, wl_seat},
+    protocol::{wl_callback, wl_registry, wl_seat},
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
 };
 use wayland_protocols::ext::data_control::v1::client as ext;
@@ -38,6 +39,8 @@ struct State {
     current_offers: [Option<AnyOffer>; 2],
     seat_name: Option<String>,
     finished: bool,
+    /// The newest barrier whose wl_display.sync the compositor answered.
+    synced: u64,
 }
 
 impl State {
@@ -161,6 +164,21 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, u64> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        token: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.synced = state.synced.max(*token);
+        }
     }
 }
 
@@ -382,14 +400,70 @@ impl Transfers {
     }
 }
 
-pub(crate) struct WaylandServer {
+/// The display connection's output side. A flush that would block leaves requests in
+/// libwayland's buffer; it is recorded, and the display descriptor is then polled for
+/// POLLOUT until a later flush drains it. Barriers queued behind those requests therefore
+/// complete against a healthy compositor even when the socket buffer was full.
+pub(crate) struct DisplayOutput {
     connection: Connection,
+    pending: Cell<bool>,
+}
+
+impl DisplayOutput {
+    pub(crate) fn new(connection: Connection) -> Self {
+        Self {
+            connection,
+            pending: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    pub(crate) fn flush(&self) -> Result<()> {
+        match self.connection.flush() {
+            Ok(()) => {
+                self.pending.set(false);
+                Ok(())
+            },
+            Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                self.pending.set(true);
+                Ok(())
+            },
+            Err(error) => Err(error).context("flush Wayland clipboard requests"),
+        }
+    }
+
+    /// Whether output is waiting for the socket to accept it.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "observed by the backpressure test")
+    )]
+    pub(crate) fn pending(&self) -> bool {
+        self.pending.get()
+    }
+
+    pub(crate) fn descriptor(&self) -> (RawFd, PollFlags) {
+        let events = if self.pending.get() {
+            PollFlags::POLLIN | PollFlags::POLLOUT
+        } else {
+            PollFlags::POLLIN
+        };
+        (self.connection.backend().poll_fd().as_raw_fd(), events)
+    }
+}
+
+pub(crate) struct WaylandServer {
+    output: DisplayOutput,
     queue: EventQueue<State>,
     state: State,
     control: Control,
     primary: bool,
     live: Vec<Live>,
     transfers: Transfers,
+    barriers: u64,
+    retired: bool,
 }
 
 impl WaylandServer {
@@ -464,24 +538,20 @@ impl WaylandServer {
             .roundtrip(&mut state)
             .context("open the Wayland data-control device")?;
         Ok(Self {
-            connection,
+            output: DisplayOutput::new(connection),
             queue,
             state,
             control,
             primary,
             live: Vec::new(),
             transfers: Transfers::default(),
+            barriers: 0,
+            retired: false,
         })
     }
 
     fn flush(&self) -> Result<()> {
-        match self.connection.flush() {
-            Ok(()) => Ok(()),
-            Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                Ok(())
-            },
-            Err(error) => Err(error).context("flush Wayland clipboard requests"),
-        }
+        self.output.flush()
     }
 
     fn current(&self, target: ClipboardTarget) -> Option<usize> {
@@ -498,7 +568,7 @@ impl Server for WaylandServer {
         now: Instant,
         lost: &mut Vec<ClipboardTarget>,
     ) -> Result<()> {
-        let display = self.connection.backend().poll_fd().as_raw_fd();
+        let display = self.output.connection().backend().poll_fd().as_raw_fd();
         if ready.iter().any(|(fd, _)| *fd == display)
             && let Some(guard) = self.queue.prepare_read()
         {
@@ -542,12 +612,9 @@ impl Server for WaylandServer {
     }
 
     fn descriptors(&self) -> Vec<(RawFd, PollFlags)> {
-        std::iter::once((
-            self.connection.backend().poll_fd().as_raw_fd(),
-            PollFlags::POLLIN,
-        ))
-        .chain(self.transfers.descriptors())
-        .collect()
+        std::iter::once(self.output.descriptor())
+            .chain(self.transfers.descriptors())
+            .collect()
     }
 
     fn offer(
@@ -558,6 +625,9 @@ impl Server for WaylandServer {
     ) -> Outcome {
         if target == ClipboardTarget::Primary && !self.primary {
             return Outcome::Unsupported;
+        }
+        if self.retired {
+            return Outcome::Failed;
         }
         let source = self.control.create_source(&self.queue.handle());
         for mime in MIME_TYPES {
@@ -608,7 +678,35 @@ impl Server for WaylandServer {
         self.transfers.next_deadline()
     }
 
+    fn sync(&mut self) -> Result<u64> {
+        self.barriers += 1;
+        self.output
+            .connection()
+            .display()
+            .sync(&self.queue.handle(), self.barriers);
+        self.flush()?;
+        Ok(self.barriers)
+    }
+
+    fn synced(&self) -> u64 {
+        self.state.synced
+    }
+
+    fn display_server(&self) -> Option<ProcessIdentity> {
+        super::display_server_of(self.output.connection().backend().poll_fd())
+    }
+
+    fn retire_orphan(&mut self) {
+        // Destroying a source clears only a selection it still holds; a competitor's stays.
+        // Sends the compositor already delivered keep their transfers and deadlines.
+        self.release_all();
+    }
+
     fn release_all(&mut self) {
+        if self.retired {
+            return;
+        }
+        self.retired = true;
         for live in self.live.drain(..) {
             live.source.destroy();
         }
@@ -621,6 +719,6 @@ impl Server for WaylandServer {
             offer.destroy();
         }
         self.control.destroy();
-        let _ = self.connection.flush();
+        let _ = self.output.flush();
     }
 }

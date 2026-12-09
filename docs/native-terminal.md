@@ -1080,9 +1080,9 @@ The publisher does not outlive its window. Closing the window shuts it down, and
 if the window process dies, the publisher sees its control socket close. Either
 way it releases every selection it holds. Publisher mode makes no `SAVE_TARGETS`
 handoff, so a clipboard manager keeps a copy after the window closes only if it
-already took the selection itself. Keeping offers served across a change of
-controller is limited to an internal settle, detach and adopt seam reserved for
-executable replacement (#333), which no window uses yet.
+already took the selection itself. The one exception is an executable
+replacement or rollback on Linux, where the publisher changes controller through
+a lease (see [Publisher lease across replacement](#publisher-lease-across-replacement)).
 
 The publisher is the `yinz` executable started with the internal
 `--native-clipboard-publisher` argument. It is controlled only through a socket
@@ -1122,6 +1122,63 @@ seconds. Pastes are limited to 4 MiB as well: in publisher mode, a paste of
 larger text copied by another program pastes nothing and logs `the clipboard
 text exceeds the paste limit` in the debug log above. With `clipboard_publisher
 false`, pastes have no such limit.
+
+#### Publisher lease across replacement
+
+On Linux, the same publisher process can keep serving the window's offers while the
+window's executable is replaced (forward) or rolled back. The handoff is bound to one
+replacement operation and to #361's bound native record (see [Verified resume
+inputs](#verified-resume-inputs)). The production entry still refuses bound records,
+so these steps are used only by the restart coordinator's seam and its tests.
+
+1. **Prepare.** The source window closes its write gate, so new copies are held, not
+   sent. It then waits until every sent copy is answered and asks the publisher for a
+   `Settled` reply. The reply must come from the publisher process the window started
+   or adopted. If that publisher is gone or another process answers, the step fails as
+   unavailable. A publisher that owns nothing and serves no transfer has nothing to
+   hand off. The publisher then creates a private 0700 `.yl-*` directory under the
+   runtime temporary root with a 0600 socket `l`, and returns the lease. The lease
+   records the operation, the endpoint path with the device and inode of the directory
+   and socket, the publisher's pid and start time, the desktop context and the display
+   server's pid and start time from `SO_PEERCRED`, a 32-byte random nonce and the grace
+   period (at most 120 seconds). Preparation is refused when the display server cannot
+   be named (TCP, another pid namespace) or the kernel lacks `SO_PEERPIDFD`.
+2. **Probe.** The launcher runs `--native-clipboard-publisher-support` on both pinned
+   images. It must print exactly `{"publisher_lease":1}`. Any other answer is refused as
+   `unsupported-publisher`, and the window cancels the lease. Builds that are not
+   native Linux builds exit with status 1.
+3. **Record.** The lease is stored only in the bound version 4 state. The state still
+   records desktop observations, but the publisher keeps the offers, so recorded text
+   never sets or replays a selection. An observation too large for the record is
+   recorded as indeterminate, so it never prevents a lease. The unleased version 3
+   path refuses any state that carries a lease.
+4. **Release.** `ReleaseForExec` names the record's original. The publisher opens a
+   read-only view of the record's attempt entry and starts the single grace deadline.
+   A copy held since preparation refuses the release (`newer_write`); cancelling
+   delivers the held copies in order and reopens the gate. After `Released` the window
+   stops its controller without shutting the publisher down, and the exec closes the
+   control socket. If the source dies before sending the release, the lease is
+   aborted, and the publisher releases its selections and exits as before. A source
+   that lost the reply can query the lease's status through its endpoint.
+5. **Claim and activate.** The replacement window binds to its own display
+   connection and claims with #361's current attempt ticket and its desktop identity.
+   A copy made while the claim is still provisional is held by that window, so no
+   second owner starts. The publisher accepts a claim only from the same user. The
+   first frame must arrive within 2 seconds and fit 64 KiB. The claim must match the
+   operation and nonce (`mismatch`), the desktop (`desktop_mismatch`), and the current
+   attempt (`stale`). Repeating the same ticket is refused as `busy`, while a newer
+   ticket fences the older provisional claimant. `Activate` checks again that the
+   attempt is current and installs the claimant as controller. The adopted controller
+   supervises the publisher through a pidfd, never a reusable pid. `CloseRecovery`
+   ends the lease, and the ordinary idle shutdown resumes.
+
+When the grace deadline passes without an activation, the publisher retires as an
+orphan and exits. On X11 it destroys only its window, without clearing the selection by
+timestamp. On Wayland it destroys its data sources. Either way, a program that took a
+selection in the meantime keeps it. If an active controller dies before
+`CloseRecovery`, the lease returns to released within the original deadline, so a
+rollback claimant can adopt the same publisher. Once the deadline passes while a
+controller is active, only the endpoint is closed.
 
 ## Structured rendering protocol
 

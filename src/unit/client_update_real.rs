@@ -800,6 +800,31 @@ fn native_input_entry_support_probe_is_exact() {
         .unwrap();
 }
 
+/// Lease launchers (#333) probe both images for exactly this report before release.
+#[test]
+#[cfg(feature = "native-terminal")]
+fn native_clipboard_publisher_support_probe_is_exact() {
+    let runtime = NativeEntryRuntime::new();
+    let output = runtime
+        .command()
+        .arg(yinz_types::update_client::NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG)
+        .output()
+        .unwrap();
+    let pinned = yinz_client::update::resume::PinnedExecutable::open(&runtime.binary).unwrap();
+    if cfg!(target_os = "linux") {
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "{\"publisher_lease\":1}\n"
+        );
+        pinned.check_publisher_lease_support().unwrap();
+    } else {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(pinned.check_publisher_lease_support().is_err());
+    }
+}
+
 #[test]
 #[cfg(feature = "native-terminal")]
 fn native_input_entry_refuses_bound_records_without_a_valid_lease_and_never_consumes() {

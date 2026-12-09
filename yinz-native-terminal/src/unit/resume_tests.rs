@@ -420,3 +420,134 @@ fn native_input_production_callback_refuses_reopen_and_leaves_every_entry() {
     );
     assert_eq!(record_entries(&record), before);
 }
+
+/// The leased bound state (#333): a separate fixture, so v2 and v3 stay historical.
+fn leased() -> NativeResume {
+    serde_json::from_str(include_str!(
+        "../../../src/unit/fixtures/client-resume-native-leased-state.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn native_resume_leased_fixture_validates_only_with_desktop_clipboard_state() {
+    let state = leased();
+    #[cfg(target_os = "linux")]
+    {
+        state.validate().unwrap();
+        let lease = state.clipboard_lease.as_ref().unwrap();
+        assert_eq!(lease.operation, state.operation);
+        // The lease never travels with in-memory clipboard state.
+        let mut memory = leased();
+        memory.clipboard.memory = true;
+        assert!(memory.validate().is_err());
+        let mut elsewhere = leased();
+        elsewhere.clipboard_lease.as_mut().unwrap().operation = uuid::Uuid::from_u128(9);
+        assert!(elsewhere.validate().is_err());
+        let mut nonce = leased();
+        nonce.clipboard_lease.as_mut().unwrap().nonce = "short".into();
+        assert!(nonce.validate().is_err());
+        let mut relative = leased();
+        relative.clipboard_lease.as_mut().unwrap().endpoint = ".yl-x/l".into();
+        assert!(relative.validate().is_err());
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert!(state.validate().is_err());
+    // Without a lease the state carries no field for it, as before #333.
+    let unleased = serde_json::to_value(fixture()).unwrap();
+    assert!(unleased.get("clipboard_lease").is_none());
+}
+
+/// Only #361's bound path accepts a lease; the unleased v3 path refuses it before #256's
+/// reopen could seed anything from it.
+#[test]
+fn native_resume_lease_is_accepted_only_on_the_bound_path() {
+    use yinz_runtime::{paths::PathInputs, RuntimePaths};
+    let root = tempfile::tempdir().unwrap();
+    let state = leased();
+    let (record, input) = {
+        use yinz_client::update::resume::{
+            open_input, BoundRecord, Direction, ExecutableIdentity, Executables,
+        };
+        let running = ExecutableIdentity::current().unwrap();
+        let mut record = BoundRecord::create_in(
+            root.path(),
+            state.operation,
+            state.source_client,
+            Executables {
+                forward: running,
+                rollback: running,
+            },
+            &serde_json::to_value(&state).unwrap(),
+        )
+        .unwrap();
+        let grant = yinz_types::update_client::NativeClaim {
+            attempt: uuid::Uuid::from_u128(1),
+            generation: 1,
+            destination: yinz_types::session_update::ServerIdentity {
+                server_pid: 1,
+                server_instance: "test".into(),
+            },
+        };
+        let ticket = record.authorize(Direction::Forward, &grant).unwrap();
+        let input = open_input(&record.path(), &ticket).unwrap();
+        (record, input)
+    };
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        NativeResume::decode_bound(&input).unwrap().clipboard_lease,
+        state.clipboard_lease
+    );
+    drop((input, record));
+
+    let paths =
+        std::sync::Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
+    let mut v3 = yinz_client::update::resume::NativeRecord::create(&paths).unwrap();
+    v3.write(&serde_json::to_value(&state).unwrap()).unwrap();
+    let mut refused = None;
+    let _ = yinz_client::update::resume::dispatch_resume(paths, &v3.path(), |_, claim| {
+        refused = Some(NativeResume::decode(&claim).is_err());
+        Ok(0)
+    });
+    assert_eq!(refused, Some(true));
+}
+
+/// The bound writer sheds an oversized desktop observation to Indeterminate on the same
+/// ladder as the v3 writer, so an observation never vetoes a publisher lease.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_resume_bound_writer_sheds_an_oversized_observation() {
+    use yinz_client::update::resume::{open_input, Direction, ExecutableIdentity, Executables};
+    let root = tempfile::tempdir().unwrap();
+    let mut state = leased();
+    state.clipboard.regular = ClipboardText::Text("\n".repeat(3 << 20));
+    state.clipboard.primary = ClipboardText::Text("kept".into());
+    let running = ExecutableIdentity::current().unwrap();
+    let lease = state.clipboard_lease.clone();
+    let mut record = state
+        .write_bound_in(
+            root.path(),
+            Executables {
+                forward: running,
+                rollback: running,
+            },
+        )
+        .unwrap();
+    let grant = yinz_types::update_client::NativeClaim {
+        attempt: uuid::Uuid::from_u128(1),
+        generation: 1,
+        destination: yinz_types::session_update::ServerIdentity {
+            server_pid: 1,
+            server_instance: "test".into(),
+        },
+    };
+    let ticket = record.authorize(Direction::Forward, &grant).unwrap();
+    let input = open_input(&record.path(), &ticket).unwrap();
+    let decoded = NativeResume::decode_bound(&input).unwrap();
+    assert!(matches!(
+        decoded.clipboard.regular,
+        ClipboardText::Indeterminate
+    ));
+    assert!(matches!(&decoded.clipboard.primary, ClipboardText::Text(text) if text == "kept"));
+    assert_eq!(decoded.clipboard_lease, lease);
+}

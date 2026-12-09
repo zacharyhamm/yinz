@@ -17,6 +17,13 @@ pub const NATIVE_ENTRY_ARG: &str = "--native-entry";
 pub const NATIVE_EXPECT_ARG: &str = "--native-expect";
 /// Print the exact native resume-input support of this executable as JSON, then exit.
 pub const NATIVE_INPUT_SUPPORT_ARG: &str = "--native-resume-support";
+/// Print the exact Linux clipboard publisher lease support of this executable as JSON, then
+/// exit. Launchers that carry a publisher lease probe both images with it (#333). It is
+/// separate from [`NATIVE_INPUT_SUPPORT_ARG`], so lease-free launches of images without the
+/// publisher lease keep working.
+pub const NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG: &str = "--native-clipboard-publisher-support";
+/// The only publisher lease revision this build serves and claims.
+pub const NATIVE_CLIPBOARD_PUBLISHER_LEASE_REVISION: u32 = 1;
 /// The only `--native-entry` revision this build accepts.
 pub const NATIVE_INPUT_ENTRY_REVISION: u32 = 1;
 

@@ -58,20 +58,25 @@ impl Desktop {
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .process_group(0);
-        let mut sway = command.spawn().expect("start headless sway");
-        let socket_name = wait_for("the headless sway socket", &mut sway, || {
-            fs::read_dir(&runtime).ok()?.find_map(|entry| {
-                let name = entry.ok()?.file_name().into_string().ok()?;
-                (name.starts_with("wayland-") && !name.ends_with(".lock")).then_some(name)
-            })
-        });
-        let desktop = Self {
-            runtime,
-            socket_name,
+        // Owned by the desktop at once, so a failed readiness wait still kills and reaps it.
+        let sway = command.spawn().expect("start headless sway");
+        let mut desktop = Self {
+            runtime: runtime.clone(),
+            socket_name: String::new(),
             processes: vec![sway],
             display: None,
             _directory: directory,
         };
+        desktop.socket_name = wait_for(
+            "the headless sway socket",
+            &mut desktop.processes[0],
+            || {
+                fs::read_dir(&runtime).ok()?.find_map(|entry| {
+                    let name = entry.ok()?.file_name().into_string().ok()?;
+                    (name.starts_with("wayland-") && !name.ends_with(".lock")).then_some(name)
+                })
+            },
+        );
         // The compositor accepts clients once its socket answers a registry roundtrip.
         let socket = desktop.socket();
         let deadline = Instant::now() + yinz_test_support::default_timeout();
@@ -91,6 +96,26 @@ impl Desktop {
 
     /// Start a rootful Xwayland on this compositor; returns its display.
     pub(super) fn start_xwayland(&mut self) -> String {
+        self.start_xwayland_with(
+            |display| {
+                yinz_native_terminal::clipboard_fixture::x11_owner(
+                    display,
+                    yinz_native_terminal::clipboard_fixture::ClipboardTarget::Regular,
+                )
+                .is_ok()
+            },
+            yinz_test_support::default_timeout(),
+        )
+    }
+
+    /// [`Self::start_xwayland`] with its readiness probe. Each probe runs on a helper thread
+    /// joined against `timeout`, so a server that accepts but never answers cannot stall the
+    /// fixture; Xwayland is owned by the desktop from its spawn and reaped on any failure.
+    pub(super) fn start_xwayland_with(
+        &mut self,
+        ready: fn(&str) -> bool,
+        timeout: Duration,
+    ) -> String {
         let (read, write): (OwnedFd, OwnedFd) = nix::unistd::pipe().unwrap();
         let log = fs::File::create(self.runtime.join("xwayland.log")).unwrap();
         let mut command = Command::new("Xwayland");
@@ -115,7 +140,9 @@ impl Desktop {
                 Ok(())
             });
         }
-        let mut xwayland = command.spawn().expect("start Xwayland");
+        self.processes
+            .push(command.spawn().expect("start Xwayland"));
+        let xwayland = self.processes.len() - 1;
         drop(write);
         let mut pipe = fs::File::from(read);
         let flags = nix::fcntl::fcntl(&pipe, nix::fcntl::FcntlArg::F_GETFL).unwrap();
@@ -127,24 +154,35 @@ impl Desktop {
         )
         .unwrap();
         let mut announced = Vec::new();
-        let display = wait_for("the Xwayland display number", &mut xwayland, || {
-            use std::io::Read;
-            let mut chunk = [0u8; 32];
-            if let Ok(count) = pipe.read(&mut chunk) {
-                announced.extend_from_slice(&chunk[..count]);
-            }
-            let text = std::str::from_utf8(&announced).ok()?;
-            text.ends_with('\n').then(|| format!(":{}", text.trim()))
-        });
-        self.processes.push(xwayland);
+        let display = wait_for(
+            "the Xwayland display number",
+            &mut self.processes[xwayland],
+            || {
+                use std::io::Read;
+                let mut chunk = [0u8; 32];
+                if let Ok(count) = pipe.read(&mut chunk) {
+                    announced.extend_from_slice(&chunk[..count]);
+                }
+                let text = std::str::from_utf8(&announced).ok()?;
+                text.ends_with('\n').then(|| format!(":{}", text.trim()))
+            },
+        );
         // Ready once an independent client can query the selection owner.
-        let deadline = Instant::now() + yinz_test_support::default_timeout();
-        while yinz_native_terminal::clipboard_fixture::x11_owner(
-            &display,
-            yinz_native_terminal::clipboard_fixture::ClipboardTarget::Regular,
-        )
-        .is_err()
-        {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (sender, answer) = std::sync::mpsc::channel();
+            let probe = display.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send(ready(&probe));
+            });
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match answer.recv_timeout(remaining) {
+                Ok(true) => break,
+                Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {},
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("Xwayland's readiness probe stalled past its deadline")
+                },
+            }
             assert!(Instant::now() < deadline, "Xwayland never accepted clients");
             std::thread::park_timeout(Duration::from_millis(20));
         }
@@ -236,4 +274,31 @@ pub(super) fn bounded_output(command: &mut Command, timeout: Duration) -> Output
         stdout: stdout.join().unwrap(),
         stderr: stderr.join().unwrap(),
     }
+}
+
+/// A readiness probe that never answers is abandoned at its deadline, and the Xwayland it was
+/// waiting for is killed and reaped with the desktop.
+#[test]
+#[ignore = "needs headless sway and Xwayland"]
+fn native_desktop_fixture_stalled_x11_readiness_is_reaped() {
+    let mut desktop = Desktop::sway("stalled-readiness");
+    let started = Instant::now();
+    let stalled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        desktop.start_xwayland_with(
+            |_| {
+                std::thread::sleep(Duration::from_secs(60));
+                true
+            },
+            Duration::from_secs(2),
+        )
+    }));
+    assert!(stalled.is_err(), "the stalled probe must fail the fixture");
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let xwayland = desktop.processes.last().unwrap().id();
+    assert!(Path::new(&format!("/proc/{xwayland}")).exists());
+    drop(desktop);
+    assert!(
+        !Path::new(&format!("/proc/{xwayland}")).exists(),
+        "Xwayland was killed and reaped with the desktop"
+    );
 }
