@@ -22,6 +22,29 @@ impl LiveClipboard {
         executable: &std::path::Path,
         system_clipboard: bool,
     ) -> Result<Self> {
+        Self::open_with(opts, session, binding, executable, system_clipboard, false)
+    }
+
+    /// Attach as [`Self::open`] does, as a window carrying a publisher lease (#333): marked as
+    /// awaiting adoption before it binds, so its copies are held and its pastes read nothing
+    /// until it adopts the leased publisher.
+    pub fn open_awaiting_adoption(
+        opts: CliArgs,
+        session: &str,
+        binding: &FixtureBinding,
+        executable: &std::path::Path,
+    ) -> Result<Self> {
+        Self::open_with(opts, session, binding, executable, false, true)
+    }
+
+    fn open_with(
+        opts: CliArgs,
+        session: &str,
+        binding: &FixtureBinding,
+        executable: &std::path::Path,
+        system_clipboard: bool,
+        awaiting_adoption: bool,
+    ) -> Result<Self> {
         let args = TerminalArgs {
             session_name: Some(session.into()),
             rows: Some(24),
@@ -52,6 +75,9 @@ impl LiveClipboard {
                 .lock()
                 .map_err(|_| anyhow!("clipboard lock poisoned"))?;
             clipboard.serve_from(executable.to_owned());
+            if awaiting_adoption {
+                clipboard.await_adoption();
+            }
             clipboard.bind(binding.0.clone(), binding.1, publisher);
         }
         app.open_connection(None, Host::Embedding)?;
@@ -179,6 +205,41 @@ impl LiveClipboard {
             .clipboard
             .lock()
             .is_ok_and(|clipboard| clipboard.in_memory_mode())
+    }
+
+    fn clipboard(&self) -> Result<std::sync::MutexGuard<'_, Clipboard>> {
+        self.app
+            .clipboard
+            .lock()
+            .map_err(|_| anyhow!("clipboard lock poisoned"))
+    }
+
+    /// The identity this window presents to a lease claim, from its own display connection.
+    pub fn desktop(&self) -> Option<crate::clipboard_fixture::DesktopIdentity> {
+        self.clipboard().ok()?.desktop_identity()
+    }
+
+    /// Whether the window holds its copies for a lease it has not adopted yet.
+    pub fn holding(&self) -> bool {
+        self.clipboard().is_ok_and(|clipboard| clipboard.holding())
+    }
+
+    /// Activate `claim` and install the leased publisher in this window's clipboard.
+    pub fn adopt(
+        &mut self,
+        claim: crate::clipboard_fixture::FixtureClaim,
+        binding: &FixtureBinding,
+    ) -> Result<()> {
+        claim.adopt_into(&mut *self.clipboard()?, binding)
+    }
+
+    /// End the adopted lease, so ordinary Idle and Shutdown resume.
+    pub fn close_recovery(&self) -> Result<()> {
+        let clipboard = self.clipboard()?;
+        clipboard
+            .publisher()
+            .context("the window has no adopted publisher")?
+            .close_recovery(Instant::now() + Duration::from_secs(5))
     }
 
     /// The running publisher's process id, when this window publishes.

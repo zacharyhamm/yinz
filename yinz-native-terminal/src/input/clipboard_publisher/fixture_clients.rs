@@ -332,6 +332,19 @@ impl FixtureClaim {
             self.0.activate(binding.context()?.clone())?,
         )))
     }
+
+    /// Activate and install the leased publisher in a window's `clipboard`; its held copies
+    /// go to it.
+    pub(crate) fn adopt_into(
+        self,
+        clipboard: &mut crate::input::clipboard::Clipboard,
+        binding: &FixtureBinding,
+    ) -> Result<()> {
+        let context = binding.context()?.clone();
+        let handle = self.0.activate(context.clone())?;
+        clipboard.adopt(handle, context);
+        Ok(())
+    }
 }
 
 impl FixtureHandle {
@@ -709,10 +722,7 @@ impl LeaseWindow {
 
     /// Activate `claim` and install the leased publisher; held copies go to it.
     pub fn adopt(&mut self, claim: FixtureClaim, binding: &FixtureBinding) -> Result<()> {
-        let context = binding.context()?.clone();
-        let handle = claim.0.activate(context.clone())?;
-        self.0.adopt(handle, context);
-        Ok(())
+        claim.adopt_into(&mut self.0, binding)
     }
 
     fn handle(&self) -> Result<&PublisherHandle> {

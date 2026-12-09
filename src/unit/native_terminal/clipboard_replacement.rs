@@ -248,6 +248,17 @@ impl Case {
         source
     }
 
+    /// The source window, with distinct CLIPBOARD and PRIMARY copies published and settled.
+    fn source_both(&self, regular: &str, primary: &str) -> Proc {
+        let mut source = self.source(regular);
+        assert_eq!(
+            source.command(&format!("copy primary {primary}"), "copied"),
+            "held=false"
+        );
+        assert_eq!(source.command("settle", "settled"), "regular,primary");
+        source
+    }
+
     fn pid(source: &mut Proc) -> u32 {
         source.command("pid", "pid").parse().unwrap()
     }
@@ -282,16 +293,17 @@ impl Case {
     }
 
     fn paste(&self) -> Option<String> {
+        self.read(ClipboardTarget::Regular)
+    }
+
+    /// `target` as an independent client reads it.
+    fn read(&self, target: ClipboardTarget) -> Option<String> {
         match self.backend {
-            Backend::Wayland => self.desktop.paste(false),
+            Backend::Wayland => self.desktop.paste(target == ClipboardTarget::Primary),
             Backend::X11 => {
-                fx::x11_read(
-                    self.display(),
-                    ClipboardTarget::Regular,
-                    Duration::from_secs(10),
-                )
-                .unwrap()
-                .text
+                fx::x11_read(self.display(), target, Duration::from_secs(10))
+                    .unwrap()
+                    .text
             },
         }
     }
@@ -314,6 +326,34 @@ impl Case {
             );
             std::thread::park_timeout(Duration::from_millis(50));
         }
+    }
+
+    /// Wait until CLIPBOARD and PRIMARY read `regular` and `primary`, each independently.
+    fn wait_reads(&self, regular: Option<&str>, primary: Option<&str>) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let read = (
+                self.read(ClipboardTarget::Regular),
+                self.read(ClipboardTarget::Primary),
+            );
+            if (read.0.as_deref(), read.1.as_deref()) == (regular, primary) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "CLIPBOARD and PRIMARY read {read:?}, not {:?}",
+                (regular, primary)
+            );
+            std::thread::park_timeout(Duration::from_millis(50));
+        }
+    }
+
+    /// Both targets' X11 owner windows.
+    fn x11_owners(&self) -> (u32, u32) {
+        (
+            fx::x11_owner(self.display(), ClipboardTarget::Regular).unwrap(),
+            fx::x11_owner(self.display(), ClipboardTarget::Primary).unwrap(),
+        )
     }
 }
 
@@ -358,7 +398,7 @@ fn status(lease: &PublisherLease) -> LeaseStatus {
     fx::lease_status(lease).unwrap()
 }
 
-/// Counts Wayland regular-selection changes as an independent client sees them.
+/// Counts Wayland selection changes (CLIPBOARD or PRIMARY) as an independent client sees them.
 struct SelectionEvents {
     _child: GuardedChild,
     lines: mpsc::Receiver<String>,
@@ -367,7 +407,14 @@ struct SelectionEvents {
 
 impl SelectionEvents {
     fn watch(desktop: &Desktop) -> Self {
+        Self::watch_target(desktop, false)
+    }
+
+    fn watch_target(desktop: &Desktop, primary: bool) -> Self {
         let mut command = desktop.wayland_client("wl-paste");
+        if primary {
+            command.arg("-p");
+        }
         command
             .args(["-n", "-t", "text/plain;charset=utf-8", "--watch"])
             .args(["sh", "-c", "cat; echo"])
@@ -414,16 +461,21 @@ impl SelectionEvents {
     }
 }
 
-// (a) Forward replacement keeps the very publisher, its X11 owner window, and causes no
-// Wayland selection event.
+// (a) Forward replacement keeps the very publisher serving both CLIPBOARD and PRIMARY, its
+// X11 owner windows, and causes no Wayland selection event on either target.
 #[test]
 #[ignore = "needs headless sway, Xwayland and wl-clipboard"]
 fn native_clipboard_replacement_forward_wayland() {
+    const REGULAR: &str = "across the replacement";
+    const PRIMARY: &str = "primary across the replacement";
     let case = Case::new("forward-wayland", Backend::Wayland);
-    let mut source = case.source("across the replacement");
+    let mut source = case.source_both(REGULAR, PRIMARY);
     let pid = Case::pid(&mut source);
     let mut events = SelectionEvents::watch(&case.desktop);
-    events.expect("across the replacement");
+    let mut primary_events = SelectionEvents::watch_target(&case.desktop, true);
+    events.expect(REGULAR);
+    primary_events.expect(PRIMARY);
+    case.wait_reads(Some(REGULAR), Some(PRIMARY));
     let (_record, lease, ticket) = hand_forward(&case, &mut source);
     assert_eq!(
         source.expect("admitted"),
@@ -432,8 +484,8 @@ fn native_clipboard_replacement_forward_wayland() {
             ticket.sequence
         )
     );
-    // While Released the publisher keeps serving the offer.
-    case.wait_paste(Some("across the replacement"));
+    // While Released the publisher keeps serving both offers.
+    case.wait_reads(Some(REGULAR), Some(PRIMARY));
     assert_eq!(status(&lease).state, LeaseState::Released);
     let provisional: u32 = source.command("go", "provisional pid=").parse().unwrap();
     assert_eq!(provisional, pid);
@@ -441,48 +493,64 @@ fn native_clipboard_replacement_forward_wayland() {
         status(&lease).state,
         LeaseState::Provisional(ticket.clone())
     );
-    case.wait_paste(Some("across the replacement"));
+    case.wait_reads(Some(REGULAR), Some(PRIMARY));
     source.command("go", "consumed");
     assert_eq!(source.command("go", "active pid="), pid.to_string());
+    case.wait_reads(Some(REGULAR), Some(PRIMARY));
     assert_eq!(source.command("go", "closed"), "retired=true");
     assert!(!lease.endpoint.parent().unwrap().exists());
-    case.wait_paste(Some("across the replacement"));
+    case.wait_reads(Some(REGULAR), Some(PRIMARY));
+    // Nothing was set again on either target.
     events.assert_quiet(Duration::from_millis(500));
-    // The forward window copies through the adopted publisher.
+    primary_events.assert_quiet(Duration::ZERO);
+    // The forward window copies both targets through the adopted publisher.
     source.command("copy regular after the replacement", "copied");
-    assert_eq!(source.command("settle", "settled"), "regular");
+    source.command("copy primary primary after the replacement", "copied");
+    assert_eq!(source.command("settle", "settled"), "regular,primary");
     events.expect("after the replacement");
-    case.wait_paste(Some("after the replacement"));
+    primary_events.expect("primary after the replacement");
+    case.wait_reads(
+        Some("after the replacement"),
+        Some("primary after the replacement"),
+    );
     assert_eq!(Case::pid(&mut source), pid);
     source.send("exit");
     assert!(source.wait().success());
     wait_gone(pid, "the publisher to exit after Shutdown");
-    case.wait_paste(None);
+    case.wait_reads(None, None);
 }
 
 #[test]
 #[ignore = "needs headless sway, Xwayland and wl-clipboard"]
 fn native_clipboard_replacement_forward_x11() {
+    const REGULAR: &str = "x11 across the replacement";
+    const PRIMARY: &str = "x11 primary across the replacement";
     let case = Case::new("forward-x11", Backend::X11);
-    let mut source = case.source("x11 across the replacement");
+    let mut source = case.source_both(REGULAR, PRIMARY);
     let pid = Case::pid(&mut source);
-    let owner = fx::x11_owner(case.display(), ClipboardTarget::Regular).unwrap();
-    assert_ne!(owner, 0);
+    case.wait_reads(Some(REGULAR), Some(PRIMARY));
+    let owners = case.x11_owners();
+    assert_ne!(owners.0, 0);
+    assert_eq!(owners.0, owners.1, "one publisher window owns both targets");
     hand_forward(&case, &mut source);
-    assert_eq!(activate(&mut source), pid);
+    source.expect("admitted");
+    case.wait_reads(Some(REGULAR), Some(PRIMARY));
+    source.command("go", "provisional pid=");
+    case.wait_reads(Some(REGULAR), Some(PRIMARY));
+    source.command("go", "consumed");
+    assert_eq!(source.command("go", "active pid="), pid.to_string());
+    assert_eq!(source.command("go", "closed"), "retired=true");
     assert_eq!(
-        fx::x11_owner(case.display(), ClipboardTarget::Regular).unwrap(),
-        owner,
-        "the same X11 owner window serves across the replacement"
+        case.x11_owners(),
+        owners,
+        "the same X11 owner window serves both targets across the replacement"
     );
-    case.wait_paste(Some("x11 across the replacement"));
+    case.wait_reads(Some(REGULAR), Some(PRIMARY));
     source.command("copy regular x11 after", "copied");
-    assert_eq!(source.command("settle", "settled"), "regular");
-    case.wait_paste(Some("x11 after"));
-    assert_eq!(
-        fx::x11_owner(case.display(), ClipboardTarget::Regular).unwrap(),
-        owner
-    );
+    source.command("copy primary x11 primary after", "copied");
+    assert_eq!(source.command("settle", "settled"), "regular,primary");
+    case.wait_reads(Some("x11 after"), Some("x11 primary after"));
+    assert_eq!(case.x11_owners(), owners);
 }
 
 // (b) The forward image dies while Provisional, after Consume, or after Activate; a rollback
@@ -496,7 +564,7 @@ fn native_clipboard_replacement_rollback_after_forward_death() {
         ("active", "Backup"),
     ] {
         let case = Case::new(&format!("rollback-{stage}"), Backend::Wayland);
-        let mut forward = case.source("before the death");
+        let mut forward = case.source_both("before the death", "primary before the death");
         let pid = Case::pid(&mut forward);
         let (record, lease, _) = hand_forward(&case, &mut forward);
         forward.expect("admitted");
@@ -518,7 +586,7 @@ fn native_clipboard_replacement_rollback_after_forward_death() {
             );
             std::thread::park_timeout(Duration::from_millis(20));
         }
-        case.wait_paste(Some("before the death"));
+        case.wait_reads(Some("before the death"), Some("primary before the death"));
         let ticket = case.authorize(&record, Direction::Rollback, 2);
         let mut rollback = case.launch(&record, &ticket);
         assert!(
@@ -531,10 +599,14 @@ fn native_clipboard_replacement_rollback_after_forward_death() {
         rollback.command("go", "consumed");
         assert_eq!(rollback.command("go", "active pid="), pid.to_string());
         rollback.command("go", "closed");
-        case.wait_paste(Some("before the death"));
+        case.wait_reads(Some("before the death"), Some("primary before the death"));
         rollback.command("copy regular after the rollback", "copied");
-        assert_eq!(rollback.command("settle", "settled"), "regular");
-        case.wait_paste(Some("after the rollback"));
+        rollback.command("copy primary primary after the rollback", "copied");
+        assert_eq!(rollback.command("settle", "settled"), "regular,primary");
+        case.wait_reads(
+            Some("after the rollback"),
+            Some("primary after the rollback"),
+        );
     }
 }
 
@@ -788,4 +860,284 @@ fn native_clipboard_replacement_provisional_copy() {
     case.wait_paste(Some("during the claim"));
     source.command("go", "closed");
     assert_eq!(Case::pid(&mut source), pid);
+}
+
+// (a) on a real attached window: the production App, attached to a session as a window
+// carrying the lease, adopts the same publisher for CLIPBOARD and PRIMARY. While its claim is
+// provisional its pastes send nothing; after Activate its pastes read both targets through
+// the adopted publisher, and a pane's OSC 52 reads get no clipboard contents.
+#[test]
+#[ignore = "needs headless sway, Xwayland and wl-clipboard"]
+fn native_clipboard_replacement_attached_window_wayland() {
+    let desktop = Desktop::sway("attached-window-wayland");
+    drive_adopting_window(&format!(
+        "wayland {} {}",
+        desktop.runtime.display(),
+        desktop.socket_name
+    ));
+}
+
+#[test]
+#[ignore = "needs headless sway, Xwayland and wl-clipboard"]
+fn native_clipboard_replacement_attached_window_x11() {
+    let mut desktop = Desktop::sway("attached-window-x11");
+    let display = desktop.start_xwayland();
+    drive_adopting_window(&format!("x11 {display}"));
+}
+
+const ADOPTING_DRIVER: &str = "YINZ_CLIPBOARD_ADOPTING_DRIVER";
+const ADOPTING_BINDING: &str = "YINZ_CLIPBOARD_ADOPTING_BINDING";
+const WINDOW_SESSION: &str = "lease-window";
+/// A paste of this text makes the pane ask for both selections over OSC 52.
+const OSC52_PROBE: &str = "osc52-probe";
+
+/// Start a session whose pane records its input, then run the adopting window driver inside
+/// the session's socket namespace.
+fn drive_adopting_window(binding: &str) {
+    let fixture = NativeFixture::new();
+    let root = fixture.fixture.path();
+    fs::write(
+        &fixture.config,
+        // Middle click pastes PRIMARY when copies go there. Paste-buffer reads are forwarded to
+        // the window, so the window itself must answer them without contents.
+        "detachable_panes false\nload_plugins clear-defaults=true\npane_frames false\n\
+         copy_clipboard \"primary\"\ndangerously_enable_paste_buffer_read true\n\
+         terminal { clipboard_publisher true; system_fonts false; }\n",
+    )
+    .unwrap();
+    let script = root.join("record.py");
+    fs::write(
+        &script,
+        format!(
+            "import os, sys, tty\ntty.setraw(0)\nout = open(sys.argv[1], 'ab', buffering=0)\n\
+             sys.stdout.write('lease-window-ready\\r\\n'); sys.stdout.flush()\n\
+             seen = b''\nprobed = False\n\
+             while True:\n    c = os.read(0, 65536)\n    if not c: break\n    out.write(c)\n\
+             \x20   seen += c\n\
+             \x20   if not probed and b'{OSC52_PROBE}' in seen:\n\
+             \x20       probed = True\n\
+             \x20       os.write(1, b'\\x1b]52;c;?\\x07\\x1b]52;p;?\\x07')\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &fixture.layout,
+        format!(
+            "layout {{ pane command=\"python3\" {{ args \"{}\" \"{}\"; }}; }}",
+            script.display(),
+            root.join("received").display()
+        ),
+    )
+    .unwrap();
+    let capture = root.join("create.frames");
+    fixture.capture_until(
+        WINDOW_SESSION,
+        &mut fixture.headless_terminal(WINDOW_SESSION, true, &capture),
+        &capture,
+        "pane ready",
+        |recording| recording.grid_and_marker("lease-window-ready").is_some(),
+    );
+    let mut driver = Command::new(std::env::current_exe().unwrap());
+    fixture.fixture.inherit(&mut driver);
+    driver
+        .args([
+            "--exact",
+            "clipboard_replacement::clipboard_fixture_helper_adopting_window",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(ADOPTING_DRIVER, root)
+        .env(ADOPTING_BINDING, binding)
+        .env("YINZ_SOCKET_DIR", fixture.fixture.socket_dir())
+        .env("HOME", root.join("home"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("YINZ_TEST_CACHE_DIR", &fixture.cache)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = GuardedChild::spawn(&mut driver).wait_with_output().unwrap();
+    let ran = String::from_utf8_lossy(&output.stdout).contains("1 passed");
+    assert_success(output);
+    assert!(ran, "the adopting window driver must run");
+}
+
+/// Runs inside the fixture's socket namespace, started by `drive_adopting_window`. The source
+/// controller and the adopting window share this process; the publisher is the source's.
+#[test]
+#[ignore = "driven under the real fixture's socket namespace"]
+fn clipboard_fixture_helper_adopting_window() {
+    use super::clipboard_publisher::{wl_paste, x11_text};
+    use std::os::unix::fs::DirBuilderExt;
+    use yinz_client::update::resume::{ExecutableIdentity, Executables};
+    use yinz_native_terminal::clipboard_fixture::{FixtureBinding, FixtureHandle};
+    use ClipboardTarget::{Primary, Regular};
+
+    let root = PathBuf::from(std::env::var_os(ADOPTING_DRIVER).unwrap());
+    let spec = std::env::var(ADOPTING_BINDING).unwrap();
+    let parts: Vec<String> = spec.split(' ').map(str::to_owned).collect();
+    let binding = match parts.as_slice() {
+        [kind, display] if kind == "x11" => FixtureBinding::x11(display).unwrap(),
+        [kind, runtime, name] if kind == "wayland" => {
+            FixtureBinding::wayland(Path::new(runtime), name).unwrap()
+        },
+        other => panic!("unknown driver binding {other:?}"),
+    };
+    let read = |target: ClipboardTarget| match parts.as_slice() {
+        [_, display] => x11_text(display, target),
+        [_, runtime, name] => wl_paste(Path::new(runtime), name, target == Primary),
+        _ => unreachable!(),
+    };
+    let wait_reads = |regular: &str, primary: &str| {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let seen = (read(Regular), read(Primary));
+            if (seen.0.as_deref(), seen.1.as_deref()) == (Some(regular), Some(primary)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "CLIPBOARD and PRIMARY read {seen:?}, not {:?}",
+                (regular, primary)
+            );
+            std::thread::park_timeout(Duration::from_millis(50));
+        }
+    };
+    let owners = || {
+        let [_, display] = parts.as_slice() else {
+            return None;
+        };
+        Some((
+            fx::x11_owner(display, Regular).unwrap(),
+            fx::x11_owner(display, Primary).unwrap(),
+        ))
+    };
+
+    // The source window's controller publishes both targets, then hands the publisher over.
+    let source = FixtureHandle::new(yinz(), &binding).unwrap();
+    source.copy(Regular, "regular before ✓");
+    source.copy(Primary, "primary before ✓");
+    assert_eq!(source.settle(WAIT).unwrap(), vec![Regular, Primary]);
+    let pid = source.pid().unwrap();
+    wait_reads("regular before ✓", "primary before ✓");
+    let owners_before = owners();
+    let lease_root = root.join("lease");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&lease_root)
+        .unwrap();
+    let operation = uuid::Uuid::new_v4();
+    let lease = source
+        .prepare(
+            operation,
+            Duration::from_millis(AMPLE_GRACE_MS),
+            &lease_root,
+        )
+        .unwrap();
+    let image = ExecutableIdentity::of_path(yinz()).unwrap();
+    let record = fx::write_leased_record(
+        &lease_root,
+        operation,
+        CLIENT,
+        &lease,
+        "",
+        Executables {
+            forward: image,
+            rollback: image,
+        },
+    )
+    .unwrap();
+    let ticket = BoundRecord::adopt(&record.path(), operation, ClientId::new(CLIENT))
+        .unwrap()
+        .authorize(Direction::Forward, &grant(1))
+        .unwrap();
+    if let Err((_, error)) = source.release(&record.path(), CLIENT) {
+        panic!("release: {error:#}");
+    }
+    assert_eq!(status(&lease).state, LeaseState::Released);
+    wait_reads("regular before ✓", "primary before ✓");
+
+    // The replacement window attaches carrying the lease and claims it from its own binding.
+    let opts = yinz_cli::args::CliArgs {
+        config: Some(root.join("config.kdl")),
+        config_dir: Some(root.join("config-dir")),
+        data_dir: Some(root.join("data")),
+        ..Default::default()
+    };
+    let mut live =
+        fx::LiveClipboard::open_awaiting_adoption(opts, WINDOW_SESSION, &binding, yinz()).unwrap();
+    live.wait_for("lease-window-ready", WAIT).unwrap();
+    assert!(live.holding());
+    let desktop = live.desktop().expect("the window's desktop identity");
+    let claim = fx::claim_lease(&lease, &ticket, &desktop).unwrap();
+    assert_eq!(claim.pid(), pid);
+    assert_eq!(claim.owned(), vec![Regular, Primary]);
+    assert_eq!(
+        status(&lease).state,
+        LeaseState::Provisional(ticket.clone())
+    );
+    // While provisional, pastes read nothing and start no read; the publisher keeps serving.
+    live.paste_shortcut().unwrap();
+    live.middle_click().unwrap();
+    assert!(!live.paste_busy());
+    assert_eq!(live.publisher_pid(), None);
+    wait_reads("regular before ✓", "primary before ✓");
+
+    live.adopt(claim, &binding).unwrap();
+    assert!(!live.holding());
+    assert_eq!(live.publisher_pid(), Some(pid));
+    live.close_recovery().unwrap();
+    assert!(!lease.endpoint.parent().unwrap().exists());
+    // The same publisher serves both offers: nothing was set again.
+    wait_reads("regular before ✓", "primary before ✓");
+    assert_eq!(owners(), owners_before);
+
+    // The window's own pastes read each target through the adopted publisher. The pane has
+    // received nothing before them, so the provisional pastes sent nothing.
+    let received = root.join("received");
+    let mut expected = Vec::new();
+    let mut expect = |live: &mut fx::LiveClipboard, what: &str, bytes: &[u8]| {
+        expected.extend_from_slice(bytes);
+        if let Err(error) = live.pump_until(what, WAIT, |_| {
+            fs::read(&received).unwrap_or_default().len() >= expected.len()
+        }) {
+            panic!(
+                "{error:#}; the pane received {:?}",
+                String::from_utf8_lossy(&fs::read(&received).unwrap_or_default())
+            );
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&fs::read(&received).unwrap()),
+            String::from_utf8_lossy(&expected),
+            "{what}: exact bytes"
+        );
+    };
+    live.paste_shortcut().unwrap();
+    expect(
+        &mut live,
+        "Ctrl+Shift+V reads CLIPBOARD",
+        "regular before ✓".as_bytes(),
+    );
+    live.middle_click().unwrap();
+    expect(
+        &mut live,
+        "middle click reads PRIMARY",
+        "primary before ✓".as_bytes(),
+    );
+
+    // A pane's OSC 52 reads, forwarded to this adopted window, carry no clipboard contents.
+    // The window answers each at once: the server's own fallback waits 35 seconds.
+    live.copy(Regular, OSC52_PROBE);
+    live.paste_shortcut().unwrap();
+    expect(
+        &mut live,
+        "the empty OSC 52 replies",
+        format!("{OSC52_PROBE}\x1b]52;c;\x07\x1b]52;p;\x07").as_bytes(),
+    );
+
+    // New copies to both targets go to the same publisher.
+    live.copy(Regular, "regular after ✓");
+    live.copy(Primary, "primary after ✓");
+    wait_reads("regular after ✓", "primary after ✓");
+    assert_eq!(live.publisher_pid(), Some(pid));
+    assert_eq!(owners(), owners_before);
+    drop(record);
 }

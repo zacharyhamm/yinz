@@ -1980,7 +1980,10 @@ impl Worker {
         loop {
             let (writes, settle, stop, lease_request) = {
                 let mut state = self.shared.lock();
-                let writes: Vec<_> = if state.gated {
+                let lease_request = state.lease_request.take();
+                // A turn that runs a lease step leaves the copies queued: the step ends the
+                // turn, and the next turn sends them unless the step closed the gate.
+                let writes: Vec<_> = if state.gated || lease_request.is_some() {
                     Vec::new()
                 } else {
                     TARGETS
@@ -1993,12 +1996,7 @@ impl Worker {
                         .collect()
                 };
                 let stop = std::mem::take(&mut state.stop);
-                (
-                    writes,
-                    state.settle_requested,
-                    stop,
-                    state.lease_request.take(),
-                )
+                (writes, state.settle_requested, stop, lease_request)
             };
             if let Stop::Shutdown = stop {
                 self.shutdown();

@@ -72,6 +72,7 @@ ssh2 = { version = "0.9.1", optional = true }
 [[example]]
 # Test-only fixture for src/unit/native_terminal/clipboard_replacement.rs (#333).
 name = "clipboard_lease_fixture"
+path = "examples/clipboard_lease_fixture/main.rs"
 required-features = ["native-terminal"]
 
 [[test]]

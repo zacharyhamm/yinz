@@ -48,7 +48,7 @@ fn wait_until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
 }
 
 /// Read a Wayland selection as an independent client.
-fn wl_paste(runtime: &Path, socket_name: &str, primary: bool) -> Option<String> {
+pub(super) fn wl_paste(runtime: &Path, socket_name: &str, primary: bool) -> Option<String> {
     let mut command = Command::new("wl-paste");
     command
         .env_clear()
@@ -67,7 +67,7 @@ fn wl_paste(runtime: &Path, socket_name: &str, primary: bool) -> Option<String> 
         .then(|| String::from_utf8(output.stdout).unwrap())
 }
 
-fn x11_text(display: &str, target: ClipboardTarget) -> Option<String> {
+pub(super) fn x11_text(display: &str, target: ClipboardTarget) -> Option<String> {
     fx::x11_read(display, target, WAIT).unwrap().text
 }
 

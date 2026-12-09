@@ -764,6 +764,81 @@ fn clipboard_publisher_lease_gate_holds_copies_until_cancel() {
     );
 }
 
+/// A lease step that shares a worker turn with a queued copy leaves the copy queued, so it is
+/// still sent and acknowledged afterwards: a CloseRecovery on an adopted controller (whose gate
+/// is open) and a repeated cancel after the gate reopened both used to discard it.
+#[test]
+fn clipboard_publisher_lease_step_keeps_a_copy_queued_in_the_same_turn() {
+    for request in [LeaseRequest::Close, LeaseRequest::Cancel] {
+        let close = matches!(request, LeaseRequest::Close);
+        let (control, mut publisher) = pair();
+        let (frames_tx, frames_rx) = mpsc::channel();
+        let script = std::thread::spawn(move || {
+            let mut reader = FrameReader::default();
+            while let Ok(frame) = protocol::read_frame(&mut publisher, &mut reader, soon()) {
+                let reply = match frame.kind {
+                    Kind::Write => Some((Kind::Written, vec![Outcome::Owned as u8])),
+                    Kind::CloseRecovery => Some((Kind::Closed, vec![])),
+                    Kind::Cancel => Some((Kind::Cancelled, vec![])),
+                    _ => None,
+                };
+                let _ = frames_tx.send((frame.kind, frame.payload.clone()));
+                if let Some((kind, payload)) = reply {
+                    send(&mut publisher, kind, frame.target, frame.id, &payload);
+                }
+            }
+        });
+        let mut worker = Worker::new(
+            Launcher::Scripted(Arc::new(|| panic!("the test installs its publisher"))),
+            context(),
+        )
+        .unwrap();
+        worker.running = Some(Running::new(
+            Supervisor::Scripted,
+            control,
+            FrameReader::default(),
+        ));
+        {
+            // The copy and the lease request are both queued before the worker's first turn
+            // takes its snapshot, as when Clipboard::adopt is followed by close_recovery.
+            let mut state = worker.shared.lock();
+            state.pid = Some(std::process::id());
+            state.leased = close;
+            state.submitted[index(REGULAR)] = 1;
+            state.pending[index(REGULAR)] = Some((1, Arc::from(&b"queued copy"[..])));
+            state.lease_request = Some((request, soon()));
+        }
+        let handle = PublisherHandle::start(worker).unwrap();
+        assert!(handle
+            .shared
+            .wait_until(soon(), |state| state.lease_reply.is_some()));
+        assert!(matches!(
+            handle.shared.lock().lease_reply.take(),
+            Some(Ok(LeaseReply::Done))
+        ));
+        assert!(
+            handle.waiter(REGULAR).wait(soon()),
+            "the copy queued with the lease step was never acknowledged"
+        );
+        let mut kinds = Vec::new();
+        while kinds.last() != Some(&Kind::Write) {
+            let (kind, payload) = frames_rx.recv_timeout(default_timeout()).unwrap();
+            if kind == Kind::Write {
+                assert_eq!(payload, b"queued copy");
+            }
+            kinds.push(kind);
+        }
+        let expected = if close {
+            vec![Kind::CloseRecovery, Kind::Write]
+        } else {
+            vec![Kind::Write]
+        };
+        assert_eq!(kinds, expected);
+        drop(handle);
+        script.join().unwrap();
+    }
+}
+
 /// A gate closed by a refused preparation stays closed: a first copy cannot start a
 /// publisher after the decision. Without a publisher there is nothing to transfer.
 #[test]
