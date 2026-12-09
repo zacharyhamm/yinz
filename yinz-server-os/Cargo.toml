@@ -12,8 +12,8 @@ workspace = true
 native-update-test-support = []
 
 [dependencies]
-yinz-bus = { path = "../yinz-bus", version = "0.1.2-alpha.35" }
-yinz-process = { path = "../yinz-process", version = "0.1.2-alpha.35" }
+yinz-bus = { path = "../yinz-bus", version = "0.1.2-alpha.36" }
+yinz-process = { path = "../yinz-process", version = "0.1.2-alpha.36" }
 yinz-ipc = { workspace = true }
 yinz-project-config = { workspace = true }
 yinz-runtime = { workspace = true }

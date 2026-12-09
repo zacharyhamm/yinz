@@ -23,8 +23,8 @@ yinz-runtime = { workspace = true }
 yinz-agent-runtime = { workspace = true }
 # The kitty conformance suite's command builders and reply grammar, for `kitty_protocol`.
 yinz-terminal-graphics = { workspace = true }
-yinz-client = { path = "../yinz-client", version = "0.1.2-alpha.35" }
-yinz-server = { path = "../yinz-server", version = "0.1.2-alpha.35" }
+yinz-client = { path = "../yinz-client", version = "0.1.2-alpha.36" }
+yinz-server = { path = "../yinz-server", version = "0.1.2-alpha.36" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 crossbeam = { version = "0.8", default-features = false, features = ["crossbeam-channel", "std"] }
