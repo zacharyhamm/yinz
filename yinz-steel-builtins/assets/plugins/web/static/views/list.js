@@ -3,7 +3,7 @@ import { describeError, freshnessText } from '../api.js';
 import { html, useState, useEffect, useLayoutEffect, useRef, useNow, ServerHtml, RowBadges, paneTitle, stateLabel, QuickKeys, Banner, responseText, cx } from './ui.js';
 import { Sheet } from './sheets.js';
 import { cardDetail, controlTarget, detailHash, groupHash, isScopedPeer, validGroupId } from '../app-route.js';
-import { StartSheet, LaunchWait } from './manage.js';
+import { LaunchWait } from './manage.js';
 import { ShellMenu } from './shell.js';
 import { WorkbenchBar } from './topbar.js';
 import { Fragment } from '../vendor/preact.module.js';
@@ -220,7 +220,10 @@ function AgentCard({ row, session, href, identity, current, env, onKeys, onNext,
   </li>`;
 }
 
-export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, desktop, resizePosition, consumeResizePosition, peerStatus, rejectPeer, reopenPeer }) {
+// AgentPages owns Start agent: `start` opens it (null while a launch wait runs
+// here or any inspector task is busy), and `launch` is this entry's launch wait.
+export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLaunch, agents, groups, selected, currentRow, route, entry, desktop, resizePosition, consumeResizePosition, peerStatus, rejectPeer, reopenPeer,
+  launch, endLaunch, start, startActive }) {
   const { groupKey, navigation } = route;
   const detail = route.view === 'detail' ? route : null;
   const now = useNow(1000);
@@ -245,9 +248,6 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     }
   }, [desktop]);
   const [busyKeys, setBusyKeys] = useState({});
-  const [launcher, setLauncher] = useState(null);
-  const launch = launcher?.entry === entry ? launcher?.launch : null;
-  useLayoutEffect(() => setLauncher(null), [entry]);
   const data = state?.data;
   const hasData = !!data;
   const waiting = data && data.counts && Number.isInteger(data.counts.waiting) ? data.counts.waiting : agents.filter((a) => a.state === 'waiting').length;
@@ -526,7 +526,6 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     </section>`;
   }
 
-  const start = !launch ? () => setLauncher({ entry, groupKey: pageKey }) : null;
   const switchGroup = groups.length > (selected ? 1 : 0) ? () => setPicker(true) : null;
   const stale = state && ['offline', 'retrying', 'error'].includes(state.status);
   const pane = html`<div class="page list-page" data-list-group=${pageKey}>
@@ -566,19 +565,9 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
       ${!data && (!state || state.loading) ? html`<p class="empty">Loading agents…</p>` : null}
       ${data && !selected ? html`<p class="empty" id="list-empty">${groupKey === undefined ? 'No agents are running.' : 'No agents in this group.'}</p>` : null}
       ${launch ? html`<${LaunchWait} env=${env} launched=${launch} data=${data} bannerRef=${launchBanner}
-        setWaiting=${setWaitingForLaunch} onDone=${() => setLauncher(null)} />` : null}
+        setWaiting=${setWaitingForLaunch} onDone=${endLaunch} />` : null}
       ${selected ? renderGroup(selected) : null}
     </main>
-    ${launcher && launcher.entry === entry && !launch ? html`<${StartSheet} key=${launcher.activeGroup} env=${env} groupKey=${launcher.groupKey} fallbackFocusRef=${main} onClose=${() => setLauncher(null)}
-      onUseActiveGroup=${(closedGroup) => {
-        setLauncher({ entry, activeGroup: true });
-        if (groupKey === JSON.stringify([data?.session, closedGroup])) {
-          const beforeRefresh = agentsRequestId();
-          refresh({ afterInflight: true });
-          env.replaceHash('#/', { homeAfter: beforeRefresh });
-        }
-      }}
-      onLaunched=${(launch) => { setLauncher({ entry, launch }); refresh(); }} />` : null}
     ${picker ? html`<${Sheet} id="sheet-groups" title="Switch group" onClose=${() => setPicker(false)} fallbackFocusRef=${main}>
       <${GroupLinks} groups=${groups} markers=${markers} pageKey=${pageKey} onPick=${() => setPicker(false)} />
     <//>` : null}
@@ -588,7 +577,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   return html`<${Fragment}>
     ${desktop ? html`<${WorkbenchBar} env=${env} route=${route} state=${state} now=${now} stale=${stale}
       waiting=${waiting} nextWaiting=${waitingAgents.length ? () => nextWaiting() : null}
-      start=${start} refresh=${refresh} />` : null}
+      start=${start} startActive=${startActive} refresh=${refresh} />` : null}
     ${pane}
   <//>`;
 }

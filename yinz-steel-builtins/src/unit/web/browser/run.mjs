@@ -4055,8 +4055,11 @@ async function releaseResponse(page) {
   await nextFrame(page);
 }
 
+// At 1100px and wider Start is an inspector task (#task-start); below, the #sheet-start sheet.
 async function manageClosedLaunchGroup(open, reopen, width = 320) {
   const { page, fx } = await open({ viewport: { width, height: 640 } });
+  const container = width >= 1100 ? '#task-start' : '#sheet-start';
+  if (width >= 1100) await noModalEver(page);
   await useSlowPolling(page);
   const deleted = row(fx, AGENT_ID, 'idle', { tab_group: { id: 17, name: 'Old group' } });
   fx.rows = [deleted];
@@ -4066,7 +4069,7 @@ async function manageClosedLaunchGroup(open, reopen, width = 320) {
   await page.click('#list-refresh');
   await waitForHeldResponse(page);
   await page.click('#start-agent');
-  const sheet = page.locator('#sheet-start');
+  const sheet = page.locator(container);
   const start = sheet.getByRole('button', { name: 'Start agent', exact: true });
   const useActive = sheet.getByRole('button', { name: 'Start in active group' });
   const fill = async () => {
@@ -4077,7 +4080,7 @@ async function manageClosedLaunchGroup(open, reopen, width = 320) {
   await fill();
   fx.fail.set('/api/agent/launch', { mode: 'abort', times: 1 });
   await start.click();
-  await textUntil(page, '#sheet-start [role=alert]', 'Cannot reach', 'uncertain launch');
+  await textUntil(page, `${container} [role=alert]`, 'Cannot reach', 'uncertain launch');
   check(!await useActive.isVisible(), 'uncertain launch offered another destination');
   const [original] = fx.bodies('/api/agent/launch');
   check(original.group === 17, 'launch lost displayed group');
@@ -4092,6 +4095,9 @@ async function manageClosedLaunchGroup(open, reopen, width = 320) {
   await releaseResponse(page);
   await until('fresh Agents read after the older response', () => fx.held.length === 1);
   check(hashOf(page) === '#/' && !await exists(page, cardSelector(deleted.id)), 'home selected the stale group');
+  if (width >= 1100) {
+    await until('the fresh Start form keeps focus inside the task', () => focusInside(page, 'task-start'));
+  }
   await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
   await until('home resolves to the fresh group', () => hashOf(page) === groupRoute('browser-check', 4));
   if (reopen) {
@@ -4107,13 +4113,14 @@ async function manageClosedLaunchGroup(open, reopen, width = 320) {
   check(fresh.submission_id !== original.submission_id, 'fresh launch reused the original ID');
   if (reopen) {
     check(fresh.group === 4, 'reopened sheet did not target the fresh group');
-    await textUntil(page, '#sheet-start [role=alert]', 'The reserved tab closed.', 'reserved tab failure shown');
+    await textUntil(page, `${container} [role=alert]`, 'The reserved tab closed.', 'reserved tab failure shown');
     check(!await useActive.isVisible(), 'reserved tab failure offered another destination');
     check(await page.evaluate(() => sessionStorage.getItem('yinz.web.v1.pending-launch')) === JSON.stringify({ operation: 'launch', body: fresh }),
       'reserved tab failure lost the saved submission');
   } else {
     check(!Object.hasOwn(fresh, 'group'), 'active-group launch retained a destination');
   }
+  if (width >= 1100) await noModalSeen(page, 'workbench launch recovery');
 }
 
 async function manageLateLaunch(open, returnToOrigin) {
@@ -6043,7 +6050,9 @@ async function workbenchSharedSheets(open) {
   await openList(page);
   await page.focus('#start-agent');
   await page.keyboard.press('Enter');
-  const sheet = page.locator('#sheet-start');
+  // The desktop inspector task becomes the modal sheet below 1100px.
+  await page.locator('#task-start').waitFor();
+  const sheet = page.locator('#task-start, #sheet-start');
   const provider = sheet.getByLabel('Provider');
   await provider.selectOption('codex');
   await sheet.getByLabel('Project').selectOption('Review');
@@ -6053,6 +6062,7 @@ async function workbenchSharedSheets(open) {
   await branch.focus();
   await page.setViewportSize({ width: 719, height: 720 });
   await page.locator('#list-header').waitFor();
+  await page.locator('#sheet-start').waitFor();
   check(await branch.inputValue() === 'keep-on-resize' && await branch.evaluate((el) => el === document.activeElement),
     'resize discarded the start form or its keyboard focus');
   await page.keyboard.press('Escape');
@@ -6568,10 +6578,19 @@ async function workbenchSiri(open) {
   check(await activeId(page) === 'logout', 'Tab from Siri could not reach the next command');
   await tabUntil(page, 'start-agent', { shift: true });
   await page.keyboard.press('Enter');
-  await page.locator('#sheet-start').waitFor();
-  check(!await panel.count(), 'keyboard opening a modal left an active Siri disclosure');
+  await page.locator('#task-start').waitFor();
+  check(!await panel.count(), 'keyboard opening the Start task left an active Siri disclosure');
+  check(!await exists(page, '.sheet-layer'), 'Start opened a modal sheet at 1100px');
   await page.keyboard.press('Escape');
-  await until('one Escape dismissed the Start sheet', async () => !await exists(page, '#sheet-start') && await activeId(page) === 'start-agent');
+  await until('one Escape cancelled the Start task', async () => !await exists(page, '#task-start') && await activeId(page) === 'start-agent');
+  await siri.click();
+  await page.focus('#toolbar-move');
+  await page.keyboard.press('Enter');
+  await page.locator('#task-move').waitFor();
+  check(!await panel.count(), 'keyboard opening the Move task left an active Siri disclosure');
+  await page.keyboard.press('Escape');
+  await until('one Escape cancelled the Move task', async () => !await exists(page, '#task-move') && await activeId(page) === 'toolbar-move');
+  await setInspector(page, false);
   await siri.click();
   // The Siri popover covers the middle of the wide Term tab; click its uncovered end.
   const term = await page.locator('#tab-term').boundingBox();
@@ -7237,12 +7256,13 @@ async function desktopBarBeforeData(open) {
   await until('first response delivered', async () => !((await textOf(page, '#workbench-connection')) || '').includes('Connecting'));
   check(await exists(page, '#list-refresh') && await exists(page, '#start-agent') && await exists(page, '#workbench-connection'), 'agents controls missing after data');
   await page.click('#start-agent');
-  const sheet = page.locator('#sheet-start');
+  const sheet = page.locator('#task-start');
   await sheet.getByLabel('Provider').selectOption('codex');
   await sheet.getByLabel('Project').selectOption('Review');
   await sheet.getByLabel('Worktree').selectOption('/review');
   await sheet.getByRole('button', { name: 'Start agent', exact: true }).click();
   await textUntil(page, '.banner', 'Waiting for codex', 'launch in progress');
+  check(!await exists(page, '#task-start'), 'the Start task stayed open after its launch');
   check(await exists(page, '#start-agent') && await page.locator('#start-agent').isDisabled(), 'Start agent was removed during a launch');
   check(await exists(page, '#workbench-connection') && await exists(page, '#list-refresh'), 'agents controls missing during a launch');
 }
@@ -9414,6 +9434,551 @@ async function workbenchPhoneSheets(open) {
   check(!(await exists(page, '#term-all-keys')), 'the phone Term offers All 19 keys');
 }
 
+// ---------------------------------------------------------------------------------------
+// Inspector tasks (1100px and wider): Start, Move, Close and Check launch open in the
+// Right Inspector instead of modal sheets.
+
+/**
+ * Record every modal sheet or modal dialog that ever attaches, including one that
+ * appears and leaves between checks. Call before the first navigation.
+ */
+async function noModalEver(page) {
+  await page.addInitScript(() => {
+    window.__yinzModals = [];
+    const modal = '.sheet-layer, [role="dialog"][aria-modal="true"]';
+    new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          const found = node.matches(modal) ? node : node.querySelector(modal);
+          if (found) window.__yinzModals.push(found.querySelector?.('[role="dialog"]')?.id || found.id || found.className);
+        }
+      }
+    }).observe(document, { childList: true, subtree: true });
+  });
+}
+
+async function noModalSeen(page, where) {
+  const seen = await page.evaluate(() => window.__yinzModals);
+  check(Array.isArray(seen) && !seen.length, `${where}: a modal attached: ${JSON.stringify(seen)}`);
+}
+
+/** The task region exists, is labelled by its title and holds focus. */
+async function taskReady(page, id, title, what) {
+  await until(what, () => page.evaluate(([id, title]) => {
+    const region = document.getElementById(id);
+    const label = region && document.getElementById(region.getAttribute('aria-labelledby'));
+    return !!region && region.getAttribute('role') === 'region' && label?.textContent === title
+      && region.closest('#detail-inspector') && !document.querySelector('#detail-inspector [role="tablist"]')
+      && region.contains(document.activeElement);
+  }, [id, title]));
+}
+
+async function fillStart(task, worktree = '/review') {
+  await task.getByLabel('Provider').selectOption('codex');
+  await task.getByLabel('Project').selectOption('Review');
+  await task.getByLabel('Worktree').selectOption(worktree);
+}
+
+async function inspectorTasksStart(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await noModalEver(page);
+  await useSlowPolling(page);
+  const neighbor = row(fx, 'live:dev:8', 'busy');
+  fx.rows = [neighbor];
+  await openList(page);
+  await expectSelection(page, neighbor, 'timeline');
+  const startButton = page.locator('#start-agent');
+  check(await startButton.getAttribute('aria-haspopup') === null && await startButton.getAttribute('aria-controls') === 'detail-inspector'
+    && await startButton.getAttribute('aria-expanded') === 'false', '+ Start agent does not describe the inspector task');
+  fx.fail.set('/api/agent/launch-choices', { mode: 'reply', status: 200, times: 1, body: {} });
+  await startButton.click();
+  await taskReady(page, 'task-start', 'Start agent', 'Start task beside the detail');
+  check(await startButton.getAttribute('aria-expanded') === 'true', '+ Start agent does not report the open task');
+  check(await exists(page, '#inspector-task-back') && await exists(page, '.detail-page'), 'Start beside a detail lacks ← Info or hid the detail');
+  const task = page.locator('#task-start');
+  const submit = task.getByRole('button', { name: 'Start agent', exact: true });
+  await until('malformed choices reported in the task', async () =>
+    (await task.getByRole('alert').allTextContents()).some((text) => text.includes('response this page cannot read')));
+  check(await submit.isDisabled(), 'malformed choices enabled Start');
+  await task.getByRole('button', { name: 'Retry', exact: true }).click();
+  await task.getByLabel('Provider').selectOption('codex');
+  await task.getByLabel('Project').selectOption('Review');
+  await task.getByLabel('Worktree').selectOption('new');
+  check(await submit.isDisabled(), 'a new worktree without a branch enabled Start');
+  await task.getByLabel('Branch name').fill('inspector-branch');
+  check(await submit.isEnabled(), 'a named new worktree did not enable Start');
+  await task.getByLabel('Worktree').selectOption('/review');
+  // The list stays usable beside the task.
+  await page.locator(cardSelector(neighbor.id)).hover();
+  check(await page.locator(cardSelector(neighbor.id)).isVisible(), 'the agent list is hidden beside the Start task');
+
+  fx.fail.set('/api/agent/launch', { mode: 'abort', times: 1 });
+  await submit.click();
+  await textUntil(page, '#task-start [role=alert]', 'Cannot reach', 'uncertain launch shown in the task');
+  const saved = JSON.parse(await savedPendingLaunch(page));
+  check(saved?.body?.group === 0, 'the launch did not target the shown group');
+  await page.reload();
+  await until('the authenticated app after reload', () => exists(page, '#workbench-bar'), NAVIGATION_TIMEOUT);
+  await page.click('#start-agent');
+  await taskReady(page, 'task-start', 'Start agent', 'Check launch task after reload');
+  const checkLaunch = task.getByRole('button', { name: 'Check launch' });
+  await checkLaunch.waitFor();
+
+  // Forget launch confirms inline. Cancel and Escape keep the saved launch.
+  const forgetLink = task.getByRole('button', { name: 'Forget launch', exact: true });
+  const confirmation = page.locator('#task-forget-launch');
+  for (const dismiss of ['Cancel', 'Escape']) {
+    await forgetLink.click();
+    await confirmation.getByText('The original agent may already be running. Starting again could create a second agent.', { exact: true }).waitFor();
+    check(await page.getByRole('group', { name: 'Forget launch?' }).count() === 1, 'the inline confirmation is not a labelled group');
+    check(await checkLaunch.isDisabled(), 'Check launch stayed enabled during the confirmation');
+    check(await confirmation.getByRole('button', { name: 'Cancel' }).evaluate((el) => el === document.activeElement),
+      'the confirmation did not take focus');
+    if (dismiss === 'Cancel') await confirmation.getByRole('button', { name: 'Cancel' }).click();
+    else await page.keyboard.press('Escape');
+    await until(`${dismiss} closes only the confirmation`, async () => !await confirmation.count()
+      && await exists(page, '#task-start') && await forgetLink.evaluate((el) => el === document.activeElement));
+    check(JSON.stringify(JSON.parse(await savedPendingLaunch(page))) === JSON.stringify(saved), `${dismiss} lost the saved launch`);
+  }
+  await page.evaluate((key) => {
+    const remove = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function (item) {
+      if (this === sessionStorage && item === key) {
+        Storage.prototype.removeItem = remove;
+        throw new DOMException('Storage denied', 'SecurityError');
+      }
+      return remove.call(this, item);
+    };
+  }, PENDING_LAUNCH);
+  await forgetLink.click();
+  await page.click('#forget-launch-confirm');
+  await textUntil(page, '#task-start [role=alert]', 'Could not remove', 'failed forget keeps recovery');
+  check(await checkLaunch.isEnabled() && JSON.parse(await savedPendingLaunch(page)).body.submission_id === saved.body.submission_id,
+    'a failed removal lost recovery');
+  const choicesBefore = fx.count('/api/agent/launch-choices', 'GET');
+  await forgetLink.click();
+  await page.click('#forget-launch-confirm');
+  await until('forgetting refreshes the choices', async () =>
+    fx.count('/api/agent/launch-choices', 'GET') > choicesBefore && await task.getByLabel('Provider').isVisible()
+    && await focusInside(page, 'task-start'));
+  check(await savedPendingLaunch(page) === null && fx.count('/api/agent/launch') === 1, 'forgetting posted or kept the launch');
+
+  // A lost reply, then Check launch recovers into the launch wait and its verification.
+  await fillStart(task);
+  fx.fail.set('/api/agent/launch', { mode: 'abort', times: 1 });
+  await submit.click();
+  await textUntil(page, '#task-start [role=alert]', 'Cannot reach', 'second uncertain launch');
+  const fresh = JSON.parse(await savedPendingLaunch(page));
+  await checkLaunch.click();
+  await textUntil(page, '.banner', 'Waiting for codex', 'recovered launch waits for the conversation');
+  check(!await exists(page, '#task-start'), 'the Start task stayed open during the launch wait');
+  check(fx.bodies('/api/agent/launch').slice(-2).every((body) => body.submission_id === fresh.body.submission_id),
+    'Check launch changed the submission');
+  fx.rows = [neighbor, row(fx, AGENT_ID, 'idle')];
+  await page.click('#list-refresh');
+  await until('verified launch opens the conversation', () => decodeURIComponent(hashOf(page)).startsWith(`#/a/${AGENT_ID}`));
+  check(fx.bodies('/api/agent/launch-status').some((body) => body.submission_id === fresh.body.submission_id),
+    'the launch opened without verification');
+  check(await savedPendingLaunch(page) === null, 'the verified launch kept its receipt');
+  await noModalSeen(page, 'Start at 1280px');
+}
+
+async function inspectorTasksStartCarry(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await noModalEver(page);
+  await useSlowPolling(page);
+  const first = row(fx, 'live:dev:8', 'busy');
+  const second = row(fx, 'live:dev:10', 'busy');
+  const review = row(fx, 'live:dev:9', 'busy', { tab_group: { id: 4, name: 'Review' } });
+  fx.rows = [first, second, review];
+  await openList(page);
+  await page.click('#start-agent');
+  await taskReady(page, 'task-start', 'Start agent', 'Start task');
+  const task = page.locator('#task-start');
+  await task.getByLabel('Provider').selectOption('codex');
+  await task.getByLabel('Project').selectOption('Review');
+  await task.getByLabel('Worktree').selectOption('new');
+  await task.getByLabel('Branch name').fill('carried');
+  const values = async () => [await task.getByLabel('Provider').inputValue(), await task.getByLabel('Branch name').inputValue()].join('|');
+  await page.locator(cardSelector(second.id) + ' .agent-open-area').click();
+  await expectSelection(page, second, 'timeline');
+  check(await values() === 'codex|carried', 'opening a card ended or reset the Start task');
+  const reviewLink = panelLinkFor(page, groupRoute('browser-check', 4));
+  await reviewLink.click();
+  await expectSelection(page, review, 'timeline');
+  check(await values() === 'codex|carried', 'a Tab Groups link ended or reset the Start task');
+  await page.click('#tab-term');
+  await until('the preview Term tab pushed its detail entry', () => decodeURIComponent(hashOf(page)).includes('tab=term'));
+  check(await values() === 'codex|carried', 'the preview tab push ended or reset the Start task');
+  await task.getByLabel('Worktree').selectOption('/review');
+  await holdResponse(page, '/api/agent/launch');
+  await task.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await waitForHeldResponse(page);
+  const [body] = fx.bodies('/api/agent/launch');
+  check(body.group === 4, `the launch targeted group ${body.group}, not the shown group 4`);
+  await page.goBack();
+  await expectSelection(page, review, 'timeline');
+  check(await exists(page, '#task-start'), 'Back ended the Start task while its launch was in flight');
+  await releaseResponse(page);
+  await textUntil(page, '.banner', 'Waiting for codex', 'the reply starts the wait in the current entry');
+  fx.rows = [first, second, review, row(fx, AGENT_ID, 'idle')];
+  await page.click('#list-refresh');
+  await until('the verified child opens', () => decodeURIComponent(hashOf(page)).startsWith(`#/a/${AGENT_ID}`));
+  check(fx.bodies('/api/agent/launch-status').some((b) => b.submission_id === body.submission_id), 'the child opened without verification');
+  await noModalSeen(page, 'carried Start');
+}
+
+async function inspectorTasksStartFence(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await useSlowPolling(page);
+  fx.rows = [row(fx, 'live:dev:8', 'busy'), row(fx, 'live:dev:9', 'busy', { tab_group: { id: 4, name: 'Review' } })];
+  await openList(page);
+  await switchGroup(page, 'browser-check', 4);
+  await page.click('#start-agent');
+  const task = page.locator('#task-start');
+  await fillStart(task);
+  await holdResponse(page, '/api/agent/launch');
+  await task.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await waitForHeldResponse(page);
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.locator('#sheet-start').waitFor();
+  await page.evaluate(() => history.back());
+  await until('Back closes the phone Start sheet', async () => !await exists(page, '#sheet-start')
+    && hashOf(page) === groupRoute('browser-check', 0));
+  const reads = fx.count('/api/agents');
+  await releaseResponse(page);
+  await nextFrame(page);
+  check(fx.count('/api/agents') === reads && !await exists(page, '#main .banner'), 'an ended Start task applied its late reply');
+  const [submitted] = fx.bodies('/api/agent/launch');
+  check(await savedPendingLaunch(page) === JSON.stringify({ operation: 'launch', body: submitted }), 'the late reply lost the saved launch');
+  await page.click('#start-agent');
+  await page.locator('#sheet-start').getByRole('button', { name: 'Check launch' }).click();
+  await until('Check launch reuses the saved body', () => fx.bodies('/api/agent/launch').length === 2);
+  check(JSON.stringify(fx.bodies('/api/agent/launch')[1]) === JSON.stringify(submitted), 'Check launch changed the submission');
+}
+
+async function inspectorTasksStartAgentless(open) {
+  const { page, fx } = await open({ viewport: { width: 1100, height: 720 } });
+  await noModalEver(page);
+  fx.rows = [];
+  await openApp(page, '#/');
+  await textUntil(page, '#list-empty', 'No agents', 'empty list');
+  check(!await exists(page, '#detail-inspector'), 'the 1100px workbench opened an inspector with no agent');
+  await page.focus('#start-agent');
+  await page.keyboard.press('Enter');
+  await taskReady(page, 'task-start', 'Start agent', 'agent-less Start task');
+  check(!await exists(page, '#inspector-task-back') && !await exists(page, '.detail-page'), 'agent-less Start offered ← Info or a detail');
+  check(await page.evaluate(() => document.querySelector('.desktop-workbench').classList.contains('inspector-open')
+    && document.getElementById('detail-inspector').getBoundingClientRect().width >= 280), 'the agent-less column is not open');
+  await page.keyboard.press('Escape');
+  await until('Escape cancels and focuses + Start agent', async () => !await exists(page, '#detail-inspector') && await activeId(page) === 'start-agent');
+  await page.keyboard.press('Enter');
+  const task = page.locator('#task-start');
+  await task.getByLabel('Provider').selectOption('codex');
+  await page.click('#list-refresh');
+  await page.click('#start-agent');
+  await until('+ Start agent again focuses the open task', () => focusInside(page, 'task-start'));
+  check(await task.getByLabel('Provider').inputValue() === 'codex', 'reopening Start reset its fields');
+  await task.getByRole('button', { name: 'Cancel' }).click();
+  await until('Cancel focuses + Start agent', async () => !await exists(page, '#task-start') && await activeId(page) === 'start-agent');
+  await noModalSeen(page, 'agent-less Start');
+}
+
+async function inspectorTasksMove(open) {
+  for (const part of ['errors', 'promote']) {
+    const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+    await noModalEver(page);
+    await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+    const agent = row(fx, AGENT_ID, 'busy');
+    const neighbor = row(fx, 'live:dev:8', 'busy');
+    fx.rows = [agent, neighbor, row(fx, 'live:dev:9', 'busy', { tab_group: { id: 4, name: 'Review' } })];
+    await openList(page);
+    await expectSelection(page, agent, 'timeline');
+    const source = hashOf(page);
+    const move = page.locator('#task-move');
+    const submit = move.getByRole('button', { name: 'Move agent', exact: true });
+    const group = move.getByLabel('Group', { exact: true });
+    const tab = move.getByLabel('Tab', { exact: true });
+    const openMove = async () => {
+      await page.click('#toolbar-move');
+      await taskReady(page, 'task-move', 'Move agent', 'Move task');
+      await group.waitFor();
+    };
+    await openMove();
+    check(await page.getAttribute('#toolbar-move', 'aria-haspopup') === null && await page.getAttribute('#toolbar-move', 'aria-expanded') === 'true'
+      && await page.getAttribute('#toolbar-move', 'aria-controls') === 'detail-inspector', 'Move does not describe the inspector task');
+    await textUntil(page, '#task-move', 'Current location · browser-check', 'current location shown');
+    if (part === 'errors') {
+      await group.selectOption('0');
+      const currentTab = await move.locator('option[value="old"]').evaluate((el) => [el.disabled, el.outerHTML, el.parentElement.outerHTML]);
+      check(currentTab[0], `the current tab is selectable: ${JSON.stringify(currentTab)}`);
+      const inventories = fx.count('/api/agent/destinations');
+      await move.getByRole('button', { name: 'Refresh destinations' }).click();
+      await until('Refresh destinations reloads', () => fx.count('/api/agent/destinations') > inventories);
+      await group.selectOption('4');
+      await tab.selectOption('other');
+      fx.fail.set('/api/agent/move', { mode: 'reply', times: 1, status: 409, body: { error: { code: 'unavailable', message: 'Destination unavailable' } } });
+      await submit.click();
+      await textUntil(page, '#task-move [role="alert"]', 'Destination unavailable', 'Move error inline');
+      // The preview's own tab push keeps the task and its choices.
+      await page.click('#tab-term');
+      await until('Term promoted the preview', () => decodeURIComponent(hashOf(page)).includes('tab=term'));
+      check(await exists(page, '#task-move') && await group.inputValue() === '4' && await tab.inputValue() === 'other',
+        'the preview tab push ended the Move task or its choices');
+      await submit.click();
+      await textUntil(page, '#toast', 'Agent moved.', 'Move success toast');
+      await inspectorTabSelected(page, 'info', 'Move returns to Info');
+      check(await activeId(page) === 'toolbar-move', 'Move success did not return focus to the toolbar');
+      const [moved] = fx.bodies('/api/agent/move');
+      check(JSON.stringify(fx.bodies('/api/agent/move').at(-1).destination) === JSON.stringify({ type: 'tab', group: 4, tab: 5, incarnation: 'other' })
+        && moved.destination.incarnation === 'other', 'Move did not pin the tab incarnation');
+      await page.goBack();
+      await until('Back returns to the source group', () => hashOf(page) === source);
+    } else {
+      for (const [choice, destination] of [['new tab', { type: 'new_tab', group: 4, name: 'Docs' }],
+        ['new group', { type: 'new_group', name: 'Ops', tab_name: '' }]]) {
+        if (choice === 'new tab') {
+          await group.selectOption('4');
+          await tab.selectOption('new');
+          await move.getByLabel('Tab name (optional)').fill('Docs');
+        } else {
+          await group.selectOption('new');
+          await move.getByLabel('Group name (optional)').fill('Ops');
+          check(await move.getByLabel('Tab name (optional)').inputValue() === '', 'the optional tab name was prefilled');
+        }
+        fx.fail.set('/api/agent/move', { mode: 'reply', times: 1, status: 200, body: { ok: true } });
+        await submit.click();
+        await textUntil(page, '#toast', 'Agent moved.', `${choice} success`);
+        await until(`${choice} closes the task`, async () => !await exists(page, '#task-move'));
+        check(JSON.stringify(fx.bodies('/api/agent/move').at(-1).destination) === JSON.stringify(destination), `${choice} body`);
+        if (choice === 'new tab') {
+          check(hashOf(page) === detailHash(), 'Move did not promote the implicit preview');
+          await openMove();
+        }
+      }
+      await page.goBack();
+      await until('Back after promotion returns to the source group', () => hashOf(page) === source);
+    }
+    await noModalSeen(page, `Move ${part}`);
+  }
+}
+
+async function inspectorTasksClose(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await noModalEver(page);
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  fx.live = { title: 'Desk agent', location: { group: { id: 4, name: 'Review' }, tab: { id: 5, name: 'Shell' } } };
+  const agent = row(fx, AGENT_ID, 'busy', { tab_group: { id: 4, name: 'Review' } });
+  const other = row(fx, 'live:dev:8', 'busy');
+  fx.rows = [agent, other];
+  await openList(page);
+  await switchGroup(page, 'browser-check', 4);
+  await expectSelection(page, agent, 'timeline');
+  await page.click('#toolbar-close');
+  await taskReady(page, 'task-close-agent', 'Close agent?', 'Close task');
+  await textUntil(page, '#task-close-agent',
+    'Close Desk agent in browser-check · Review (#4) · Shell (#5) · 7? Its archived conversation will remain available.', 'close message');
+  await page.locator('#task-close-agent').getByRole('button', { name: 'Cancel' }).click();
+  await inspectorTabSelected(page, 'info', 'Cancel returns to Info');
+  check(await activeId(page) === 'toolbar-close' && fx.count('/api/agent/close') === 0, 'Cancel closed the agent or lost focus');
+  await page.click('#toolbar-close');
+  await page.click('#inspector-task-back');
+  await inspectorTabSelected(page, 'info', '← Info returns to Info');
+  await page.click('#toolbar-close');
+  await taskReady(page, 'task-close-agent', 'Close agent?', 'Close task again');
+  await page.locator('#task-close-agent').getByRole('button', { name: 'Close agent', exact: true }).click();
+  await expectSelection(page, other, 'timeline');
+  check(hashOf(page) === groupRoute('browser-check', 0) && fx.count('/api/agent/close') === 1, 'Close did not return to the remaining group');
+  await noModalSeen(page, 'Close at 1280px');
+}
+
+async function inspectorTasksExit(open) {
+  // AC6: another agent, a retarget in place and lost management end a task.
+  for (const change of ['switch', 'retarget', 'manage']) {
+    const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+    await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+    const other = row(fx, 'live:dev:8', 'busy');
+    fx.rows = [row(fx, AGENT_ID, 'busy'), other];
+    await openList(page);
+    await page.click(change === 'manage' ? '#toolbar-move' : '#toolbar-close');
+    const id = change === 'manage' ? 'task-move' : 'task-close-agent';
+    await page.locator('#' + id).waitFor();
+    if (change === 'switch') {
+      await page.locator(cardSelector(other.id) + ' .agent-open-area').click();
+      await expectSelection(page, other, 'timeline');
+    } else {
+      fx[change === 'retarget' ? 'retarget' : 'live'] = change === 'retarget' ? true : { current_session: false };
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    }
+    await inspectorTabSelected(page, 'info', `${change} returns the task to Info`);
+    check(!await exists(page, '#' + id), `${change} kept the task`);
+  }
+
+  // Busy tasks: nothing dismisses them, and the other owner's openers wait.
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  const other = row(fx, 'live:dev:8', 'busy');
+  fx.rows = [row(fx, AGENT_ID, 'busy'), other];
+  await openList(page);
+  await page.click('#toolbar-move');
+  const move = page.locator('#task-move');
+  await move.getByLabel('Group', { exact: true }).selectOption('4');
+  await move.getByLabel('Tab', { exact: true }).selectOption('other');
+  fx.fail.set('/api/agent/move', { mode: 'hold', times: 1 });
+  await move.getByRole('button', { name: 'Move agent', exact: true }).click();
+  await until('Move in flight', () => fx.held.length === 1);
+  check(await page.locator('#inspector-task-back').isDisabled() && await move.getByRole('button', { name: 'Cancel' }).isDisabled(),
+    'a busy Move can be dismissed');
+  check(await page.locator('#start-agent').isDisabled() && await page.getAttribute('#inspector-toggle', 'aria-disabled') === 'true'
+    && await page.getAttribute('#toolbar-close', 'aria-disabled') === 'true', 'openers stayed enabled during a Move');
+  await page.locator('#task-move').focus();
+  await page.keyboard.press('Escape');
+  // aria-disabled controls stay focusable and clickable; they must do nothing.
+  await page.click('#inspector-toggle', { force: true });
+  await page.click('#toolbar-close', { force: true });
+  await page.click('#toolbar-keys');
+  await nextFrame(page);
+  check(await exists(page, '#task-move') && !await exists(page, '#task-close-agent'), 'a busy Move was replaced or dismissed');
+  // The reply lands after a switch: it never acts on the newly shown agent.
+  await page.locator(cardSelector(other.id) + ' .agent-open-area').click();
+  await expectSelection(page, other, 'timeline');
+  const opened = hashOf(page);
+  await fx.held.shift().fulfill({ status: 200, json: { ok: true } });
+  await textUntil(page, '#toast', 'Agent moved.', 'late Move reply');
+  check(hashOf(page) === opened && !await exists(page, '#task-move, #task-close-agent'), 'a late Move reply acted on another agent');
+
+  // A held Start makes the detail's task openers wait.
+  await page.click('#start-agent');
+  const task = page.locator('#task-start');
+  await fillStart(task);
+  fx.fail.set('/api/agent/launch', { mode: 'hold', times: 1 });
+  await task.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await until('Start in flight', () => fx.held.length === 1);
+  check(await page.getAttribute('#toolbar-move', 'aria-disabled') === 'true' && await page.getAttribute('#toolbar-close', 'aria-disabled') === 'true',
+    'Move and Close stayed enabled during a Start');
+  await page.click('#toolbar-move', { force: true });
+  await page.locator('#task-start').focus();
+  await page.keyboard.press('Escape');
+  await nextFrame(page);
+  check(await exists(page, '#task-start') && !await exists(page, '#task-move'), 'a busy Start was replaced or dismissed');
+  fx.releaseHeld();
+  await textUntil(page, '#task-start [role=alert]', 'Cannot reach', 'held Start fails in place');
+}
+
+async function inspectorTasksTabs(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  fx.rows = [row(fx, AGENT_ID, 'busy')];
+  await openList(page);
+  await expectInspector(page, true);
+  // Go to inspector reaches an open task.
+  await page.click('#toolbar-move');
+  await page.locator('#task-move').waitFor();
+  await page.focus('#inspector-skip');
+  await page.keyboard.press('Enter');
+  check(await focusInside(page, 'detail-inspector'), 'Go to inspector missed the task');
+  // A tab opener replaces an idle task and shows its own tab.
+  await page.click('#toolbar-keys');
+  await keysTabReady(page, 'Send keys replaces the idle Move');
+  check(!await exists(page, '#task-move') && await page.getAttribute('#toolbar-keys', 'aria-expanded') === 'true', 'Keys did not replace the task');
+  // ...and an idle Start beside the detail.
+  await page.click('#start-agent');
+  await taskReady(page, 'task-start', 'Start agent', 'Start replaces Keys');
+  check(await page.getAttribute('#toolbar-keys', 'aria-expanded') === 'false', 'Keys reports itself shown under Start');
+  await page.click('#toolbar-keys');
+  await keysTabReady(page, 'Send keys replaces the idle Start');
+  check(!await exists(page, '#task-start'), 'Keys left the Start task open');
+  // Opening Start ends an idle Move; hiding the column ends a task.
+  await page.click('#toolbar-move');
+  await page.locator('#task-move').waitFor();
+  await page.click('#start-agent');
+  await taskReady(page, 'task-start', 'Start agent', 'Start claims the column from Move');
+  await page.click('#inspector-task-back');
+  await inspectorTabSelected(page, 'info', 'Start ← Info shows Info');
+  check(await activeId(page) === 'start-agent', '← Info did not return focus to + Start agent');
+  await page.click('#toolbar-close');
+  await page.locator('#task-close-agent').waitFor();
+  await page.click('#inspector-toggle');
+  await expectInspector(page, false, 'hiding the column ends the task');
+  await page.click('#inspector-toggle');
+  await expectInspector(page, true, 'the column shows Info again');
+}
+
+async function inspectorTasksRecovery(open) {
+  for (const operation of ['dupe', 'fork']) {
+    const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+    await noModalEver(page);
+    await openDetail(page);
+    await page.locator('.action-toolbar').waitFor();
+    fx.fail.set('/api/agent/' + operation, { mode: 'abort', times: 1 });
+    if (operation === 'dupe') await page.click('#toolbar-dupe');
+    else {
+      await page.click('#toolbar-fork');
+      await page.locator('#toolbar-fork-strip [data-provider="cursor"]').click();
+    }
+    await page.locator('#toolbar-check-launch').waitFor();
+    check(await page.getAttribute('#toolbar-check-launch', 'aria-haspopup') === null
+      && await page.getAttribute('#toolbar-check-launch', 'aria-controls') === 'detail-inspector', 'Check launch does not describe the task');
+    await page.click('#toolbar-check-launch');
+    await taskReady(page, 'task-start', 'Start agent', `${operation} recovery task`);
+    const task = page.locator('#task-start');
+    await textUntil(page, '#task-start', operation === 'fork' ? 'Fork agent · cursor' : 'Dupe agent · codex', 'recovery summary');
+    await task.getByRole('button', { name: 'Forget launch', exact: true }).click();
+    await page.locator('#task-forget-launch').getByRole('button', { name: 'Cancel' }).click();
+    await page.keyboard.press('Escape');
+    const button = operation === 'fork' ? 'toolbar-fork' : 'toolbar-dupe';
+    await until('Escape returns to Info and the toolbar', async () => !await exists(page, '#task-start') && await activeId(page) === button);
+    await page.click('#' + button);
+    await taskReady(page, 'task-start', 'Start agent', `${operation} with a saved launch opens recovery`);
+    if (operation === 'dupe') {
+      await task.getByRole('button', { name: 'Check launch' }).click();
+      await textUntil(page, '.banners', 'Waiting for codex', 'recovered Dupe waits');
+      check(!await exists(page, '#task-start'), 'recovery stayed open after its launch');
+    } else {
+      await task.getByRole('button', { name: 'Forget launch', exact: true }).click();
+      await page.click('#forget-launch-confirm');
+      await until('Forget launch ends the recovery task', async () => !await exists(page, '#task-start') && await activeId(page) === button);
+      check(await savedPendingLaunch(page) === null, 'Forget launch kept the saved launch');
+    }
+    check(fx.count('/api/agent/' + operation) === (operation === 'dupe' ? 2 : 1), 'recovery posted an unexpected launch');
+    await noModalSeen(page, `${operation} recovery`);
+  }
+}
+
+async function inspectorTasksResize(open) {
+  const { page } = await open({ viewport: { width: 1100, height: 720 } });
+  await openList(page);
+  await page.click('#start-agent');
+  const task = page.locator('#task-start, #sheet-start');
+  await task.getByLabel('Provider').selectOption('codex');
+  await task.getByLabel('Project').selectOption('Review');
+  await task.getByLabel('Worktree').selectOption('new');
+  const branch = task.getByLabel('Branch name');
+  await branch.fill('across-tiers');
+  await branch.focus();
+  for (const [width, host] of [[1099, 'sheet-start'], [1100, 'task-start'], [1280, 'task-start'], [719, 'sheet-start'], [1280, 'task-start']]) {
+    await page.setViewportSize({ width, height: 720 });
+    await page.locator('#' + host).waitFor();
+    await until(`Branch name keeps its value and focus at ${width}px`, async () =>
+      await branch.inputValue() === 'across-tiers' && await branch.evaluate((el) => el === document.activeElement));
+    check(await task.getByLabel('Provider').inputValue() === 'codex', `the provider reset at ${width}px`);
+  }
+  // A Move sheet opened at 1024px continues as a visible task at 1100px.
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1024, height: 720 });
+  await page.locator('.action-toolbar').waitFor();
+  await page.click('#toolbar-move');
+  await sheetReady(page, 'sheet-move', 'Move sheet at 1024px');
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await taskReady(page, 'task-move', 'Move agent', 'the Move sheet becomes a visible task at 1100px');
+  check(await page.evaluate(() => document.getElementById('detail-inspector').getBoundingClientRect().width >= 280), 'the Move task column is hidden');
+  await page.setViewportSize({ width: 1279, height: 720 });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.locator('#task-move').waitFor();
+  check(await page.evaluate(() => document.getElementById('detail-inspector').getBoundingClientRect().width >= 280), 'a band change hid the Move task');
+}
+
 async function main() {
   browser = await firefox.launch({ headless: true });
   console.log(`yinz web browser checks: Firefox ${browser.version()} via Playwright (PLAYWRIGHT_BROWSERS_PATH set), server ${ORIGIN}`);
@@ -9534,6 +10099,17 @@ async function main() {
   await scenario('inspector workbench: agent switch clears and aborts', workbenchAgentSwitch);
   await scenario('inspector workbench: tier handoff at 719px and 720px', workbenchTierHandoff);
   await scenario('inspector workbench: phone sheets below 720px', workbenchPhoneSheets);
+  await scenario('inspector tasks: Start beside a detail, recovery and inline Forget at 1280px', inspectorTasksStart);
+  await scenario('inspector tasks: Start carries across navigation and launches into the shown group', inspectorTasksStartCarry);
+  await scenario('inspector tasks: Start reply fenced after a tier drop and Back', inspectorTasksStartFence);
+  await scenario('inspector tasks: agent-less Start at 1100px', inspectorTasksStartAgentless);
+  await scenario('inspector tasks: Move destinations, errors and preview promotion', inspectorTasksMove);
+  await scenario('inspector tasks: Close confirmation and return', inspectorTasksClose);
+  await scenario('inspector tasks: automatic exit, late replies and busy locks', inspectorTasksExit);
+  await scenario('inspector tasks: tabs, skip link and one task at a time', inspectorTasksTabs);
+  await scenario('inspector tasks: Dupe and Fork Check launch recovery', inspectorTasksRecovery);
+  await scenario('inspector tasks: state across 1100px and band changes', inspectorTasksResize);
+  await scenario('inspector tasks: Start in active group after destination closes', (open) => manageClosedLaunchGroup(open, false, 1280));
   await scenario('Agents scoped peer retry through cache loss', scopedPeerRetry);
   await scenario('Agents scoped draft recovery after first lookup failure', scopedPeerInitialLookupFailure);
   await scenario('Agents scoped draft recovery discards each text independently', scopedPeerDiscards);

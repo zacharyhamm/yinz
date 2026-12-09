@@ -3,6 +3,8 @@
 // Inspector's Info tab instead, and a tab=details route shows Timeline.
 // The readers, Send keys and Past prompts use its Reader, Keys and Prompts
 // tabs there; their sheets remain below 720 px and share the same bodies.
+// At 1100 px and wider, Move, Close and Check launch are inspector tasks
+// instead of modal sheets; `sheet` stays their single source of truth.
 import {
   clientTimezone, describeError, freshnessText,
 } from '../api.js';
@@ -15,7 +17,8 @@ import {
   ServerHtml, StateBadge, UsageColumn, Banner, paneTitle, responseText, cx,
 } from './ui.js';
 import {
-  StartSheet, LaunchWait, MoveSheet, CloseSheet, launchChoices, savedLaunch, submitAgentLaunch, useChoices, validLaunchChoices,
+  StartSheet, LaunchWait, MoveSheet, CloseSheet, launchChoices, savedLaunch, submitAgentLaunch, useChoices, useSubmitLock,
+  validLaunchChoices,
 } from './manage.js';
 import { Sheet, ConfirmSheet } from './sheets.js';
 import { Composer, StaleSubmissions, PromptsPicker, appendPrompt } from './composer.js';
@@ -439,9 +442,10 @@ function ForkStrip({ env, kind, busy, tab, onChoose, onRetry, onCancel }) {
  * movement. The parent keys this component by agent identity, run and history
  * entry (an implicit preview's own tab push keeps the entry's scope), so an
  * open Fork strip never carries over. An armed Interrupt also ends when focus
- * or a pointer leaves the toolbar.
+ * or a pointer leaves the toolbar. Move, Close and Check launch open sheets
+ * below 1100 px and inspector tasks at 1100 px and wider (`tasks`).
  */
-function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, setSheet, entry, stopRef, hadFocusRef, launch, startLaunch,
+function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, openTask, tasks, stopRef, hadFocusRef, launch, startLaunch,
   dismissLaunchError, onKeys, keysShown }) {
   const bar = useRef(null);
   const mounted = useRef(true);
@@ -559,7 +563,7 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, set
   }
 
   function recover(operation) {
-    setSheet({ type: operation, agent: target, entry });
+    openTask({ type: operation, agent: target });
   }
 
   function dupe() {
@@ -583,6 +587,7 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, set
   }
 
   function checkLaunch() {
+    if (tasks.busy) return;
     const { operation } = launch;
     focusNext(operation === 'fork' ? 'toolbar-fork' : 'toolbar-dupe');
     dismissLaunchError();
@@ -627,6 +632,11 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, set
   }
 
   const control = (id) => ({ id, 'data-roving': true, tabindex: tab(id) });
+  // A task opener names the inspector at 1100 px and wider, and a dialog below.
+  const opener = (...types) => tasks.column ? {
+    'aria-controls': 'detail-inspector', 'aria-expanded': String(types.includes(tasks.active)),
+    'aria-disabled': tasks.busy ? 'true' : null,
+  } : { 'aria-haspopup': 'dialog' };
   return html`<div class="action-bar" ref=${bar}>
     <div role="toolbar" aria-label="Agent actions" class="action-toolbar" onKeyDown=${onKeyDown} onFocusIn=${onFocusIn}
       onFocusOut=${onFocusOut} onClickCapture=${onClickCapture}>
@@ -644,8 +654,8 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, set
           aria-expanded=${String(keysShown)} onClick=${onKeys}>Send keys</button>
       </div>
       ${manage ? html`<div class="action-group" role="group" aria-label="Agent lifecycle">
-        <button type="button" class="button" ...${control('toolbar-move')} aria-haspopup="dialog"
-          onClick=${() => setSheet({ type: 'move', agent: target, entry })}>Move</button>
+        <button type="button" class="button" ...${control('toolbar-move')} ...${opener('move')}
+          onClick=${() => openTask({ type: 'move', agent: target })}>Move</button>
         <button type="button" class="button" ...${control('toolbar-dupe')}
           aria-disabled=${launching ? 'true' : null} aria-busy=${launching && launch.operation === 'dupe' ? 'true' : null}
           onClick=${dupe}>Dupe</button>
@@ -653,19 +663,21 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, set
           aria-controls=${strip ? 'toolbar-fork-strip' : null} onClick=${fork}>Fork <span aria-hidden="true">▾</span></button>
         ${strip ? html`<${ForkStrip} env=${env} kind=${target.kind} busy=${launching} tab=${tab}
           onChoose=${choose} onRetry=${() => focusNext('toolbar-fork')} onCancel=${closeStrip} />` : null}
-        <button type="button" class="button button-danger" ...${control('toolbar-close')} aria-haspopup="dialog"
-          onClick=${() => setSheet({ type: 'close', agent: target, entry })}>Close</button>
+        <button type="button" class="button button-danger" ...${control('toolbar-close')} ...${opener('close')}
+          onClick=${() => openTask({ type: 'close', agent: target })}>Close</button>
       </div>` : null}
     </div>
     ${manage && launching ? html`<p class="action-status" role="status">${launch.operation === 'fork' ? 'Starting a fork…' : 'Starting a duplicate…'}</p>` : null}
     ${manage && launch?.phase === 'error' ? html`<p class="action-status error-text" role="alert">${launch.message}</p>
-      ${launch.saved ? html`<button type="button" class="link-button" id="toolbar-check-launch" aria-haspopup="dialog"
+      ${launch.saved ? html`<button type="button" class="link-button" id="toolbar-check-launch" ...${opener('dupe', 'fork')}
         onClick=${checkLaunch}>Check launch</button>` : null}` : null}
     ${!manage ? html`<p class="action-note">${session
       ? `Move, Dupe, Fork and Close belong to session ${session}.`
       : 'Move, Dupe, Fork and Close belong to the peer session.'}</p>` : null}
   </div>`;
 }
+
+const MANAGE_TASKS = ['move', 'close', 'dupe', 'fork'];
 
 function chooseTab(route, live) {
   if (route.tab) return route.tab;
@@ -709,6 +721,9 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const currentPage = useRef(null);
   currentPage.current = { tab, implicit };
   const [sheet, setSheet] = useState(null);
+  // Move, Close and Dupe/Fork recovery share one submit lock at every width, so
+  // a sheet becoming an inspector task (or back) never releases a pending request.
+  const taskLock = useSubmitLock();
   // The inspector's selected tab, and what its Reader and Keys tabs keep across
   // tab switches and drawer dismissal. The DetailView key (agent and run) and
   // every narrowing below 720 px reset them.
@@ -740,8 +755,12 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   useLayoutEffect(() => {
     if (pendingLaunch && pendingLaunch.entry !== entry) setPendingLaunch(null);
     if (inlineLaunch && inlineLaunch.scope !== actionEntry) setInlineLaunch(null);
+    // Move, Close and Dupe/Fork recovery carry the action scope, so they survive
+    // the implicit preview's own tab push, as the toolbar does.
+    if (sheet && Object.hasOwn(sheet, 'scope')) {
+      if (sheet.scope !== actionEntry) setSheet(null);
     // A reader under a file preview has no entry and survives, as it does alone.
-    if (sheet && Object.hasOwn(sheet, 'entry') && sheet.entry !== entry) setSheet(sheet.type === 'file' ? sheet.returnTo : null);
+    } else if (sheet && Object.hasOwn(sheet, 'entry') && sheet.entry !== entry) setSheet(sheet.type === 'file' ? sheet.returnTo : null);
   }, [entry]);
   const [informationOpen, setInformationOpen] = useState(false);
   const beforeResize = useRef(null);
@@ -930,6 +949,59 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   }, [toolbarKey]);
 
   launchContext.current = { entry, scope: actionEntry, manage, currentRef, toolbar: toolbarKey !== null };
+
+  // Move, Close and Dupe/Fork recovery: modal sheets below 1100 px, inspector
+  // tasks in the workbench column. A task applies only to the agent, scope and
+  // management eligibility it opened with.
+  const manageTask = MANAGE_TASKS.includes(sheet?.type) && Object.hasOwn(sheet, 'scope') ? sheet : null;
+  const taskValid = !!manageTask && manage && sameTarget(manageTask.agent, currentRef) && manageTask.scope === actionEntry;
+  const column = inspector?.mode === 'column';
+  const columnTask = column && !inspector.suspended && taskValid ? manageTask : null;
+  const tasksBusy = taskLock.busy || !!inspector?.busy;
+  const inspectorRef = useRef(inspector);
+  inspectorRef.current = inspector;
+  useLayoutEffect(() => { inspectorRef.current?.reportBusy?.(taskLock.busy); }, [taskLock.busy]);
+  useLayoutEffect(() => () => inspectorRef.current?.reportBusy?.(false), []);
+  // Each task starts without an earlier attempt's error. The lock itself stays
+  // held until a pending reply settles, so no task here submits concurrently.
+  useLayoutEffect(() => taskLock.reset(), [manageTask]);
+  function openTask(value) {
+    const task = { scope: actionEntry, ...value };
+    const current = inspectorRef.current;
+    if (current?.mode === 'column') {
+      if (taskLock.locked() || current.busy || !current.claim()) return;
+      setSheet(task);
+      current.setOpen(true);
+    } else setSheet(task);
+  }
+  function exitTask() {
+    if (!taskLock.locked()) setSheet((value) => MANAGE_TASKS.includes(value?.type) ? null : value);
+  }
+  // Automatic exit: another scope, a retarget in place or lost management ends a
+  // column task. A pending reply keeps the lock until it settles.
+  useLayoutEffect(() => {
+    if (column && manageTask && !taskValid) setSheet((value) => value === manageTask ? null : value);
+  }, [column, manageTask, taskValid]);
+  // Opening Start claims the column from an idle task.
+  const startClaim = useRef(inspector?.startClaim);
+  useLayoutEffect(() => {
+    const claimed = startClaim.current !== inspector?.startClaim;
+    startClaim.current = inspector?.startClaim;
+    if (claimed && column && manageTask && !taskLock.locked()) setSheet((value) => value === manageTask ? null : value);
+  }, [inspector?.startClaim]);
+  // A task opened in a sheet stays visible when the column takes it over, even
+  // where the column starts closed.
+  useLayoutEffect(() => {
+    if (columnTask && !inspector.open) inspector.setOpen(true);
+  }, [!!columnTask, !!inspector?.open]);
+  // The column shows Info when a task ends, unless a tab opener ended it.
+  const hadColumnTask = useRef(false);
+  const keepInspectorTab = useRef(false);
+  useLayoutEffect(() => {
+    if (hadColumnTask.current && !columnTask && !keepInspectorTab.current) setInspectorTab('info');
+    hadColumnTask.current = !!columnTask;
+    keepInspectorTab.current = false;
+  }, [!!columnTask]);
   useEffect(() => {
     setInlineLaunch((value) => value && !sameTarget(value.agent, currentRef) ? null : value);
   }, [currentRef?.id, currentRef?.kind, currentRef?.session_id]);
@@ -963,7 +1035,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     }
     if (outcome.recover) {
       clear();
-      setSheet({ type: operation, agent, entry: now.entry });
+      openTask({ type: operation, agent, scope: now.scope });
       return 'recover';
     }
     if (outcome.launch) {
@@ -1274,6 +1346,14 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   // User-initiated opens select the tab and move focus into the inspector.
   function openInspectorTab(id, focus = true) {
     if (!inspector) return;
+    // A tab replaces an idle task (this view's or Start) and waits for a busy one.
+    if (inspector.mode === 'column') {
+      if (tasksBusy || !inspector.claim()) return;
+      if (columnTask) {
+        keepInspectorTab.current = true;
+        setSheet(null);
+      }
+    }
     if (!inspector.open && beforeResize.current) beforeResize.current();
     setInspectorTab(id);
     inspector.setOpen(true, { focus });
@@ -1293,8 +1373,9 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     inspector?.setOpen(true, { focus: true });
   }
   const phoneReader = reader?.type === 'tools' || reader?.type === 'event';
-  const keysShown = !!inspector?.open && inspectorTab === 'keys';
-  const promptsShown = !!inspector?.open && inspectorTab === 'prompts';
+  const tabsShown = !!inspector?.open && !columnTask && !inspector.suspended;
+  const keysShown = tabsShown && inspectorTab === 'keys';
+  const promptsShown = tabsShown && inspectorTab === 'prompts';
   const unavailableReason = 'Actions are disabled while the agent is unavailable.';
   const promptable = actions && live?.can_prompt === true;
   const inspectorPrompts = inspector ? {
@@ -1302,6 +1383,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     toggle: (shown) => {
       if (!shown) openInspectorTab('prompts', 'prompts-filter');
       else {
+        if (tasksBusy) return;
         if (inspector.mode === 'column' && beforeResize.current) beforeResize.current();
         inspector.setOpen(false);
       }
@@ -1336,6 +1418,36 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     { id: 'prompts', label: 'Prompts', render: promptsTab },
   ];
   const columnOpen = inspector?.mode === 'column' && inspector.open;
+  function toggleInspector() {
+    if (tasksBusy) return;
+    if (beforeResize.current) beforeResize.current();
+    // Hiding the column ends an idle task in it.
+    if (inspector.open && columnTask) setSheet(null);
+    inspector.setOpen(!inspector.open, { focus: true });
+  }
+  const taskTitle = (type) => type === 'move' ? 'Move agent' : type === 'close' ? 'Close agent?'
+    : savedLaunch(env.session) ? 'Start agent' : type === 'fork' ? 'Fork agent' : 'Dupe agent';
+  const manageSheet = (host) => {
+    const task = host === 'panel' ? columnTask : taskValid && !column ? manageTask : null;
+    if (!task) return null;
+    const close = host === 'panel' ? exitTask : () => setSheet(null);
+    if (task.type === 'move') return html`<${MoveSheet} env=${env} live=${live} agent=${task.agent} host=${host} lock=${taskLock}
+      onClose=${close} onMove=${onMove} fallbackFocusRef=${sheetFallback} />`;
+    if (task.type === 'close') return html`<${CloseSheet} env=${env} live=${live} agent=${task.agent} host=${host} lock=${taskLock}
+      onClose=${close} onCloseSubmit=${onCloseSubmit} fallbackFocusRef=${sheetFallback} />`;
+    return html`<${StartSheet} env=${env} operation=${task.type} agent=${task.agent} host=${host} lock=${taskLock}
+      onClose=${close} fallbackFocusRef=${sheetFallback}
+      current=${() => {
+        const now = launchContext.current;
+        return now.scope === task.scope && now.manage && sameTarget(task.agent, now.currentRef);
+      }}
+      onLaunched=${(launch) => { setPendingLaunch({ launch, entry: launchContext.current.entry }); setSheet(null); refreshAgents(); }} />`;
+  };
+  const inspectorTask = columnTask ? {
+    id: columnTask.type === 'move' ? 'task-move' : columnTask.type === 'close' ? 'task-close-agent' : 'task-start',
+    title: taskTitle(columnTask.type), back: true, busy: taskLock.busy, onExit: exitTask,
+    fallbackFocus: () => sheetFallback.current, render: () => manageSheet('panel'),
+  } : null;
   return html`<main class=${cx('page', 'detail-page', centerTab === 'term' && 'detail-term')}
     onClick=${openFile}
     aria-label="Agent detail" tabindex="-1" ref=${pane}>
@@ -1347,8 +1459,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
           <h1 class="header-title" title=${title}>${title}</h1>
           ${live ? html`<${StateBadge} row=${live} />` : null}
         </div>
-        ${inspector ? html`<${InspectorToggle} open=${inspector.open}
-          onToggle=${() => { if (beforeResize.current) beforeResize.current(); inspector.setOpen(!inspector.open, { focus: true }); }} />
+        ${inspector ? html`<${InspectorToggle} open=${inspector.open} disabled=${tasksBusy} onToggle=${toggleInspector} />
           ${columnOpen ? html`<${InspectorSkip} />` : null}`
         : html`<button type="button" class="icon-button" id="detail-information-toggle"
           aria-label=${`${informationOpen ? 'Hide' : 'Show'} agent information`} aria-expanded=${String(informationOpen)} aria-controls="detail-information"
@@ -1359,7 +1470,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
           ref=${overflowButton} onClick=${() => setSheet({ type: 'overflow' })}>⋯</button>` : null}
       </div>
       ${toolbarKey !== null ? html`<${ActionToolbar} key=${toolbarKey} env=${env} live=${live} target=${currentRef} manage=${manage}
-        interrupt=${interrupt} onTargetGone=${onTargetGone} setSheet=${setSheet} entry=${entry}
+        interrupt=${interrupt} onTargetGone=${onTargetGone} openTask=${openTask}
+        tasks=${{ column, active: columnTask?.type ?? null, busy: tasksBusy }}
         stopRef=${toolbarStop} hadFocusRef=${toolbarHadFocus}
         launch=${inlineLaunch && sameTarget(inlineLaunch.agent, currentRef) ? inlineLaunch : null} startLaunch=${startInlineLaunch}
         dismissLaunchError=${dismissLaunchError} onKeys=${() => openInspectorTab('keys')} keysShown=${keysShown} />` : null}
@@ -1415,15 +1527,9 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
       agentId=${route.id} scoped=${recoverScoped} dock=${true} />` : null}
     ${actions && sheet?.type === 'overflow' ? html`<${OverflowSheet} env=${env} live=${live} target=${currentRef} onClose=${() => setSheet(null)}
       fallbackFocusRef=${sheetFallback}
-      onManage=${manage ? (type) => setSheet({ type, agent: currentRef, entry }) : null}
+      onManage=${manage ? (type) => openTask({ type, agent: currentRef }) : null}
       onInterrupt=${() => setSheet({ type: 'interrupt' })} onKeys=${() => setSheet({ type: 'keys' })} onTargetGone=${onTargetGone} />` : null}
-    ${manage && ['dupe', 'fork'].includes(sheet?.type) && sheet.entry === entry && sameTarget(sheet.agent, currentRef) ? html`<${StartSheet}
-      env=${env} operation=${sheet.type} agent=${sheet.agent} onClose=${() => setSheet(null)} fallbackFocusRef=${sheetFallback}
-      onLaunched=${(launch) => { setPendingLaunch({ launch, entry: sheet.entry }); setSheet(null); refreshAgents(); }} />` : null}
-    ${manage && sheet?.type === 'move' && sameTarget(sheet.agent, currentRef) ? html`<${MoveSheet} env=${env} live=${live} agent=${sheet.agent}
-      onClose=${() => setSheet(null)} onMove=${onMove} fallbackFocusRef=${sheetFallback} />` : null}
-    ${manage && sheet?.type === 'close' && sameTarget(sheet.agent, currentRef) ? html`<${CloseSheet} env=${env} live=${live} agent=${sheet.agent}
-      onClose=${() => setSheet(null)} onCloseSubmit=${onCloseSubmit} fallbackFocusRef=${sheetFallback} />` : null}
+    ${manageSheet('sheet')}
     ${actions && sheet?.type === 'interrupt' ? html`<${ConfirmSheet} id="sheet-interrupt-confirm" title="Interrupt the agent?" danger=${true}
       message="This sends a single Esc key to the agent's terminal. It is not retried automatically."
       confirmLabel="Send Esc" confirmId="action-interrupt-confirm" onClose=${() => setSheet(null)} onConfirm=${interrupt}
@@ -1437,7 +1543,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     ${preview ? html`<${FilePreviewSheet} env=${env}
       key=${JSON.stringify([preview.run, preview.path])} run=${preview.run} path=${preview.path}
       opener=${preview.opener} fallbackFocusRef=${pane} onClose=${() => setSheet(preview.returnTo)} />` : null}
-  </main>${inspector ? html`<${Inspector} mode=${inspector.mode} open=${inspector.open} focusRequest=${inspector.focus}
+  </main>${inspector && !inspector.suspended ? html`<${Inspector} mode=${inspector.mode} open=${inspector.open} focusRequest=${inspector.focus}
     consumeFocus=${inspector.consumeFocus} setOpen=${inspector.setOpen} tabs=${inspectorTabs}
-    selected=${inspectorTab} onSelect=${setInspectorTab} onClick=${openFile} />` : null}`;
+    selected=${inspectorTab} onSelect=${setInspectorTab} onClick=${openFile} task=${inspectorTask} />` : null}`;
 }

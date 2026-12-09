@@ -6,15 +6,23 @@
 // Tabs are entries of the `tabs` array ({ id, label, render, indicator }):
 // Info, Reader, Keys and Prompts. DetailView owns the selection, so the
 // Timeline, the action toolbar, Term and the Composer can open a tab.
+//
+// In column mode the inspector can hold one contextual task instead (`task`:
+// Start, Move, Close or Check launch). Its header replaces the tablist with
+// '← Info' and the task title, and its panel is a labelled region. The task's
+// owner keeps its state and submit lock; this module moves focus into the task,
+// returns it to the opener when the task ends, and cancels on Escape unless a
+// request is in flight.
 import { html, useLayoutEffect, useRef, cx } from './ui.js';
 
 const TOGGLE_ID = 'inspector-toggle';
 const INSPECTOR_ID = 'detail-inspector';
 
-export function InspectorToggle({ open, onToggle }) {
+export function InspectorToggle({ open, onToggle, disabled = false }) {
   const label = open ? 'Hide inspector' : 'Show inspector';
   return html`<button type="button" class="icon-button inspector-toggle" id=${TOGGLE_ID}
-    aria-label=${label} title=${label} aria-expanded=${String(open)} aria-controls=${INSPECTOR_ID} onClick=${onToggle}>
+    aria-label=${label} title=${label} aria-expanded=${String(open)} aria-controls=${INSPECTOR_ID}
+    aria-disabled=${disabled ? 'true' : null} onClick=${onToggle}>
     <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
       stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <path d="M3 4h18v16H3zM15 4v16M17.5 8h1m-1 3h1" />
@@ -22,9 +30,16 @@ export function InspectorToggle({ open, onToggle }) {
   </button>`;
 }
 
-/** Move focus to the inspector's active tab. */
+// Enabled controls a task can move focus to.
+const TASK_CONTROLS = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]';
+
+/** Move focus to the inspector's active tab, or into its task. */
 export function focusInspector() {
-  document.querySelector(`#${INSPECTOR_ID} [role="tab"][aria-selected="true"]`)?.focus({ preventScroll: true });
+  const aside = document.getElementById(INSPECTOR_ID);
+  const target = aside?.querySelector('[role="tab"][aria-selected="true"]')
+    ?? aside?.querySelector(`.inspector-task-head ${TASK_CONTROLS}, .inspector-task ${TASK_CONTROLS}`)
+    ?? aside?.querySelector('.inspector-task');
+  target?.focus({ preventScroll: true });
 }
 
 /**
@@ -58,6 +73,13 @@ function inSheet(target) {
 
 const MODIFIER_KEYS = new Set(['Alt', 'AltGraph', 'Control', 'Meta', 'Shift', 'CapsLock', 'OS']);
 
+/** Focus a usable element, or report that it cannot take focus. */
+function focusUsable(element) {
+  if (!element?.isConnected || element.disabled || element.getAttribute('aria-disabled') === 'true') return false;
+  element.focus({ preventScroll: true });
+  return document.activeElement === element;
+}
+
 /**
  * `mode` is 'column' or 'drawer'. `focusRequest` is set by user-initiated
  * opens (the toggle and the tab openers): `true` moves focus to the active
@@ -65,20 +87,52 @@ const MODIFIER_KEYS = new Set(['Alt', 'AltGraph', 'Control', 'Meta', 'Shift', 'C
  * whether or not the inspector was already open, and `consumeFocus` clears it
  * so a later render or remount never replays it. Automatic opens (a
  * tab=details entry, the roomy default) never move focus.
+ *
+ * `task` ({ id, key, title, back, busy, onExit, render, fallbackFocus }) shows a
+ * task instead of the tabs, in column mode only. Focus enters it on mount and
+ * whenever its key changes. When it ends, focus returns to the control that
+ * opened it, or to `fallbackFocus()`, but only if focus fell to <body> or was
+ * still inside the task.
  */
-export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tabs, selected, onSelect, onClick }) {
+export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tabs, selected, onSelect, onClick, task = null }) {
   const aside = useRef(null);
+  const region = useRef(null);
   const active = tabs.find((tab) => tab.id === selected) ?? tabs[0];
   const drawer = mode === 'drawer';
-  const wasOpen = useRef(open);
+  const shown = open || !!task;
+  const wasOpen = useRef(shown);
   const focus = useFocusWithin(aside);
   const close = useRef(null);
   close.current = () => setOpen(false);
+  const taskKey = task ? (task.key ?? task.id) : null;
+  // The last task shown: its fallback still applies after it ends.
+  const taskRef = useRef(task);
+  if (task) taskRef.current = task;
+  const opener = useRef(null);
+
+  useLayoutEffect(() => {
+    if (!taskKey) return undefined;
+    const { id } = task;
+    const node = region.current;
+    const before = document.activeElement;
+    if (opener.current?.id !== id) {
+      const usable = before && before !== document.body && !node.contains(before);
+      opener.current = { id, element: usable ? before : opener.current?.element ?? null };
+    }
+    (node.querySelector('[data-autofocus]') ?? node.querySelector(TASK_CONTROLS) ?? node).focus({ preventScroll: true });
+    // An unmounting inspector still holds its DOM here; a replaced task does not.
+    const box = aside.current;
+    return () => {
+      const now = document.activeElement;
+      if (now && now !== document.body && !node.contains(now) && !box.contains(now)) return;
+      if (!focusUsable(opener.current?.element)) taskRef.current?.fallbackFocus?.()?.focus({ preventScroll: true });
+    };
+  }, [taskKey]);
 
   useLayoutEffect(() => {
     const was = wasOpen.current;
-    wasOpen.current = open;
-    if (open && focusRequest) {
+    wasOpen.current = shown;
+    if (open && focusRequest && !task) {
       consumeFocus();
       const wanted = typeof focusRequest === 'string' ? document.getElementById(focusRequest) : null;
       const target = wanted && aside.current.contains(wanted) ? wanted : document.getElementById(`inspector-tab-${active.id}`);
@@ -86,11 +140,11 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
     }
     // The closed inspector renders no content, so focus inside it falls to body.
     // Focus lost elsewhere (a tier change) belongs to app.js.
-    if (was && !open) {
+    if (was && !shown) {
       if (focus.within.current) refocusToggle();
       focus.within.current = false;
     }
-  }, [open, focusRequest]);
+  }, [shown, focusRequest, !!task]);
 
   // The drawer is non-modal: no focus trap. It closes when the user leaves it by
   // pointer, keyboard focus or typing elsewhere, so it never covers the control
@@ -125,10 +179,13 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
 
   // Escape closes the drawer. The non-modal column stays open and Escape only
   // returns focus to the toggle, so keyboard users get back as directly as in.
+  // In a task, Escape cancels it, and does nothing while a request is in flight.
   function onKeyDown(event) {
     if (event.key !== 'Escape' || event.defaultPrevented) return;
     event.preventDefault();
-    if (drawer) setOpen(false);
+    if (task) {
+      if (!task.busy) task.onExit();
+    } else if (drawer) setOpen(false);
     else document.getElementById(TOGGLE_ID)?.focus({ preventScroll: true });
   }
 
@@ -143,10 +200,18 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
     document.getElementById(`inspector-tab-${next.id}`)?.focus();
   }
 
+  const titleId = task && `${task.id}-title`;
   return html`<aside id=${INSPECTOR_ID} class=${cx('detail-inspector', drawer && 'inspector-drawer')}
-    aria-label="Inspector" hidden=${!open} ref=${aside} onKeyDown=${onKeyDown} onClick=${onClick}
+    aria-label="Inspector" hidden=${!shown} ref=${aside} onKeyDown=${onKeyDown} onClick=${onClick}
     onFocusIn=${focus.onFocusIn} onFocusOut=${focus.onFocusOut}>
-    ${open ? html`<div class="inspector-bar">
+    ${task ? html`<div class="inspector-bar inspector-task-head">
+        ${task.back ? html`<button type="button" class="button inspector-task-back" id="inspector-task-back"
+          disabled=${task.busy} onClick=${() => { if (!task.busy) task.onExit(); }}>← Info</button>` : null}
+        <h2 class="inspector-task-title" id=${titleId}>${task.title}</h2>
+      </div>
+      <section class="inspector-panel inspector-task" id=${task.id} role="region" aria-labelledby=${titleId}
+        tabindex="-1" ref=${region}>${task.render()}</section>`
+    : open ? html`<div class="inspector-bar">
         <div class="segmented inspector-tabs" role="tablist" aria-label="Inspector views" onKeyDown=${onTabKey}>
           ${tabs.map((tab) => html`<button type="button" role="tab" key=${tab.id} id=${`inspector-tab-${tab.id}`}
             aria-controls=${`inspector-panel-${tab.id}`} aria-selected=${tab === active ? 'true' : 'false'}

@@ -37,7 +37,9 @@ const compactBell = 'M13 7a4 4 0 0 0-8 0c0 5-3 6-3 8h14c0-2-3-3-3-8M8 19h2';
 // not run on section pages, so that mode omits the agents-only controls. Never
 // infer it from absent poller props: state starts null and start is routinely
 // null on Agents pages.
-export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, nextWaiting, start, mode = 'agents', section }) {
+// + Start agent opens the Start task in the Right Inspector (`startActive`
+// while it is shown); activating it again moves focus into the task.
+export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, nextWaiting, start, startActive = false, mode = 'agents', section }) {
   const agentsMode = mode !== 'section';
   const { enabled, busy, support, needsCheck, message, toggle: togglePush } = env.push;
   const pushDetails = support || (message && needsCheck && enabled !== null
@@ -131,8 +133,9 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
     const onPointer = (event) => {
       if (popover && !popover.contains(event.target) && !opener.contains(event.target)) dismiss(false);
     };
+    // Entering a modal sheet or an inspector task leaves the bar, as a click elsewhere does.
     const onFocus = (event) => {
-      if (!event.target.closest('.sheet')) return;
+      if (!event.target.closest('.sheet, .inspector-task')) return;
       dismiss(false);
       cancelConfirm(false);
     };
@@ -195,7 +198,7 @@ export function WorkbenchBar({ env, route, state, now, stale, refresh, waiting, 
         <${CommandIcon} path=${alertIcon} /><span class="workbench-tight-count" aria-hidden="true">${waiting}</span>
       </span>` : null}
     <button type="button" class="button button-primary" id="start-agent" disabled=${!start} aria-label="Start agent" title="Start agent"
-      aria-haspopup="dialog" onClick=${start}><span class="workbench-full-label">+ Start agent</span><span class="workbench-short-label">+ Start</span>
+      aria-controls="detail-inspector" aria-expanded=${String(startActive)} onClick=${start}><span class="workbench-full-label">+ Start agent</span><span class="workbench-short-label">+ Start</span>
       <span class="workbench-compact-label">Start</span>
       <${CommandIcon} className="workbench-icon-label" path="M12 5v14M5 12h14" /></button>
     <//>` : null}

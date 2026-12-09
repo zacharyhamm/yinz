@@ -8,6 +8,8 @@ import { cardDetail, detailCardRow, peerRow, parseHash, entryState, groupHash, v
 import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, usePoller, cx } from './views/ui.js';
 import { groupAgents, visibleListCardControl, visibleListPosition, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
+import { Inspector } from './views/inspector.js';
+import { StartSheet, useSubmitLock } from './views/manage.js';
 import { SectionPage, visibleSectionPosition } from './views/section.js';
 import { useNotifications } from './views/notifications.js';
 import { useSiriOperation } from './views/siri.js';
@@ -199,7 +201,8 @@ function AgentPages({ route, env }) {
       if (outgoing) listScroll.set(entry, outgoing);
       const active = document.activeElement;
       const hideList = explicit && next === 'phone';
-      if (active?.closest('#inspector-toggle, #detail-inspector')) {
+      // StartSheet itself restores focus inside its Start task across the tier change.
+      if (active?.closest('#inspector-toggle, #detail-inspector') && !active.closest('#task-start')) {
         pendingFocus.current = { id: 'inspector-toggle' };
       } else if (active?.closest('#detail-back, #workbench-bar, #list-header, #tab-groups-panel, #list-filter, #sheet-menu, #sheet-siri, #sheet-logout-all')
         || (hideList && active?.closest('.list-page'))) {
@@ -266,6 +269,48 @@ function AgentPages({ route, env }) {
     : groups.find((group) => group.key === groupKey);
   if (showList && selected) previousGroup.current = selected.key;
 
+  // Start agent belongs to AgentPages: at 1100 px and wider its task panel needs
+  // the inspector column even when no detail is shown. `launcher` is an open
+  // Start form ({ id, entry, activeGroup, groupKey }) or a launch wait
+  // ({ id, entry, launch }). A form below 1100 px is entry-scoped, as its modal
+  // sheet always was; at desktop it belongs to the workbench and carries across
+  // navigation. A launch wait stays entry-scoped everywhere.
+  const [launcher, setLauncher] = useState(null);
+  const launcherRef = useRef(launcher);
+  launcherRef.current = launcher;
+  const tierRef = useRef(tier);
+  tierRef.current = tier;
+  const startSeq = useRef(0);
+  const startLock = useSubmitLock();
+  const [detailBusy, setDetailBusy] = useState(false);
+  const [startClaim, setStartClaim] = useState(0);
+  const anyBusy = startLock.busy || detailBusy;
+  // The group shown in the list. A desktop Start launches into the group shown
+  // when it is submitted; below 1100 px the modal sheet pins the opening group.
+  const livePageKey = route.groupKey ?? selected?.key;
+  const livePageKeyRef = useRef(livePageKey);
+  livePageKeyRef.current = livePageKey;
+  useLayoutEffect(() => {
+    setLauncher((value) => {
+      if (!value || value.entry === entry) return value;
+      if (value.launch || tierRef.current !== 'desktop') return null;
+      return { ...value, entry };
+    });
+  }, [entry]);
+  // Leaving desktop pins the group the list shows now.
+  useLayoutEffect(() => {
+    if (!desktop) setLauncher((value) => value && !value.launch ? { ...value, groupKey: livePageKeyRef.current } : value);
+  }, [desktop]);
+  const startForm = launcher && !launcher.launch && showList && (desktop || launcher.entry === entry) ? launcher : null;
+  const startPanel = desktop && !!startForm;
+  const startPanelRef = useRef(startPanel);
+  startPanelRef.current = startPanel;
+  const startTask = startForm ? startForm.id : null;
+  // Each Start task starts without an earlier attempt's error or lock: a reply
+  // for an ended task is fenced out, as it was when each sheet had its own form.
+  useLayoutEffect(() => startLock.reset({ release: true }), [startTask]);
+  const endStart = useCallback(() => setLauncher((value) => value && !value.launch ? null : value), []);
+
   useLayoutEffect(() => {
     if (explicit || route.groupKey !== undefined || waitingForHomeRead) return;
     if (window.history.state?.yinzIndex !== entry || window.location.hash !== route.hash) return;
@@ -316,21 +361,82 @@ function AgentPages({ route, env }) {
   useLayoutEffect(() => {
     if (detailsEntry) setInspector({ band, open: true, focus: false });
   }, [band, entry, detail?.id, detail?.bind, detailsEntry]);
-  const inspectorProps = wide ? {
-    mode: desktop ? 'column' : 'drawer', open: inspectorOpen, focus: ownInspector && inspector.focus,
-    setOpen: setInspectorOpen, consumeFocus: consumeInspectorFocus,
+  // One inspector task at a time. Opening Start ends an idle Move or Close
+  // (startClaim); DetailView's tasks and tabs claim the column from an idle
+  // Start. A busy task in either owner keeps the other openers disabled.
+  const claimInspector = () => {
+    if (startLock.locked()) return false;
+    endStart();
+    return true;
+  };
+  const setDetailInspectorOpen = (open, options) => {
+    if (!open && startPanelRef.current) {
+      if (startLock.locked()) return;
+      endStart();
+    }
+    setInspectorOpen(open, options);
+  };
+  const focusStartTask = () => {
+    const region = document.querySelector('#task-start, #sheet-start');
+    (region?.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled])') ?? region)?.focus({ preventScroll: true });
+  };
+  const launchWait = launcher?.launch && launcher.entry === entry ? launcher.launch : null;
+  const start = !launchWait && !anyBusy ? () => {
+    if (startForm) {
+      focusStartTask();
+      return;
+    }
+    setLauncher({ id: ++startSeq.current, entry, activeGroup: false, groupKey: livePageKey });
+    if (desktop) {
+      setInspectorOpen(true);
+      setStartClaim((n) => n + 1);
+    }
   } : null;
-  return html`<div class=${cx(wide && 'split-view', desktop && 'desktop-workbench', desktop && inspectorOpen && detail && 'inspector-open')}>
+  const startFallback = () => {
+    const button = document.querySelector('#workbench-bar #start-agent');
+    return button && !button.disabled ? button : document.getElementById('main');
+  };
+  const listMain = useMemo(() => ({ get current() { return document.getElementById('main'); } }), []);
+  const inspectorProps = wide ? {
+    mode: desktop ? 'column' : 'drawer', open: inspectorOpen || startPanel, focus: ownInspector && inspector.focus,
+    setOpen: setDetailInspectorOpen, consumeFocus: consumeInspectorFocus,
+    suspended: startPanel, claim: claimInspector, startClaim, busy: anyBusy, reportBusy: setDetailBusy,
+  } : null;
+  const startSheet = startForm ? html`<${StartSheet} key=${startForm.id} env=${env}
+    groupKey=${startForm.activeGroup ? undefined : desktop ? livePageKey : startForm.groupKey}
+    host=${desktop ? 'panel' : 'sheet'} lock=${startLock} fallbackFocusRef=${listMain}
+    frame=${desktop ? (form) => html`<${Inspector} mode="column" open=${true} tabs=${[]} setOpen=${endStart}
+      consumeFocus=${() => {}} task=${{ id: 'task-start', key: `task-start:${startForm.id}`, title: 'Start agent', back: !!detail,
+        busy: startLock.busy, onExit: endStart, fallbackFocus: startFallback, render: () => form }} />` : undefined}
+    current=${() => launcherRef.current?.id === startForm.id && !launcherRef.current.launch
+      && (tierRef.current === 'desktop' || window.history.state?.yinzIndex === launcherRef.current.entry)}
+    onClose=${endStart}
+    onUseActiveGroup=${(closedGroup) => {
+      setLauncher({ id: ++startSeq.current, entry, activeGroup: true });
+      // On wide detail routes the local groupKey names the detail's group; the
+      // route's own group decides whether the closed group is shown.
+      if (route.groupKey === JSON.stringify([data?.session, closedGroup])) {
+        const beforeRefresh = agentsRequestId();
+        refresh({ afterInflight: true });
+        env.replaceHash('#/', { homeAfter: beforeRefresh });
+      }
+    }}
+    onLaunched=${(launch) => { setLauncher({ id: startForm.id, entry: window.history.state?.yinzIndex, launch }); refresh(); }} />` : null;
+  return html`<div class=${cx(wide && 'split-view', desktop && 'desktop-workbench',
+    desktop && ((inspectorOpen && detail) || startPanel) && 'inspector-open')}>
     ${showList && html`<${ListView} env=${env} state=${listState} refresh=${refresh} agentsRequestId=${agentsRequestId} setWaitingForLaunch=${setListWait}
       agents=${agents} groups=${groups} selected=${selected} currentRow=${currentRow} route=${route} entry=${entry}
       desktop=${desktop} resizePosition=${position?.route === route ? position : null} consumeResizePosition=${consumeResizePosition}
-      peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer} />`}
+      peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer}
+      launch=${launchWait} endLaunch=${() => setLauncher((value) => value?.launch === launchWait ? null : value)}
+      start=${start} startActive=${startPanel} />`}
     ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit}
       showBack=${!wide} wide=${wide} sectionReturn=${explicit ? route.sectionReturn : null}
       groupKey=${wide ? selected?.key : detailGroupKey}
       setWaitingForLaunch=${setDetailWait} reportRetarget=${visit.retarget}
       storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}
       refreshAgents=${refresh} agentsRequestId=${agentsRequestId} inspector=${inspectorProps} />`}
+    ${startSheet}
   </div>`;
 }
 

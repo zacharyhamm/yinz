@@ -453,6 +453,17 @@ plugin configuration or secrets.
   across agents until the window crosses one of these widths, which restores
   that width's default. Opening or closing it never adds
   a history entry, and the Timeline keeps its reading position and Term its fit.
+- At 1100 CSS pixels and wider, **+ Start agent**, **Move**, **Close** and
+  **Check launch** open task panels in the Right Inspector instead of sheets,
+  so the agent list and detail stay visible and usable. A task panel replaces
+  the tabs with **← Info** and the task's title, and opening one opens the
+  column. Start with no agent shown uses the inspector column alone. Escape,
+  **Cancel** or **← Info** returns to Info; nothing in a task can be dismissed,
+  and other tasks and tabs cannot replace it, while its request is in flight.
+  One task is shown at a time: opening another task, a Reader, Keys or Prompts
+  replaces an idle one, and hiding the inspector ends it. When a task ends,
+  focus returns to the control that opened it. Phones and 720-1099 CSS pixels
+  keep the sheets, and Back closes them as before.
 - At 1100 CSS pixels and wider, the command bar stays in view as you scroll
   either pane. It shows the configured title, serving Yinz session and Agents
   freshness. Select the Agents status to read the full title, serving session
@@ -503,9 +514,12 @@ plugin configuration or secrets.
   If the outcome stays unknown after a restart, check the agent list before
   starting another agent. The original may already be running. **Forget launch**
   asks for confirmation before clearing the saved submission and refreshing
-  the choices. **Cancel** keeps it available. If Yinz confirms the destination
-  group closed, **Start in active group** opens a fresh submission for the
-  serving session’s active group.
+  the choices: in a sheet on narrower screens, inline in the Start panel at
+  1100 CSS pixels and wider. **Cancel** keeps it available. If Yinz confirms
+  the destination group closed, **Start in active group** opens a fresh
+  submission for the serving session’s active group. At 1100 CSS pixels and
+  wider, an open Start panel stays open while you browse agents and groups, and
+  launches into the group the list shows when you submit it.
 - On phones, **More actions** offers **Dupe agent**, which starts a fresh
   conversation with the same provider, and **Fork agent…**, which lets you
   choose a different provider. At 720px and wider, the action toolbar's **Dupe**
@@ -517,7 +531,8 @@ plugin configuration or secrets.
   recovered from the same browser tab. A toolbar launch keeps its wait when the
   window narrows or when you switch the Timeline, Term or (on phones) Details tab. If a
   toolbar Dupe or Fork is sent but not confirmed, its error names the action,
-  says the launch is saved and offers **Check launch**.
+  says the launch is saved and offers **Check launch**. At 1100 CSS pixels and
+  wider, this recovery opens in the Right Inspector.
 - In a serving-session agent's **More actions** menu (phones) or action toolbar
   (720px and wider), **Move agent** (**Move**) shows its
   location and lets you choose a group and tab by name and ID. You can also
@@ -526,6 +541,11 @@ plugin configuration or secrets.
   stay together and the detail view stays open. **Close agent** (**Close**) shows the agent
   and location for confirmation, closes the pane, and returns to Agents. Its
   recorded history stays available. Yinz refuses a close that would also close other panes. Peer agents retain their existing controls.
+  At 1100 CSS pixels and wider, Move, Close and **Check launch** stay open
+  across the preview's Timeline and Term switch, and return to Info when you
+  open another agent, when the agent moves to another conversation, or when it
+  can no longer be managed. A reply that arrives after that never acts on
+  another agent.
 - **Agent detail** (`#/a/<id>?run=<run>&tab=timeline|term|details`): a compact
   title and labelled live state, **Back** on phones, **Agent information** (ⓘ)
   on phones or **Inspector** (the panel icon) at 720px and wider, live

@@ -1,4 +1,6 @@
-// Management sheets keep the submitted agent reference and destination incarnation pinned.
+// Management forms keep the submitted agent reference and destination incarnation pinned.
+// Each renders as a modal sheet (phones and 720-1099 px) or, at 1100 px and
+// wider, as a task panel in the Right Inspector; the owner picks the host.
 import { Banner, html, useEffect, useLayoutEffect, useRef, useState } from './ui.js';
 import { describeError } from '../api.js';
 import { cardDetail, controlTarget, detailHash } from '../app-route.js';
@@ -44,36 +46,75 @@ function LoadStatus({ reply, retry }) {
   return html`<p class="error-text" role="alert">${describeError(reply)} <button type="button" class="link-button" onClick=${retry}>Retry</button></p>`;
 }
 
-function ActionForm({ id, title, onClose, submit, label, disabled, danger, autoSubmit, fallbackFocusRef, children }) {
-  const lock = useRef(false);
+/**
+ * The submit lock of a management task. Its owner (AgentPages for Start,
+ * DetailView for Move, Close and Dupe/Fork recovery) keeps it, so a host
+ * remount (a sheet becoming an inspector panel) never releases a lock while a
+ * request is in flight. `reset` starts the next task: it clears the error and
+ * drops the error of a reply still in flight, so it never shows in a later
+ * form. With `release`, the next task also stops waiting for that reply, as a
+ * newly mounted sheet never did.
+ */
+export function useSubmitLock() {
+  const held = useRef(null);
+  const generation = useRef(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const form = useRef(null);
-  useEffect(() => { if (autoSubmit && !disabled) form.current?.requestSubmit(); }, [autoSubmit, disabled]);
-  async function onSubmit(event) {
-    event.preventDefault();
-    if (disabled || lock.current) return;
-    lock.current = true;
+  async function run(submit) {
+    if (held.current) return;
+    const attempt = { generation: generation.current };
+    held.current = attempt;
     setBusy(true);
     setError('');
     try {
       const reply = await submit();
-      if (!reply.ok) setError(describeError(reply));
+      if (!reply.ok && generation.current === attempt.generation) setError(describeError(reply));
     } finally {
-      lock.current = false;
+      if (held.current === attempt) {
+        held.current = null;
+        setBusy(false);
+      }
+    }
+  }
+  function reset({ release = false } = {}) {
+    generation.current += 1;
+    setError('');
+    if (release && held.current) {
+      held.current = null;
       setBusy(false);
     }
   }
-  const dismiss = () => { if (!lock.current) onClose(); };
-  return html`<${Sheet} id=${id} title=${title} onClose=${dismiss} fallbackFocusRef=${fallbackFocusRef}>
-    <form ref=${form} class="agent-form" onSubmit=${onSubmit}>
+  return { busy, error, run, reset, locked: () => held.current !== null };
+}
+
+/**
+ * The shared form of the management tasks. host="sheet" renders today's modal
+ * <Sheet>; host="panel" renders the bare form for an inspector task, wrapped
+ * by the owner's `frame` when it supplies one.
+ */
+function ActionForm({ id, title, host = 'sheet', frame, lock, onClose, submit, label, disabled, danger, autoSubmit, fallbackFocusRef, children }) {
+  const form = useRef(null);
+  const { busy, error } = lock;
+  useEffect(() => { if (autoSubmit && !disabled) form.current?.requestSubmit(); }, [autoSubmit, disabled]);
+  function onSubmit(event) {
+    event.preventDefault();
+    if (disabled || lock.locked()) return;
+    lock.run(submit);
+  }
+  const dismiss = () => { if (!lock.locked()) onClose(); };
+  const body = html`<form ref=${form} class="agent-form" onSubmit=${onSubmit}>
       <fieldset disabled=${busy}>${children}</fieldset>
       ${error ? html`<p class="error-text" role="alert">${error}</p>` : null}
       <div class="form-actions"><button type="button" class="button" onClick=${dismiss} disabled=${busy}>Cancel</button>
         <button type="submit" class=${danger ? 'button button-danger' : 'button button-primary'} disabled=${disabled || busy}>${label}</button></div>
-    </form>
-  <//>`;
+    </form>`;
+  if (host === 'panel') return frame ? frame(body) : body;
+  return html`<${Sheet} id=${id} title=${title} onClose=${dismiss} fallbackFocusRef=${fallbackFocusRef}>${body}<//>`;
 }
+
+// Enabled form controls, for focus after a host change or an inline confirmation.
+const CONTROLS = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])';
+const START_HOSTS = '#sheet-start, #task-start';
 
 const pendingLaunchKey = 'yinz.web.v1.pending-launch';
 
@@ -133,7 +174,15 @@ export async function submitAgentLaunch(env, { operation, agent, kind, serverIns
   return launchReply(submission, r);
 }
 
-export function StartSheet({ env, groupKey, operation = 'launch', agent, onUseActiveGroup, onClose, onLaunched, fallbackFocusRef }) {
+/**
+ * Start, Check launch, and Dupe/Fork with a saved launch. It is the stateful
+ * root of its slot at every width: `host` picks a modal sheet or an inspector
+ * panel, so crossing 1100 px keeps its fields, pending launch and focused
+ * control. `current` fences a reply: by default it applies only in the history
+ * entry the form opened in; owners pass their own task fence.
+ */
+export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 'sheet', frame, lock, current,
+  onUseActiveGroup, onClose, onLaunched, fallbackFocusRef }) {
   const mounted = useRef(true);
   useLayoutEffect(() => () => { mounted.current = false; }, []);
   const [pending, setPending] = useState(() => savedLaunch(env.session));
@@ -155,6 +204,40 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, onUseAc
   const ready = choices?.ok && providers.includes(provider) && projects.includes(project)
     && (create ? !!branch.trim() : trees.some((w) => w.path === checkout));
   const entry = useRef(window.history.state?.yinzIndex);
+  const fence = current ?? (() => window.history.state?.yinzIndex === entry.current);
+  const panel = host === 'panel';
+
+  // A host change replaces the focused control. Capture it while the old host
+  // is still in the document; the layout effect below runs after the departed
+  // host's own focus restore, so the same-named control wins.
+  const lastHost = useRef(host);
+  const hostFocus = useRef(null);
+  if (lastHost.current !== host) {
+    const active = document.activeElement;
+    hostFocus.current = active?.closest?.(START_HOSTS) ? { name: active.getAttribute('name') } : null;
+    lastHost.current = host;
+  }
+  useLayoutEffect(() => {
+    const moved = hostFocus.current;
+    hostFocus.current = null;
+    if (!moved) return;
+    const container = document.querySelector(START_HOSTS);
+    const named = moved.name ? container?.querySelector(`[name="${moved.name}"]:not([disabled])`) : null;
+    (named ?? container?.querySelector(CONTROLS))?.focus({ preventScroll: true });
+  }, [host]);
+
+  // The panel's inline Forget confirmation moves focus in and back out.
+  const forgetLink = useRef(null);
+  const confirmBox = useRef(null);
+  const focusAfter = useRef(null);
+  useLayoutEffect(() => {
+    const next = focusAfter.current;
+    focusAfter.current = null;
+    if (next === 'confirm') confirmBox.current?.querySelector('[data-autofocus]')?.focus({ preventScroll: true });
+    else if (next === 'link') forgetLink.current?.focus({ preventScroll: true });
+    else if (next === 'first') document.getElementById('task-start')?.querySelector(CONTROLS)?.focus({ preventScroll: true });
+  });
+
   async function launch() {
     setForgetError('');
     let submission = pending || savedLaunch(env.session);
@@ -175,65 +258,89 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, onUseAc
     }
     const { body } = submission;
     const r = await env.api.post('/api/agent/' + submission.operation, body);
-    if (!mounted.current || window.history.state?.yinzIndex !== entry.current) return r;
+    if (!mounted.current || !fence()) return r;
     setDestinationClosed(body.group != null && r.code === 'destination_closed');
     const { reply, launch } = launchReply(submission, r);
     if (launch) onLaunched(launch);
     return reply;
   }
+  function askForget() {
+    lock.reset();
+    setForgetError('');
+    focusAfter.current = 'confirm';
+    setConfirmForget(true);
+  }
+  function cancelForget() {
+    focusAfter.current = 'link';
+    setConfirmForget(false);
+  }
   function forget(useActiveGroup = false) {
     if (!env.session.remove(pendingLaunchKey).ok) {
+      focusAfter.current = panel ? 'link' : null;
       setForgetError('Could not remove the saved launch from this browser tab.');
       return;
     }
     setForgetError('');
+    lock.reset();
     if (useActiveGroup) {
       onUseActiveGroup(pending.body.group);
       return;
     }
     if (agent) { onClose(); return; }
+    // The confirmation's button leaves with the saved launch.
+    if (panel) focusAfter.current = 'first';
     setDestinationClosed(false);
     setPending(null);
     retry();
   }
-  if (confirmForget) return html`<${ConfirmSheet} id="sheet-forget-launch" title="Forget launch?"
+  function onConfirmKey(event) {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    cancelForget();
+  }
+  const form = (props, children) => html`<${ActionForm} id="sheet-start" host=${host} frame=${frame} lock=${lock}
+    onClose=${onClose} fallbackFocusRef=${fallbackFocusRef} ...${props}>${children}<//>`;
+  if (confirmForget && !panel) return html`<${ConfirmSheet} id="sheet-forget-launch" title="Forget launch?"
     message="The original agent may already be running. Starting again could create a second agent."
     confirmLabel="Forget launch" danger onConfirm=${forget} onClose=${() => setConfirmForget(false)} />`;
-  if (pending) return html`<${ActionForm} id="sheet-start" title="Start agent" label="Check launch" submit=${launch} onClose=${onClose} fallbackFocusRef=${fallbackFocusRef}>
+  if (pending) return form({ title: 'Start agent', label: 'Check launch', submit: launch, disabled: panel && confirmForget }, html`
     <p>${pending.operation === 'launch'
       ? `${pending.body.kind} in ${pending.body.project} · ${pending.body.checkout.branch ?? pending.body.checkout.path}`
       : `${pending.operation === 'fork' ? 'Fork' : 'Dupe'} agent · ${pending.body.kind ?? pending.body.agent.kind}`}</p>
     ${destinationClosed && onUseActiveGroup ? html`<button type="button" class="button" onClick=${() => forget(true)}>Start in active group</button>` : null}
-    <button type="button" class="link-button" onClick=${() => setConfirmForget(true)}>Forget launch</button>
-    ${forgetError ? html`<p class="error-text" role="alert">${forgetError}</p>` : null}
-  <//>`;
+    ${panel && confirmForget ? html`<div role="group" id="task-forget-launch" class="forget-confirm"
+      aria-labelledby="task-forget-launch-title" aria-describedby="task-forget-launch-message" ref=${confirmBox} onKeyDown=${onConfirmKey}>
+      <p class="forget-confirm-title" id="task-forget-launch-title">Forget launch?</p>
+      <p id="task-forget-launch-message">The original agent may already be running. Starting again could create a second agent.</p>
+      <div class="forget-confirm-actions"><button type="button" class="button" data-autofocus onClick=${cancelForget}>Cancel</button>
+        <button type="button" class="button button-danger" id="forget-launch-confirm"
+          onClick=${() => { setConfirmForget(false); forget(); }}>Forget launch</button></div>
+    </div>` : html`<button type="button" class="link-button" ref=${forgetLink} onClick=${askForget}>Forget launch</button>`}
+    ${forgetError ? html`<p class="error-text" role="alert">${forgetError}</p>` : null}`);
   if (agent) {
     const fork = operation === 'fork';
     const title = fork ? 'Fork agent' : 'Dupe agent';
     const alternatives = providers.filter((kind) => kind !== agent.kind);
-    return html`<${ActionForm} id="sheet-start" title=${title} label=${title} onClose=${onClose} fallbackFocusRef=${fallbackFocusRef}
-      autoSubmit=${!fork} disabled=${!choices?.ok || (fork && !alternatives.includes(provider))} submit=${launch}>
-      ${fork ? html`<label>Provider<select required value=${provider} onChange=${(e) => setProvider(e.target.value)}>
+    return form({ title, label: title, autoSubmit: !fork, disabled: !choices?.ok || (fork && !alternatives.includes(provider)), submit: launch }, html`
+      ${fork ? html`<label>Provider<select name="provider" required value=${provider} onChange=${(e) => setProvider(e.target.value)}>
         <option value="">Choose a provider</option>${alternatives.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
       </select></label>` : null}
-      <${LoadStatus} reply=${choices} retry=${retry} />
-    <//>`;
+      <${LoadStatus} reply=${choices} retry=${retry} />`);
   }
-  return html`<${ActionForm} id="sheet-start" title="Start agent" label="Start agent" disabled=${!ready} submit=${launch} onClose=${onClose} fallbackFocusRef=${fallbackFocusRef}>
-    <label>Provider<select required value=${provider} onChange=${(e) => setProvider(e.target.value)}>
+  return form({ title: 'Start agent', label: 'Start agent', disabled: !ready, submit: launch }, html`
+    <label>Provider<select name="provider" required value=${provider} onChange=${(e) => setProvider(e.target.value)}>
       <option value="">Choose a provider</option>${providers.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
     </select></label>
-    <label>Project<select required value=${project} onChange=${(e) => { setProject(e.target.value); setCheckout(''); }}>
+    <label>Project<select name="project" required value=${project} onChange=${(e) => { setProject(e.target.value); setCheckout(''); }}>
       <option value="">Choose a project</option>${projects.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
     </select></label>
     ${choices?.ok && !projects.length ? html`<p>Register a project in Yinz to start an agent.</p>` : null}
-    ${project && choices?.ok ? html`<label>Worktree<select required value=${checkout} onChange=${(e) => setCheckout(e.target.value)}>
+    ${project && choices?.ok ? html`<label>Worktree<select name="worktree" required value=${checkout} onChange=${(e) => setCheckout(e.target.value)}>
       <option value="">Choose a worktree</option>
       ${trees.map((w) => html`<option key=${w.path} value=${w.path}>${w.branch ?? 'Detached HEAD'} · ${w.path}</option>`)}
       <option value="new">Create new worktree</option></select></label>` : null}
-    ${create ? html`<label>Branch name<input required value=${branch} onInput=${(e) => setBranch(e.target.value)} /></label>` : null}
-    <${LoadStatus} reply=${choices} retry=${retry} />
-  <//>`;
+    ${create ? html`<label>Branch name<input name="branch" required value=${branch} onInput=${(e) => setBranch(e.target.value)} /></label>` : null}
+    <${LoadStatus} reply=${choices} retry=${retry} />`);
 }
 
 export function LaunchWait({ env, launched, data, onDone, setWaiting, bannerRef }) {
@@ -315,7 +422,7 @@ export function agentLocation(live) {
   return [live.session, live.location?.group && named(live.location.group), live.location?.tab && named(live.location.tab), live.pane_id].filter(Boolean).join(' · ');
 }
 
-export function MoveSheet({ env, agent, live, onClose, onMove, fallbackFocusRef }) {
+export function MoveSheet({ env, agent, live, host = 'sheet', lock, onClose, onMove, fallbackFocusRef }) {
   const [inventory, retry] = useChoices(agent.id, (signal) =>
     env.api.post('/api/agent/destinations', { agent }, { signal }), validDestinations);
   const [groupId, setGroup] = useState('');
@@ -338,8 +445,8 @@ export function MoveSheet({ env, agent, live, onClose, onMove, fallbackFocusRef 
     if (r.ok) onMoved();
     return r;
   }
-  return html`<${ActionForm} id="sheet-move" title="Move agent" label="Move agent" onClose=${onClose} disabled=${!ready} submit=${move}
-    fallbackFocusRef=${fallbackFocusRef}>
+  return html`<${ActionForm} id="sheet-move" title="Move agent" label="Move agent" host=${host} lock=${lock}
+    onClose=${onClose} disabled=${!ready} submit=${move} fallbackFocusRef=${fallbackFocusRef}>
     <p>Current location · ${agentLocation(live)}</p>
     <${LoadStatus} reply=${inventory} retry=${retry} />
     ${data ? html`<label><span id="move-group-label">Group</span><select aria-labelledby="move-group-label" required value=${groupId} onChange=${(e) => { setGroup(e.target.value); setTab(''); }}>
@@ -356,7 +463,7 @@ export function MoveSheet({ env, agent, live, onClose, onMove, fallbackFocusRef 
   <//>`;
 }
 
-export function CloseSheet({ env, agent, live, onClose, onCloseSubmit, fallbackFocusRef }) {
+export function CloseSheet({ env, agent, live, host = 'sheet', lock, onClose, onCloseSubmit, fallbackFocusRef }) {
   async function close() {
     const onClosed = onCloseSubmit();
     const r = await env.api.post('/api/agent/close', { agent });
@@ -364,8 +471,8 @@ export function CloseSheet({ env, agent, live, onClose, onCloseSubmit, fallbackF
     if (r.ok) onClosed(r.data);
     return r;
   }
-  return html`<${ActionForm} id="sheet-close-agent" title="Close agent?" label="Close agent" danger onClose=${onClose} submit=${close}
-    fallbackFocusRef=${fallbackFocusRef}>
+  return html`<${ActionForm} id="sheet-close-agent" title="Close agent?" label="Close agent" danger host=${host} lock=${lock}
+    onClose=${onClose} submit=${close} fallbackFocusRef=${fallbackFocusRef}>
     <p>Close ${live.title || agent.kind} in ${agentLocation(live)}? Its archived conversation will remain available.</p>
   <//>`;
 }

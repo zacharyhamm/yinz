@@ -666,6 +666,28 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .inspector-reader { display: grid; gap: 8px; align-content: start; min-width: 0; }
 .inspector-reader-head { display: flex; align-items: center; gap: 8px; }
 .inspector-reader-head .inspector-heading { flex: 1; min-width: 0; font-size: 15px; color: var(--text); }
+/* Inspector tasks (1100 px and wider): Start, Move, Close and Check launch. The
+   header replaces the tablist; the form wraps inside the 280-360 px column. */
+.inspector-task-head { min-height: calc(var(--tap) + 8px); }
+.inspector-task-back { flex: none; padding: 0 10px; }
+.inspector-task-title {
+  flex: 1; min-width: 0; margin: 0 4px; font-size: 15px; font-weight: 700;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.inspector-task:focus { outline: none; }
+.inspector-task .agent-form .form-actions { flex-wrap: wrap; }
+.inspector-task .agent-form .form-actions .button { flex: 1 1 auto; }
+.forget-confirm {
+  display: grid; gap: 8px; padding: 8px 10px;
+  background: var(--danger-bg); border: 1px solid var(--danger); border-left-width: 4px;
+}
+.forget-confirm p { margin: 0; }
+.forget-confirm-title { font-weight: 700; }
+.forget-confirm-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.forget-confirm-actions .button { flex: 1 1 auto; }
+@media (forced-colors: active) {
+  .forget-confirm { border-color: CanvasText; outline: 2px solid Highlight; }
+}
 .keys-pad { display: grid; gap: 10px; align-content: start; }
 .keys-modes { margin-top: 0; }
 .keys-actions { display: flex; justify-content: flex-end; gap: 8px; }
