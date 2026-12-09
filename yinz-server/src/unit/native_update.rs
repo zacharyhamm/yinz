@@ -186,6 +186,15 @@ impl Peer {
 
     /// An ordinary socket is refused before attachment: Exit is the first message
     /// that names the attachment, and nothing renders.
+    ///
+    /// The router acknowledges every ordinary opening with UnblockInputThread
+    /// only after it dispatches the opening to the main loop
+    /// (`client_router.rs`, the end of each route iteration), while the main
+    /// loop refuses and removes the client on its own thread. The
+    /// acknowledgement can therefore reach the socket before or after Exit,
+    /// but never after removal, because removal drops the client's writer
+    /// queue. A real client stops reading at Exit, so a trailing
+    /// acknowledgement is harmless.
     #[track_caller]
     fn expect_ordinary_refusal(&mut self) {
         let deadline = Instant::now() + WAIT;
@@ -198,7 +207,7 @@ impl Peer {
                     );
                     break;
                 },
-                // The router unblocks every ordinary opening before dispatch.
+                // The router's acknowledgement raced ahead of the refusal.
                 IpcRecv::Msg(ServerToClientMsg::UnblockInputThread, _) => {},
                 IpcRecv::Msg(message, _) => panic!(
                     "refused attachment received {} before Exit",
@@ -212,6 +221,8 @@ impl Peer {
                 IpcRecv::Eof => break,
                 // Removing the client sends its own disconnect reason.
                 IpcRecv::Msg(ServerToClientMsg::Exit { .. }, _) => {},
+                // The router's acknowledgement lost the race to the refusal.
+                IpcRecv::Msg(ServerToClientMsg::UnblockInputThread, _) => {},
                 IpcRecv::Msg(message, _) => panic!(
                     "refused attachment received {} after Exit",
                     <&str>::from(&message)
