@@ -160,7 +160,17 @@ diagnostics like every call result.
 **Decision** (Q4): the protocol is strictly host-driven, for parent and worker
 roles alike. A runner writes a frame only while a call is in flight: zero or more
 `HostCall` frames, then exactly one `Result`. Between calls a runner cannot wake
-the host. Deferred work settles only during a later host call, normally `tick`.
+the host.
+
+**Decision**: every call settles, before it returns, the deferred work that its
+own delivery unblocks: a host reply or `Timer` event delivered by `update`, a
+`pipe`, `palette` or `web` message, a `permission-result` outcome, or a worker
+`message` or `event`. The call reports any render request that results in its own
+`render_requested`. A runner must not hold such work back for a later `tick`.
+Work that nothing delivered unblocks stays pending until a later call settles it.
+*Today* every Steel lifecycle call except `render` and `unload` ends with
+`yinz-async-poll`, and so do the pipe dispatchers, `yinz-async-permission` and
+the worker paths.
 
 **Decision**: every `Call` names its operation, its acting client and the
 generation it is addressed to. A call addressed to a stale generation is dropped
@@ -232,14 +242,14 @@ mechanism.
 | Operation | Request fields | Result `value` | Capability | Replaces | Status |
 |---|---|---|---|---|---|
 | `load` | configuration (string map), `initial_render` | unit | none | `Operation::Load`; `yinz-request-render` after load | **Decision** |
-| `update` | event (PLUGIN_PROTOCOL.md event shape) | unit (`render_requested` reports change) | none | `Operation::Update` | **Decision** |
-| `pipe` | pipe message | unit (`render_requested` reports change) | `pipe` | `Operation::Pipe` | **Decision** |
-| `palette` | palette message | unit (`render_requested` reports change) | `palette` | `Operation::Palette` | **Decision** |
-| `web` | one authenticated web request | unit (`render_requested` reports change) | `web` | `Operation::Web` | **Decision** |
+| `update` | event (PLUGIN_PROTOCOL.md event shape) | unit; settles the deferred work the event unblocks, including replies and `Timer` events (`render_requested` reports change) | none | `Operation::Update` | **Decision** |
+| `pipe` | pipe message | unit; settles the deferred work the message unblocks (`render_requested` reports change) | `pipe` | `Operation::Pipe` | **Decision** |
+| `palette` | palette message | unit; settles the deferred work the message unblocks (`render_requested` reports change) | `palette` | `Operation::Palette` | **Decision** |
+| `web` | one authenticated web request | unit; settles the deferred work the request unblocks (`render_requested` reports change) | `web` | `Operation::Web` | **Decision** |
 | `render` | rows, columns | frame text, or unchanged | `render` | `Operation::Render(rows, columns)` | **Decision** |
-| `tick` | none | unit; settles timers, deferred work and queued permission completions | none | `yinz-async-poll` | **Decision** |
+| `tick` | none | unit; delivers queued permission completions and settles pending deferred work (`render_requested` reports change). Sent only on the triggers in [Deferred rendering](#deferred-rendering). | none | `yinz-async-poll` | **Decision** |
 | `retire-client` | client | unit | none | `yinz-async-retire` | **Decision** |
-| `permission-result` | permission-request id, outcome | unit | none | `yinz-async-permission` | **Decision** |
+| `permission-result` | permission-request id, outcome | unit; resolves that request and settles the deferred work it unblocks (`render_requested` reports change) | none | `yinz-async-permission` | **Decision** |
 | `unload` | none | unit | none | `Operation::Unload` | **Decision** |
 | `unload-status` | none | `{finished: bool}` | none | `yinz-async-unloaded` | **Decision** |
 | `cancel` | none | unit; cancels remaining deferred work | none | `yinz-async-cancel` | **Decision** |
@@ -256,14 +266,33 @@ of a batch when any result in it requested a render.
 
 **Decision**: `render` returns the latest accepted frame for that client and
 size, or "unchanged" when no frame has settled. A frame that settles after the
-`render` call returned sets `render_requested` on a later call result, typically
-`tick`. The host then calls `render` again for that client and size.
+`render` call returned sets `render_requested` on the result of the later call
+that settles it: the `update` that delivers its reply or `Timer` event, or a
+`pipe`, `palette`, `web`, `permission-result` or `tick`. The host then calls
+`render` again for that client and size.
 
 **Decision**: `retire-client` releases every frame held for that client. The
 host sends it when a client that rendered has no render recipient left.
 
-**Decision** (Q4): polling is host-driven. The host calls `tick` on its own
-timer and after events that can settle work. A runner never wakes the host.
+**Decision** (Q4): polling is host-driven and has no periodic timer. A runner
+never wakes the host, and an idle plugin receives no calls. Deferred work settles
+in the call that delivers its cause (see [Call model](#call-model)). Guest
+timers are host `SetTimeout` commands: when one fires, the host delivers a
+`Timer` event through `update` (worker `event` for a worker), and that call
+settles the timed work. The host sends `tick` to a parent only:
+
+- once after `load`, as described under [Lifecycle operations](#lifecycle-operations);
+- when the shared permission coordinator accepts a prompt answer or queues a
+  permission completion for the parent generation. The `tick` delivers the
+  queued completions.
+
+*Today* these are the only two `PluginTick` senders (`steel/mod.rs` `load` and
+`permissions.rs` `wake_permissions`). Ticks addressed to a worker are described
+under [Named workers](#named-workers).
+
+**Open**: a periodic host `tick`, or any other trigger beyond those listed above
+(including a trigger for worker-addressed ticks), and its interval. Default:
+none; v1 sends `tick` only on the listed triggers. Owner: #392.
 
 **Open**: recipient validity of deferred frames (validity per recipient,
 printed-frame ownership, release of retired captures, retired worker render
@@ -304,11 +333,13 @@ correspond to `background_worker::Message` handling in
 | `permission-result` | permission-request id, outcome | The completion of a request this worker made, routed to it by the shared permission coordinator | `yinz-async-permission` (`Message::Permission`) | **Decision** |
 
 **Decision**: a worker's timers arrive as `event` (`Timer`) calls tagged with the
-worker's generation. The parent's timer does not broadcast `tick` to workers.
+worker's generation. A `tick` sent to the parent is never broadcast to workers.
 *Today* no host path sends a worker-generation tick: the initial-load tick and
 the permission wake-up carry the parent generation, and worker permission
-completions arrive as `Message::Permission`, not through a tick. The host may
-address `tick` to a worker generation, and a worker-role runner must accept it.
+completions arrive as `Message::Permission`, not through a tick. The host
+routes a `tick` addressed to a worker generation to that worker only, and a
+worker-role runner must accept it. v1 defines no trigger for one (Open under
+[Deferred rendering](#deferred-rendering)).
 
 **Decision**: every worker-role result carries `busy`. After each result the
 host starts the next queued `message` only when the worker reports not busy.
