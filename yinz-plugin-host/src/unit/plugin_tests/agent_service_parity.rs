@@ -849,6 +849,66 @@ fn agent_service_merges_conflicting_run_and_other_runs_progress() {
     );
 }
 
+/// Pages individually fit the bridge. The original restore joined them before decoding,
+/// exceeding the 64 MiB limit and retrying the same run on every plugin event.
+#[test]
+fn agent_service_restores_tool_history_larger_than_the_model_bridge() {
+    use super::runtime_parity::SteelReference;
+    use agent_proto::agents::{rows, AgentRun};
+
+    let data = DataHost::new("agent-service");
+    seed(&data);
+    let run: AgentRun = serde_json::from_value(json!({
+        "id":"large", "pane_id":7, "host_id":"parity-host-id", "yinz_session_name":"work",
+        "kind":"claude", "started_at_ms":1000, "revision":66, "entries":[]
+    }))
+    .unwrap();
+    data.apply("shared:yinz", &[rows::run_mutation(&run, REV_ABSENT)]);
+    let fallback = data.responder(Arc::new(default_reply));
+    let payload = "x".repeat(1024 * 1024);
+    let responder = Arc::new(move |command: &PluginCommand| {
+        if let PluginCommand::DataFetch { request } = command
+            && request.entity == rows::ENTRY_ENTITY
+        {
+            let row_id = request.after_id.map_or(1, |id| id.get() + 1);
+            // The last tool by revision is on the first page. Prose is on the last.
+            let revision = 67 - row_id;
+            let (kind, text) = if revision == 1 {
+                ("prompt", "start")
+            } else {
+                ("tool_result", payload.as_str())
+            };
+            return Some(json_reply(json!({
+                "columns":["run_id","revision","kind","text","event_id"],
+                "rows":[[{"Text":"large"},{"Int":revision},{"Text":kind},{"Text":text},
+                         {"Text":format!("event-{revision}")}]],
+                "truncated":row_id < 66, "next_cursor":row_id
+            })));
+        }
+        fallback(command)
+    });
+    let mut service = SteelReference::from_source(
+        "agent-service",
+        r#"
+        (require "./agent-service/state.scm" "./agent-service/messages.scm" "./agent-service/runs.scm")
+        (define (load _)
+          (as-set! "host" "parity-host-id") (as-set! "session" "work")
+          (as-call "restore-runs"))
+        (define (restored)
+          (define run (as-map-get "runs" 7 #f))
+          (and run (list (map (lambda (e) (hash-ref e "revision")) (hash-ref run "entries"))
+                      (hash-ref (as-map-get "tool-ids" "large" (hash)) "event-2")
+                      (as-map-get "run-revisions" "large" #f))))
+        "#,
+        BTreeMap::new(),
+        responder,
+    );
+    assert_eq!(
+        service.runtime.invoke("restored", vec![]).unwrap(),
+        json!([[1, 66], 2, 1])
+    );
+}
+
 /// Stored tool payloads leave memory, but their ids still deduplicate redeliveries, both
 /// while the run is held and after a reload hydrates it from the store.
 #[test]
