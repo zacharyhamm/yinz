@@ -116,8 +116,9 @@ export function StaleSubmissions({ env, agentId, current, canPrompt, scoped = fa
 }
 
 /**
- * `inspectorPrompts` ({ shown, toggle }) is set at 720 px and wider: ☰ then
- * toggles the inspector's Prompts tab instead of opening the phone sheet.
+ * `inspectorPrompts` ({ shown, blocked, toggle }) is set at 720 px and wider: ☰ then
+ * toggles the inspector's Prompts tab instead of opening the phone sheet;
+ * `blocked` shows it unavailable while a busy inspector task holds the column.
  * `onPromptsSheet` reports whether the phone sheet is mounted.
  */
 export function Composer({ env, live, target, enabled, onTargetChanged, inspectorPrompts = null, onPromptsSheet }) {
@@ -227,6 +228,7 @@ export function Composer({ env, live, target, enabled, onTargetChanged, inspecto
       <button type="button" class="icon-button" id="composer-prompts" aria-label="Past prompts"
         aria-haspopup=${inspectorPrompts ? null : 'dialog'} aria-controls=${inspectorPrompts ? 'detail-inspector' : null}
         aria-expanded=${inspectorPrompts ? String(inspectorPrompts.shown) : null} disabled=${blocked}
+        aria-disabled=${inspectorPrompts?.blocked ? 'true' : null}
         onPointerDown=${() => { promptsPress.current = inspectorPrompts ? inspectorPrompts.shown : null; }}
         onClick=${openPrompts}>☰</button>
       <label class="visually-hidden" for="composer-input">Prompt</label>

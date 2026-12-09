@@ -9474,6 +9474,20 @@ async function taskReady(page, id, title, what) {
   }, [id, title]));
 }
 
+/** The tab openers (Reader, Keys, Prompts) present, and whether each is aria-disabled. */
+async function tabOpeners(page) {
+  return page.evaluate(() => [...document.querySelectorAll('#toolbar-keys, #term-all-keys, #composer-prompts, .tools-group, .event-read')]
+    .map((el) => [el.id || el.className, el.getAttribute('aria-disabled') === 'true']));
+}
+
+/** Whether focus is on the submit button of a task panel. */
+async function focusOnTaskSubmit(page, id) {
+  return page.evaluate((id) => {
+    const active = document.activeElement;
+    return !!active && active.type === 'submit' && !active.disabled && !!active.closest('#' + id);
+  }, id);
+}
+
 async function fillStart(task, worktree = '/review') {
   await task.getByLabel('Provider').selectOption('codex');
   await task.getByLabel('Project').selectOption('Review');
@@ -9719,8 +9733,11 @@ async function inspectorTasksMove(open) {
       await group.selectOption('4');
       await tab.selectOption('other');
       fx.fail.set('/api/agent/move', { mode: 'reply', times: 1, status: 409, body: { error: { code: 'unavailable', message: 'Destination unavailable' } } });
-      await submit.click();
+      // Enter disables the focused submit button; the failed reply returns focus to it.
+      await submit.focus();
+      await page.keyboard.press('Enter');
       await textUntil(page, '#task-move [role="alert"]', 'Destination unavailable', 'Move error inline');
+      await until('focus returns to Move agent after the error', () => focusOnTaskSubmit(page, 'task-move'));
       // The preview's own tab push keeps the task and its choices.
       await page.click('#tab-term');
       await until('Term promoted the preview', () => decodeURIComponent(hashOf(page)).includes('tab=term'));
@@ -9832,12 +9849,16 @@ async function inspectorTasksExit(open) {
     'a busy Move can be dismissed');
   check(await page.locator('#start-agent').isDisabled() && await page.getAttribute('#inspector-toggle', 'aria-disabled') === 'true'
     && await page.getAttribute('#toolbar-close', 'aria-disabled') === 'true', 'openers stayed enabled during a Move');
-  await page.locator('#task-move').focus();
+  const busyOpeners = await tabOpeners(page);
+  check(busyOpeners.some(([id]) => id === 'toolbar-keys') && busyOpeners.every(([, disabled]) => disabled),
+    `tab openers stayed enabled during a Move: ${JSON.stringify(busyOpeners)}`);
+  // The disabled form drops focus; the task region keeps it, so Escape reaches the inspector.
+  check(await focusInside(page, 'task-move'), 'focus left the busy Move task');
   await page.keyboard.press('Escape');
   // aria-disabled controls stay focusable and clickable; they must do nothing.
   await page.click('#inspector-toggle', { force: true });
   await page.click('#toolbar-close', { force: true });
-  await page.click('#toolbar-keys');
+  await page.click('#toolbar-keys', { force: true });
   await nextFrame(page);
   check(await exists(page, '#task-move') && !await exists(page, '#task-close-agent'), 'a busy Move was replaced or dismissed');
   // The reply lands after a switch: it never acts on the newly shown agent.
@@ -9853,17 +9874,30 @@ async function inspectorTasksExit(open) {
   const task = page.locator('#task-start');
   await fillStart(task);
   fx.fail.set('/api/agent/launch', { mode: 'hold', times: 1 });
-  await task.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await task.getByRole('button', { name: 'Start agent', exact: true }).focus();
+  await page.keyboard.press('Enter');
   await until('Start in flight', () => fx.held.length === 1);
   check(await page.getAttribute('#toolbar-move', 'aria-disabled') === 'true' && await page.getAttribute('#toolbar-close', 'aria-disabled') === 'true',
     'Move and Close stayed enabled during a Start');
+  const startOpeners = await tabOpeners(page);
+  check(startOpeners.some(([id]) => id === 'toolbar-keys') && startOpeners.every(([, disabled]) => disabled),
+    `tab openers stayed enabled during a Start: ${JSON.stringify(startOpeners)}`);
   await page.click('#toolbar-move', { force: true });
+  await page.click('#toolbar-keys', { force: true });
   await page.locator('#task-start').focus();
   await page.keyboard.press('Escape');
   await nextFrame(page);
-  check(await exists(page, '#task-start') && !await exists(page, '#task-move'), 'a busy Start was replaced or dismissed');
+  check(await exists(page, '#task-start') && !await exists(page, '#task-move') && !await exists(page, '#inspector-panel-keys'),
+    'a busy Start was replaced or dismissed');
   fx.releaseHeld();
   await textUntil(page, '#task-start [role=alert]', 'Cannot reach', 'held Start fails in place');
+  await until('focus returns to Start agent after the error', () => focusOnTaskSubmit(page, 'task-start'));
+  const settledOpeners = await tabOpeners(page);
+  check(settledOpeners.every(([, disabled]) => !disabled), `tab openers stayed unavailable after Start settled: ${JSON.stringify(settledOpeners)}`);
+  // Escape from the restored focus cancels the failed Start.
+  await page.keyboard.press('Escape');
+  await inspectorTabSelected(page, 'info', 'Escape after a failed Start returns to Info');
+  check(!await exists(page, '#task-start') && await activeId(page) === 'start-agent', 'Escape after a failed Start did not end it');
 }
 
 async function inspectorTasksTabs(open) {
@@ -9889,6 +9923,17 @@ async function inspectorTasksTabs(open) {
   await page.click('#toolbar-keys');
   await keysTabReady(page, 'Send keys replaces the idle Start');
   check(!await exists(page, '#task-start'), 'Keys left the Start task open');
+  // Start opened over Keys: ← Info, Cancel and Escape return to Info, not Keys.
+  for (const leave of ['back', 'cancel', 'escape']) {
+    await page.click('#toolbar-keys');
+    await keysTabReady(page, `Keys before Start (${leave})`);
+    await page.click('#start-agent');
+    await taskReady(page, 'task-start', 'Start agent', `Start over Keys (${leave})`);
+    if (leave === 'back') await page.click('#inspector-task-back');
+    else if (leave === 'cancel') await page.locator('#task-start').getByRole('button', { name: 'Cancel' }).click();
+    else await page.keyboard.press('Escape');
+    await inspectorTabSelected(page, 'info', `Start over Keys: ${leave} shows Info`);
+  }
   // Opening Start ends an idle Move; hiding the column ends a task.
   await page.click('#toolbar-move');
   await page.locator('#task-move').waitFor();

@@ -164,12 +164,14 @@ function readsItem(holder, item) {
   return !!holder && holder.item.key === item.key && (holder.type === 'tools') === (item.kind === 'tools');
 }
 
-function TimelineItem({ item, onTools, onEvent, active = false }) {
+function TimelineItem({ item, onTools, onEvent, active = false, blocked = false }) {
   const current = active ? 'true' : null;
+  // A busy inspector task keeps the Reader from replacing it.
+  const unavailable = blocked ? 'true' : null;
   if (item.kind === 'tools') {
     const n = Number.isInteger(item.tool_calls) ? item.tool_calls : 0;
     return html`<div class=${cx('timeline-item', 'tools-item', active && 'timeline-item-active')} data-key=${item.key}>
-      <button type="button" class="tools-group" onClick=${() => onTools(item)} disabled=${!item.request} aria-current=${current}
+      <button type="button" class="tools-group" onClick=${() => onTools(item)} disabled=${!item.request} aria-current=${current} aria-disabled=${unavailable}
         aria-label=${`Show ${n} tool calls${item.time ? ` from ${item.time}` : ''}`}>
         <span class="tools-glyph" aria-hidden="true">⚙</span> tools ×${n}
         ${item.time ? html`<span class="event-time">${item.time}</span>` : null}
@@ -181,7 +183,7 @@ function TimelineItem({ item, onTools, onEvent, active = false }) {
     <div class="event-meta"><span class="event-kind">${kindLabel(item.kind)}</span>${item.time ? html` <span class="event-time">${item.time}</span>` : null}</div>
     <${ServerHtml} html=${item.html} class="event-body" />
     ${item.truncated ? html`<button type="button" class="link-button event-read" aria-current=${current}
-      onClick=${() => onEvent(item)}>Read the full message</button>` : null}
+      aria-disabled=${unavailable} onClick=${() => onEvent(item)}>Read the full message</button>` : null}
   </article>`;
 }
 
@@ -190,7 +192,7 @@ function TimelineItem({ item, onTools, onEvent, active = false }) {
  * the first visible item is kept in place (prepends, group splits, reader close)
  * and a "New messages" control appears.
  */
-function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, waitingForAgent, layoutKey, beforeResize, activeReader = null }) {
+function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false }) {
   const group = live?.pending_question;
   const permission = live?.pending_permission;
   const ref = useRef(null);
@@ -246,7 +248,7 @@ function Timeline({ items, live, draft, changeDraft, submit, stale, memory, earl
       ${loaded && !items.length && !group && !permission ? html`<p class="empty">No messages in this run yet.</p>` : null}
       ${!loaded ? html`<p class="empty">Loading timeline…</p>` : null}
       ${items.map((item) => form && item === tail && item.kind === 'question' && item.markdown === preview ? null : html`<${TimelineItem} key=${item.key} item=${item} onTools=${onTools} onEvent=${onEvent}
-        active=${readsItem(activeReader, item)} />`)}
+        active=${readsItem(activeReader, item)} blocked=${readerBlocked} />`)}
       ${form}
       ${permission && draft ? html`<${PermissionCard} key=${draft.key} permission=${permission.permission}
         draft=${draft} submit=${submit} stale=${stale || live.question_unavailable} />` : null}
@@ -654,7 +656,8 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, ope
           <span class="visually-hidden" id="toolbar-interrupt-prompt">Send Esc to the agent? It is sent once and not retried.</span>`
         : html`<button type="button" class="button interrupt-slot" ...${control('toolbar-interrupt')} onClick=${arm}>Interrupt</button>`}
         <button type="button" class="button" ...${control('toolbar-keys')} aria-controls="detail-inspector"
-          aria-expanded=${String(keysShown)} onClick=${onKeys}>Send keys</button>
+          aria-expanded=${String(keysShown)} aria-disabled=${tasks.column && tasks.busy ? 'true' : null}
+          onClick=${onKeys}>Send keys</button>
       </div>
       ${manage ? html`<div class="action-group" role="group" aria-label="Agent lifecycle">
         <button type="button" class="button" ...${control('toolbar-move')} ...${opener('move')}
@@ -961,6 +964,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const column = inspector?.mode === 'column';
   const columnTask = column && !inspector.suspended && taskValid ? manageTask : null;
   const tasksBusy = taskLock.busy || !!inspector?.busy;
+  // Tab openers wait for a busy column task, and show as unavailable meanwhile.
+  const tabsBlocked = column && tasksBusy;
   const inspectorRef = useRef(inspector);
   inspectorRef.current = inspector;
   // The busy report reaches AgentPages at every tier: a DetailView stays mounted
@@ -1009,6 +1014,16 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     hadColumnTask.current = !!columnTask;
     keepInspectorTab.current = false;
   }, [!!columnTask]);
+  // Start (AgentPages) suspends this inspector and keeps its tab. When Start
+  // ends in the column, it too returns to Info, unless a tab opener ended it.
+  const wasSuspended = useRef(!!inspector?.suspended);
+  const keepAfterStart = useRef(false);
+  useLayoutEffect(() => {
+    const ended = wasSuspended.current && !inspector?.suspended;
+    wasSuspended.current = !!inspector?.suspended;
+    if (ended && column && !keepAfterStart.current) setInspectorTab('info');
+    keepAfterStart.current = false;
+  }, [!!inspector?.suspended]);
   useEffect(() => {
     setInlineLaunch((value) => value && !sameTarget(value.agent, currentRef) ? null : value);
   }, [currentRef?.id, currentRef?.kind, currentRef?.session_id]);
@@ -1356,6 +1371,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     // A tab replaces an idle task (this view's or Start) and waits for a busy one.
     if (inspector.mode === 'column') {
       if (tasksBusy || !inspector.claim()) return;
+      if (inspector.suspended) keepAfterStart.current = true;
       if (columnTask) {
         keepInspectorTab.current = true;
         setSheet(null);
@@ -1387,6 +1403,7 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const promptable = actions && live?.can_prompt === true;
   const inspectorPrompts = inspector ? {
     shown: promptsShown,
+    blocked: tabsBlocked,
     toggle: (shown) => {
       if (!shown) openInspectorTab('prompts', 'prompts-filter');
       else {
@@ -1517,10 +1534,10 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
           earlier=${store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
           onRespondInTerminal=${needsTerminal ? () => setTab('term') : null}
           onTools=${(item) => openReader('tools', item)} onEvent=${(item) => openReader('event', item)}
-          activeReader=${inspector ? inspectorReader : null} />` : null}
+          activeReader=${inspector ? inspectorReader : null} readerBlocked=${tabsBlocked} />` : null}
         ${centerTab === 'term' ? (actions ? html`<${TermPanel} key=${JSON.stringify(currentRef)} env=${env}
           target=${currentRef} onTargetGone=${onTargetGone} onAllKeys=${inspector ? () => openInspectorTab('keys') : null}
-          allKeysShown=${keysShown} />` : html`<p class="empty">No live agent to read.</p>`) : null}
+          allKeysShown=${keysShown} allKeysBlocked=${tabsBlocked} />` : html`<p class="empty">No live agent to read.</p>`) : null}
         ${centerTab === 'details' ? html`<div class="details-panel">${runDetails()}</div>` : null}
       </div>
     </div>

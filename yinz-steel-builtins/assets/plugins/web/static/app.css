@@ -310,6 +310,8 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .action-status, .action-note { font-size: 14px; overflow-wrap: anywhere; min-width: 0; }
 .action-note { color: var(--muted); }
 .action-toolbar [aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
+/* Tab openers wait while a busy inspector task holds the column. */
+:is(.tools-group, .event-read, #term-all-keys, #composer-prompts)[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
 .action-toolbar [aria-busy="true"] { cursor: progress; }
 #detail-information-toggle[aria-expanded="true"], #inspector-toggle[aria-expanded="true"] { background: var(--accent); color: var(--accent-text); }
 .detail-information {
@@ -555,7 +557,8 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   transform: translateY(-1px) rotate(45deg);
 }
 @media (forced-colors: active) {
-  .action-toolbar [aria-disabled="true"], :is(.keys-pad, #sheet-keys) [aria-disabled="true"] { color: GrayText; border-color: GrayText; opacity: 1; }
+  .action-toolbar [aria-disabled="true"], :is(.keys-pad, #sheet-keys) [aria-disabled="true"],
+  :is(.tools-group, .event-read, #term-all-keys, #composer-prompts)[aria-disabled="true"] { color: GrayText; border-color: GrayText; opacity: 1; }
   .login input[type="checkbox"] { appearance: auto; }
   .login input[type="checkbox"]::after { display: none; }
 }

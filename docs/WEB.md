@@ -458,11 +458,15 @@ plugin configuration or secrets.
   so the agent list and detail stay visible and usable. A task panel replaces
   the tabs with **← Info** and the task's title, and opening one opens the
   column. Start with no agent shown uses the inspector column alone. Escape,
-  **Cancel** or **← Info** returns to Info; nothing in a task can be dismissed,
-  and other tasks and tabs cannot replace it, while its request is in flight.
-  Their openers, including Dupe and Fork while they open **Check launch**,
-  show as unavailable until the request settles, even if the window is
-  resized across 720 or 1100 CSS pixels meanwhile. One task is shown at a time: opening another task, a Reader, Keys or Prompts
+  **Cancel** or **← Info** returns to Info, including after Start opened over
+  Reader, Keys or Prompts. Nothing in a task can be dismissed, and other tasks
+  and tabs cannot replace it, while its request is in flight; focus stays in
+  the task panel, and returns to its last control if the request fails. The
+  task openers, including Dupe and Fork while they open **Check launch**, and
+  the tab openers (**Send keys**, the Timeline's Reader links, Term's **All
+  keys** and the Composer's past prompts) show as unavailable until the
+  request settles, even if the window is resized across 720 or 1100 CSS pixels
+  meanwhile. One task is shown at a time: opening another task, a Reader, Keys or Prompts
   replaces an idle one, and hiding the inspector ends it. When a task ends,
   focus returns to the control that opened it. Phones and 720-1099 CSS pixels
   keep the sheets, and Back closes them as before.

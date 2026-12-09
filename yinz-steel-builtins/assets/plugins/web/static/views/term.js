@@ -87,10 +87,11 @@ function negotiatedKey(event) {
 
 /**
  * `onAllKeys` (720 px and wider, with actions) adds an 'All 19 keys →' control
- * to the status row that opens the inspector's Keys tab; `allKeysShown` is its
+ * to the status row that opens the inspector's Keys tab; `allKeysBlocked` marks
+ * it unavailable while a busy inspector task holds the column; `allKeysShown` is its
  * aria-expanded state. Keys go through /api/agent/keys, not this socket.
  */
-export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeysShown = false }) {
+export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeysShown = false, allKeysBlocked = false }) {
   const host = useRef(null);
   const stage = useRef(null);
   const session = useRef(null);
@@ -510,7 +511,7 @@ export function TermPanel({ env, target, onTargetGone, onAllKeys = null, allKeys
         ${!ready && !error ? 'Connecting…' : null}
         <button class="link-button" type="button" onClick=${reconnect}>${warning ? 'Reconnect' : 'Refresh'}</button>
         ${onAllKeys ? html`<button class="link-button" type="button" id="term-all-keys" aria-controls="detail-inspector"
-          aria-expanded=${String(allKeysShown)} onClick=${onAllKeys}>All ${QUICK_KEYS.length} keys →</button>` : null}
+          aria-expanded=${String(allKeysShown)} aria-disabled=${allKeysBlocked ? 'true' : null} onClick=${onAllKeys}>All ${QUICK_KEYS.length} keys →</button>` : null}
       </div>
       ${error ? html`<${Banner} tone="error">${error}<//>` : null}
     </div>

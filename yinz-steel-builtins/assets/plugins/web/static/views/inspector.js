@@ -11,8 +11,8 @@
 // Start, Move, Close or Check launch). Its header replaces the tablist with
 // '← Info' and the task title, and its panel is a labelled region. The task's
 // owner keeps its state and submit lock; this module moves focus into the task,
-// returns it to the opener when the task ends, and cancels on Escape unless a
-// request is in flight.
+// keeps it there while a request disables the form, returns it to the opener
+// when the task ends, and cancels on Escape unless a request is in flight.
 import { html, useLayoutEffect, useRef, cx } from './ui.js';
 
 const TOGGLE_ID = 'inspector-toggle';
@@ -90,9 +90,12 @@ function focusUsable(element) {
  *
  * `task` ({ id, key, title, back, busy, onExit, render, fallbackFocus }) shows a
  * task instead of the tabs, in column mode only. Focus enters it on mount and
- * whenever its key changes. When it ends, focus returns to the control that
- * opened it, or to `fallbackFocus()`, but only if focus fell to <body> or was
- * still inside the task.
+ * whenever its key changes. While `busy`, the disabled form drops focus to
+ * <body>, so the task's region holds it: Escape and Tab stay in the panel. When
+ * the request settles with the task still open (a failed reply), focus returns
+ * to the control last focused in it. When it ends, focus returns to the control
+ * that opened it, or to `fallbackFocus()`, but only if focus fell to <body> or
+ * was still inside the task.
  */
 export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tabs, selected, onSelect, onClick, task = null }) {
   const aside = useRef(null);
@@ -109,6 +112,9 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
   const taskRef = useRef(task);
   if (task) taskRef.current = task;
   const opener = useRef(null);
+  // The control last focused inside the task, restored after a request settles.
+  const lastTaskFocus = useRef(null);
+  const taskBusy = !!task?.busy;
 
   useLayoutEffect(() => {
     if (!taskKey) return undefined;
@@ -128,6 +134,29 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
       if (!focusUsable(opener.current?.element)) taskRef.current?.fallbackFocus?.()?.focus({ preventScroll: true });
     };
   }, [taskKey]);
+
+  // Disabling the focused submit button or field drops focus to <body>, where
+  // the aside's Escape handler never sees a key. Keep it on the region while the
+  // request is in flight, and back on the last control once it settles.
+  useLayoutEffect(() => {
+    const node = region.current;
+    if (!taskKey || !node) return;
+    const now = document.activeElement;
+    const lost = !now || now === document.body || (node.contains(now) && now.matches(':disabled'));
+    if (taskBusy) {
+      if (lost) node.focus({ preventScroll: true });
+      return;
+    }
+    if (!lost && now !== node) return;
+    const last = lastTaskFocus.current;
+    if (last && node.contains(last) && focusUsable(last)) return;
+    (node.querySelector('[data-autofocus]') ?? node.querySelector(TASK_CONTROLS) ?? node).focus({ preventScroll: true });
+  }, [taskBusy]);
+  function onFocusIn(event) {
+    focus.onFocusIn();
+    const node = region.current;
+    if (node && event.target !== node && node.contains(event.target)) lastTaskFocus.current = event.target;
+  }
 
   useLayoutEffect(() => {
     const was = wasOpen.current;
@@ -203,7 +232,7 @@ export function Inspector({ mode, open, focusRequest, consumeFocus, setOpen, tab
   const titleId = task && `${task.id}-title`;
   return html`<aside id=${INSPECTOR_ID} class=${cx('detail-inspector', drawer && 'inspector-drawer')}
     aria-label="Inspector" hidden=${!shown} ref=${aside} onKeyDown=${onKeyDown} onClick=${onClick}
-    onFocusIn=${focus.onFocusIn} onFocusOut=${focus.onFocusOut}>
+    onFocusIn=${onFocusIn} onFocusOut=${focus.onFocusOut}>
     ${task ? html`<div class="inspector-bar inspector-task-head">
         ${task.back ? html`<button type="button" class="button inspector-task-back" id="inspector-task-back"
           disabled=${task.busy} onClick=${() => { if (!task.busy) task.onExit(); }}>← Info</button>` : null}
