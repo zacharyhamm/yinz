@@ -1,17 +1,50 @@
 // Hash routes (DOM-free):
 //   #/                                         default agents page
 //   #/g/<encoded JSON [session, group id]>       tab-group agents page
-//   #/a/<encodeURIComponent(id)>?run=<run>&tab=timeline|term|details[&bind=0]
+//   #/a/<encodeURIComponent(id)>?run=<run>&tab=timeline|term|split|details[&bind=0]
 //   #/s/<section id>[/<path>]                    registered plugin section
 // `bind=0` marks stored-run browsing (previous/original run links), which reads
 // the run without the live agent binding. Routes never carry credentials.
+// The tab records the requested view; `centerView` decides what the center shows.
+// `split` (Timeline beside Term) is a desktop view: it shows Term where Split does
+// not fit at 720 px and wider, and Timeline on phones or without a live agent,
+// while the URL keeps tab=split.
 
 import { isScopedPeer, targetOf, validTarget } from './submission.js';
 import { validSectionId } from './api.js';
 
 export { isScopedPeer };
 
-export const TABS = ['timeline', 'term', 'details'];
+export const TABS = ['timeline', 'term', 'split', 'details'];
+
+/** The center width, with the Right Inspector hidden, that Split needs: about 400 px per pane. */
+export const SPLIT_MIN_WIDTH = 800;
+
+/**
+ * The view the agent detail center shows for a requested tab. `tier` is 'phone'
+ * (< 720 px), 'split' (720-1099 px, drawer inspector) or 'desktop' (>= 1100 px).
+ * `actions` means a live, bound agent; `pending` a bound agent not yet confirmed
+ * or ruled out. `splitRoom` is whether the center reaches SPLIT_MIN_WIDTH with
+ * the Inspector hidden.
+ */
+export function centerView(requested, { tier, actions = false, pending = false, inspectorOpen = false, splitRoom = false } = {}) {
+  if (requested === 'details') return tier === 'phone' ? 'details' : 'timeline';
+  if (requested === 'term') return actions || pending ? 'term' : 'timeline';
+  if (requested === 'split') {
+    if (tier === 'phone' || (!actions && !pending)) return 'timeline';
+    if (!actions) return 'term';
+    return tier === 'desktop' && !inspectorOpen && splitRoom ? 'split' : 'term';
+  }
+  return 'timeline';
+}
+
+/** Why the desktop Split segment is unavailable, or null when selecting it works. */
+export function splitBlocked({ actions = false, splitRoom = false, inspectorOpen = false, tasksBusy = false } = {}) {
+  if (!actions) return 'Actions are disabled while the agent is unavailable.';
+  if (!splitRoom) return 'Split needs a wider window.';
+  if (inspectorOpen && tasksBusy) return 'Split is available when the current task finishes.';
+  return null;
+}
 
 const PEER_DETAIL_PREFIX = 'peer-detail:';
 

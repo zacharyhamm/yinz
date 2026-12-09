@@ -430,7 +430,8 @@ plugin configuration or secrets.
   The terminal picker stays available. These controls use the same local pane
   and hook setup described above.
 - At 720 CSS pixels and wider, the current group stays on the left while
-  **Timeline** and **Term** open on the right. **Inspector**, the panel icon at
+  **Timeline** and **Term** (and, at 1100 CSS pixels and wider, **Split**) open
+  on the right. **Inspector**, the panel icon at
   the right end of the detail title row, opens the Right Inspector and moves
   focus to it. Its **Info** tab holds the agent
   information, usage, run details and lineage. Its **Reader**, **Keys** and
@@ -453,6 +454,7 @@ plugin configuration or secrets.
   across agents until the window crosses one of these widths, which restores
   that width's default. Opening or closing it never adds
   a history entry, and the Timeline keeps its reading position and Term its fit.
+  Opening it while **Split** is shown shows Term instead (see Split below).
 - At 1100 CSS pixels and wider, **+ Start agent**, **Move**, **Close** and
   **Check launch** open task panels in the Right Inspector instead of sheets,
   so the agent list and detail stay visible and usable. A task panel replaces
@@ -552,11 +554,12 @@ plugin configuration or secrets.
   open another agent, when the agent moves to another conversation, or when it
   can no longer be managed. A reply that arrives after that never acts on
   another agent.
-- **Agent detail** (`#/a/<id>?run=<run>&tab=timeline|term|details`): a compact
+- **Agent detail** (`#/a/<id>?run=<run>&tab=timeline|term|split|details`): a compact
   title and labelled live state, **Back** on phones, **Agent information** (ⓘ)
   on phones or **Inspector** (the panel icon) at 720px and wider, live
   actions (**More actions** on phones, the action toolbar at 720px and wider)
-  and the tabs: Timeline, Term and Details on phones, Timeline and Term wider.
+  and the tabs: Timeline, Term and Details on phones, Timeline and Term from
+  720 to 1099px, and Timeline, Term and Split at 1100px and wider.
   Agent information starts collapsed on phones. Open it for the command
   palette's agent details: the complete server
   header (by default the live identity line with provider, state, host and pane,
@@ -579,7 +582,12 @@ plugin configuration or secrets.
   survives polling, tab changes and a live agent moving to a new run; leaving
   or reloading the detail view resets it. Expanding it preserves the draft and
   reading position. A live waiting agent opens on **Term**. A stored run opens
-  on **Timeline**.
+  on **Timeline**. Term and Split need a live agent: a stored run (`&bind=0`),
+  a gone agent, a peer that could not be verified or an unavailable scoped peer
+  shows Timeline even for a `tab=term` or `tab=split` link, with Term
+  unavailable. The URL keeps the requested tab, so Term or Split returns if the
+  agent does. While a live link is still looking for its agent, Term shows
+  "Looking for the live agent…".
   - **Timeline** keeps the newest message at the bottom unless you scroll up,
     in which case a **New messages** button appears. **Load earlier** follows
     the native `earlier` navigation. Tapping a message opens its reader; tool
@@ -620,6 +628,26 @@ plugin configuration or secrets.
     A failed read pauses queued input until the terminal has caught up.
     If a write fails, check the terminal for
     partial input and use **Reconnect** to resume typing.
+  - **Split** (1100px and wider) shows the Timeline on the left and the live
+    Term on the right, so you can read messages and answer questions while
+    watching the terminal and using its quick keys. Each pane scrolls on its
+    own, and Term rescales to its pane. Split needs a live agent and a center
+    of at least 800 CSS pixels with the Right Inspector hidden, so selecting
+    Split hides the Inspector. Opening the Inspector from Split (**All 19
+    keys →**, **Send keys**, a Reader item, past prompts, the Inspector icon
+    or a task), or narrowing the window, shows Term in its place with the same
+    live terminal and reading position, and closing the Inspector brings Split
+    back. The URL keeps `tab=split` meanwhile; choosing another tab replaces it.
+    At 1280 CSS pixels and wider the Inspector opens by default after a reload
+    or when the window crosses into that width, so a `tab=split` link shows
+    Term there until you hide the Inspector or select Split again; widening
+    alone does not restore Split. Between 1100 and about 1200 CSS pixels the center is too narrow and
+    Split is unavailable ("Split needs a wider window."), as it is while a
+    task in the Inspector is in progress. An unavailable Split stays focusable
+    and states its reason. From 720 to 1099px a `tab=split` link shows Term.
+    On phones a `tab=split` link, or a window narrowed below 720px, shows
+    Timeline, with Timeline selected; widening again reconnects Term. In
+    Split, **Respond in terminal** moves focus to the terminal.
   - **Details** (phones; the Inspector's Info tab wider) shows run details with
     **Previous run**, **Original run** and
     **Latest**. Previous and original runs open as stored runs, marked by
@@ -630,7 +658,8 @@ plugin configuration or secrets.
   Inspector's **Prompts** tab. Both have a live filter. Choosing a prompt adds it
   to the end of the draft on its own line and moves focus to the prompt box.
   The column stays open for further choices; the drawer closes. Press **Enter**
-  to send the draft or **Shift+Enter** to insert a newline. Prompting is hidden
+  to send the draft or **Shift+Enter** to insert a newline. **Ctrl+Enter** or
+  **Cmd+Enter** also sends, with the same checks; in Term they go to the pane. Prompting is hidden
   when no live agent is bound and disabled with the native reason when
   `can_prompt` is false. A message sent while an earlier prompt to the same agent
   still awaits acknowledgement stays at "Sending…" until native releases it. A
@@ -654,7 +683,7 @@ plugin configuration or secrets.
   it into **Cancel** and **Send Esc**. Only Send Esc sends a single `Esc`.
   Cancel, Escape inside the toolbar, a change of agent, moving focus out of
   the toolbar or clicking anywhere outside it cancels it. Switching the
-  Timeline or Term tab therefore cancels it too. For
+  Timeline, Term or Split tab therefore cancels it too. For
   agents in the serving session it also shows **Move**, **Dupe**, **Fork ▾**
   (an inline provider choice with **Cancel**) and **Close**. Move and Close
   open their sheets. **Send keys** opens the Inspector's **Keys** tab with all

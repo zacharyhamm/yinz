@@ -478,6 +478,29 @@ at 1100×480 with the column open and at 720px, leaving the quick keys on one ro
 and the status region unscrolled. The wide `compact detail`, `compact agent
 list` and `Agents split launch wait` scenarios open readers and Send keys in the
 inspector.
+The five `desktop workbench:` scenarios (`YINZ_WEB_BROWSER_FILTER='desktop
+workbench: '` with `YINZ_WEB_BROWSER_EXPECT=5`) cover Split and the closing
+desktop checks at 1280×800 and 1440×900. They check that selecting Split hides
+the inspector and keeps the Timeline node and the one TermPanel and socket; side
+by side halves with independent scrolling, pinned and anchored Timeline items
+and Term pinned and reading rows; that All keys, Send keys, a Reader item,
+Prompts and the inspector icon show Term in Split's place and closing the
+inspector restores Split, with the same terminal, its reading row and the
+Timeline anchor; that Respond in terminal focuses the Split terminal; an idle
+Move ended by Split and a busy one making Split aria-disabled with its reason;
+the 1240, 1150, 1099, 719 and 390px fallbacks with `tab=split` kept in the URL,
+a cold phone `tab=split` load and the 1440px return, which shows Term until the
+inspector is hidden; stored (`bind=0`), gone, rejected-peer and pending
+fallbacks from Term and Split with focus moving to the Timeline tab;
+Ctrl+Enter and Cmd+Enter sending once each and not on repeat, IME, an in-flight
+or uncertain send or a blocked composer, Enter and Shift+Enter unchanged, and
+Ctrl+Enter in Term and Split Term reaching the pane; and zero clipped controls
+across the top bar, Tab Groups panel, inline Interrupt, inspector tabs, Move task
+and Split. An in-page recorder samples the workbench after every DOM mutation and
+animation frame during inspector open and close transitions and fails if any
+sample lays Split out beside the open inspector. It does not cover live window
+resizes, whose room measurement arrives through a ResizeObserver; those steps
+assert only the settled layout.
 These budgets exclude actual safe-area insets and warning/submission panels.
 The runner verifies media emulation again after native login/navigation.
 

@@ -182,8 +182,10 @@ export function Composer({ env, live, target, enabled, onTargetChanged, inspecto
     return () => onPromptsSheet?.(false);
   }, [promptsSheet]);
 
+  // Enter sends and Shift+Enter inserts a newline. Ctrl+Enter and Cmd+Enter also
+  // send, through the same guards; other modifier combinations keep the default.
   function onKeyDown(event) {
-    if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
+    if (event.key !== 'Enter' || event.shiftKey || event.altKey || (event.ctrlKey && event.metaKey)) return;
     // Some IMEs report keyCode 229 while committing text even after compositionend.
     if (event.isComposing || event.keyCode === 229) return;
     event.preventDefault();

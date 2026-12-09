@@ -757,6 +757,74 @@ test('hash routes round-trip and never accept malformed ids', async () => {
   assert.equal(parseHash('#/a/x?tab=evil').tab, null);
 });
 
+test('tab=split round-trips, with and without bind=0', async () => {
+  const { parseHash, detailHash } = await import(staticUrl('app-route.js'));
+  const live = detailHash({ id: 'x', run: 'r', tab: 'split' });
+  assert.equal(live, '#/a/x?run=r&tab=split');
+  assert.deepEqual(parseHash(live), { view: 'detail', id: 'x', run: 'r', tab: 'split', bind: true });
+  const stored = detailHash({ id: 'x', run: 'r', tab: 'split', bind: false });
+  assert.equal(stored, '#/a/x?run=r&tab=split&bind=0');
+  assert.deepEqual(parseHash(stored), { view: 'detail', id: 'x', run: 'r', tab: 'split', bind: false });
+  assert.equal(detailHash(parseHash(live)), live);
+  // Unknown tabs still fall back to the default and are never written.
+  assert.equal(parseHash('#/a/x?run=r&tab=splits').tab, null);
+  assert.equal(detailHash({ id: 'x', run: 'r', tab: 'splits' }), '#/a/x?run=r');
+});
+
+test('centerView: Split shows only on the desktop tier with room and the Inspector hidden', async () => {
+  const { centerView } = await import(staticUrl('app-route.js'));
+  const live = { actions: true, pending: false };
+  const pending = { actions: false, pending: true };
+  const gone = { actions: false, pending: false };
+  const fits = { inspectorOpen: false, splitRoom: true };
+  // Phones: Split degrades to Timeline whatever the agent, Inspector and room say.
+  for (const agent of [live, pending, gone]) {
+    for (const layout of [fits, { inspectorOpen: true, splitRoom: false }]) {
+      assert.equal(centerView('split', { tier: 'phone', ...agent, ...layout }), 'timeline');
+    }
+  }
+  assert.equal(centerView('term', { tier: 'phone', ...live }), 'term');
+  assert.equal(centerView('term', { tier: 'phone', ...pending }), 'term');
+  assert.equal(centerView('term', { tier: 'phone', ...gone }), 'timeline');
+  assert.equal(centerView('details', { tier: 'phone', ...live }), 'details');
+  assert.equal(centerView('timeline', { tier: 'phone', ...live }), 'timeline');
+  // Drawer tier (720-1099 px): Split shows Term with a live or pending agent.
+  assert.equal(centerView('split', { tier: 'split', ...live, ...fits }), 'term');
+  assert.equal(centerView('split', { tier: 'split', ...pending, ...fits }), 'term');
+  assert.equal(centerView('split', { tier: 'split', ...gone, ...fits }), 'timeline');
+  assert.equal(centerView('details', { tier: 'split', ...live }), 'timeline');
+  // Desktop: Split needs a live agent, room and a hidden Inspector; otherwise Term.
+  assert.equal(centerView('split', { tier: 'desktop', ...live, ...fits }), 'split');
+  assert.equal(centerView('split', { tier: 'desktop', ...live, inspectorOpen: true, splitRoom: true }), 'term');
+  assert.equal(centerView('split', { tier: 'desktop', ...live, inspectorOpen: false, splitRoom: false }), 'term');
+  assert.equal(centerView('split', { tier: 'desktop', ...live, inspectorOpen: true, splitRoom: false }), 'term');
+  assert.equal(centerView('split', { tier: 'desktop', ...pending, ...fits }), 'term');
+  assert.equal(centerView('details', { tier: 'desktop', ...live }), 'timeline');
+  // Stored runs (bind=0), gone, rejected and unavailable agents fall back to Timeline.
+  for (const tier of ['phone', 'split', 'desktop']) {
+    assert.equal(centerView('split', { tier, ...gone, ...fits }), 'timeline');
+    assert.equal(centerView('term', { tier, ...gone, ...fits }), 'timeline');
+    assert.equal(centerView('term', { tier, ...pending }), 'term');
+    assert.equal(centerView('timeline', { tier, ...live, ...fits }), 'timeline');
+    assert.equal(centerView(null, { tier, ...live, ...fits }), 'timeline');
+  }
+});
+
+test('splitBlocked names the first reason Split is unavailable', async () => {
+  const { splitBlocked } = await import(staticUrl('app-route.js'));
+  const unavailable = 'Actions are disabled while the agent is unavailable.';
+  const narrow = 'Split needs a wider window.';
+  const busy = 'Split is available when the current task finishes.';
+  assert.equal(splitBlocked({ actions: true, splitRoom: true, inspectorOpen: false, tasksBusy: false }), null);
+  assert.equal(splitBlocked({ actions: true, splitRoom: true, inspectorOpen: true, tasksBusy: false }), null);
+  // An idle task stays out of the way; a busy one only matters while the Inspector is open.
+  assert.equal(splitBlocked({ actions: true, splitRoom: true, inspectorOpen: false, tasksBusy: true }), null);
+  assert.equal(splitBlocked({ actions: true, splitRoom: true, inspectorOpen: true, tasksBusy: true }), busy);
+  assert.equal(splitBlocked({ actions: true, splitRoom: false, inspectorOpen: true, tasksBusy: true }), narrow);
+  assert.equal(splitBlocked({ actions: false, splitRoom: false, inspectorOpen: true, tasksBusy: true }), unavailable);
+  assert.equal(splitBlocked({ actions: false, splitRoom: true, inspectorOpen: false, tasksBusy: false }), unavailable);
+});
+
 test('history entry markers: first load, new entries, traversals and foreign state', async () => {
   const { entryState } = await import(staticUrl('app-route.js'));
   const first = entryState(null, null);

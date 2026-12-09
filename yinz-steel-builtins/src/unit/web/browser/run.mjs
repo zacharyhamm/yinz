@@ -463,7 +463,8 @@ function agentRoute(fx, entry) {
 // frames as the polling route. Each socket records its first message and inputs.
 // The first frame carries the socket's input grant, `fx.termStreamInput`.
 function termSocket(fx, ws) {
-  const socket = { ws, hello: null, inputs: [], input: fx.termStreamInput };
+  const socket = { ws, hello: null, inputs: [], input: fx.termStreamInput, closed: false };
+  ws.onClose(() => { socket.closed = true; });
   const frame = (after, grant) => {
     const [, reply] = agentRoute(fx, { method: 'POST', path: '/api/agent/term', body: { agent: socket.hello.agent, ...(after && { after }) } });
     const terminal = reply.response.terminal;
@@ -6591,12 +6592,24 @@ async function workbenchSiri(open) {
   await page.keyboard.press('Escape');
   await until('one Escape cancelled the Move task', async () => !await exists(page, '#task-move') && await activeId(page) === 'toolbar-move');
   await setInspector(page, false);
+  // The Siri popover covers the right of the center tablist (Term and Split);
+  // show Term first, then click a point of the Timeline tab it leaves uncovered.
+  await page.click('#tab-term');
+  await page.locator('#panel-term').waitFor();
   await siri.click();
-  // The Siri popover covers the middle of the wide Term tab; click its uncovered end.
-  const term = await page.locator('#tab-term').boundingBox();
-  await page.click('#tab-term', { position: { x: term.width - 12, y: term.height / 2 } });
-  await until('outside click closes Siri and opens the clicked detail tab', async () => !await panel.count() && await exists(page, '#panel-term'));
-  check(await activeId(page) === 'tab-term', 'Siri dismissal stole the outside click focus');
+  const uncovered = await page.evaluate(() => {
+    const tab = document.getElementById('tab-timeline');
+    const box = tab.getBoundingClientRect();
+    const y = box.top + box.height / 2;
+    for (let x = box.left + 6; x < box.right - 6; x += 4) {
+      if (tab.contains(document.elementFromPoint(x, y))) return { x: x - box.left, y: box.height / 2 };
+    }
+    return null;
+  });
+  check(uncovered, 'the Siri popover covers the whole Timeline tab');
+  await page.click('#tab-timeline', { position: uncovered });
+  await until('outside click closes Siri and opens the clicked detail tab', async () => !await panel.count() && await exists(page, '#panel-timeline'));
+  check(await activeId(page) === 'tab-timeline', 'Siri dismissal stole the outside click focus');
   await siri.click();
   await page.setViewportSize({ width: 719, height: 720 });
   await page.locator('#detail-back').waitFor();
@@ -8406,8 +8419,8 @@ async function rightInspectorInfo(open) {
   await expectInspector(page, true, 'an implicit preview opens the inspector at 1280px');
   check(!await exists(page, '#detail-information-toggle') && !await exists(page, '#tab-details'),
     'the wide detail kept the ⓘ disclosure or the Details tab');
-  check(await page.locator('#detail-header [role="tablist"] [role="tab"]').evaluateAll((tabs) => tabs.map((t) => t.id).join()) === 'tab-timeline,tab-term',
-    'the center tablist is not Timeline | Term');
+  check(await page.locator('#detail-header [role="tablist"] [role="tab"]').evaluateAll((tabs) => tabs.map((t) => t.id).join()) === 'tab-timeline,tab-term,tab-split',
+    'the center tablist is not Timeline | Term | Split');
   await until('preview usage card', async () => {
     const text = await usageCard(page);
     return text && ['Weekly', '9%', '5hr · 58%', '2d left'].every((part) => text.includes(part));
@@ -10132,6 +10145,557 @@ async function inspectorTasksBusyRecovery(open) {
   await noModalSeen(page, 'busy recovery openers');
 }
 
+// ---------------------------------------------------------------------------------------
+// Desktop workbench: Split, the Term and Split fallbacks and the composer chord
+
+const SPLIT_UNAVAILABLE = 'Actions are disabled while the agent is unavailable.';
+const SPLIT_NARROW = 'Split needs a wider window.';
+const SPLIT_BUSY = 'Split is available when the current task finishes.';
+const DESKTOP_TABS = 'tab-timeline,tab-term,tab-split';
+
+/** The center's tabs, selection, panel and Split availability. */
+async function centerState(page) {
+  return page.evaluate(() => {
+    const tabs = [...document.querySelectorAll('#detail-header [role="tablist"] [role="tab"]')];
+    const panel = document.querySelector('.detail-body > [role="tabpanel"]');
+    const split = document.getElementById('tab-split');
+    const described = split?.getAttribute('aria-describedby');
+    return {
+      tabs: tabs.map((t) => t.id).join(),
+      selected: tabs.filter((t) => t.getAttribute('aria-selected') === 'true').map((t) => t.id).join(),
+      panel: panel?.id ?? null,
+      labelled: panel ? panel.getAttribute('aria-labelledby') === panel.id.replace('panel-', 'tab-') : false,
+      splitDisabled: split ? split.getAttribute('aria-disabled') === 'true' : null,
+      splitReason: described ? document.getElementById(described)?.textContent ?? null : null,
+      splitTitle: split?.getAttribute('title') ?? null,
+      termDisabled: document.getElementById('tab-term')?.disabled ?? null,
+      inspectorOpen: document.getElementById('inspector-toggle')?.getAttribute('aria-expanded') === 'true',
+      term: !!document.querySelector('.term-host'),
+      timeline: !!document.getElementById('timeline'),
+      noLiveText: document.querySelector('.detail-body')?.textContent.includes('No live agent to read') ?? false,
+    };
+  });
+}
+
+async function expectCenter(page, expected, what, timeout = 10000) {
+  let last = null;
+  try {
+    await until(what, async () => {
+      last = await centerState(page);
+      return last.labelled && !last.noLiveText && Object.entries(expected).every(([key, value]) => last[key] === value);
+    }, timeout);
+  } catch (e) {
+    throw new Error(`${e.message}; center was ${JSON.stringify(last)}`);
+  }
+}
+
+/** Remember the mounted Timeline and Term nodes, so later checks can tell a remount. */
+const markPanes = (page) => page.evaluate(() => {
+  window.__yinzTimelineNode = document.getElementById('timeline');
+  window.__yinzTermNode = document.querySelector('.term-host');
+});
+const sameTerm = (page) => page.evaluate(() => !!window.__yinzTermNode && document.querySelector('.term-host') === window.__yinzTermNode);
+const sameTimeline = (page) => page.evaluate(() => !!window.__yinzTimelineNode && document.getElementById('timeline') === window.__yinzTimelineNode);
+
+/** Widths of the center panel, the Timeline pane and the Term pane. */
+const paneWidths = (page) => page.evaluate(() => {
+  const width = (sel) => Math.round(document.querySelector(sel)?.getBoundingClientRect().width ?? 0);
+  return { panel: width('.detail-body > [role="tabpanel"]'), timeline: width('.detail-body .timeline-wrap'), term: width('.detail-body .screen-panel') };
+});
+
+/**
+ * In-page recorder for the Inspector open and close transitions. It samples the
+ * workbench after every DOM mutation and on every animation frame, so a state with
+ * the Split panes beside an open Inspector would be recorded even if it never painted.
+ */
+async function recordFrames(page) {
+  await page.evaluate(() => {
+    const samples = [];
+    const sample = () => {
+      const split = document.getElementById('panel-split');
+      samples.push({
+        inspectorOpen: !!document.querySelector('.desktop-workbench')?.classList.contains('inspector-open'),
+        split: !!split,
+        paneWidths: split ? [...split.children].map((pane) => Math.round(pane.getBoundingClientRect().width)) : [],
+      });
+    };
+    const observer = new MutationObserver(sample);
+    observer.observe(document.body, { subtree: true, childList: true, attributes: true });
+    let frame = requestAnimationFrame(function tick() {
+      sample();
+      frame = requestAnimationFrame(tick);
+    });
+    sample();
+    window.__yinzFrames = () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      return samples;
+    };
+  });
+}
+
+async function noSplitBesideInspector(page, what) {
+  const samples = await page.evaluate(() => window.__yinzFrames());
+  const bad = samples.filter((sample) => sample.inspectorOpen && sample.split);
+  check(samples.length > 1 && !bad.length,
+    `${what}: ${bad.length} of ${samples.length} recorded states laid Split out beside the open Inspector: ${JSON.stringify(bad.slice(0, 3))}`);
+}
+
+/** The Term row at the top of its scrollport, in rows: unchanged by rescaling. */
+const termReadingRow = (page) => page.evaluate(() => {
+  const scroll = document.querySelector('.screen-scroll');
+  const row = scroll.querySelector('.xterm-rows > :first-child').getBoundingClientRect();
+  return (scroll.getBoundingClientRect().top - row.top) / row.height;
+});
+const termPinned = (page) => page.evaluate(() => {
+  const scroll = document.querySelector('.screen-scroll');
+  return scroll.scrollHeight > scroll.clientHeight + 20 && scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 2;
+});
+
+/** The first Timeline item in view and its offset from the top of the scrollport. */
+const sameTop = (a, b) => a.key === b.key && Math.abs(a.offset - b.offset) <= 2;
+const timelineTop = (page) => page.evaluate(() => {
+  const el = document.getElementById('timeline');
+  const box = el.getBoundingClientRect();
+  const node = [...el.querySelectorAll('[data-key]')].find((n) => n.getBoundingClientRect().bottom > box.top);
+  return { key: node.getAttribute('data-key'), offset: Math.round(node.getBoundingClientRect().top - box.top) };
+});
+
+let termCursor = 41;
+function pushTermLine(socket, text) {
+  termCursor += 1;
+  socket.ws.send(JSON.stringify({ type: 'frame', terminal: { cols: 120, rows: 160, snapshot: false, cursor: `1-${termCursor}`,
+    data: Buffer.from(`\r\n${text}`).toString('base64') } }));
+}
+
+async function desktopCheck(page, where) {
+  await noClippedControls(page, where);
+  await noHorizontalOverflow(page, where);
+}
+
+async function selectSplit(page, what) {
+  await page.click('#tab-split');
+  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-split', panel: 'panel-split', inspectorOpen: false, term: true, timeline: true }, what);
+  check(await activeId(page) === 'tab-split', `${what}: focus left the Split tab`);
+}
+
+async function desktopSplit(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  fx.termStream = true;
+  fx.termRows = 160;
+  // A Claude agent waiting on its terminal offers 'Respond in terminal'.
+  fx.live = { ref: { id: AGENT_ID, kind: 'claude', session_id: 'conv-1' } };
+  await openDetail(page);
+  await expectInspector(page, true, 'the roomy band opens the inspector');
+  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-timeline', panel: 'panel-timeline', splitDisabled: false },
+    'Timeline | Term | Split with Split available beside the open inspector');
+  await until('timeline pinned at the bottom', async () => (await scrollState(page)).atBottom);
+  await markPanes(page);
+  await desktopCheck(page, 'desktop Timeline');
+
+  // Timeline -> Split hides the inspector and keeps the Timeline.
+  await selectSplit(page, 'Split from Timeline');
+  check(hashOf(page) === detailHash('run-7', 'split'), `Split did not record tab=split: ${hashOf(page)}`);
+  check(await sameTimeline(page), 'Timeline -> Split remounted the Timeline');
+  await terminalFits(page);
+  await until('Split pinned the Timeline', async () => (await scrollState(page)).atBottom);
+  const halves = await paneWidths(page);
+  check(halves.panel >= 840 && Math.abs(halves.timeline - halves.term) <= 2 && halves.timeline + halves.term <= halves.panel + 1,
+    `Split panes are not side by side halves: ${JSON.stringify(halves)}`);
+  check(fx.sockets.length === 1, `Split opened ${fx.sockets.length} terminal sockets`);
+  await markPanes(page);
+  await desktopCheck(page, 'desktop Split');
+
+  // Split -> Term -> Split keeps the one TermPanel and its stream.
+  await page.click('#tab-term');
+  await expectCenter(page, { selected: 'tab-term', panel: 'panel-term', timeline: false }, 'Term from Split');
+  check(await sameTerm(page) && fx.sockets.length === 1, 'Split -> Term remounted the terminal');
+  await page.click('#tab-split');
+  await expectCenter(page, { selected: 'tab-split', panel: 'panel-split' }, 'Split from Term');
+  check(await sameTerm(page) && fx.sockets.length === 1, 'Term -> Split remounted the terminal');
+  await until('Split restores the pinned Timeline', async () => (await scrollState(page)).atBottom);
+  await markPanes(page);
+  const socket = fx.sockets[0];
+  await until('the stream settles', () => page.locator('.screen-keys .quick-key').first().isEnabled());
+
+  // Independent scrollports: new items keep a pinned Timeline at the bottom, a
+  // scrolled-up one keeps its anchor, and Term output keeps each Term position.
+  await until('Term pinned in Split', () => termPinned(page));
+  fx.latest = 46;
+  await until('delivered message 46', () => exists(page, '#timeline [data-key="e46"]'));
+  pushTermLine(socket, 'Split line 1');
+  await textUntil(page, '.xterm-rows', 'Split line 1', 'Term output in Split');
+  await nextFrame(page);
+  check((await scrollState(page)).atBottom && await termPinned(page), 'new output moved a pinned pane');
+  await page.evaluate(() => { const el = document.getElementById('timeline'); el.scrollTop = Math.max(0, el.scrollTop - 500); });
+  await nextFrame(page);
+  const termScroll = await page.evaluate(() => document.querySelector('.screen-scroll').scrollTop);
+  check(!(await scrollState(page)).atBottom && await termPinned(page), 'scrolling the Timeline moved the Term');
+  const anchor = await timelineTop(page);
+  fx.latest = 47;
+  await until('New messages in the Split Timeline', () => exists(page, '#timeline-new'));
+  check(sameTop(await timelineTop(page), anchor), 'a new item moved the Split Timeline anchor');
+  check(await page.evaluate(() => document.querySelector('.screen-scroll').scrollTop) === termScroll, 'a Timeline item moved the Term');
+  await page.evaluate(() => { document.querySelector('.screen-scroll').scrollTop = 120; });
+  await nextFrame(page);
+  const timelineScroll = (await scrollState(page)).top;
+  const reading = await termReadingRow(page);
+  pushTermLine(socket, 'Split line 2');
+  await textUntil(page, '.xterm-rows', 'Split line 2', 'Term output while reading');
+  await nextFrame(page);
+  check(Math.abs(await termReadingRow(page) - reading) < 0.5 && (await scrollState(page)).top === timelineScroll,
+    'Term output moved a reading pane');
+  await desktopCheck(page, 'desktop Split while reading');
+
+  // Each Inspector opener shows Term in place of Split, with the same terminal and
+  // reading row, and closing the Inspector restores Split. No recorded state lays
+  // Split out beside the open Inspector.
+  const openers = [
+    ['All keys', '#term-all-keys'],
+    ['Send keys', '#toolbar-keys'],
+    ['Reader', '.event-read'],
+    ['Prompts', '#composer-prompts'],
+    ['the inspector toggle', '#inspector-toggle'],
+  ];
+  for (const [name, opener] of openers) {
+    if (opener === '.event-read') await page.locator('.event-read').scrollIntoViewIfNeeded();
+    await nextFrame(page);
+    const before = await timelineTop(page);
+    const row = await termReadingRow(page);
+    await recordFrames(page);
+    await page.click(opener);
+    await expectCenter(page, { selected: 'tab-term', panel: 'panel-term', inspectorOpen: true, timeline: false }, `${name} shows Term`);
+    await noSplitBesideInspector(page, `${name} opening the inspector`);
+    check(hashOf(page) === detailHash('run-7', 'split'), `${name} rewrote tab=split: ${hashOf(page)}`);
+    check(await sameTerm(page) && fx.sockets.length === 1, `${name} remounted the terminal`);
+    await terminalFits(page);
+    const full = await paneWidths(page);
+    check(full.term >= full.panel - 1 && full.term > halves.term + 60, `${name}: Term did not take the center: ${JSON.stringify(full)}`);
+    await until(`${name} keeps the Term reading row`, async () => Math.abs(await termReadingRow(page) - row) < 0.5);
+    await desktopCheck(page, `${name} Term beside the inspector`);
+    await recordFrames(page);
+    await page.click('#inspector-toggle');
+    await expectCenter(page, { selected: 'tab-split', panel: 'panel-split', inspectorOpen: false, timeline: true }, `closing the inspector after ${name} restores Split`);
+    await noSplitBesideInspector(page, `${name} closing the inspector`);
+    check(await sameTerm(page) && fx.sockets.length === 1, `closing the inspector after ${name} remounted the terminal`);
+    await terminalFits(page);
+    await until(`${name}: the Timeline anchor returns`, async () => sameTop(await timelineTop(page), before));
+    await until(`${name}: the Term reading row returns`, async () => Math.abs(await termReadingRow(page) - row) < 0.5);
+  }
+
+  // Respond in terminal focuses the visible terminal instead of leaving Split.
+  await page.getByRole('button', { name: 'Respond in terminal' }).click();
+  await until('Respond in terminal focuses the Split Term', () => page.evaluate(() =>
+    document.activeElement?.matches('#panel-split .xterm-helper-textarea')));
+  check(hashOf(page) === detailHash('run-7', 'split'), 'Respond in terminal left Split');
+  await desktopCheck(page, 'desktop Split after Respond in terminal');
+}
+
+async function desktopSplitTiers(open) {
+  const { page, fx } = await open({ viewport: { width: 1440, height: 900 } });
+  fx.termStream = true;
+  const split = detailHash('run-7', 'split');
+  await openApp(page, split);
+  await expectInspector(page, true, 'a tab=split link at 1440px opens with the inspector');
+  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-term', panel: 'panel-term', splitDisabled: false, term: true },
+    'a tab=split link beside the open inspector shows Term');
+  await terminalFits(page);
+  await markPanes(page);
+  await setInspector(page, false);
+  await expectCenter(page, { selected: 'tab-split', panel: 'panel-split', term: true, timeline: true }, 'hiding the inspector restores Split');
+  check(await sameTerm(page) && fx.sockets.length === 1, 'restoring Split remounted the terminal');
+  check((await paneWidths(page)).panel >= 1000, 'Split at 1440px does not have the full center');
+  await desktopCheck(page, 'Split at 1440px');
+
+  // Selecting Split ends an idle Move task and hides the inspector.
+  await page.click('#toolbar-move');
+  await taskReady(page, 'task-move', 'Move agent', 'Move task beside Split');
+  await expectCenter(page, { selected: 'tab-term', panel: 'panel-term' }, 'the Move task shows Term');
+  await selectSplit(page, 'Split ends an idle Move');
+  check(!await exists(page, '#task-move') && await sameTerm(page), 'Split kept the idle Move task or remounted Term');
+
+  // A busy task keeps the inspector open: Split stays focusable and says why.
+  await page.click('#toolbar-move');
+  await taskReady(page, 'task-move', 'Move agent', 'second Move task');
+  const move = page.locator('#task-move');
+  await move.getByLabel('Group', { exact: true }).selectOption('4');
+  await move.getByLabel('Tab', { exact: true }).selectOption('other');
+  fx.fail.set('/api/agent/move', { mode: 'hold', times: 1 });
+  await move.getByRole('button', { name: 'Move agent', exact: true }).click();
+  await until('Move in flight', () => fx.held.length === 1);
+  await expectCenter(page, { selected: 'tab-term', panel: 'panel-term', splitDisabled: true, splitReason: SPLIT_BUSY, splitTitle: SPLIT_BUSY },
+    'a busy Move makes Split unavailable');
+  await page.focus('#tab-split');
+  check(await activeId(page) === 'tab-split', 'the unavailable Split is not focusable');
+  await page.click('#tab-split', { force: true });
+  await textUntil(page, '#toast', SPLIT_BUSY, 'the unavailable Split explains itself');
+  await expectCenter(page, { selected: 'tab-term', panel: 'panel-term', inspectorOpen: true }, 'a blocked Split changed nothing');
+  check(hashOf(page) === split && await exists(page, '#task-move'), 'a blocked Split changed the tab or the task');
+  await fx.held.shift().fulfill({ status: 200, json: { ok: true } });
+  await textUntil(page, '#toast', 'Agent moved.', 'the held Move settles');
+  await expectCenter(page, { splitDisabled: false }, 'Split is available once the Move settles');
+
+  // Breakpoint fallbacks keep the hash and, at 720px and wider, the TermPanel.
+  await page.setViewportSize({ width: 1240, height: 900 });
+  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-split', panel: 'panel-split', inspectorOpen: false },
+    'the 1100-1279 band starts with the inspector closed and shows Split');
+  check(await sameTerm(page), '1240px remounted the terminal');
+  await desktopCheck(page, 'Split at 1240px');
+  await page.setViewportSize({ width: 1150, height: 900 });
+  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-term', panel: 'panel-term', splitDisabled: true, splitReason: SPLIT_NARROW },
+    'Split needs a wider window at 1150px');
+  check(await sameTerm(page), '1150px remounted the terminal');
+  await page.click('#tab-split', { force: true });
+  await textUntil(page, '#toast', SPLIT_NARROW, 'the narrow Split explains itself');
+  check(hashOf(page) === split, 'a narrow Split changed the hash');
+  await page.setViewportSize({ width: 1099, height: 900 });
+  await expectCenter(page, { tabs: 'tab-timeline,tab-term', selected: 'tab-term', panel: 'panel-term' }, 'the drawer tier shows Term for tab=split');
+  check(await sameTerm(page) && fx.sockets.length === 1, '1099px remounted the terminal');
+  const [socket] = fx.sockets;
+  for (const width of [719, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expectCenter(page, { tabs: 'tab-timeline,tab-term,tab-details', selected: 'tab-timeline', panel: 'panel-timeline', term: false },
+      `phones show Timeline for tab=split at ${width}px`);
+    check(hashOf(page) === split, `${width}px rewrote tab=split: ${hashOf(page)}`);
+    await until(`the terminal socket closes at ${width}px`, () => socket.closed);
+    await noHorizontalOverflow(page, `phone Timeline for tab=split at ${width}px`);
+  }
+
+  // A cold phone load of a live tab=split link shows Timeline and opens no terminal.
+  {
+    const phone = await open({ viewport: { width: 390, height: 844 } });
+    phone.fx.termStream = true;
+    await openDetail(phone.page, split);
+    await expectCenter(phone.page, { tabs: 'tab-timeline,tab-term,tab-details', selected: 'tab-timeline', panel: 'panel-timeline', term: false },
+      'a cold phone tab=split load shows Timeline');
+    check(hashOf(phone.page) === split, 'the cold phone load rewrote tab=split');
+    await idle(phone.page);
+    check(phone.fx.sockets.length === 0 && phone.fx.count('/api/agent/term') === 0, 'the cold phone tab=split load opened a terminal');
+  }
+
+  // Back at 1440px the roomy band opens the inspector: Term shows with a new
+  // terminal, and only hiding the inspector restores Split.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expectInspector(page, true, 'widening to 1440px opens the inspector');
+  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-term', panel: 'panel-term', splitDisabled: false, term: true },
+    'widening alone shows Term, not Split, at 1440px');
+  check(fx.sockets.length === 2, `widening past 720px did not reconnect the terminal (${fx.sockets.length} sockets)`);
+  await setInspector(page, false);
+  await expectCenter(page, { selected: 'tab-split', panel: 'panel-split' }, 'hiding the inspector restores Split at 1440px');
+  check(hashOf(page) === split, 'the round trip lost tab=split');
+}
+
+async function desktopSplitFallbacks(open) {
+  const unavailable = { selected: 'tab-timeline', panel: 'panel-timeline', termDisabled: true, splitDisabled: true,
+    splitReason: SPLIT_UNAVAILABLE, term: false };
+  {
+    const { page } = await open({ viewport: { width: 1280, height: 800 } });
+    for (const tab of ['term', 'split']) {
+      const stored = `${detailHash('run-6', tab)}&bind=0`;
+      if (tab === 'term') await openDetail(page, stored);
+      else await page.evaluate((hash) => { location.hash = hash; }, stored);
+      await textUntil(page, '#timeline', 'Stored run-6 message', `stored tab=${tab} shows the run`);
+      await expectCenter(page, { ...unavailable, tabs: DESKTOP_TABS }, `a stored tab=${tab} falls back to Timeline`);
+      check(hashOf(page) === stored, `the stored fallback rewrote tab=${tab}`);
+      check(!await exists(page, '#term-pending'), `a stored tab=${tab} waited for a live agent`);
+      await desktopCheck(page, `stored tab=${tab}`);
+    }
+  }
+
+  // A gone agent falls back from Split and from Term, and gets them back on return.
+  {
+    const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+    await openApp(page, detailHash('run-7', 'split'));
+    await expectCenter(page, { selected: 'tab-term', panel: 'panel-term' }, 'tab=split beside the inspector shows Term');
+    await setInspector(page, false);
+    await expectCenter(page, { selected: 'tab-split', panel: 'panel-split' }, 'Split once the inspector is hidden');
+    fx.gone = true;
+    await until('agent gone banner', () => exists(page, '#banner-agent-gone'));
+    await expectCenter(page, unavailable, 'a gone agent falls back from Split to Timeline');
+    await page.focus('#tab-split');
+    await page.keyboard.press('Enter');
+    await textUntil(page, '#toast', SPLIT_UNAVAILABLE, 'the unavailable Split explains itself');
+    fx.gone = false;
+    await expectCenter(page, { selected: 'tab-split', panel: 'panel-split', splitDisabled: false, term: true }, 'Split returns with the agent', 15000);
+    await page.click('#tab-term');
+    await expectCenter(page, { selected: 'tab-term', panel: 'panel-term', term: true }, 'Term');
+    await terminalFits(page);
+    await page.locator('.xterm-helper-textarea').focus();
+    fx.gone = true;
+    await expectCenter(page, unavailable, 'a gone agent falls back from Term to Timeline', 15000);
+    await until('focus moves from the removed Term to the Timeline tab', async () => await activeId(page) === 'tab-timeline');
+    check(hashOf(page) === detailHash('run-7', 'term'), 'the gone fallback rewrote tab=term');
+    fx.gone = false;
+    await expectCenter(page, { selected: 'tab-term', panel: 'panel-term', term: true }, 'Term returns with the agent', 15000);
+  }
+
+  // A rejected scoped peer falls back from Term.
+  {
+    const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+    const { published } = peerDetailRows(fx);
+    fx.rows = [published];
+    fx.fail.set('/api/agent/term', { mode: 'reply', times: 1, status: 409,
+      body: { error: { code: 'target_changed', message: 'Agent disappeared or changed identity' } } });
+    const hash = `#/a/${encodeURIComponent(published.detail_id)}?tab=term`;
+    await openApp(page, hash);
+    await until('the peer terminal read is rejected', () => fx.count('/api/agent/term') >= 1);
+    await textUntil(page, '.banners', 'could not be verified', 'rejected peer banner');
+    await expectCenter(page, { ...unavailable, tabs: DESKTOP_TABS }, 'a rejected peer falls back from Term to Timeline');
+    check(hashOf(page) === hash, 'the rejected fallback rewrote tab=term');
+  }
+
+  // A pending bound tab=split holds a Term placeholder, then shows Split.
+  {
+    const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+    fx.termStream = true;
+    fx.fail.set('/api/history', { mode: 'hold', times: 1 });
+    await openApp(page, detailHash('run-7', 'split'));
+    await until('history held', () => fx.held.length === 1);
+    await expectCenter(page, { selected: 'tab-term', panel: 'panel-term', termDisabled: true, timeline: false }, 'a pending tab=split shows the Term placeholder');
+    await textUntil(page, '#term-pending', 'Looking for the live agent', 'pending placeholder');
+    await setInspector(page, false);
+    await expectCenter(page, { selected: 'tab-term', panel: 'panel-term' }, 'a pending tab=split keeps the placeholder with the inspector hidden');
+    fx.releaseHeld();
+    await expectCenter(page, { selected: 'tab-split', panel: 'panel-split', term: true, timeline: true, splitDisabled: false },
+      'the resolved agent shows Split', 15000);
+    check(!await exists(page, '#term-pending'), 'the placeholder outlived the agent lookup');
+  }
+}
+
+async function desktopComposerChord(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  fx.termStream = true;
+  await openDetail(page);
+  const input = page.locator('#composer-input');
+  await until('enabled composer', () => input.isEnabled());
+  const sent = () => fx.count('/api/agent/prompt', 'POST');
+  const chordSend = async (chord, text, count) => {
+    await input.focus();
+    await page.keyboard.type(text);
+    await page.keyboard.press(chord);
+    await until(`${chord} sends`, () => sent() === count);
+    check(fx.bodies('/api/agent/prompt').at(-1).text === text, `${chord} sent the wrong text`);
+    await until(`${chord} clears the draft`, async () => await valueOf(page, '#composer-input') === '');
+  };
+  await chordSend('Control+Enter', 'Control chord prompt', 1);
+  await chordSend('Meta+Enter', 'Meta chord prompt', 2);
+  await desktopCheck(page, 'composer chord');
+
+  // Repeat and IME keydowns never send.
+  await input.focus();
+  await page.keyboard.type('Guarded chord');
+  for (const init of [{ repeat: true }, { isComposing: true }]) {
+    for (const modifier of ['ctrlKey', 'metaKey']) await input.dispatchEvent('keydown', { key: 'Enter', [modifier]: true, ...init });
+  }
+  await nextFrame(page);
+  check(sent() === 2 && await valueOf(page, '#composer-input') === 'Guarded chord', 'a repeat or IME chord sent the draft');
+
+  // Nothing is sent while a send is in flight.
+  fx.fail.set('/api/agent/prompt', { mode: 'hold', times: 1 });
+  await page.keyboard.press('Control+Enter');
+  await until('held send', () => fx.held.length === 1);
+  await textUntil(page, '#submission-sending', 'Sending', 'sending state');
+  await input.focus();
+  await page.keyboard.press('Control+Enter');
+  await page.keyboard.press('Meta+Enter');
+  await nextFrame(page);
+  check(sent() === 3, 'a chord sent while another send was in flight');
+  const held = fx.bodies('/api/agent/prompt').at(-1);
+  await fx.held.shift().fulfill({ status: 200, json: { response: { outcome: 'submitted', submission_id: held.submission_id,
+    acknowledged: true, prompt_delivery: 'started' } } });
+  await until('held send settles', async () => !await exists(page, '#submission-sending') && await valueOf(page, '#composer-input') === '');
+
+  // Nothing is sent while an unconfirmed (uncertain) submission awaits a decision.
+  fx.fail.set('/api/agent/prompt', { mode: 'abort', times: 1 });
+  await input.focus();
+  await page.keyboard.type('Uncertain chord');
+  await page.keyboard.press('Control+Enter');
+  await until('uncertain send', () => sent() === 4);
+  await until('unconfirmed submission', () => exists(page, '#submission-unknown'));
+  await input.focus();
+  if (await valueOf(page, '#composer-input') === '') await page.keyboard.type('Blocked by the uncertain send');
+  await page.keyboard.press('Control+Enter');
+  await page.keyboard.press('Meta+Enter');
+  await nextFrame(page);
+  check(sent() === 4, 'a chord sent past an unconfirmed submission');
+  await page.click('#submission-discard');
+  await until('unconfirmed submission discarded', async () => !await exists(page, '#submission-unknown'));
+  await input.fill('');
+
+  // Nothing is sent while the agent cannot be prompted (the composer is blocked).
+  fx.live = { can_prompt: false, prompt_unavailable: 'No conversation ID' };
+  await fixturePoll(page, fx);
+  await until('blocked composer', () => input.isDisabled());
+  for (const modifier of ['ctrlKey', 'metaKey']) await input.dispatchEvent('keydown', { key: 'Enter', [modifier]: true });
+  await nextFrame(page);
+  check(sent() === 4, 'a chord sent from a blocked composer');
+  fx.live = {};
+  await fixturePoll(page, fx);
+  await until('composer enabled again', () => input.isEnabled());
+
+  // Enter still sends and Shift+Enter still inserts a newline.
+  await input.focus();
+  await page.keyboard.type('Line one');
+  await page.keyboard.press('Shift+Enter');
+  await page.keyboard.type('Line two');
+  check(await valueOf(page, '#composer-input') === 'Line one\nLine two' && sent() === 4, 'Shift+Enter did not insert a newline');
+  await page.keyboard.press('Enter');
+  await until('Enter sends', () => sent() === 5);
+  check(fx.bodies('/api/agent/prompt').at(-1).text === 'Line one\nLine two', 'Enter sent the wrong text');
+  await until('Enter clears the draft', async () => await valueOf(page, '#composer-input') === '');
+
+  // Control+Enter inside the Term, alone and in Split, goes to the pane.
+  await input.focus();
+  await page.keyboard.type('Draft beside the terminal');
+  for (const tab of ['term', 'split']) {
+    await page.click(`#tab-${tab}`);
+    await expectCenter(page, { selected: `tab-${tab}`, panel: `panel-${tab}`, term: true }, `the ${tab} terminal`);
+    await terminalFits(page);
+    const terminal = page.locator('.xterm-helper-textarea');
+    await until('stream input released', () => page.locator('.screen-keys .quick-key').first().isEnabled());
+    const inputs = fx.sockets.at(-1).inputs.length;
+    await terminal.focus();
+    await page.keyboard.press('Control+Enter');
+    await page.keyboard.press('Meta+Enter');
+    await until(`the ${tab} terminal receives the keys`, () => fx.sockets.at(-1).inputs.length > inputs);
+    check(sent() === 5 && await valueOf(page, '#composer-input') === 'Draft beside the terminal',
+      `Control+Enter in the ${tab} terminal submitted the composer`);
+  }
+}
+
+async function desktopWorkbenchSmoke(open) {
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 1440, height: 900 }]) {
+    const where = (step) => `${viewport.width}x${viewport.height} ${step}`;
+    const { page } = await open({ viewport });
+    await openList(page);
+    await until('implicit preview', () => exists(page, '#tab-term[aria-selected="true"]'));
+    check(await exists(page, '#workbench-bar') && await exists(page, '#tab-groups-panel'), where('lacks the top bar or Tab Groups panel'));
+    await expectInspector(page, true, where('inspector open'));
+    await desktopCheck(page, where('workbench'));
+    await page.click('#toolbar-interrupt');
+    await until(where('inline Interrupt confirmation'), () => exists(page, '#toolbar-interrupt-confirm'));
+    await desktopCheck(page, where('inline Interrupt'));
+    await page.click('#toolbar-interrupt-cancel');
+    await until(where('Interrupt disarmed'), () => exists(page, '#toolbar-interrupt'));
+    for (const tab of ['info', 'reader', 'keys', 'prompts']) {
+      await page.click(`#inspector-tab-${tab}`);
+      await until(where(`inspector ${tab}`), async () => await page.getAttribute(`#inspector-tab-${tab}`, 'aria-selected') === 'true');
+      await desktopCheck(page, where(`inspector ${tab}`));
+    }
+    await page.click('#toolbar-move');
+    await taskReady(page, 'task-move', 'Move agent', where('Move task'));
+    await desktopCheck(page, where('Move task'));
+    await page.click('#inspector-task-back');
+    await until(where('Move task closed'), async () => !await exists(page, '#task-move'));
+    await selectSplit(page, where('Split'));
+    await terminalFits(page);
+    await desktopCheck(page, where('Split'));
+    await setInspector(page, true);
+    await expectCenter(page, { selected: 'tab-term', panel: 'panel-term' }, where('Term beside the inspector'));
+    await desktopCheck(page, where('Term beside the inspector'));
+  }
+}
+
 async function main() {
   browser = await firefox.launch({ headless: true });
   console.log(`yinz web browser checks: Firefox ${browser.version()} via Playwright (PLAYWRIGHT_BROWSERS_PATH set), server ${ORIGIN}`);
@@ -10265,6 +10829,11 @@ async function main() {
   await scenario('inspector tasks: busy lock across 720px', inspectorTasksBusyAcrossPhone);
   await scenario('inspector tasks: busy lock disables Dupe and Fork recovery', inspectorTasksBusyRecovery);
   await scenario('inspector tasks: Start in active group after destination closes', (open) => manageClosedLaunchGroup(open, false, 1280));
+  await scenario('desktop workbench: Split Timeline and Term at 1280x800', desktopSplit);
+  await scenario('desktop workbench: Split at 1440x900, busy tasks and tier fallbacks', desktopSplitTiers);
+  await scenario('desktop workbench: stored and unavailable agents fall back from Split and Term', desktopSplitFallbacks);
+  await scenario('desktop workbench: Ctrl+Enter and Cmd+Enter send at 1280x800', desktopComposerChord);
+  await scenario('desktop workbench: workbench smoke with zero clipped controls at 1280x800 and 1440x900', desktopWorkbenchSmoke);
   await scenario('Agents scoped peer retry through cache loss', scopedPeerRetry);
   await scenario('Agents scoped draft recovery after first lookup failure', scopedPeerInitialLookupFailure);
   await scenario('Agents scoped draft recovery discards each text independently', scopedPeerDiscards);

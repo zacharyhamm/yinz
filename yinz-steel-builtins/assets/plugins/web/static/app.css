@@ -312,6 +312,8 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .action-toolbar [aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
 /* Tab openers wait while a busy inspector task holds the column. */
 :is(.tools-group, .event-read, #term-all-keys, #composer-prompts)[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
+/* An unavailable Split stays focusable and explains why (detail.js). */
+.segment[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
 .action-toolbar [aria-busy="true"] { cursor: progress; }
 #detail-information-toggle[aria-expanded="true"], #inspector-toggle[aria-expanded="true"] { background: var(--accent); color: var(--accent-text); }
 .detail-information {
@@ -451,10 +453,14 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .detail-term .detail-header:has(.detail-information:not([hidden])) {
   min-height: calc(var(--header-min) + 4px + var(--tap) + 12px + 1px);
 }
-.detail-term .detail-body, .detail-term #panel-term {
+.detail-term .detail-body, .detail-term #panel-term, .detail-term #panel-split {
   min-height: calc(var(--screen-output-min) + var(--screen-feedback-min) + var(--screen-keys-min));
 }
 .screen-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* Desktop Split: Timeline and Term side by side, each with its own scrollport. */
+.panel-split { flex-direction: row; }
+.panel-split > :is(.timeline-wrap, .screen-panel) { flex: 1 1 0; min-width: 0; }
+.panel-split > .screen-panel { border-inline-start: 1px solid var(--border); }
 .screen-feedback {
   flex: 0 1 auto; min-height: var(--screen-feedback-min); overflow-y: auto; overscroll-behavior: contain;
 }
@@ -558,7 +564,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 @media (forced-colors: active) {
   .action-toolbar [aria-disabled="true"], :is(.keys-pad, #sheet-keys) [aria-disabled="true"],
-  :is(.tools-group, .event-read, #term-all-keys, #composer-prompts)[aria-disabled="true"] { color: GrayText; border-color: GrayText; opacity: 1; }
+  :is(.tools-group, .event-read, #term-all-keys, #composer-prompts, .segment)[aria-disabled="true"] { color: GrayText; border-color: GrayText; opacity: 1; }
   .login input[type="checkbox"] { appearance: auto; }
   .login input[type="checkbox"]::after { display: none; }
 }
@@ -637,10 +643,11 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   flex: none; display: flex; align-items: center; gap: 4px;
   padding: 4px 4px 4px 8px; background: var(--surface); border-bottom: 1px solid var(--border);
 }
-.inspector-tabs { flex: 1; min-width: 0; margin-top: 0; padding: 1px; }
 /* Info, Reader, Keys and Prompts share the 280 px column and the 360 px
-   drawer beside its close button without clipping. */
-.inspector-tabs .segment { flex: 1 1 0; min-width: 0; padding: 0 2px; font-size: 14px; white-space: nowrap; }
+   drawer beside its close button without clipping. Enlarged text wraps them
+   onto more rows instead of spilling past the window. */
+.inspector-tabs { flex: 1; flex-wrap: wrap; min-width: 0; margin-top: 0; padding: 1px; }
+.inspector-tabs .segment { flex: 1 1 0; min-width: max-content; padding: 0 2px; font-size: 14px; white-space: nowrap; }
 .inspector-tab-dot {
   display: inline-block; width: 6px; height: 6px; margin-left: 3px; vertical-align: middle;
   border-radius: 50%; background: currentColor;
