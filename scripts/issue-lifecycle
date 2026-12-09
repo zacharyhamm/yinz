@@ -65,20 +65,7 @@ def issue_name(workspace, item):
     return f"issue-{hashlib.sha256(workspace.encode()).hexdigest()[:24]}-{item}"
 
 
-def control_identity(reference):
-    """The invoking Yinz pane, when the launcher runs inside one."""
-    if reference:
-        try:
-            context = attention.read_json(["yinz", "action", "context"],
-                                          env={**os.environ, "YINZ_PANE_REF": reference})
-            session = context["session"]
-            pane = context["pane"]["pane_id"]
-            if not isinstance(session, str) or not session.strip() or type(pane) is not int or pane < 0:
-                raise ValueError("context has no terminal pane identity")
-            return {"session": session, "paneId": f"terminal_{pane}"}
-        except attention.ERRORS as error:
-            print(f"issue-lifecycle: cannot resolve control pane ref: {error}", file=sys.stderr)
-            return None
+def legacy_control_identity():
     session = os.environ.get("YINZ_SESSION_NAME", "").strip()
     pane = os.environ.get("YINZ_PANE_ID", "")
     if session and re.fullmatch(r"[0-9]+", pane):
@@ -248,7 +235,6 @@ def main():
         inputs = {"agent": agent} if agent else {}
     drives = args.command == "drive" or (args.command in CHAINED and not args.no_drive)
     reference = os.environ.get("YINZ_PANE_REF")
-    identity = control_identity(reference) if drives or args.command in ("agent", "restart-agent") else None
     if args.command in ("closeout", "resume-closeout"):
         inputs.pop("paneRef", None)
         if args.command == "closeout" and reference:
@@ -333,25 +319,35 @@ def main():
                               input=json.dumps(payload), text=True, cwd=control, env=env, stdout=stdout).returncode
 
     assigns_control = args.command in ("drive", "agent", "restart-agent")
-    owner = inputs.get("control", identity) if assigns_control else identity
-    observation = None
-    verified = False
-    inferred = not (assigns_control and "control" in inputs)
-    if reference and identity and (identity == owner or owner == {**identity, "paneRef": reference}):
-        verified, observation = attention.capture(identity, reference)
-        if verified:
-            owner = {**identity, "paneRef": reference}
-        elif inferred:
-            owner = None
+    explicit = inputs.get("control") if assigns_control else None
+    agent_settings = inputs.get("agent") if args.command == "drive" else None
+    if explicit is None and isinstance(agent_settings, dict):
+        explicit = agent_settings.get("control")
+    identity = observation = None
+    if drives or assigns_control:
+        if reference:
+            identity, observation = attention.capture(reference)
+        else:
+            identity = legacy_control_identity()
+    follows_ref = bool(reference and (explicit is None or explicit == identity
+                                      or isinstance(explicit, dict) and explicit.get("paneRef") == reference))
+    owner = explicit if explicit is not None else identity
+    if follows_ref:
+        owner = {**identity, "paneRef": reference} if identity else None
+        if isinstance(agent_settings, dict):
+            # Carry the selected controller in the top-level field through refreshes.
+            agent_settings.pop("control", None)
+        if owner is None:
+            inputs.pop("control", None)
+    elif explicit:
+        observation = None
     if assigns_control and owner:
         inputs["control"] = owner
 
     def drive_once(payload):
-        # Keep the controller attached until it has the concrete handoff. Workflow
-        # progress belongs on stderr; stdout is exactly the machine-readable result.
-        if verified:
+        if follows_ref and identity:
             payload = payload.copy()
-            current = control_identity(reference)
+            current, _ = attention.capture(reference)
             if current is None:
                 payload.pop("control", None)
             else:

@@ -225,11 +225,10 @@ class AttentionTests(unittest.TestCase):
 
     def test_capture_without_reference_or_guarded_response_skips_observation(self):
         with patch.object(attention, "read_json", side_effect=subprocess.TimeoutExpired("yinz", 5)) as read:
-            self.assertEqual(attention.capture(self.owner, ""), (False, None))
+            self.assertEqual(attention.capture(""), (None, None))
             read.assert_not_called()
-            self.assertEqual(attention.capture(self.owner, self.reference), (False, None))
-            read.assert_called_once_with(["yinz", "--session", "dev", "agent", "capture-controller",
-                                          "terminal_3", "--pane-ref", self.reference, "--json"], check=False)
+            self.assertEqual(attention.capture(self.reference), (None, None))
+            read.assert_called_once_with(["yinz", "agent", "capture-controller", "--pane-ref", self.reference, "--json"], check=False)
 
     @patch.object(attention.time, "time_ns", return_value=1_000_000_000)
     def test_only_correlated_completion_sends_once(self, _clock):
@@ -413,6 +412,24 @@ class AttentionTests(unittest.TestCase):
         with patch.object(attention.os, "replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
             attention.write_receipt(self.receipt, "next")
         self.assertEqual(self.receipt.read_text(), "previous")
+
+    def test_ambiguous_reply_holds_lock_through_expiry(self):
+        for stdout in ("", '{"outcome":"unknown"}'):
+            with self.subTest(stdout=stdout), self.writer(None) as pipe:
+                self.receipt.write_text("")
+                self.send.return_value = subprocess.CompletedProcess([], 1, stdout)
+                with patch.object(attention.time, "time_ns", return_value=0) as clock:
+                    def wait(delay):
+                        self.assertEqual(delay, 5)
+                        pipe.send("notifying")
+                        self.assertEqual(receive(pipe), "blocked")
+                        clock.return_value = 5_000_000_000
+                        (self.root / "attempt-finished").touch()
+                    with patch.object(attention.time, "sleep", side_effect=wait), self.assertRaises(
+                            (ValueError, attention.LifecycleError)):
+                        self.observe(self.event("turn_completed"))
+                self.assertEqual(receive(pipe), "committed")
+                self.assertEqual(len(json.loads(self.receipt.read_text())["keys"]), 1)
 
     def test_failed_delivery_consumes_request(self):
         self.send.side_effect = subprocess.TimeoutExpired("yinz", 5)

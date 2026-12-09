@@ -911,7 +911,7 @@ pub enum Agent {
     /// Capture the invoking controller turn and its pane watch cursor together.
     CaptureController {
         #[clap(value_parser = parse_agent_target)]
-        target: yinz_types::pane_id::PaneId,
+        target: Option<yinz_types::pane_id::PaneId>,
         #[clap(long)]
         pane_ref: String,
         #[clap(long)]

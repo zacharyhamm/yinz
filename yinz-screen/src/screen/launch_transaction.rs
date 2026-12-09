@@ -91,7 +91,16 @@ impl Screen {
             return Err(reason);
         }
         let slot = state.slot.ok_or(LaunchReason::PlacementRevoked)?;
-        if let Some(controller) = slot.controller {
+        if let Some(reference) = state
+            .destination
+            .as_ref()
+            .and_then(|target| target.controller_ref.as_ref())
+        {
+            let (pane, tab) = self.resolve_controller_destination(reference)?;
+            if Some(pane) != slot.controller || tab != slot.tab_id {
+                return Err(LaunchReason::ControllerMoved);
+            }
+        } else if let Some(controller) = slot.controller {
             let current = self
                 .tab_id_containing_pane(controller)
                 .ok_or(LaunchReason::ControllerClosed)?;

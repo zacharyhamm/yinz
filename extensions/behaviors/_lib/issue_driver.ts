@@ -975,7 +975,7 @@ async function drive(
   const rawDriver = await context.readResource("driver");
   let driver = DriverSchema.parse(rawDriver ?? {});
   // Recovery and worker selection can themselves yield an actionable blocker.
-  const control = input.control ?? input.agent?.control;
+  const control = input.control ?? input.agent?.control ?? driver.control;
   if (
     control && (driver.control?.session !== control.session ||
       driver.control.paneId !== control.paneId ||

@@ -1404,6 +1404,12 @@ fn notify_if_yielded_cli_preserves_target_and_requires_one_guard() {
         #[command(subcommand)]
         command: Agent,
     }
+    assert!(matches!(
+        Cli::try_parse_from(["agent", "capture-controller", "--pane-ref", "123456abcdef"])
+            .unwrap()
+            .command,
+        Agent::CaptureController { target: None, .. }
+    ));
     let capture = Cli::try_parse_from([
         "agent",
         "capture-controller",

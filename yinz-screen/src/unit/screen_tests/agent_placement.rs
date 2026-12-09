@@ -1209,13 +1209,16 @@ fn managed_and_direct_agents_restore_the_selected_three_columns_after_resize() {
 }
 
 #[test]
-fn controller_ref_placement_rechecks_identity_at_admission() {
+fn controller_ref_placement_rechecks_identity_at_admission_and_claim() {
     use yinz_bus::agent_launch::LaunchGate;
     use yinz_bus::os_input_output::{TerminalSource, TerminalSourceRef};
     use yinz_types::agent::{control::AgentPlacement, launch::LaunchReason};
     let reference = "123456abcdef";
     for stack in [false, true] {
-        for state in ["moved", "closed", "reused"] {
+        for (state, at_claim) in ["moved", "closed", "reused"]
+            .into_iter()
+            .flat_map(|state| [(state, false), (state, true)])
+        {
             let mut screen = small_screen();
             let initial = TabId::new(0);
             let moved = TabId::new(1);
@@ -1243,7 +1246,7 @@ fn controller_ref_placement_rechecks_identity_at_admission() {
                     &LaunchGate::new("test".into(), false),
                 )
                 .unwrap();
-            match state {
+            let change_controller = |screen: &mut Screen| match state {
                 "moved" => {
                     screen
                         .break_multiple_panes_to_tab_with_id(vec![controller], moved, false, CLIENT)
@@ -1261,6 +1264,9 @@ fn controller_ref_placement_rechecks_identity_at_admission() {
                     source.lock().unwrap().as_mut().unwrap().reference =
                         TerminalSourceRef::Supervisor("000000000000".into())
                 },
+            };
+            if !at_claim {
+                change_controller(&mut screen);
             }
             let (_completion, gate) = place_managed_agent(
                 &mut screen,
@@ -1271,7 +1277,27 @@ fn controller_ref_placement_rechecks_identity_at_admission() {
             );
             let worker_tab =
                 screen.tab_id_containing_pane(PaneId::Terminal(crate::TerminalId::new(20)));
-            if state == "moved" {
+            if at_claim {
+                assert_eq!(worker_tab, Some(initial));
+                let worker = crate::TerminalId::new(20);
+                screen
+                    .core
+                    .bus
+                    .senders
+                    .launches
+                    .gates
+                    .lock()
+                    .unwrap()
+                    .insert(worker, gate);
+                assert!(screen.validate_launch_slot(worker).is_ok());
+                change_controller(&mut screen);
+                let expected = if state == "moved" {
+                    LaunchReason::ControllerMoved
+                } else {
+                    LaunchReason::ControllerClosed
+                };
+                assert_eq!(screen.validate_launch_slot(worker).unwrap_err(), expected);
+            } else if state == "moved" {
                 assert_eq!(worker_tab, Some(moved));
             } else {
                 assert_eq!(worker_tab, None);

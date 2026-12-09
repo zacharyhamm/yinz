@@ -129,14 +129,27 @@ impl std::fmt::Display for RequestFailed {
 
 impl std::error::Error for RequestFailed {}
 
-fn run_inner(paths: &yinz_runtime::RuntimePaths, command: Agent, opts: &CliArgs) -> Result<i32> {
-    let (explicit, caller) = if let Agent::NotifyIfYielded { pane_ref, .. } = &command {
+fn run_inner(
+    paths: &yinz_runtime::RuntimePaths,
+    mut command: Agent,
+    opts: &CliArgs,
+) -> Result<i32> {
+    let (explicit, caller) = if let Agent::NotifyIfYielded { pane_ref, .. }
+    | Agent::CaptureController {
+        target: None,
+        pane_ref,
+        ..
+    } = &command
+    {
         if crate::remote_commands::selected().is_some() || opts.session.is_some() {
-            bail!("notify-if-yielded selects the owning session through --pane-ref");
+            bail!("this command selects the owning session through --pane-ref");
         }
         let (session, pane) =
             yinz_process::pane_context::resolve_pane_ref(pane_ref, paths.socket_dir())
                 .context("resolve controller pane reference")?;
+        if let Agent::CaptureController { target, .. } = &mut command {
+            *target = Some(yinz_types::pane_id::PaneId::Terminal(pane));
+        }
         (Some(session), Some(pane))
     } else {
         crate::remote_commands::pane_target(paths, opts.session.clone().map(Into::into))?
@@ -256,7 +269,7 @@ fn request(mut command: Agent, stdin: &mut impl Read) -> Result<(AgentRequest, b
         } => (
             AgentRequest::CaptureController {
                 pane_ref: pane_ref.into(),
-                pane_id: target,
+                pane_id: target.context("controller pane was not resolved")?,
             },
             json,
         ),

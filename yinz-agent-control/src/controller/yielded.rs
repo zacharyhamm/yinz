@@ -47,6 +47,7 @@ impl AgentController {
             return Err(AgentOutcome::Rejected);
         }
         let unavailable = AgentResponse {
+            controller_location: Some((host.session_name().to_owned(), pane.to_string())),
             ownership_verified: Some(true),
             ..AgentResponse::new(AgentOutcome::StatusUnavailable)
         };
@@ -60,10 +61,10 @@ impl AgentController {
             return Ok(unavailable);
         };
         Ok(AgentResponse {
-            ownership_verified: Some(true),
+            outcome: AgentOutcome::Ok,
             closeout_target: Some(fence),
             watch_cursor: Some(cursor),
-            ..AgentResponse::new(AgentOutcome::Ok)
+            ..unavailable
         })
     }
 

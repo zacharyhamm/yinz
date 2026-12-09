@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
@@ -58,29 +59,31 @@ def watch(identity, cursor):
             stream.kill()
 
 
-def capture(identity, reference):
-    """Return verified ownership and, when available, the turn and replay boundary."""
-    if not identity or not reference:
-        return False, None
+def capture(reference):
+    """Resolve the full ref and return the Screen-verified owner and optional turn."""
+    if not reference:
+        return None, None
     try:
-        pane = identity["paneId"]
-        reply = read_json(["yinz", "--session", identity["session"], "agent", "capture-controller",
-                           pane, "--pane-ref", reference, "--json"], check=False)
+        reply = read_json(["yinz", "agent", "capture-controller", "--pane-ref", reference, "--json"], check=False)
         outcome = reply["outcome"]
-        if outcome != "ok":
-            print(f"issue-lifecycle: control turn unavailable: {outcome}", file=sys.stderr)
-            return outcome == "status_unavailable" and reply.get("ownership_verified") is True, None
-        target = stable_target(reply["closeout_target"])
-        if target["pane_id"] != pane or not all(target.values()):
-            raise ValueError("invalid controller capture target")
-        cursor = reply.get("watch_cursor")
-        if isinstance(cursor, str) and cursor:
-            return True, (target, cursor)
-        print("issue-lifecycle: control turn unavailable: missing watch cursor", file=sys.stderr)
-        return True, None
+        if outcome not in ("ok", "status_unavailable") or reply.get("ownership_verified") is not True:
+            raise ValueError(f"control turn unavailable: {outcome}")
+        session, pane = reply["controller_location"]
+        if not isinstance(session, str) or not session.strip() or not re.fullmatch(r"terminal_[0-9]+", pane):
+            raise ValueError("invalid controller location")
+        identity = {"session": session, "paneId": pane}
+        if outcome == "ok":
+            target = stable_target(reply["closeout_target"])
+            if target["pane_id"] != pane or not all(target.values()):
+                raise ValueError("invalid controller capture target")
+            cursor = reply.get("watch_cursor")
+            if isinstance(cursor, str) and cursor:
+                return identity, (target, cursor)
+        print("issue-lifecycle: control turn unavailable", file=sys.stderr)
+        return identity, None
     except ERRORS as error:
-        print(f"issue-lifecycle: control turn unavailable: {error}", file=sys.stderr)
-    return False, None
+        print(f"issue-lifecycle: cannot resolve control pane ref: {error}", file=sys.stderr)
+        return None, None
 
 
 def arm(control, name, identity, reference, observation, handoff, issue_key):
@@ -242,15 +245,20 @@ def deliver(root, name, identity, target, handoff_id, question_token, lock_direc
                 result = notify(["yinz", "agent", "notify-if-yielded", "--pane-ref", reference,
                                  "--fence", json.dumps(target), *guard, "--expires-at-unix-ms", str(expires_at_ms),
                                  "--json", "--", message], timeout=timeout)
+                reply = json.loads(result.stdout)
+                outcome = reply.get("outcome")
+                if outcome == "ok":
+                    return "done"
+                if outcome not in {"target_changed", "rejected", "status_unavailable", "expired", "input_revision_mismatch"}:
+                    raise LifecycleError(reply.get("message") or "guarded notification delivery was not confirmed")
             except NotifierStartError:
                 write_receipt(receipt, previous)
                 raise
-            reply = json.loads(result.stdout)
-            outcome = reply.get("outcome")
-            if outcome == "ok":
-                return "done"
-            if outcome not in {"target_changed", "rejected", "status_unavailable", "expired", "input_revision_mismatch"}:
-                raise LifecycleError(reply.get("message") or "guarded notification delivery was not confirmed")
+            except BaseException:
+                # Screen can still enqueue until its deadline even if the client exited.
+                while (delay := remaining()) > 0:
+                    time.sleep(delay)
+                raise
             write_receipt(receipt, previous)
             if reply.get("server_instance") != target["server_instance"]:
                 return "done"

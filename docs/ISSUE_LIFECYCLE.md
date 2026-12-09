@@ -464,10 +464,12 @@ Older pending tasks and plans are described under [Legacy states](#legacy-states
 ## Pane tasks
 
 For `drive`, `agent` and `restart-agent`, the launcher resolves `YINZ_PANE_REF`
-with `yinz action context` to obtain the controller’s current session and
-terminal pane ID. With no full ref, it uses `YINZ_SESSION_NAME` and
+with `yinz agent capture-controller --pane-ref "$YINZ_PANE_REF" --json`.
+Screen verifies the controller’s current session and terminal pane ID. With no full ref, it uses `YINZ_SESSION_NAME` and
 `YINZ_PANE_ID`. An unresolved full ref disables automatic inference for that
-invocation. Explicit `control: {session, paneId}` takes precedence.
+invocation. An explicit controller takes precedence. When its full ref matches
+the invoking pane, the launcher refreshes its coordinates. A later provider
+selection can reuse the controller saved by the previous drive.
 The launcher carries the full reference into follow-up drives and resolves it
 again before dispatch. New workers use `--stack-for-ref` so the owning server
 resolves the controller when it places the worker. Legacy numeric controls use

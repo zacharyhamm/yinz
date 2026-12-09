@@ -1001,8 +1001,10 @@ yinz --session work agent watch --project yinz --json
 yinz --session work agent watch --cursor "$CURSOR" --json
 ```
 
-To observe the invoking controller, use
-`yinz --session work agent capture-controller terminal_7 --pane-ref "$YINZ_PANE_REF" --json`.
+To resolve and observe the invoking controller, use
+`yinz agent capture-controller --pane-ref "$YINZ_PANE_REF" --json`.
+A verified response includes `controller_location` as `[session, pane_id]`.
+An explicit session and positional pane ID can also be supplied for verification.
 The server verifies the full reference and returns `closeout_target` and
 `watch_cursor` together. Resume with `agent watch --pane terminal_7 --cursor "$CURSOR" --json`
 in the same session. Capture requires a current controller turn and excludes lifecycle workers.

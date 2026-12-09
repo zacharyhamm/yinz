@@ -5163,6 +5163,7 @@ fn test_server_messages() {
             launch_features: vec!["pane-metadata".into()],
             retained_submission: None,
             closeout_target: None,
+            controller_location: None,
             ownership_verified: None,
             watch_cursor: None,
             outcome,
@@ -6757,6 +6758,7 @@ fn closeout_agent_control_json_roundtrip_is_additive() {
     ));
     test_server_roundtrip!(ServerToClientMsg::AgentControl(AgentResponse {
         closeout_target: Some(fence),
+        controller_location: Some(("work".into(), "terminal_7".into())),
         ownership_verified: Some(true),
         watch_cursor: Some("replay-boundary".into()),
         ..Default::default()

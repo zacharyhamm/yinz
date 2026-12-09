@@ -647,6 +647,9 @@ pub struct AgentResponse {
     /// Screen verified the requested pane ref and excluded lifecycle workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership_verified: Option<bool>,
+    /// Session and terminal pane ID that Screen verified during controller capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_location: Option<(String, String)>,
     /// Replay boundary for a successful capture, filtered to the controller pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_cursor: Option<String>,

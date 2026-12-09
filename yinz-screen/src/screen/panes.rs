@@ -394,6 +394,7 @@ impl Screen {
             client_or_tab_index = ClientTabIndexOrPaneId::TabIndexNoFocus(destination);
         }
 
+        let mut resolved_controller = None;
         if let Some(c) = completion_tx.as_mut().filter(|_| !set_blocking) {
             c.wait_for_placement();
             if let Some(reason) = c.launch.as_ref().and_then(|gate| gate.snapshot().revoked) {
@@ -423,6 +424,7 @@ impl Screen {
                 };
                 match destination {
                     Some(Ok((pane, tab_id))) => {
+                        resolved_controller = Some(pane);
                         target.tab_id = tab_id;
                         target.lifetime =
                             std::sync::Arc::downgrade(&self.core.tabs[&tab_id].agent_tab_lifetime);
@@ -824,7 +826,7 @@ impl Screen {
                 process_generation: terminal.get() as u64,
                 tab_id,
                 tab_incarnation: tab.agent_tab_incarnation.clone(),
-                controller: stack_controller,
+                controller: resolved_controller.or(stack_controller),
                 worker_region: stack_controller
                     .and_then(|controller| tab.worker_region_id(controller).map(str::to_owned)),
                 placement_generation: terminal.get() as u64,

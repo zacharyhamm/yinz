@@ -2920,16 +2920,30 @@ function result(h: ReturnType<typeof harness>) {
 
 const savedChoice = { kind: "codex" as const, model: "custom", effort: "deep" };
 
-Deno.test("driver persists the controller before handing off a fresh issue without a worker choice", async () => {
-  const h = harness(createState(issue));
-  await h.drive.execute({ control: options.control }, h.context);
-  equal(result(h).decision, "blocked");
-  assert(result(h).reason.includes("provider"));
-  equal(DriverSchema.parse(h.resources.get("driver")), {
-    control: options.control,
+for (
+  const selection of [{ kind: "codex" }, { session: options.session }] as const
+) {
+  Deno.test(`driver resumes worker selection with saved controller and ${Object.keys(selection)[0]}`, async () => {
+    const h = harness(createState(issue));
+    const control = { ...options.control, paneRef: "123456abcdef" };
+    await h.drive.execute({ control }, h.context);
+    equal(result(h).decision, "blocked");
+    assert(result(h).reason.includes("provider"));
+    equal(DriverSchema.parse(h.resources.get("driver")), { control });
+    equal(h.calls.length, 0);
+    if ("session" in selection) {
+      const state = createState(issue);
+      h.resources.set("state", { ...state, workerAgent: savedChoice });
+    }
+    h.controls.evidenceForRole = driverEvidence;
+    await h.drive.execute({ agent: selection }, h.context);
+    equal(result(h).decision, "approve_plan");
+    for (const call of h.calls) {
+      equal(call.arguments?.session, control.session);
+      equal(call.arguments?.control, control);
+    }
   });
-  equal(h.calls.length, 0);
-});
+}
 
 for (const phase of ["triaging", "implementing"] as const) {
   Deno.test(`driver uses the saved worker choice for ${phase} roles and resumes`, async () => {
