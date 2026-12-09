@@ -196,9 +196,10 @@ impl super::AgentController {
         let mut web_command = false;
         let (request, instance_matches) = match request {
             CaptureController { pane_ref, pane_id } => {
-                let response = self
-                    .capture_controller(host, &pane_ref, pane_id)
-                    .unwrap_or_else(AgentResponse::new);
+                let response = match self.capture_controller(host, &pane_ref, pane_id) {
+                    Ok(response) => response,
+                    Err(outcome) => AgentResponse::new(outcome),
+                };
                 self.agent_reply(host, &client, response);
                 return None;
             },

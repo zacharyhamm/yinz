@@ -120,13 +120,18 @@ impl super::AgentController {
             .map(|((_, submission), outcome)| (submission.clone(), *outcome))
             .collect();
         uncertain.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut turns = self
+            .agent_events
+            .turns
+            .get(&pane)
+            .cloned()
+            .unwrap_or_default();
+        // The source journal's watermark is local, including for in-memory handoffs.
+        for turn in &mut turns {
+            turn.payload_loss_sequence = None;
+        }
         EventTrackingHandoff {
-            turns: self
-                .agent_events
-                .turns
-                .get(&pane)
-                .cloned()
-                .unwrap_or_default(),
+            turns,
             uncertain,
             submission_id: state
                 .and_then(|s| s["submission_id"].as_str())
