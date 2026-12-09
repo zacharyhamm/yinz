@@ -41,6 +41,10 @@ Read [the SDK reference](PLUGIN_SDK.md) for values, host commands, asynchronous
 work, workers, data, and terminal UI. Read [the test API](PLUGIN_TESTING.md) for
 unit tests and disposable-session tests.
 
+[Plugin runners and protocol v1](PLUGIN_RUNNERS.md) is the design contract for
+planned non-Steel plugin runners. Those runners are not implemented yet, and the
+contract does not change Steel plugins.
+
 Save this source as `hello.scm`:
 
 ```scheme

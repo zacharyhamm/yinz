@@ -1,0 +1,542 @@
+# Plugin runners and protocol v1
+
+This document is the design contract for the plugin-runners program (#388).
+Issues #390 to #420 implement it. **None of it is implemented yet.** Today every
+plugin is a Steel Scheme module, and Steel plugins keep working exactly as
+[PLUGINS.md](PLUGINS.md) describes. The runner-author walk-through and examples
+belong to #418.
+
+A *runner* is a supervised child process that runs one plugin instance or one
+named worker of that instance. The host talks to it over the protocol below.
+The built-in Steel worker becomes one runner kind among several.
+
+Markers: every normative statement or table row carries **Decision** (settled;
+implementing issues follow it) or **Open** (not settled; the item names its
+default and the issue that settles it). Sentences labelled *Today* describe the
+source at commit f6559250e. They are facts, not decisions.
+
+**Decision** (Q1): there is no throwaway spike. Evidence that the contract works
+comes from the #397 conformance fixture runner, driven by #401 through the real
+host.
+
+## Answers to the #388 open questions
+
+The user answered these on 2026-12-09 through the issue-lifecycle controller.
+Each record line is copied verbatim. The sections named after it follow it.
+
+### Q1. Spike
+
+**Answer** (user via controller, 2026-12-09): #388 default. No throwaway spike; the #397 conformance fixture runner, driven by #401 through the real host, provides the evidence.
+
+Applied in the preamble.
+
+### Q2. Rust plugins
+
+**Answer** (user via controller, 2026-12-09): #388 default. exec plus the optional manifest build step (#408).
+
+Applied in [Manifest](#manifest).
+
+### Q3. SDK distribution
+
+**Answer** (user via controller, 2026-12-09): Split yinz-types first. #206 splits yinz-types before the SDK ships so the SDK's dependency tree stays small; how the SDK is distributed follows that split.
+
+This differs from the #388 default. Applied in the
+[inventory](#inventory-of-scheme-specific-couplings) row for `yinz-tile`.
+
+### Q4. Host-driven only
+
+**Answer** (user via controller, 2026-12-09): #388 default. Yes; in v1 a runner cannot wake the host between calls.
+
+Applied in [Call model](#call-model), [Deferred rendering](#deferred-rendering)
+and [Named workers](#named-workers).
+
+### Q5. Manifest scope
+
+**Answer** (user via controller, 2026-12-09): #388 default. Yes; Steel plugins keep source declarations and get no manifest.
+
+Applied in [Manifest](#manifest).
+
+### Q6. Agent provider
+
+**Answer** (user via controller, 2026-12-09): #388 default. A JSON file named by the manifest (#407).
+
+Applied in [Manifest](#manifest).
+
+### Q7. Permissions
+
+**Answer** (user via controller, 2026-12-09): #388 default. Yes; non-Steel plugins get their declared permissions without a prompt, and nothing is written to permissions.kdl.
+
+Applied in [Permissions](#permissions).
+
+### Q8. Custom runner limits
+
+**Answer** (user via controller, 2026-12-09): #388 default. Yes; the host closes inherited descriptors at spawn and applies no memory limit.
+
+Applied in [Runners](#runners).
+
+### Q9. Protocol document
+
+**Answer** (user via controller, 2026-12-09): Generate from schema. #400 generates the CommandArgs, EventPayloads and CommandReplies tables of docs/PLUGIN_PROTOCOL.md from the typed schema.
+
+This differs from the #388 default. Applied in [Call model](#call-model) and the
+inventory.
+
+### Q10. Custom runner config
+
+**Answer** (user via controller, 2026-12-09): #388 default. Yes; a top-level plugin_runners { ... } block in config.kdl.
+
+Applied in [Runners](#runners).
+
+## Wire format
+
+*Today* the Steel worker exchanges frames over stdin and stdout. A frame is a
+4-byte big-endian length followed by that many bytes of JSON
+(`yinz-steel/src/worker/protocol.rs`). The worker's limits are a 96 MiB frame,
+64 KiB of kept stderr and a 30 s call deadline (`yinz-steel/src/worker/mod.rs`).
+
+| Rule | Status |
+|---|---|
+| A frame is a 4-byte big-endian unsigned length followed by that many bytes of UTF-8 JSON. The host writes frames to the runner's stdin and reads them from its stdout. | **Decision** |
+| stderr carries diagnostics only. The host keeps at most the advertised stderr bound and logs it under the plugin's source identity. stderr never carries frames. | **Decision** |
+| Byte fields use the existing `{"$yinz-bytes": base64}` marker, decoded only at typed byte positions. An ordinary JSON object with the same key stays unchanged. #390 moves the codec out of Steel; #399 defines the typed positions in the schema and #400 publishes them. | **Decision** |
+| Limits are values the host advertises in `Hello`. v1 defaults are today's values: maximum frame 96 MiB, stderr bound 64 KiB, call deadline 30 s. A runner must not send a frame larger than the advertised maximum; the host treats one as a failed call. | **Decision** |
+| Pending Steel issue #29 changes the render budget carried through worker IPC. Because limits are advertised, this document stays valid whatever #29 settles; the v1 default values may change with it. | **Open** (default: the values above; settled by #29) |
+| Exact JSON encoding of each frame (tagging, field case) comes from the typed schema. The field names in this document are normative. | **Open** (default: serde externally tagged enums, as today; settled by #399) |
+
+Frame kinds:
+
+| Direction | Frame | Purpose | Status |
+|---|---|---|---|
+| host → runner | `Hello` | First frame; offers versions and limits | **Decision** |
+| runner → host | `Ready` | Answers `Hello` | **Decision** |
+| host → runner | `Initialize` | Binds the process to one plugin instance or worker | **Decision** |
+| host → runner | `Call` | One operation from the tables below | **Decision** |
+| runner → host | `HostCall` | A host command made during a call | **Decision** |
+| host → runner | `HostReply` | The answer to one `HostCall` | **Decision** |
+| runner → host | `Result` | Ends the call in flight | **Decision** |
+
+## Handshake
+
+*Today* the Steel worker's only handshake is a bare `Output::Ready` result
+(`yinz-steel/src/worker/client.rs`). There is no version or capability exchange.
+#397 replaces it with:
+
+| Step | Shape | Status |
+|---|---|---|
+| The host sends `Hello`. | `{versions: [supported protocol versions], limits: {max_frame, stderr_bound, call_deadline}}`. v1 offers `[1]`. | **Decision** |
+| The runner answers `Ready`. | `{version: chosen version, runner: {name, version}, capabilities: [names]}`. | **Decision** |
+| A version outside the offered set, a malformed `Ready`, any other frame, or no answer within the call deadline fails the spawn. The host kills the process group and reports the runner name when it has one. | — | **Decision** |
+| A runner may advertise capability names the host does not know. The host ignores them. | — | **Decision** |
+
+## Initialize
+
+`Initialize` follows `Ready` and binds the process to exactly one role. The host
+sends it once per process.
+
+| Field | Meaning | Status |
+|---|---|---|
+| `plugin` | Identity: plugin id, location (as configured) and generation. A worker's generation is its own, distinct from its parent's and siblings'. | **Decision** |
+| `role` | `parent`, or `worker {name}`. | **Decision** |
+| `entry` | Absolute entry path: the Scheme entrypoint for Steel, the manifest `entrypoint` for configured runners, absent for `exec`. | **Decision** |
+| `root` | Plugin root: the entrypoint directory, the pinned repository root for git locations, or the manifest's directory. | **Decision** |
+| `server` | Server metadata supplied by the host (today `Operation::Metadata`, sent separately after `Ready`). | **Decision** |
+| `runner` | Runner payload, opaque to the host. The Steel payload carries its source-root and builtin-directory settings. | **Decision** |
+
+**Decision**: server metadata is supplied by the host before evaluation and
+cannot be replaced through guest configuration or the runner payload
+(`yinz-plugin-host/src/steel/CLAUDE.md`, Host authority).
+
+**Decision**: `Initialize` evaluates the entry and has no host-call authority. A
+`HostCall` during `Initialize` is refused with a diagnostic and `Initialize`
+fails. *Today* module evaluation runs with `with_runtime(false)`
+(`yinz-plugin-host/src/steel/mod.rs`). Its result carries captured output and
+diagnostics like every call result.
+
+**Decision**: a failed `Initialize` disposes the process. The host does not send
+`unload` to an instance that never initialized.
+
+## Call model
+
+**Decision** (Q4): the protocol is strictly host-driven, for parent and worker
+roles alike. A runner writes a frame only while a call is in flight: zero or more
+`HostCall` frames, then exactly one `Result`. Between calls a runner cannot wake
+the host. Deferred work settles only during a later host call, normally `tick`.
+
+**Decision**: every `Call` names its operation, its acting client and the
+generation it is addressed to. A call addressed to a stale generation is dropped
+by the host before it is sent.
+
+**Decision**: host calls nest inside a call. A `HostCall` carries the command,
+the acting client it acts for and an optional permission-request id. The runner
+waits for the matching `HostReply` before it continues. This replaces the
+`__yinz_runtime` command wrapper and the separate `yinz-async-enter` call (#394).
+
+**Decision**: the acting-client invariants of
+`yinz-plugin-host/src/steel/CLAUDE.md` apply to every runner unchanged:
+
+- A host call acts for the client the call names, or for the client a deferred
+  continuation retained. It never acts for the instance's map owner.
+- A shared plugin has one instance for the session, but each command and each
+  deferred continuation keeps the client that caused it.
+- Parent and worker instances share one permission coordinator. Only its queue
+  head reaches the host, later requests include earlier grants, and a private
+  completion resolves the requesting work exactly once.
+
+**Decision**: every `Result` carries:
+
+| Field | Meaning |
+|---|---|
+| `value` | The operation's result value (tables below), or an error string. |
+| `render_requested` | The instance wants `render` called again. Replaces the `Changed` result and `yinz-request-render`. |
+| `loaded` | The plugin's `load` has completed, including deferred work it returned. Replaces the `%async-loaded` read. |
+| `output` | Captured plugin output (what a guest prints). |
+| `diagnostics` | Captured diagnostic log lines. |
+| `busy` | Worker role only: a job is still settling (see [Named workers](#named-workers)). |
+
+The host logs `output` and `diagnostics` under the plugin's source identity, even
+when the call failed. Neither ever becomes frame content. One result replaces the
+up to five round trips of `SteelPlugin::with_runtime` today (enter, call, output,
+logs, `%async-loaded`) (#392, #395).
+
+**Decision** (Q9): command, event and reply payloads are those of
+[PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md). This document does not repeat them.
+#399 defines the typed schema and #400 generates the `CommandArgs`,
+`EventPayloads` and `CommandReplies` tables of PLUGIN_PROTOCOL.md from it.
+
+### Host-call authority
+
+*Today* `SteelPlugin::with_runtime(allow_host)` leaves the plugin environment
+out of scope when `allow_host` is false, so host commands fail.
+
+| Operation | Host calls | Acting client | Status |
+|---|---|---|---|
+| `Initialize` (module evaluation) | Refused | None | **Decision** |
+| `load`, `update`, `pipe`, `palette`, `web`, `render`, `tick`, `permission-result` | Allowed | The client the call names | **Decision** |
+| `unload` | Allowed | The client the call names | **Decision** |
+| `update` deliveries during the unload grace | Allowed | Each reply's own acting client | **Decision** |
+| `cancel` | Allowed | The unload's acting client, inside the unload grace (as `yinz-async-cancel` runs today) | **Decision** |
+| `retire-client` | Refused | None. It names the retired client, which is not an acting client. | **Decision** |
+| `unload-status` | Refused | None (pure query) | **Decision** |
+| Worker `message`, `event`, `tick`, `permission-result` | Allowed | The client the call names | **Decision** |
+| Steel-extension queries for worker names and pane declaration | Refused | None | **Decision** |
+
+A refused host call returns an error `HostReply` with a diagnostic, and the call
+that made it fails. Worker binding happens in `Initialize`, so it has no
+authority. The busy flag is a result field, not a separate call.
+
+## Lifecycle operations
+
+These are the operations of a parent-role runner. "Replaces" names today's Steel
+mechanism.
+
+| Operation | Request fields | Result `value` | Capability | Replaces | Status |
+|---|---|---|---|---|---|
+| `load` | configuration (string map), `initial_render` | unit | none | `Operation::Load`; `yinz-request-render` after load | **Decision** |
+| `update` | event (PLUGIN_PROTOCOL.md event shape) | unit (`render_requested` reports change) | none | `Operation::Update` | **Decision** |
+| `pipe` | pipe message | unit (`render_requested` reports change) | `pipe` | `Operation::Pipe` | **Decision** |
+| `palette` | palette message | unit (`render_requested` reports change) | `palette` | `Operation::Palette` | **Decision** |
+| `web` | one authenticated web request | unit (`render_requested` reports change) | `web` | `Operation::Web` | **Decision** |
+| `render` | rows, columns | frame text, or unchanged | `render` | `Operation::Render(rows, columns)` | **Decision** |
+| `tick` | none | unit; settles timers, deferred work and queued permission completions | none | `yinz-async-poll` | **Decision** |
+| `retire-client` | client | unit | none | `yinz-async-retire` | **Decision** |
+| `permission-result` | permission-request id, outcome | unit | none | `yinz-async-permission` | **Decision** |
+| `unload` | none | unit | none | `Operation::Unload` | **Decision** |
+| `unload-status` | none | `{finished: bool}` | none | `yinz-async-unloaded` | **Decision** |
+| `cancel` | none | unit; cancels remaining deferred work | none | `yinz-async-cancel` | **Decision** |
+
+**Decision**: `load` with `initial_render` set arms the first render for a
+plugin with a pane. The host then calls `tick` even when permission prompts hold
+resize events, because the tick also polls deferred work `load` started. A
+headless plugin is never rendered.
+
+**Decision**: batch delivery keeps event order. The host renders once at the end
+of a batch when any result in it requested a render.
+
+## Deferred rendering
+
+**Decision**: `render` returns the latest accepted frame for that client and
+size, or "unchanged" when no frame has settled. A frame that settles after the
+`render` call returned sets `render_requested` on a later call result, typically
+`tick`. The host then calls `render` again for that client and size.
+
+**Decision**: `retire-client` releases every frame held for that client. The
+host sends it when a client that rendered has no render recipient left.
+
+**Decision** (Q4): polling is host-driven. The host calls `tick` on its own
+timer and after events that can settle work. A runner never wakes the host.
+
+**Open**: recipient validity of deferred frames (validity per recipient,
+printed-frame ownership, release of retired captures, retired worker render
+replies) is the subject of pending Steel issues #40 to #44. This document fixes
+only the per-client, per-size, retire-releases rule above. Default: today's
+Steel behaviour; settled by #40 to #44, and this section follows them.
+
+## Named workers
+
+**Decision**: a named worker is a separate runner process started with
+`Initialize` role `worker {name}`. That role binds the worker once, at start, and
+replaces `yinz-worker-bind`. It has no host-call authority.
+
+**Decision**: each worker has its own state and its own generation, distinct
+from its parent's and from every sibling's. The worker generation is scoped to
+the parent incarnation: parent disposal cancels and joins every worker before
+the replacement starts. Replies, timers, ticks and permission completions
+addressed to a worker generation reach only that worker. The host drops stale
+ones.
+
+**Decision**: worker names come from the manifest `workers` list for non-Steel
+plugins (#420). Steel plugins declare them in source and the host reads them
+with a typed Steel-extension query after evaluation that replaces
+`yinz-worker-names` (#393). At most 16 workers per plugin; each name is 1 to 128
+bytes.
+
+### Worker-role operations
+
+The host sends a worker-role runner exactly these operations. *Today* they
+correspond to `background_worker::Message` handling in
+`yinz-plugin-host/src/steel/workers.rs`.
+
+| Operation | Request fields | Delivery | Replaces | Status |
+|---|---|---|---|---|
+| `message` | name, payload; acting client of the posting call | Queued by the host; started only when the worker is not busy | `yinz-worker-message` (`Message::Job`) | **Decision** |
+| `event` | event; acting client | Only after the host's attachment-ownership and event permission checks. Claimed host replies and the worker's own `Timer` events reach it this way, as replies reach the parent through `update`. | `yinz-worker-event` (`Message::Event`) | **Decision** |
+| `tick` | none | Addressed to the worker's own generation; settles its deferred work | `yinz-async-poll` (`Message::Tick`) | **Decision** |
+| `permission-result` | permission-request id, outcome | The completion of a request this worker made, routed to it by the shared permission coordinator | `yinz-async-permission` (`Message::Permission`) | **Decision** |
+
+**Decision**: a worker's timers arrive as `event` (`Timer`) calls tagged with the
+worker's generation. The parent's timer does not broadcast `tick` to workers.
+*Today* no host path sends a worker-generation tick: the initial-load tick and
+the permission wake-up carry the parent generation, and worker permission
+completions arrive as `Message::Permission`, not through a tick. The host may
+address `tick` to a worker generation, and a worker-role runner must accept it.
+
+**Decision**: every worker-role result carries `busy`. After each result the
+host starts the next queued `message` only when the worker reports not busy.
+*Today* the loop calls `yinz-worker-ready` after every received message. A job
+that settles during an `event`, `tick` or `permission-result` call therefore
+releases the next job without any runner-initiated wake-up (Q4).
+
+**Decision**: the parent-only operations `load`, `update`, `pipe`, `palette`,
+`web`, `render`, `retire-client`, `unload`, `unload-status` and `cancel` are
+never sent to a worker role, and a worker-role runner need not implement them.
+Update quiescence (`Message::Pause`) and `Message::Exit` stay host-internal and
+send no runner operation. A retired or disposed worker is stopped without guest
+unload cleanup.
+
+**Decision**: one rejected job is logged without dropping later jobs.
+
+Owners: #393 (Steel workers on typed operations), #420 (manifest workers), #412
+(Rust SDK workers).
+
+## Robustness
+
+| Rule | Status |
+|---|---|
+| Each call has the advertised deadline (30 s by default). Time the host spends answering a `HostCall` extends it, as `WorkerRuntime` does today. | **Decision** |
+| The host spawns every runner in its own process group (`process_group(0)`, as today). Interruption kills the whole group and reaps it. | **Decision** |
+| The host keeps at most the advertised stderr bound (64 KiB by default) and drains stderr with a bounded read so a noisy runner cannot starve the deadline check. | **Decision** |
+| A runner whose call failed, exceeded its deadline or was interrupted is never reused. The host disposes it, skips guest cleanup, and later work fails or starts a new incarnation under existing host rules. | **Decision** |
+| A malformed frame, an oversized frame, a frame of the wrong kind or an early exit fails the call in flight. | **Decision** |
+
+**Decision**: the runner-contract unload grace is 2 s. When it starts, the host
+stops ordinary delivery and then:
+
+1. calls `unload`;
+2. calls `unload-status`; while it reports not finished, the host keeps
+   delivering claimed replies to the runner as `update` calls, in routing order,
+   each with that reply's own acting client, and polls `unload-status` again;
+3. calls `cancel` once `unload-status` reports finished;
+4. interrupts the runner if the grace expires first.
+
+*Today* this is the cleanup loop of `SteelPlugin::dispose_with_cleanup`
+(`yinz-plugin-host/src/steel/mod.rs`). Delivering replies during the grace lets
+an unload hook that awaits command results finish in a host-driven model. During
+shutdown, background jobs stay available until plugins finish.
+
+**Decision**: the separate 3 s `UNLOAD_GRACE` watchdog
+(`yinz-plugin-host/src/plugin_bridge/lifecycle.rs`) cancels an entrypoint call
+still in flight at unload or reload. It lives in runner-neutral host code and
+applies to every runner. It is not part of the runner contract and a runner
+cannot observe it except as interruption.
+
+**Decision**: no hook is guaranteed after a crash or after the session shutdown
+deadline. Failed or interrupted instances skip guest cleanup.
+
+## Capabilities
+
+**Decision**: a runner advertises capabilities in `Ready`. The initial names are
+`render`, `pipe`, `palette`, `web`, `workers` and `eval`.
+
+| Capability | Enables | Host behaviour when the runner lacks it | Status |
+|---|---|---|---|
+| `render` | `render` calls | A plugin that declares a pane fails to load. | **Decision** |
+| `pipe` | `pipe` calls | The host never sends `pipe`; messages to the plugin are refused with a logged diagnostic. | **Decision** |
+| `palette` | `palette` calls | The host never sends `palette`; the plugin offers no palette entries. | **Decision** |
+| `web` | `web` calls | The host never sends `web`; the plugin offers no web routes. | **Decision** |
+| `workers` | the `worker {name}` role | A plugin that declares workers fails to load. | **Decision** |
+| `eval` | the Steel-extension `Eval`, `Value` and `Invoke` operations | Not used by the plugin lifecycle. `yinz repl` and tooling require it and refuse a runner without it. | **Decision** |
+
+**Decision**: a load failure for a missing capability carries a diagnostic that
+names the plugin, the runner and the capability.
+
+**Decision**: mandatory operations depend on the `Initialize` role. A
+parent-role runner must support `load`, `update`, `tick`, `retire-client`,
+`permission-result`, `unload`, `unload-status` and `cancel`. A worker-role
+runner must support only `message`, `event`, `tick` and `permission-result`. A
+runner that advertises `workers` supports both roles.
+
+## Runners
+
+**Decision**: runner kinds are:
+
+| Kind | Process | Status |
+|---|---|---|
+| `steel` | Built in: the server binary's Steel worker mode, as `WorkerRuntime` spawns it today. | **Decision** |
+| `exec` | Built in: the manifest `command` is the runner process. | **Decision** |
+| configured | Declared by name in a top-level `plugin_runners { ... }` block in config.kdl (Q10). Each entry names a command and its arguments. | **Decision** |
+
+**Open**: exact node syntax of the `plugin_runners` block. Default: one child
+node per runner, named by the runner name, giving its command and arguments;
+settled by #404.
+
+Spawn contract:
+
+| Item | Rule | Status |
+|---|---|---|
+| argv | configured runner: its command and arguments, followed by the plugin entry path. `exec`: the manifest command and its arguments. `steel`: the server binary with the worker argument, as today. | **Decision** |
+| environment | The server's environment, inherited without clearing, for every kind, as the Steel worker inherits it today. | **Decision** |
+| Yinz-specific variables | Whether the host adds any (for example the plugin id). | **Open** (default: none; settled by #404) |
+| working directory | `exec` and configured runners: the plugin root (a new rule for new kinds). `steel`: unchanged, it inherits the server's working directory. | **Decision** |
+| stdio | stdin and stdout carry frames; stderr carries diagnostics. | **Decision** |
+| descriptors | For `exec` and configured runners the host closes every inherited descriptor above 2 at spawn. This is a new host-side rule; today only the Steel worker closes its own. | **Decision** |
+
+**Decision** (Q8): for `exec` and configured runners the host closes inherited
+descriptors at spawn and applies no memory limit. Descriptor closing is a
+robustness rule (no server socket or file outlives its purpose in a child). This
+document plans no sandboxing, trust tiers or confinement for non-Steel runners.
+
+**Decision**: the `steel` runner keeps `confine_process` as a Steel-runner
+extension, unchanged. *Today* (`yinz-steel/src/worker/server.rs`) it:
+
+- on Linux, disables core dumps with `PR_SET_DUMPABLE` 0 and closes descriptors
+  3 and above with `close_range`; if that syscall fails, for example on kernels
+  older than 5.9, it falls back to the close loop below;
+- on other platforms, closes descriptors 3 up to `_SC_OPEN_MAX` in a loop;
+- sets `RLIMIT_STACK` to 64 MiB and `RLIMIT_CORE` to 0 on every platform;
+- sets `RLIMIT_AS` to 1 GiB on every platform except macOS, which rejects the cap
+  when existing mappings already exceed it, so Steel has no address-space limit
+  on macOS;
+- clamps each limit to the existing hard limit.
+
+Owners: #391 (runner transport), #401 (runner handle), #404 (runner registry,
+configuration and spawn).
+
+## Manifest
+
+**Decision** (Q5): `plugin.kdl` describes non-Steel plugins only. Steel plugins
+keep their source declarations and get no manifest.
+
+| Field | Meaning | Status |
+|---|---|---|
+| `runner` | `exec`, or the name of a configured runner. | **Decision** |
+| `entrypoint` / `command` | Exactly one: `entrypoint` (a path inside the plugin root) for configured runners, `command` (program and arguments) for `exec`. | **Decision** |
+| `pane` | Absent: headless. `pane`: always declared. `pane unless key value`: declared unless the load configuration maps `key` to exactly `value`, mirroring `yinz-declare-pane-unless` (`yinz-steel/src/manifest.rs`). | **Decision** |
+| `workers` | Worker names, with the limits of [Named workers](#named-workers). | **Decision** |
+| `permissions` | The permission set (see [Permissions](#permissions)). | **Decision** |
+| `agent-provider` | A JSON file named by the manifest (Q6, #407). | **Decision** |
+| build step | Optional command run before start and before reload (#408). | **Decision** |
+
+**Decision** (Q2): Rust plugins use the `exec` runner plus the optional build
+step.
+
+**Decision**: every path in a manifest resolves inside the plugin root, or inside
+the pinned repository root for git locations.
+
+Location resolution (**Decision**): a manifest is selected only when the
+location names it explicitly. There is no automatic discovery.
+
+- `file:` — a location naming a file called `plugin.kdl`, or a directory
+  containing `plugin.kdl`, selects that manifest. A directory is not a valid
+  Scheme entrypoint today, so this adds no ambiguity. `.scm`, `.ss` and `.sld`
+  locations keep today's Steel path.
+- git — the alias or descriptor `entrypoint` names a relative path whose final
+  component is `plugin.kdl` inside the pinned repository root, for example
+  `entrypoint "plugin.kdl"` or `entrypoint "tools/plugin.kdl"`. The manifest's
+  directory is the plugin root.
+- An unspecified git entrypoint keeps today's `main.scm` default, applied at
+  parse time (`yinz-config/src/kdl/plugin_aliases.rs`,
+  `yinz-types/src/input/git_plugin.rs`). Existing aliases, their descriptors and
+  plugin identities are unchanged. A repository containing both `plugin.kdl` and
+  `main.scm` loads as Steel unless the alias names `plugin.kdl`. An explicitly
+  configured entrypoint always wins.
+- #405 widens the entrypoint gates (`GitPlugin::validate`, the git installer's
+  entrypoint check, `is_script_plugin`, `PluginConfig::from_run_plugin`) to
+  accept a file named exactly `plugin.kdl` alongside Scheme files.
+
+Owners: #403 (manifest parsing), #405 (location resolution and extension gates),
+#406 (manifest loading).
+
+## Permissions
+
+**Decision** (Q7): a non-Steel plugin declares its permissions in the manifest
+and receives exactly that set at load, without a prompt. Nothing is written to
+permissions.kdl.
+
+**Decision**: the host check is unchanged. A command outside the set is refused
+by the existing path (`dispatch` → `dispatch_command` →
+`check_command_permission` → `run_plugin_command`), which stays the single route
+for every runner.
+
+**Decision**: Steel plugins keep today's request and prompt flow.
+`permission-result` still delivers the outcome of runtime permission requests
+for every runner.
+
+Owners: #406 (granting at load), #407 (manifest permissions and the provider
+file).
+
+## Inventory of Scheme-specific couplings
+
+Every coupling listed under "Current state" in #388, with its disposition and
+owning issue.
+
+| Coupling | Where (today) | Disposition | Owner | Status |
+|---|---|---|---|---|
+| `yinz-async-enter` before each host-capable callback | `steel/mod.rs` (`with_runtime`) | Removed: the acting client travels on the call and each `HostCall` | #394 | **Decision** |
+| `yinz-async-enter` for each reply during the unload grace | `steel/mod.rs` (`dispose_with_cleanup`) | Removed: an `update` call carries the reply's acting client | #394 | **Decision** |
+| `yinz-async-retire` for owners without a recipient | `steel/mod.rs` (`with_runtime`) | Replaced by `retire-client` | #392 | **Decision** |
+| `yinz-async-retire` in `retire_render` | `steel/mod.rs` | Replaced by `retire-client` | #392 | **Decision** |
+| `yinz-async-poll` on tick | `steel/mod.rs` (`tick`) | Replaced by `tick` | #392 | **Decision** |
+| `yinz-async-poll` in the REPL | `steel/repl.rs` | Kept as a Steel-runner extension behind `eval` | #392 | **Decision** |
+| `yinz-async-unloaded` | `steel/mod.rs` | Replaced by `unload-status` | #392 | **Decision** |
+| `yinz-async-cancel` | `steel/mod.rs` | Replaced by `cancel` | #392 | **Decision** |
+| `yinz-async-permission` | `steel/mod.rs` | Replaced by `permission-result` | #392 | **Decision** |
+| `yinz-request-render` after load | `steel/mod.rs` (`load`) | Replaced by `load` `initial_render` and the `render_requested` result field | #395 | **Decision** |
+| `Output::Changed` render requests | `yinz-steel/src/worker/protocol.rs` | Replaced by `render_requested` | #395 | **Decision** |
+| `%async-loaded` read | `steel/mod.rs` (`with_runtime`) | Replaced by the `loaded` result field | #395 | **Decision** |
+| `yinz-worker-names` | `steel/workers.rs` | Replaced by a typed Steel-extension query; manifest `workers` for other runners | #393, #420 | **Decision** |
+| `yinz-pane-declared?` | `steel/workers.rs` | Replaced by a typed Steel-extension query; manifest `pane` for other runners | #393, #402 | **Decision** |
+| `yinz-worker-bind` | `steel/workers.rs` | Replaced by `Initialize` role `worker {name}` | #393 | **Decision** |
+| `yinz-worker-event` | `steel/workers.rs` | Replaced by worker `event` | #393 | **Decision** |
+| `yinz-worker-ready` | `steel/workers.rs` | Replaced by the `busy` result field | #393 | **Decision** |
+| `yinz-worker-message` | `steel/workers.rs` | Replaced by worker `message` | #393 | **Decision** |
+| `agent-provider` value read | `steel/agent_provider.rs` | Replaced by the manifest's JSON file for other runners; kept for Steel | #407 | **Decision** |
+| Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | Kept as a Steel-runner extension behind `eval` | #397, #401 | **Decision** |
+| `SourceRequest`/`SourceReply` and `ResolverRequest`/`ResolverReply` messages | `yinz-steel/src/worker/protocol.rs` | Made Steel-internal; not part of protocol v1 | #396 | **Decision** |
+| Five-round-trip callback (enter, call, output, logs, `%async-loaded`) | `steel/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Result` | #392, #395 | **Decision** |
+| `__yinz_runtime` command wrapper | `steel/mod.rs`, `yinz-steel/src/binary.rs`, `yinz-steel/src/async.scm` | Replaced by `HostCall` fields | #394 | **Decision** |
+| `SteelPlugin` named in five production files | `yinz-plugin-host` | Replaced by a runner handle | #401, #402 | **Decision** |
+| Hand-written byte-position tables | `yinz-types/src/compact_bytes.rs`, `yinz-steel/src/binary.rs` | Replaced by typed byte positions; codec moved out of Steel | #390 | **Decision** |
+| Untyped `DecodedResponse` | `yinz-plugin-host/src/response.rs` | Replaced by typed replies | #398 | **Decision** |
+| Hand-written PLUGIN_PROTOCOL.md | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Decision** |
+| Pre-load pane scan | `yinz-steel/src/manifest.rs`, plugin bridge | Kept as a Steel-runner extension; the manifest `pane` field for other runners | #402 | **Decision** |
+| Worker names read after evaluation | `steel/workers.rs` | Kept for Steel through a typed query; manifest `workers` for other runners | #393, #420 | **Decision** |
+| Agent provider read through the compilation worker | `yinz-plugin-authoring` | Kept for Steel; the manifest's JSON file for other runners | #407 | **Decision** |
+| Extension gates: `PluginConfig::from_run_plugin`, `is_script_plugin`, `main.scm` defaults | `yinz-config`, `yinz-plugin-authoring`, `yinz-types` | Widened to accept `plugin.kdl`; the `main.scm` default stays | #405, #414 | **Decision** |
+| `yinz-tile` depends on `yinz-runtime` | `yinz-tile` | Removed (#409). Per Q3, #206 splits `yinz-types` before the Rust SDK (#412) ships. | #409, #206, #412 | **Decision** |
+| SDK distribution mechanism | — | Follows the #206 split | #206, then #412 | **Open** (default: decided after #206) |
+| 80 native bindings, `yinz-ui-call`, `yinz-ui-pure` | `yinz-steel/src/ui/` | Kept as a Steel-runner extension; host answers for other runners | #419 | **Decision** |
+| Compilation-worker tooling (`yinz plugins check`, `format`, `write`, `edit`) | `yinz-plugin-authoring` | Kept as a Steel-runner extension; manifest check and listing for other runners | #414 | **Decision** |
+| `.test.scm` unit tests | Steel test runner | Kept Steel-only; Rust plugins use an in-memory host | #410, #411 | **Decision** |
+| `.integration.test.scm` session tests | Steel test runner | Kept for Steel; integration suites for other runners | #416 | **Decision** |
+| `yinz repl` | `steel/repl.rs`, CLI | Kept as a Steel-runner extension behind `eval` | #397, #401 | **Decision** |
+| `confine_process` | `yinz-steel/src/worker/server.rs` | Kept as a Steel-runner extension; host descriptor closing at spawn for other runners | #404 | **Decision** |
