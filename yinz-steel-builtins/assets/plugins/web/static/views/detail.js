@@ -637,6 +637,9 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, ope
     'aria-controls': 'detail-inspector', 'aria-expanded': String(types.includes(tasks.active)),
     'aria-disabled': tasks.busy ? 'true' : null,
   } : { 'aria-haspopup': 'dialog' };
+  // With a saved launch, Dupe and Fork open the Check-launch recovery task, so a
+  // busy task disables them like the other task openers.
+  const recoveryBlocked = tasks.column && tasks.busy && !!savedLaunch(env.session);
   return html`<div class="action-bar" ref=${bar}>
     <div role="toolbar" aria-label="Agent actions" class="action-toolbar" onKeyDown=${onKeyDown} onFocusIn=${onFocusIn}
       onFocusOut=${onFocusOut} onClickCapture=${onClickCapture}>
@@ -657,10 +660,10 @@ function ActionToolbar({ env, live, target, manage, interrupt, onTargetGone, ope
         <button type="button" class="button" ...${control('toolbar-move')} ...${opener('move')}
           onClick=${() => openTask({ type: 'move', agent: target })}>Move</button>
         <button type="button" class="button" ...${control('toolbar-dupe')}
-          aria-disabled=${launching ? 'true' : null} aria-busy=${launching && launch.operation === 'dupe' ? 'true' : null}
+          aria-disabled=${launching || recoveryBlocked ? 'true' : null} aria-busy=${launching && launch.operation === 'dupe' ? 'true' : null}
           onClick=${dupe}>Dupe</button>
         <button type="button" class="button" ...${control('toolbar-fork')} aria-expanded=${String(strip)}
-          aria-controls=${strip ? 'toolbar-fork-strip' : null} onClick=${fork}>Fork <span aria-hidden="true">▾</span></button>
+          aria-controls=${strip ? 'toolbar-fork-strip' : null} aria-disabled=${recoveryBlocked && !strip ? 'true' : null} onClick=${fork}>Fork <span aria-hidden="true">▾</span></button>
         ${strip ? html`<${ForkStrip} env=${env} kind=${target.kind} busy=${launching} tab=${tab}
           onChoose=${choose} onRetry=${() => focusNext('toolbar-fork')} onCancel=${closeStrip} />` : null}
         <button type="button" class="button button-danger" ...${control('toolbar-close')} ...${opener('close')}
@@ -684,7 +687,7 @@ function chooseTab(route, live) {
   return live && live.state === 'waiting' ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route, implicit, showBack, wide = false, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch, inspector = null }) {
+export function DetailView({ env, route, implicit, showBack, wide = false, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch, inspector = null, reportBusy }) {
   const peerRejected = peerStatus === 'rejected';
   const pane = useRef(null);
   const overflowButton = useRef(null);
@@ -960,8 +963,12 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const tasksBusy = taskLock.busy || !!inspector?.busy;
   const inspectorRef = useRef(inspector);
   inspectorRef.current = inspector;
-  useLayoutEffect(() => { inspectorRef.current?.reportBusy?.(taskLock.busy); }, [taskLock.busy]);
-  useLayoutEffect(() => () => inspectorRef.current?.reportBusy?.(false), []);
+  // The busy report reaches AgentPages at every tier: a DetailView stays mounted
+  // across 720 px, and a reply that settles on the other side must still clear it.
+  const reportBusyRef = useRef(reportBusy);
+  reportBusyRef.current = reportBusy;
+  useLayoutEffect(() => { reportBusyRef.current?.(taskLock.busy); }, [taskLock.busy]);
+  useLayoutEffect(() => () => reportBusyRef.current?.(false), []);
   // Each task starts without an earlier attempt's error. The lock itself stays
   // held until a pending reply settles, so no task here submits concurrently.
   useLayoutEffect(() => taskLock.reset(), [manageTask]);

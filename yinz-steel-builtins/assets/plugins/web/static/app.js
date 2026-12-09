@@ -400,7 +400,7 @@ function AgentPages({ route, env }) {
   const inspectorProps = wide ? {
     mode: desktop ? 'column' : 'drawer', open: inspectorOpen || startPanel, focus: ownInspector && inspector.focus,
     setOpen: setDetailInspectorOpen, consumeFocus: consumeInspectorFocus,
-    suspended: startPanel, claim: claimInspector, startClaim, busy: anyBusy, reportBusy: setDetailBusy,
+    suspended: startPanel, claim: claimInspector, startClaim, busy: anyBusy,
   } : null;
   const startSheet = startForm ? html`<${StartSheet} key=${startForm.id} env=${env}
     groupKey=${startForm.activeGroup ? undefined : desktop ? livePageKey : startForm.groupKey}
@@ -435,7 +435,8 @@ function AgentPages({ route, env }) {
       groupKey=${wide ? selected?.key : detailGroupKey}
       setWaitingForLaunch=${setDetailWait} reportRetarget=${visit.retarget}
       storedSource=${storedSource} peerStatus=${status} rejectPeer=${rejectPeer} verifiedPeer=${verifiedPeer} list=${state}
-      refreshAgents=${refresh} agentsRequestId=${agentsRequestId} inspector=${inspectorProps} />`}
+      refreshAgents=${refresh} agentsRequestId=${agentsRequestId} inspector=${inspectorProps}
+      reportBusy=${setDetailBusy} />`}
     ${startSheet}
   </div>`;
 }

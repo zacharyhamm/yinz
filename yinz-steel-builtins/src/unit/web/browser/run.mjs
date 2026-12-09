@@ -9979,6 +9979,114 @@ async function inspectorTasksResize(open) {
   check(await page.evaluate(() => document.getElementById('detail-inspector').getBoundingClientRect().width >= 280), 'a band change hid the Move task');
 }
 
+// A DetailView stays mounted across 720px, so its busy report must reach AgentPages
+// at every tier: a Move that settles on the other side releases the other openers.
+async function inspectorTasksBusyAcrossPhone(open) {
+  const selectMove = async (move) => {
+    await move.getByLabel('Group', { exact: true }).selectOption('4');
+    await move.getByLabel('Tab', { exact: true }).selectOption('other');
+  };
+  {
+    // Held at the split tier, settled on a phone.
+    const { page, fx } = await open({ viewport: { width: 844, height: 390 } });
+    await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+    fx.rows = [row(fx, AGENT_ID, 'busy')];
+    await openDetail(page);
+    await page.locator('.action-toolbar').waitFor();
+    await page.click('#toolbar-move');
+    const move = page.locator('#sheet-move');
+    await selectMove(move);
+    fx.fail.set('/api/agent/move', { mode: 'hold', times: 1 });
+    await move.getByRole('button', { name: 'Move agent', exact: true }).click();
+    await until('split Move in flight', () => fx.held.length === 1);
+    check(!await exists(page, '#start-agent'), '+ Start agent stayed available during a split Move');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('#detail-back').waitFor();
+    await fx.held.shift().fulfill({ status: 200, json: { ok: true } });
+    await textUntil(page, '#toast', 'Agent moved.', 'the Move settles on a phone');
+    await until('the Move sheet closes on a phone', async () => !await exists(page, '#sheet-move'));
+    // The same DetailView at 1280px: nothing is in flight, so nothing waits.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.locator('.action-toolbar').waitFor();
+    await until('the desktop openers are idle after the phone reply', async () =>
+      await page.getAttribute('#inspector-toggle', 'aria-disabled') !== 'true' && !await page.locator('#start-agent').isDisabled()
+        && await page.getAttribute('#toolbar-close', 'aria-disabled') !== 'true');
+    await page.click('#toolbar-close');
+    await page.locator('#task-close-agent').waitFor();
+    await page.locator('#task-close-agent').focus();
+    await page.keyboard.press('Escape');
+    await until('Close returns to Info', async () => !await exists(page, '#task-close-agent'));
+    // Back on a phone, the list offers + Start agent again.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.click('#detail-back');
+    await page.locator('#list-header #start-agent').waitFor();
+    await page.click('#list-header #start-agent');
+    await sheetReady(page, 'sheet-start', 'phone Start after a Move settled across 720px');
+  }
+  {
+    // Held on a phone, still in flight at 1280px.
+    const { page, fx } = await open({ viewport: { width: 390, height: 844 } });
+    await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+    fx.rows = [row(fx, AGENT_ID, 'busy')];
+    await openDetail(page);
+    await page.click('#overflow-button');
+    await page.click('#action-move');
+    const move = page.locator('#sheet-move');
+    await selectMove(move);
+    fx.fail.set('/api/agent/move', { mode: 'hold', times: 1 });
+    await move.getByRole('button', { name: 'Move agent', exact: true }).click();
+    await until('phone Move in flight', () => fx.held.length === 1);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.locator('#task-move').waitFor();
+    await until('a phone Move keeps the desktop openers waiting', async () =>
+      await page.locator('#start-agent').isDisabled() && await page.getAttribute('#inspector-toggle', 'aria-disabled') === 'true'
+        && await page.getAttribute('#toolbar-close', 'aria-disabled') === 'true');
+    await page.click('#start-agent', { force: true });
+    await nextFrame(page);
+    check(await exists(page, '#task-move') && !await exists(page, '#task-start'), 'Start replaced a Move held since the phone');
+    await fx.held.shift().fulfill({ status: 200, json: { ok: true } });
+    await textUntil(page, '#toast', 'Agent moved.', 'the phone Move settles at 1280px');
+    await until('the desktop openers are idle after the reply', async () =>
+      !await page.locator('#start-agent').isDisabled() && await page.getAttribute('#inspector-toggle', 'aria-disabled') !== 'true');
+  }
+}
+
+// With a saved launch, Dupe and Fork open Check-launch recovery; a busy task disables
+// them like Move and Close instead of leaving them silently inert.
+async function inspectorTasksBusyRecovery(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await noModalEver(page);
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  fx.rows = [row(fx, AGENT_ID, 'busy')];
+  await openList(page);
+  await page.locator('.action-toolbar').waitFor();
+  const disabled = async (id) => await page.getAttribute('#' + id, 'aria-disabled') === 'true';
+  check(!await disabled('toolbar-dupe') && !await disabled('toolbar-fork'), 'Dupe or Fork disabled while idle');
+  await page.click('#start-agent');
+  const task = page.locator('#task-start');
+  await fillStart(task);
+  fx.fail.set('/api/agent/launch', { mode: 'hold', times: 1 });
+  await task.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await until('Start in flight', () => fx.held.length === 1);
+  check(await savedPendingLaunch(page) !== null, 'Start did not save its launch before the request');
+  await until('Dupe and Fork wait for the Start', async () => await disabled('toolbar-dupe') && await disabled('toolbar-fork')
+    && await disabled('toolbar-move') && await disabled('toolbar-close'));
+  // aria-disabled controls stay clickable; they must do nothing.
+  await page.click('#toolbar-dupe', { force: true });
+  await page.click('#toolbar-fork', { force: true });
+  await nextFrame(page);
+  check(await exists(page, '#task-start') && !await exists(page, '#toolbar-fork-strip')
+    && fx.count('/api/agent/dupe') === 0 && fx.count('/api/agent/fork') === 0, 'a busy Start let Dupe or Fork act');
+  fx.releaseHeld();
+  await textUntil(page, '#task-start [role=alert]', 'Cannot reach', 'held Start fails in place');
+  await until('Dupe and Fork are enabled once the Start settles', async () => !await disabled('toolbar-dupe') && !await disabled('toolbar-fork'));
+  check(await savedPendingLaunch(page) !== null, 'the unknown Start outcome lost its saved launch');
+  await page.click('#toolbar-dupe');
+  await taskReady(page, 'task-start', 'Start agent', 'Dupe with the saved launch opens recovery');
+  check(fx.count('/api/agent/dupe') === 0, 'Dupe with a saved launch posted a new launch');
+  await noModalSeen(page, 'busy recovery openers');
+}
+
 async function main() {
   browser = await firefox.launch({ headless: true });
   console.log(`yinz web browser checks: Firefox ${browser.version()} via Playwright (PLAYWRIGHT_BROWSERS_PATH set), server ${ORIGIN}`);
@@ -10109,6 +10217,8 @@ async function main() {
   await scenario('inspector tasks: tabs, skip link and one task at a time', inspectorTasksTabs);
   await scenario('inspector tasks: Dupe and Fork Check launch recovery', inspectorTasksRecovery);
   await scenario('inspector tasks: state across 1100px and band changes', inspectorTasksResize);
+  await scenario('inspector tasks: busy lock across 720px', inspectorTasksBusyAcrossPhone);
+  await scenario('inspector tasks: busy lock disables Dupe and Fork recovery', inspectorTasksBusyRecovery);
   await scenario('inspector tasks: Start in active group after destination closes', (open) => manageClosedLaunchGroup(open, false, 1280));
   await scenario('Agents scoped peer retry through cache loss', scopedPeerRetry);
   await scenario('Agents scoped draft recovery after first lookup failure', scopedPeerInitialLookupFailure);

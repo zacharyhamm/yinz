@@ -460,7 +460,9 @@ plugin configuration or secrets.
   column. Start with no agent shown uses the inspector column alone. Escape,
   **Cancel** or **← Info** returns to Info; nothing in a task can be dismissed,
   and other tasks and tabs cannot replace it, while its request is in flight.
-  One task is shown at a time: opening another task, a Reader, Keys or Prompts
+  Their openers, including Dupe and Fork while they open **Check launch**,
+  show as unavailable until the request settles, even if the window is
+  resized across 720 or 1100 CSS pixels meanwhile. One task is shown at a time: opening another task, a Reader, Keys or Prompts
   replaces an idle one, and hiding the inspector ends it. When a task ends,
   focus returns to the control that opened it. Phones and 720-1099 CSS pixels
   keep the sheets, and Back closes them as before.
