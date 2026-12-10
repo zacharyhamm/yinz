@@ -87,6 +87,11 @@ Each refusal below happens before any installation is published:
   the build is refused before preparation with
   `client N does not support source updates; no installation was published`.
   Close that window, or reopen it from a current build, and retry.
+- A `--remote HOST` window from a build before #260 does not take part at all: its
+  opening advertises neither native participation nor source updates. It is refused
+  with the same messages as an older window, before the build or before preparation.
+  Close it, or reopen it from a current build with `yinz terminal --remote HOST --
+  SESSION`, and retry.
 - A pinned source older than native source-update support cannot restart a native
   window, because its successor could not attest its source identity. Before
   publication, the coordinator reads the staged executable's capabilities and stops
@@ -96,7 +101,9 @@ Each refusal below happens before any installation is published:
 - A remote native window needs a staged image with remote native resume (#260).
   An older one is refused before publication, on every channel, with `the staged
   release cannot restart remote native window client N: it predates remote native
-  updates; no installation was published`.
+  updates; no installation was published. Close or detach that remote window, or update
+  to a release or source that includes remote native updates, then retry`. A source
+  that includes remote native updates is one from #260 onwards.
 - An embedded, `--record`, `--duration-secs` or `--headless` window never
   advertises source updates, by design. It is refused with the same
   messages as an older window: before the build if it is attached when the

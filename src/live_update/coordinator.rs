@@ -1220,7 +1220,9 @@ pub(super) fn require_native_support(
     {
         bail!(
             "the staged release cannot restart remote native window client {}: it predates \
-             remote native updates; no installation was published",
+             remote native updates; no installation was published. Close or detach that \
+             remote window, or update to a release or source that includes remote native \
+             updates, then retry",
             client.id
         );
     }

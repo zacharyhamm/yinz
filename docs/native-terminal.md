@@ -2148,15 +2148,19 @@ do not participate:
 - windows embedded in another host, including forwards they own (`run_forwarded`);
 - `--record` and `--duration-secs` openings;
 - `--headless` attachments, which open no window;
-- windows from builds without native restart (before #257).
+- windows from builds without native restart (before #257);
+- `--remote HOST` windows from builds without remote native updates (before #260).
+  Their openings never advertise the native participant revision, so they take the
+  outcomes below. Reopen such a window with a current build, `yinz terminal --remote
+  HOST -- SESSION`, and it takes part.
 
 What a non-participating window does to an update depends on the channel:
 
 | Update | Non-participating native window |
 |---|---|
-| Stable | Disconnected from the session during preparation, like any client without update support. The rest of the session updates. Reopen the window afterwards. |
-| Prerelease | The update refuses up front, before anything is prepared: `client N does not support prerelease updates; update it manually first`. Close or update that window, then retry. |
-| Local source (#259) | A window attached when the operation starts stops it before the build: `client N must be upgraded before a source update`. A window that attaches during the build is refused before preparation: `client N does not support source updates; no installation was published`. Nothing is published either way. Embedded, recording and headless windows never advertise source updates, so reopening them does not help. Detach that window, run the update from a local native window or an ANSI `yinz attach`, and retry. Reopen a local window from an older build with a current build. See [Native windows](SOURCE_UPDATES.md#native-windows). |
+| Stable | Disconnected from the session during preparation, like any client without update support. The rest of the session updates. Reopen the window afterwards; a remote window from before #260 reopened with the updated build takes part in later updates. |
+| Prerelease | The update refuses up front, before anything is prepared: `client N does not support prerelease updates; update it manually first`. Close or update that window, then retry. A remote window from before #260 can be reopened with a current build instead. |
+| Local source (#259) | A window attached when the operation starts stops it before the build: `client N must be upgraded before a source update`. A window that attaches during the build is refused before preparation: `client N does not support source updates; no installation was published`. Nothing is published either way. Embedded, recording and headless windows never advertise source updates, so reopening them does not help. Detach that window, run the update from a local native window or an ANSI `yinz attach`, and retry. Reopen a local or remote window from an older build (a remote one from before #260) with a current build. See [Native windows](SOURCE_UPDATES.md#native-windows). |
 
 On Linux the restart carries the clipboard publisher lease (see "Publisher lease across
 replacement"). On macOS, release updates are enabled and the restart is lease-free. A
@@ -2184,6 +2188,13 @@ The promoted attachment keeps the forward as its own, advertises
 `native_remote_participant` again, so a later update still restarts it remotely, and
 replaces a lost forward as the launched window does. Signals end the successor as they
 end a launched remote window.
+
+The successor prepares that forward before it opens its window, so no window is shown
+while it connects: the old window closes at exec, and the successor's window appears
+once its forward is ready, or opens into the reconnecting overlay if preparation fails.
+On a slow link that gap can last up to the 24-second budget, with nothing to cancel from
+but signals. Do not relaunch the window by hand during it. Showing the connecting state
+during successor preparation is tracked as Agenda yinz #440.
 
 A lost forward during an update reconnects to the session's name, never to the source's
 `.retired-<operation>` name, which commit ends. A loss while the restart is capturing,
@@ -2218,8 +2229,12 @@ A session name that needs quoting is quoted inside the remote command as well, f
 A staged image without remote native resume (from before #260) is refused before
 publication on every channel when a remote native window takes part: `the staged
 release cannot restart remote native window client N: it predates remote native
-updates; no installation was published`. The check uses the server's staged image; the
-window's installation stages the same release or pinned source on its own host.
+updates; no installation was published. Close or detach that remote window, or update
+to a release or source that includes remote native updates, then retry`. This happens,
+for example, when rolling back or pinning an older release or source; any release or
+source from #260 onwards includes remote native updates. The check uses the server's
+staged image; the window's installation stages the same release or pinned source on its
+own host.
 Installations on a different architecture from the server are not validated.
 
 The Docker SSH acceptance (`src/unit/sequential_update_ssh_native.rs`) runs the production

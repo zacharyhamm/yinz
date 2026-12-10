@@ -283,7 +283,9 @@ fn staged_update_refuses_to_publish_an_image_without_remote_native_support_over_
         assert_eq!(
             refusal.to_string(),
             "the staged release cannot restart remote native window client 2: it predates \
-             remote native updates; no installation was published"
+             remote native updates; no installation was published. Close or detach that \
+             remote window, or update to a release or source that includes remote native \
+             updates, then retry"
         );
     }
     // A local native window alone, a disconnected remote window, a remote client that is not a
