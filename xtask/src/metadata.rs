@@ -2,7 +2,7 @@
 use anyhow::Context;
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
-use xshell::{cmd, Shell};
+use xshell::{cmd, Cmd, Shell};
 
 /// Get cargo metadata for the workspace
 pub fn get_cargo_metadata(sh: &Shell) -> anyhow::Result<Value> {
@@ -22,16 +22,20 @@ pub fn check_dependency_boundaries(sh: &Shell, workspace: &Path) -> anyhow::Resu
     let cargo = crate::cargo().context("Failed to find cargo executable")?;
     // Select each library separately so other workspace members cannot enable its features.
     for root in ["yinz-tile", "yinz-tile-markdown"] {
-        let package_format = "{p}";
-        let tree = cmd!(
-            sh,
-            "{cargo} tree --locked -p {root} --edges normal,build --target all --prefix none --format {package_format} --color never"
-        )
-        .read()
-        .with_context(|| format!("Failed to resolve the {root} plugin dependency graph"))?;
+        let tree = dependency_tree_command(sh, &cargo, root, "normal,build")
+            .read()
+            .with_context(|| format!("Failed to resolve the {root} plugin dependency graph"))?;
         validate_plugin_graph(root, &tree)?;
     }
     Ok(())
+}
+
+fn dependency_tree_command<'a>(sh: &'a Shell, cargo: &Path, root: &str, edges: &str) -> Cmd<'a> {
+    let package_format = "{p}";
+    cmd!(
+        sh,
+        "{cargo} tree --locked -p {root} --edges {edges} --target all --prefix none --format {package_format} --color never"
+    )
 }
 
 const PLUGIN_FORBIDDEN_DEPENDENCIES: &[&str] = &[
@@ -46,22 +50,36 @@ const PLUGIN_FORBIDDEN_DEPENDENCIES: &[&str] = &[
 ];
 
 fn validate_plugin_graph(root: &str, tree: &str) -> anyhow::Result<()> {
+    validate_resolved_graph(
+        root,
+        tree,
+        "plugin dependency graph",
+        PLUGIN_FORBIDDEN_DEPENDENCIES,
+    )
+}
+
+fn validate_resolved_graph(
+    root: &str,
+    tree: &str,
+    graph: &str,
+    deny_list: &[&str],
+) -> anyhow::Result<()> {
     let package_names: BTreeSet<_> = tree
         .lines()
         .filter_map(|line| line.split_whitespace().next())
         .collect();
     anyhow::ensure!(
         package_names.contains(root),
-        "Cargo tree did not list {root} in its plugin dependency graph"
+        "Cargo tree did not list {root} in its {graph}"
     );
 
     let forbidden: Vec<_> = package_names
         .into_iter()
-        .filter(|name| PLUGIN_FORBIDDEN_DEPENDENCIES.contains(name))
+        .filter(|name| deny_list.contains(name))
         .collect();
     anyhow::ensure!(
         forbidden.is_empty(),
-        "{root} plugin dependency graph contains forbidden packages: {}",
+        "{root} {graph} contains forbidden packages: {}",
         forbidden.join(", ")
     );
     Ok(())
@@ -476,7 +494,8 @@ const TEST_ONLY_FEATURES: &[&str] = &["test-support"];
 /// Crates that must build no guest-language engine and nothing that links one.
 /// `yinz-plugin-authoring` reaches the interpreter only through the compilation worker subprocess,
 /// and Agent's native tests check plugin sources through it without waiting for the plugin host.
-const ENGINE_FREE: &[&str] = &["yinz-plugin-authoring"];
+/// `yinz-config` provides the manifest validator to consumers without pulling in an engine.
+const ENGINE_FREE: &[&str] = &["yinz-plugin-authoring", "yinz-config"];
 const ENGINES: &[&str] = &[
     "yinz-steel",
     "steel-core",

@@ -221,6 +221,7 @@ fn engine_free_crates_reject_engines_directly_and_through_workspace_crates() {
         ("yinz-runtime", "steel-core", "build", Some(AUTHORING)),
         ("yinz-runtime", "deno_ast", "build", Some(AUTHORING)),
         ("yinz-types", "yinz-bus", "normal", Some(AUTHORING)),
+        ("yinz-config", "yinz-steel", "dev", Some("yinz-config")),
         // A dependency's dev-dependencies are not built.
         ("yinz-runtime", "deno_core", "dev", None),
     ] {
@@ -253,6 +254,40 @@ fn engine_free_crates_reject_engines_directly_and_through_workspace_crates() {
 #[test]
 fn current_workspace_respects_dependency_boundaries() {
     check_dependency_boundaries(&Shell::new().unwrap(), &crate::project_root()).unwrap();
+}
+
+#[test]
+fn resolved_yinz_config_graph_is_engine_free() {
+    let sh = Shell::new().unwrap();
+    let _dir = sh.push_dir(crate::project_root());
+    let cargo = crate::cargo().unwrap();
+    let root = "yinz-config";
+    let query = dependency_tree_command(&sh, &cargo, root, "normal,build,dev");
+    let tree = query
+        .read()
+        .context("Failed to resolve the yinz-config dependency graph")
+        .unwrap();
+    let command: std::process::Command = query.into();
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        [
+            "tree",
+            "--locked",
+            "-p",
+            "yinz-config",
+            "--edges",
+            "normal,build,dev",
+            "--target",
+            "all",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+            "--color",
+            "never",
+        ]
+    );
+    validate_resolved_graph(root, &tree, "engine-free dependency graph", ENGINES).unwrap();
 }
 
 #[test]

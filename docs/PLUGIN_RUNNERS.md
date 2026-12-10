@@ -1,10 +1,10 @@
 # Plugin runners and protocol v1
 
 This document is the design contract for the plugin-runners program (#388).
-Issues #390 to #420 implement it. **None of it is implemented yet.** Today every
-plugin is a Steel Scheme module, and Steel plugins keep working exactly as
-[PLUGINS.md](PLUGINS.md) describes. The runner-author walk-through and examples
-belong to #418.
+The [typed manifest validator](#manifest) and the
+[widget dependency boundary](#rust-widgets-in-a-runner) are in place. Non-Steel
+plugin loading follows in the staged work below. Steel plugins keep working as
+[PLUGINS.md](PLUGINS.md) describes. The runner-author walk-through belongs to #418.
 
 A *runner* is a supervised child process that runs one plugin instance or one
 named worker of that instance. The host talks to it over the protocol below.
@@ -137,8 +137,8 @@ sends it once per process.
 |---|---|---|
 | `plugin` | Identity: plugin id, location (as configured) and generation. A worker's generation is its own, distinct from its parent's and siblings'. | **Decision** |
 | `role` | `parent`, or `worker {name}`. | **Decision** |
-| `entry` | Absolute entry path: the Scheme entrypoint for Steel, the manifest `entrypoint` for configured runners, absent for `exec`. | **Decision** |
-| `root` | Plugin root: the entrypoint directory, the pinned repository root for git locations, or the manifest's directory. | **Decision** |
+| `entry` | For Steel, the absolute Scheme entrypoint. For configured runners, the absolute path resolved from the manifest's `entrypoint` relative to the selected manifest directory. Absent for `exec`. | **Decision** |
+| `root` | For Steel, the Scheme entrypoint directory or the pinned repository root for Git locations. For non-Steel runners, the selected manifest directory, which is also their working directory and base for relative manifest paths. A separate pinned Git root supplies containment for Git manifests. | **Decision** |
 | `server` | Server metadata supplied by the host (today `Operation::Metadata`, sent separately after `Ready`). | **Decision** |
 | `runner` | Runner payload, opaque to the host. The Steel payload carries its source-root and builtin-directory settings. | **Decision** |
 
@@ -364,10 +364,12 @@ addressed to a worker generation reach only that worker. The host drops stale
 ones.
 
 **Decision**: worker names come from the manifest `workers` list for non-Steel
-plugins (#420). Steel plugins declare them in source and the host reads them
-with a typed Steel-extension query after evaluation that replaces
-`yinz-worker-names` (#393). At most 16 workers per plugin; each name is 1 to 128
-bytes.
+plugins (#420). Each manifest list has at most 16 distinct names of 1–128 UTF-8
+bytes each. Names are unique by their exact decoded strings, so each name
+addresses one worker. Steel plugins declare workers in source and the host reads
+them with a typed Steel-extension query after evaluation that replaces
+`yinz-worker-names` (#393). The limit remains 16 workers per plugin, with names
+of 1–128 bytes.
 
 ### Worker-role operations
 
@@ -487,7 +489,7 @@ Spawn contract:
 | argv | configured runner: its command and arguments, followed by the plugin entry path. `exec`: the manifest command and its arguments. `steel`: the server binary with the worker argument, as today. | **Decision** |
 | environment | The server's environment, inherited without clearing, for every kind, as the Steel worker inherits it today. | **Decision** |
 | Yinz-specific variables | Whether the host adds any (for example the plugin id). | **Open** (default: none; settled by #404) |
-| working directory | `exec` and configured runners: the plugin root (a new rule for new kinds). `steel`: unchanged, it inherits the server's working directory. | **Decision** |
+| working directory | `exec` and configured runners use the selected manifest directory, also the base for relative manifest paths. `steel` inherits the server's working directory. | **Decision** |
 | stdio | stdin and stdout carry frames; stderr carries diagnostics. | **Decision** |
 | descriptors | For `exec` and configured runners the host closes every inherited descriptor above 2 at spawn. This is a new host-side rule; today only the Steel worker closes its own. | **Decision** |
 
@@ -519,19 +521,36 @@ keep their source declarations and get no manifest.
 
 | Field | Meaning | Status |
 |---|---|---|
-| `runner` | `exec`, or the name of a configured runner. | **Decision** |
-| `entrypoint` / `command` | Exactly one: `entrypoint` (a path inside the plugin root) for configured runners, `command` (program and arguments) for `exec`. | **Decision** |
-| `pane` | Absent: headless. `pane`: always declared. `pane unless key value`: declared unless the load configuration maps `key` to exactly `value`, mirroring `yinz-declare-pane-unless` (`yinz-steel/src/manifest.rs`). | **Decision** |
-| `workers` | Worker names, with the limits of [Named workers](#named-workers). | **Decision** |
-| `permissions` | The permission set (see [Permissions](#permissions)). | **Decision** |
-| `agent-provider` | A JSON file named by the manifest (Q6, #407). | **Decision** |
-| build step | Optional command run before start and before reload (#408). | **Decision** |
+| `runner` | One nonempty string, either `"exec"` or a configured runner name. Names are case-sensitive. `"steel"` uses a Scheme entry file. | **Decision** |
+| `entrypoint` / `command` | Exactly one. Configured runners use `entrypoint "<relative file path>"` relative to the selected manifest directory, within the applicable containment root. `exec` uses `command "<program>" "<arg>"...`. | **Decision** |
+| `pane` | Omit for a headless plugin. Use bare `pane` to always declare a pane, or `pane unless="<key>" value="<value>"` to declare it unless the load configuration maps the key to that exact value. The properties may appear in either order. | **Decision** |
+| `workers` | An optional list of at most 16 string names of 1–128 UTF-8 bytes each, unique by exact decoded name. See [Named workers](#named-workers). | **Decision** |
+| `permissions` | An optional list of canonical `PermissionType` names such as `"ReadFiles"` and `"PluginData"`. See [Permissions](#permissions). | **Decision** |
+| `agent-provider` | Optional `agent-provider "<relative file path>"` naming a JSON file (Q6, #407). | **Decision** |
+| `build` | Optional `build "<program>" "<arg>"...` to run before start and reload (#408). | **Decision** |
+| `name` / `version` | Optional metadata, one string per node. | **Decision** |
 
-**Decision** (Q2): Rust plugins use the `exec` runner plus the optional build
-step.
+**Decision**: the manifest is flat. Live declarations may appear in any order.
+Each field may appear once. The validator rejects unknown nodes, child blocks,
+type annotations and properties outside the conditional pane form. Omitted and
+bare `workers` and `permissions` produce empty lists.
 
-**Decision**: every path in a manifest resolves inside the plugin root, or inside
-the pinned repository root for git locations.
+**Decision**: the selected manifest directory is the working directory and
+relative path base for non-Steel plugins, including path-based build programs.
+It also supplies the containment boundary for local plugin declarations. Git
+declarations use the pinned repository root as their containment boundary.
+For `tools/plugin.kdl` in a pinned Git checkout, `./plugin.py` starts in `tools`
+and `../shared/plugin.py` can resolve into a sibling directory inside the same
+pinned repository.
+
+**Decision**: relative file declarations use Unix slashes and retain their
+decoded spelling, including interior dot and parent components, repeated
+separators and literal backslashes. A path must be nonempty, contain no NUL,
+and have neither a leading nor trailing slash nor a final `.` or `..` component.
+A slashless program in `command` or `build` names a program to look up. A program
+containing a slash is a relative file declaration. Programs must be nonempty
+and differ from `.` and `..`. All argv tokens must be NUL-free. Arguments keep
+their order and spelling, including empty strings and strings containing spaces.
 
 Location resolution (**Decision**): a manifest is selected only when the
 location names it explicitly. There is no automatic discovery.
@@ -540,23 +559,73 @@ location names it explicitly. There is no automatic discovery.
   containing `plugin.kdl`, selects that manifest. A directory is not a valid
   Scheme entrypoint today, so this adds no ambiguity. `.scm`, `.ss` and `.sld`
   locations keep today's Steel path.
-- git — the alias or descriptor `entrypoint` names a relative path whose final
+- Git — the alias or descriptor `entrypoint` selects a relative path whose final
   component is `plugin.kdl` inside the pinned repository root, for example
-  `entrypoint "plugin.kdl"` or `entrypoint "tools/plugin.kdl"`. The manifest's
-  directory is the plugin root.
-- An unspecified git entrypoint keeps today's `main.scm` default, applied at
+  `entrypoint "plugin.kdl"` or `entrypoint "tools/plugin.kdl"`. This selector
+  chooses the manifest. The manifest's own `entrypoint` names the file to launch.
+- An unspecified Git entrypoint keeps today's `main.scm` default, applied at
   parse time (`yinz-config/src/kdl/plugin_aliases.rs`, and
   `git_plugin_from_descriptor` in `yinz-plugin-location/src/git_plugin.rs`).
   Existing aliases, their descriptors and plugin identities are unchanged. A
   repository containing both `plugin.kdl` and `main.scm` loads as Steel unless
   the alias names `plugin.kdl`. An explicitly configured entrypoint always wins.
 - #405 widens the entrypoint gates (`validate_git_plugin` in
-  `yinz-plugin-location/src/git_plugin.rs`, the git installer's entrypoint
+  `yinz-plugin-location/src/git_plugin.rs`, the Git installer's entrypoint
   check, `is_script_plugin`, `PluginConfig::from_run_plugin`) to accept a file
-  named exactly `plugin.kdl` alongside Scheme files.
+  named exactly `plugin.kdl` alongside Scheme files. It passes #453 the selected
+  manifest path with its final component intact and the pinned Git root
+  separately. The Scheme install helper canonicalizes the entire entrypoint
+  path today. The manifest reader needs the selected final component to apply
+  its file-opening policy.
 
-Owners: #403 (manifest parsing), #405 (location resolution and extension gates),
-#406 (manifest loading).
+#403 provides the engine-free `yinz_config::plugin_manifest::validate_manifest`
+API. It borrows the caller's parsed KDL document and returns owned typed
+declarations, including validated permission names, or a structured error with
+the supplied source path, decoded field, expected form and an AST byte span
+when available. The caller retains the AST. Workspace checks cover the
+validator crate's declared dependencies and its resolved engine-free graph.
+
+#457 owns bounded text parsing and syntax diagnostics. #453 owns opening and
+reading manifest files, filesystem validation and containment. #404 looks up
+and spawns runners, #406 loads plugins and grants permissions, #407 interprets
+provider files, and #420 starts and routes named workers. A build (#408) may
+create the launch target. #406 re-resolves the launch path after the build,
+including when a launch target already existed.
+
+### Configured runner example
+
+This manifest requires a configured runner named `python` that speaks the runner
+protocol and a `plugin.py` file alongside `plugin.kdl`. The provider declaration
+names a companion JSON file in the same directory.
+
+```kdl
+runner "python"
+entrypoint "./plugin.py"
+pane unless="view" value="headless"
+workers "index" "refresh"
+permissions "ReadFiles" "PluginData"
+agent-provider "./provider.json"
+name "Project tools"
+version "1.0"
+```
+
+### Exec with build example
+
+**Decision** (Q2): Rust plugins use the `exec` runner plus the optional build
+step. This example requires Cargo on the server's program search path and a
+Rust project in the manifest directory with a binary target named `my-plugin`.
+The binary speaks the runner protocol and the build writes it under
+`target/release/`.
+
+```kdl
+runner "exec"
+command "./target/release/my-plugin" "--mode" "stdio"
+build "cargo" "build" "--release" "--bin" "my-plugin"
+pane
+permissions "ReadApplicationState"
+name "My plugin"
+version "1.0"
+```
 
 ## Permissions
 
@@ -573,8 +642,8 @@ for every runner.
 `permission-result` still delivers the outcome of runtime permission requests
 for every runner.
 
-Owners: #406 (granting at load), #407 (manifest permissions and the provider
-file).
+#403 validates the declared permission names, #406 grants the permissions at
+load and #407 interprets the separate agent-provider file.
 
 ## Inventory of Scheme-specific couplings
 
