@@ -199,8 +199,10 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-tile-markdown",
             "yinz-types",
             "agent-proto",
+            "yinz-plugin-protocol",
         ],
     ),
+    ("yinz-plugin-protocol", &["yinz-types"]),
     (
         "yinz-plugin-authoring",
         &[
@@ -355,6 +357,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-steel-builtins",
             "yinz-steel",
             "yinz-plugin-authoring",
+            "yinz-plugin-protocol",
             "yinz-ipc",
             "yinz-session",
             "yinz-process",
@@ -495,7 +498,8 @@ const TEST_ONLY_FEATURES: &[&str] = &["test-support"];
 /// `yinz-plugin-authoring` reaches the interpreter only through the compilation worker subprocess,
 /// and Agent's native tests check plugin sources through it without waiting for the plugin host.
 /// `yinz-config` provides the manifest validator to consumers without pulling in an engine.
-const ENGINE_FREE: &[&str] = &["yinz-plugin-authoring", "yinz-config"];
+/// `yinz-plugin-protocol` provides command decoding and byte positions to runners and SDKs.
+const ENGINE_FREE: &[&str] = &["yinz-plugin-authoring", "yinz-config", "yinz-plugin-protocol"];
 const ENGINES: &[&str] = &[
     "yinz-steel",
     "steel-core",

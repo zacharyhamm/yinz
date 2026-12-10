@@ -7495,6 +7495,7 @@ dependencies = [
  "yinz-ipc",
  "yinz-key-codec",
  "yinz-plugin-authoring",
+ "yinz-plugin-protocol",
  "yinz-process",
  "yinz-routing",
  "yinz-runtime",
@@ -7519,6 +7520,16 @@ dependencies = [
  "shellexpand",
  "url",
  "yinz-layout-types",
+]
+
+[[package]]
+name = "yinz-plugin-protocol"
+version = "0.1.2-alpha.39"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "serde_json",
+ "yinz-types",
 ]
 
 [[package]]
@@ -7817,6 +7828,7 @@ dependencies = [
  "unicode-width 0.2.2",
  "url",
  "yinz-config",
+ "yinz-plugin-protocol",
  "yinz-runtime",
  "yinz-tile",
  "yinz-tile-markdown",

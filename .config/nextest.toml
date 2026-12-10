@@ -82,6 +82,12 @@ priority = 50
 fail-fast = false
 slow-timeout = { period = "15s", terminate-after = 4 }
 
+# A 64 MiB numeric byte array occupies several GiB as an owned JSON Value.
+[[profile.unit.overrides]]
+filter = 'package(yinz-plugin-protocol) & test(/^legacy_wire_tests::large_/)'
+threads-required = "num-test-threads"
+priority = 100
+
 # These subprocesses exercise the production one-second hook deadline.
 # Competing tests can exhaust it during reporting or delay parent wall-clock observations.
 [[profile.unit.overrides]]

@@ -122,6 +122,7 @@ members = [
     "yinz-tab",
     "yinz-plugin-host",
     "yinz-plugin-authoring",
+    "yinz-plugin-protocol",
     "yinz-process",
     "yinz-process-api",
     "yinz-codex",
@@ -199,6 +200,7 @@ yinz-cli = { path = "yinz-cli", version = "0.1.2-alpha.39" }
 yinz-session = { path = "yinz-session", version = "0.1.2-alpha.39" }
 yinz-ipc = { path = "yinz-ipc", version = "0.1.2-alpha.39" }
 yinz-plugin-authoring = { default-features = false, path = "yinz-plugin-authoring", version = "0.1.2-alpha.39" }
+yinz-plugin-protocol = { path = "yinz-plugin-protocol", version = "0.1.2-alpha.39" }
 yinz-config = { path = "yinz-config", version = "0.1.2-alpha.39" }
 yinz-project-config = { path = "yinz-project-config", version = "0.1.2-alpha.39" }
 yinz-steel = { path = "yinz-steel", version = "0.1.2-alpha.39" }

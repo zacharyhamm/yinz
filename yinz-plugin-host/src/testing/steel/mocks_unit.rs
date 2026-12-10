@@ -348,3 +348,104 @@ fn scheme_installed_adjacent_tests_preserve_selected_root_and_script_extensions(
         assert!(found.is_empty(), "adjacency stays in selected root");
     }
 }
+
+#[test]
+fn scheme_mock_records_typed_binary_without_reinterpreting_literal_markers() {
+    use serde_json::json;
+
+    let captured = Arc::new(Mutex::new(Capture {
+        replies: ["FsWrite", "WebRequest", "SetPaneMetadata"]
+            .into_iter()
+            .map(|tag| (tag.into(), Value::Null))
+            .collect(),
+        ..Default::default()
+    }));
+    let shared = captured.clone();
+    let mut runtime = yinz_steel::Runtime::new(move |raw| {
+        if let Some(write) = raw.get("FsWrite") {
+            assert_eq!(
+                write,
+                &json!({"path":"/tmp/out","contents":{"$yinz-bytes":"AID/"},
+                "append":true,"create_dirs":false})
+            );
+        }
+        if let Some(request) = raw.get("WebRequest") {
+            assert_eq!(
+                request,
+                &json!(["https://example.invalid","Post",{"Header":"value"},
+                {"$yinz-bytes":"/4AA"},{"trace":"web"},"stream","socks5://proxy.invalid:1080"])
+            );
+        }
+        Capture::command(&shared, raw)
+    })
+    .unwrap();
+    runtime.eval(r#"
+        (yinz-command (hash "FsWrite" (hash "path" "/tmp/out" "contents" (bytes 0 128 255)
+            "append" #t "create_dirs" #f)))
+        (yinz-command (hash "WebRequest" (list "https://example.invalid" "Post"
+            (hash "Header" "value") (bytes 255 128 0) (hash "trace" "web") "stream" "socks5://proxy.invalid:1080")))
+        (yinz-command (hash "Subscribe" (list "WebRequestResult" "Key" "Timer")))
+        (yinz-command (hash "SetPaneMetadata" (list (hash "Terminal" 5) "opaque"
+            (hash "nested" (list (hash "$yinz-bytes" "AID/"))))))
+    "#).unwrap();
+    assert_eq!(
+        captured.lock().unwrap().commands,
+        [
+            json!({"FsWrite":{"path":"/tmp/out","contents":[0,128,255],"append":true,"create_dirs":false}}),
+            json!({"WebRequest":["https://example.invalid","Post",{"Header":"value"},
+            [255,128,0],{"trace":"web"},"stream","socks5://proxy.invalid:1080"]}),
+            json!({"Subscribe":["WebRequestResult","Key","Timer"]}),
+            json!({"SetPaneMetadata":[{"Terminal":5},"opaque",{"nested":[{"$yinz-bytes":"AID/"}]}]}),
+        ]
+    );
+}
+
+#[test]
+fn scheme_mock_retains_root_update_marker_and_expands_nested_marker() {
+    use serde_json::json;
+    use yinz_types::plugin_data::{DataValue, Mutation, Pred};
+
+    let captured = Arc::new(Mutex::new(Capture {
+        replies: [("DataApply".into(), Value::Null)].into(),
+        ..Default::default()
+    }));
+    let shared = captured.clone();
+    let mut runtime = yinz_steel::Runtime::new(move |raw| {
+        let PluginCommand::DataApply { mutations, .. } =
+            yinz_steel::binary::decode_command(raw.clone())?
+        else {
+            panic!("expected DataApply")
+        };
+        let update = |filter| Mutation::Update {
+            entity: "blobs".into(),
+            filter,
+            values: vec![],
+            expect_rev: None,
+        };
+        assert_eq!(
+            mutations,
+            [
+                update(Pred::Eq("body".into(), DataValue::Blob(vec![0, 128, 255]))),
+                update(Pred::Not(Box::new(Pred::Eq(
+                    "body".into(),
+                    DataValue::Blob(vec![255, 128, 0])
+                )))),
+            ]
+        );
+        Capture::command(&shared, raw)
+    })
+    .unwrap();
+    runtime.eval(r#"
+        (define (pred payload) (hash "Eq" (list "body" (hash "Blob" (hash "$yinz-bytes" payload)))))
+        (define (update filter) (hash "Update" (hash "entity" "blobs" "filter" filter "values" '())))
+        (yinz-command (hash "DataApply" (hash "namespace" json-null
+            "mutations" (list (update (pred "AID/")) (update (hash "Not" (pred "/4AA")))))))
+    "#).unwrap();
+    assert_eq!(
+        captured.lock().unwrap().commands,
+        [json!({"DataApply":{"namespace":null,"mutations":[
+            {"Update":{"entity":"blobs","filter":{"Eq":["body",{"Blob":{"$yinz-bytes":"AID/"}}]},"values":[]}},
+            {"Update":{"entity":"blobs","filter":{"Not":{"Eq":["body",{"Blob":[255,128,0]}]}},"values":[]}}
+        ]}})]
+    );
+}

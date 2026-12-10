@@ -26,6 +26,7 @@ yinz-steel-builtins = { path = "../yinz-steel-builtins" }
 yinz-storage = { workspace = true }
 yinz-runtime = { workspace = true }
 yinz-agent-runtime = { workspace = true }
+yinz-plugin-protocol = { workspace = true }
 yinz-types = { workspace = true }
 yinz-process = { path = "../yinz-process", version = "0.1.2-alpha.39" }
 yinz-tile = { path = "../yinz-tile" }

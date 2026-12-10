@@ -68,6 +68,17 @@ pub(super) fn plugin_with_source(
     replies: BTreeMap<String, Value>,
     prelude: &str,
 ) -> (Runtime, Arc<Mutex<Host>>) {
+    plugin_with_command_observer(tag, source, configuration, replies, prelude, |_| {})
+}
+
+fn plugin_with_command_observer(
+    tag: &str,
+    source: &str,
+    configuration: Value,
+    replies: BTreeMap<String, Value>,
+    prelude: &str,
+    observe: impl Fn(&Value) + Send + 'static,
+) -> (Runtime, Arc<Mutex<Host>>) {
     // The host decides on the configuration it passes, which holds string values only.
     let settings = configuration
         .as_object()
@@ -85,6 +96,7 @@ pub(super) fn plugin_with_source(
     let captured = host.clone();
     let name = tag.to_owned();
     let mut runtime = Runtime::new(move |command: Value| {
+        observe(&command);
         let typed = yinz_steel::binary::decode_command(command.clone())
             .unwrap_or_else(|error| panic!("invalid host command {command}: {error}"));
         if headless {
@@ -492,4 +504,47 @@ fn quit_confirmation_shows_notices_and_last_pane_reason_and_fits_small_viewports
             runtime.render(rows, columns).unwrap();
         }
     }
+}
+
+#[test]
+fn builtin_harness_records_fs_write_and_web_request_bytevectors_as_legacy_bytes() {
+    let raw = Arc::new(Mutex::new(Vec::new()));
+    let observed = raw.clone();
+    let (mut runtime, host) = plugin_with_command_observer(
+        "repl",
+        "(define (load configuration) json-null)",
+        json!({}),
+        [
+            ("FsWrite".into(), Value::Null),
+            ("WebRequest".into(), Value::Null),
+        ]
+        .into(),
+        "",
+        move |command| observed.lock().unwrap().push(command.clone()),
+    );
+    runtime.eval(r#"
+        (yinz-command (hash "FsWrite" (hash "path" "/tmp/out" "contents" (bytes 0 128 255)
+            "append" #t "create_dirs" #f)))
+        (yinz-command (hash "WebRequest" (list "https://example.invalid" "Post"
+            (hash "Header" "value") (bytes 255 128 0) (hash "trace" "web") "stream" "socks5://proxy.invalid:1080")))
+        (yinz-command (hash "Subscribe" (list "WebRequestResult" "Key" "Timer")))
+    "#).unwrap();
+    assert_eq!(
+        *raw.lock().unwrap(),
+        [
+            json!({"FsWrite":{"path":"/tmp/out","contents":{"$yinz-bytes":"AID/"},"append":true,"create_dirs":false}}),
+            json!({"WebRequest":["https://example.invalid","Post",{"Header":"value"},
+            {"$yinz-bytes":"/4AA"},{"trace":"web"},"stream","socks5://proxy.invalid:1080"]}),
+            json!({"Subscribe":["WebRequestResult","Key","Timer"]}),
+        ]
+    );
+    assert_eq!(
+        host.lock().unwrap().commands,
+        [
+            json!({"FsWrite":{"path":"/tmp/out","contents":[0,128,255],"append":true,"create_dirs":false}}),
+            json!({"WebRequest":["https://example.invalid","Post",{"Header":"value"},
+            [255,128,0],{"trace":"web"},"stream","socks5://proxy.invalid:1080"]}),
+            json!({"Subscribe":["WebRequestResult","Key","Timer"]}),
+        ]
+    );
 }

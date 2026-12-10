@@ -687,7 +687,7 @@ fn dispatch_command(
         bail!(CANCELLED_BY_HOST);
     }
     let command =
-        yinz_steel::binary::decode_command(value).context("invalid yinz command or arguments")?;
+        yinz_plugin_protocol::decode_command(value).context("invalid yinz command or arguments")?;
     let command_type = CommandType::from(&command);
     if let PluginCommand::RequestPluginPermissions(permissions) = command {
         let workers = env.workers.clone().context("missing Steel coordinator")?;

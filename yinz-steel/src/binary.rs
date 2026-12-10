@@ -3,9 +3,10 @@
 //! The marker is interpreted only at those typed positions. Ordinary JSON, including objects
 //! with the same key, always crosses the general bridge unchanged.
 
-#[path = "binary_command.rs"]
+#[cfg(test)]
+#[path = "unit/binary_command.rs"]
 mod command;
-pub use command::decode_command;
+pub use yinz_plugin_protocol::decode_command;
 
 use anyhow::Result;
 use serde_json::Value;
@@ -70,64 +71,6 @@ fn index(value: &str) -> bool {
 fn catalog_byte_path(path: &[String]) -> bool {
     matches!(path, [entity, def, attrs, attr, default, blob] if index(entity) && def == "def" && attrs == "attrs" && index(attr) && default == "default" && blob == "Blob")
 }
-fn filter_byte_path(path: &[String]) -> bool {
-    match path {
-        [operation, rest @ ..] if operation == "Not" => filter_byte_path(rest),
-        [operation, item, rest @ ..]
-            if (operation == "And" || operation == "Or") && index(item) =>
-        {
-            filter_byte_path(rest)
-        },
-        [operation, value, blob]
-            if matches!(
-                operation.as_str(),
-                "Eq" | "Ne" | "Gt" | "Gte" | "Lt" | "Lte"
-            ) =>
-        {
-            value == "1" && blob == "Blob"
-        },
-        [operation, values, item, blob] if operation == "In" => {
-            values == "1" && index(item) && blob == "Blob"
-        },
-        _ => false,
-    }
-}
-fn data_command_byte_path(path: &[String]) -> bool {
-    match path {
-        [command, def, attrs, attr, default, blob] if command == "DataDefineEntity" => {
-            def == "def"
-                && attrs == "attrs"
-                && index(attr)
-                && default == "default"
-                && blob == "Blob"
-        },
-        [command, request, filter, rest @ ..]
-            if matches!(command.as_str(), "DataFetch" | "DataCount" | "DataWatch")
-                && request == "request"
-                && filter == "filter" =>
-        {
-            filter_byte_path(rest)
-        },
-        [command, mutations, mutation, kind, rest @ ..]
-            if command == "DataApply" && mutations == "mutations" && index(mutation) =>
-        {
-            match rest {
-                [values, item, value, blob] if kind == "Put" || kind == "Update" => {
-                    values == "values" && index(item) && value == "1" && blob == "Blob"
-                },
-                [filter, rest @ ..]
-                    if matches!(kind.as_str(), "Update" | "Delete" | "AssertRows")
-                        && filter == "filter" =>
-                {
-                    filter_byte_path(rest)
-                },
-                _ => false,
-            }
-        },
-        _ => false,
-    }
-}
-
 pub(crate) fn decode_utf8(value: SteelVal) -> Result<String> {
     match value {
         SteelVal::ByteVector(bytes) => bytes.with_bytes(|bytes| {
@@ -149,38 +92,7 @@ pub(crate) fn command_byte_path(path: &[String]) -> bool {
     } else {
         path
     };
-    if data_command_byte_path(path) {
-        return true;
-    }
-    match path {
-        [command] => command == "Write",
-        [command, field] => match command.as_str() {
-            "FsWrite" => field == "contents",
-            "WriteToPaneId" => field == "0",
-            "WebRequest" => field == "3",
-            _ => false,
-        },
-        [command, index, rest @ ..] if command == "RunAction" && index == "0" => {
-            action_byte_path(rest)
-        },
-        _ => false,
-    }
-}
-fn action_byte_path(path: &[String]) -> bool {
-    match path {
-        [action, field, rest @ ..] if action == "SkipConfirm" && field == "action" => {
-            action_byte_path(rest)
-        },
-        [action, field] => match action.as_str() {
-            "Write" | "WriteToPaneId" => field == "bytes",
-            "PaneNameInput" | "TabNameInput" | "SearchInput" => field == "input",
-            "RenameTerminalPane" | "RenamePluginPane" | "RenameTab" | "RenamePaneByPaneId" => {
-                field == "name"
-            },
-            _ => false,
-        },
-        _ => false,
-    }
+    yinz_plugin_protocol::is_compact_command_byte_path(path)
 }
 
 /// Expand typed binary fields for harnesses that record ordinary JSON commands.

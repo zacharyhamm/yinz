@@ -100,3 +100,61 @@ fn binary_events_use_compact_fields_without_changing_metadata() {
         assert_eq!(encoded, serde_json::to_value(event).unwrap());
     }
 }
+
+#[test]
+fn context_menu_actions_are_command_only() {
+    use yinz_types::data::{ContextMenuContext, PluginCommand};
+
+    let command = yinz_plugin_protocol::decode_command(json!({"SetContextMenu":{
+        "request_id":13,"items":[{
+            "id":23,"label":"named","shortcut":"N","context":{"item":"named"},
+            "disabled":true,"separator":false,"actions":[{"SkipConfirm":{
+                "action":{"SearchInput":{"input":[0,128,255]}}
+            }}]
+        }]
+    }}))
+    .unwrap();
+    let PluginCommand::SetContextMenu { request_id, items } = command else {
+        panic!("expected SetContextMenu");
+    };
+    assert_eq!(items[0].actions.len(), 1);
+    let menu = ContextMenuContext {
+        request_id,
+        pane_id: PaneId::Terminal(TerminalId::new(7)),
+        pane_ref: Some("abcdef012345".into()),
+        click: (20, 11),
+        click_in_pane: (3, 4),
+        on_frame: true,
+        pane_title: "test pane".into(),
+        selected_text: Some("selected".into()),
+        items,
+        ..Default::default()
+    };
+    let requested = event_to_json(&Event::ContextMenuRequested(Box::new(menu.clone()))).unwrap();
+    let context = &requested["ContextMenuRequested"];
+    assert_eq!(context["request_id"], 13);
+    assert_eq!(context["pane_id"], json!({"Terminal":7}));
+    assert_eq!(context["pane_ref"], "abcdef012345");
+    assert_eq!(context["click"], json!([20, 11]));
+    assert_eq!(context["click_in_pane"], json!([3, 4]));
+    assert_eq!(context["on_frame"], true);
+    assert_eq!(context["pane_title"], "test pane");
+    assert_eq!(context["selected_text"], "selected");
+    assert_eq!(
+        context["items"],
+        json!([{"id":23,"label":"named","shortcut":"N",
+        "context":{"item":"named"},"disabled":true,"separator":false}])
+    );
+    let selected = event_to_json(&Event::ContextMenuItemSelected {
+        label: "selection".into(),
+        item_context: [("echo".into(), "plugin data".into())].into(),
+        context: Box::new(menu),
+    })
+    .unwrap();
+    assert_eq!(
+        selected,
+        json!({"ContextMenuItemSelected":{
+            "label":"selection","item_context":{"echo":"plugin data"},"context":context
+        }})
+    );
+}

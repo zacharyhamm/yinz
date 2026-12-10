@@ -248,3 +248,579 @@ fn remote_git_probe_replies_keep_large_bytes_compact_until_native_parsing() {
     );
     assert!(runtime.value("result").unwrap()["Checkout"].is_object());
 }
+
+type Commands = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+
+fn recording_runtime() -> (Runtime, Commands) {
+    let commands = Commands::default();
+    let captured = commands.clone();
+    let runtime = Runtime::new(move |command| {
+        captured.lock().unwrap().push(command);
+        Ok(Value::Null)
+    })
+    .unwrap();
+    (runtime, commands)
+}
+
+fn take_command(commands: &Commands) -> Value {
+    let mut commands = commands.lock().unwrap();
+    assert_eq!(commands.len(), 1);
+    commands.pop().unwrap()
+}
+
+fn assert_bridge_rejection(runtime: &mut Runtime, commands: &Commands, source: &str, cause: &str) {
+    let error = runtime
+        .eval(source)
+        .expect_err("bridge should reject command");
+    assert!(format!("{error:#}").contains(cause), "{error:#}");
+    assert!(commands.lock().unwrap().is_empty());
+}
+
+fn assert_array_fill(field: &Value, len: usize, byte: u8) {
+    let array = field.as_array().expect("expected raw numeric array");
+    assert_eq!(array.len(), len);
+    assert!(array
+        .iter()
+        .all(|value| value.as_u64() == Some(u64::from(byte))));
+}
+
+fn assert_marker_fill(field: &Value, len: usize, byte: u8) {
+    assert!(
+        field.get("$yinz-bytes").is_some(),
+        "expected raw compact marker"
+    );
+    let bytes = binary::decode(field).unwrap();
+    assert_eq!(bytes.len(), len);
+    assert!(bytes.iter().all(|actual| *actual == byte));
+}
+
+#[test]
+fn data_define_entity_blob_default_is_compact_in_actor_callback() {
+    let (mut runtime, commands) = recording_runtime();
+    let generation = "e28a2613-873e-4ec0-97c9-03904a897cf0";
+    runtime
+        .eval(&format!(
+            r#"
+        (yinz-async-enter (hash "id" 9 "generation" "{generation}"))
+        (define default (hash "Blob" (bytes 0 128 255)))
+        (define named (hash "name" "body" "kind" "Blob" "indexed" #t "full_text" #f
+                            "unique" #f "required" #t "default" default))
+        (define positional (list "body" "Blob" #t #f #f #t default))
+        (define (send def)
+          (yinz-command (hash "DataDefineEntity"
+            (hash "namespace" "shared:demo" "def" def "allow_destructive" #f))))
+    "#
+        ))
+        .unwrap();
+    let mut expected = None;
+    for (def, positional_def, positional_attr) in [
+        (
+            r#"(hash "name" "blobs" "version" 7 "attrs" (list named))"#,
+            false,
+            false,
+        ),
+        (r#"(list "blobs" 7 (list named))"#, true, false),
+        (
+            r#"(hash "name" "blobs" "version" 7 "attrs" (list positional))"#,
+            false,
+            true,
+        ),
+        (r#"(list "blobs" 7 (list positional))"#, true, true),
+    ] {
+        runtime.eval(&format!("(send {def})")).unwrap();
+        let value = take_command(&commands);
+        let envelope = &value["__yinz_runtime"];
+        assert_eq!(envelope["client"], 9);
+        assert_eq!(envelope["generation"], generation);
+        assert_eq!(envelope.get("permission_id"), Some(&Value::Null));
+        let command = &envelope["command"];
+        let payload = &command["DataDefineEntity"];
+        assert_eq!(payload["namespace"], "shared:demo");
+        assert_eq!(payload["allow_destructive"], false);
+        let def = &payload["def"];
+        let attrs = if positional_def {
+            assert_eq!(def[0], "blobs");
+            assert_eq!(def[1], 7);
+            &def[2]
+        } else {
+            assert_eq!(def["name"], "blobs");
+            assert_eq!(def["version"], 7);
+            &def["attrs"]
+        };
+        let attr = &attrs[0];
+        let default = if positional_attr {
+            assert_eq!(attr[0], "body");
+            assert_eq!(attr[1], "Blob");
+            assert_eq!(attr[2], true);
+            assert_eq!(attr[3], false);
+            assert_eq!(attr[4], false);
+            assert_eq!(attr[5], true);
+            &attr[6]
+        } else {
+            assert_eq!(attr["name"], "body");
+            assert_eq!(attr["kind"], "Blob");
+            assert_eq!(attr["indexed"], true);
+            assert_eq!(attr["full_text"], false);
+            assert_eq!(attr["unique"], false);
+            assert_eq!(attr["required"], true);
+            &attr["default"]
+        };
+        let bytes = if positional_def || positional_attr {
+            json!([0, 128, 255])
+        } else {
+            json!({"$yinz-bytes":"AID/"})
+        };
+        assert_eq!(default["Blob"], bytes);
+        let typed = binary::decode_command(command.clone()).unwrap();
+        if let Some(expected) = &expected {
+            assert_eq!(&typed, expected);
+        } else {
+            let yinz_types::data::PluginCommand::DataDefineEntity { def, .. } = &typed else {
+                panic!("expected DataDefineEntity");
+            };
+            assert_eq!(
+                def.attrs[0].default,
+                Some(yinz_types::plugin_data::DataValue::Blob(vec![0, 128, 255]))
+            );
+            expected = Some(typed);
+        }
+    }
+}
+
+#[test]
+fn positional_data_request_blobs_keep_numeric_wire() {
+    let (mut runtime, commands) = recording_runtime();
+    runtime
+        .eval(
+            r#"
+        (define pred (hash "Eq" (list "body" (hash "Blob" (bytes 0 128 255)))))
+        (define named (hash "namespace" "shared:demo" "entity" "blobs" "filter" pred
+            "search" "term" "sort" (list (list "body" "Desc")) "select" (list "body")
+            "limit" 19 "offset" 2 "after_id" 8))
+        (define positional (list "shared:demo" "blobs" pred "term"
+            (list (list "body" "Desc")) (list "body") 19 2 8))
+    "#,
+        )
+        .unwrap();
+    for tag in ["DataFetch", "DataCount", "DataWatch"] {
+        let extra = if tag == "DataWatch" {
+            r#" "mode" "Ids""#
+        } else {
+            ""
+        };
+        let mut expected = None;
+        for form in ["named", "positional"] {
+            runtime
+                .eval(&format!(
+                    r#"(yinz-command (hash "{tag}" (hash "request" {form}{extra})))"#
+                ))
+                .unwrap();
+            let wire = take_command(&commands);
+            let blob = if form == "named" {
+                json!({"$yinz-bytes":"AID/"})
+            } else {
+                json!([0, 128, 255])
+            };
+            let pred = json!({"Eq":["body",{"Blob":blob}]});
+            let request = if form == "named" {
+                json!({"namespace":"shared:demo","entity":"blobs","filter":pred,"search":"term",
+                    "sort":[["body","Desc"]],"select":["body"],"limit":19,"offset":2,"after_id":8})
+            } else {
+                json!([
+                    "shared:demo",
+                    "blobs",
+                    pred,
+                    "term",
+                    [["body", "Desc"]],
+                    ["body"],
+                    19,
+                    2,
+                    8
+                ])
+            };
+            let payload = if tag == "DataWatch" {
+                json!({"request":request,"mode":"Ids"})
+            } else {
+                json!({"request":request})
+            };
+            assert_eq!(wire, json!({tag:payload}));
+            let typed = binary::decode_command(wire).unwrap();
+            if let Some(expected) = &expected {
+                assert_eq!(&typed, expected);
+            } else {
+                use yinz_types::{
+                    data::PluginCommand,
+                    plugin_data::{DataValue, Pred, WatchMode},
+                };
+                let request = match &typed {
+                    PluginCommand::DataFetch { request }
+                    | PluginCommand::DataCount { request }
+                    | PluginCommand::DataWatch {
+                        request,
+                        mode: WatchMode::Ids,
+                    } => request,
+                    _ => panic!("expected data request"),
+                };
+                assert_eq!(
+                    request.filter,
+                    Some(Pred::Eq("body".into(), DataValue::Blob(vec![0, 128, 255])))
+                );
+                expected = Some(typed);
+            }
+        }
+    }
+}
+
+#[test]
+fn data_apply_update_root_comparisons_keep_legacy_wire() {
+    use yinz_types::{
+        data::PluginCommand,
+        plugin_data::{DataValue, Mutation, Pred},
+    };
+
+    let (mut runtime, commands) = recording_runtime();
+    runtime
+        .eval(
+            r#"
+        (define (update pred)
+          (hash "Update" (hash "entity" "blobs" "filter" pred "values" '() "expect_rev" json-null)))
+        (define (send mutations)
+          (yinz-command (hash "DataApply" (hash "namespace" json-null "mutations" mutations))))
+        (define (eq-blob payload) (hash "Eq" (list "body" (hash "Blob" payload))))
+        (send (list (update (eq-blob (bytes 0 128 255)))
+                    (update (hash "Not" (eq-blob (bytes 255 128 0))))))
+    "#,
+        )
+        .unwrap();
+    let wire = take_command(&commands);
+    assert_eq!(
+        wire,
+        json!({"DataApply":{"namespace":null,"mutations":[
+            {"Update":{"entity":"blobs","filter":{"Eq":["body",{"Blob":[0,128,255]}]},"values":[],"expect_rev":null}},
+            {"Update":{"entity":"blobs","filter":{"Not":{"Eq":["body",{"Blob":{"$yinz-bytes":"/4AA"}}]}},"values":[],"expect_rev":null}}
+        ]}})
+    );
+    let typed_update = |filter| Mutation::Update {
+        entity: "blobs".into(),
+        filter,
+        values: vec![],
+        expect_rev: None,
+    };
+    assert_eq!(
+        binary::decode_command(wire).unwrap(),
+        PluginCommand::DataApply {
+            namespace: None,
+            mutations: vec![
+                typed_update(Pred::Eq("body".into(), DataValue::Blob(vec![0, 128, 255]))),
+                typed_update(Pred::Not(Box::new(Pred::Eq(
+                    "body".into(),
+                    DataValue::Blob(vec![255, 128, 0])
+                )))),
+            ],
+        }
+    );
+
+    let update = |length, wrap| {
+        let pred = format!("(eq-blob (make-bytes {length} 197))");
+        let pred = if wrap {
+            format!("(hash \"Not\" {pred})")
+        } else {
+            pred
+        };
+        format!("(send (list (update {pred})))")
+    };
+    let prefix = "/DataApply/mutations/0/Update";
+    runtime.eval(&update(4_194_277, false)).unwrap();
+    let mut wire = take_command(&commands);
+    let field = wire
+        .pointer_mut(&format!("{prefix}/filter/Eq/1/Blob"))
+        .unwrap();
+    assert_array_fill(field, 4_194_277, 197);
+    *field = Value::Null;
+    assert_eq!(
+        wire,
+        json!({"DataApply":{"namespace":null,"mutations":[
+            {"Update":{"entity":"blobs","filter":{"Eq":["body",{"Blob":null}]},"values":[],"expect_rev":null}}
+        ]}})
+    );
+    for size in [4_194_278, 4_194_305] {
+        assert_bridge_rejection(
+            &mut runtime,
+            &commands,
+            &update(size, false),
+            "JSON bridge value exceeds size limit",
+        );
+    }
+    runtime.eval(&update(4_194_305, true)).unwrap();
+    let wire = take_command(&commands);
+    assert_marker_fill(
+        wire.pointer(&format!("{prefix}/filter/Not/Eq/1/Blob"))
+            .unwrap(),
+        4_194_305,
+        197,
+    );
+}
+
+#[test]
+fn positional_data_blobs_keep_their_item_charge() {
+    let (mut runtime, commands) = recording_runtime();
+    runtime
+        .eval(
+            r#"
+        (define (blob size) (hash "Blob" (make-bytes size 203)))
+        (define (fetch size named)
+          (define pred (hash "Eq" (list "body" (blob size))))
+          (yinz-command (hash "DataFetch" (hash "request"
+            (if named
+                (hash "namespace" json-null "entity" "blobs" "filter" pred "search" json-null
+                      "sort" '() "select" '() "limit" 1 "offset" 0 "after_id" json-null)
+                (list json-null "blobs" pred json-null '() '() 1 0 json-null))))))
+        (define (define-entity size named)
+          (define def
+            (if named
+                (hash "name" "blobs" "version" 1 "attrs"
+                    (list (hash "name" "body" "kind" "Blob" "indexed" #f "full_text" #f
+                                "unique" #f "required" #f "default" (blob size))))
+                (list "blobs" 1 (list (list "body" "Blob" #f #f #f #f (blob size))))))
+          (yinz-command (hash "DataDefineEntity"
+            (hash "namespace" json-null "allow_destructive" #f "def" def))))
+    "#,
+        )
+        .unwrap();
+    for (name, limit, positional, named, expected) in [
+        (
+            "fetch",
+            4_194_281,
+            "/DataFetch/request/2/Eq/1/Blob",
+            "/DataFetch/request/filter/Eq/1/Blob",
+            json!({"DataFetch":{"request":[null,"blobs",{"Eq":["body",{"Blob":null}]},null,[],[],1,0,null]}}),
+        ),
+        (
+            "define-entity",
+            4_194_278,
+            "/DataDefineEntity/def/2/0/6/Blob",
+            "/DataDefineEntity/def/attrs/0/default/Blob",
+            json!({"DataDefineEntity":{"namespace":null,"allow_destructive":false,
+                "def":["blobs",1,[["body","Blob",false,false,false,false,{"Blob":null}]]]}}),
+        ),
+    ] {
+        runtime.eval(&format!("({name} {limit} #f)")).unwrap();
+        let mut wire = take_command(&commands);
+        let field = wire.pointer_mut(positional).unwrap();
+        assert_array_fill(field, limit, 203);
+        *field = Value::Null;
+        assert_eq!(wire, expected);
+        let over = limit + 1;
+        assert_bridge_rejection(
+            &mut runtime,
+            &commands,
+            &format!("({name} {over} #f)"),
+            "JSON bridge value exceeds size limit",
+        );
+        runtime.eval(&format!("({name} {over} #t)")).unwrap();
+        let compact = take_command(&commands);
+        assert_marker_fill(compact.pointer(named).unwrap(), over, 203);
+    }
+}
+
+#[test]
+fn nested_action_bytevector_keeps_command_container_wire() {
+    use yinz_types::{data::PluginCommand, input::actions::Action};
+
+    let (mut runtime, commands) = recording_runtime();
+    runtime.eval(r#"
+        (define (action input)
+          (hash "SkipConfirm" (hash "action"
+            (hash "SkipConfirm" (hash "action" (hash "SearchInput" (hash "input" input)))))))
+        (define wrapped (action (bytes 0 128 255)))
+        (define (named)
+          (hash "id" 23 "label" "named" "shortcut" "N" "actions" (list wrapped)
+                "context" (hash "item" "named") "disabled" #t "separator" #f))
+        (define (menu action)
+          (yinz-command (hash "SetContextMenu" (hash "request_id" 13 "items"
+            (list (named) (list 24 "positional" "P" (list action) (hash "item" "positional") #f #t))))))
+    "#).unwrap();
+    let expected = Action::SkipConfirm {
+        action: Box::new(Action::SkipConfirm {
+            action: Box::new(Action::SearchInput {
+                input: vec![0, 128, 255],
+            }),
+        }),
+    };
+    let wire_action = |input: Value| {
+        json!({"SkipConfirm":{"action":{
+            "SkipConfirm":{"action":{"SearchInput":{"input":input}}}
+        }}})
+    };
+    runtime
+        .eval(r#"(yinz-command (hash "RunAction" (list wrapped (hash "trace" "run"))))"#)
+        .unwrap();
+    let run = take_command(&commands);
+    assert_eq!(
+        run,
+        json!({"RunAction":[wire_action(json!({"$yinz-bytes":"AID/"})),{"trace":"run"}]})
+    );
+    assert_eq!(
+        binary::decode_command(run).unwrap(),
+        PluginCommand::RunAction(expected.clone(), [("trace".into(), "run".into())].into())
+    );
+
+    runtime
+        .eval(
+            r#"(yinz-command (hash "RebindKeys" (hash
+        "keys_to_rebind" (list (list "Normal" (list (hash "Char" "k") (list "Alt")) (list wrapped)))
+        "keys_to_unbind" '() "write_config_to_disk" #f)))"#,
+        )
+        .unwrap();
+    let rebind = take_command(&commands);
+    assert_eq!(
+        rebind,
+        json!({"RebindKeys":{"keys_to_rebind":[["Normal",[{"Char":"k"},["Alt"]],
+        [wire_action(json!([0,128,255]))]]],"keys_to_unbind":[],"write_config_to_disk":false}})
+    );
+    let PluginCommand::RebindKeys { keys_to_rebind, .. } = binary::decode_command(rebind).unwrap()
+    else {
+        panic!("expected RebindKeys");
+    };
+    assert_eq!(
+        keys_to_rebind[0].2.as_slice(),
+        std::slice::from_ref(&expected)
+    );
+
+    runtime.eval("(menu wrapped)").unwrap();
+    let menu = take_command(&commands);
+    assert_eq!(
+        menu,
+        json!({"SetContextMenu":{"request_id":13,"items":[
+            {"id":23,"label":"named","shortcut":"N","actions":[wire_action(json!([0,128,255]))],
+             "context":{"item":"named"},"disabled":true,"separator":false},
+            [24,"positional","P",[wire_action(json!([0,128,255]))],{"item":"positional"},false,true]
+        ]}})
+    );
+    let PluginCommand::SetContextMenu { request_id, items } =
+        binary::decode_command(menu.clone()).unwrap()
+    else {
+        panic!("expected SetContextMenu");
+    };
+    assert_eq!(request_id.get(), 13);
+    for (item, id, label, shortcut, disabled) in [
+        (&items[0], 23, "named", "N", true),
+        (&items[1], 24, "positional", "P", false),
+    ] {
+        assert_eq!(item.id.unwrap().get(), id);
+        assert_eq!(item.label, label);
+        assert_eq!(item.shortcut.as_deref(), Some(shortcut));
+        assert_eq!(item.context["item"], label);
+        assert_eq!(item.disabled, disabled);
+        assert_eq!(item.separator, !disabled);
+        assert_eq!(item.actions.as_slice(), std::slice::from_ref(&expected));
+    }
+    runtime
+        .eval(r#"(menu (action (hash "$yinz-bytes" "AID/")))"#)
+        .unwrap();
+    let literal = take_command(&commands);
+    let mut menu_with_marker = menu;
+    *menu_with_marker
+        .pointer_mut(
+            "/SetContextMenu/items/1/3/0/SkipConfirm/action/SkipConfirm/action/SearchInput/input",
+        )
+        .unwrap() = json!({"$yinz-bytes":"AID/"});
+    assert_eq!(literal, menu_with_marker);
+    let error = binary::decode_command(literal).unwrap_err();
+    assert_eq!(error.to_string(), "decode plugin command");
+    assert!(format!("{error:#}").contains("invalid type: map, expected a sequence"));
+}
+
+#[test]
+fn command_depth_keeps_bridge_and_mock_limits() {
+    let (mut runtime, commands) = recording_runtime();
+    runtime.eval(r#"
+        (define (nest left action)
+          (if (= left 0) action
+              (nest (- left 1) (hash "SkipConfirm" (hash "action" action)))))
+        (define (send wrappers)
+          (yinz-command (hash "SetContextMenu" (hash "request_id" 13 "items"
+            (list (hash "actions" (list (nest wrappers (hash "SearchInput" (hash "input" (bytes 0 128 255)))))))))))
+    "#).unwrap();
+    runtime.eval("(send 28)").unwrap();
+    let wire = take_command(&commands);
+    let mut action = &wire["SetContextMenu"]["items"][0]["actions"][0];
+    for _ in 0..28 {
+        action = &action["SkipConfirm"]["action"];
+    }
+    assert_eq!(action["SearchInput"]["input"], json!([0, 128, 255]));
+    assert_bridge_rejection(
+        &mut runtime,
+        &commands,
+        "(send 29)",
+        "JSON bridge nesting exceeds 64",
+    );
+
+    let nested = |depth| (0..depth).fold(Value::Null, |value, _| Value::Array(vec![value]));
+    assert_eq!(
+        binary::expand_command_bytes(nested(64)).unwrap(),
+        nested(64)
+    );
+    assert_eq!(
+        binary::expand_command_bytes(nested(65))
+            .unwrap_err()
+            .to_string(),
+        "command nesting exceeds 64"
+    );
+}
+
+#[test]
+fn command_aggregate_byte_budget_counts_all_compact_leaves() {
+    let (mut runtime, commands) = recording_runtime();
+    runtime
+        .eval(
+            r#"
+        (define (send first second unicode)
+          (define mutations (list (hash "Put" (hash "entity" "blobs"
+            "uid" (if unicode "🙂" json-null) "expect_rev" json-null
+            "values" (list (list "a" (hash "Blob" (make-bytes first 197)))
+                           (list "b" (hash "Blob" (make-bytes second 231))))))))
+          (yinz-command (hash "DataApply" (if unicode (hash "mutations" mutations)
+                    (hash "namespace" json-null "mutations" mutations)))))
+    "#,
+        )
+        .unwrap();
+    for (first, second, unicode, accepted) in [
+        (8_388_608, 7_340_032, false, true),
+        (7_340_032, 8_388_608, false, true),
+        (8_388_608, 8_388_608, false, false),
+        (8_388_608, 8_388_581, false, true),
+        (8_388_608, 8_388_582, false, false),
+        (8_388_608, 8_388_581, true, true),
+        (8_388_608, 8_388_582, true, false),
+    ] {
+        let flag = if unicode { "#t" } else { "#f" };
+        let source = format!("(send {first} {second} {flag})");
+        if accepted {
+            runtime.eval(&source).unwrap();
+            let mut wire = take_command(&commands);
+            let put = &mut wire["DataApply"]["mutations"][0]["Put"];
+            for (index, len, byte) in [(0, first, 197), (1, second, 231)] {
+                let field = &mut put["values"][index][1]["Blob"];
+                assert_marker_fill(field, len, byte);
+                *field = Value::Null;
+            }
+            let uid = if unicode { json!("🙂") } else { Value::Null };
+            let mutations = json!([{"Put":{"entity":"blobs","uid":uid,"expect_rev":null,
+                "values":[["a",{"Blob":null}],["b",{"Blob":null}]]}}]);
+            let expected = if unicode {
+                json!({"DataApply":{"mutations":mutations}})
+            } else {
+                json!({"DataApply":{"namespace":null,"mutations":mutations}})
+            };
+            assert_eq!(wire, expected);
+        } else {
+            assert_bridge_rejection(
+                &mut runtime,
+                &commands,
+                &source,
+                "JSON bridge value exceeds size limit",
+            );
+        }
+    }
+}

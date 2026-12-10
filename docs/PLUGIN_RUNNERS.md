@@ -2,9 +2,14 @@
 
 This document is the design contract for the plugin-runners program (#388).
 The [typed manifest validator](#manifest) and the
-[widget dependency boundary](#rust-widgets-in-a-runner) are in place. Non-Steel
-plugin loading follows in the staged work below. Steel plugins keep working as
-[PLUGINS.md](PLUGINS.md) describes. The runner-author walk-through belongs to #418.
+[widget dependency boundary](#rust-widgets-in-a-runner) are in place. Issue #390
+extracts the command decoder and compact command byte positions into the
+engine-free `yinz-plugin-protocol` crate. The event and synchronous-reply codecs
+belong to #456, and the typed command encoder belongs to #458.
+
+Non-Steel plugin loading follows in the staged work below. [PLUGINS.md](PLUGINS.md)
+describes the current Steel runtime. The runner-author walk-through and examples
+belong to #418.
 
 A *runner* is a supervised child process that runs one plugin instance or one
 named worker of that instance. The host talks to it over the protocol below.
@@ -98,10 +103,60 @@ Applied in [Runners](#runners).
 |---|---|
 | A frame is a 4-byte big-endian unsigned length followed by that many bytes of UTF-8 JSON. The host writes frames to the runner's stdin and reads them from its stdout. | **Decision** |
 | stderr carries diagnostics only. The host keeps at most the advertised stderr bound and logs it under the plugin's source identity. stderr never carries frames. | **Decision** |
-| Byte fields use the existing `{"$yinz-bytes": base64}` marker, decoded only at typed byte positions. An ordinary JSON object with the same key stays unchanged. #390 moves the codec out of Steel; #399 defines the typed positions in the schema and #400 publishes them. | **Decision** |
+| Typed byte positions can use the existing `{"$yinz-bytes": base64}` marker, subject to the command inventory below. An ordinary JSON object with the same key stays unchanged. #399 defines the typed positions in the schema and #400 publishes them. | **Decision** |
 | Limits are values the host advertises in `Hello`. v1 defaults are today's values: maximum frame 96 MiB, stderr bound 64 KiB, call deadline 30 s. A runner must not send a frame larger than the advertised maximum; the host treats one as a failed call. | **Decision** |
 | Pending Steel issue #29 changes the render budget carried through worker IPC. Because limits are advertised, this document stays valid whatever #29 settles; the v1 default values may change with it. | **Open** (default: the values above; settled by #29) |
 | Exact JSON encoding of each frame (tagging, field case) comes from the typed schema. The field names in this document are normative. | **Open** (default: serde externally tagged enums, as today; settled by #399) |
+
+**Decision** · `yinz_plugin_protocol::decode_command` accepts an owned, bare
+`serde_json::Value`. Steel and the host handle the actor envelope around that
+command. These positions use compact markers for Steel bytevectors.
+
+| Command | Compact positions |
+|---|---|
+| `Write`, `FsWrite`, `WriteToPaneId`, `WebRequest` | `Write`, `FsWrite.contents`, `WriteToPaneId[0]`, `WebRequest[3]` |
+| `RunAction[0]` | `Write.bytes`, `WriteToPaneId.bytes`, `PaneNameInput.input`, `TabNameInput.input`, `SearchInput.input`, `RenameTerminalPane.name`, `RenamePluginPane.name`, `RenameTab.name`, `RenamePaneByPaneId.name`, including under repeated `SkipConfirm.action` |
+| `DataDefineEntity` | `def.attrs[*].default.Blob` |
+| `DataFetch`, `DataCount`, `DataWatch` | Blob leaves in `request.filter` |
+| `DataApply` | `mutations[*].Put.values[*][1].Blob` and `mutations[*].Update.values[*][1].Blob`, and Blob leaves in `Update.filter`, `Delete.filter` and `AssertRows.filter` with the direct Update exception below |
+
+Predicate Blob leaves are at `Eq[1].Blob`, `Ne[1].Blob`, `Gt[1].Blob`,
+`Gte[1].Blob`, `Lt[1].Blob`, `Lte[1].Blob` and `In[1][*].Blob`. These
+suffixes also apply beneath `And[*]`, `Or[*]` and `Not`. Steel emits a numeric
+array for each of the six direct comparisons in an object-shaped
+`Update.filter`. The same comparisons beneath another predicate, peer
+`Delete` and `AssertRows` comparisons, and `In` use compact markers. The typed
+Blob reader accepts markers and numeric arrays at all of these positions.
+
+A positional `FetchRequest` uses `request[2]` for the filter in `DataFetch`,
+`DataCount` and `DataWatch`. The same predicate suffixes apply there.
+`DataDefineEntity` also accepts `def[2][*].default.Blob`,
+`def.attrs[*][6].Blob` and `def[2][*][6].Blob`. Index 2 of `EntityDef` is
+`attrs`, and index 6 of `AttrDef` is `default`. One definition can mix named
+and positional attributes. These positional Blob leaves accept both input
+shapes. Steel emits numeric arrays there and charges an item per byte. A
+`Mutation::Update` payload requires an object.
+
+The same Action byte leaves, including under repeated `SkipConfirm.action`,
+use numeric arrays in `RebindKeys.keys_to_rebind[*][2][*]`,
+`SetContextMenu.items[*].actions[*]` and `SetContextMenu.items[*][3][*]`.
+A positional menu item is `[id, label, shortcut, actions, context, disabled,
+separator]`. Both item forms can appear in the same list. The outer
+`SetContextMenu` payload and tagged Action struct payloads require objects.
+Steel charges an item per array byte, and the command reader rejects even a
+valid marker at these Action leaves. `KeyWithModifier` also accepts
+`[bare_key, key_modifiers]` in a keybinding or at `Write.key_with_modifier`.
+`ContextMenuRequested` and the click context in `ContextMenuItemSelected`
+omit item actions.
+
+Compact markers and typed Blob fields have an inclusive 64 MiB decoded
+payload limit. Direct legacy byte arrays use ordinary serde byte validation.
+The `FsWrite.contents` reader also accepts UTF-8 text. Steel's live command
+bridge separately limits nesting to depth 64, counts up to 4,194,304 item
+visits and caps aggregate charged bytes at 64 MiB. A bytevector costs four
+charged bytes per byte, and metadata also counts toward the byte limit.
+The bare command decoder can therefore accept a payload larger than the
+bridge can send.
 
 Frame kinds:
 
@@ -676,7 +731,9 @@ owning issue.
 | Five-round-trip callback (enter, call, output, logs, `%async-loaded`) | `steel/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Result` | #392, #395 | **Decision** |
 | `__yinz_runtime` command wrapper | `steel/mod.rs`, `yinz-steel/src/binary.rs`, `yinz-steel/src/async.scm` | Replaced by `HostCall` fields | #394 | **Decision** |
 | `SteelPlugin` named in five production files | `yinz-plugin-host` | Replaced by a runner handle | #401, #402 | **Decision** |
-| Hand-written byte-position tables | `yinz-plugin-types/src/compact_bytes.rs`, `yinz-steel/src/binary.rs` | Replaced by typed byte positions; codec moved out of Steel | #390 | **Decision** |
+| Command decoder and compact command byte positions | `yinz-plugin-protocol/src/command.rs`, `positions.rs` | Shared by host decoding and Steel command conversion and mock capture | #390 | **Decision** |
+| Event and synchronous-reply byte positions | `yinz-steel/src/binary.rs`, `yinz-plugin-host/src/event.rs` | Extract the event and reply codecs | #456 | **Decision** |
+| Typed command encoding | `yinz-plugin-types/src/data.rs` and existing serde adapters | Add a typed encoder that matches the command decoder wire | #458 | **Decision** |
 | Untyped `DecodedResponse` | `yinz-plugin-host/src/response.rs` | Replaced by typed replies | #398 | **Decision** |
 | Hand-written PLUGIN_PROTOCOL.md | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Decision** |
 | Pre-load pane scan | `yinz-steel/src/manifest.rs`, plugin bridge | Kept as a Steel-runner extension; the manifest `pane` field for other runners | #402 | **Decision** |

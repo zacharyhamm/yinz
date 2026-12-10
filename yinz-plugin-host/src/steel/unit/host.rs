@@ -1301,3 +1301,54 @@ fn floating_pane_visibility_replies_keep_the_screens_reason() {
         drop(handler.join().unwrap());
     }
 }
+
+#[test]
+fn callback_rejects_attachment_and_cancellation_before_decoding() {
+    let mut env = env();
+    let original = env.client_id;
+    let generation = uuid::Uuid::from_u128(9);
+    let actor = crate::ClientId::for_attachment(
+        9,
+        yinz_types::render_negotiation::AttachmentGeneration(*generation.as_bytes()),
+    );
+    let wire = json!({"__yinz_runtime":{
+        "client":9,"generation":generation,"command":{"Write":{"$yinz-bytes":"!"}},
+        "permission_id":null
+    }});
+    env.cancel.store(true, Ordering::Release);
+
+    let mut malformed = wire.clone();
+    malformed["extra"] = Value::Null;
+    assert_eq!(
+        dispatch(&mut env, malformed).unwrap_err().to_string(),
+        "invalid Steel command envelope"
+    );
+    assert!(!env.cancel_tripped.load(Ordering::Acquire));
+    assert_eq!(env.client_id, original);
+
+    assert_eq!(
+        dispatch(&mut env, wire.clone()).unwrap_err().to_string(),
+        "unknown Steel acting attachment"
+    );
+    assert!(!env.cancel_tripped.load(Ordering::Acquire));
+    assert_eq!(env.client_id, original);
+
+    env.issued_actors.insert(actor);
+    assert_eq!(
+        dispatch(&mut env, wire.clone()).unwrap_err().to_string(),
+        CANCELLED_BY_HOST
+    );
+    assert!(env.cancel_tripped.load(Ordering::Acquire));
+    assert_eq!(env.client_id, original);
+
+    let mut uncancelled = self::env();
+    uncancelled.issued_actors.insert(actor);
+    let original = uncancelled.client_id;
+    let error = dispatch(&mut uncancelled, wire).unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "invalid yinz command or arguments: decode command bytes: invalid binary payload base64"
+    );
+    assert!(!uncancelled.cancel_tripped.load(Ordering::Acquire));
+    assert_eq!(uncancelled.client_id, original);
+}
