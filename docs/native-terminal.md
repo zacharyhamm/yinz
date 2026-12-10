@@ -2134,8 +2134,11 @@ reattachment, alongside the session's ordinary terminal clients.
 A window participates only when it is a local, interactive, graphical CLI opening: the
 window `yinz terminal` opens on this host, without `--record` or `--duration-secs`. Its opening advertises the native participant revision, and the
 server counts that as update support. It never advertises the terminal client's
-in-place exec or source-update support. Session switches and failed-restart reconnects
-keep the opening's participation. These windows do not participate:
+in-place exec support. Since #259 it also advertises source-update support, so the
+window takes part in updates from local main (see
+[Native windows](SOURCE_UPDATES.md#native-windows)). Session switches, failed-restart
+reconnects and the promoted successor keep the opening's participation. These windows
+do not participate:
 
 - forwarded (remote) windows;
 - windows embedded in another host;
@@ -2149,7 +2152,7 @@ What a non-participating window does to an update depends on the channel:
 |---|---|
 | Stable | Disconnected from the session during preparation, like any client without update support. The rest of the session updates. Reopen the window afterwards. |
 | Prerelease | The update refuses up front, before anything is prepared: `client N does not support prerelease updates; update it manually first`. Close or update that window, then retry. |
-| Local source (#259) | The update refuses up front: `client N does not support source updates; no installation was published`. Native windows do not support source updates yet. |
+| Local source (#259) | A window attached when the operation starts stops it before the build: `client N must be upgraded before a source update`. A window that attaches during the build is refused before preparation: `client N does not support source updates; no installation was published`. Nothing is published either way. Forwarded, remote, embedded, recording and headless windows never advertise source updates, so reopening them does not help. Detach that window, run the update from a local native window or an ANSI `yinz attach`, and retry. Reopen a local window from an older build with a current build. See [Native windows](SOURCE_UPDATES.md#native-windows). |
 
 On Linux the restart carries the clipboard publisher lease (see "Publisher lease across
 replacement"). On macOS, release updates are enabled and the restart is lease-free. A

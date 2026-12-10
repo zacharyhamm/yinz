@@ -60,14 +60,16 @@ checked again at quiescence by the existing coordinator.
 ## Native windows
 
 A local interactive native window, a graphical window started by the `yinz` CLI,
-takes part in source updates. Embedded, forwarded, remote and headless-capture
-windows do not take part in in-place updates. The window advertises source-update
-support with its native participation. It receives the artifact through its own
-installation's participant helper, so a window from a separate installation gets
-its own copy, prepared and published there. The native restart then replaces the
-window in place (see [Native restart](native-terminal.md#native-restart)): the
-window execs its published installation, and its successor attaches with the
-original client's identity. At readiness the successor, like every other client,
+takes part in source updates. Embedded, forwarded and remote windows, `--record`
+and `--duration-secs` openings, and `--headless` attachments do not take part in
+in-place updates (see [Release updates](native-terminal.md#release-updates)). The
+window advertises source-update support with its native participation. It
+receives the artifact through its own installation's participant helper, so a
+window from a separate installation gets its own copy, prepared and published
+there. The native restart then replaces the window in place (see
+[Native restart](native-terminal.md#native-restart)): the window execs its
+published installation, and its successor attaches with the original client's
+identity. At readiness the successor, like every other client,
 must attest that it runs the pinned executable's digest.
 
 Prerequisites: the window runs on Linux x86_64 or aarch64, like every participant.
@@ -89,8 +91,14 @@ Each refusal below happens before any installation is published:
   with `the pinned source cannot restart native window client N: it predates native
   source updates; no installation was published`. Close the native windows, or
   update from a source that includes the support.
-- An older native window that attaches after preparation begins is disconnected,
-  as any unsupported late client is.
+- A forwarded, remote, embedded, `--record`, `--duration-secs` or `--headless`
+  window never advertises source updates, by design. It is refused with the same
+  messages as an older window: before the build if it is attached when the
+  operation starts, before preparation if it attaches during the build. Reopening
+  it does not help. Detach that window, run the update from a local native window
+  or an ANSI `yinz attach`, and retry.
+- An older or non-participating native window that attaches after preparation
+  begins is disconnected, as any unsupported late client is.
 
 The real-desktop acceptance (`restart_desktop.rs`, source update case) runs on local
 x86_64 only. aarch64 and mixed-architecture native windows are not validated.
