@@ -44,6 +44,10 @@ impl GlyphCache {
         self.fonts.shaped_runs()
     }
 
+    pub fn shaped_capacity(&self) -> usize {
+        self.fonts.shaped_capacity()
+    }
+
     pub fn cluster_font(&mut self, style: FaceStyle, text: &str) -> Option<FontId> {
         self.fonts.cluster_font(style, text)
     }

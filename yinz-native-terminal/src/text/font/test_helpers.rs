@@ -45,6 +45,10 @@ impl FontStack {
             .sum()
     }
 
+    pub fn shaped_capacity(&self) -> usize {
+        self.shaped_capacity
+    }
+
     pub fn has_discovery(&self) -> bool {
         self.discovery.is_some()
     }

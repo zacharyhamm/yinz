@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 
+use crate::emulation::screen_buffer::TermSize;
 use crate::render::sprites;
 use crate::text::font::{
     CellChange, CellMetrics, ClusterRaster, FaceStyle, FontId, FontStack, Glyph, GlyphBitmap,
@@ -344,6 +345,12 @@ impl GlyphCache {
             overflowed_at: None,
             flushes: 0,
         }
+    }
+
+    /// Sizes the shaped-run cache to the terminal grid this cache draws.
+    pub(crate) fn fit_shaped_runs(&mut self, size: TermSize) {
+        self.fonts
+            .fit_shaped_runs(size.cols.saturating_mul(size.rows));
     }
 
     pub(crate) fn update_shaping(&mut self, options: &crate::text::font::FontOptions) {

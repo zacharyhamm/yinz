@@ -7,6 +7,7 @@ use crate::text::font::ShapedGlyph;
 use crate::text::font::Shaping;
 use crate::text::font::LIGATURE_FEATURES;
 use crate::text::font::MAX_SHAPED_RUNS;
+use crate::text::font::MIN_SHAPED_RUNS;
 use std::collections::HashMap;
 use std::rc::Rc;
 use swash::shape::Direction;
@@ -43,6 +44,20 @@ impl FontStack {
         self.report_unprovided_features(&options.features);
     }
 
+    /// Sizes the shaped-entry cache for a grid of `cells` cells, clamped to
+    /// `MIN_SHAPED_RUNS..=MAX_SHAPED_RUNS` (4096 to 32768 entries).
+    ///
+    /// A run spans at least two cells, so one screen holds at most `cells / 2`
+    /// distinct runs, and a scroll-animation strip at most another `cells / 2`.
+    /// Clusters share the total but are shaped only on atlas misses. Below the
+    /// ceiling, a full rebuild therefore finds every run it shaped on the
+    /// previous rebuild instead of clearing the cache partway through each
+    /// pass. Shrinking the capacity below the current total clears the cache on
+    /// the next miss, a one-time reshape of one screen.
+    pub(crate) fn fit_shaped_runs(&mut self, cells: usize) {
+        self.shaped_capacity = cells.clamp(MIN_SHAPED_RUNS, MAX_SHAPED_RUNS);
+    }
+
     pub fn shape(&mut self, font: FontId, text: &str) -> Rc<[ShapedGlyph]> {
         self.shape_as(font, text, Shaping::Run)
     }
@@ -69,7 +84,7 @@ impl FontStack {
             Shaping::Cluster => self.shape_cluster_uncached(font, text),
         }
         .into();
-        if self.shaped.values().map(HashMap::len).sum::<usize>() >= MAX_SHAPED_RUNS {
+        if self.shaped.values().map(HashMap::len).sum::<usize>() >= self.shaped_capacity {
             self.shaped.clear();
         }
         self.shaped

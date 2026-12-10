@@ -41,7 +41,12 @@ const LIGATURE_FEATURES: [&[u8; 4]; 3] = [b"liga", b"calt", b"dlig"];
 
 pub const MIN_FONT_SIZE: f32 = 4.0;
 pub const MAX_FONT_SIZE: f32 = 512.0;
-const MAX_SHAPED_RUNS: usize = 4096;
+/// The shaped-entry floor: the capacity of a stack not yet fitted to a grid,
+/// and of any grid of this many cells or fewer.
+const MIN_SHAPED_RUNS: usize = 4096;
+/// The hard ceiling on shaped entries a stack holds, whatever its grid
+/// (about 5-10 MB of short runs).
+const MAX_SHAPED_RUNS: usize = 32768;
 const MAX_CLUSTER_FONTS: usize = 4096;
 const FALLBACK_OVERHANG: f32 = 1.25;
 const CLUSTER_ADVANCE_TOLERANCE: f32 = 1.6;
@@ -404,6 +409,9 @@ pub struct FontStack {
     resolved: HashMap<(FaceStyle, char), Option<Glyph>>,
     cluster_fonts: HashMap<FaceStyle, HashMap<String, Option<FontId>>>,
     shaped: ShapedRuns,
+    /// Total shaped entries (runs and clusters) kept before the next miss
+    /// clears them all; see `FontStack::fit_shaped_runs`.
+    shaped_capacity: usize,
     discovery_queries: usize,
 }
 
@@ -473,6 +481,7 @@ impl FontStack {
             resolved: HashMap::new(),
             cluster_fonts: HashMap::new(),
             shaped: HashMap::new(),
+            shaped_capacity: MIN_SHAPED_RUNS,
             discovery_queries: 0,
         };
 

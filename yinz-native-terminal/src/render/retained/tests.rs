@@ -1201,3 +1201,33 @@ fn baseline_offset_atlas_retry_first_refresh_keeps_image_damage() {
     refreshed(&mut retained, &state, &mut cache);
     assert!(!retained.replaced_images());
 }
+
+#[test]
+fn a_full_rebuild_of_a_grid_with_more_distinct_runs_than_the_floor_reshapes_none() {
+    const ROWS: usize = 150;
+    const COLS: usize = 160;
+    // Row 0 stays blank so the cursor at its origin splits no word.
+    let words: Vec<String> = (0..(ROWS - 1) * (COLS / 5))
+        .map(|index| format!("{index:04x}"))
+        .collect();
+    assert!(words.len() > 4096, "the grid must exceed the old fixed cap");
+    let state = Painter::state(ROWS, COLS, |painter| {
+        for (row, line) in words.chunks(COLS / 5).enumerate() {
+            painter.text(row + 1, 0, &line.join(" "));
+        }
+    });
+    let mut cache = cache();
+    let mut retained = RetainedScene::new();
+
+    refreshed(&mut retained, &state, &mut cache);
+    // 24000 cells lies between the floor and the ceiling, so it is the capacity.
+    assert_eq!(cache.shaped_capacity(), ROWS * COLS);
+    // A clear at 4096 would leave fewer entries here and grow them again below.
+    assert_eq!(cache.shaped_runs(), words.len());
+
+    retained.mark_everything();
+    refreshed(&mut retained, &state, &mut cache);
+    assert!(retained.rebuilt_everything());
+    assert_eq!(cache.shaped_runs(), words.len());
+    assert_eq!(retained.flatten(), rebuilt(&state, &mut cache));
+}

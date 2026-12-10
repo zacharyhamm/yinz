@@ -206,6 +206,9 @@ impl RetainedScene {
     }
 
     pub fn refresh(&mut self, inputs: SceneInputs<'_>, cache: &mut GlyphCache) {
+        // Before any row is shaped, so a full rebuild of this grid, the atlas
+        // retry below and a freshly replaced cache all keep their runs.
+        cache.fit_shaped_runs(inputs.state.size());
         self.refresh_once(inputs, cache);
         let now = Instant::now();
         if cache.exhausted() && cache.may_flush(now) {

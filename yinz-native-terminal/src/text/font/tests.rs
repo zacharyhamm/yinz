@@ -2155,3 +2155,110 @@ fn baseline_offset_reclassifies_style_even_when_regular_metrics_are_clamped_equa
         "must exercise fitting change with equal regular metrics"
     );
 }
+
+/// Distinct same-style runs, like a screen of short unique hex tokens.
+fn hex_words(count: usize) -> Vec<String> {
+    (0..count).map(|index| format!("{index:04x}")).collect()
+}
+
+#[test]
+fn a_fitted_stack_reshapes_nothing_on_a_second_pass_over_more_than_the_floor() {
+    let mut fonts = fonts();
+    let font = fonts.primary_of(FaceStyle::Regular);
+    fonts.fit_shaped_runs(12_000);
+    let words = hex_words(6_000);
+    assert!(words.len() > MIN_SHAPED_RUNS);
+    let first: Vec<Rc<[ShapedGlyph]>> = words.iter().map(|word| fonts.shape(font, word)).collect();
+    assert_eq!(fonts.shaped_runs(), words.len());
+    for (word, shaped) in words.iter().zip(&first) {
+        assert!(
+            Rc::ptr_eq(&fonts.shape(font, word), shaped),
+            "{word:?} was shaped again"
+        );
+    }
+    assert_eq!(fonts.shaped_runs(), words.len());
+}
+
+#[test]
+fn the_shaped_capacity_follows_the_grid_between_the_floor_and_the_ceiling() {
+    let mut fonts = fonts();
+    assert_eq!(fonts.shaped_capacity(), MIN_SHAPED_RUNS);
+    for (cells, capacity) in [
+        (0, MIN_SHAPED_RUNS),
+        (80 * 24, MIN_SHAPED_RUNS),
+        (MIN_SHAPED_RUNS, MIN_SHAPED_RUNS),
+        (12_000, 12_000),
+        (MAX_SHAPED_RUNS, MAX_SHAPED_RUNS),
+        (4096 * 4096, MAX_SHAPED_RUNS),
+        (usize::MAX, MAX_SHAPED_RUNS),
+    ] {
+        fonts.fit_shaped_runs(cells);
+        assert_eq!(fonts.shaped_capacity(), capacity, "{cells} cells");
+    }
+}
+
+/// Shapes `count` distinct runs and returns the most entries held at once.
+fn peak_while_shaping(fonts: &mut FontStack, count: usize) -> usize {
+    let font = fonts.primary_of(FaceStyle::Regular);
+    let mut peak = 0;
+    for word in hex_words(count) {
+        fonts.shape(font, &word);
+        peak = peak.max(fonts.shaped_runs() + fonts.shaped_clusters());
+    }
+    peak
+}
+
+#[test]
+fn an_unfitted_stack_never_holds_more_than_the_floor() {
+    let mut fonts = fonts();
+    assert_eq!(
+        peak_while_shaping(&mut fonts, MIN_SHAPED_RUNS + 1),
+        MIN_SHAPED_RUNS
+    );
+    assert!(fonts.shaped_runs() <= MIN_SHAPED_RUNS);
+}
+
+#[test]
+fn a_stack_fitted_past_the_ceiling_never_holds_more_than_the_ceiling() {
+    let mut fonts = fonts();
+    fonts.fit_shaped_runs(usize::MAX);
+    assert_eq!(
+        peak_while_shaping(&mut fonts, MAX_SHAPED_RUNS + 1),
+        MAX_SHAPED_RUNS
+    );
+    assert!(fonts.shaped_runs() <= MAX_SHAPED_RUNS);
+}
+
+#[test]
+fn a_fitted_capacity_survives_shaping_and_cell_updates_which_keep_their_eviction() {
+    let mut options = FontOptions {
+        system_fonts: false,
+        ..Default::default()
+    };
+    let mut fonts = FontStack::build_with(&options, None).unwrap();
+    let font = fonts.primary_of(FaceStyle::Regular);
+    fonts.fit_shaped_runs(12_000);
+    let cluster = fonts.shape_cluster(font, "e\u{301}");
+    let clusters = fonts.shaped_clusters();
+
+    fonts.shape(font, "->");
+    options.ligatures = false;
+    fonts.update_shaping(&options);
+    assert_eq!(fonts.shaped_runs(), 0);
+    assert_eq!(fonts.shaped_clusters(), clusters);
+    assert!(Rc::ptr_eq(&fonts.shape_cluster(font, "e\u{301}"), &cluster));
+    assert_eq!(fonts.shaped_capacity(), 12_000);
+
+    fonts.shape(font, "->");
+    assert_eq!(
+        fonts.update_cell(&CellAdjust {
+            cell_width: 1.5,
+            ..CellAdjust::default()
+        }),
+        CellChange::GlyphPlacement
+    );
+    assert_eq!(fonts.shaped_runs(), 0);
+    assert_eq!(fonts.shaped_clusters(), clusters);
+    assert!(Rc::ptr_eq(&fonts.shape_cluster(font, "e\u{301}"), &cluster));
+    assert_eq!(fonts.shaped_capacity(), 12_000);
+}
