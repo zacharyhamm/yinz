@@ -619,46 +619,43 @@ large_defaults!(
     large_max_size_default_positional_both: true, true;
 );
 
-macro_rules! large_requests {
-    ($($name:ident: $tag:literal, $positional:literal);+ $(;)?) => {$(
+// Give each operation a separate test to keep it within the unit test timeout.
+// The large-test nextest override runs these fixtures one at a time.
+macro_rules! large_predicate_tests {
+    ($($module:ident => $check:expr),+ $(,)?) => {$(
+        mod $module {
+            use super::*;
+
+            fn check_filters(operation: &str) {
+                let bytes = pattern(LIMIT);
+                for nested in [false, true] {
+                    ($check)(operation, nested, &bytes);
+                }
+            }
+
+            large_predicate_tests!(@operations
+                eq: "Eq", ne: "Ne", gt: "Gt", gte: "Gte", lt: "Lt", lte: "Lte", in_list: "In",
+            );
+        }
+    )+};
+    (@operations $($name:ident: $operation:literal),+ $(,)?) => {$(
         #[test]
         fn $name() {
-            let bytes = pattern(LIMIT);
-            for (op, nested) in [("Eq", false), ("In", false), ("Ne", true), ("In", true)] {
-                check_request($tag, $positional, op, nested, &bytes);
-            }
+            check_filters($operation);
         }
     )+};
 }
 
-large_requests!(
-    large_max_size_fetch_named: "DataFetch", false;
-    large_max_size_fetch_positional: "DataFetch", true;
-    large_max_size_count_named: "DataCount", false;
-    large_max_size_count_positional: "DataCount", true;
-    large_max_size_watch_named: "DataWatch", false;
-    large_max_size_watch_positional: "DataWatch", true;
-);
-
-macro_rules! large_mutations {
-    ($($name:ident: $kind:literal, $cases:expr);+ $(;)?) => {$(
-        #[test]
-        fn $name() {
-            let bytes = pattern(LIMIT);
-            for (op, nested) in $cases {
-                check_mutation_filter($kind, op, nested, &bytes);
-            }
-        }
-    )+};
-}
-
-large_mutations!(
-    large_max_size_update_root_comparisons: "Update", [
-        ("Eq", false), ("Ne", false), ("Gt", false), ("Gte", false), ("Lt", false), ("Lte", false),
-    ];
-    large_max_size_update_other_filters: "Update", [("In", false), ("Eq", true), ("In", true)];
-    large_max_size_delete_filters: "Delete", [("Eq", false), ("In", false), ("Eq", true), ("In", true)];
-    large_max_size_assert_rows_filters: "AssertRows", [("Eq", false), ("In", false), ("Eq", true), ("In", true)];
+large_predicate_tests!(
+    large_max_size_fetch_named => |op, nested, bytes| check_request("DataFetch", false, op, nested, bytes),
+    large_max_size_fetch_positional => |op, nested, bytes| check_request("DataFetch", true, op, nested, bytes),
+    large_max_size_count_named => |op, nested, bytes| check_request("DataCount", false, op, nested, bytes),
+    large_max_size_count_positional => |op, nested, bytes| check_request("DataCount", true, op, nested, bytes),
+    large_max_size_watch_named => |op, nested, bytes| check_request("DataWatch", false, op, nested, bytes),
+    large_max_size_watch_positional => |op, nested, bytes| check_request("DataWatch", true, op, nested, bytes),
+    large_max_size_update_filters => |op, nested, bytes| check_mutation_filter("Update", op, nested, bytes),
+    large_max_size_delete_filters => |op, nested, bytes| check_mutation_filter("Delete", op, nested, bytes),
+    large_max_size_assert_rows_filters => |op, nested, bytes| check_mutation_filter("AssertRows", op, nested, bytes),
 );
 
 #[test]
