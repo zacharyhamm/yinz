@@ -9,7 +9,9 @@ pub fn plan_prompt(
     terminal_id: TerminalId,
 ) -> Result<Option<yinz_types::agent::report::AgentReport>> {
     use yinz_types::agent::report::{AgentReport, AgentReportState};
-    use yinz_types::agent::{hook_outcome, AgentEvent, AgentSource, HookEvent, HookOutcome};
+    use yinz_types::agent::{
+        hook_model::HookField, hook_outcome, AgentEvent, AgentHook, AgentSource, HookOutcome,
+    };
 
     // Codex supplies no structured plan-prompt event. This exact TUI notification text
     // must follow upstream changes; disabled Codex notifications produce no wait here.
@@ -34,13 +36,10 @@ pub fn plan_prompt(
         return Ok(None);
     };
     // ponytail: local dismissal has no signal; the next native hook clears this wait.
-    let hook = HookEvent {
-        hook_event_name: "Elicitation".into(),
-        session_id,
-        cwd: agent.cwd,
-        message: Some("approve the plan".into()),
-        ..Default::default()
-    };
+    let mut hook = AgentHook::new("Elicitation");
+    hook.envelope.session_id = Some(session_id);
+    hook.envelope.cwd = agent.cwd.into();
+    hook.message_mut().message = HookField::Set("approve the plan".into());
     let HookOutcome::Reported(agent) = hook_outcome("codex", &hook) else {
         return Ok(None);
     };
@@ -57,12 +56,12 @@ pub fn plan_prompt(
 }
 
 pub fn duplicate_bootstrap(
-    hook: Option<&yinz_types::agent::HookEvent>,
+    hook: Option<&yinz_types::agent::AgentHook>,
     has_session: impl FnOnce(&str) -> bool,
 ) -> bool {
     hook.is_some_and(|hook| {
-        hook.hook_event_name == "SessionStart"
-            && hook.codex_hooks_ready == Some(true)
-            && has_session(&hook.session_id)
+        hook.hook_event_name() == "SessionStart"
+            && hook.codex().and_then(|codex| codex.hooks_ready.value()) == Some(true)
+            && has_session(hook.session_id())
     })
 }

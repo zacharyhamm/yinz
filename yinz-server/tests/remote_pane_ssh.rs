@@ -2624,7 +2624,7 @@ fn a_claude_turn_observer_confirms_only_complete_remote_transcript_records() {
             tx.send((
                 pane,
                 kind,
-                serde_json::from_str::<yinz_types::agent::HookEvent>(&raw).unwrap(),
+                serde_json::from_str::<yinz_types::agent::AgentHook>(&raw).unwrap(),
             ))
             .unwrap();
         }));
@@ -2633,9 +2633,13 @@ fn a_claude_turn_observer_confirms_only_complete_remote_transcript_records() {
     let (reported, kind, submitted) = rx.recv_timeout(SETTLE).unwrap();
     assert_eq!(reported, terminal);
     assert_eq!(kind, "claude");
-    assert_eq!(submitted.hook_event_name, "UserPromptSubmit");
+    assert_eq!(submitted.hook_event_name(), "UserPromptSubmit");
     let (_, _, stop) = rx.recv_timeout(SETTLE).unwrap();
-    assert_eq!(stop.claude_turn_complete, None);
+    assert_eq!(
+        stop.claude()
+            .and_then(|claude| claude.turn_complete.value()),
+        None
+    );
     // This timeout verifies the observer cannot finish before a complete record exists.
     assert!(rx.recv_timeout(Duration::from_millis(250)).is_err());
     pane.send_line("continue");
@@ -2643,9 +2647,14 @@ fn a_claude_turn_observer_confirms_only_complete_remote_transcript_records() {
     assert!(rx.recv_timeout(Duration::from_millis(250)).is_err());
     pane.send_line("finish");
     let (_, _, completed) = rx.recv_timeout(SETTLE).unwrap();
-    assert_eq!(completed.prompt_id.as_deref(), Some("remote-prompt"));
-    assert_eq!(completed.claude_turn_complete, Some(true));
-    assert_eq!(completed.last_assistant_message.as_deref(), Some("FINAL"));
+    assert_eq!(completed.prompt_id(), Some("remote-prompt"));
+    assert_eq!(
+        completed
+            .claude()
+            .and_then(|claude| claude.turn_complete.value()),
+        Some(true)
+    );
+    assert_eq!(completed.last_assistant_message(), Some("FINAL"));
     pane.send_line("exit");
     pane.wait_until_ended(SETTLE).unwrap();
     pane.close();
@@ -2682,7 +2691,7 @@ fn agy_observer_confirms_api_idle_over_ssh() {
             tx.send((
                 pane,
                 kind,
-                serde_json::from_str::<yinz_types::agent::HookEvent>(&raw).unwrap(),
+                serde_json::from_str::<yinz_types::agent::AgentHook>(&raw).unwrap(),
             ))
             .unwrap();
         }));
@@ -2693,10 +2702,10 @@ fn agy_observer_confirms_api_idle_over_ssh() {
             let (reported, kind, hook) = rx.recv_timeout(SETTLE).unwrap();
             assert_eq!(reported, terminal);
             assert_eq!(kind, "agy");
-            assert_eq!(hook.session_id, "fixture-conversation");
-            assert_eq!(hook.agy_turn_complete, None);
-            if hook.hook_event_name == "UserPromptSubmit" {
-                assert_eq!(hook.prompt_id.as_deref(), Some("fixture-conversation:1"));
+            assert_eq!(hook.session_id(), "fixture-conversation");
+            assert_eq!(hook.agy().and_then(|agy| agy.turn_complete.value()), None);
+            if hook.hook_event_name() == "UserPromptSubmit" {
+                assert_eq!(hook.prompt_id(), Some("fixture-conversation:1"));
             }
         }
         // These timed absences check that neither model DONE nor a Stop hook confirms.
@@ -2704,14 +2713,14 @@ fn agy_observer_confirms_api_idle_over_ssh() {
         pane.send_line("continue");
     }
     let (_, _, completed) = rx.recv_timeout(SETTLE).unwrap();
-    assert_eq!(completed.session_id, "fixture-conversation");
+    assert_eq!(completed.session_id(), "fixture-conversation");
+    assert_eq!(completed.prompt_id(), Some("fixture-conversation:1"));
+    assert_eq!(completed.turn_id(), Some("1"));
     assert_eq!(
-        completed.prompt_id.as_deref(),
-        Some("fixture-conversation:1")
+        completed.agy().and_then(|agy| agy.turn_complete.value()),
+        Some(true)
     );
-    assert_eq!(completed.turn_id.as_deref(), Some("1"));
-    assert_eq!(completed.agy_turn_complete, Some(true));
-    assert_eq!(completed.last_assistant_message.as_deref(), Some("SECOND"));
+    assert_eq!(completed.last_assistant_message(), Some("SECOND"));
     pane.send_line("exit");
     pane.wait_until_ended(SETTLE).unwrap();
     pane.close();

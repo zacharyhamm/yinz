@@ -1,4 +1,4 @@
-use yinz_types::agent::HookEvent;
+use yinz_types::agent::AgentHook;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AgyLifecycle {
@@ -13,13 +13,13 @@ impl AgyLifecycle {
         self.confirmation
     }
 
-    pub fn after_hook(self, kind: &str, name: &str, hook: Option<&HookEvent>) -> Self {
+    pub fn after_hook(self, kind: &str, name: &str, hook: Option<&AgentHook>) -> Self {
         let confirmation = if matches!(name, "UserPromptSubmit" | "PreInvocation") {
             None
         } else if kind == "agy" && matches!(name, "StopFailure" | "Interrupt") {
             Some(true)
         } else {
-            hook.and_then(|hook| hook.agy_turn_complete)
+            hook.and_then(|hook| hook.agy().and_then(|agy| agy.turn_complete.value()))
                 .or(self.confirmation)
         };
         Self { confirmation }
@@ -34,7 +34,7 @@ pub struct ConfirmationContext<'a> {
     pub state: AgyLifecycle,
 }
 
-pub fn ignore_confirmation(hook: &HookEvent, lifecycle: Option<ConfirmationContext<'_>>) -> bool {
+pub fn ignore_confirmation(hook: &AgentHook, lifecycle: Option<ConfirmationContext<'_>>) -> bool {
     if hook.is_worker() {
         return false;
     }
@@ -46,28 +46,34 @@ pub fn ignore_confirmation(hook: &HookEvent, lifecycle: Option<ConfirmationConte
         state,
     }) = lifecycle
     else {
-        return hook.agy_turn_complete.is_some();
+        return hook
+            .agy()
+            .and_then(|agy| agy.turn_complete.value())
+            .is_some();
     };
-    if hook.agy_turn_complete.is_some() {
-        if kind != "agy" || hook.session_id.is_empty() || conversation != hook.session_id {
+    if hook
+        .agy()
+        .and_then(|agy| agy.turn_complete.value())
+        .is_some()
+    {
+        if kind != "agy" || hook.session_id().is_empty() || conversation != hook.session_id() {
             return true;
         }
-        if hook.prompt_id.as_deref().is_none_or(str::is_empty)
-            || prompt_id != hook.prompt_id.as_deref()
-        {
+        if hook.prompt_id().is_none_or(str::is_empty) || prompt_id != hook.prompt_id() {
             return true;
         }
         return !(state.confirmation.is_none()
-            || (state.confirmation == Some(false) && hook.agy_turn_complete == Some(true)));
+            || (state.confirmation == Some(false)
+                && hook.agy().and_then(|agy| agy.turn_complete.value()) == Some(true)));
     }
-    if hook.hook_event_name == "UserPromptSubmit" && hook.prompt_id.is_some() {
+    if hook.hook_event_name() == "UserPromptSubmit" && hook.prompt_id().is_some() {
         return kind == "agy"
-            && conversation == hook.session_id
-            && (previous_prompt_id == hook.prompt_id.as_deref()
-                || (prompt_id == hook.prompt_id.as_deref() && state.confirmation.is_some()));
+            && conversation == hook.session_id()
+            && (previous_prompt_id == hook.prompt_id()
+                || (prompt_id == hook.prompt_id() && state.confirmation.is_some()));
     }
-    hook.hook_event_name == "Stop"
+    hook.hook_event_name() == "Stop"
         && kind == "agy"
-        && conversation == hook.session_id
+        && conversation == hook.session_id()
         && state.confirmation == Some(true)
 }

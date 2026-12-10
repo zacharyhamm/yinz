@@ -128,12 +128,9 @@ fn broadcast_interrupt(
     let PaneId::Terminal(terminal) = pane else {
         return Ok(());
     };
-    let hook = HookEvent {
-        hook_event_name: "Interrupt".into(),
-        session_id: agent.session_id.clone().unwrap_or_default(),
-        cwd: agent.cwd.clone(),
-        ..Default::default()
-    };
+    let mut hook = AgentHook::new("Interrupt");
+    hook.envelope.session_id = Some(agent.session_id.clone().unwrap_or_default());
+    hook.envelope.cwd = agent.cwd.clone().into();
     let json = serde_json::to_string(&hook).context("serialize an interrupt event")?;
     session.enqueue_event(AgentEvent::from_hook(&agent.kind, terminal, &hook, json))
 }
@@ -154,7 +151,7 @@ fn publish_observation(session: &mut impl AgentSession, pane: PaneId) {
     }
 }
 
-fn retain_evidence(session: &mut impl AgentSession, pane: PaneId, hook: &HookEvent) {
+fn retain_evidence(session: &mut impl AgentSession, pane: PaneId, hook: &AgentHook) {
     if session
         .agents_and_host()
         .0
@@ -167,7 +164,7 @@ fn retain_evidence(session: &mut impl AgentSession, pane: PaneId, hook: &HookEve
 fn observe_hook(
     session: &mut impl AgentSession,
     event: &AgentEvent,
-    hook: Option<&HookEvent>,
+    hook: Option<&AgentHook>,
 ) -> bool {
     let (agents, host) = session.agents_and_host();
     if !agents.observe_control_hook(host, event, hook) {
@@ -177,7 +174,7 @@ fn observe_hook(
     if let Some(hook) = hook.filter(|_| event.kind == "claude") {
         retain_evidence(session, pane, hook);
         let (agents, host) = session.agents_and_host();
-        if !hook.archive_only && agents.has_agent_lifecycle(pane, "claude", &hook.session_id) {
+        if !hook.archive_only() && agents.has_agent_lifecycle(pane, "claude", hook.session_id()) {
             agents.reconcile_claude_parent(host, pane);
         }
     }
@@ -248,7 +245,7 @@ pub fn apply_queued_agent_report(
     let mut hook = report
         .event
         .as_ref()
-        .and_then(|event| serde_json::from_str::<yinz_types::agent::HookEvent>(&event.raw).ok());
+        .and_then(|event| AgentHook::from_json(&event.raw).ok());
     if let Some(hook) = hook
         .as_mut()
         .filter(|h| providers::claude::matches_report(report, h))
@@ -281,18 +278,18 @@ pub fn apply_queued_agent_report(
     log::debug!(
         "agent report applying report={:?} session={:?} pane={pane_id:?} kind={:?} hook={:?} conversation={:?}",
         report.report_id, host.session_name(), report.kind,
-        hook.as_ref().map(|hook| &hook.hook_event_name),
-        hook.as_ref().map(|hook| &hook.session_id),
+        hook.as_ref().map(|hook| hook.hook_event_name()),
+        hook.as_ref().map(|hook| hook.session_id()),
     );
     if let Some(hook) = hook
         .as_ref()
-        .filter(|hook| hook.hook_event_name == "PermissionRequest")
+        .filter(|hook| hook.hook_event_name() == "PermissionRequest")
     {
         log::debug!(
             "agent permission report={:?} mode={:?} reviewer={:?} mapped_state={:?}",
             report.report_id,
-            hook.permission_mode,
-            hook.approvals_reviewer,
+            hook.permission_mode(),
+            hook.approvals_reviewer(),
             yinz_types::agent::hook_state_for(&report.kind, hook),
         );
     }
@@ -343,13 +340,16 @@ pub fn apply_queued_agent_report(
         // never turns an OSC report into completion evidence or releases input ownership.
         let retire_status = hook.as_ref().is_some_and(|hook| {
             !hook.is_worker()
-                && !hook.archive_only
-                && ((hook.hook_event_name == "UserPromptSubmit" && submission.is_some())
-                    || (hook.hook_event_name == "Stop"
+                && !hook.archive_only()
+                && ((hook.hook_event_name() == "UserPromptSubmit" && submission.is_some())
+                    || (hook.hook_event_name() == "Stop"
                         && completed
-                        && (hook.claude_turn_complete == Some(true)
-                            || hook.agy_turn_complete == Some(true)
-                            || (report.kind == "codex" && hook.turn_id.is_some()))))
+                        && (hook
+                            .claude()
+                            .and_then(|claude| claude.turn_complete.value())
+                            == Some(true)
+                            || hook.agy().and_then(|agy| agy.turn_complete.value()) == Some(true)
+                            || (report.kind == "codex" && hook.turn_id().is_some()))))
         });
         agents.observe_agent_event(host, event, hook.as_ref(), submission);
         if applied_foreground
@@ -368,7 +368,7 @@ pub fn apply_queued_agent_report(
         host.state_hooks(pane_id, previous.as_ref(), current.as_ref());
         session.publish_if_tab_names_changed()?;
     }
-    if let Some(hook) = hook.as_ref().filter(|hook| !hook.archive_only) {
+    if let Some(hook) = hook.as_ref().filter(|hook| !hook.archive_only()) {
         let now = session.frame_now();
         let (agents, host) = session.agents_and_host();
         agents.flash_agent_hook(host, now, pane_id, &report.kind, hook, cleared_agent);
@@ -378,7 +378,7 @@ pub fn apply_queued_agent_report(
             .as_millis() as i64;
         session.set_last_hook(pane_id, at);
     }
-    if previous != current || hook.as_ref().is_some_and(|hook| !hook.archive_only) {
+    if previous != current || hook.as_ref().is_some_and(|hook| !hook.archive_only()) {
         // Publish even identical or stateless hooks, before the corresponding AgentEvent.
         session.publish_panes()?;
     }

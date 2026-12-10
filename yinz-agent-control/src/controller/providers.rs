@@ -9,14 +9,14 @@ pub(super) use crate::providers::{
     draft_composer, encode_prompt, is_command, muse_composer, Provider,
 };
 
-use super::{reports::ReportDecision, AgentController, AgentHost, AgentState, HookEvent, Result};
+use super::{reports::ReportDecision, AgentController, AgentHook, AgentHost, AgentState, Result};
 use yinz_types::agent::report::{AgentReport, AgentReportState};
 impl AgentController {
     pub(in crate::controller) fn prepare_report(
         &mut self,
         host: &impl AgentHost,
         report: &mut AgentReport,
-        hook: Option<&HookEvent>,
+        hook: Option<&AgentHook>,
     ) -> Result<ReportDecision> {
         let pane_id = report.pane_id;
         if report.kind == "claude" {
@@ -36,7 +36,7 @@ impl AgentController {
         }
         // Older Pi reporters classified every dialog as a question in their pane record.
         if report.kind == "pi"
-            && let Some(dialog) = hook.filter(|h| h.hook_event_name == "Elicitation")
+            && let Some(dialog) = hook.filter(|h| h.hook_event_name() == "Elicitation")
             && let AgentReportState::Set(agent) = &mut report.state
             && agent.state == AgentState::Waiting
         {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::hook_wire::{flat::FlatHook, HookEvent};
 use serde_json::json;
 
 #[test]
@@ -16,7 +17,7 @@ fn capture_redacts_before_bounding_and_preserves_unknown_outcomes() {
         ),
         ..Default::default()
     };
-    let capture = prepare("codex", &event).unwrap();
+    let capture = prepare("codex", &event.model()).unwrap();
     let stored = serde_json::to_string(&capture).unwrap();
     assert!(!stored.contains("sensitive"));
     assert!(!stored.contains("token-value"));
@@ -38,16 +39,19 @@ fn identity_outcome_and_unavailable_output_are_truthful() {
         tool_name: Some("shell".into()),
         ..Default::default()
     };
-    let capture = prepare("custom", &hook).unwrap();
+    let capture = prepare("custom", &hook.model()).unwrap();
     assert!(capture.event_id().is_none());
     assert!(capture.output_unavailable);
     hook.tool_response = Some(json!({"exit_code": 1, "text": "fine"}));
-    assert_eq!(prepare("codex", &hook).unwrap().status, "failed");
+    assert_eq!(prepare("codex", &hook.model()).unwrap().status, "failed");
     hook.hook_event_name = "PermissionRequest".into();
-    assert!(prepare("claude", &hook).is_none());
+    assert!(prepare("claude", &hook.model()).is_none());
     hook.hook_event_name = "PostToolUseFailure".into();
     hook.is_interrupt = Some(true);
-    assert_eq!(prepare("claude", &hook).unwrap().status, "cancelled");
+    assert_eq!(
+        prepare("claude", &hook.model()).unwrap().status,
+        "cancelled"
+    );
     assert!(
         !redact_secrets("-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----")
             .contains("secret")
@@ -70,7 +74,7 @@ fn all_payloads_and_escaped_metadata_respect_serialized_ceilings() {
         error: Some(value),
         ..Default::default()
     };
-    let capture = prepare("custom", &hook).unwrap();
+    let capture = prepare("custom", &hook.model()).unwrap();
     for (payload, cap) in [
         (&capture.arguments, 16 * 1024),
         (&capture.output, 64 * 1024),
@@ -119,7 +123,7 @@ fn status_uses_structured_evidence_and_never_output_words() {
             tool_response: Some(response),
             ..Default::default()
         };
-        assert_eq!(prepare("codex", &hook).unwrap().status, expected);
+        assert_eq!(prepare("codex", &hook.model()).unwrap().status, expected);
     }
 }
 
@@ -133,7 +137,7 @@ fn attachments_keep_nested_mime_metadata_and_omit_the_body() {
         ),
         ..Default::default()
     };
-    let capture = prepare("claude", &hook).unwrap();
+    let capture = prepare("claude", &hook.model()).unwrap();
     let output = capture.output.unwrap();
     assert!(output.attachments_omitted);
     assert!(output.text.contains("image/png"));
@@ -169,7 +173,7 @@ fn supplied_small_payloads_are_sanitized_even_with_preexisting_flags() {
             tool_use_id: Some("call".into()),
             ..Default::default()
         };
-        let mut capture = prepare("codex", &hook).unwrap();
+        let mut capture = prepare("codex", &hook.model()).unwrap();
         let identity = capture.identity.clone();
         capture.output = Some(Payload {
             text,
@@ -206,7 +210,7 @@ fn normalization_preserves_redacted_payload_at_serialized_limit() {
         tool_response: Some(json!(format!("PASSWORD=a {}", "x".repeat(65_413)))),
         ..Default::default()
     };
-    let mut capture = prepare("codex", &hook).unwrap();
+    let mut capture = prepare("codex", &hook.model()).unwrap();
     let output = capture.output.as_ref().unwrap();
     assert!(output.redacted);
     assert!(!output.truncated);
@@ -240,7 +244,7 @@ fn prepared_capture_normalization_preserves_outcomes_provenance_and_omissions() 
         "completed",
     ] {
         for omitted in [false, true] {
-            let mut capture = prepare("codex", &hook).unwrap();
+            let mut capture = prepare("codex", &hook.model()).unwrap();
             capture.status = status.into();
             capture.metadata_redacted = true;
             capture.metadata_truncated = true;
@@ -271,7 +275,7 @@ fn malformed_prepared_identities_are_rejected_without_rewriting_them() {
         format!("tool:{}", "g".repeat(64)),
         format!("other:{}", "a".repeat(64)),
     ] {
-        let mut capture = prepare("codex", &hook).unwrap();
+        let mut capture = prepare("codex", &hook.model()).unwrap();
         capture.identity = Some(identity);
         let original = capture.clone();
         assert!(capture.normalize().is_err());

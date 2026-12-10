@@ -1,11 +1,13 @@
 //! Desktop notifications from panes, rendered per client in the protocol its host speaks.
 
 use super::*;
+use crate::hook_fixtures::flat_hook;
 use crate::notifications::NotificationProtocol;
 use crate::panes::grid::PendingNotification;
+use serde_json::json;
 use yinz_types::agent::report::{AgentReport, AgentReportState};
 use yinz_types::agent::{
-    hook_outcome, AgentEvent, AgentSource, AgentState, HookEvent, HookOutcome,
+    hook_outcome, AgentEvent, AgentHook, AgentSource, AgentState, HookOutcome,
 };
 use yinz_types::input::options::HostNotificationProtocol;
 use yinz_types::internal_ids::TabId;
@@ -413,13 +415,12 @@ fn codex_plan_notifications_preserve_metadata_and_report_once() {
                 None,
             )
             .unwrap();
-        let hook = HookEvent {
-            hook_event_name: "Stop".into(),
-            session_id: "conversation".into(),
-            cwd: Some("/conversation/worktree".into()),
-            turn_id: Some("completed-turn".into()),
-            ..Default::default()
-        };
+        let hook = flat_hook(json!({
+            "hook_event_name": "Stop",
+            "session_id": "conversation",
+            "cwd": "/conversation/worktree",
+            "turn_id": "completed-turn",
+        }));
         let HookOutcome::Reported(mut agent) = hook_outcome("codex", &hook) else {
             panic!()
         };
@@ -473,10 +474,10 @@ fn codex_plan_notifications_preserve_metadata_and_report_once() {
         let events = agent_events(&receiver);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].hook, "Elicitation");
-        let hook: HookEvent = serde_json::from_str(&events[0].raw).unwrap();
-        assert_eq!(hook.session_id, "conversation");
-        assert_eq!(hook.cwd, agent.cwd);
-        assert_eq!(hook.turn_id, None);
+        let hook: AgentHook = serde_json::from_str(&events[0].raw).unwrap();
+        assert_eq!(hook.session_id(), "conversation");
+        assert_eq!(hook.cwd(), agent.cwd.as_deref());
+        assert_eq!(hook.turn_id(), None);
         assert!(collect_forwarded_notifications(&server_receiver).contains(PLAN_PROMPT));
     }
 }
@@ -506,11 +507,10 @@ fn codex_plan_notifications_ignore_unrelated_or_incomplete_text() {
         let pane = PaneId::Terminal(TerminalId::new(1));
         let HookOutcome::Reported(agent) = hook_outcome(
             "codex",
-            &HookEvent {
-                hook_event_name: "Stop".into(),
-                session_id: "conversation".into(),
-                ..Default::default()
-            },
+            &flat_hook(json!({
+                "hook_event_name": "Stop",
+                "session_id": "conversation",
+            })),
         ) else {
             panic!()
         };
@@ -544,11 +544,10 @@ fn codex_plan_notifications_require_an_idle_reported_conversation() {
         let pane = PaneId::Terminal(TerminalId::new(1));
         let HookOutcome::Reported(mut agent) = hook_outcome(
             "codex",
-            &HookEvent {
-                hook_event_name: "Stop".into(),
-                session_id: "conversation".into(),
-                ..Default::default()
-            },
+            &flat_hook(json!({
+                "hook_event_name": "Stop",
+                "session_id": "conversation",
+            })),
         ) else {
             panic!()
         };
@@ -627,11 +626,10 @@ fn notify_from_agent_pane(
     let agent = kind.map(|kind| {
         let HookOutcome::Reported(agent) = hook_outcome(
             kind,
-            &HookEvent {
-                hook_event_name: "Stop".into(),
-                session_id: "conversation".into(),
-                ..Default::default()
-            },
+            &flat_hook(json!({
+                "hook_event_name": "Stop",
+                "session_id": "conversation",
+            })),
         ) else {
             panic!("a Stop reports an agent")
         };

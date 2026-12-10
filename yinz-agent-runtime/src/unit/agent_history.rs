@@ -1,4 +1,6 @@
 use super::*;
+use crate::hook_fixtures::{flat_hook, with_fields};
+
 use serde_json::json;
 fn record(session: &str, worker: &str, source: &str, text: &str) -> Value {
     json!({"sessionId":session,"agentId":worker,"isSidechain":true,"uuid":source,"type":"assistant","timestamp":"2026-11-07T17:44:28.234Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"private reasoning"},{"type":"tool_use","input":{"command":"private tool payload"}},{"type":"text","text":text}]}})
@@ -72,21 +74,22 @@ fn worker_recovery_marks_bounded_tails_and_tolerates_missing_transcripts() {
 fn claude_native_stop_and_observer_use_the_same_prompt_identity() {
     let (_tmp, parent, _worker) = fixture();
     std::fs::write(&parent,json!({"sessionId":"session","isSidechain":false,"type":"user","uuid":"prompt","message":{"content":"task"}}).to_string()+"\n").unwrap();
-    let mut native = HookEvent {
-        hook_event_name: "Stop".into(),
-        session_id: "session".into(),
-        transcript_path: Some(parent.display().to_string()),
-        ..Default::default()
-    };
+    let mut native = flat_hook(json!({
+        "hook_event_name": "Stop",
+        "session_id": "session",
+        "transcript_path": parent.display().to_string(),
+    }));
     enrich(&mut native);
-    assert_eq!(native.turn_id.as_deref(), Some("prompt"));
-    let mut observer = HookEvent {
-        prompt_id: Some("prompt".into()),
-        ..native.clone()
-    };
-    observer.turn_id = None;
+    assert_eq!(native.turn_id(), Some("prompt"));
+    let mut observer = with_fields(
+        &native,
+        json!({
+            "prompt_id": "prompt",
+        }),
+    );
+    observer.envelope.turn_id = None.into();
     enrich(&mut observer);
-    assert_eq!(native.turn_id, observer.turn_id);
+    assert_eq!(native.turn_id(), observer.turn_id());
 }
 
 #[test]
@@ -104,21 +107,20 @@ fn native_stop_follows_reply_ancestry_past_a_queued_prompt() {
             .collect::<String>(),
     )
     .unwrap();
-    let mut stop = HookEvent {
-        hook_event_name: "Stop".into(),
-        session_id: "session".into(),
-        transcript_path: Some(parent.display().to_string()),
-        last_assistant_message: Some("answer".into()),
-        ..Default::default()
-    };
+    let mut stop = flat_hook(json!({
+        "hook_event_name": "Stop",
+        "session_id": "session",
+        "transcript_path": parent.display().to_string(),
+        "last_assistant_message": "answer",
+    }));
     enrich(&mut stop);
-    assert_eq!(stop.turn_id.as_deref(), Some("prompt-one"));
-    assert_eq!(stop.prompt_id.as_deref(), Some("prompt-one"));
-    stop.turn_id = None;
-    stop.prompt_id = None;
+    assert_eq!(stop.turn_id(), Some("prompt-one"));
+    assert_eq!(stop.prompt_id(), Some("prompt-one"));
+    stop.envelope.turn_id = None.into();
+    stop.envelope.prompt_id = None.into();
     let (parsed, raw) =
         crate::hooks::parse_hook_event("claude", serde_json::to_string(&stop).unwrap()).unwrap();
-    assert_eq!(parsed.prompt_id.as_deref(), Some("prompt-one"));
+    assert_eq!(parsed.prompt_id(), Some("prompt-one"));
     assert_eq!(
         serde_json::from_str::<Value>(&raw).unwrap()["prompt_id"],
         "prompt-one"

@@ -1,5 +1,7 @@
 use super::*;
+use crate::hook_fixtures::flat_hook;
 use crate::output::Output;
+use serde_json::json;
 use std::time::Duration;
 use yinz_types::internal_ids::{PluginId, SessionName};
 use yinz_types::keys::{BareKey, KeyWithModifier};
@@ -9438,7 +9440,7 @@ fn history_hit_earlier_page_preserves_selection_without_automatic_backfill() {
 fn hook_flash_renders_matching_agent_in_both_views_and_clock_restores_dot() {
     use crate::screen::thread_main::apply_queued_agent_report;
     use yinz_types::agent::report::{AgentReport, AgentReportState};
-    use yinz_types::agent::{AgentEvent, HookEvent};
+    use yinz_types::agent::AgentEvent;
     use yinz_types::animation::FRAME_PERIOD;
     let start = std::time::Instant::now();
     let (mut screen, jobs) = screen_with_background_jobs(SIZE);
@@ -9479,10 +9481,9 @@ fn hook_flash_renders_matching_agent_in_both_views_and_clock_restores_dot() {
             .collect::<Vec<_>>()
     };
     let send_hook = |screen: &mut Screen| {
-        let hook = HookEvent {
-            hook_event_name: "PreCompact".into(),
-            ..Default::default()
-        };
+        let hook = flat_hook(json!({
+            "hook_event_name": "PreCompact",
+        }));
         apply_queued_agent_report(
             screen,
             &AgentReport {

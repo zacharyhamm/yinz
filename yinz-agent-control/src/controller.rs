@@ -40,7 +40,7 @@ use yinz_types::agent::tracking::{
     ClaudeActivity, ClaudeNotification, ClaudeTurn, DialogInput, LifecycleState, PermissionWait,
     Submission, SubmissionResult, WorkerWaits,
 };
-use yinz_types::agent::{AgentEvent, AgentInfo, AgentSource, AgentState, HookEvent};
+use yinz_types::agent::{AgentEvent, AgentHook, AgentInfo, AgentSource, AgentState};
 use yinz_types::internal_ids::ClientId;
 use yinz_types::keys::{BareKey, KeyWithModifier};
 use yinz_types::pane_id::PaneId;
@@ -78,9 +78,8 @@ impl Lifecycle {
     }
 
     /// The notification turn a Claude hook belongs to, by its prompt ID.
-    fn claude_notification(&self, hook: &HookEvent) -> Option<&ClaudeNotification> {
-        hook.prompt_id
-            .as_ref()
+    fn claude_notification(&self, hook: &AgentHook) -> Option<&ClaudeNotification> {
+        hook.prompt_id()
             .and_then(|prompt| self.claude.notifications.get(prompt))
     }
 }
@@ -308,19 +307,22 @@ enum DraftStage {
 }
 
 /// Called only after source/conversation and permission-sample admission.
-fn passive_claude_permission(event: &AgentEvent, hook: Option<&HookEvent>) -> bool {
+fn passive_claude_permission(event: &AgentEvent, hook: Option<&AgentHook>) -> bool {
     event.kind == "claude"
         && event.hook == yinz_types::agent::claude_permissions::EVENT
         && hook.is_some_and(|hook| {
-            hook.hook_event_name == event.hook
-                && event.session_id.as_deref() == Some(hook.session_id.as_str())
-                && hook.claude_permission.as_ref().is_some_and(|sample| {
-                    matches!(
-                        sample.status,
-                        yinz_types::agent::claude_permissions::Status::Inactive
-                            | yinz_types::agent::claude_permissions::Status::Unavailable
-                    )
-                })
+            hook.hook_event_name() == event.hook
+                && event.session_id.as_deref() == Some(hook.session_id())
+                && hook
+                    .claude()
+                    .and_then(|claude| claude.permission_sample())
+                    .is_some_and(|sample| {
+                        matches!(
+                            sample.status,
+                            yinz_types::agent::claude_permissions::Status::Inactive
+                                | yinz_types::agent::claude_permissions::Status::Unavailable
+                        )
+                    })
         })
 }
 

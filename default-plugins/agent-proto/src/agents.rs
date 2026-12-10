@@ -450,7 +450,7 @@ pub type HookFeeds = BTreeMap<u32, HookFeed>;
 ///
 /// `SessionEnd` is `None` here too, and deliberately: it does not move a feed to a
 /// state, it ends one. Callers check [`HOOK_SESSION_END`] first.
-pub fn hook_phase(kind: &str, event: &crate::wire::HookEvent) -> Option<HookPhase> {
+pub fn hook_phase(kind: &str, event: &crate::wire::AgentHook) -> Option<HookPhase> {
     yinz_tile::agent::hook_state_for(kind, event).and_then(HookPhase::from_state)
 }
 

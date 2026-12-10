@@ -868,7 +868,7 @@ pub fn warp_placement(focused_tab: bool, floating: bool) -> WarpPlacement {
 pub fn hook_report_actions(
     kind: &str,
     pane_id: PaneId,
-    event: &crate::agent::HookEvent,
+    event: &crate::agent::hook_model::AgentHook,
     json: String,
 ) -> Vec<Action> {
     let mut actions = Vec::with_capacity(2);

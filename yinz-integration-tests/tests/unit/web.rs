@@ -1,3 +1,4 @@
+use crate::hook_fixtures::flat_hook;
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
@@ -638,19 +639,19 @@ fn report_session_start_in(
 ) {
     // Use the real report IPC contract; the in-process CLI action builder reads hook
     // JSON before the fake client's stdin exists.
+    use serde_json::json;
     use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
     use yinz_types::agent::{
         hook_outcome,
         report::{AgentReport, AgentReportState},
-        AgentEvent, HookEvent, HookOutcome,
+        AgentEvent, HookOutcome,
     };
-    let hook = HookEvent {
-        hook_event_name: "SessionStart".into(),
-        session_id: conversation.into(),
-        cwd: cwd.map(|path| path.to_str().unwrap().to_owned()),
-        source: Some("startup".into()),
-        ..Default::default()
-    };
+    let hook = flat_hook(json!({
+        "hook_event_name": "SessionStart",
+        "session_id": conversation,
+        "cwd": cwd.map(|path| path.to_str().unwrap().to_owned()),
+        "source": "startup",
+    }));
     let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
     let socket = yinz_ipc::consts::ipc_connect(
         &yinz_integration_tests::test_env::paths()

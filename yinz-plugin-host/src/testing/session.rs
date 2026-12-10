@@ -868,7 +868,7 @@ impl Controller {
                 use yinz_types::agent::{
                     hook_outcome,
                     report::{AgentReport, AgentReportState},
-                    AgentEvent, HookEvent, HookOutcome,
+                    AgentEvent, AgentHook, HookOutcome,
                 };
                 use yinz_types::{internal_ids::ProcessId, pane_id::PaneId};
                 self.sender.as_ref().context("call session.start() first")?;
@@ -881,7 +881,7 @@ impl Controller {
                     bail!("agent hooks require a terminal pane");
                 };
                 let kind = arg["kind"].as_str().context("test report agent kind")?;
-                let hook: HookEvent =
+                let hook: AgentHook =
                     serde_json::from_value(arg["hook"].clone()).context("test report hook")?;
                 let state = match hook_outcome(kind, &hook) {
                     HookOutcome::Ended => AgentReportState::Clear,

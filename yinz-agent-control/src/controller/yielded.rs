@@ -72,7 +72,7 @@ impl AgentController {
         &mut self,
         host: &impl AgentHost,
         report: &AgentReport,
-        hook: &HookEvent,
+        hook: &AgentHook,
     ) -> Option<String> {
         let event = report.event.as_ref()?;
         if !matches!(&report.state, AgentReportState::Set(agent) if human_question(agent))
@@ -80,18 +80,17 @@ impl AgentController {
             || hook_wait_reason(&report.kind, hook) != AgentWaitReason::Question
             || event.kind != report.kind
             || PaneId::Terminal(event.pane_id) != report.pane_id
-            || event.hook != hook.hook_event_name
-            || event.session_id.as_deref() != Some(&hook.session_id)
+            || event.hook != hook.hook_event_name()
+            || event.session_id.as_deref() != Some(hook.session_id())
         {
             return None;
         }
         let fence = self.closeout_fence(host, report.pane_id).ok()?;
-        let turn = Provider::for_kind(&event.kind)
-            .closeout_id(hook.turn_id.as_deref(), hook.prompt_id.as_deref());
+        let turn = Provider::for_kind(&event.kind).closeout_id(hook.turn_id(), hook.prompt_id());
         if fence.turn.is_empty()
             || turn != Some(&fence.turn)
             || fence.provider != event.kind
-            || fence.conversation != hook.session_id
+            || fence.conversation != hook.session_id()
             || !host
                 .pane_agent(report.pane_id)
                 .is_some_and(|agent| human_question(&agent))

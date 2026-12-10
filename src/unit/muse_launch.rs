@@ -55,8 +55,8 @@ exit 23"#,
         );
         let event = report.event.unwrap();
         assert_eq!(event.kind, "muse");
-        let hook: yinz_types::agent::HookEvent = serde_json::from_str(&event.raw).unwrap();
-        if hook.muse_hooks_ready == Some(true) {
+        let hook: yinz_types::agent::AgentHook = serde_json::from_str(&event.raw).unwrap();
+        if hook.muse().and_then(|muse| muse.hooks_ready.value()) == Some(true) {
             std::fs::write(&bootstrap, []).unwrap();
         }
         hooks.push(hook);
@@ -79,13 +79,16 @@ exit 23"#,
         String::from_utf8(output.stdout).unwrap(),
         "--prompt\ninitial prompt\n"
     );
-    assert_eq!(hooks[0].hook_event_name, "SessionStart");
-    assert!(hooks[0].session_id.is_empty());
-    assert_eq!(hooks[0].muse_hooks_ready, Some(true));
-    assert_eq!(hooks[1].hook_event_name, "SessionStart");
-    assert_eq!(hooks[1].session_id, session);
-    assert_eq!(hooks[2].hook_event_name, "UserPromptSubmit");
-    assert_eq!(hooks[2].session_id, session);
-    assert_eq!(hooks[2].turn_id.as_deref(), Some("turn-1"));
-    assert_eq!(hooks[2].prompt.as_deref(), Some("initial prompt"));
+    assert_eq!(hooks[0].hook_event_name(), "SessionStart");
+    assert!(hooks[0].session_id().is_empty());
+    assert_eq!(
+        hooks[0].muse().and_then(|muse| muse.hooks_ready.value()),
+        Some(true)
+    );
+    assert_eq!(hooks[1].hook_event_name(), "SessionStart");
+    assert_eq!(hooks[1].session_id(), session);
+    assert_eq!(hooks[2].hook_event_name(), "UserPromptSubmit");
+    assert_eq!(hooks[2].session_id(), session);
+    assert_eq!(hooks[2].turn_id(), Some("turn-1"));
+    assert_eq!(hooks[2].prompt_text(), Some("initial prompt"));
 }

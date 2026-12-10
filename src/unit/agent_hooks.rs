@@ -203,7 +203,7 @@ fn generated_agy_script_preserves_json_and_defaults_only_a_missing_event() {
             );
             let (event, normalized) =
                 yinz_agent_runtime::hooks::parse_hook_event("agy", raw).unwrap();
-            assert_eq!(event.hook_event_name, *expected);
+            assert_eq!(event.hook_event_name(), *expected);
             assert_eq!(
                 yinz_agent_runtime::hooks::parse_hook_event("agy", normalized)
                     .unwrap()

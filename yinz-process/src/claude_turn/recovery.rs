@@ -19,7 +19,7 @@ pub(super) fn lock(observation: &Observation, directory: &Path) -> Result<Option
         observation
             .process
             .context("Claude recovery observer process missing")?,
-        &observation.hook.session_id,
+        &observation.hook.session_id(),
         &observation.route,
     ))
     .context("encode recovery observer identity")?;
@@ -44,21 +44,20 @@ pub(super) fn lock(observation: &Observation, directory: &Path) -> Result<Option
 
 pub(super) fn follow(
     observation: &Observation,
-    report: impl FnMut(&HookEvent) -> Result<()>,
+    report: impl FnMut(&AgentHook) -> Result<()>,
 ) -> Result<()> {
     follow_reporting(observation, report, spawn_observer)
 }
 
 pub(super) fn follow_reporting(
     observation: &Observation,
-    mut report: impl FnMut(&HookEvent) -> Result<()>,
+    mut report: impl FnMut(&AgentHook) -> Result<()>,
     mut observe: impl FnMut(&Observation) -> Result<Child>,
 ) -> Result<()> {
     let root = Path::new(
         observation
             .hook
-            .transcript_path
-            .as_deref()
+            .transcript_path()
             .context("Claude transcript missing")?,
     );
     let mut system = System::new();
@@ -91,8 +90,8 @@ pub(super) fn follow_reporting(
                         Ok(child) => children.0.push(child),
                         Err(error) => {
                             let mut unavailable = recovered.hook;
-                            unavailable.hook_event_name = "Stop".into();
-                            unavailable.claude_turn_complete = Some(false);
+                            unavailable.envelope.hook_event_name = "Stop".into();
+                            unavailable.claude_mut().turn_complete = HookField::Set(false);
                             report(&unavailable)?;
                             return Err(error).context("observe recovered Claude prompt");
                         },
@@ -109,7 +108,7 @@ pub(super) fn follow_reporting(
 
 pub(super) fn recovered_observation(
     observation: &Observation,
-    hook: HookEvent,
+    hook: AgentHook,
     record: &Value,
 ) -> Observation {
     // Idle may have been published before replay catches up. Only the prompt's own

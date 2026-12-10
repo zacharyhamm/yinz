@@ -1,4 +1,4 @@
-//! A typed internal model of an agent hook, next to the flat [`HookEvent`](super::HookEvent).
+//! The typed internal model of an agent hook, which the host carries.
 //!
 //! An [`AgentHook`] is a [`HookEnvelope`], the fields any event may carry, plus independent
 //! optional payload sections: [`ToolPayload`], [`PromptPayload`], [`MessagePayload`],
@@ -11,17 +11,28 @@
 //! whose name nothing recognises keeps every field the same way: its known keys stay typed
 //! and the rest stay in `unrecognised`. No list of recognised names exists here.
 //!
+//! Provider code reads its own section: Claude's host-side evidence is
+//! [`AgentHook::claude`], Antigravity's [`AgentHook::agy`], and so on. No reader outside the
+//! adapter names a provider field by its flat `_yinz_*` name.
+//!
 //! # Interpretation
 //!
 //! Hooks are interpreted from this model. The readers are `AgentHook` methods defined in
 //! `hooks.rs`, which stays the one place hook names are interpreted:
 //! [`state_for`](AgentHook::state_for), [`detail_for`](AgentHook::detail_for),
 //! [`waiting_detail`](AgentHook::waiting_detail), [`outcome`](AgentHook::outcome) and the
-//! rest, and [`pruned_to`](AgentHook::pruned_to). The `&HookEvent` functions and methods
-//! callers use, such as [`hook_state_for`](super::hook_state_for), convert the event with
-//! `From<&HookEvent>` and delegate. Pruned output is converted back to
-//! [`HookEvent`](super::HookEvent) and serialized by it, so broadcast bytes keep `HookEvent`'s
-//! key order and explicit nulls.
+//! rest, and [`pruned_to`](AgentHook::pruned_to). The free functions callers use, such as
+//! [`hook_state_for`](super::hook_state_for), take the model and delegate.
+//!
+//! # Serde and the flat hook JSON
+//!
+//! `AgentHook`'s `Serialize` and `Deserialize` are the flat hook JSON's, defined in the
+//! `hook_wire` adapter module: deserializing accepts exactly what the flat wire struct
+//! accepts and gives the canonical model of what it read, and serializing writes the flat
+//! struct's bytes, with its key order and explicit nulls. Text ingress parses once, with
+//! [`AgentHook::from_json`]. Two hooks that serialize alike can still compare unequal, because
+//! the model keeps absent and `null` apart and a section built by hand may be present with
+//! nothing in it: compare canonical hooks, or their JSON.
 //!
 //! # The lossless contract
 //!
@@ -29,38 +40,36 @@
 //! hook JSON as a `serde_json::Map`. Flat → model → flat gives an equal JSON value, with one
 //! deliberate exception: the input aliases `tool_call_id` and `isError` come out under
 //! today's names, `tool_use_id` and `is_error`. Key order is not preserved; JSON value
-//! equality ignores it. `to_flat` writes no wire bytes: everything sent on is serialized by
-//! `HookEvent`.
+//! equality ignores it. `to_flat` writes no wire bytes: everything sent on is written by the
+//! model's serde.
 //!
 //! - Absent, explicit `null` and a value stay distinct through [`HookField`], for every field
-//!   [`HookEvent`](super::HookEvent) holds as an `Option`, all of which accept `null`.
+//!   the flat hook holds as an optional value, all of which accept `null`.
 //! - The defaulted fields that reject `null` (`session_id`, `archive_only`,
 //!   `message_incomplete`, `messages_omitted`, `assistant_messages`) are a plain `Option`:
 //!   absent or present, including an explicit `false` or `[]`.
 //! - Nested structured fields are [`Checked`]: a JSON value beside the type it was validated
 //!   as. From flat JSON the value is the one that arrived, because the type's own serde drops
 //!   unknown keys and writes defaults, and the original is what is written back. A hook
-//!   converted from a `HookEvent` or pruned holds the typed value's serialization instead.
+//!   deserialized, built by [`AgentHook::new`] or pruned holds the typed value's serialization
+//!   instead.
 //!
-//! # Conversion from `HookEvent`
+//! # The canonical model
 //!
-//! `From<&HookEvent>` builds the model of the JSON `HookEvent` serializes to, without a JSON
-//! round trip: the eleven `Option` fields `HookEvent` always writes are [`HookField::Null`]
-//! when unset, `session_id` is always present, and the defaulted flags are present only when
-//! `true`. `From<&AgentHook>` for `HookEvent` reads values, treating absent and `null` alike.
+//! Deserializing builds the model of the JSON the flat struct writes: the eleven optional
+//! fields it always writes are [`HookField::Null`] when unset, `session_id` is always present,
+//! and the defaulted flags are present only when `true`.
 //!
 //! # The acceptance boundary
 //!
-//! `from_flat` accepts exactly the JSON objects that deserializing a
-//! [`HookEvent`](super::HookEvent) from the same `serde_json::Value` accepts. Each owned key
-//! is validated as the type `HookEvent` declares for it. Both spellings of one aliased field
-//! are rejected, as serde rejects a duplicate field.
+//! `from_flat` accepts exactly the JSON objects that deserializing an [`AgentHook`] from the
+//! same `serde_json::Value` accepts. Each owned key is validated as the type the flat hook
+//! declares for it. Both spellings of one aliased field are rejected, as serde rejects a
+//! duplicate field.
 //!
 //! The boundary is stated for an already-parsed object, not for hook text. Parsing text into a
-//! `Map` keeps the last of a repeated key, while today's ingress parses text straight into
-//! `HookEvent`, which rejects a repeated known key as a duplicate field. A reader that moves
-//! from `serde_json::from_str::<HookEvent>` to this model has to keep that rejection itself if
-//! it wants the same events accepted.
+//! `Map` keeps the last of a repeated key, while [`AgentHook::from_json`] rejects a repeated
+//! known key as a duplicate field. Text ingress therefore uses `from_json`, never `from_flat`.
 //!
 //! Rejections name the field and never quote its value: hook values are attacker-influenced
 //! and may hold secrets.
@@ -83,8 +92,7 @@ pub enum HookField<T> {
 }
 
 impl<T> HookField<T> {
-    /// The value, when there is one. Absent and `null` both read as `None`, as they do on
-    /// [`HookEvent`](super::HookEvent).
+    /// The value, when there is one. Absent and `null` both read as `None`.
     pub fn get(&self) -> Option<&T> {
         match self {
             HookField::Set(value) => Some(value),
@@ -98,6 +106,14 @@ impl<T> HookField<T> {
 
     pub fn is_null(&self) -> bool {
         matches!(self, HookField::Null)
+    }
+}
+
+/// `None` is absent. The flat hook writes absent and `null` alike for the fields it always
+/// writes, so a host setting a field need not choose between them.
+impl<T> From<Option<T>> for HookField<T> {
+    fn from(value: Option<T>) -> Self {
+        value.map_or(HookField::Absent, HookField::Set)
     }
 }
 
@@ -242,6 +258,33 @@ pub struct ClaudeEvidence {
     pub background: HookField<bool>,
     pub notifications: HookField<Checked<NotificationEvidence>>,
     pub permission: HookField<Checked<PermissionSample>>,
+}
+
+impl ClaudeEvidence {
+    /// The notification evidence, when the hook carries it.
+    pub fn notification_evidence(&self) -> Option<&NotificationEvidence> {
+        self.notifications.get().map(Checked::parsed)
+    }
+
+    /// The permission registry sample, when the hook carries one.
+    pub fn permission_sample(&self) -> Option<&PermissionSample> {
+        self.permission.get().map(Checked::parsed)
+    }
+
+    /// Edit the notification evidence, starting from the default when there is none.
+    pub fn update_notifications(&mut self, edit: impl FnOnce(&mut NotificationEvidence)) {
+        let mut evidence = self.notification_evidence().cloned().unwrap_or_default();
+        edit(&mut evidence);
+        self.notifications = HookField::Set(evidence.into());
+    }
+
+    pub fn set_notifications(&mut self, evidence: Option<NotificationEvidence>) {
+        self.notifications = evidence.map(Checked::from_parsed).into();
+    }
+
+    pub fn set_permission(&mut self, sample: Option<PermissionSample>) {
+        self.permission = sample.map(Checked::from_parsed).into();
+    }
 }
 
 /// Antigravity's host-side turn confirmation, `_yinz_agy_turn_complete`.
@@ -415,9 +458,8 @@ impl AgentHook {
     }
 }
 
-/// Reads for interpreters. Absent and `null` read alike, as they do on
-/// [`HookEvent`](super::HookEvent); so do a missing `session_id` and an empty one, and a missing
-/// `archive_only` and `false`.
+/// Reads for interpreters. Absent and `null` read alike; so do a missing `session_id` and an
+/// empty one, and a missing `archive_only` and `false`.
 impl AgentHook {
     pub fn hook_event_name(&self) -> &str {
         &self.envelope.hook_event_name
@@ -501,221 +543,138 @@ impl AgentHook {
     pub fn agy(&self) -> Option<&AgyEvidence> {
         self.evidence.agy.as_ref()
     }
-}
 
-/// The model of the JSON `HookEvent` serializes to. See the [module docs](self).
-impl From<&super::HookEvent> for AgentHook {
-    fn from(event: &super::HookEvent) -> Self {
-        // Destructured without `..`, so a field added to `HookEvent` stops this from compiling
-        // until it is given an owner here.
-        let super::HookEvent {
-            hook_event_name,
-            session_id,
-            turn_id,
-            prompt_id,
-            transcript_path,
-            claude_turn_complete,
-            claude_answered,
-            claude_interrupted,
-            claude_recovered_after,
-            claude_background,
-            claude_notifications,
-            claude_permission,
-            agy_turn_complete,
-            prompt_sha256,
-            codex_hooks_ready,
-            muse_hooks_ready,
-            source,
-            cwd,
-            notification_type,
-            pi_dialog_kind,
-            tool_use_id,
-            tool_name,
-            tool_input,
-            tool_response,
-            error,
-            is_interrupt,
-            is_error,
-            duration_ms,
-            parent_tool_use_id,
-            tool_capture,
-            archive_only,
-            last_assistant_message,
-            message,
-            permission_mode,
-            approvals_reviewer,
-            prompt,
-            agent_id,
-            agent_type,
-            message_id,
-            index,
-            final_batch,
-            delta,
-            message_incomplete,
-            assistant_messages,
-            messages_omitted,
-        } = event;
-        AgentHook {
-            envelope: HookEnvelope {
-                hook_event_name: hook_event_name.clone(),
-                session_id: Some(session_id.clone()),
-                turn_id: skipped(turn_id),
-                prompt_id: skipped(prompt_id),
-                transcript_path: skipped(transcript_path),
-                cwd: written(cwd),
-                source: written(source),
-                agent_id: written(agent_id),
-                agent_type: skipped(agent_type),
-                archive_only: archive_only.then_some(true),
-            },
-            tool: present(ToolPayload {
-                tool_use_id: written(tool_use_id),
-                tool_name: written(tool_name),
-                tool_input: written(tool_input),
-                tool_response: skipped(tool_response),
-                error: skipped(error),
-                is_interrupt: skipped(is_interrupt),
-                is_error: skipped(is_error),
-                duration_ms: skipped(duration_ms),
-                parent_tool_use_id: skipped(parent_tool_use_id),
-                tool_capture: skipped_checked(tool_capture),
-            }),
-            prompt: present(PromptPayload {
-                prompt: written(prompt),
-                prompt_sha256: skipped(prompt_sha256),
-            }),
-            message: present(MessagePayload {
-                last_assistant_message: written(last_assistant_message),
-                message: written(message),
-                message_id: skipped(message_id),
-                index: skipped(index),
-                final_batch: skipped(final_batch),
-                delta: skipped(delta),
-                message_incomplete: message_incomplete.then_some(true),
-                assistant_messages: (!assistant_messages.is_empty())
-                    .then(|| Checked::from_parsed(assistant_messages.clone())),
-                messages_omitted: messages_omitted.then_some(true),
-            }),
-            notification: present(NotificationPayload {
-                notification_type: written(notification_type),
-                pi_dialog_kind: skipped(pi_dialog_kind),
-                permission_mode: written(permission_mode),
-                approvals_reviewer: skipped(approvals_reviewer),
-            }),
-            evidence: ProviderEvidence {
-                claude: present(ClaudeEvidence {
-                    turn_complete: skipped(claude_turn_complete),
-                    answered: skipped(claude_answered),
-                    interrupted: skipped(claude_interrupted),
-                    recovered_after: skipped(claude_recovered_after),
-                    background: skipped(claude_background),
-                    notifications: skipped_checked(claude_notifications),
-                    permission: skipped_checked(claude_permission),
-                }),
-                agy: present(AgyEvidence {
-                    turn_complete: skipped(agy_turn_complete),
-                }),
-                codex: present(CodexEvidence {
-                    hooks_ready: skipped(codex_hooks_ready),
-                }),
-                muse: present(MuseEvidence {
-                    hooks_ready: skipped(muse_hooks_ready),
-                }),
-            },
-            unrecognised: Map::new(),
-        }
+    pub fn codex(&self) -> Option<&CodexEvidence> {
+        self.evidence.codex.as_ref()
+    }
+
+    pub fn muse(&self) -> Option<&MuseEvidence> {
+        self.evidence.muse.as_ref()
+    }
+
+    pub fn transcript_path(&self) -> Option<&str> {
+        self.envelope.transcript_path.as_str()
+    }
+
+    pub fn agent_type(&self) -> Option<&str> {
+        self.envelope.agent_type.as_str()
+    }
+
+    pub fn tool_use_id(&self) -> Option<&str> {
+        self.tool.as_ref()?.tool_use_id.as_str()
+    }
+
+    pub fn tool_response(&self) -> Option<&Value> {
+        self.tool.as_ref()?.tool_response.get()
+    }
+
+    pub fn error(&self) -> Option<&Value> {
+        self.tool.as_ref()?.error.get()
+    }
+
+    pub fn is_interrupt(&self) -> Option<bool> {
+        self.tool.as_ref()?.is_interrupt.value()
+    }
+
+    pub fn is_error(&self) -> Option<bool> {
+        self.tool.as_ref()?.is_error.value()
+    }
+
+    pub fn duration_ms(&self) -> Option<u64> {
+        self.tool.as_ref()?.duration_ms.value()
+    }
+
+    pub fn parent_tool_use_id(&self) -> Option<&str> {
+        self.tool.as_ref()?.parent_tool_use_id.as_str()
+    }
+
+    pub fn tool_capture(&self) -> Option<&ToolCapture> {
+        self.tool.as_ref()?.tool_capture.get().map(Checked::parsed)
+    }
+
+    pub fn message_id(&self) -> Option<&str> {
+        self.message.as_ref()?.message_id.as_str()
+    }
+
+    pub fn index(&self) -> Option<u64> {
+        self.message.as_ref()?.index.value()
+    }
+
+    /// The wire's `final`.
+    pub fn final_batch(&self) -> Option<bool> {
+        self.message.as_ref()?.final_batch.value()
+    }
+
+    pub fn delta(&self) -> Option<&str> {
+        self.message.as_ref()?.delta.as_str()
+    }
+
+    pub fn message_incomplete(&self) -> bool {
+        self.message
+            .as_ref()
+            .is_some_and(|message| message.message_incomplete == Some(true))
+    }
+
+    /// The assistant messages recovered on the agent's host, oldest first; empty when none.
+    pub fn assistant_messages(&self) -> &[CapturedMessage] {
+        self.message
+            .as_ref()
+            .and_then(|message| message.assistant_messages.as_ref())
+            .map_or(&[], |messages| messages.parsed().as_slice())
+    }
+
+    pub fn messages_omitted(&self) -> bool {
+        self.message
+            .as_ref()
+            .is_some_and(|message| message.messages_omitted == Some(true))
     }
 }
 
-/// The `HookEvent` a model reads as: what deserializing [`AgentHook::to_flat`] gives.
-impl From<&AgentHook> for super::HookEvent {
-    fn from(hook: &AgentHook) -> Self {
-        let (tool, prompt) = (ToolPayload::default(), PromptPayload::default());
-        let (message, notification) = (MessagePayload::default(), NotificationPayload::default());
-        let (claude, agy) = (ClaudeEvidence::default(), AgyEvidence::default());
-        let (codex, muse) = (CodexEvidence::default(), MuseEvidence::default());
-        let envelope = &hook.envelope;
-        let tool = hook.tool.as_ref().unwrap_or(&tool);
-        let prompt = hook.prompt.as_ref().unwrap_or(&prompt);
-        let message = hook.message.as_ref().unwrap_or(&message);
-        let notification = hook.notification.as_ref().unwrap_or(&notification);
-        let evidence = &hook.evidence;
-        let claude = evidence.claude.as_ref().unwrap_or(&claude);
-        let agy = evidence.agy.as_ref().unwrap_or(&agy);
-        let codex = evidence.codex.as_ref().unwrap_or(&codex);
-        let muse = evidence.muse.as_ref().unwrap_or(&muse);
-        super::HookEvent {
-            hook_event_name: envelope.hook_event_name.clone(),
-            session_id: envelope.session_id.clone().unwrap_or_default(),
-            turn_id: envelope.turn_id.get().cloned(),
-            prompt_id: envelope.prompt_id.get().cloned(),
-            transcript_path: envelope.transcript_path.get().cloned(),
-            claude_turn_complete: claude.turn_complete.value(),
-            claude_answered: claude.answered.value(),
-            claude_interrupted: claude.interrupted.value(),
-            claude_recovered_after: claude.recovered_after.get().cloned(),
-            claude_background: claude.background.value(),
-            claude_notifications: parsed(&claude.notifications),
-            claude_permission: parsed(&claude.permission),
-            agy_turn_complete: agy.turn_complete.value(),
-            prompt_sha256: prompt.prompt_sha256.get().cloned(),
-            codex_hooks_ready: codex.hooks_ready.value(),
-            muse_hooks_ready: muse.hooks_ready.value(),
-            source: envelope.source.get().cloned(),
-            cwd: envelope.cwd.get().cloned(),
-            notification_type: notification.notification_type.get().cloned(),
-            pi_dialog_kind: notification.pi_dialog_kind.get().cloned(),
-            tool_use_id: tool.tool_use_id.get().cloned(),
-            tool_name: tool.tool_name.get().cloned(),
-            tool_input: tool.tool_input.get().cloned(),
-            tool_response: tool.tool_response.get().cloned(),
-            error: tool.error.get().cloned(),
-            is_interrupt: tool.is_interrupt.value(),
-            is_error: tool.is_error.value(),
-            duration_ms: tool.duration_ms.value(),
-            parent_tool_use_id: tool.parent_tool_use_id.get().cloned(),
-            tool_capture: parsed(&tool.tool_capture),
-            archive_only: hook.archive_only(),
-            last_assistant_message: message.last_assistant_message.get().cloned(),
-            message: message.message.get().cloned(),
-            permission_mode: notification.permission_mode.get().cloned(),
-            approvals_reviewer: notification.approvals_reviewer.get().cloned(),
-            prompt: prompt.prompt.get().cloned(),
-            agent_id: envelope.agent_id.get().cloned(),
-            agent_type: envelope.agent_type.get().cloned(),
-            message_id: message.message_id.get().cloned(),
-            index: message.index.value(),
-            final_batch: message.final_batch.value(),
-            delta: message.delta.get().cloned(),
-            message_incomplete: message.message_incomplete == Some(true),
-            assistant_messages: message
-                .assistant_messages
-                .as_ref()
-                .map(|messages| messages.parsed().clone())
-                .unwrap_or_default(),
-            messages_omitted: message.messages_omitted == Some(true),
-        }
+/// Sections to write into, inserted empty when the hook has none. A host building or editing
+/// a hook writes through these; the hook's serde writes the result as the flat hook JSON.
+impl AgentHook {
+    pub fn tool_mut(&mut self) -> &mut ToolPayload {
+        self.tool.get_or_insert_with(ToolPayload::default)
+    }
+
+    pub fn prompt_mut(&mut self) -> &mut PromptPayload {
+        self.prompt.get_or_insert_with(PromptPayload::default)
+    }
+
+    pub fn message_mut(&mut self) -> &mut MessagePayload {
+        self.message.get_or_insert_with(MessagePayload::default)
+    }
+
+    pub fn notification_mut(&mut self) -> &mut NotificationPayload {
+        self.notification
+            .get_or_insert_with(NotificationPayload::default)
+    }
+
+    pub fn claude_mut(&mut self) -> &mut ClaudeEvidence {
+        self.evidence
+            .claude
+            .get_or_insert_with(ClaudeEvidence::default)
+    }
+
+    pub fn agy_mut(&mut self) -> &mut AgyEvidence {
+        self.evidence.agy.get_or_insert_with(AgyEvidence::default)
+    }
+
+    pub fn codex_mut(&mut self) -> &mut CodexEvidence {
+        self.evidence
+            .codex
+            .get_or_insert_with(CodexEvidence::default)
+    }
+
+    pub fn muse_mut(&mut self) -> &mut MuseEvidence {
+        self.evidence.muse.get_or_insert_with(MuseEvidence::default)
     }
 }
 
-/// A field `HookEvent` always serializes: `null` when unset.
-fn written<T: Clone>(value: &Option<T>) -> HookField<T> {
-    value.clone().map_or(HookField::Null, HookField::Set)
-}
-
-/// A field `HookEvent` skips when unset.
-fn skipped<T: Clone>(value: &Option<T>) -> HookField<T> {
-    value.clone().map_or(HookField::Absent, HookField::Set)
-}
-
-fn skipped_checked<T: Clone + Serialize>(value: &Option<T>) -> HookField<Checked<T>> {
-    value.clone().map_or(HookField::Absent, |value| {
-        HookField::Set(Checked::from_parsed(value))
-    })
-}
-
-fn parsed<T: Clone>(field: &HookField<Checked<T>>) -> Option<T> {
-    field.get().map(|checked| checked.parsed().clone())
+impl<T: Serialize> From<T> for Checked<T> {
+    fn from(parsed: T) -> Self {
+        Checked::from_parsed(parsed)
+    }
 }
 
 impl TryFrom<Value> for AgentHook {
@@ -825,12 +784,12 @@ impl MuseEvidence {
 }
 
 /// The section, unless none of its keys arrived.
-pub(super) fn present<T: Default + PartialEq>(section: T) -> Option<T> {
+pub(crate) fn present<T: Default + PartialEq>(section: T) -> Option<T> {
     (section != T::default()).then_some(section)
 }
 
 /// The keys of a flat hook not yet taken by a section. Each read validates the value as
-/// the type [`HookEvent`](super::HookEvent) declares for that key.
+/// the type the flat hook declares for that key.
 struct Fields(Map<String, Value>);
 
 impl Fields {

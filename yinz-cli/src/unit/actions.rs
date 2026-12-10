@@ -1608,7 +1608,7 @@ fn set_hook_is_a_hooks_fragment() {
 fn a_hook_event_sets_the_record_and_broadcasts_itself() {
     let pane_id = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(7));
     let hook = |json: &str| {
-        let event: yinz_types::agent::HookEvent = serde_json::from_str(json).expect("parsed");
+        let event: yinz_types::agent::AgentHook = serde_json::from_str(json).expect("parsed");
         hook_report_actions("claude", pane_id, &event, json.to_owned())
     };
     let broadcast = |actions: &[Action], json: &str| match actions.last() {
@@ -1681,7 +1681,7 @@ fn a_hook_event_sets_the_record_and_broadcasts_itself() {
     // plugin that hears it does not have to guess that a codex is a claude.
     let json = r#"{"hook_event_name":"PreToolUse","session_id":"s1",
                    "tool_name":"request_user_input"}"#;
-    let event: yinz_types::agent::HookEvent = serde_json::from_str(json).expect("parsed");
+    let event: yinz_types::agent::AgentHook = serde_json::from_str(json).expect("parsed");
     let actions = hook_report_actions("codex", pane_id, &event, json.to_owned());
     match &actions[0] {
         Action::SetPaneAgent {
@@ -1784,7 +1784,7 @@ fn a_hook_event_too_big_to_hand_round_is_cut_rather_than_dropped() {
     .to_string();
     assert!(json.len() > yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
 
-    let event: yinz_types::agent::HookEvent = serde_json::from_str(&json).expect("parsed");
+    let event: yinz_types::agent::AgentHook = serde_json::from_str(&json).expect("parsed");
     let actions = hook_report_actions(
         "claude",
         PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(7)),
@@ -1801,7 +1801,7 @@ fn a_hook_event_too_big_to_hand_round_is_cut_rather_than_dropped() {
         "the broadcast is bounded, got {}",
         payload.len()
     );
-    let arrived: yinz_types::agent::HookEvent =
+    let arrived: yinz_types::agent::AgentHook =
         serde_json::from_str(payload).expect("a pruned event is still an event");
     assert_eq!(
         yinz_types::agent::hook_detail(&arrived).as_deref(),

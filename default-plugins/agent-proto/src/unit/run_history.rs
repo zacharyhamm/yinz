@@ -1,3 +1,5 @@
+use crate::hook_fixtures::flat_hook;
+use serde_json::json;
 use yinz_types::internal_ids::DataRevision;
 use yinz_types::plugin_data::REV_ABSENT;
 /// The machine these runs were recorded on.
@@ -150,12 +152,11 @@ pub(super) fn seeded() -> store::Local {
 fn tool_pages_continue_when_the_store_byte_cap_shortens_a_fetch() {
     let backend = backend();
     let mut run = run("large-tools", "codex", "main", 1);
-    let hook = yinz_tile::agent::HookEvent {
-        hook_event_name: "PostToolUse".into(),
-        tool_name: Some("shell".into()),
-        tool_response: Some(serde_json::json!("bounded-output ".repeat(8000))),
-        ..Default::default()
-    };
+    let hook = flat_hook(json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "shell",
+        "tool_response": serde_json::json!("bounded-output ".repeat(8000)),
+    }));
     let capture = yinz_tile::agent::tool_capture::prepare("codex", &hook).unwrap();
     for revision in 1..=100 {
         let mut e = entry(revision, RunEntryKind::ToolResult, &capture.text(), 1);
@@ -182,15 +183,12 @@ fn tool_pages_continue_when_the_store_byte_cap_shortens_a_fetch() {
 fn tool_payload_round_trip_search_and_exact_retrieval() {
     let backend = backend();
     let mut run = run("tool-run", "codex", "main", 1);
-    let hook = yinz_tile::agent::HookEvent {
-        hook_event_name: "PostToolUse".into(),
-        tool_name: Some("exec_command".into()),
-        tool_use_id: Some("one".into()),
-        tool_response: Some(
-            serde_json::json!({"text":"searchable needle", "password":"never-store-this"}),
-        ),
-        ..Default::default()
-    };
+    let hook = flat_hook(json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "exec_command",
+        "tool_use_id": "one",
+        "tool_response": serde_json::json!({"text":"searchable needle", "password":"never-store-this"}),
+    }));
     let capture = yinz_tile::agent::tool_capture::prepare("codex", &hook).unwrap();
     for revision in 1..=3 {
         let mut e = entry(revision, RunEntryKind::ToolResult, &capture.text(), 1);
@@ -364,12 +362,11 @@ fn retained_tool_payloads_are_searchable_and_hits_stay_distinct() {
     let mut e = entry(1, RunEntryKind::Message, "Tool finished", 1);
     e.tool = yinz_tile::agent::tool_capture::prepare(
         "codex",
-        &yinz_tile::agent::HookEvent {
-            hook_event_name: "PostToolUse".into(),
-            tool_name: Some("exec".into()),
-            tool_response: Some(serde_json::json!("captured-payload-needle")),
-            ..Default::default()
-        },
+        &flat_hook(json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "exec",
+            "tool_response": serde_json::json!("captured-payload-needle"),
+        })),
     );
     assert!(e.tool.is_some());
     r.entries = vec![e];
@@ -408,12 +405,11 @@ fn literal_tool_search_decodes_payloads_and_preserves_scope() {
     let mut e = entry(1, RunEntryKind::Message, "Tool finished", 1);
     e.tool = yinz_tile::agent::tool_capture::prepare(
         "codex",
-        &yinz_tile::agent::HookEvent {
-            hook_event_name: "PostToolUse".into(),
-            tool_name: Some("exec".into()),
-            tool_response: Some(serde_json::json!(payload)),
-            ..Default::default()
-        },
+        &flat_hook(json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "exec",
+            "tool_response": serde_json::json!(payload),
+        })),
     );
     r.entries = vec![e];
     write(&backend, &r);
@@ -482,12 +478,11 @@ fn tool_search_pages_nonmatches_and_reports_scan_ceiling() {
     let mut r = run("paged-tools", "codex", "main", 1);
     let capture = yinz_tile::agent::tool_capture::prepare(
         "codex",
-        &yinz_tile::agent::HookEvent {
-            hook_event_name: "PostToolUse".into(),
-            tool_name: Some("exec".into()),
-            tool_response: Some(serde_json::json!("unrelated output")),
-            ..Default::default()
-        },
+        &flat_hook(json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "exec",
+            "tool_response": serde_json::json!("unrelated output"),
+        })),
     )
     .unwrap();
     r.entries = (1..=102)

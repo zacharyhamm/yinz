@@ -60,19 +60,19 @@ impl super::AgentController {
     pub(in crate::controller) fn preserve_claude_start_state(
         &self,
         pane: PaneId,
-        hook: &HookEvent,
+        hook: &AgentHook,
     ) -> bool {
-        hook.hook_event_name == "SessionStart"
+        hook.hook_event_name() == "SessionStart"
             && !hook.is_worker()
-            && !hook.archive_only
+            && !hook.archive_only()
             && self.agent_lifecycle.get(&pane).is_some_and(|l| {
                 l.kind == "claude"
-                    && l.conversation == hook.session_id
+                    && l.conversation == hook.session_id()
                     && l.claude.activity.parent.is_some()
                     && l.claude.activity.obligations.source.is_some()
                     && hook
-                        .claude_notifications
-                        .as_ref()
+                        .claude()
+                        .and_then(|claude| claude.notification_evidence())
                         .is_some_and(|e| e.source == l.claude.activity.obligations.source)
             })
     }
@@ -92,22 +92,28 @@ impl super::AgentController {
     pub(in crate::controller) fn retain_claude_evidence(
         &mut self,
         pane: PaneId,
-        hook: &HookEvent,
+        hook: &AgentHook,
     ) -> bool {
-        if hook.is_worker() || hook.archive_only {
+        if hook.is_worker() || hook.archive_only() {
             return false;
         }
-        let confirmed_answer = hook.hook_event_name == "Stop"
-            && hook.claude_turn_complete == Some(true)
+        let confirmed_answer = hook.hook_event_name() == "Stop"
+            && hook
+                .claude()
+                .and_then(|claude| claude.turn_complete.value())
+                == Some(true)
             && !self.ignore_claude_confirmation(pane, hook)
             && !self.is_after_ended_turn(pane, "claude", hook);
-        let Some(evidence) = &hook.claude_notifications else {
+        let Some(evidence) = &hook
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
+        else {
             return false;
         };
         let Some(lifecycle) = self
             .agent_lifecycle
             .get_mut(&pane)
-            .filter(|l| l.kind == "claude" && l.conversation == hook.session_id)
+            .filter(|l| l.kind == "claude" && l.conversation == hook.session_id())
         else {
             return false;
         };
@@ -134,7 +140,7 @@ impl super::AgentController {
         );
         lifecycle.claude.observed_at = now;
         let answer = confirmed_answer
-            .then_some(hook.prompt_id.as_ref())
+            .then_some(hook.prompt_id())
             .flatten()
             .and_then(|prompt| {
                 lifecycle
@@ -143,24 +149,24 @@ impl super::AgentController {
                     .turns
                     .get(prompt)
                     .map(|turn| Answer {
-                        prompt: prompt.clone(),
+                        prompt: prompt.to_owned(),
                         sequence: turn.sequence,
-                        text: hook.last_assistant_message.clone(),
+                        text: hook.last_assistant_message().map(str::to_owned),
                         notification: lifecycle.claude.notifications.contains_key(prompt),
                     })
             });
         if evidence
             .launches
             .iter()
-            .any(|l| hook.prompt_id.as_ref() != Some(&l.prompt))
+            .any(|l| hook.prompt_id() != Some(&l.prompt))
             || evidence
                 .notice
                 .as_ref()
-                .is_some_and(|n| hook.prompt_id.as_ref() != Some(&n.prompt))
+                .is_some_and(|n| hook.prompt_id() != Some(&n.prompt))
             || evidence
                 .cancellation
                 .as_ref()
-                .is_some_and(|c| hook.prompt_id.as_ref() != Some(&c.prompt))
+                .is_some_and(|c| hook.prompt_id() != Some(&c.prompt))
         {
             return false;
         }
@@ -189,8 +195,9 @@ impl super::AgentController {
         let newest = newest_claude_prompt(lifecycle);
         let turn = TurnFacts {
             newest: newest.as_deref(),
-            idle: (confirmed_answer && hook.claude_background == Some(false))
-                || hook.hook_event_name == yinz_types::agent::CLAUDE_BACKGROUND_IDLE,
+            idle: (confirmed_answer
+                && hook.claude().and_then(|claude| claude.background.value()) == Some(false))
+                || hook.hook_event_name() == yinz_types::agent::CLAUDE_BACKGROUND_IDLE,
         };
         if let Some(answer) = ingest(
             &mut lifecycle.claude.activity.obligations,
@@ -213,7 +220,7 @@ impl super::AgentController {
                 }
             }
             if evidence.unavailable {
-                if let Some(prompt) = &hook.prompt_id {
+                if let Some(prompt) = hook.prompt_id() {
                     release_notification_observation(lifecycle, prompt);
                 } else {
                     // Source-wide loss may release only structurally attributed notices.
@@ -302,42 +309,49 @@ impl super::AgentController {
         &mut self,
         host: &impl AgentHost,
         pane: PaneId,
-        hook: &HookEvent,
+        hook: &AgentHook,
     ) -> bool {
         let Some(old) = self
             .agent_lifecycle
             .get(&pane)
-            .filter(|l| l.kind == "claude" && l.conversation == hook.session_id)
+            .filter(|l| l.kind == "claude" && l.conversation == hook.session_id())
             .and_then(|l| l.claude.activity.obligations.source.as_ref())
         else {
             return true;
         };
-        let Some(evidence) = hook.claude_notifications.as_ref().map(Evidence::bounded) else {
+        let Some(evidence) = hook
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
+            .map(Evidence::bounded)
+        else {
             return true; // Preserve compatibility with reporters lacking process identity.
         };
         let Some(source) = evidence.source.as_ref().filter(|source| *source != old) else {
             return true;
         };
-        let startup = hook.hook_event_name == "SessionStart"
-            && hook.claude_turn_complete.is_none()
-            && hook.claude_recovered_after.is_none()
-            && matches!(
-                hook.source.as_deref(),
-                Some("startup" | "resume" | "clear" | "fork")
-            );
-        let launch = hook.hook_event_name == "PostToolUse"
-            && hook.is_error != Some(true)
-            && hook.error.is_none()
+        let startup = hook.hook_event_name() == "SessionStart"
+            && hook
+                .claude()
+                .and_then(|claude| claude.turn_complete.value())
+                .is_none()
+            && hook
+                .claude()
+                .and_then(|claude| claude.recovered_after.as_str())
+                .is_none()
+            && matches!(hook.source(), Some("startup" | "resume" | "clear" | "fork"));
+        let launch = hook.hook_event_name() == "PostToolUse"
+            && hook.is_error() != Some(true)
+            && hook.error().is_none()
             && !evidence.launches.is_empty()
             && evidence
                 .launches
                 .iter()
-                .all(|l| hook.prompt_id.as_ref() == Some(&l.prompt));
+                .all(|l| hook.prompt_id() == Some(&l.prompt));
         if source.started <= old.started
             || source.pid == 0
             || evidence.unavailable
             || hook.is_worker()
-            || hook.archive_only
+            || hook.archive_only()
             || (!startup && !launch)
             || !host.agent_process_matches(pane, "claude")
             || !host.pane_info(pane).is_some_and(|info| {

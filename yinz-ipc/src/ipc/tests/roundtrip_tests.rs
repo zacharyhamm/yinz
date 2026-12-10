@@ -540,7 +540,7 @@ fn test_client_messages() {
             run_id: None,
         }),
     ] {
-        let hook: yinz_types::agent::HookEvent =
+        let hook: yinz_types::agent::AgentHook =
             serde_json::from_str(r#"{"hook_event_name":"PreToolUse"}"#).unwrap();
         for event in [
             None,
@@ -6548,14 +6548,11 @@ fn signal_quit_capability_defaults_to_false_for_older_servers() {
 fn warp_agent_tracking_roundtrip_preserves_provider_evidence() {
     use yinz_types::agent::{control::AgentOutcome, tracking::*};
     for kind in ["claude", "codex", "agy", "muse", "pi", "opencode"] {
-        let agent = yinz_types::agent::hook_outcome(
-            kind,
-            &yinz_types::agent::HookEvent {
-                hook_event_name: "UserPromptSubmit".into(),
-                session_id: "conversation".into(),
-                ..Default::default()
-            },
-        );
+        let agent = yinz_types::agent::hook_outcome(kind, &{
+            let mut hook = yinz_types::agent::AgentHook::new("UserPromptSubmit");
+            hook.envelope.session_id = Some("conversation".into());
+            hook
+        });
         let yinz_types::agent::HookOutcome::Reported(agent) = agent else {
             panic!("reported agent");
         };

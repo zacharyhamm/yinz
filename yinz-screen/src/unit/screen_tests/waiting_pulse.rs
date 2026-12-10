@@ -1,7 +1,9 @@
 use super::*;
+use crate::hook_fixtures::flat_hook;
 use crate::panes::terminal_character::AnsiCode;
 use crate::screen::apply_pane_agent_report;
 use crate::ui::pane_boundaries_frame::readable_ribbon_effect;
+use serde_json::json;
 use std::time::{Duration, Instant};
 use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
 use yinz_types::animation::FRAME_PERIOD;
@@ -1120,7 +1122,7 @@ fn hook_flash_clock_repaints_collapsed_and_list_stack_titles() {
     use crate::screen::thread_main::apply_queued_agent_report;
     use yinz_types::agent::{
         report::{AgentReport, AgentReportState},
-        AgentEvent, HookEvent,
+        AgentEvent,
     };
     for list in [false, true] {
         for (style, cover_under) in [
@@ -1189,10 +1191,9 @@ fn hook_flash_clock_repaints_collapsed_and_list_stack_titles() {
             apply_pane_agent_report(&mut screen, agent_pane, Some(agent)).unwrap();
             let start = Instant::now();
             screen.core.pinned_now = Some(start);
-            let hook = HookEvent {
-                hook_event_name: "PreCompact".into(),
-                ..Default::default()
-            };
+            let hook = flat_hook(json!({
+                "hook_event_name": "PreCompact",
+            }));
             apply_queued_agent_report(
                 &mut screen,
                 &AgentReport {

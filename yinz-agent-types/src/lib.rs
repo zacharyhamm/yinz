@@ -352,6 +352,8 @@ pub mod agy;
 pub use agy::{AGY_HOOK_EVENTS, AGY_HOOK_TIMEOUT_SECONDS};
 pub mod control;
 pub mod hook_model;
+pub use hook_model::AgentHook;
+mod hook_wire;
 pub mod opencode;
 pub mod provider;
 pub mod tool_capture;

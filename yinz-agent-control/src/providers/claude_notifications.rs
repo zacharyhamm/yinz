@@ -11,7 +11,7 @@
 use yinz_types::agent::claude_notifications::{
     Answer, Evidence, Obligation, Pending, TaskKind, MAX_FACTS,
 };
-use yinz_types::agent::{control::MAX_TIMEOUT_MS, HookEvent};
+use yinz_types::agent::{control::MAX_TIMEOUT_MS, AgentHook};
 
 /// How long a drained obligation's turn must stay the newest after an idle registry
 /// reading. Claude writes the registry from an asynchronous effect and may defer admitting
@@ -29,7 +29,7 @@ pub struct TurnFacts<'a> {
 pub fn ingest(
     pending: &mut Pending,
     evidence: &Evidence,
-    hook: &HookEvent,
+    hook: &AgentHook,
     answer: Option<Answer>,
     turn: TurnFacts,
 ) -> Option<Answer> {
@@ -158,8 +158,8 @@ pub fn ingest(
     // Apply loss after the positive joins so it reaches the identified answer lifetime.
     if evidence.unavailable {
         for obligation in &mut pending.launches {
-            if hook.prompt_id.as_ref().is_none_or(|p| {
-                p == &obligation.launch.prompt || obligation.answer_prompt.as_ref() == Some(p)
+            if hook.prompt_id().is_none_or(|p| {
+                p == obligation.launch.prompt || obligation.answer_prompt.as_deref() == Some(p)
             }) {
                 obligation.unavailable = true;
             }
@@ -189,13 +189,16 @@ pub fn ingest(
 
 /// Apply a newest-turn `Stop` snapshot and registry idleness after answers, so an
 /// answer that is available still settles its obligation and is published.
-fn drain(pending: &mut Pending, evidence: &Evidence, hook: &HookEvent, turn: TurnFacts) {
+fn drain(pending: &mut Pending, evidence: &Evidence, hook: &AgentHook, turn: TurnFacts) {
     if let Some(prompt) = turn
         .newest
-        .filter(|newest| hook.prompt_id.as_deref() == Some(*newest))
+        .filter(|newest| hook.prompt_id() == Some(*newest))
     {
-        if hook.hook_event_name == "Stop"
-            && hook.claude_turn_complete.is_none()
+        if hook.hook_event_name() == "Stop"
+            && hook
+                .claude()
+                .and_then(|claude| claude.turn_complete.value())
+                .is_none()
             && evidence.snapshot
             && !evidence.unavailable
         {

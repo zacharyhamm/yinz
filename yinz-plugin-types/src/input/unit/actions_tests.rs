@@ -1,4 +1,4 @@
-use crate::agent::{hook_outcome, HookEvent, HookOutcome};
+use crate::agent::{hook_outcome, AgentHook, HookOutcome};
 
 #[test]
 fn worker_hooks_only_broadcast_without_a_parent_state_change() {
@@ -12,8 +12,8 @@ fn worker_hooks_only_broadcast_without_a_parent_state_change() {
         ] {
             let mut event = event(name);
             if !matches!(name, "SubagentStart" | "SubagentStop") {
-                event.agent_id = Some("worker".into());
-                event.source = Some("startup".into());
+                event.envelope.agent_id = (Some("worker".into())).into();
+                event.envelope.source = (Some("startup".into())).into();
             }
             assert!(matches!(hook_outcome(kind, &event), HookOutcome::Nothing));
             let actions = crate::input::actions::hook_report_actions(
@@ -30,11 +30,9 @@ fn worker_hooks_only_broadcast_without_a_parent_state_change() {
     }
 }
 
-fn event(name: &str) -> HookEvent {
-    HookEvent {
-        hook_event_name: name.to_owned(),
-        session_id: "s1".to_owned(),
-        cwd: Some("/work".to_owned()),
-        ..Default::default()
-    }
+fn event(name: &str) -> AgentHook {
+    let mut hook = AgentHook::new(name);
+    hook.envelope.session_id = Some("s1".to_owned());
+    hook.envelope.cwd = Some("/work".to_owned()).into();
+    hook
 }

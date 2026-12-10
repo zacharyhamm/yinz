@@ -1,4 +1,6 @@
 use super::*;
+use crate::hook_fixtures::flat_hook;
+use serde_json::json;
 use std::time::{Duration, Instant};
 use yinz_bus::plugins::PluginInstanceId;
 use yinz_host_protocol::notifications::PendingNotification;
@@ -1323,14 +1325,13 @@ fn a_toast_raised_before_the_first_client_is_shown_to_that_client_only() {
 
 /// Track pane 1 as an idle Claude agent.
 fn claude_on_pane_1(screen: &mut Screen) {
-    use yinz_types::agent::{hook_outcome, HookEvent, HookOutcome};
+    use yinz_types::agent::{hook_outcome, HookOutcome};
     let HookOutcome::Reported(agent) = hook_outcome(
         "claude",
-        &HookEvent {
-            hook_event_name: "Stop".into(),
-            session_id: "conversation".into(),
-            ..Default::default()
-        },
+        &flat_hook(json!({
+            "hook_event_name": "Stop",
+            "session_id": "conversation",
+        })),
     ) else {
         panic!("a Stop reports an agent")
     };

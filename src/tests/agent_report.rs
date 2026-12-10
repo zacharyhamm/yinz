@@ -191,8 +191,8 @@ fn daemon_hooks_use_the_registered_conversation_and_ignore_inherited_targets() {
         assert_eq!(event.session_id.as_deref(), Some(thread.as_str()));
         assert_eq!(event.kind, "codex");
         assert_eq!(event.hook, hook);
-        let raw: yinz_types::agent::HookEvent = serde_json::from_str(&event.raw).unwrap();
-        assert_eq!(raw.turn_id.as_deref(), Some("turn"));
+        let raw: yinz_types::agent::AgentHook = serde_json::from_str(&event.raw).unwrap();
+        assert_eq!(raw.turn_id(), Some("turn"));
         assert_eq!(
             event.last_message.as_deref(),
             Some("HTTP 400: unsupported model")
@@ -810,11 +810,15 @@ fn claude_observer_outlives_the_hook_and_reports_missing_evidence() {
     let IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) = receiver.recv_client_msg() else {
         panic!("expected confirmation");
     };
-    let hook: yinz_types::agent::HookEvent =
+    let hook: yinz_types::agent::AgentHook =
         serde_json::from_str(&report.event.unwrap().raw).unwrap();
-    assert_eq!(hook.claude_turn_complete, Some(false));
-    assert_eq!(hook.prompt_id.as_deref(), Some("prompt"));
-    assert_eq!(hook.last_assistant_message, None);
+    assert_eq!(
+        hook.claude()
+            .and_then(|claude| claude.turn_complete.value()),
+        Some(false)
+    );
+    assert_eq!(hook.prompt_id(), Some("prompt"));
+    assert_eq!(hook.last_assistant_message(), None);
     receiver
         .get_sender::<ServerToClientMsg>()
         .unwrap()
@@ -887,11 +891,15 @@ fn claude_observer_delivers_confirmation_after_its_binary_is_replaced() {
         .unwrap();
     let received = match receiver.recv_client_msg() {
         IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) => {
-            let hook: yinz_types::agent::HookEvent =
+            let hook: yinz_types::agent::AgentHook =
                 serde_json::from_str(&report.event.unwrap().raw).unwrap();
-            assert_eq!(hook.claude_turn_complete, Some(false));
-            assert_eq!(hook.session_id, "conversation");
-            assert_eq!(hook.prompt_id.as_deref(), Some("prompt"));
+            assert_eq!(
+                hook.claude()
+                    .and_then(|claude| claude.turn_complete.value()),
+                Some(false)
+            );
+            assert_eq!(hook.session_id(), "conversation");
+            assert_eq!(hook.prompt_id(), Some("prompt"));
             receiver
                 .get_sender::<ServerToClientMsg>()
                 .unwrap()
@@ -958,11 +966,15 @@ fn claude_observer_accepts_an_observation_from_a_build_without_observer_paths() 
         .unwrap();
     let received = match receiver.recv_client_msg() {
         IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) => {
-            let hook: yinz_types::agent::HookEvent =
+            let hook: yinz_types::agent::AgentHook =
                 serde_json::from_str(&report.event.unwrap().raw).unwrap();
-            assert_eq!(hook.claude_turn_complete, Some(false));
-            assert_eq!(hook.session_id, "conversation");
-            assert_eq!(hook.prompt_id.as_deref(), Some("prompt"));
+            assert_eq!(
+                hook.claude()
+                    .and_then(|claude| claude.turn_complete.value()),
+                Some(false)
+            );
+            assert_eq!(hook.session_id(), "conversation");
+            assert_eq!(hook.prompt_id(), Some("prompt"));
             receiver
                 .get_sender::<ServerToClientMsg>()
                 .unwrap()
@@ -1261,7 +1273,7 @@ fn agy_observer_reports_only_after_api_idle() {
             else {
                 panic!("expected AGY report");
             };
-            let hook: yinz_types::agent::HookEvent =
+            let hook: yinz_types::agent::AgentHook =
                 serde_json::from_str(&report.event.unwrap().raw).unwrap();
             receiver
                 .get_sender::<ServerToClientMsg>()
@@ -1314,9 +1326,9 @@ fn agy_observer_reports_only_after_api_idle() {
         assert_eq!(line.trim(), gate);
         for _ in 0..count {
             let (state, hook) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert_eq!(hook.agy_turn_complete, None);
-            if hook.hook_event_name == "UserPromptSubmit" {
-                assert_eq!(hook.prompt_id.as_deref(), Some("fixture-conversation:1"));
+            assert_eq!(hook.agy().and_then(|agy| agy.turn_complete.value()), None);
+            if hook.hook_event_name() == "UserPromptSubmit" {
+                assert_eq!(hook.prompt_id(), Some("fixture-conversation:1"));
                 assert!(
                     matches!(state, AgentReportState::Set(agent) if agent.state == yinz_types::agent::AgentState::Busy)
                 );
@@ -1327,14 +1339,14 @@ fn agy_observer_reports_only_after_api_idle() {
         writeln!(child.stdin.as_mut().unwrap(), "continue").unwrap();
     }
     let (_, confirmed) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert_eq!(confirmed.agy_turn_complete, Some(true));
-    assert_eq!(confirmed.session_id, "fixture-conversation");
     assert_eq!(
-        confirmed.prompt_id.as_deref(),
-        Some("fixture-conversation:1")
+        confirmed.agy().and_then(|agy| agy.turn_complete.value()),
+        Some(true)
     );
-    assert_eq!(confirmed.turn_id.as_deref(), Some("1"));
-    assert_eq!(confirmed.last_assistant_message.as_deref(), Some("SECOND"));
+    assert_eq!(confirmed.session_id(), "fixture-conversation");
+    assert_eq!(confirmed.prompt_id(), Some("fixture-conversation:1"));
+    assert_eq!(confirmed.turn_id(), Some("1"));
+    assert_eq!(confirmed.last_assistant_message(), Some("SECOND"));
     writeln!(child.stdin.as_mut().unwrap(), "exit").unwrap();
     assert!(child.wait().unwrap().success());
     peer.join().unwrap();
@@ -1407,11 +1419,14 @@ fn claude_observer_preserves_native_acquisition_until_acknowledged() {
     let IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) = receiver.recv_client_msg() else {
         panic!("expected acquisition")
     };
-    let hook: yinz_types::agent::HookEvent =
+    let hook: yinz_types::agent::AgentHook =
         serde_json::from_str(&report.event.unwrap().raw).unwrap();
-    let facts = hook.claude_notifications.unwrap();
+    let facts = hook
+        .claude()
+        .and_then(|claude| claude.notification_evidence())
+        .unwrap();
     assert_eq!(facts.launches[0].task, "short-task");
-    let source = facts.source.unwrap();
+    let source = facts.source.clone().unwrap();
     assert!(!facts.unavailable);
     assert!(
         provider.0.as_mut().unwrap().try_wait().unwrap().is_none(),
@@ -1450,15 +1465,22 @@ fn claude_observer_preserves_native_acquisition_until_acknowledged() {
         else {
             panic!("expected {expected}")
         };
-        let hook: yinz_types::agent::HookEvent =
+        let hook: yinz_types::agent::AgentHook =
             serde_json::from_str(&report.event.unwrap().raw).unwrap();
-        assert_eq!(hook.hook_event_name, expected);
-        let evidence = hook.claude_notifications.unwrap();
+        assert_eq!(hook.hook_event_name(), expected);
+        let evidence = hook
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
+            .unwrap();
         assert_eq!(evidence.source.as_ref(), Some(&source));
-        assert_eq!(evidence.notice.unwrap().run, "run");
+        assert_eq!(evidence.notice.as_ref().unwrap().run, "run");
         if expected == "Stop" {
-            assert_eq!(hook.claude_turn_complete, Some(true));
-            assert_eq!(hook.last_assistant_message.as_deref(), Some("FINAL"));
+            assert_eq!(
+                hook.claude()
+                    .and_then(|claude| claude.turn_complete.value()),
+                Some(true)
+            );
+            assert_eq!(hook.last_assistant_message(), Some("FINAL"));
         }
         receiver
             .get_sender::<ServerToClientMsg>()
@@ -1476,7 +1498,7 @@ fn claude_observer_preserves_native_acquisition_until_acknowledged() {
 #[test]
 fn claude_observer_native_hooks_start_both_confirmation_paths_and_notice_dispositions() {
     use std::io::{BufRead, BufReader};
-    use yinz_types::agent::{claude_notifications::Source, HookEvent};
+    use yinz_types::agent::{claude_notifications::Source, AgentHook};
     // Native reporters intentionally detach observers. Adopt their orphaned children
     // so the test can reap every observer on success and on assertion failure.
     struct Provider(Child);
@@ -1567,8 +1589,8 @@ read -r gate
             else {
                 panic!("expected hook report")
             };
-            let hook: HookEvent = serde_json::from_str(&report.event.unwrap().raw).unwrap();
-            if hook.hook_event_name == yinz_types::agent::claude_permissions::EVENT {
+            let hook: AgentHook = serde_json::from_str(&report.event.unwrap().raw).unwrap();
+            if hook.hook_event_name() == yinz_types::agent::claude_permissions::EVENT {
                 receiver
                     .get_sender::<ServerToClientMsg>()
                     .unwrap()
@@ -1593,13 +1615,22 @@ read -r gate
             assert_eq!(line.trim(), expected);
         };
         let (submit, id, receiver) = receive();
-        assert_eq!(submit.hook_event_name, "UserPromptSubmit");
-        let source: Source = submit.claude_notifications.unwrap().source.unwrap();
+        assert_eq!(submit.hook_event_name(), "UserPromptSubmit");
+        let source: Source = submit
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
+            .unwrap()
+            .source
+            .clone()
+            .unwrap();
         acknowledge(id, &receiver);
         read_gate(&mut output, "submitted");
         writeln!(provider.0.stdin.as_mut().unwrap(), "launch").unwrap();
         let (launch, id, receiver) = receive();
-        let facts = launch.claude_notifications.unwrap();
+        let facts = launch
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
+            .unwrap();
         assert_eq!(facts.source.as_ref(), Some(&source));
         assert_eq!(facts.launches[0].task, "short-task");
         assert!(
@@ -1631,11 +1662,18 @@ read -r gate
         std::fs::write(&transcript, &rows).unwrap();
         std::fs::write(&status, registry("idle").to_string()).unwrap();
         let (stop, id, receiver) = receive();
-        assert_eq!(stop.hook_event_name, "Stop");
-        assert_eq!(stop.prompt_id.as_deref(), Some("launch"));
-        assert_eq!(stop.claude_turn_complete, Some(true));
-        assert_eq!(stop.claude_background, Some(false));
-        assert_eq!(stop.last_assistant_message.as_deref(), Some("LAUNCH"));
+        assert_eq!(stop.hook_event_name(), "Stop");
+        assert_eq!(stop.prompt_id(), Some("launch"));
+        assert_eq!(
+            stop.claude()
+                .and_then(|claude| claude.turn_complete.value()),
+            Some(true)
+        );
+        assert_eq!(
+            stop.claude().and_then(|claude| claude.background.value()),
+            Some(false)
+        );
+        assert_eq!(stop.last_assistant_message(), Some("LAUNCH"));
         acknowledge(id, &receiver);
         std::fs::write(&status, registry("busy").to_string()).unwrap();
         rows += &format!(
@@ -1656,16 +1694,16 @@ read -r gate
         // ordinary notification observer and its root ancestry/answer processing.
         writeln!(provider.0.stdin.as_mut().unwrap(), "notice").unwrap();
         let (submit, id, receiver) = receive();
-        assert_eq!(submit.hook_event_name, "UserPromptSubmit");
-        assert_eq!(submit.prompt_id.as_deref(), Some("notice"));
+        assert_eq!(submit.hook_event_name(), "UserPromptSubmit");
+        assert_eq!(submit.prompt_id(), Some("notice"));
         acknowledge(id, &receiver);
         read_gate(&mut output, "noticed");
         let (accept, id, receiver) = receive();
-        assert_eq!(accept.hook_event_name, "NotificationAccepted");
+        assert_eq!(accept.hook_event_name(), "NotificationAccepted");
         assert_eq!(
             accept
-                .claude_notifications
-                .as_ref()
+                .claude()
+                .and_then(|claude| claude.notification_evidence())
                 .unwrap()
                 .source
                 .as_ref(),
@@ -1674,14 +1712,28 @@ read -r gate
         acknowledge(id, &receiver);
         std::fs::write(&status, registry("idle").to_string()).unwrap();
         let (stop, id, receiver) = receive();
-        assert_eq!(stop.hook_event_name, "Stop");
-        assert_eq!(stop.claude_turn_complete, Some(!registry_only));
+        assert_eq!(stop.hook_event_name(), "Stop");
         assert_eq!(
-            stop.last_assistant_message.as_deref(),
+            stop.claude()
+                .and_then(|claude| claude.turn_complete.value()),
+            Some(!registry_only)
+        );
+        assert_eq!(
+            stop.last_assistant_message(),
             (!registry_only).then_some("FINAL")
         );
-        let facts = stop.claude_notifications.unwrap();
-        assert_eq!(facts.notice, accept.claude_notifications.unwrap().notice);
+        let facts = stop
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
+            .unwrap();
+        assert_eq!(
+            facts.notice,
+            accept
+                .claude()
+                .and_then(|claude| claude.notification_evidence())
+                .unwrap()
+                .notice
+        );
         assert_eq!(facts.unavailable, registry_only);
         acknowledge(id, &receiver);
         writeln!(provider.0.stdin.as_mut().unwrap(), "exit").unwrap();
@@ -1768,7 +1820,7 @@ fn issue85_observer_ack_loss(interrupted: bool) {
             panic!("expected correlated completion");
         };
         hooks.push(
-            serde_json::from_str::<yinz_types::agent::HookEvent>(&report.event.unwrap().raw)
+            serde_json::from_str::<yinz_types::agent::AgentHook>(&report.event.unwrap().raw)
                 .unwrap(),
         );
         if attempt == 1 {
@@ -1783,12 +1835,25 @@ fn issue85_observer_ack_loss(interrupted: bool) {
         // First report was delivered, but the acknowledgement is lost with this socket.
     }
     assert_eq!(hooks[0], hooks[1]);
-    assert_eq!(hooks[1].claude_answered, Some(!interrupted));
-    assert_eq!(hooks[1].claude_interrupted, Some(interrupted));
-    assert_eq!(hooks[1].claude_turn_complete, Some(!interrupted));
-    assert_eq!(hooks[1].session_id, "conversation");
-    assert_eq!(hooks[1].prompt_id.as_deref(), Some("prompt"));
-    assert_eq!(hooks[1].last_assistant_message.as_deref(), Some("DONE"));
+    assert_eq!(
+        hooks[1].claude().and_then(|claude| claude.answered.value()),
+        Some(!interrupted)
+    );
+    assert_eq!(
+        hooks[1]
+            .claude()
+            .and_then(|claude| claude.interrupted.value()),
+        Some(interrupted)
+    );
+    assert_eq!(
+        hooks[1]
+            .claude()
+            .and_then(|claude| claude.turn_complete.value()),
+        Some(!interrupted)
+    );
+    assert_eq!(hooks[1].session_id(), "conversation");
+    assert_eq!(hooks[1].prompt_id(), Some("prompt"));
+    assert_eq!(hooks[1].last_assistant_message(), Some("DONE"));
     assert!(observer.0.wait().unwrap().success());
 }
 

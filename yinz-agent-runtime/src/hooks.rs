@@ -4,7 +4,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
 };
-use yinz_types::agent::HookEvent;
+use yinz_types::agent::hook_model::{AgentHook, HookField};
 
 #[path = "claude_notifications.rs"]
 mod claude_notifications;
@@ -24,7 +24,7 @@ pub fn prune_for_forward(kind: &str, raw: String) -> serde_json::Result<String> 
 
 /// Parse a hook on the machine running the agent. Preserve unknown JSON fields when adding
 /// Codex's reviewer and assistant messages. Unreadable transcripts leave reporting functional.
-pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(HookEvent, String)> {
+pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(AgentHook, String)> {
     let bytes = json.len();
     let (mut event, mut json) = parse_provider_hook_event(kind, json).map_err(|error| {
         // Serde's type errors can quote the rejected value. Report only size and location.
@@ -36,31 +36,32 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(HookEve
     })?;
     if kind == "claude" {
         let native: Value = serde_json::from_str(&json)?;
-        event.claude_notifications = claude_notifications::normalize(&event, &native);
+        match claude_notifications::normalize(&event, &native) {
+            Some(evidence) => event.claude_mut().notifications = HookField::Set(evidence.into()),
+            None => {
+                if let Some(claude) = event.evidence.claude.as_mut() {
+                    claude.notifications = HookField::Absent;
+                }
+            },
+        }
         super::history::enrich(&mut event);
         let mut value: Value = serde_json::from_str(&json)?;
-        if let Some(evidence) = &event.claude_notifications {
-            value["_yinz_claude_notifications"] = serde_json::to_value(evidence)?;
-        }
-        if let Some(turn) = &event.turn_id {
-            value["turn_id"] = turn.clone().into();
-        }
-        if let Some(prompt) = &event.prompt_id {
-            value["prompt_id"] = prompt.clone().into();
-        }
-        if !event.assistant_messages.is_empty() {
-            value["assistant_messages"] = serde_json::to_value(&event.assistant_messages)?;
-        }
+        event.write_claude_enrichment(&mut value)?;
         json = serde_json::to_string(&value)?;
     }
-    if let Some(capture) = &mut event.tool_capture {
-        capture.normalize()?;
-    } else {
-        event.tool_capture = yinz_types::agent::tool_capture::prepare(kind, &event);
+    let capture = match event.tool_capture().cloned() {
+        Some(mut capture) => {
+            capture.normalize()?;
+            Some(capture)
+        },
+        None => yinz_types::agent::tool_capture::prepare(kind, &event),
+    };
+    if let Some(capture) = &capture {
+        event.tool_mut().tool_capture = HookField::Set(capture.clone().into());
     }
     let mut raw: Value = serde_json::from_str(&json)?;
-    if event.tool_capture.is_some() || raw.get("tool_capture").is_some() {
-        raw["tool_capture"] = serde_json::to_value(&event.tool_capture)?;
+    if capture.is_some() || raw.get("tool_capture").is_some() {
+        raw["tool_capture"] = serde_json::to_value(&capture)?;
         json = serde_json::to_string(&raw)?;
     }
     if kind == "codex" {
@@ -73,12 +74,12 @@ pub fn parse_hook_event(kind: &str, json: String) -> serde_json::Result<(HookEve
 fn parse_provider_hook_event(
     kind: &str,
     mut json: String,
-) -> serde_json::Result<(HookEvent, String)> {
+) -> serde_json::Result<(AgentHook, String)> {
     // Compatibility with OpenCode hook files installed before TypeScript agent providers.
-    // Current adapters already emit the shared HookEvent wire format.
+    // Current adapters already emit the flat hook JSON.
     if kind == "opencode" {
         let value: serde_json::Value = serde_json::from_str(&json)?;
-        // Current provider adapters emit HookEvent directly. Keep accepting v4 installed
+        // Current provider adapters emit the flat hook JSON directly. Keep accepting v4 installed
         // hook files until users reinstall them with `yinz hooks install`.
         if value.get("hook_event_name").is_some() {
             return Ok((serde_json::from_value(value)?, json));
@@ -104,27 +105,26 @@ fn parse_provider_hook_event(
         } else {
             json
         };
-        // Detached confirmations and broker deliveries already use HookEvent's shape.
+        // Detached confirmations and broker deliveries already use the flat hook JSON.
         // Re-translating them as native hooks drops conversation and prompt identities.
         if value.get("session_id").is_some() {
             return Ok((serde_json::from_value(value)?, json));
         }
         let mut event = yinz_types::agent::agy::to_hook_event(&value);
-        if let Some(path) = event.transcript_path.clone() {
+        if let Some(path) = event.transcript_path().map(str::to_owned) {
             enrich_agy_transcript(&mut event, &path);
         }
         let translated = serde_json::to_string(&event)?;
         return Ok((event, translated));
     }
-    let mut event: HookEvent = serde_json::from_str(&json)?;
+    let mut event = AgentHook::from_json(&json)?;
     if kind != "codex" {
         return Ok((event, json));
     }
     let mut raw: Value = serde_json::from_str(&json)?;
-    if event.tool_name.as_deref() == Some("request_user_input")
+    if event.tool_name() == Some("request_user_input")
         && event
-            .tool_input
-            .as_ref()
+            .tool_input()
             .and_then(|i| i["questions"].as_array())
             .is_some_and(|qs| {
                 qs.iter()
@@ -138,9 +138,11 @@ fn parse_provider_hook_event(
                 fields.remove(key);
             }
         }
-        event.tool_response = None;
-        event.tool_capture = None;
-        event.error = None;
+        if let Some(tool) = event.tool.as_mut() {
+            tool.tool_response = HookField::Absent;
+            tool.tool_capture = HookField::Absent;
+            tool.error = HookField::Absent;
+        }
         json = serde_json::to_string(&raw)?;
     }
     let Some((start, tail, mut transcript)) = transcript_tail(&raw) else {
@@ -148,28 +150,29 @@ fn parse_provider_hook_event(
     };
     let mut changed = start > 0;
     if start > 0 {
-        event.messages_omitted = true;
+        event.message_mut().messages_omitted = Some(true);
         raw["messages_omitted"] = true.into();
     }
-    if event.hook_event_name == "PermissionRequest"
-        && event.approvals_reviewer.is_none()
+    if event.hook_event_name() == "PermissionRequest"
+        && event.approvals_reviewer().is_none()
         && let Some(reviewer) = transcript_reviewer(&raw, start, &tail, &mut transcript)
     {
         raw["approvals_reviewer"] = reviewer.clone().into();
-        event.approvals_reviewer = Some(reviewer);
+        event.notification_mut().approvals_reviewer = HookField::Set(reviewer);
         changed = true;
     }
-    let messages = transcript_messages(&event.session_id, start, &tail);
+    let messages = transcript_messages(event.session_id(), start, &tail);
     if !messages.is_empty() {
-        event.assistant_messages = messages;
-        raw["assistant_messages"] = serde_json::to_value(&event.assistant_messages)?;
+        raw["assistant_messages"] = serde_json::to_value(&messages)?;
+        event.message_mut().assistant_messages = Some(messages.into());
         changed = true;
     }
     if !changed {
         return Ok((event, json));
     }
-    let json = serde_json::to_string(&raw)?;
-    Ok((serde_json::from_str(&json)?, json))
+    // The typed hook already carries every value just written to the raw JSON, so it is
+    // returned as it stands rather than parsed a second time from the rewritten text.
+    Ok((event.canonical(), serde_json::to_string(&raw)?))
 }
 
 /// Parse a Muse hook, translating its `Notification` to the wait it names.
@@ -182,13 +185,13 @@ fn parse_provider_hook_event(
 /// the record, the feed and a waited prompt all see the wait. Translated on the way
 /// in like opencode's native events, for the same reason, rather than branched on
 /// in every reader.
-fn parse_muse_hook_event(json: String) -> serde_json::Result<(HookEvent, String)> {
-    let mut event: HookEvent = serde_json::from_str(&json)?;
-    if event.hook_event_name != "Notification" {
+fn parse_muse_hook_event(json: String) -> serde_json::Result<(AgentHook, String)> {
+    let mut event = AgentHook::from_json(&json)?;
+    if event.hook_event_name() != "Notification" {
         return Ok((event, json));
     }
-    event.hook_event_name = "Elicitation".to_owned();
-    event.notification_type = Some("permission_prompt".into());
+    event.envelope.hook_event_name = "Elicitation".to_owned();
+    event.notification_mut().notification_type = HookField::Set("permission_prompt".into());
     let mut raw: Value = serde_json::from_str(&json)?;
     raw["hook_event_name"] = "Elicitation".into();
     raw["notification_type"] = "permission_prompt".into();
@@ -379,7 +382,7 @@ fn transcript_messages(
     messages
 }
 
-fn enrich_agy_transcript(event: &mut HookEvent, path: &str) {
+fn enrich_agy_transcript(event: &mut AgentHook, path: &str) {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -406,19 +409,20 @@ fn enrich_agy_transcript(event: &mut HookEvent, path: &str) {
         return;
     }
 
-    if event.hook_event_name == "UserPromptSubmit"
-        && event.prompt.is_none()
-        && let Some(prompt) = extract_agy_prompt(&tail, event.turn_id.as_deref())
+    if event.hook_event_name() == "UserPromptSubmit"
+        && event.prompt_text().is_none()
+        && let Some(prompt) = extract_agy_prompt(&tail, event.turn_id())
     {
-        event.prompt_sha256 = Some(yinz_types::agent::control::prompt_sha256(&prompt));
-        event.prompt = Some(prompt);
+        let fields = event.prompt_mut();
+        fields.prompt_sha256 = HookField::Set(yinz_types::agent::control::prompt_sha256(&prompt));
+        fields.prompt = HookField::Set(prompt);
     }
 
-    if matches!(event.hook_event_name.as_str(), "Stop" | "StopFailure")
-        && event.last_assistant_message.is_none()
+    if matches!(event.hook_event_name(), "Stop" | "StopFailure")
+        && event.last_assistant_message().is_none()
         && let Some(last_msg) = extract_agy_last_assistant_message(&tail)
     {
-        event.last_assistant_message = Some(last_msg);
+        event.message_mut().last_assistant_message = HookField::Set(last_msg);
     }
 }
 

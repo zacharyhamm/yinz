@@ -135,11 +135,12 @@ pub struct PollReply {
 }
 
 /// One hook event as the session hands it to plugins: `Event::AgentEvent`. The daemon reads
-/// `raw` back into a [`HookEvent`] for the fields the typed event does not carry.
+/// `raw` back into an [`AgentHook`] for the fields the typed event does not carry.
 pub use yinz_tile::agent::AgentEvent;
-/// A Claude Code hook event, as its JSON arrives - the session's own reading of one, so the
-/// daemon and `yinz action agent-report` cannot disagree about what an event means.
-pub use yinz_tile::agent::HookEvent;
+/// A hook event, read from its flat JSON into the session's typed model - the session's own
+/// reading of one, so the daemon and `yinz action agent-report` cannot disagree about what an
+/// event means. Its serde is the flat hook JSON's.
+pub use yinz_tile::agent::AgentHook;
 
 /// What [`AGENT_SUMMARIZE`] names: one row of the agent list, as the panel has it.
 ///

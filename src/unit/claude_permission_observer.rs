@@ -1,7 +1,7 @@
 //! Actual native startup/observer/reporter processes; the peer is deliberately fake.
 use super::*;
 use std::io::{BufRead, BufReader};
-use yinz_types::agent::{claude_permissions::Status, HookEvent};
+use yinz_types::agent::{claude_permissions::Status, AgentHook};
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -48,7 +48,7 @@ fn claude_observer_permission_starts_without_transcript_and_retries_failed_relea
     listener
         .set_nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept)
         .unwrap();
-    let reports = yinz_test_support::Watched::new(Vec::<HookEvent>::new());
+    let reports = yinz_test_support::Watched::new(Vec::<AgentHook>::new());
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut fixture = Fixture {
         provider: None,
@@ -77,8 +77,11 @@ fn claude_observer_permission_starts_without_transcript_and_retries_failed_relea
             else {
                 panic!("permission report missing");
             };
-            let hook: HookEvent = serde_json::from_str(&report.event.unwrap().raw).unwrap();
-            let status = hook.claude_permission.as_ref().map(|sample| sample.status);
+            let hook: AgentHook = serde_json::from_str(&report.event.unwrap().raw).unwrap();
+            let status = hook
+                .claude()
+                .and_then(|claude| claude.permission_sample())
+                .map(|sample| sample.status);
             if active && status == Some(Status::Inactive) && !rejected_release {
                 rejected_release = true;
                 // Lose the acknowledgement before application. The observer must retry.
@@ -134,9 +137,12 @@ fn claude_observer_permission_starts_without_transcript_and_retries_failed_relea
         "native startup source",
         Duration::from_secs(10),
         |reports| {
-            reports
-                .iter()
-                .find_map(|hook| hook.claude_notifications.as_ref()?.source.clone())
+            reports.iter().find_map(|hook| {
+                hook.claude()
+                    .and_then(|claude| claude.notification_evidence())?
+                    .source
+                    .clone()
+            })
         },
     );
     let registry = dir
@@ -161,8 +167,8 @@ fn claude_observer_permission_starts_without_transcript_and_retries_failed_relea
             reports
                 .iter()
                 .any(|h| {
-                    h.claude_permission
-                        .as_ref()
+                    h.claude()
+                        .and_then(|claude| claude.permission_sample())
                         .is_some_and(|s| s.status == Status::Inactive)
                 })
                 .then_some(())
@@ -177,8 +183,8 @@ fn claude_observer_permission_starts_without_transcript_and_retries_failed_relea
             reports
                 .iter()
                 .any(|h| {
-                    h.claude_permission
-                        .as_ref()
+                    h.claude()
+                        .and_then(|claude| claude.permission_sample())
                         .is_some_and(|s| s.status == Status::Active)
                 })
                 .then_some(())
@@ -193,9 +199,11 @@ fn claude_observer_permission_starts_without_transcript_and_retries_failed_relea
             reports
                 .iter()
                 .any(|h| {
-                    h.claude_permission.as_ref().is_some_and(|s| {
-                        s.updated_ms == updated + 2 && s.status == Status::Inactive
-                    })
+                    h.claude()
+                        .and_then(|claude| claude.permission_sample())
+                        .is_some_and(|s| {
+                            s.updated_ms == updated + 2 && s.status == Status::Inactive
+                        })
                 })
                 .then_some(())
         },
@@ -203,6 +211,9 @@ fn claude_observer_permission_starts_without_transcript_and_retries_failed_relea
     assert!(reports
         .lock()
         .iter()
-        .filter(|h| h.claude_permission.is_some())
-        .all(|h| h.agent_id.is_none() && h.prompt_id.is_none()));
+        .filter(|h| h
+            .claude()
+            .and_then(|claude| claude.permission_sample())
+            .is_some())
+        .all(|h| h.agent_id().is_none() && h.prompt_id().is_none()));
 }

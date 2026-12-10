@@ -26,3 +26,7 @@ pub mod pane_operations;
 pub mod quota;
 
 pub mod conversation;
+
+#[cfg(test)]
+#[path = "unit/hook_fixtures.rs"]
+mod hook_fixtures;

@@ -1,6 +1,8 @@
 use super::*;
+use crate::hook_fixtures::{flat_hook, with_fields};
 use serde_json::json;
 use std::io::Write;
+use yinz_types::agent::hook_model::{AgentHook, HookField};
 use yinz_types::{agent::AgentState, input::actions::hook_report_actions, input::actions::Action};
 
 const META: &str = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"session\"}}\n";
@@ -33,7 +35,7 @@ fn codex_permission_uses_the_newest_matching_turn_and_preserves_the_payload() {
         );
         let (_file, hook) = fixture(&contents);
         let (event, raw) = parse_hook_event("codex", hook.to_string()).unwrap();
-        assert_eq!(event.approvals_reviewer.as_deref(), Some(reviewer));
+        assert_eq!(event.approvals_reviewer(), Some(reviewer));
         let mut expected = hook;
         expected["approvals_reviewer"] = reviewer.into();
         assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), expected);
@@ -55,15 +57,15 @@ fn codex_permission_finds_the_newest_turn_context_before_the_message_tail() {
         let (_file, mut hook) = fixture(&format!("{META}{AUTO}{latest}\n{padding}"));
         hook.as_object_mut().unwrap().remove("permission_mode");
         let (event, raw) = parse_hook_event("codex", hook.to_string()).unwrap();
-        assert_eq!(event.approvals_reviewer.as_deref(), reviewer);
+        assert_eq!(event.approvals_reviewer(), reviewer);
         assert_eq!(
             yinz_types::agent::waiting_needs_a_person(&event),
             reviewer != Some("auto_review"),
         );
-        let broadcast: HookEvent = serde_json::from_str(&raw).unwrap();
-        assert_eq!(broadcast.approvals_reviewer, event.approvals_reviewer);
+        let broadcast: AgentHook = serde_json::from_str(&raw).unwrap();
+        assert_eq!(broadcast.approvals_reviewer(), event.approvals_reviewer());
         assert!(
-            event.messages_omitted,
+            event.messages_omitted(),
             "reviewer lookup must not expand the message tail"
         );
     }
@@ -116,7 +118,7 @@ fn codex_permission_falls_back_when_transcript_identity_or_context_is_missing() 
         let (_file, hook) = fixture(&contents);
         let raw = hook.to_string();
         let (event, unchanged) = parse_hook_event("codex", raw.clone()).unwrap();
-        assert_eq!(event.approvals_reviewer, None, "{contents}");
+        assert_eq!(event.approvals_reviewer(), None, "{contents}");
         assert_eq!(unchanged, raw);
     }
     let (file, hook) = fixture(&format!("{META}{AUTO}"));
@@ -132,7 +134,7 @@ fn codex_permission_falls_back_when_transcript_identity_or_context_is_missing() 
                 parse_hook_event("codex", incomplete.to_string())
                     .unwrap()
                     .0
-                    .approvals_reviewer,
+                    .approvals_reviewer(),
                 None
             );
         }
@@ -142,7 +144,7 @@ fn codex_permission_falls_back_when_transcript_identity_or_context_is_missing() 
         parse_hook_event("codex", hook.to_string())
             .unwrap()
             .0
-            .approvals_reviewer,
+            .approvals_reviewer(),
         None
     );
     let dir = tempfile::tempdir().unwrap();
@@ -152,7 +154,7 @@ fn codex_permission_falls_back_when_transcript_identity_or_context_is_missing() 
         parse_hook_event("codex", hook.to_string())
             .unwrap()
             .0
-            .approvals_reviewer,
+            .approvals_reviewer(),
         None
     );
 }
@@ -175,8 +177,7 @@ fn codex_permission_only_reads_bounded_complete_records() {
             parse_hook_event("codex", hook.to_string())
                 .unwrap()
                 .0
-                .approvals_reviewer
-                .as_deref(),
+                .approvals_reviewer(),
             expected
         );
     }
@@ -226,8 +227,8 @@ fn codex_permission_state_and_broadcast_agree_even_after_pruning() {
         assert!(!agent.wait_needs_a_person);
         assert_eq!(broadcast.state, Some(AgentState::Busy));
         assert!(broadcast.raw.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
-        let received: HookEvent = serde_json::from_str(&broadcast.raw).unwrap();
-        assert_eq!(received.approvals_reviewer.as_deref(), Some("auto_review"));
+        let received: AgentHook = serde_json::from_str(&broadcast.raw).unwrap();
+        assert_eq!(received.approvals_reviewer(), Some("auto_review"));
         assert_eq!(
             yinz_types::agent::hook_state(&received),
             Some(AgentState::Busy)
@@ -279,22 +280,25 @@ fn codex_messages_replay_completed_prose_in_turn_order_and_ignore_partial_writes
     let (event, _) = parse_hook_event("codex", hook.to_string()).unwrap();
     assert_eq!(
         event
-            .assistant_messages
+            .assistant_messages()
             .iter()
             .map(|m| m.text.as_str())
             .collect::<Vec<_>>(),
         ["checking 雪\n", "done"]
     );
-    assert!(event.assistant_messages.iter().all(|m| m.turn_id == "turn"));
-    assert!(event.assistant_messages[1].source_id.contains("offset:"));
+    assert!(event
+        .assistant_messages()
+        .iter()
+        .all(|m| m.turn_id == "turn"));
+    assert!(event.assistant_messages()[1].source_id.contains("offset:"));
     file.write_all(b"{\"type\":\"response_item\"").unwrap();
     let (partial, _) = parse_hook_event("codex", hook.to_string()).unwrap();
-    assert_eq!(partial.assistant_messages, event.assistant_messages);
+    assert_eq!(partial.assistant_messages(), event.assistant_messages());
     hook["session_id"] = "wrong".into();
     assert!(parse_hook_event("codex", hook.to_string())
         .unwrap()
         .0
-        .assistant_messages
+        .assistant_messages()
         .is_empty());
 }
 
@@ -308,14 +312,12 @@ fn codex_message_tail_and_payload_limits_are_marked_and_keep_newest_in_order() {
     assert!(parse_hook_event("codex", hook.to_string())
         .unwrap()
         .0
-        .assistant_messages
+        .assistant_messages()
         .is_empty());
-    assert!(
-        parse_hook_event("codex", hook.to_string())
-            .unwrap()
-            .0
-            .messages_omitted
-    );
+    assert!(parse_hook_event("codex", hook.to_string())
+        .unwrap()
+        .0
+        .messages_omitted());
     let body: String = (0..100)
         .map(|n| {
             assistant(
@@ -328,14 +330,14 @@ fn codex_message_tail_and_payload_limits_are_marked_and_keep_newest_in_order() {
     let (_file, hook) = fixture(&format!("{META}{padding}\n{AUTO}{body}"));
     let (event, raw) = parse_hook_event("codex", hook.to_string()).unwrap();
     assert!(raw.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
-    assert!(event.messages_omitted);
-    assert!(!event.assistant_messages.is_empty());
+    assert!(event.messages_omitted());
+    assert!(!event.assistant_messages().is_empty());
     assert_eq!(
-        event.assistant_messages.last().unwrap().source_id,
+        event.assistant_messages().last().unwrap().source_id,
         "session:m99"
     );
     assert!(event
-        .assistant_messages
+        .assistant_messages()
         .windows(2)
         .all(|pair| { pair[0].source_id < pair[1].source_id }));
     let (_file, hook) = fixture(&format!(
@@ -344,7 +346,7 @@ fn codex_message_tail_and_payload_limits_are_marked_and_keep_newest_in_order() {
     ));
     let (event, raw) = parse_hook_event("codex", hook.to_string()).unwrap();
     assert!(raw.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
-    assert!(event.assistant_messages[0].incomplete);
+    assert!(event.assistant_messages()[0].incomplete);
 }
 
 #[test]
@@ -361,7 +363,7 @@ fn codex_messages_require_known_records_and_explicit_turn_boundaries() {
         assert!(parse_hook_event("codex", hook.to_string())
             .unwrap()
             .0
-            .assistant_messages
+            .assistant_messages()
             .is_empty());
     }
     let (_file, hook) = fixture(&format!(
@@ -372,7 +374,8 @@ fn codex_messages_require_known_records_and_explicit_turn_boundaries() {
     let messages = parse_hook_event("codex", hook.to_string())
         .unwrap()
         .0
-        .assistant_messages;
+        .assistant_messages()
+        .to_vec();
     assert_eq!(messages.len(), 2);
     assert_ne!(messages[0].turn_id, messages[1].turn_id);
 }
@@ -384,20 +387,19 @@ fn display_message_bursts_only_broadcast_events_and_preserve_pruned_batch_metada
     // binary-search prune over a quarter-megabyte, which is not free in a debug build.
     const BATCHES: u64 = 8;
     for index in 0..BATCHES {
-        let event = HookEvent {
-            hook_event_name: "MessageDisplay".into(),
-            session_id: "session".into(),
-            turn_id: Some("turn".into()),
-            message_id: Some("message".into()),
-            index: Some(index),
-            final_batch: Some(index == BATCHES - 1),
-            delta: Some(if index == BATCHES - 1 {
-                String::new()
-            } else {
-                "雪".repeat(OVERSIZE_CHARS)
-            }),
-            ..Default::default()
-        };
+        let event = flat_hook(json!({
+            "hook_event_name": "MessageDisplay",
+            "session_id": "session",
+            "turn_id": "turn",
+            "message_id": "message",
+            "index": index,
+            "final": index == BATCHES - 1,
+            "delta": if index == BATCHES - 1 {
+            String::new()
+        } else {
+            "雪".repeat(OVERSIZE_CHARS)
+        },
+        }));
         let actions = hook_report_actions(
             "claude",
             yinz_types::data::PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(7)),
@@ -410,17 +412,17 @@ fn display_message_bursts_only_broadcast_events_and_preserve_pruned_batch_metada
         assert_eq!(broadcast.state, None);
         assert_eq!(broadcast.detail, None);
         assert!(broadcast.raw.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
-        let received: HookEvent = serde_json::from_str(&broadcast.raw).unwrap();
-        assert_eq!(received.turn_id, event.turn_id);
-        assert_eq!(received.message_id, event.message_id);
-        assert_eq!(received.index, event.index);
-        assert_eq!(received.final_batch, event.final_batch);
-        assert_eq!(received.message_incomplete, index != BATCHES - 1);
+        let received: AgentHook = serde_json::from_str(&broadcast.raw).unwrap();
+        assert_eq!(received.turn_id(), event.turn_id());
+        assert_eq!(received.message_id(), event.message_id());
+        assert_eq!(received.index(), event.index());
+        assert_eq!(received.final_batch(), event.final_batch());
+        assert_eq!(received.message_incomplete(), index != BATCHES - 1);
     }
 }
 
 /// opencode's plugins forward opencode's own event shape, so the parse that every road uses
-/// reads it into the same `HookEvent` the other agents write - and keeps the translated event,
+/// reads it into the same `AgentHook` the other agents write - and keeps the translated event,
 /// not the native one, as `raw`, because the broker validates `raw` and the daemon re-parses it.
 #[test]
 fn opencode_events_are_read_at_the_seam_and_the_translated_event_is_what_travels_as_raw() {
@@ -436,14 +438,14 @@ fn opencode_events_are_read_at_the_seam_and_the_translated_event_is_what_travels
         .to_string(),
     )
     .unwrap();
-    assert_eq!(event.hook_event_name, "PreToolUse");
-    assert_eq!(event.tool_name.as_deref(), Some("Bash"));
-    assert_eq!(event.session_id, "ses_1");
-    assert_eq!(event.cwd.as_deref(), Some("/work"));
-    // `raw` is a `HookEvent`, which is what the broker and agent-service require of it.
-    let raw_event: HookEvent = serde_json::from_str(&raw).unwrap();
+    assert_eq!(event.hook_event_name(), "PreToolUse");
+    assert_eq!(event.tool_name(), Some("Bash"));
+    assert_eq!(event.session_id(), "ses_1");
+    assert_eq!(event.cwd(), Some("/work"));
+    // `raw` is flat hook JSON, which is what the broker and agent-service require of it.
+    let raw_event: AgentHook = serde_json::from_str(&raw).unwrap();
     assert_eq!(raw_event, event);
-    assert_eq!(raw_event.tool_name.as_deref(), Some("Bash"));
+    assert_eq!(raw_event.tool_name(), Some("Bash"));
 
     let actions = hook_report_actions(
         "opencode",
@@ -479,10 +481,10 @@ fn muse_notifications_are_translated_to_the_wait_they_name() {
     })
     .to_string();
     let (event, raw) = parse_hook_event("muse", notification).unwrap();
-    assert_eq!(event.hook_event_name, "Elicitation");
-    assert_eq!(event.session_id, "ses_1");
-    assert_eq!(event.message.as_deref(), Some("Allow `cargo build`?"));
-    let raw_event: HookEvent = serde_json::from_str(&raw).unwrap();
+    assert_eq!(event.hook_event_name(), "Elicitation");
+    assert_eq!(event.session_id(), "ses_1");
+    assert_eq!(event.message_text(), Some("Allow `cargo build`?"));
+    let raw_event: AgentHook = serde_json::from_str(&raw).unwrap();
     assert_eq!(raw_event, event);
 
     let actions = hook_report_actions(
@@ -517,8 +519,8 @@ fn muse_notifications_are_translated_to_the_wait_they_name() {
     })
     .to_string();
     let (event, unchanged) = parse_hook_event("muse", submit.clone()).unwrap();
-    assert_eq!(event.hook_event_name, "UserPromptSubmit");
-    assert_eq!(event.turn_id.as_deref(), Some("turn_1"));
+    assert_eq!(event.hook_event_name(), "UserPromptSubmit");
+    assert_eq!(event.turn_id(), Some("turn_1"));
     assert_eq!(unchanged, submit);
 }
 
@@ -550,12 +552,12 @@ fn agy_events_are_translated_and_enriched_from_transcript() {
         .to_string(),
     )
     .unwrap();
-    assert_eq!(event.hook_event_name, "UserPromptSubmit");
-    assert_eq!(event.session_id, "agy-conv-1");
-    assert_eq!(event.cwd.as_deref(), Some("/home/user/code"));
-    assert_eq!(event.prompt.as_deref(), Some("fix authentication timeout"));
-    assert!(event.prompt_sha256.is_some());
-    let raw_event: HookEvent = serde_json::from_str(&raw).unwrap();
+    assert_eq!(event.hook_event_name(), "UserPromptSubmit");
+    assert_eq!(event.session_id(), "agy-conv-1");
+    assert_eq!(event.cwd(), Some("/home/user/code"));
+    assert_eq!(event.prompt_text(), Some("fix authentication timeout"));
+    assert!(event.prompt_sha256().is_some());
+    let raw_event: AgentHook = serde_json::from_str(&raw).unwrap();
     assert_eq!(raw_event, event);
 
     // 2. Stop translates to Stop and extracts last assistant message
@@ -571,9 +573,9 @@ fn agy_events_are_translated_and_enriched_from_transcript() {
         .to_string(),
     )
     .unwrap();
-    assert_eq!(event.hook_event_name, "Stop");
+    assert_eq!(event.hook_event_name(), "Stop");
     assert_eq!(
-        event.last_assistant_message.as_deref(),
+        event.last_assistant_message(),
         Some("I fixed the timeout in auth.rs.")
     );
 
@@ -594,7 +596,7 @@ fn agy_events_are_translated_and_enriched_from_transcript() {
         .to_string(),
     )
     .unwrap();
-    assert_eq!(event.hook_event_name, "PreToolUse");
+    assert_eq!(event.hook_event_name(), "PreToolUse");
     let actions = hook_report_actions(
         "agy",
         yinz_types::data::PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(3)),
@@ -642,8 +644,8 @@ fn agy_last_assistant_message_is_bounded_to_current_turn() {
         .to_string(),
     )
     .unwrap();
-    assert_eq!(event.hook_event_name, "StopFailure");
-    assert_eq!(event.last_assistant_message, None);
+    assert_eq!(event.hook_event_name(), "StopFailure");
+    assert_eq!(event.last_assistant_message(), None);
 
     // If Turn 2 later produces a PLANNER_RESPONSE, it should be extracted
     writeln!(
@@ -664,11 +666,8 @@ fn agy_last_assistant_message_is_bounded_to_current_turn() {
         .to_string(),
     )
     .unwrap();
-    assert_eq!(event.hook_event_name, "Stop");
-    assert_eq!(
-        event.last_assistant_message.as_deref(),
-        Some("second turn answer")
-    );
+    assert_eq!(event.hook_event_name(), "Stop");
+    assert_eq!(event.last_assistant_message(), Some("second turn answer"));
 }
 
 #[test]
@@ -710,15 +709,15 @@ fn agy_prompt_preserves_request_delimiters_in_submitted_prompt() {
         )
         .unwrap();
 
-        assert_eq!(event.hook_event_name, "UserPromptSubmit");
+        assert_eq!(event.hook_event_name(), "UserPromptSubmit");
         assert_eq!(
-            event.prompt.as_deref(),
+            event.prompt_text(),
             Some(expected_prompt),
             "Extracted prompt must match original prompt without truncating at delimiters"
         );
         let expected_sha256 = yinz_types::agent::control::prompt_sha256(expected_prompt);
         assert_eq!(
-            event.prompt_sha256.as_deref(),
+            event.prompt_sha256(),
             Some(expected_sha256.as_str()),
             "Fingerprint must match full submitted prompt"
         );
@@ -756,11 +755,11 @@ fn agy_script_envelopes_require_an_event_string_and_object_payload() {
         assert!(parse_hook_event("agy", raw.into()).is_err(), "{raw}");
     }
     let (event, _) = parse_hook_event("agy", r#"["Stop", {}]"#.into()).unwrap();
-    assert_eq!(event.hook_event_name, "Stop");
+    assert_eq!(event.hook_event_name(), "Stop");
     let raw = r#"["Stop", {"hook_event_name":"PostToolUse","session_id":"conversation","future_field":true}]"#;
     let (event, normalized) = parse_hook_event("agy", raw.into()).unwrap();
-    assert_eq!(event.hook_event_name, "PostToolUse");
-    assert_eq!(event.session_id, "conversation");
+    assert_eq!(event.hook_event_name(), "PostToolUse");
+    assert_eq!(event.session_id(), "conversation");
     assert_eq!(
         serde_json::from_str::<Value>(&normalized).unwrap()["future_field"],
         true
@@ -778,14 +777,18 @@ fn agy_native_submissions_and_normalized_confirmations_round_trip() {
         .to_string(),
     )
     .unwrap();
-    assert_eq!(submission.prompt_id.as_deref(), Some("conversation:3"));
-    assert_eq!(submission.turn_id.as_deref(), Some("3"));
+    assert_eq!(submission.prompt_id(), Some("conversation:3"));
+    assert_eq!(submission.turn_id(), Some("3"));
     assert_eq!(parse_hook_event("agy", normalized).unwrap().0, submission);
     for complete in [false, true] {
-        let mut confirmation = submission.clone();
-        confirmation.hook_event_name = "Stop".into();
-        confirmation.agy_turn_complete = Some(complete);
-        confirmation.last_assistant_message = Some("final answer".into());
+        let confirmation = with_fields(
+            &submission,
+            json!({
+                "hook_event_name": "Stop",
+                "_yinz_agy_turn_complete": complete,
+                "last_assistant_message": "final answer",
+            }),
+        );
         let json = serde_json::to_string(&confirmation).unwrap();
         let (parsed, raw) = parse_hook_event("agy", json).unwrap();
         assert_eq!(parsed, confirmation);
@@ -798,18 +801,14 @@ fn tool_payload_survives_host_normalization_and_broadcast_pruning() {
     for provider in ["claude", "codex", "muse", "pi", "opencode", "custom"] {
         let raw = json!({"hook_event_name":"PostToolUse", "session_id":"s", "tool_use_id":"c", "tool_name":"shell", "agent_id":"worker", "tool_response":{"text":"雪".repeat(200000), "password":"must-not-persist"}}).to_string();
         let (event, raw) = parse_hook_event(provider, raw).unwrap();
-        let capture = event.tool_capture.clone().unwrap();
+        let capture = event.tool_capture().cloned().unwrap();
         let mut bounded = event.broadcast_json(raw);
         assert!(bounded.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
         for _ in 0..2 {
             let (decoded, raw) = parse_hook_event(provider, bounded).unwrap();
-            assert_eq!(decoded.tool_capture.as_ref(), Some(&capture), "{provider}");
-            let serialized: HookEvent = serde_json::from_str(&raw).unwrap();
-            assert_eq!(
-                serialized.tool_capture.as_ref(),
-                Some(&capture),
-                "{provider}"
-            );
+            assert_eq!(decoded.tool_capture(), Some(&capture), "{provider}");
+            let serialized: AgentHook = serde_json::from_str(&raw).unwrap();
+            assert_eq!(serialized.tool_capture(), Some(&capture), "{provider}");
             bounded = decoded.broadcast_json(raw);
             assert!(bounded.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
         }
@@ -825,7 +824,7 @@ fn forwarding_preserves_redacted_payload_at_serialized_limit() {
     })
     .to_string();
     let (event, raw) = parse_hook_event("codex", raw).unwrap();
-    let capture = event.tool_capture.clone().unwrap();
+    let capture = event.tool_capture().cloned().unwrap();
     let output = capture.output.as_ref().unwrap();
     assert!(output.redacted);
     assert!(!output.truncated);
@@ -833,11 +832,11 @@ fn forwarding_preserves_redacted_payload_at_serialized_limit() {
     let mut bounded = event.broadcast_json(raw);
     for _ in 0..2 {
         let (decoded, raw) = parse_hook_event("codex", bounded).unwrap();
-        let forwarded = decoded.tool_capture.as_ref().unwrap();
+        let forwarded = decoded.tool_capture().unwrap();
         assert_eq!(forwarded.output.as_ref().unwrap().text.len(), 65_424);
         assert_eq!(forwarded, &capture);
-        let serialized: HookEvent = serde_json::from_str(&raw).unwrap();
-        assert_eq!(serialized.tool_capture.as_ref(), Some(&capture));
+        let serialized: AgentHook = serde_json::from_str(&raw).unwrap();
+        assert_eq!(serialized.tool_capture(), Some(&capture));
         bounded = decoded.broadcast_json(raw);
     }
 }
@@ -872,9 +871,9 @@ fn supplied_tool_captures_are_bounded_and_sanitized_before_broadcast() {
     )
     .unwrap();
     // Forwarded hooks may no longer carry the evidence used to prepare the capture.
-    hook.tool_response = None;
-    hook.prompt = Some("prose".repeat(100000));
-    let capture = hook.tool_capture.as_mut().unwrap();
+    hook.tool_mut().tool_response = HookField::Absent;
+    hook.prompt_mut().prompt = HookField::Set("prose".repeat(100000));
+    let mut capture = hook.tool_capture().cloned().unwrap();
     let identity = capture.identity.clone();
     let metadata = format!(
         "\x1b[31mPASSWORD=metadata-secret\x1b[0m {}",
@@ -916,11 +915,12 @@ fn supplied_tool_captures_are_bounded_and_sanitized_before_broadcast() {
         truncated: true,
         attachments_omitted: false,
     });
+    hook.tool_mut().tool_capture = HookField::Set(capture.into());
 
     for provider in ["claude", "codex", "muse", "pi", "opencode", "agy", "custom"] {
         let (event, raw) =
             parse_hook_event(provider, serde_json::to_string(&hook).unwrap()).unwrap();
-        let capture = event.tool_capture.as_ref().unwrap();
+        let capture = event.tool_capture().unwrap();
         assert_eq!(capture.identity, identity);
         assert_eq!(capture.status, "failed");
         assert!(!capture.output_unavailable);
@@ -960,13 +960,13 @@ fn supplied_tool_captures_are_bounded_and_sanitized_before_broadcast() {
         ] {
             assert!(!text.contains(forbidden), "{provider}: {forbidden}");
         }
-        let serialized: HookEvent = serde_json::from_str(&raw).unwrap();
-        assert_eq!(serialized.tool_capture.as_ref(), Some(capture));
+        let serialized: AgentHook = serde_json::from_str(&raw).unwrap();
+        assert_eq!(serialized.tool_capture(), Some(capture));
         let mut bounded = event.broadcast_json(raw);
         assert!(bounded.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
         for _ in 0..2 {
             let (decoded, raw) = parse_hook_event(provider, bounded).unwrap();
-            assert_eq!(decoded.tool_capture.as_ref(), Some(capture), "{provider}");
+            assert_eq!(decoded.tool_capture(), Some(capture), "{provider}");
             bounded = decoded.broadcast_json(raw);
         }
         let report = AgentReport {
@@ -1021,17 +1021,31 @@ fn claude_native_notification_facts_survive_pruning_and_relay() {
         let native = json!({"hook_event_name":"PostToolUse", "session_id":"conversation", "prompt_id":"launch",
             "tool_use_id":"tool", "tool_name":tool, "tool_response":response, "message":"雪".repeat(OVERSIZE_CHARS)});
         let (event, raw) = parse_hook_event("claude", native.to_string()).unwrap();
-        let facts = event.claude_notifications.clone().unwrap();
+        let facts = event
+            .claude()
+            .and_then(|claude| claude.notifications.get())
+            .map(|checked| checked.parsed().clone())
+            .unwrap();
         assert_eq!(facts.launches[0].task, "task");
         assert_eq!(
-            event.pruned_to(0).claude_notifications.as_ref(),
+            event
+                .pruned_to(0)
+                .claude()
+                .and_then(|claude| claude.notifications.get())
+                .map(|checked| checked.parsed()),
             Some(&facts)
         );
         let forwarded = prune_for_forward("claude", raw).unwrap();
         assert!(forwarded.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
-        let forwarded: HookEvent = serde_json::from_str(&forwarded).unwrap();
-        assert_eq!(forwarded.claude_notifications, Some(facts));
-        assert!(forwarded.tool_response.is_none());
+        let forwarded: AgentHook = serde_json::from_str(&forwarded).unwrap();
+        assert_eq!(
+            forwarded
+                .claude()
+                .and_then(|claude| claude.notifications.get())
+                .map(|checked| checked.parsed().clone()),
+            Some(facts)
+        );
+        assert!(forwarded.tool_response().is_none());
     }
 }
 
@@ -1051,13 +1065,21 @@ fn claude_native_notification_mapping_rejects_unsupported_or_invalid_launches() 
             .unwrap()
             .extend(patch.as_object().unwrap().clone());
         let (event, _) = parse_hook_event("claude", native.to_string()).unwrap();
-        assert!(event.claude_notifications.is_none());
+        assert!(event
+            .claude()
+            .and_then(|claude| claude.notifications.get())
+            .map(|checked| checked.parsed().clone())
+            .is_none());
     }
     for task in ["".to_owned(), "x".repeat(257), "task with space".into()] {
         let native = json!({"hook_event_name":"PostToolUse", "prompt_id":"launch", "tool_use_id":"tool",
             "tool_name":"Bash", "tool_response":{"backgroundTaskId":task}});
         let (event, _) = parse_hook_event("claude", native.to_string()).unwrap();
-        let facts = event.claude_notifications.unwrap();
+        let facts = event
+            .claude()
+            .and_then(|claude| claude.notifications.get())
+            .map(|checked| checked.parsed().clone())
+            .unwrap();
         assert!(facts.unavailable);
         assert!(facts.launches.is_empty());
     }
@@ -1071,7 +1093,9 @@ fn claude_cancellation_requires_exact_successful_local_result_and_snapshots_are_
     let (event, _) = parse_hook_event("claude", native.to_string()).unwrap();
     assert_eq!(
         event
-            .claude_notifications
+            .claude()
+            .and_then(|claude| claude.notifications.get())
+            .map(|checked| checked.parsed().clone())
             .unwrap()
             .cancellation
             .unwrap()
@@ -1091,7 +1115,9 @@ fn claude_cancellation_requires_exact_successful_local_result_and_snapshots_are_
             .extend(patch.as_object().unwrap().clone());
         let (event, _) = parse_hook_event("claude", rejected.to_string()).unwrap();
         assert!(event
-            .claude_notifications
+            .claude()
+            .and_then(|claude| claude.notifications.get())
+            .map(|checked| checked.parsed().clone())
             .as_ref()
             .is_none_or(|e| e.cancellation.is_none()));
     }
@@ -1103,7 +1129,14 @@ fn claude_cancellation_requires_exact_successful_local_result_and_snapshots_are_
     )
     .unwrap();
     assert_eq!(
-        event.pruned_to(0).claude_notifications.unwrap().tasks.len(),
+        event
+            .pruned_to(0)
+            .claude()
+            .and_then(|claude| claude.notifications.get())
+            .map(|checked| checked.parsed().clone())
+            .unwrap()
+            .tasks
+            .len(),
         1
     );
 }
@@ -1119,7 +1152,9 @@ fn claude_stop_snapshot_distinguishes_empty_from_missing_or_malformed() {
         parse_hook_event("claude", raw.to_string())
             .unwrap()
             .0
-            .claude_notifications
+            .claude()
+            .and_then(|claude| claude.notifications.get())
+            .map(|checked| checked.parsed().clone())
     };
     // Empty is Claude's positive "nothing in flight" answer, not missing evidence.
     let empty = stop(json!({"background_tasks":[]})).unwrap();
@@ -1136,8 +1171,15 @@ fn claude_stop_snapshot_distinguishes_empty_from_missing_or_malformed() {
             .to_string(),
     )
     .unwrap();
-    let event: HookEvent = serde_json::from_str(&json).unwrap();
-    assert!(event.claude_notifications.unwrap().snapshot);
+    let event: AgentHook = serde_json::from_str(&json).unwrap();
+    assert!(
+        event
+            .claude()
+            .and_then(|claude| claude.notifications.get())
+            .map(|checked| checked.parsed().clone())
+            .unwrap()
+            .snapshot
+    );
     assert!(stop(json!({})).is_none_or(|e| !e.snapshot));
     for malformed in [
         json!({"background_tasks":[{"id":"task", "type":"local_bash"}]}),
@@ -1157,7 +1199,9 @@ fn claude_stop_snapshot_distinguishes_empty_from_missing_or_malformed() {
     assert!(parse_hook_event("claude", native.to_string())
         .unwrap()
         .0
-        .claude_notifications
+        .claude()
+        .and_then(|claude| claude.notifications.get())
+        .map(|checked| checked.parsed().clone())
         .is_none_or(|e| !e.snapshot));
 }
 
@@ -1167,7 +1211,7 @@ fn secret_question_result_is_removed_before_archiving() {
         "tool_input":{"questions":[{"id":"x","isSecret":true}]},
         "tool_response":{"answers":{"x":{"answers":["fixture-private-value"]}}}});
     let (event, normalized) = parse_hook_event("codex", raw.to_string()).unwrap();
-    assert!(event.tool_response.is_none());
+    assert!(event.tool_response().is_none());
     assert!(!normalized.contains("fixture-private-value"));
 }
 
@@ -1182,7 +1226,7 @@ fn failed_question_diagnostic_is_archived_only_for_nonsecret_groups() {
             let (event, normalized) = parse_hook_event("codex", raw.to_string()).unwrap();
             let capture = yinz_types::agent::tool_capture::prepare("codex", &event).unwrap();
             assert_eq!(capture.status, "failed");
-            assert_eq!(event.error.is_some(), !secret);
+            assert_eq!(event.error().is_some(), !secret);
             assert_eq!(capture.error.is_some(), !secret);
             assert_eq!(normalized.contains(sentinel), !secret);
         }

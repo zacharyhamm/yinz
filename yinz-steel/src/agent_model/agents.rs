@@ -59,7 +59,7 @@ pub(super) fn run(op: &str, args: Value) -> Result<Value> {
             &arg(&args, 1)?,
         )),
         "HookEvent" => encode(
-            serde_json::from_str::<wire::HookEvent>(&arg::<String>(&args, 0)?)
+            wire::AgentHook::from_json(&arg::<String>(&args, 0)?)
                 .map_err(|error| error.to_string()),
         ),
         "ToolEntry" => {

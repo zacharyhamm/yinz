@@ -5,9 +5,9 @@ impl super::AgentController {
         &mut self,
         host: &impl AgentHost,
         event: &AgentEvent,
-        hook: Option<&HookEvent>,
+        hook: Option<&AgentHook>,
     ) -> bool {
-        if hook.is_some_and(|hook| hook.archive_only) {
+        if hook.is_some_and(|hook| hook.archive_only()) {
             return false;
         }
         let pane = PaneId::Terminal(event.pane_id);
@@ -25,8 +25,7 @@ impl super::AgentController {
         if parent
             && let Some(input) = self.agent_clear_inputs.get_mut(&pane)
             && event.kind == input.kind
-            && hook
-                .is_some_and(|hook| event.session_id.as_deref() == Some(hook.session_id.as_str()))
+            && hook.is_some_and(|hook| event.session_id.as_deref() == Some(hook.session_id()))
         {
             if event.hook == "SessionEnd" {
                 input.session_ended = true;
@@ -51,7 +50,7 @@ impl super::AgentController {
         }
         if parent
             && event.hook == "SessionStart"
-            && hook.is_some_and(|hook| hook.source.as_deref() != Some("compact"))
+            && hook.is_some_and(|hook| hook.source() != Some("compact"))
             && self
                 .agent_dialog_inputs
                 .get(&pane)
@@ -65,14 +64,16 @@ impl super::AgentController {
         if let Some(input) = self.agent_dialog_inputs.get_mut(&pane)
             && event.kind == input.kind
             && hook.is_some_and(|hook| {
-                hook.claude_recovered_after.is_none()
-                    && event.session_id.as_deref() == Some(hook.session_id.as_str())
-                    && !hook.session_id.is_empty()
-                    && hook.codex_hooks_ready != Some(false)
+                hook.claude()
+                    .and_then(|claude| claude.recovered_after.as_str())
+                    .is_none()
+                    && event.session_id.as_deref() == Some(hook.session_id())
+                    && !hook.session_id().is_empty()
+                    && hook.codex().and_then(|codex| codex.hooks_ready.value()) != Some(false)
                     && input
                         .conversation
                         .as_deref()
-                        .is_none_or(|conversation| conversation == hook.session_id)
+                        .is_none_or(|conversation| conversation == hook.session_id())
             })
         {
             let state = hook.and_then(|hook| yinz_types::agent::hook_state_for(&event.kind, hook));
@@ -121,7 +122,8 @@ impl super::AgentController {
             hook.and_then(|hook| yinz_types::agent::hook_state_for(&event.kind, hook)),
         );
             if hook.is_some_and(|hook| {
-                hook.codex_hooks_ready == Some(false) || hook.muse_hooks_ready == Some(false)
+                hook.codex().and_then(|codex| codex.hooks_ready.value()) == Some(false)
+                    || hook.muse().and_then(|muse| muse.hooks_ready.value()) == Some(false)
             }) {
                 self.remove_agent_lifecycle(host, pane, "hooks_unverified");
                 self.agent_dialog_inputs.remove(&pane);
@@ -207,7 +209,7 @@ impl super::AgentController {
                         providers::claude::ended_turn(previous, &event.hook, hook)
                     },
                     "Interrupt" | "StopFailure" => hook
-                        .and_then(|h| h.turn_id.clone())
+                        .and_then(|h| h.turn_id().map(str::to_owned))
                         .filter(|id| !id.is_empty()),
                     "UserPromptSubmit" if !notification => None,
                     "PreInvocation" => None,
@@ -225,7 +227,7 @@ impl super::AgentController {
                             self.controller_questions.remove(&pane);
                             hook.and_then(|hook| {
                                 Provider::for_kind(&event.kind)
-                                    .closeout_id(hook.turn_id.as_deref(), hook.prompt_id.as_deref())
+                                    .closeout_id(hook.turn_id(), hook.prompt_id())
                             })
                             .map(str::to_owned)
                             .filter(|id| !id.is_empty())
@@ -234,7 +236,7 @@ impl super::AgentController {
                         },
                         last_message: previous.and_then(|previous| previous.last_message.clone()),
                         prompt_id: if event.hook == "UserPromptSubmit" && !notification {
-                            hook.and_then(|hook| hook.prompt_id.clone())
+                            hook.and_then(|hook| hook.prompt_id().map(str::to_owned))
                         } else {
                             previous.and_then(|previous| previous.prompt_id.clone())
                         },
@@ -299,19 +301,19 @@ impl super::AgentController {
         &self,
         pane: PaneId,
         kind: &str,
-        hook: &HookEvent,
+        hook: &AgentHook,
     ) -> bool {
         !matches!(
-            hook.hook_event_name.as_str(),
+            hook.hook_event_name(),
             "UserPromptSubmit" | "PreInvocation" | "SessionStart" | "SessionEnd"
         ) && matches!(
             yinz_types::agent::hook_state_for(kind, hook),
             Some(AgentState::Busy | AgentState::Waiting)
         ) && self.agent_lifecycle.get(&pane).is_some_and(|lifecycle| {
             lifecycle.kind == kind
-                && lifecycle.conversation == hook.session_id
+                && lifecycle.conversation == hook.session_id()
                 && lifecycle.ended_turn.is_some()
-                && lifecycle.ended_turn == hook.turn_id
+                && lifecycle.ended_turn.as_deref() == hook.turn_id()
         })
     }
 }
@@ -323,13 +325,13 @@ impl super::AgentController {
         &mut self,
         pane: PaneId,
         event: &AgentEvent,
-        hook: &HookEvent,
+        hook: &AgentHook,
     ) {
         let notification = self.agent_task_notification(pane, &event.kind, hook);
         let Some(lifecycle) = self.agent_lifecycle.get_mut(&pane).filter(|lifecycle| {
             lifecycle.kind == event.kind
-                && lifecycle.conversation == hook.session_id
-                && event.session_id.as_deref() == Some(hook.session_id.as_str())
+                && lifecycle.conversation == hook.session_id()
+                && event.session_id.as_deref() == Some(hook.session_id())
         }) else {
             return;
         };

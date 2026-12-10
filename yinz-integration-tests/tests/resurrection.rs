@@ -186,7 +186,7 @@ fn agent_gone_from_a_clean_session_leaves_the_saved_layout() {
         .start();
     let pane = yinz.expect_pty_spawn();
     let json = r#"{"hook_event_name":"Stop","session_id":"cc-1"}"#;
-    let hook: yinz_types::agent::HookEvent = serde_json::from_str(json).unwrap();
+    let hook: yinz_types::agent::AgentHook = serde_json::from_str(json).unwrap();
     let (exit_code, reported) =
         yinz.run_actions_reporting(yinz_types::input::actions::hook_report_actions(
             "claude",

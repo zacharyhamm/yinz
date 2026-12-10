@@ -1,6 +1,12 @@
 use super::*;
+use crate::hook_wire::{flat::FlatHook, HookEvent};
 use crate::hooks::{hook_state, waiting_detail};
 use serde_json::json;
+
+/// The translation read as the flat struct the assertions below were written against.
+fn to_hook_event(payload: &Value) -> HookEvent {
+    HookEvent::from(&super::to_hook_event(payload))
+}
 
 #[test]
 fn translates_pre_invocation_turn_start() {
@@ -55,7 +61,7 @@ fn translates_pre_tool_use_and_waiting_tools() {
         event.tool_input.as_ref().unwrap()["CommandLine"],
         "cargo test"
     );
-    assert_eq!(hook_state(&event), Some(crate::AgentState::Busy));
+    assert_eq!(hook_state(&event.model()), Some(crate::AgentState::Busy));
 
     let question_payload = json!({
         "hook_event_name": "PreToolUse",
@@ -72,9 +78,9 @@ fn translates_pre_tool_use_and_waiting_tools() {
     let event = to_hook_event(&question_payload);
     assert_eq!(event.hook_event_name, "PreToolUse");
     assert_eq!(event.tool_name.as_deref(), Some("ask_question"));
-    assert_eq!(hook_state(&event), Some(crate::AgentState::Waiting));
+    assert_eq!(hook_state(&event.model()), Some(crate::AgentState::Waiting));
     assert_eq!(
-        waiting_detail(&event).as_deref(),
+        waiting_detail(&event.model()).as_deref(),
         Some("Proceed with refactor?")
     );
 }
@@ -107,7 +113,7 @@ fn translates_stop_success_and_failure() {
     assert_eq!(event.hook_event_name, "Stop");
     assert_eq!(event.agy_turn_complete, None);
     assert_eq!(
-        crate::hooks::hook_state_for("agy", &event),
+        crate::hooks::hook_state_for("agy", &event.model()),
         Some(crate::AgentState::Busy)
     );
 
@@ -122,7 +128,7 @@ fn translates_stop_success_and_failure() {
     assert_eq!(confirmed_event.hook_event_name, "Stop");
     assert_eq!(confirmed_event.agy_turn_complete, Some(true));
     assert_eq!(
-        crate::hooks::hook_state_for("agy", &confirmed_event),
+        crate::hooks::hook_state_for("agy", &confirmed_event.model()),
         Some(crate::AgentState::Idle)
     );
 
@@ -136,7 +142,7 @@ fn translates_stop_success_and_failure() {
     assert_eq!(event.hook_event_name, "StopFailure");
     assert_eq!(event.message.as_deref(), Some("context deadline exceeded"));
     assert_eq!(
-        crate::hooks::hook_state_for("agy", &event),
+        crate::hooks::hook_state_for("agy", &event.model()),
         Some(crate::AgentState::Idle)
     );
 }

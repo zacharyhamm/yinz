@@ -62,3 +62,7 @@ pub(crate) fn test_environment(root: &Path) -> AgentEnvironment {
 pub(crate) mod provider_fixture;
 
 pub mod history;
+
+#[cfg(test)]
+#[path = "unit/hook_fixtures.rs"]
+mod hook_fixtures;

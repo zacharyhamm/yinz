@@ -2,7 +2,7 @@
 
 use super::{
     hook_model::AgentHook, provider::AgentInput, AgentEvent, AgentInfo, AgentSpawnSpec, AgentState,
-    HookEvent, SpawnedAgent,
+    SpawnedAgent,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -946,29 +946,31 @@ impl PromptObservation {
 
     /// Observe a provider-acknowledged turn, including human and background turns.
     /// No prompt text is retained by lifecycle subscribers.
-    pub fn from_accepted_hook(kind: &str, hook: &HookEvent) -> Self {
+    pub fn from_accepted_hook(kind: &str, hook: &AgentHook) -> Self {
         let mut observation = Self::with_input(
             kind,
-            &hook.session_id,
-            hook.prompt.as_deref().unwrap_or_default(),
+            hook.session_id(),
+            hook.prompt_text().unwrap_or_default(),
             None,
         );
-        if let Some(fingerprint) = &hook.prompt_sha256 {
-            observation.prompt_sha256 = fingerprint.clone();
+        if let Some(fingerprint) = hook.prompt_sha256() {
+            observation.prompt_sha256 = fingerprint.to_owned();
         }
         observation.supported = true;
         observation.acknowledged = true;
-        observation.turn_id = hook.turn_id.clone().filter(|id| !id.is_empty());
-        observation.prompt_id = hook.prompt_id.clone().filter(|id| !id.is_empty());
+        observation.turn_id = hook
+            .turn_id()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        observation.prompt_id = hook
+            .prompt_id()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         observation
     }
 
     /// Whether this is the exact provider turn accepted by this observation.
-    pub fn acknowledges(&self, hook: &HookEvent) -> bool {
-        self.acknowledges_hook(&AgentHook::from(hook))
-    }
-
-    fn acknowledges_hook(&self, hook: &AgentHook) -> bool {
+    pub fn acknowledges(&self, hook: &AgentHook) -> bool {
         self.acknowledged
             && self.conversation_id == hook.session_id()
             && self.turn_id.as_deref() == hook.turn_id().filter(|id| !id.is_empty())
@@ -1008,14 +1010,10 @@ impl PromptObservation {
 
     /// A caller may submit literal notification XML as ordinary task text. A matching
     /// fingerprint takes precedence over recognizing a provider-generated notification.
-    pub fn matches_submission(&self, hook: &HookEvent) -> bool {
-        self.matches_submission_hook(&AgentHook::from(hook))
-    }
-
-    fn matches_submission_hook(&self, hook: &AgentHook) -> bool {
+    pub fn matches_submission(&self, hook: &AgentHook) -> bool {
         hook.hook_event_name() == "UserPromptSubmit"
             && claude_recovered_after(hook).is_none()
-            && (!self.acknowledged || self.acknowledges_hook(hook))
+            && (!self.acknowledged || self.acknowledges(hook))
             && (self.conversation_id.is_empty() || hook.session_id() == self.conversation_id)
             && submit_matches(
                 hook,
@@ -1048,15 +1046,11 @@ impl PromptObservation {
     /// `Submitted` means a matching prompt hook arrived, never merely a successful PTY write.
     /// Completion is emitted at most once. Uncertainty keeps observing valid late hooks.
     /// An old completion cannot accept a prompt.
-    ///
-    /// The hook is read from its [`AgentHook`] model, converted once per call.
     pub fn observe(
         &mut self,
         event: &AgentEvent,
-        hook: Option<&HookEvent>,
+        hook: Option<&AgentHook>,
     ) -> Option<AgentOutcome> {
-        let hook = hook.map(AgentHook::from);
-        let hook = hook.as_ref();
         if hook.is_some_and(AgentHook::archive_only) {
             return None;
         }
@@ -1157,7 +1151,7 @@ impl PromptObservation {
             // the conversation, and Claude repeats hooks once per hook registration.
             return self.acknowledged.then_some(AgentOutcome::TargetChanged);
         }
-        if claude_task_notification(&self.kind, hook) && !self.matches_submission_hook(hook) {
+        if is_claude_task_notification(&self.kind, hook) && !self.matches_submission(hook) {
             // Claude starts these turns itself when background work finishes, possibly before
             // this prompt's own submission or confirmation arrives. They carry no caller input.
             return None;
@@ -1394,11 +1388,7 @@ pub fn web_slash_input(kind: &str, text: &str) -> Result<(Vec<u8>, Vec<u8>), &'s
 
 /// Whether a hook submits a turn Claude starts by itself when background work finishes. Its
 /// `UserPromptSubmit.prompt` is one or more `<task-notification>` elements.
-pub fn is_claude_task_notification(kind: &str, hook: &HookEvent) -> bool {
-    claude_task_notification(kind, &AgentHook::from(hook))
-}
-
-fn claude_task_notification(kind: &str, hook: &AgentHook) -> bool {
+pub fn is_claude_task_notification(kind: &str, hook: &AgentHook) -> bool {
     kind == "claude"
         && hook.hook_event_name() == "UserPromptSubmit"
         && hook

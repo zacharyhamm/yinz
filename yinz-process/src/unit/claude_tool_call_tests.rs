@@ -1,31 +1,34 @@
 use super::*;
+use crate::hook_fixtures::{flat_hook, with_fields};
 use serde_json::json;
 use std::cell::Cell;
 use std::fs::File;
+use yinz_types::agent::AgentHook;
 
 const PROCESS: (u32, u64) = (123, 456);
 const PANE: &str = "0123456789ab";
 const RECORDED_MS: u64 = 1_000;
 
-fn before(path: &Path, id: &str, input: Value) -> HookEvent {
-    HookEvent {
-        hook_event_name: "PreToolUse".into(),
-        session_id: "conversation".into(),
-        transcript_path: Some(path.to_str().unwrap().into()),
-        tool_name: Some("Bash".into()),
-        tool_use_id: Some(id.into()),
-        tool_input: Some(input),
-        ..Default::default()
-    }
+fn before(path: &Path, id: &str, input: Value) -> AgentHook {
+    flat_hook(json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "conversation",
+        "transcript_path": path.to_str().unwrap(),
+        "tool_name": "Bash",
+        "tool_use_id": id,
+        "tool_input": input,
+    }))
 }
 
-fn permission(before: &HookEvent, input: &Value) -> HookEvent {
-    HookEvent {
-        hook_event_name: "PermissionRequest".into(),
-        tool_use_id: None,
-        tool_input: Some(input.clone()),
-        ..before.clone()
-    }
+fn permission(before: &AgentHook, input: &Value) -> AgentHook {
+    with_fields(
+        before,
+        json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_use_id": null,
+            "tool_input": input.clone(),
+        }),
+    )
 }
 
 fn write_call(path: &Path, id: &str, input: &Value) {
@@ -92,13 +95,15 @@ fn claude_permission_bound_rewrite_outlives_discovery() {
         let before = before(&path, "call", input.clone());
         let hook = permission(&before, &revised);
         let exact = permission(&before, &input);
-        let explicit = HookEvent {
-            tool_use_id: before.tool_use_id.clone(),
-            ..exact.clone()
-        };
+        let explicit = with_fields(
+            &exact,
+            json!({
+                "tool_use_id": before.tool_use_id().map(str::to_owned),
+            }),
+        );
         let now = Cell::new(RECORDED_MS);
         let clock = || Ok(now.get());
-        let record = |pane, hook: &HookEvent| {
+        let record = |pane, hook: &AgentHook| {
             observe_with_clock(dir.path(), pane, hook, now.get(), || Some(PROCESS), clock).unwrap();
         };
         record(PANE, &before);
@@ -127,11 +132,13 @@ fn claude_permission_bound_rewrite_outlives_discovery() {
         };
         record(
             PANE,
-            &HookEvent {
-                hook_event_name: terminal_event.into(),
-                tool_use_id: Some(id.into()),
-                ..before
-            },
+            &with_fields(
+                &before,
+                json!({
+                    "hook_event_name": terminal_event,
+                    "tool_use_id": id,
+                }),
+            ),
         );
         assert_eq!(bound.current(), None, "retire on {terminal_event}");
     }
@@ -147,7 +154,7 @@ fn claude_permission_denial_clears_only_the_identified_call_and_unblocks_rewrite
     let denied = before(&path, "denied", input.clone());
     let pending = before(&path, "pending", input);
     let clock = || Ok(RECORDED_MS);
-    let record = |pane, hook: &HookEvent| {
+    let record = |pane, hook: &AgentHook| {
         observe_with_clock(dir.path(), pane, hook, RECORDED_MS, || Some(PROCESS), clock).unwrap();
     };
     let other_pane = "ba9876543210";
@@ -163,12 +170,14 @@ fn claude_permission_denial_clears_only_the_identified_call_and_unblocks_rewrite
             .current()
     };
     assert_eq!(current(), None);
-    let denial = HookEvent {
-        hook_event_name: "PermissionDenied".into(),
-        tool_name: None,
-        tool_input: None,
-        ..denied
-    };
+    let denial = with_fields(
+        &denied,
+        json!({
+            "hook_event_name": "PermissionDenied",
+            "tool_name": null,
+            "tool_input": null,
+        }),
+    );
     let cache = dir.path().join(FILE);
     let snapshot = std::fs::read(&cache).unwrap();
     for id in [
@@ -179,10 +188,12 @@ fn claude_permission_denial_clears_only_the_identified_call_and_unblocks_rewrite
     ] {
         record(
             PANE,
-            &HookEvent {
-                tool_use_id: id,
-                ..denial.clone()
-            },
+            &with_fields(
+                &denial,
+                json!({
+                    "tool_use_id": id,
+                }),
+            ),
         );
         assert_eq!(std::fs::read(&cache).unwrap(), snapshot);
     }
@@ -212,7 +223,7 @@ fn claude_permission_idless_input_match_cannot_override_ambiguous_hooks() {
         let rewritten_call = before(&path, "rewritten", original.clone());
         let hook = permission(&rewritten_call, &matching);
         let clock = || Ok(RECORDED_MS);
-        let record = |hook: &HookEvent| {
+        let record = |hook: &AgentHook| {
             observe_with_clock(dir.path(), PANE, hook, RECORDED_MS, || Some(PROCESS), clock)
                 .unwrap();
         };
@@ -233,10 +244,12 @@ fn claude_permission_idless_input_match_cannot_override_ambiguous_hooks() {
         assert_eq!(request.recorded_ms(), None);
 
         let mut opened_ambiguous = open();
-        record(&HookEvent {
-            hook_event_name: "PostToolUse".into(),
-            ..rewritten_call
-        });
+        record(&with_fields(
+            &rewritten_call,
+            json!({
+                "hook_event_name": "PostToolUse",
+            }),
+        ));
         assert_eq!(opened_ambiguous.current(), None);
         assert_eq!(opened_ambiguous.recorded_ms(), None);
     }
@@ -287,13 +300,15 @@ fn claude_permission_overflow_fences_discovery_and_rewritten_liveness_by_scope()
     let competitor = before(&path, "competing", revised.clone());
     let rewritten = permission(&original, &revised);
     let exact = permission(&original, &input);
-    let explicit = HookEvent {
-        tool_use_id: original.tool_use_id.clone(),
-        ..exact.clone()
-    };
+    let explicit = with_fields(
+        &exact,
+        json!({
+            "tool_use_id": original.tool_use_id().map(str::to_owned),
+        }),
+    );
     let now = Cell::new(RECORDED_MS);
     let clock = || Ok(now.get());
-    let record = |pane: &str, hook: &HookEvent| {
+    let record = |pane: &str, hook: &AgentHook| {
         observe_with_clock(dir.path(), pane, hook, now.get(), || Some(PROCESS), clock).unwrap();
     };
     let open = |pane, hook, input| {
@@ -334,10 +349,12 @@ fn claude_permission_overflow_fences_discovery_and_rewritten_liveness_by_scope()
     record(PANE, &competitor);
     record(
         PANE,
-        &HookEvent {
-            hook_event_name: "PostToolUse".into(),
-            ..competitor
-        },
+        &with_fields(
+            &competitor,
+            json!({
+                "hook_event_name": "PostToolUse",
+            }),
+        ),
     );
     now.set(RECORDED_MS + RETENTION_AGE_MS + 1);
     assert_eq!(open(PANE, &exact, &input).current(), None);

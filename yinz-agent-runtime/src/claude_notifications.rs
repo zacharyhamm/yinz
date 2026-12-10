@@ -1,14 +1,14 @@
 //! Claude Code 2.1.319 native result mapping (issue-69 S1, A1–A15).
 use serde_json::Value;
-use yinz_types::agent::{claude_notifications::*, HookEvent};
+use yinz_types::agent::{claude_notifications::*, hook_model::AgentHook};
 
-pub(super) fn normalize(event: &HookEvent, raw: &Value) -> Option<Evidence> {
+pub(super) fn normalize(event: &AgentHook, raw: &Value) -> Option<Evidence> {
     // Internal observer facts are already normalized; never reconstruct them from prose.
-    if let Some(evidence) = &event.claude_notifications {
-        return Some(evidence.bounded());
+    if let Some(evidence) = event.claude().and_then(|claude| claude.notifications.get()) {
+        return Some(evidence.parsed().bounded());
     }
     let mut evidence = Evidence::default();
-    if event.session_id.starts_with("served:")
+    if event.session_id().starts_with("served:")
         || event.is_worker()
         || raw
             .get("agent_id")
@@ -17,7 +17,7 @@ pub(super) fn normalize(event: &HookEvent, raw: &Value) -> Option<Evidence> {
     {
         return None;
     }
-    if event.hook_event_name == "Stop"
+    if event.hook_event_name() == "Stop"
         && let Some(tasks) = raw.get("background_tasks").and_then(Value::as_array)
     {
         if tasks.len() > MAX_FACTS {
@@ -43,14 +43,14 @@ pub(super) fn normalize(event: &HookEvent, raw: &Value) -> Option<Evidence> {
             evidence.snapshot = !evidence.unavailable;
         }
     }
-    if event.hook_event_name == "PostToolUse"
-        && event.is_error != Some(true)
-        && event.error.is_none()
+    if event.hook_event_name() == "PostToolUse"
+        && event.is_error() != Some(true)
+        && event.error().is_none()
     {
-        let response = event.tool_response.as_ref().unwrap_or(&Value::Null);
-        let prompt = event.prompt_id.as_deref().unwrap_or_default();
-        let tool = event.tool_use_id.as_deref().unwrap_or_default();
-        let task = match event.tool_name.as_deref() {
+        let response = event.tool_response().unwrap_or(&Value::Null);
+        let prompt = event.prompt_id().unwrap_or_default();
+        let tool = event.tool_use_id().unwrap_or_default();
+        let task = match event.tool_name() {
             Some("Bash") => response["backgroundTaskId"]
                 .as_str()
                 .map(|id| (id, TaskKind::Bash)),
@@ -70,16 +70,12 @@ pub(super) fn normalize(event: &HookEvent, raw: &Value) -> Option<Evidence> {
             });
         }
         // The local result includes command; the remote branch has only message/task/type.
-        if event.tool_name.as_deref() == Some("TaskStop")
+        if event.tool_name() == Some("TaskStop")
             && let Some(task) = response["task_id"].as_str()
         {
             if response["task_type"] == "local_bash"
                 && response["command"].is_string()
-                && event
-                    .tool_input
-                    .as_ref()
-                    .and_then(|v| v["task_id"].as_str())
-                    == Some(task)
+                && event.tool_input().and_then(|v| v["task_id"].as_str()) == Some(task)
             {
                 evidence.cancellation = Some(Cancellation {
                     task: task.into(),
@@ -92,7 +88,7 @@ pub(super) fn normalize(event: &HookEvent, raw: &Value) -> Option<Evidence> {
                 evidence.unsupported_tasks.push(task.into());
             }
         }
-        if event.tool_name.as_deref() == Some("SendMessage") && response["success"] == true {
+        if event.tool_name() == Some("SendMessage") && response["success"] == true {
             for key in ["resumedAgentId", "revivedAgentId"] {
                 if let Some(task) = response[key].as_str() {
                     evidence.unsupported_tasks.push(task.into());
@@ -101,7 +97,7 @@ pub(super) fn normalize(event: &HookEvent, raw: &Value) -> Option<Evidence> {
         }
     }
     if (!evidence.launches.is_empty() || evidence.cancellation.is_some())
-        && !valid_id(&event.session_id)
+        && !valid_id(event.session_id())
     {
         evidence.launches.clear();
         evidence.cancellation = None;

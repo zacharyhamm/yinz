@@ -1,7 +1,7 @@
 //! Translate native agent reports while retaining hook validation and input limits.
 use super::parse_pane_id;
 use std::path::PathBuf;
-use yinz_types::agent::{AgentInfo, AgentSource, AgentState, HookEvent};
+use yinz_types::agent::{AgentHook, AgentInfo, AgentSource, AgentState};
 use yinz_types::data::PaneId;
 use yinz_types::input::actions::{hook_report_actions, Action};
 
@@ -15,7 +15,7 @@ fn agent_kind(kind: Option<&str>) -> String {
 pub fn actions_from_hook_report(
     pane_id: Option<&str>,
     kind: Option<&str>,
-    observe: impl FnOnce(&str, PaneId, HookEvent),
+    observe: impl FnOnce(&str, PaneId, AgentHook),
 ) -> Result<Vec<Action>, String> {
     use std::io::Read;
     let pane_id =

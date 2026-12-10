@@ -1,4 +1,5 @@
 use super::*;
+use crate::hook_fixtures::{flat_hook, with_fields};
 use yinz_types::internal_ids::ProcessId;
 use yinz_types::internal_ids::SupervisorId;
 
@@ -3195,15 +3196,14 @@ fn claude_permission_responder_binds_tool_and_plan_decisions_to_live_requests() 
                 ),
             )
             .unwrap();
-            let original = yinz_types::agent::HookEvent {
-                hook_event_name: "PreToolUse".into(),
-                session_id: "conversation".into(),
-                transcript_path: Some(transcript.to_str().unwrap().into()),
-                tool_use_id: Some(id),
-                tool_name: Some(tool.into()),
-                tool_input: Some(model_input.clone()),
-                ..Default::default()
-            };
+            let original = flat_hook(json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "conversation",
+                "transcript_path": transcript.to_str().unwrap(),
+                "tool_use_id": id,
+                "tool_name": tool,
+                "tool_input": model_input.clone(),
+            }));
             let stale = action.starts_with("stale-");
             let explicit = action == "stale-id-allow";
             let mut initial = waiting.clone();
@@ -3215,10 +3215,12 @@ fn claude_permission_responder_binds_tool_and_plan_decisions_to_live_requests() 
                     sockets,
                     reference,
                     (pid, started),
-                    &yinz_types::agent::HookEvent {
-                        tool_use_id: Some("other".into()),
-                        ..original.clone()
-                    },
+                    &with_fields(
+                        &original,
+                        json!({
+                            "tool_use_id": "other",
+                        }),
+                    ),
                 );
             }
             if stale || action.starts_with("rewritten-") {
@@ -3230,7 +3232,9 @@ fn claude_permission_responder_binds_tool_and_plan_decisions_to_live_requests() 
             std::fs::write(&registry, record.to_string()).unwrap();
             let responder_registry = registry.clone();
             let responder_input = input.clone();
-            let explicit_id = explicit.then(|| original.tool_use_id.clone()).flatten();
+            let explicit_id = explicit
+                .then(|| original.tool_use_id().map(str::to_owned))
+                .flatten();
             let stale_picker = yinz_test_support::Watched::default();
             let responder_stale_picker = stale_picker.clone();
             let run = scope.spawn(move || {
@@ -3295,14 +3299,16 @@ fn claude_permission_responder_binds_tool_and_plan_decisions_to_live_requests() 
                         sockets,
                         reference,
                         (pid, started),
-                        &yinz_types::agent::HookEvent {
-                            hook_event_name: if action == "completed" {
-                                "PostToolUseFailure".into()
+                        &with_fields(
+                            &original,
+                            json!({
+                                "hook_event_name": if action == "completed" {
+                                "PostToolUseFailure"
                             } else {
-                                "PermissionDenied".into()
+                                "PermissionDenied"
                             },
-                            ..original
-                        },
+                            }),
+                        ),
                     );
                 } else if action == "drop-transcript" {
                     drop(transcript);

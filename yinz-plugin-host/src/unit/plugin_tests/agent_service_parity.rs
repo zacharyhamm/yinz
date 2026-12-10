@@ -959,8 +959,11 @@ fn agent_service_compacts_stored_tool_entries_and_still_deduplicates_them() {
             .len()
     };
     let event = |value: Value| {
-        let mut event: yinz_types::agent::HookEvent = serde_json::from_value(value).unwrap();
-        event.tool_capture = yinz_types::agent::tool_capture::prepare("claude", &event);
+        let mut event: yinz_types::agent::AgentHook = serde_json::from_value(value).unwrap();
+        event.tool_mut().tool_capture =
+            (yinz_types::agent::tool_capture::prepare("claude", &event))
+                .map(Into::into)
+                .into();
         json!(serde_json::to_string(&event).unwrap())
     };
     let tool = |call: &str| {
@@ -1264,8 +1267,10 @@ fn agent_service_actual_runtimes_match_tool_capture_partial_messages_and_context
         "agent_service_actual_runtimes_match_tool_capture_partial_messages_and_context_clear",
     );
     let (mut pair, clock, wasm, steel) = pair_with_session(session(true));
-    let mut tool:yinz_types::agent::HookEvent=serde_json::from_value(json!({"hook_event_name":"PreToolUse","session_id":"conversation-1","tool_name":"Bash","tool_use_id":"secret-call","tool_input":{"command":"echo token","password":"must-be-redacted"}})).unwrap();
-    tool.tool_capture = yinz_types::agent::tool_capture::prepare("claude", &tool);
+    let mut tool:yinz_types::agent::AgentHook=serde_json::from_value(json!({"hook_event_name":"PreToolUse","session_id":"conversation-1","tool_name":"Bash","tool_use_id":"secret-call","tool_input":{"command":"echo token","password":"must-be-redacted"}})).unwrap();
+    tool.tool_mut().tool_capture = (yinz_types::agent::tool_capture::prepare("claude", &tool))
+        .map(Into::into)
+        .into();
     pair.event(hook("PreToolUse", serde_json::to_value(&tool).unwrap()));
     for (name, extra) in [
         (

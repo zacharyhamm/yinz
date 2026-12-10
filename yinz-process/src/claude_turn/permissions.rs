@@ -5,21 +5,21 @@ use yinz_types::agent::{
     claude_permissions::{Sample, Status, EVENT},
 };
 
-pub(super) fn start(hook: &HookEvent, route: &Route, paths: &ObserverPaths) -> Result<()> {
+pub(super) fn start(hook: &AgentHook, route: &Route, paths: &ObserverPaths) -> Result<()> {
     if matches!(route, Route::Remote { .. })
-        || hook.archive_only
-        || hook.claude_recovered_after.is_some()
+        || hook.archive_only()
+        || recovered_after(hook).is_some()
         || !matches!(
-            hook.hook_event_name.as_str(),
+            hook.hook_event_name(),
             "SessionStart" | "SessionEnd" | "UserPromptSubmit" | "PermissionRequest"
         )
-        || hook.session_id.is_empty()
+        || hook.session_id().is_empty()
     {
         return Ok(());
     }
     let Some(source) = hook
-        .claude_notifications
-        .as_ref()
+        .claude()
+        .and_then(|claude| claude.notification_evidence())
         .and_then(|e| e.source.clone())
     else {
         return Ok(());
@@ -28,9 +28,9 @@ pub(super) fn start(hook: &HookEvent, route: &Route, paths: &ObserverPaths) -> R
         "claude-conversation-{}-{}",
         source.pid, source.started
     ));
-    if hook.is_worker() || hook.hook_event_name == "PermissionRequest" {
+    if hook.is_worker() || hook.hook_event_name() == "PermissionRequest" {
         match std::fs::read_to_string(&marker) {
-            Ok(conversation) if conversation != hook.session_id => return Ok(()),
+            Ok(conversation) if conversation != hook.session_id() => return Ok(()),
             Ok(_) => {},
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 update_conversation_marker(&marker, "claude", hook)?
@@ -40,21 +40,19 @@ pub(super) fn start(hook: &HookEvent, route: &Route, paths: &ObserverPaths) -> R
     } else {
         update_conversation_marker(&marker, "claude", hook)?;
     }
-    if hook.hook_event_name == "SessionEnd" {
+    if hook.hook_event_name() == "SessionEnd" {
         return Ok(());
     }
     // Never carry a worker ID, parent prompt or native tool fields into session-wide evidence.
+    let mut evidence = AgentHook::new(EVENT);
+    evidence.envelope.session_id = Some(hook.session_id().to_owned());
+    evidence.claude_mut().set_notifications(Some(Evidence {
+        source: Some(source.clone()),
+        ..Default::default()
+    }));
     let observation = Observation {
         kind: "claude".into(),
-        hook: HookEvent {
-            hook_event_name: EVENT.into(),
-            session_id: hook.session_id.clone(),
-            claude_notifications: Some(Evidence {
-                source: Some(source.clone()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
+        hook: evidence,
         route: route.clone(),
         process: Some((source.pid, source.started)),
         conversation_file: Some(marker),
@@ -71,7 +69,7 @@ pub(super) fn lock(observation: &Observation, directory: &Path) -> Result<Option
     use sha2::{Digest, Sha256};
     let identity = serde_json::to_vec(&(
         observation.process,
-        &observation.hook.session_id,
+        &observation.hook.session_id(),
         &observation.route,
     ))
     .context("encode permission observer identity")?;
@@ -151,11 +149,11 @@ pub(super) fn run(observation: &Observation) -> Result<()> {
     let mut watch = Watch::default();
     while alive(&mut system, observation).is_ok() {
         let sample = observation.claude_status.as_ref().and_then(|reader| {
-            reader.permission_since(process, since, &observation.hook.session_id)
+            reader.permission_since(process, since, observation.hook.session_id())
         });
         if let Some(sample) = watch.next(sample, start.elapsed()) {
             let mut hook = observation.hook.clone();
-            hook.claude_permission = Some(sample.clone());
+            hook.claude_mut().set_permission(Some(sample.clone()));
             // A bounded transport failure does not abandon a published wait. Retry while
             // the provider lives; the screen lease also covers observer death or a dead route.
             if send(&observation.route, "claude", &hook, &observation.paths).is_ok() {
@@ -167,7 +165,7 @@ pub(super) fn run(observation: &Observation) -> Result<()> {
     if let Some(mut sample) = watch.last {
         sample.status = Status::Unavailable;
         let mut hook = observation.hook.clone();
-        hook.claude_permission = Some(sample);
+        hook.claude_mut().set_permission(Some(sample));
         send(&observation.route, "claude", &hook, &observation.paths)
             .context("invalidate stopped permission observer")
             .non_fatal();

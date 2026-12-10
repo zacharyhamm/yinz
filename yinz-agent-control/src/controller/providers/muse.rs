@@ -12,15 +12,15 @@ impl super::super::AgentController {
 
 pub(in crate::controller) fn provisional_start(
     event: &AgentEvent,
-    hook: Option<&HookEvent>,
+    hook: Option<&AgentHook>,
 ) -> bool {
     event.kind == "muse"
         && event.session_id.is_none()
         && hook.is_some_and(|hook| {
-            hook.hook_event_name == "SessionStart"
-                && hook.source.as_deref() != Some("compact")
-                && hook.session_id.is_empty()
-                && hook.muse_hooks_ready == Some(true)
+            hook.hook_event_name() == "SessionStart"
+                && hook.source() != Some("compact")
+                && hook.session_id().is_empty()
+                && hook.muse().and_then(|muse| muse.hooks_ready.value()) == Some(true)
                 && yinz_types::agent::hook_state_for(&event.kind, hook).is_some()
         })
 }
@@ -81,12 +81,15 @@ impl AgentController {
 pub(super) fn late_bootstrap(
     host: &impl AgentHost,
     pane_id: PaneId,
-    hook: Option<&HookEvent>,
+    hook: Option<&AgentHook>,
 ) -> bool {
     hook.is_some_and(|hook| {
-        hook.hook_event_name == "SessionStart"
-            && hook.muse_hooks_ready.is_some()
-            && hook.session_id.is_empty()
+        hook.hook_event_name() == "SessionStart"
+            && hook
+                .muse()
+                .and_then(|muse| muse.hooks_ready.value())
+                .is_some()
+            && hook.session_id().is_empty()
     }) && host
         .pane_info(pane_id)
         .and_then(|info| info.process.agent)

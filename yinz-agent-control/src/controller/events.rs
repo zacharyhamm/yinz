@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use yinz_ipc::ipc::EventSubscription;
 use yinz_types::agent::control::{AgentOutcome, ControllerTarget, PromptObservation};
-use yinz_types::agent::{AgentEvent, HookEvent};
+use yinz_types::agent::{AgentEvent, AgentHook};
 use yinz_types::internal_ids::ClientId;
 use yinz_types::pane_id::PaneId;
 
@@ -425,24 +425,25 @@ impl super::AgentController {
         host: &impl AgentHost,
         pane: PaneId,
         kind: &str,
-        hook: &HookEvent,
+        hook: &AgentHook,
         token: String,
     ) {
         // The most recent journal event can belong to a background Claude turn.
         let provider = super::Provider::for_kind(kind);
-        let key = provider.closeout_id(&hook.turn_id, &hook.prompt_id);
-        let submission =
-            self.agent_events
-                .turns
-                .get(&pane)
-                .and_then(|turns| {
-                    turns.iter().rev().find(|turn| {
-                        provider.closeout_id(&turn.identity.0, &turn.identity.1) == key
-                    })
+        let key = provider.closeout_id(hook.turn_id(), hook.prompt_id());
+        let submission = self
+            .agent_events
+            .turns
+            .get(&pane)
+            .and_then(|turns| {
+                turns.iter().rev().find(|turn| {
+                    provider.closeout_id(turn.identity.0.as_deref(), turn.identity.1.as_deref())
+                        == key
                 })
-                .and_then(|turn| turn.submission.as_ref());
+            })
+            .and_then(|turn| turn.submission.as_ref());
         self.publish_agent_event(host, pane, "controller_question", json!({
-            "question_token": token, "turn_id": hook.turn_id, "provider_prompt_id": hook.prompt_id,
+            "question_token": token, "turn_id": hook.turn_id(), "provider_prompt_id": hook.prompt_id(),
             "submission_id": submission
         }));
     }
@@ -451,45 +452,50 @@ impl super::AgentController {
         &mut self,
         host: &impl AgentHost,
         event: &AgentEvent,
-        hook: Option<&HookEvent>,
+        hook: Option<&AgentHook>,
         submission: Option<String>,
     ) {
         let provider = super::providers::Provider::for_kind(&event.kind);
         // A new acceptance supplies correlation before its busy-state edge is published.
         // Otherwise that edge would inherit the previous turn's submission ID.
         if let Some(hook) =
-            hook.filter(|h| !h.is_worker() && h.hook_event_name == "UserPromptSubmit")
+            hook.filter(|h| !h.is_worker() && h.hook_event_name() == "UserPromptSubmit")
         {
             let pane = PaneId::Terminal(event.pane_id);
-            let primary = provider.turn_key(&hook.turn_id, &hook.prompt_id);
+            let primary = provider.turn_key(hook.turn_id(), hook.prompt_id());
             let repeated = self.agent_events.turns.get(&pane).is_some_and(|turns| {
-                turns
-                    .iter()
-                    .any(|turn| provider.turn_key(&turn.identity.0, &turn.identity.1) == primary)
+                turns.iter().any(|turn| {
+                    provider.turn_key(turn.identity.0.as_deref(), turn.identity.1.as_deref())
+                        == primary
+                })
             });
             if !repeated
-                && primary.as_deref().is_some_and(|id| !id.is_empty())
+                && primary.is_some_and(|id| !id.is_empty())
                 && let Some(state) = self.agent_events.panes.get_mut(&pane).filter(|state| {
-                    state["kind"] == event.kind && state["conversation_id"] == hook.session_id
+                    state["kind"] == event.kind && state["conversation_id"] == hook.session_id()
                 })
             {
                 state["submission_id"] = json!(submission);
-                state["turn_id"] = json!(hook.turn_id.as_deref().filter(|id| !id.is_empty()));
+                state["turn_id"] = json!(hook.turn_id().filter(|id| !id.is_empty()));
             }
         }
         self.refresh_agent_events(host);
         self.refresh_agent_event_projects(host);
-        let Some(hook) = hook.filter(|h| !h.is_worker() && !h.session_id.is_empty()) else {
+        let Some(hook) = hook.filter(|h| !h.is_worker() && !h.session_id().is_empty()) else {
             return;
         };
         let pane = PaneId::Terminal(event.pane_id);
         let identity = (
-            hook.turn_id.clone().filter(|id| !id.is_empty()),
-            hook.prompt_id.clone().filter(|id| !id.is_empty()),
+            hook.turn_id()
+                .map(str::to_owned)
+                .filter(|id| !id.is_empty()),
+            hook.prompt_id()
+                .map(str::to_owned)
+                .filter(|id| !id.is_empty()),
         );
         let key = provider.turn_key(&identity.0, &identity.1);
         let has_identity = key.is_some();
-        if hook.hook_event_name == "UserPromptSubmit" && !has_identity {
+        if hook.hook_event_name() == "UserPromptSubmit" && !has_identity {
             self.agent_observation_uncertain(
                 host,
                 pane,
@@ -500,7 +506,7 @@ impl super::AgentController {
         }
         let turns = self.agent_events.turns.entry(pane).or_default();
         let same_turn = |turn: &Turn| provider.turn_key(&turn.identity.0, &turn.identity.1) == key;
-        if hook.hook_event_name == "UserPromptSubmit" {
+        if hook.hook_event_name() == "UserPromptSubmit" {
             if turns.iter().any(same_turn) {
                 return;
             }
@@ -534,9 +540,9 @@ impl super::AgentController {
                 .remove(&(pane, submission.clone()));
             if let Some(state) = self.agent_events.panes.get_mut(&pane) {
                 state["submission_id"] = json!(submission);
-                state["turn_id"] = json!(hook.turn_id.as_deref().filter(|id| !id.is_empty()));
+                state["turn_id"] = json!(hook.turn_id().filter(|id| !id.is_empty()));
             }
-            self.publish_agent_event(host, pane, "submission_acknowledged", json!({"submission_id":submission,"turn_id":hook.turn_id.as_deref().filter(|id| !id.is_empty()),"provider_prompt_id":hook.prompt_id.as_deref().filter(|id| !id.is_empty())}));
+            self.publish_agent_event(host, pane, "submission_acknowledged", json!({"submission_id":submission,"turn_id":hook.turn_id().filter(|id| !id.is_empty()),"provider_prompt_id":hook.prompt_id().filter(|id| !id.is_empty())}));
             return;
         }
         let mut facts = Vec::new();
@@ -553,7 +559,7 @@ impl super::AgentController {
             let event_type = match outcome {
                 AgentOutcome::Completed => "turn_completed",
                 AgentOutcome::Failed => "turn_failed",
-                AgentOutcome::Interrupted if hook.hook_event_name == "Interrupt" => {
+                AgentOutcome::Interrupted if hook.hook_event_name() == "Interrupt" => {
                     "turn_interrupted"
                 },
                 AgentOutcome::StatusUnavailable

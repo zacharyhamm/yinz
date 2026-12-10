@@ -96,20 +96,10 @@ pub fn run(
         }
         .map_err(|_| anyhow!("invalid agent report input"))?;
         let (pane_id, state, mut event) = report_parts(actions)?;
-        if let Some(event) = event.as_mut().filter(|e| e.kind == "claude") {
-            let mut hook: yinz_types::agent::HookEvent =
-                serde_json::from_str(&event.raw).context("parse local Claude evidence")?;
-            yinz_process::claude_turn::prepare_hook(&mut hook, !remote);
-            let mut raw: serde_json::Value =
-                serde_json::from_str(&event.raw).context("parse native Claude payload")?;
-            raw["_yinz_claude_notifications"] = serde_json::to_value(&hook.claude_notifications)
-                .context("serialize local Claude identities")?;
-            raw["_yinz_claude_permission"] = serde_json::to_value(&hook.claude_permission)
-                .context("serialize local permission evidence")?;
-            event.raw = hook.broadcast_json(
-                serde_json::to_string(&raw).context("serialize local Claude evidence")?,
-            );
-        }
+        let claude_observation = match event.as_mut().filter(|e| e.kind == "claude") {
+            Some(event) => Some(prepare_claude_event(event, !remote)?),
+            None => None,
+        };
         let report = {
             let mut t = trace.lock().map_err(|_| anyhow!("report trace poisoned"))?;
             t.pane = format!("{pane_id:?}");
@@ -151,13 +141,13 @@ pub fn run(
             .session = session.to_string();
         let report_id = report.report_id.clone();
         let kind = report.kind.clone();
-        let observation = report
-            .event
-            .as_ref()
-            .filter(|event| matches!(event.kind.as_str(), "claude" | "agy"))
-            .and_then(|event| {
-                serde_json::from_str::<yinz_types::agent::HookEvent>(&event.raw).ok()
-            });
+        let observation = claude_observation.or_else(|| {
+            report
+                .event
+                .as_ref()
+                .filter(|event| event.kind == "agy")
+                .and_then(|event| yinz_types::agent::AgentHook::from_json(&event.raw).ok())
+        });
         let observer_route = if explicit_target {
             yinz_process::claude_turn::Route::Local {
                 session: session.to_string(),
@@ -344,6 +334,26 @@ fn journal_data_dir(
                 .filter(|dir| dir.is_absolute())
         })
         .unwrap_or_else(|| paths.data_dir().to_path_buf())
+}
+
+/// Add local Claude evidence to `event` and bound it again. Returns the hook the bounded
+/// bytes were written from, which is what parsing `event.raw` back gives: the Claude
+/// observer's input.
+fn prepare_claude_event(
+    event: &mut yinz_types::agent::AgentEvent,
+    local: bool,
+) -> Result<yinz_types::agent::AgentHook> {
+    let mut hook = yinz_types::agent::AgentHook::from_json(&event.raw)
+        .context("parse local Claude evidence")?;
+    yinz_process::claude_turn::prepare_hook(&mut hook, local);
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&event.raw).context("parse native Claude payload")?;
+    hook.write_claude_local_evidence(&mut raw)
+        .context("serialize local Claude evidence")?;
+    let (bounded, json) =
+        hook.broadcast(serde_json::to_string(&raw).context("serialize local Claude evidence")?);
+    event.raw = json;
+    Ok(bounded.into_owned())
 }
 
 fn report_parts(

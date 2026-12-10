@@ -189,7 +189,7 @@ pub struct AgentEvent {
     pub tool_name: Option<String>,
     /// The folder the agent is working in.
     pub cwd: Option<String>,
-    /// The event as the agent wrote it, pruned over the cap. See [`HookEvent`].
+    /// The event as the agent wrote it, pruned over the cap. See [`AgentHook::broadcast`].
     pub raw: String,
 }
 
@@ -199,25 +199,26 @@ impl AgentEvent {
     pub fn from_hook(
         kind: &str,
         pane_id: yinz_core::internal_ids::TerminalId,
-        event: &HookEvent,
+        event: &AgentHook,
         json: String,
     ) -> Self {
         // The prose comes off the bounded event, not `event`: a prompt or a final message has
         // no bound in Claude Code's schema, and copying it whole beside a pruned `raw` would
         // hand every subscribing plugin the very bytes the prune exists to keep out.
         let (bounded, raw) = event.broadcast(json);
-        let hook = AgentHook::from(event);
         AgentEvent {
             pane_id,
             kind: kind.to_owned(),
-            hook: event.hook_event_name.clone(),
-            session_id: Some(event.session_id.clone()).filter(|id| !id.is_empty()),
-            state: hook.state_for(kind),
-            detail: hook.detail_for(kind),
-            prompt: bounded.prompt.clone(),
-            last_message: bounded.last_assistant_message.clone(),
-            tool_name: event.tool_name.clone(),
-            cwd: event.cwd.clone(),
+            hook: event.hook_event_name().to_owned(),
+            session_id: Some(event.session_id())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            state: event.state_for(kind),
+            detail: event.detail_for(kind),
+            prompt: bounded.prompt_text().map(str::to_owned),
+            last_message: bounded.last_assistant_message().map(str::to_owned),
+            tool_name: event.tool_name().map(str::to_owned),
+            cwd: event.cwd().map(str::to_owned),
             raw,
         }
     }
@@ -619,208 +620,6 @@ const PRUNED_MESSAGE_CHARS: usize = HOOK_BROADCAST_MAX_BYTES;
 /// left work running. It carries that turn's prompt ID and changes no reported state.
 pub const CLAUDE_BACKGROUND_IDLE: &str = "BackgroundIdle";
 
-/// A Claude Code hook event, as its JSON arrives.
-///
-/// Every field but the event name is optional, because the payload's shape differs between
-/// events and between versions, and an unrecognised one must not cost us the event.
-///
-/// Deliberately *not* named for `input::hooks::HookPoint`, which is a different mechanism
-/// entirely — that one is yinz handing a moment of its own to a plugin.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HookEvent {
-    /// `SessionStart`, `PreToolUse`, `Stop`, … — see [`hook_state`].
-    pub hook_event_name: String,
-    /// Claude Code's own session id. Kept so a pane that is restarted in place can be told
-    /// from one that merely went quiet.
-    #[serde(default)]
-    pub session_id: String,
-    /// Provider turn identity, preserved even when prose is pruned.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_id: Option<String>,
-    /// Claude's submitted prompt identity and host-side turn confirmation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcript_path: Option<String>,
-    #[serde(
-        default,
-        rename = "_yinz_claude_turn_complete",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub claude_turn_complete: Option<bool>,
-    /// Positive linked answer boundary; absent for legacy or registry-only completion.
-    #[serde(
-        default,
-        rename = "_yinz_claude_answered",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub claude_answered: Option<bool>,
-    #[serde(
-        default,
-        rename = "_yinz_claude_interrupted",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub claude_interrupted: Option<bool>,
-    /// Preceding transcript prompt for a recovered queued human acceptance. Internal
-    /// evidence only: it cannot acknowledge submitted input or start another observer.
-    #[serde(
-        default,
-        rename = "_yinz_claude_recovered_after",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub claude_recovered_after: Option<String>,
-    /// Claude's session registry status after this prompt's confirmed turn: still working in
-    /// the background (`busy`, `shell` or `waiting`) or idle. Absent when the registry is
-    /// unavailable. [`CLAUDE_BACKGROUND_IDLE`] later reports `false` for a `true` turn.
-    #[serde(
-        default,
-        rename = "_yinz_claude_background",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub claude_background: Option<bool>,
-    /// Bounded host-local positive notification evidence; independent of registry sampling.
-    #[serde(
-        default,
-        rename = "_yinz_claude_notifications",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub claude_notifications: Option<super::claude_notifications::Evidence>,
-    /// Optional local registry evidence. Independent of parent/worker tool attribution.
-    #[serde(
-        default,
-        rename = "_yinz_claude_permission",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub claude_permission: Option<super::claude_permissions::Sample>,
-    /// Antigravity's host-side turn confirmation.
-    #[serde(
-        default,
-        rename = "_yinz_agy_turn_complete",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub agy_turn_complete: Option<bool>,
-    /// [`crate::control::prompt_sha256`] of the prompt, taken before pruning.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_sha256: Option<String>,
-    /// Bridge selection announcement; only verified idle Codex conversations may bootstrap readiness.
-    #[serde(
-        default,
-        rename = "_yinz_codex_hooks_ready",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub codex_hooks_ready: Option<bool>,
-    /// Launcher verification of installed Muse hooks, not composer readiness.
-    /// Unpinned: Muse speaks no session id until its first turn begins,
-    /// so the bootstrap carries an empty one and the first submit binds it.
-    #[serde(
-        default,
-        rename = "_yinz_muse_hooks_ready",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub muse_hooks_ready: Option<bool>,
-    /// Why a `SessionStart` fired: `startup`, `resume`, `clear`, `compact`, or `fork`.
-    #[serde(default)]
-    pub source: Option<String>,
-    /// The folder Claude Code is working in, which is not always the pane's shell folder —
-    /// the agent is what moved, and this is the one that says where to.
-    #[serde(default)]
-    pub cwd: Option<String>,
-    /// Which notification this is, on a `Notification`. Most of them say nothing about whether
-    /// the user is being waited on; [`hook_state_for`] is where the ones that do are named.
-    #[serde(default)]
-    pub notification_type: Option<String>,
-    /// Pi's ui_prompt_start kind. Older reporters supplied only the dialog title.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pi_dialog_kind: Option<String>,
-    /// The provider's identity for one tool call. Accept the alternate `tool_call_id` spelling
-    /// so both hook formats reach one deduplication path.
-    #[serde(default, alias = "tool_call_id")]
-    pub tool_use_id: Option<String>,
-    /// The tool about to run, or just finished, on a `PreToolUse`/`PostToolUse`.
-    #[serde(default)]
-    pub tool_name: Option<String>,
-    /// That tool's arguments. Free-form, attacker-influenced text of arbitrary size — whatever
-    /// is taken from it is truncated hard and drawn as plain text.
-    #[serde(default)]
-    pub tool_input: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_response: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub is_interrupt: Option<bool>,
-    #[serde(default, alias = "isError", skip_serializing_if = "Option::is_none")]
-    pub is_error: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_tool_use_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_capture: Option<super::tool_capture::ToolCapture>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub archive_only: bool,
-    /// What the agent said last, on a `Stop` or a `StopFailure`.
-    ///
-    /// Claude Code's own description of the field is "avoids the need to read and parse the
-    /// transcript file", and that is exactly what it buys here: a run's timeline keeps the
-    /// agent's own words rather than a photograph of its terminal, and the summary made at
-    /// the end of the session is made of those. Optional in Claude Code's schema, so a turn
-    /// that ended without one contributes nothing.
-    ///
-    /// Too big for the pane's record - this is read by a plugin off the broadcast event, not
-    /// carried on [`AgentInfo`].
-    #[serde(default)]
-    pub last_assistant_message: Option<String>,
-    /// The notification's text, on a `Notification`, and the MCP server's question on an
-    /// `Elicitation`. Required in both of Claude Code's schemas; optional here for the same
-    /// reason every other field is — a missing one must not cost us the event.
-    #[serde(default)]
-    pub message: Option<String>,
-    /// The permission mode the session is in: `default`, `plan`, `acceptEdits`, `auto`,
-    /// `dontAsk`, `bypassPermissions`. Carried on every event.
-    ///
-    /// Providers other than Claude use it to distinguish automatic permission approval.
-    /// Claude permission evaluation stays busy; its permission notification establishes a wait.
-    #[serde(default)]
-    pub permission_mode: Option<String>,
-    /// Codex's permission reviewer, supplied by the hook or its matching transcript turn.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approvals_reviewer: Option<String>,
-    /// What the user just asked for, on a `UserPromptSubmit`.
-    ///
-    /// Held by a reader so the summary made at the end of the turn can say what the turn was
-    /// *for*. A description of an answer with no sight of the question is half a description.
-    #[serde(default)]
-    pub prompt: Option<String>,
-    /// The subagent this event came from, when it came from one at all.
-    ///
-    /// Present only for a hook firing inside a subagent, which is the one thing that makes a
-    /// `Stop`-shaped event not mean the pane's own turn ended: a `SubagentStop` is one worker
-    /// finishing while the agent above it works on.
-    #[serde(default)]
-    pub agent_id: Option<String>,
-    /// The subagent's type on a Claude subagent hook, such as `general-purpose`.
-    ///
-    /// Claude reports an empty type for its own hidden helpers, such as the prompt-suggestion
-    /// subagent, which no caller launched.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index: Option<u64>,
-    #[serde(default, rename = "final", skip_serializing_if = "Option::is_none")]
-    pub final_batch: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delta: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub message_incomplete: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub assistant_messages: Vec<CapturedMessage>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub messages_omitted: bool,
-}
-
 /// Completed assistant prose extracted on the agent's host.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedMessage {
@@ -835,42 +634,8 @@ pub struct CapturedMessage {
     pub incomplete: bool,
 }
 
-impl HookEvent {
-    /// See [`AgentHook::is_claude_interruption`].
-    pub fn is_claude_interruption(&self) -> bool {
-        claude_interruption(
-            &self.hook_event_name,
-            ClaudeTurn {
-                complete: self.claude_turn_complete,
-                interrupted: self.claude_interrupted,
-                answered: self.claude_answered,
-            },
-            self.is_worker(),
-            self.archive_only,
-        )
-    }
-
-    /// See [`AgentHook::is_worker`].
-    pub fn is_worker(&self) -> bool {
-        worker(&self.hook_event_name, self.agent_id.as_deref())
-    }
-
-    /// This event, cut to a size worth broadcasting. See [`HOOK_BROADCAST_MAX_BYTES`].
-    ///
-    /// [`AgentHook::pruned`] on the model of this event, read back as a `HookEvent`.
-    pub fn pruned(&self) -> HookEvent {
-        self.pruned_to(PRUNED_INPUT_BUDGET)
-    }
-
-    /// [`pruned`](Self::pruned) with the budget named, so a payload that is still too big
-    /// after a prune can be pruned harder rather than sent anyway. See
-    /// [`broadcast_json`](Self::broadcast_json) and [`AgentHook::pruned_to`], which this
-    /// converts to and from.
-    pub fn pruned_to(&self, budget: usize) -> HookEvent {
-        HookEvent::from(&AgentHook::from(self).pruned_to(budget))
-    }
-
-    /// This event as the bytes to broadcast, at or under [`HOOK_BROADCAST_MAX_BYTES`].
+impl AgentHook {
+    /// This hook as the bytes to broadcast, at or under [`HOOK_BROADCAST_MAX_BYTES`].
     ///
     /// `json` is the event exactly as it arrived, which is what goes out whenever it fits —
     /// nearly always. Over the cap it is re-serialized from a prune, and the prune is repeated
@@ -880,24 +645,24 @@ impl HookEvent {
     /// spends nothing on prose. Pathological metadata is bounded separately. A pruned prompt
     /// is carried with its pasted content unwrapped; its `prompt_sha256` is of the whole one.
     ///
-    /// The prunes run on the event's [`AgentHook`] model, after the hash is taken from the whole
-    /// prompt and before any of it is unwrapped or cut. Each candidate is converted back to a
-    /// `HookEvent` and serialized by it, so the bytes keep `HookEvent`'s key order and nulls.
+    /// The prunes run after the hash is taken from the whole prompt and before any of it is
+    /// unwrapped or cut. Each candidate is written by the hook's own serde, which is the flat
+    /// hook JSON's: the bytes keep its key order and explicit nulls.
     pub fn broadcast_json(&self, json: String) -> String {
         self.broadcast(json).1
     }
 
-    /// [`broadcast_json`](Self::broadcast_json), with the event the bytes were written from
+    /// [`broadcast_json`](Self::broadcast_json), with the hook the bytes were written from
     /// beside them: `self` when `json` fit, the prune otherwise. A field read off it says what
     /// `raw` says, which is how [`AgentEvent::from_hook`] keeps its typed prose under the
     /// same cap as the JSON it travels with.
-    pub fn broadcast(&self, json: String) -> (Cow<'_, HookEvent>, String) {
+    pub fn broadcast(&self, json: String) -> (Cow<'_, AgentHook>, String) {
         if json.len() <= HOOK_BROADCAST_MAX_BYTES {
             return (Cow::Borrowed(self), json);
         }
-        let mut source = AgentHook::from(self);
+        let mut source = self.clone();
         if let Some(whole) = source.prompt_text().map(str::to_owned) {
-            let prompt = source.prompt.get_or_insert_with(PromptPayload::default);
+            let prompt = source.prompt_mut();
             if prompt.prompt_sha256.get().is_none() {
                 prompt.prompt_sha256 = HookField::Set(crate::control::prompt_sha256(&whole));
             }
@@ -907,7 +672,7 @@ impl HookEvent {
                 HookField::Set(crate::control::unwrap_pasted_content(&whole).into_owned());
         }
         let candidate = |budget: usize| {
-            let pruned = HookEvent::from(&source.pruned_to(budget));
+            let pruned = source.pruned_to(budget);
             let raw = serde_json::to_string(&pruned).expect("hook fields serialize");
             (pruned, raw)
         };
@@ -954,8 +719,7 @@ struct ClaudeTurn {
     answered: Option<bool>,
 }
 
-/// One reading for [`HookEvent::is_claude_interruption`] and
-/// [`AgentHook::is_claude_interruption`], from the fields alone, so neither converts.
+/// The reading behind [`AgentHook::is_claude_interruption`], from the fields alone.
 fn claude_interruption(
     hook_event_name: &str,
     turn: ClaudeTurn,
@@ -970,7 +734,7 @@ fn claude_interruption(
         && !archive_only
 }
 
-/// One reading for [`HookEvent::is_worker`] and [`AgentHook::is_worker`], from the fields alone.
+/// The reading behind [`AgentHook::is_worker`], from the fields alone.
 fn worker(hook_event_name: &str, agent_id: Option<&str>) -> bool {
     agent_id.is_some() || matches!(hook_event_name, "SubagentStart" | "SubagentStop")
 }
@@ -1020,10 +784,10 @@ impl AgentHook {
     /// several times the size a prune exists to enforce.
     ///
     /// A budget of zero leaves the metadata and nothing else, which is what makes
-    /// [`HookEvent::broadcast_json`]'s descent terminate.
+    /// [`broadcast_json`](Self::broadcast_json)'s descent terminate.
     ///
     /// Nested values are rebuilt from what they were validated as, never from the JSON that
-    /// arrived, so a pruned hook writes them as [`HookEvent`] does: unknown nested keys
+    /// arrived, so a pruned hook writes them as a parsed one does: unknown nested keys
     /// dropped and defaults written.
     pub fn pruned_to(&self, budget: usize) -> AgentHook {
         let cut = |text: &HookField<String>| match text {
@@ -1209,45 +973,45 @@ fn prune_value(
 }
 
 /// The state one hook event names. See [`AgentHook::state_for`].
-pub fn hook_state_for(kind: &str, event: &HookEvent) -> Option<AgentState> {
-    AgentHook::from(event).state_for(kind)
+pub fn hook_state_for(kind: &str, event: &AgentHook) -> Option<AgentState> {
+    event.state_for(kind)
 }
 
 /// The state any agent's hook event names. See [`AgentHook::state`].
-pub fn hook_state(event: &HookEvent) -> Option<AgentState> {
-    AgentHook::from(event).state()
+pub fn hook_state(event: &AgentHook) -> Option<AgentState> {
+    event.state()
 }
 
 /// Classify a hook that has already been determined to be a wait. See
 /// [`AgentHook::wait_reason`].
-pub fn hook_wait_reason(kind: &str, event: &HookEvent) -> AgentWaitReason {
-    AgentHook::from(event).wait_reason(kind)
+pub fn hook_wait_reason(kind: &str, event: &AgentHook) -> AgentWaitReason {
+    event.wait_reason(kind)
 }
 
 /// Whether this event needs a person. See [`AgentHook::needs_a_person`].
-pub fn waiting_needs_a_person(event: &HookEvent) -> bool {
-    AgentHook::from(event).needs_a_person()
+pub fn waiting_needs_a_person(event: &AgentHook) -> bool {
+    event.needs_a_person()
 }
 
 /// The tool hint for `PreToolUse` or permission evaluation classified as busy. See
 /// [`AgentHook::detail_for`].
-pub fn hook_detail_for(kind: &str, event: &HookEvent) -> Option<String> {
-    AgentHook::from(event).detail_for(kind)
+pub fn hook_detail_for(kind: &str, event: &AgentHook) -> Option<String> {
+    event.detail_for(kind)
 }
 
 /// See [`AgentHook::detail`].
-pub fn hook_detail(event: &HookEvent) -> Option<String> {
-    AgentHook::from(event).detail()
+pub fn hook_detail(event: &AgentHook) -> Option<String> {
+    event.detail()
 }
 
 /// What the agent is blocked on, in one line. See [`AgentHook::waiting_detail`].
-pub fn waiting_detail(event: &HookEvent) -> Option<String> {
-    AgentHook::from(event).waiting_detail()
+pub fn waiting_detail(event: &AgentHook) -> Option<String> {
+    event.waiting_detail()
 }
 
 /// Everything an `AskUserQuestion` asks. See [`AgentHook::question_text`].
-pub fn question_text(event: &HookEvent) -> Option<String> {
-    AgentHook::from(event).question_text()
+pub fn question_text(event: &AgentHook) -> Option<String> {
+    event.question_text()
 }
 
 impl AgentHook {
@@ -1724,8 +1488,8 @@ pub enum HookOutcome {
 }
 
 /// Read one hook event from an agent of `kind`. See [`AgentHook::outcome`].
-pub fn hook_outcome(kind: &str, event: &HookEvent) -> HookOutcome {
-    AgentHook::from(event).outcome(kind)
+pub fn hook_outcome(kind: &str, event: &AgentHook) -> HookOutcome {
+    event.outcome(kind)
 }
 
 #[cfg(test)]

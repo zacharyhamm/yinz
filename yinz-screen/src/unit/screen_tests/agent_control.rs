@@ -1,11 +1,14 @@
 use super::*;
+use crate::hook_fixtures::{flat_hook, with_fields};
 use crate::screen::thread_main::{apply_queued_agent_report, process_instruction, EventLoopState};
+use serde_json::json;
 use std::time::{Duration, Instant};
 use yinz_types::agent::control::{
     AgentOutcome, AgentRequest, AgentResponse, NotReadyReason, PromptDelivery, WebTerminalInput,
 };
+use yinz_types::agent::hook_model::HookField;
 use yinz_types::agent::report::{AgentReport, AgentReportState};
-use yinz_types::agent::{hook_outcome, AgentEvent, AgentState, HookEvent, HookOutcome};
+use yinz_types::agent::{hook_outcome, AgentEvent, AgentHook, AgentState, HookOutcome};
 use yinz_types::command::PaneTarget;
 use yinz_types::internal_ids::PluginId;
 use yinz_types::keys::{BareKey, KeyWithModifier};
@@ -136,36 +139,37 @@ fn bubblewrap_support_probe_confirms_the_exact_token() {
     assert_eq!(response.output.as_deref(), Some("agent-bubblewrap-v1"));
 }
 
-fn hook(name: &str) -> HookEvent {
-    HookEvent {
-        hook_event_name: name.into(),
-        session_id: "conversation".into(),
-        turn_id: Some("turn".into()),
-        prompt_id: Some("prompt".into()),
-        claude_turn_complete: (name == "Stop").then_some(true),
-        agy_turn_complete: (name == "Stop").then_some(true),
-        source: (name == "SessionStart").then(|| "startup".into()),
-        prompt: (name == "UserPromptSubmit").then(|| "review".into()),
-        ..Default::default()
-    }
+fn hook(name: &str) -> AgentHook {
+    flat_hook(json!({
+        "hook_event_name": name,
+        "session_id": "conversation",
+        "turn_id": "turn",
+        "prompt_id": "prompt",
+        "_yinz_claude_turn_complete": (name == "Stop").then_some(true),
+        "_yinz_agy_turn_complete": (name == "Stop").then_some(true),
+        "source": (name == "SessionStart").then_some("startup"),
+        "prompt": (name == "UserPromptSubmit").then_some("review"),
+    }))
 }
 
-fn permission_wait(kind: &str) -> HookEvent {
+fn permission_wait(kind: &str) -> AgentHook {
     if kind == "claude" {
-        HookEvent {
-            notification_type: Some("elicitation_dialog".into()),
-            ..hook("Notification")
-        }
+        with_fields(
+            &(hook("Notification")),
+            json!({
+                "notification_type": "elicitation_dialog",
+            }),
+        )
     } else {
         hook("PermissionRequest")
     }
 }
 
-fn report(screen: &mut Screen, hook: HookEvent) {
+fn report(screen: &mut Screen, hook: AgentHook) {
     report_kind(screen, "codex", hook);
 }
 
-fn report_kind(screen: &mut Screen, kind: &str, hook: HookEvent) {
+fn report_kind(screen: &mut Screen, kind: &str, hook: AgentHook) {
     let state = match hook_outcome(kind, &hook) {
         HookOutcome::Ended => AgentReportState::Clear,
         HookOutcome::Reported(agent) => AgentReportState::Set(agent),
@@ -174,7 +178,7 @@ fn report_kind(screen: &mut Screen, kind: &str, hook: HookEvent) {
     report_state(screen, kind, hook, state);
 }
 
-fn report_state(screen: &mut Screen, kind: &str, hook: HookEvent, state: AgentReportState) {
+fn report_state(screen: &mut Screen, kind: &str, hook: AgentHook, state: AgentReportState) {
     queue_report(screen, TerminalId::new(7), kind, hook, state);
     screen.refresh_agent_controls();
 }
@@ -183,7 +187,7 @@ fn queue_report(
     screen: &mut Screen,
     terminal: TerminalId,
     kind: &str,
-    hook: HookEvent,
+    hook: AgentHook,
     state: AgentReportState,
 ) {
     apply_queued_agent_report(
@@ -395,14 +399,18 @@ fn missing_lifecycle_requires_a_parent_hook_and_preserves_unknown_input() {
         vec!["lifecycle_missing"]
     );
     for event in [
-        HookEvent {
-            session_id: String::new(),
-            ..hook("Stop")
-        },
-        HookEvent {
-            agent_id: Some("worker".into()),
-            ..hook("Stop")
-        },
+        with_fields(
+            &(hook("Stop")),
+            json!({
+                "session_id": "",
+            }),
+        ),
+        with_fields(
+            &(hook("Stop")),
+            json!({
+                "agent_id": "worker",
+            }),
+        ),
     ] {
         report(&mut screen, event);
         assert!(!screen.agent_status_for_test().status_available);
@@ -746,10 +754,12 @@ fn permission_keys_preserve_the_accepted_prompt_until_progress_and_completion() 
                 report_kind(
                     &mut screen,
                     kind,
-                    HookEvent {
-                        last_assistant_message: Some("WROTE_OK".into()),
-                        ..hook("Stop")
-                    },
+                    with_fields(
+                        &(hook("Stop")),
+                        json!({
+                            "last_assistant_message": "WROTE_OK",
+                        }),
+                    ),
                 );
                 let result = replies(&messages, CLIENT).pop().unwrap();
                 assert_eq!(
@@ -766,10 +776,12 @@ fn permission_keys_preserve_the_accepted_prompt_until_progress_and_completion() 
                     report_kind(
                         &mut screen,
                         kind,
-                        HookEvent {
-                            prompt_id: Some("next-prompt".into()),
-                            ..hook(name)
-                        },
+                        with_fields(
+                            &(hook(name)),
+                            json!({
+                                "prompt_id": "next-prompt",
+                            }),
+                        ),
                     );
                 }
                 let completed = replies(&messages, CLIENT).pop().unwrap();
@@ -846,7 +858,7 @@ fn worker_progress_cannot_consume_parent_dialog_keys() {
     screen.agent_control(wait(AgentState::Idle), CLIENT);
     for name in ["PostToolUse", "Stop"] {
         let mut worker = hook(name);
-        worker.agent_id = Some("worker".into());
+        worker.envelope.agent_id = (Some("worker".into())).into();
         report(&mut screen, worker);
         assert!(replies(&messages, CLIENT).is_empty());
     }
@@ -907,7 +919,7 @@ fn dialog_tracking_is_cleared_on_recovery_invalidation_and_closure() {
             },
             "unverified" => {
                 let mut start = hook("SessionStart");
-                start.codex_hooks_ready = Some(false);
+                start.codex_mut().hooks_ready = (Some(false)).into();
                 report(&mut screen, start);
                 report(&mut screen, hook("Stop"));
                 assert!(!screen.agent_status_for_test().ready);
@@ -967,7 +979,7 @@ fn dialog_keys_cannot_consume_manual_input_or_a_failed_batch() {
                         screen.invalidate_agent_lifecycle(PANE, "test");
                     } else {
                         let mut replacement = hook("SessionStart");
-                        replacement.session_id = "replacement".into();
+                        replacement.envelope.session_id = Some("replacement".into());
                         report_kind(&mut screen, kind, replacement);
                     }
                 }
@@ -1084,7 +1096,7 @@ fn respawn_restores_readiness_without_consuming_a_new_draft() {
                     }
                     writes.try_iter().for_each(drop);
                     let mut startup = hook("SessionStart");
-                    startup.session_id = "new-conversation".into();
+                    startup.envelope.session_id = Some("new-conversation".into());
                     report_kind(&mut screen, kind, startup);
                     screen.agent_control_with_clear(prompt(false), CLIENT, &writes);
                     assert!(replies(&messages, CLIENT).is_empty());
@@ -1261,7 +1273,7 @@ fn status_only_provider_idle_wait_requires_matching_lifecycle_evidence() {
         if evidence != "missing" {
             let mut startup = hook("SessionStart");
             if evidence == "wrong-conversation" {
-                startup.session_id = "other".into();
+                startup.envelope.session_id = Some("other".into());
             }
             let HookOutcome::Reported(agent) = hook_outcome(kind, &startup) else {
                 panic!("startup reports an idle agent");
@@ -1304,7 +1316,7 @@ fn supported_idle_waits_require_readiness_even_without_prompt_support() {
     let (mut screen, messages, _writes) = setup("agy");
     for name in ["UserPromptSubmit", "Stop"] {
         let mut event = hook(name);
-        event.prompt_id = Some("startup".into());
+        event.envelope.prompt_id = (Some("startup".into())).into();
         report_kind(&mut screen, "agy", event);
     }
     screen
@@ -1325,7 +1337,7 @@ fn supported_idle_waits_require_readiness_even_without_prompt_support() {
 fn agy_native_turn_bootstraps_readiness_and_allows_prompt() {
     let (mut screen, messages, writes) = setup("agy");
     let mut startup = hook("UserPromptSubmit");
-    startup.prompt_id = Some("startup".into());
+    startup.envelope.prompt_id = (Some("startup".into())).into();
     report_kind(&mut screen, "agy", startup.clone());
     screen.agent_control(
         AgentRequest::Status {
@@ -1345,8 +1357,8 @@ fn agy_native_turn_bootstraps_readiness_and_allows_prompt() {
     assert!(status_busy.prompt_supported);
     assert!(!status_busy.ready);
 
-    startup.hook_event_name = "Stop".into();
-    startup.agy_turn_complete = Some(true);
+    startup.envelope.hook_event_name = "Stop".into();
+    startup.agy_mut().turn_complete = (Some(true)).into();
     report_kind(&mut screen, "agy", startup);
     screen.agent_control(
         AgentRequest::Status {
@@ -1389,15 +1401,15 @@ fn agy_native_turn_bootstraps_readiness_and_allows_prompt() {
 fn agy_native_turn_with_draft_leaves_agent_not_ready() {
     let (mut screen, messages, _writes) = setup("agy");
     let mut turn_hook = hook("UserPromptSubmit");
-    turn_hook.session_id = "conversation".into();
+    turn_hook.envelope.session_id = Some("conversation".into());
     report_kind(&mut screen, "agy", turn_hook.clone());
     screen
         .tab_containing_pane_mut(PANE)
         .unwrap()
         .write_to_active_terminal(&None, b"stray draft".to_vec(), false, CLIENT, None)
         .unwrap();
-    turn_hook.hook_event_name = "Stop".into();
-    turn_hook.agy_turn_complete = Some(true);
+    turn_hook.envelope.hook_event_name = "Stop".into();
+    turn_hook.agy_mut().turn_complete = (Some(true)).into();
     report_kind(&mut screen, "agy", turn_hook);
     screen.agent_control(
         AgentRequest::Status {
@@ -1479,7 +1491,7 @@ fn agy_late_user_prompt_submit_preserves_unconsumed_draft() {
     let (mut screen, messages, _writes) = setup("agy");
     for name in ["UserPromptSubmit", "Stop"] {
         let mut event = hook(name);
-        event.prompt_id = Some("startup".into());
+        event.envelope.prompt_id = (Some("startup".into())).into();
         report_kind(&mut screen, "agy", event);
     }
     screen.agent_control(
@@ -1548,7 +1560,7 @@ fn agy_late_preinvocation_preserves_unconsumed_draft() {
     let (mut screen, messages, _writes) = setup("agy");
     for name in ["UserPromptSubmit", "Stop"] {
         let mut event = hook(name);
-        event.prompt_id = Some("startup".into());
+        event.envelope.prompt_id = (Some("startup".into())).into();
         report_kind(&mut screen, "agy", event);
     }
 
@@ -1569,7 +1581,7 @@ fn agy_late_preinvocation_preserves_unconsumed_draft() {
     // PreInvocation arrives late without correlation
     report_kind(&mut screen, "agy", hook("PreInvocation"));
     let mut completed = hook("Stop");
-    completed.prompt_id = Some("startup".into());
+    completed.envelope.prompt_id = (Some("startup".into())).into();
     report_kind(&mut screen, "agy", completed);
 
     screen.agent_control(
@@ -1605,7 +1617,7 @@ fn agy_late_acceptance_after_interrupted_prompt_preserves_unconsumed_draft() {
     let (mut screen, messages, writes) = setup("agy");
     for name in ["UserPromptSubmit", "Stop"] {
         let mut event = hook(name);
-        event.prompt_id = Some("startup".into());
+        event.envelope.prompt_id = (Some("startup".into())).into();
         report_kind(&mut screen, "agy", event);
     }
 
@@ -1669,7 +1681,7 @@ fn agy_draft_before_startup_lifecycle_leaves_agent_not_ready() {
         .unwrap();
     for name in ["UserPromptSubmit", "Stop"] {
         let mut event = hook(name);
-        event.prompt_id = Some("startup".into());
+        event.envelope.prompt_id = (Some("startup".into())).into();
         report_kind(&mut screen, "agy", event);
     }
 
@@ -1738,9 +1750,9 @@ fn a_session_scoped_muse_approval_ends_a_waited_prompt() {
     // The translated shape of the provider's approval notification: `Elicitation`
     // with the session but no turn.
     let mut approval = hook("Elicitation");
-    approval.turn_id = None;
-    approval.prompt_id = None;
-    approval.message = Some("Allow `cargo build`?".into());
+    approval.envelope.turn_id = None.into();
+    approval.envelope.prompt_id = None.into();
+    approval.message_mut().message = HookField::Set("Allow `cargo build`?".into());
     report_kind(&mut screen, "muse", approval);
     let needs_input = replies(&messages, CLIENT).pop().unwrap();
     assert_eq!(needs_input.outcome, AgentOutcome::NeedsInput);
@@ -1752,7 +1764,7 @@ fn a_session_scoped_muse_approval_ends_a_waited_prompt() {
     assert_eq!(agent.waiting_on.as_deref(), Some("Allow `cargo build`?"));
     // A completion for another turn is not this turn's end.
     let mut foreign = hook("Stop");
-    foreign.turn_id = Some("other".into());
+    foreign.envelope.turn_id = (Some("other".into())).into();
     report_kind(&mut screen, "muse", foreign);
     assert!(replies(&messages, CLIENT).is_empty());
     // The acknowledged turn's end still idles the pane, with no second reply:
@@ -1844,7 +1856,7 @@ fn repeated_startup_keeps_a_prompt_on_the_announced_conversation() {
             screen.agent_control(wait(AgentState::Exited), ClientId::new(2));
             let mut repeated = hook("SessionStart");
             if replacement {
-                repeated.session_id = "other".into();
+                repeated.envelope.session_id = Some("other".into());
             }
             report_kind(&mut screen, kind, repeated);
             if replacement {
@@ -1890,7 +1902,7 @@ fn startup_wait_survives_a_repeated_start_before_the_composer_is_ready() {
             assert!(replies(&messages, CLIENT).is_empty(), "{kind}");
             let mut repeated = hook("SessionStart");
             if replacement {
-                repeated.session_id = "other".into();
+                repeated.envelope.session_id = Some("other".into());
             }
             report_kind(&mut screen, kind, repeated);
             if replacement {
@@ -1985,9 +1997,9 @@ fn startup_reports_preserve_consumption_without_consuming_a_newer_draft() {
         writes.try_iter().for_each(drop);
         for source in ["startup", "resume", "fork", "startup"] {
             let mut start = hook("SessionStart");
-            start.source = Some(source.into());
+            start.envelope.source = (Some(source.into())).into();
             if previous == "replacement" {
-                start.session_id = "replacement".into();
+                start.envelope.session_id = Some("replacement".into());
             }
             report(&mut screen, start);
             screen.agent_control(
@@ -2030,14 +2042,14 @@ fn worker_reports_preserve_parent_identity_claims_and_plugin_broadcasts() {
             let (to_plugin, plugins) = channels::unbounded();
             screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
             let mut worker = hook(name);
-            worker.session_id = "worker-conversation".into();
+            worker.envelope.session_id = Some("worker-conversation".into());
             if matches!(name, "Stop" | "SessionEnd") {
-                worker.agent_id = Some("worker".into());
+                worker.envelope.agent_id = (Some("worker".into())).into();
             }
             report(&mut screen, worker.clone());
             // Already queued reports can carry a state computed without worker filtering.
             let mut stale_agent = parent.clone();
-            stale_agent.session_id = Some(worker.session_id.clone());
+            stale_agent.session_id = Some(worker.session_id().to_owned());
             let stale_state = if matches!(name, "SessionEnd" | "SubagentStop") {
                 AgentReportState::Clear
             } else {
@@ -2105,7 +2117,7 @@ fn state_only_reports_and_worker_events_cannot_certify_readiness() {
         ] {
             let mut worker = hook(name);
             if !matches!(name, "SubagentStart" | "SubagentStop") {
-                worker.agent_id = Some("worker".into());
+                worker.envelope.agent_id = (Some("worker".into())).into();
             }
             report(&mut screen, worker);
             screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
@@ -2168,7 +2180,7 @@ fn prompt_claim_precedes_input_and_acknowledgement_does_not_release_it() {
     report(&mut screen, hook("UserPromptSubmit"));
     assert!(replies(&messages, CLIENT).is_empty());
     let mut old_stop = hook("Stop");
-    old_stop.turn_id = Some("old-turn".into());
+    old_stop.envelope.turn_id = (Some("old-turn".into())).into();
     report(&mut screen, old_stop);
     screen.agent_control_with_clear(prompt(true), ClientId::new(2), &writes);
     assert_eq!(
@@ -2209,7 +2221,7 @@ fn fast_turn_hooks_preserve_completion_failure_and_interruption() {
         report(&mut screen, hook("UserPromptSubmit"));
         assert!(replies(&messages, CLIENT).is_empty());
         let mut end = hook(name);
-        end.last_assistant_message = Some("result".into());
+        end.message_mut().last_assistant_message = (Some("result".into())).into();
         report(&mut screen, end);
         let result = replies(&messages, CLIENT).pop().unwrap();
         assert_eq!(result.outcome, outcome);
@@ -2271,7 +2283,7 @@ fn replacement_and_closure_do_not_finish_the_original_conversation() {
             AgentOutcome::TargetClosed
         } else {
             let mut restarted = hook("SessionStart");
-            restarted.session_id = "replacement".into();
+            restarted.envelope.session_id = Some("replacement".into());
             report(&mut screen, restarted);
             AgentOutcome::TargetChanged
         };
@@ -2289,7 +2301,7 @@ fn claude_compaction_preserves_reported_state_without_a_lifecycle() {
         let (mut screen, _messages, _writes) = setup("claude");
         report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
         let mut initial_hook = hook(initial);
-        initial_hook.tool_name = Some("AskUserQuestion".into());
+        initial_hook.tool_mut().tool_name = (Some("AskUserQuestion".into())).into();
         report_kind(&mut screen, "claude", initial_hook);
         // Reproduce an ordinary reported pane without managed lifecycle evidence.
         screen
@@ -2298,7 +2310,7 @@ fn claude_compaction_preserves_reported_state_without_a_lifecycle() {
         let before = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         assert_eq!(before.state, expected);
         for name in ["PreCompact", "PostCompact", "SessionStart"] {
-            let compact: HookEvent = serde_json::from_value(serde_json::json!({
+            let compact: AgentHook = serde_json::from_value(serde_json::json!({
                 "hook_event_name": name,
                 "session_id": "conversation",
                 "trigger": "auto",
@@ -2324,7 +2336,7 @@ fn claude_active_turn_compaction_does_not_finish_a_pending_prompt() {
     report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
     for name in ["PreCompact", "PostCompact", "SessionStart"] {
         let mut compact = hook(name);
-        compact.source = (name == "SessionStart").then(|| "compact".into());
+        compact.envelope.source = ((name == "SessionStart").then(|| "compact".into())).into();
         report_kind(&mut screen, "claude", compact);
         assert!(replies(&messages, CLIENT).is_empty());
         assert_eq!(
@@ -2340,7 +2352,7 @@ fn claude_active_turn_compaction_does_not_finish_a_pending_prompt() {
     }
     // Compaction is also not a substitute for confirmed Stop completion.
     let mut stop = hook("Stop");
-    stop.claude_turn_complete = None;
+    stop.claude_mut().turn_complete = None.into();
     report_kind(&mut screen, "claude", stop);
     assert!(replies(&messages, CLIENT).is_empty());
     report_kind(&mut screen, "claude", hook("Stop"));
@@ -2357,14 +2369,14 @@ fn automatic_approval_and_compaction_continue_until_a_person_is_needed() {
     screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
     report(&mut screen, hook("UserPromptSubmit"));
     let mut permission = hook("PermissionRequest");
-    permission.tool_name = Some("Bash".into());
-    permission.approvals_reviewer = Some("auto_review".into());
+    permission.tool_mut().tool_name = (Some("Bash".into())).into();
+    permission.notification_mut().approvals_reviewer = (Some("auto_review".into())).into();
     report(&mut screen, permission.clone());
     let mut compact = hook("SessionStart");
-    compact.source = Some("compact".into());
+    compact.envelope.source = (Some("compact".into())).into();
     report(&mut screen, compact);
     assert!(replies(&messages, CLIENT).is_empty());
-    permission.approvals_reviewer = None;
+    permission.notification_mut().approvals_reviewer = None.into();
     report(&mut screen, permission);
     let result = replies(&messages, CLIENT).pop().unwrap();
     assert_eq!(result.outcome, AgentOutcome::NeedsInput);
@@ -2384,11 +2396,12 @@ fn waiting_state_succeeds_while_other_state_waits_need_human_input() {
                 report(&mut screen, hook("SessionStart"));
                 report(&mut screen, hook("UserPromptSubmit"));
                 let mut waiting = hook(name);
-                waiting.tool_name = Some(if name == "PreToolUse" {
+                waiting.tool_mut().tool_name = (Some(if name == "PreToolUse" {
                     "AskUserQuestion".into()
                 } else {
                     "Bash".into()
-                });
+                }))
+                .into();
                 if already_waiting {
                     report(&mut screen, waiting.clone());
                 }
@@ -2481,7 +2494,7 @@ fn exit_wait_survives_session_end_until_exit_timeout_replacement_or_closure() {
             },
             AgentOutcome::TargetChanged => {
                 let mut replacement = hook("SessionStart");
-                replacement.session_id = "replacement".into();
+                replacement.envelope.session_id = Some("replacement".into());
                 report(&mut screen, replacement);
             },
             AgentOutcome::TargetClosed => screen.close_pane_explicitly(PANE, None),
@@ -2508,9 +2521,9 @@ fn exit_wait_ignores_worker_clear_reports_but_not_unrelated_parent_clears() {
         screen.agent_control(wait(AgentState::Exited), CLIENT);
         let mut end = hook("SessionEnd");
         if unrelated == "conversation" {
-            end.session_id = "other-conversation".into();
+            end.envelope.session_id = Some("other-conversation".into());
         } else if unrelated == "worker" {
-            end.agent_id = Some("worker".into());
+            end.envelope.agent_id = (Some("worker".into())).into();
         }
         let kind = if unrelated == "kind" {
             "claude"
@@ -3008,12 +3021,14 @@ fn clear_prompt() -> AgentRequest {
     }
 }
 
-fn clear_start() -> HookEvent {
-    HookEvent {
-        source: Some("clear".into()),
-        session_id: "cleared-conversation".into(),
-        ..hook("SessionStart")
-    }
+fn clear_start() -> AgentHook {
+    with_fields(
+        &(hook("SessionStart")),
+        json!({
+            "source": "clear",
+            "session_id": "cleared-conversation",
+        }),
+    )
 }
 
 fn deliver_clear(screen: &mut Screen, writes: &Receiver<(PtyWriteInstruction, ErrorContext)>) {
@@ -3081,10 +3096,12 @@ fn cli_clear_restores_readiness_and_allows_the_next_prompt() {
             report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    session_id: "cleared-conversation".into(),
-                    ..hook(name)
-                },
+                with_fields(
+                    &(hook(name)),
+                    json!({
+                        "session_id": "cleared-conversation",
+                    }),
+                ),
             );
         }
         let completed = replies(&messages, CLIENT).pop().unwrap();
@@ -3129,10 +3146,12 @@ fn cli_codex_new_restores_readiness_like_claude_clear() {
         report_kind(
             &mut screen,
             "codex",
-            HookEvent {
-                codex_hooks_ready: Some(true),
-                ..clear_start()
-            },
+            with_fields(
+                &(clear_start()),
+                json!({
+                    "_yinz_codex_hooks_ready": true,
+                }),
+            ),
         );
         let waited = replies(&messages, CLIENT).pop().unwrap();
         assert_eq!(waited.outcome, AgentOutcome::Ok);
@@ -3148,10 +3167,12 @@ fn cli_codex_new_restores_readiness_like_claude_clear() {
             report_kind(
                 &mut screen,
                 "codex",
-                HookEvent {
-                    session_id: "cleared-conversation".into(),
-                    ..hook(name)
-                },
+                with_fields(
+                    &(hook(name)),
+                    json!({
+                        "session_id": "cleared-conversation",
+                    }),
+                ),
             );
         }
         let completed = replies(&messages, CLIENT).pop().unwrap();
@@ -3333,10 +3354,12 @@ fn clear_tracking_is_discarded_on_unrelated_lifecycle_or_cleanup() {
             report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    session_id: "other".into(),
-                    ..hook("SessionEnd")
-                },
+                with_fields(
+                    &(hook("SessionEnd")),
+                    json!({
+                        "session_id": "other",
+                    }),
+                ),
             );
         } else if reason != "missing_end" {
             report_kind(&mut screen, "claude", hook("SessionEnd"));
@@ -3371,27 +3394,33 @@ fn clear_tracking_is_discarded_on_unrelated_lifecycle_or_cleanup() {
             "startup" | "compact" | "unknown" => report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    source: Some(reason.into()),
-                    ..clear_start()
-                },
+                with_fields(
+                    &(clear_start()),
+                    json!({
+                        "source": reason,
+                    }),
+                ),
             ),
             "kind" => report_kind(&mut screen, "codex", clear_start()),
             "empty" => report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    session_id: String::new(),
-                    ..clear_start()
-                },
+                with_fields(
+                    &(clear_start()),
+                    json!({
+                        "session_id": "",
+                    }),
+                ),
             ),
             "same" => report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    session_id: "conversation".into(),
-                    ..clear_start()
-                },
+                with_fields(
+                    &(clear_start()),
+                    json!({
+                        "session_id": "conversation",
+                    }),
+                ),
             ),
             _ => {},
         }
@@ -3644,11 +3673,13 @@ fn claude_permission_notification_waits_even_in_auto_mode() {
                 report_kind(
                     &mut screen,
                     "claude",
-                    HookEvent {
-                        permission_mode: Some("auto".into()),
-                        tool_name: Some("Bash".into()),
-                        ..hook("PermissionRequest")
-                    },
+                    with_fields(
+                        &(hook("PermissionRequest")),
+                        json!({
+                            "permission_mode": "auto",
+                            "tool_name": "Bash",
+                        }),
+                    ),
                 );
                 assert_eq!(
                     screen
@@ -3665,12 +3696,14 @@ fn claude_permission_notification_waits_even_in_auto_mode() {
                 report_kind(
                     &mut screen,
                     "claude",
-                    HookEvent {
-                        permission_mode: Some("auto".into()),
-                        notification_type: Some("permission_prompt".into()),
-                        message: Some("Allow Bash?".into()),
-                        ..hook("Notification")
-                    },
+                    with_fields(
+                        &(hook("Notification")),
+                        json!({
+                            "permission_mode": "auto",
+                            "notification_type": "permission_prompt",
+                            "message": "Allow Bash?",
+                        }),
+                    ),
                 );
                 let agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
                 assert_eq!(agent.state, AgentState::Waiting);
@@ -3685,12 +3718,14 @@ fn claude_permission_notification_waits_even_in_auto_mode() {
     }
 }
 
-fn claude_permission_prompt() -> HookEvent {
-    HookEvent {
-        notification_type: Some("permission_prompt".into()),
-        message: Some("Allow Bash?".into()),
-        ..hook("Notification")
-    }
+fn claude_permission_prompt() -> AgentHook {
+    with_fields(
+        &(hook("Notification")),
+        json!({
+            "notification_type": "permission_prompt",
+            "message": "Allow Bash?",
+        }),
+    )
 }
 
 fn permission_key(screen: &mut Screen, key: KeyWithModifier, cli: bool) {
@@ -3843,12 +3878,14 @@ fn claude_permission_enter_ignores_other_waits_and_replaced_conversations() {
         }
         let mut replacement = permission_wait(kind);
         if case == "question" {
-            replacement = HookEvent {
-                tool_name: Some("AskUserQuestion".into()),
-                ..hook("PreToolUse")
-            };
+            replacement = with_fields(
+                &(hook("PreToolUse")),
+                json!({
+                    "tool_name": "AskUserQuestion",
+                }),
+            );
         } else if case == "conversation" {
-            replacement.session_id = "new-conversation".into();
+            replacement.envelope.session_id = Some("new-conversation".into());
         }
         if case == "direct" {
             let agent = screen.get_pane_info(PANE).unwrap().process.agent;
@@ -3872,12 +3909,14 @@ fn claude_permission_enter_preserves_unrelated_worker_waits() {
     for worker_first in [false, true] {
         let (mut screen, _, _writes) = setup("claude");
         report_kind(&mut screen, "claude", hook("SessionStart"));
-        let worker = HookEvent {
-            agent_id: Some("worker".into()),
-            tool_use_id: Some("worker-question".into()),
-            tool_name: Some("AskUserQuestion".into()),
-            ..hook("PreToolUse")
-        };
+        let worker = with_fields(
+            &(hook("PreToolUse")),
+            json!({
+                "agent_id": "worker",
+                "tool_use_id": "worker-question",
+                "tool_name": "AskUserQuestion",
+            }),
+        );
         if worker_first {
             report_kind(&mut screen, "claude", worker.clone());
         }
@@ -3891,10 +3930,12 @@ fn claude_permission_enter_preserves_unrelated_worker_waits() {
         report_kind(
             &mut screen,
             "claude",
-            HookEvent {
-                hook_event_name: "PostToolUse".into(),
-                ..worker
-            },
+            with_fields(
+                &worker,
+                json!({
+                    "hook_event_name": "PostToolUse",
+                }),
+            ),
         );
         let agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         assert_eq!(agent.state, AgentState::Busy);
@@ -3985,18 +4026,24 @@ fn claude_permission_tracking_requires_an_accepted_state_report() {
         assert_eq!(screen.agent_status_for_test().agent, before);
     };
     for event in [
-        HookEvent {
-            archive_only: true,
-            ..claude_permission_prompt()
-        },
-        HookEvent {
-            agent_id: Some("worker".into()),
-            ..claude_permission_prompt()
-        },
-        HookEvent {
-            notification_type: Some("worker_permission_prompt".into()),
-            ..claude_permission_prompt()
-        },
+        with_fields(
+            &(claude_permission_prompt()),
+            json!({
+                "archive_only": true,
+            }),
+        ),
+        with_fields(
+            &(claude_permission_prompt()),
+            json!({
+                "agent_id": "worker",
+            }),
+        ),
+        with_fields(
+            &(claude_permission_prompt()),
+            json!({
+                "notification_type": "worker_permission_prompt",
+            }),
+        ),
     ] {
         let (mut screen, _, _writes) = setup("claude");
         report_kind(&mut screen, "claude", hook("SessionStart"));
@@ -4020,11 +4067,13 @@ fn claude_worker_permission_reminders_preserve_parent_state_and_worker_waits() {
                 report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
             }
             let parent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
-            let reminder = HookEvent {
-                notification_type: Some("worker_permission_prompt".into()),
-                message: Some("A teammate needs permission".into()),
-                ..hook("Notification")
-            };
+            let reminder = with_fields(
+                &(hook("Notification")),
+                json!({
+                    "notification_type": "worker_permission_prompt",
+                    "message": "A teammate needs permission",
+                }),
+            );
             // Real teammate reminders have no agent_id; they cannot replace the parent.
             for _ in 0..2 {
                 report_kind(&mut screen, "claude", reminder.clone());
@@ -4033,11 +4082,13 @@ fn claude_worker_permission_reminders_preserve_parent_state_and_worker_waits() {
                     Some(parent.clone())
                 );
             }
-            let mut worker = HookEvent {
-                agent_id: Some("worker".into()),
-                tool_name: Some("Bash".into()),
-                ..hook("SubagentStop")
-            };
+            let mut worker = with_fields(
+                &(hook("SubagentStop")),
+                json!({
+                    "agent_id": "worker",
+                    "tool_name": "Bash",
+                }),
+            );
             report_kind(&mut screen, "claude", worker.clone());
             assert_eq!(
                 screen.get_pane_info(PANE).unwrap().process.agent,
@@ -4045,10 +4096,10 @@ fn claude_worker_permission_reminders_preserve_parent_state_and_worker_waits() {
             );
 
             // The previous worker stopped; subsequent waits belong to another worker.
-            worker.agent_id = Some("live-worker".into());
-            worker.hook_event_name = "PermissionRequest".into();
+            worker.envelope.agent_id = (Some("live-worker".into())).into();
+            worker.envelope.hook_event_name = "PermissionRequest".into();
             for mode in ["plan", "default", "acceptEdits", "auto"] {
-                worker.permission_mode = Some(mode.into());
+                worker.notification_mut().permission_mode = (Some(mode.into())).into();
                 report_kind(&mut screen, "claude", worker.clone());
                 assert_eq!(
                     screen.get_pane_info(PANE).unwrap().process.agent,
@@ -4056,11 +4107,11 @@ fn claude_worker_permission_reminders_preserve_parent_state_and_worker_waits() {
                 );
             }
             for tool in ["AskUserQuestion", "ExitPlanMode"] {
-                worker.tool_name = Some(tool.into());
-                worker.tool_use_id = Some(format!("input-{tool}"));
-                worker.hook_event_name = "PreToolUse".into();
+                worker.tool_mut().tool_name = (Some(tool.into())).into();
+                worker.tool_mut().tool_use_id = (Some(format!("input-{tool}"))).into();
+                worker.envelope.hook_event_name = "PreToolUse".into();
                 report_kind(&mut screen, "claude", worker.clone());
-                worker.hook_event_name = "PermissionRequest".into();
+                worker.envelope.hook_event_name = "PermissionRequest".into();
                 report_kind(&mut screen, "claude", worker.clone());
                 let waiting = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
                 assert_eq!(waiting.state, AgentState::Waiting);
@@ -4069,15 +4120,15 @@ fn claude_worker_permission_reminders_preserve_parent_state_and_worker_waits() {
                     screen.get_pane_info(PANE).unwrap().process.agent,
                     Some(waiting)
                 );
-                worker.hook_event_name = "PostToolUse".into();
+                worker.envelope.hook_event_name = "PostToolUse".into();
                 report_kind(&mut screen, "claude", worker.clone());
                 assert_eq!(
                     screen.get_pane_info(PANE).unwrap().process.agent,
                     Some(parent.clone())
                 );
             }
-            worker.tool_use_id = Some("eliciting-tool".into());
-            worker.hook_event_name = "Elicitation".into();
+            worker.tool_mut().tool_use_id = (Some("eliciting-tool".into())).into();
+            worker.envelope.hook_event_name = "Elicitation".into();
             report_kind(&mut screen, "claude", worker.clone());
             report_kind(&mut screen, "claude", reminder);
             assert_eq!(
@@ -4090,7 +4141,7 @@ fn claude_worker_permission_reminders_preserve_parent_state_and_worker_waits() {
                     .state,
                 AgentState::Waiting
             );
-            worker.hook_event_name = "ElicitationResult".into();
+            worker.envelope.hook_event_name = "ElicitationResult".into();
             report_kind(&mut screen, "claude", worker);
             assert_eq!(
                 screen.get_pane_info(PANE).unwrap().process.agent,
@@ -4107,16 +4158,16 @@ fn concurrent_worker_waits_restore_latest_parent_and_keep_identity() {
         for name in ["PermissionRequest", "PreToolUse", "Elicitation"] {
             let (mut screen, messages, writes) = setup_on_target("codex", target.clone());
             let mut start = hook("SessionStart");
-            start.cwd = Some("/parent".into());
+            start.envelope.cwd = (Some("/parent".into())).into();
             report(&mut screen, start.clone());
             screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
             finish_paste(&writes);
             report(&mut screen, hook("UserPromptSubmit"));
             for id in ["one", "two"] {
                 let mut worker = hook(name);
-                worker.agent_id = Some(id.into());
-                worker.tool_name = Some("AskUserQuestion".into());
-                worker.cwd = Some("/worker".into());
+                worker.envelope.agent_id = (Some(id.into())).into();
+                worker.tool_mut().tool_name = (Some("AskUserQuestion".into())).into();
+                worker.envelope.cwd = (Some("/worker".into())).into();
                 report(&mut screen, worker);
                 let agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
                 assert_eq!(agent.state, AgentState::Waiting);
@@ -4145,7 +4196,7 @@ fn concurrent_worker_waits_restore_latest_parent_and_keep_identity() {
                 ("two", "SubagentStop", AgentState::Idle),
             ] {
                 let mut worker = hook(end);
-                worker.agent_id = Some(id.into());
+                worker.envelope.agent_id = (Some(id.into())).into();
                 report(&mut screen, worker);
                 assert_eq!(
                     screen
@@ -4167,8 +4218,8 @@ fn concurrent_worker_waits_restore_latest_parent_and_keep_identity() {
             );
             assert!(replies(&messages, CLIENT)[0].agents[0].ready);
             let mut automatic = hook("PermissionRequest");
-            automatic.agent_id = Some("auto".into());
-            automatic.approvals_reviewer = Some("auto_review".into());
+            automatic.envelope.agent_id = (Some("auto".into())).into();
+            automatic.notification_mut().approvals_reviewer = (Some("auto_review".into())).into();
             report(&mut screen, automatic);
             assert_eq!(
                 screen
@@ -4479,8 +4530,8 @@ fn interrupted_recovery_resets_a_silent_busy_claude_after_a_quiet_period() {
     assert_eq!(events[0].kind, "claude");
     assert_eq!(events[0].session_id.as_deref(), Some("conversation"));
     assert_eq!(events[0].state, Some(AgentState::Idle));
-    let raw: HookEvent = serde_json::from_str(&events[0].raw).unwrap();
-    assert_eq!(raw.hook_event_name, "Interrupt");
+    let raw: AgentHook = serde_json::from_str(&events[0].raw).unwrap();
+    assert_eq!(raw.hook_event_name(), "Interrupt");
     screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
     assert!(replies(&messages, CLIENT).is_empty());
     assert_eq!(finish_paste(&writes), b"\x1b[200~review\x1b[201~");
@@ -4527,7 +4578,7 @@ fn interrupted_recovery_of_a_waiting_agent_requires_input_after_its_last_report(
     report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
     replies(&messages, CLIENT);
     let mut permission = permission_wait("claude");
-    permission.tool_name = Some("Bash".into());
+    permission.tool_mut().tool_name = (Some("Bash".into())).into();
     report_kind(&mut screen, "claude", permission);
     let state = screen
         .get_pane_info(PANE)
@@ -4545,7 +4596,7 @@ fn interrupted_recovery_of_a_waiting_agent_requires_input_after_its_last_report(
     // A worker hook after the input shows the agent is still reporting.
     send_esc(&mut screen, &messages);
     let mut worker = hook("SubagentStop");
-    worker.agent_id = Some("worker".into());
+    worker.envelope.agent_id = (Some("worker".into())).into();
     report_kind(&mut screen, "claude", worker);
     recover_after_quiet(&mut screen, interrupted_recover());
     assert_eq!(
@@ -4619,7 +4670,7 @@ fn collapsed_claude_pastes_acknowledge_the_prompt_they_wrap() {
         "the lead-in is typed ahead of the paste"
     );
     let mut submit = hook("UserPromptSubmit");
-    submit.prompt = Some(format!(
+    submit.prompt_mut().prompt = HookField::Set(format!(
         "{lead_in} \n\n<pasted_content id=\"8c9e\">\n{text}\n</pasted_content id=\"8c9e\">\n"
     ));
     report_kind(&mut screen, "claude", submit);
@@ -4693,7 +4744,7 @@ fn prompt_delivery_normalizes_only_claude_format_controls() {
                 format!("{prefix}\x1b[200~{delivered}\x1b[201~").as_bytes()
             );
             let mut submit = hook("UserPromptSubmit");
-            submit.prompt = Some(if lead {
+            submit.prompt_mut().prompt = HookField::Set(if lead {
                 format!("{prefix}<pasted_content id=\"1\">{delivered}</pasted_content id=\"1\">")
             } else {
                 delivered
@@ -4807,7 +4858,7 @@ fn host_bridge_and_cli_share_readiness_identity_outcomes_and_recovery() {
                 assert!(result.agents[0].ready);
             } else if end == "replacement" {
                 let mut replacement = hook("SessionStart");
-                replacement.session_id = "replacement".into();
+                replacement.envelope.session_id = Some("replacement".into());
                 report(&mut screen, replacement);
                 assert_eq!(answers()[0].outcome, AgentOutcome::TargetChanged);
             } else {
@@ -4838,7 +4889,7 @@ fn verified_codex_bootstrap_readies_the_first_automatic_prompt() {
     let (mut screen, messages, writes) = setup("codex");
     screen.agent_control(wait(AgentState::Idle), CLIENT);
     let mut bootstrap = hook("SessionStart");
-    bootstrap.codex_hooks_ready = Some(true);
+    bootstrap.codex_mut().hooks_ready = (Some(true)).into();
     report(&mut screen, bootstrap);
     let ready = replies(&messages, CLIENT).pop().unwrap();
     assert_eq!(ready.outcome, AgentOutcome::Ok);
@@ -4863,7 +4914,7 @@ fn duplicate_bootstrap_cannot_overwrite_provider_state_or_an_acknowledged_prompt
         report(&mut screen, hook("UserPromptSubmit"));
         if waiting {
             let mut permission = hook("PermissionRequest");
-            permission.permission_mode = Some("default".into());
+            permission.notification_mut().permission_mode = (Some("default".into())).into();
             report(&mut screen, permission);
             replies(&messages, CLIENT);
         }
@@ -4879,7 +4930,7 @@ fn duplicate_bootstrap_cannot_overwrite_provider_state_or_an_acknowledged_prompt
         let (to_plugin, plugins) = channels::unbounded();
         screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
         let mut bootstrap = hook("SessionStart");
-        bootstrap.codex_hooks_ready = Some(true);
+        bootstrap.codex_mut().hooks_ready = (Some(true)).into();
         report(&mut screen, bootstrap);
         assert_eq!(
             screen.get_pane_info(PANE).unwrap().process.agent.unwrap(),
@@ -4905,9 +4956,9 @@ fn unverified_selection_cannot_inherit_lifecycle_readiness() {
         let (mut screen, messages, writes) = setup("codex");
         report(&mut screen, hook("SessionStart"));
         let mut bootstrap = hook("SessionStart");
-        bootstrap.codex_hooks_ready = Some(false);
+        bootstrap.codex_mut().hooks_ready = (Some(false)).into();
         if replacement {
-            bootstrap.session_id = "other".into();
+            bootstrap.envelope.session_id = Some("other".into());
         }
         report(&mut screen, bootstrap.clone());
         screen.agent_control(
@@ -4923,7 +4974,7 @@ fn unverified_selection_cannot_inherit_lifecycle_readiness() {
         assert!(!status.agents[0].prompt_supported);
         assert_eq!(
             status.agents[0].agent.session_id.as_deref(),
-            Some(bootstrap.session_id.as_str())
+            Some(bootstrap.session_id())
         );
         screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
         assert_eq!(
@@ -4933,10 +4984,12 @@ fn unverified_selection_cannot_inherit_lifecycle_readiness() {
         // Ordinary provider hooks can establish evidence after manual input.
         report(
             &mut screen,
-            HookEvent {
-                codex_hooks_ready: None,
-                ..bootstrap
-            },
+            with_fields(
+                &bootstrap,
+                json!({
+                    "_yinz_codex_hooks_ready": null,
+                }),
+            ),
         );
         screen.agent_control(wait(AgentState::Idle), CLIENT);
         assert_eq!(
@@ -4946,12 +4999,14 @@ fn unverified_selection_cannot_inherit_lifecycle_readiness() {
     }
 }
 
-fn turn_hook(name: &str, turn: Option<&str>) -> HookEvent {
-    HookEvent {
-        turn_id: turn.map(str::to_owned),
-        tool_name: name.contains("Tool").then(|| "Bash".into()),
-        ..hook(name)
-    }
+fn turn_hook(name: &str, turn: Option<&str>) -> AgentHook {
+    with_fields(
+        &(hook(name)),
+        json!({
+            "turn_id": turn.map(str::to_owned),
+            "tool_name": name.contains("Tool").then_some("Bash"),
+        }),
+    )
 }
 
 fn pane_state(screen: &Screen) -> AgentState {
@@ -5147,9 +5202,9 @@ fn claude_blocking_stop_and_stale_confirmations_cannot_finish_a_prompt() {
         finish_paste(&writes);
         report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
         let mut stop = hook("Stop");
-        stop.claude_turn_complete = None;
-        stop.prompt_id = None;
-        stop.last_assistant_message = Some("FIRST. BLOCKME".into());
+        stop.claude_mut().turn_complete = None.into();
+        stop.envelope.prompt_id = None.into();
+        stop.message_mut().last_assistant_message = (Some("FIRST. BLOCKME".into())).into();
         // Replay an old installed reporter's Idle state.
         let mut old_idle = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         old_idle.state = AgentState::Idle;
@@ -5172,12 +5227,12 @@ fn claude_blocking_stop_and_stale_confirmations_cannot_finish_a_prompt() {
         assert!(finish_paste(&writes).is_empty());
         report_kind(&mut screen, "claude", hook("PostToolUse"));
         let mut confirmation = hook("Stop");
-        confirmation.prompt_id = Some("old".into());
-        confirmation.last_assistant_message = Some("OLD".into());
+        confirmation.envelope.prompt_id = (Some("old".into())).into();
+        confirmation.message_mut().last_assistant_message = (Some("OLD".into())).into();
         report_kind(&mut screen, "claude", confirmation.clone());
         assert!(replies(&messages, CLIENT).is_empty());
-        confirmation.prompt_id = Some("prompt".into());
-        confirmation.last_assistant_message = Some("SECOND".into());
+        confirmation.envelope.prompt_id = (Some("prompt".into())).into();
+        confirmation.message_mut().last_assistant_message = (Some("SECOND".into())).into();
         report_kind(&mut screen, "claude", confirmation.clone());
         let completed = replies(&messages, CLIENT).pop().unwrap();
         assert_eq!(completed.outcome, AgentOutcome::Completed);
@@ -5190,7 +5245,7 @@ fn claude_blocking_stop_and_stale_confirmations_cannot_finish_a_prompt() {
         screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
         finish_paste(&writes);
         let mut next = hook("UserPromptSubmit");
-        next.prompt_id = Some("next".into());
+        next.envelope.prompt_id = (Some("next".into())).into();
         report_kind(&mut screen, "claude", next);
         report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
         report_kind(&mut screen, "claude", hook("Stop"));
@@ -5218,10 +5273,12 @@ fn claude_interruption_confirmation_clears_busy_but_cannot_clear_a_newer_turn() 
         report_kind(
             &mut screen,
             "claude",
-            HookEvent {
-                prompt_id: Some("next".into()),
-                ..hook("UserPromptSubmit")
-            },
+            with_fields(
+                &(hook("UserPromptSubmit")),
+                json!({
+                    "prompt_id": "next",
+                }),
+            ),
         );
         assert_eq!(pane_state(&screen), AgentState::Busy);
         report_kind(&mut screen, "claude", interrupted);
@@ -5243,7 +5300,7 @@ fn claude_confirmation_failure_retains_the_uncertain_submission_claim() {
     finish_paste(&writes);
     report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
     let mut unavailable = hook("Stop");
-    unavailable.claude_turn_complete = Some(false);
+    unavailable.claude_mut().turn_complete = (Some(false)).into();
     report_kind(&mut screen, "claude", unavailable);
     let response = replies(&messages, CLIENT).pop().unwrap();
     assert_eq!(response.outcome, AgentOutcome::StatusUnavailable);
@@ -5420,7 +5477,8 @@ fn failed_turn_replies_once_releases_its_claim_and_preserves_newer_input() {
                 screen.agent_write_for_test();
             }
             let mut failure = hook("StopFailure");
-            failure.last_assistant_message = Some("HTTP 400: unsupported model".into());
+            failure.message_mut().last_assistant_message =
+                (Some("HTTP 400: unsupported model".into())).into();
             report(&mut screen, failure.clone());
             let response = replies(&messages, CLIENT).pop().unwrap();
             assert!(response.acknowledged);
@@ -5482,7 +5540,7 @@ fn lost_or_exited_targets_never_recommend_recovery() {
                 },
                 "replaced" => {
                     let mut start = hook("SessionStart");
-                    start.session_id = "other".into();
+                    start.envelope.session_id = Some("other".into());
                     report(&mut screen, start);
                 },
                 "exited" => {
@@ -5506,7 +5564,7 @@ fn lost_or_exited_targets_never_recommend_recovery() {
     }
 }
 
-fn task_notification(prompt_id: &str, tasks: &[&str]) -> HookEvent {
+fn task_notification(prompt_id: &str, tasks: &[&str]) -> AgentHook {
     let prompt = tasks
         .iter()
         .map(|task| {
@@ -5516,30 +5574,36 @@ fn task_notification(prompt_id: &str, tasks: &[&str]) -> HookEvent {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    HookEvent {
-        prompt_id: Some(prompt_id.into()),
-        prompt: Some(prompt),
-        ..hook("UserPromptSubmit")
-    }
+    with_fields(
+        &(hook("UserPromptSubmit")),
+        json!({
+            "prompt_id": prompt_id,
+            "prompt": prompt,
+        }),
+    )
 }
 
 /// A turn confirmation, with whether Claude's registry still showed background work.
-fn claude_stop(prompt_id: &str, message: &str, background: bool) -> HookEvent {
-    HookEvent {
-        prompt_id: Some(prompt_id.into()),
-        last_assistant_message: Some(message.into()),
-        claude_background: Some(background),
-        ..hook("Stop")
-    }
+fn claude_stop(prompt_id: &str, message: &str, background: bool) -> AgentHook {
+    with_fields(
+        &(hook("Stop")),
+        json!({
+            "prompt_id": prompt_id,
+            "last_assistant_message": message,
+            "_yinz_claude_background": background,
+        }),
+    )
 }
 
 /// The background watch of `prompt_id`'s turn reporting Claude's registry idle.
-fn background_idle(prompt_id: &str) -> HookEvent {
-    HookEvent {
-        prompt_id: Some(prompt_id.into()),
-        claude_background: Some(false),
-        ..hook(yinz_types::agent::CLAUDE_BACKGROUND_IDLE)
-    }
+fn background_idle(prompt_id: &str) -> AgentHook {
+    with_fields(
+        &(hook(yinz_types::agent::CLAUDE_BACKGROUND_IDLE)),
+        json!({
+            "prompt_id": prompt_id,
+            "_yinz_claude_background": false,
+        }),
+    )
 }
 
 /// Prompt Claude and confirm a turn, possibly leaving background work running.
@@ -5581,10 +5645,12 @@ fn a_notification_after_adoption_can_confirm_its_completed_turn() {
         report_kind(
             &mut screen,
             "claude",
-            HookEvent {
-                claude_turn_complete: None,
-                ..claude_stop("notification", "Finished after restart.", false)
-            },
+            with_fields(
+                &(claude_stop("notification", "Finished after restart.", false)),
+                json!({
+                    "_yinz_claude_turn_complete": null,
+                }),
+            ),
         );
         assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Busy);
 
@@ -5629,10 +5695,12 @@ fn background_work_is_reported_and_an_idle_wait_returns_its_final_answer() {
             report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    claude_turn_complete: None,
-                    ..claude_stop(prompt_id, text, working)
-                },
+                with_fields(
+                    &(claude_stop(prompt_id, text, working)),
+                    json!({
+                        "_yinz_claude_turn_complete": null,
+                    }),
+                ),
             );
             assert!(replies(&messages, CLIENT).is_empty());
             report_kind(&mut screen, "claude", claude_stop(prompt_id, text, working));
@@ -5892,18 +5960,24 @@ fn registry_idle_ends_only_the_background_work_of_its_own_turn() {
         // Another turn's watch, a worker, or a replayed archive cannot end it.
         for stale in [
             background_idle("older"),
-            HookEvent {
-                agent_id: Some("worker".into()),
-                ..background_idle("prompt")
-            },
-            HookEvent {
-                archive_only: true,
-                ..background_idle("prompt")
-            },
-            HookEvent {
-                session_id: "other".into(),
-                ..background_idle("prompt")
-            },
+            with_fields(
+                &(background_idle("prompt")),
+                json!({
+                    "agent_id": "worker",
+                }),
+            ),
+            with_fields(
+                &(background_idle("prompt")),
+                json!({
+                    "archive_only": true,
+                }),
+            ),
+            with_fields(
+                &(background_idle("prompt")),
+                json!({
+                    "session_id": "other",
+                }),
+            ),
         ] {
             report_kind(&mut screen, "claude", stale);
             assert!(replies(&messages, CLIENT).is_empty());
@@ -5928,10 +6002,12 @@ fn a_newer_turn_confirmation_replaces_older_background_status() {
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            prompt_id: Some("next".into()),
-            ..hook("UserPromptSubmit")
-        },
+        with_fields(
+            &(hook("UserPromptSubmit")),
+            json!({
+                "prompt_id": "next",
+            }),
+        ),
     );
     // The older watch reporting idle cannot hide work the newer turn left running.
     report_kind(&mut screen, "claude", claude_stop("next", "NEXT", true));
@@ -5951,18 +6027,22 @@ fn a_newer_turn_confirmation_replaces_older_background_status() {
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            prompt_id: Some("third".into()),
-            ..hook("UserPromptSubmit")
-        },
+        with_fields(
+            &(hook("UserPromptSubmit")),
+            json!({
+                "prompt_id": "third",
+            }),
+        ),
     );
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            claude_background: None,
-            ..claude_stop("third", "THIRD", false)
-        },
+        with_fields(
+            &(claude_stop("third", "THIRD", false)),
+            json!({
+                "_yinz_claude_background": null,
+            }),
+        ),
     );
     let status = screen.agent_status_for_test();
     assert_eq!(status.agent.state, AgentState::Idle);
@@ -5984,10 +6064,12 @@ fn an_idle_wait_returns_the_last_completed_turn_and_a_new_prompt_clears_it() {
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            prompt_id: Some("next".into()),
-            ..hook("UserPromptSubmit")
-        },
+        with_fields(
+            &(hook("UserPromptSubmit")),
+            json!({
+                "prompt_id": "next",
+            }),
+        ),
     );
     replies(&messages, CLIENT);
     assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Busy);
@@ -6011,10 +6093,12 @@ fn a_failed_notification_confirmation_ends_only_that_turn() {
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            claude_turn_complete: Some(false),
-            ..claude_stop("notification", "", false)
-        },
+        with_fields(
+            &(claude_stop("notification", "", false)),
+            json!({
+                "_yinz_claude_turn_complete": false,
+            }),
+        ),
     );
     // An observer timeout cannot certify that background processing finished.
     let status = screen.agent_status_for_test();
@@ -6028,12 +6112,14 @@ fn a_failed_notification_confirmation_ends_only_that_turn() {
     assert!(recovered.agents[0].ready);
 }
 
-fn muse_bootstrap(ready: bool) -> HookEvent {
-    HookEvent {
-        session_id: String::new(),
-        muse_hooks_ready: Some(ready),
-        ..hook("SessionStart")
-    }
+fn muse_bootstrap(ready: bool) -> AgentHook {
+    with_fields(
+        &(hook("SessionStart")),
+        json!({
+            "session_id": "",
+            "_yinz_muse_hooks_ready": ready,
+        }),
+    )
 }
 
 /// Muse speaks no session id until its first turn begins, so the launcher's verified
@@ -6105,10 +6191,12 @@ fn muse_bootstrap_without_verification_proves_nothing() {
     report_kind(
         &mut screen,
         "muse",
-        HookEvent {
-            session_id: String::new(),
-            ..hook("SessionStart")
-        },
+        with_fields(
+            &(hook("SessionStart")),
+            json!({
+                "session_id": "",
+            }),
+        ),
     );
     screen.agent_control(wait(AgentState::Idle), CLIENT);
     assert!(replies(&messages, CLIENT).is_empty());
@@ -6412,9 +6500,9 @@ fn agy_blocking_stop_and_continuation_cannot_finish_a_prompt() {
         finish_paste(&writes);
         report_kind(&mut screen, "agy", hook("UserPromptSubmit"));
         let mut stop = hook("Stop");
-        stop.agy_turn_complete = None;
-        stop.prompt_id = None;
-        stop.last_assistant_message = Some("FIRST. BLOCKME".into());
+        stop.agy_mut().turn_complete = None.into();
+        stop.envelope.prompt_id = None.into();
+        stop.message_mut().last_assistant_message = (Some("FIRST. BLOCKME".into())).into();
         // Replay an old installed reporter's Idle state.
         let mut old_idle = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         old_idle.state = AgentState::Idle;
@@ -6434,12 +6522,12 @@ fn agy_blocking_stop_and_continuation_cannot_finish_a_prompt() {
         report_kind(&mut screen, "agy", hook("PreInvocation"));
         report_kind(&mut screen, "agy", hook("PostToolUse"));
         let mut confirmation = hook("Stop");
-        confirmation.prompt_id = Some("old".into());
-        confirmation.last_assistant_message = Some("OLD".into());
+        confirmation.envelope.prompt_id = (Some("old".into())).into();
+        confirmation.message_mut().last_assistant_message = (Some("OLD".into())).into();
         report_kind(&mut screen, "agy", confirmation.clone());
         assert!(replies(&messages, CLIENT).is_empty());
-        confirmation.prompt_id = Some("prompt".into());
-        confirmation.last_assistant_message = Some("SECOND".into());
+        confirmation.envelope.prompt_id = (Some("prompt".into())).into();
+        confirmation.message_mut().last_assistant_message = (Some("SECOND".into())).into();
         report_kind(&mut screen, "agy", confirmation.clone());
         let completed = replies(&messages, CLIENT).pop().unwrap();
         assert_eq!(completed.outcome, AgentOutcome::Completed);
@@ -6452,7 +6540,7 @@ fn agy_blocking_stop_and_continuation_cannot_finish_a_prompt() {
         screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
         finish_paste(&writes);
         let mut next = hook("UserPromptSubmit");
-        next.prompt_id = Some("next".into());
+        next.envelope.prompt_id = (Some("next".into())).into();
         report_kind(&mut screen, "agy", next);
         report_kind(&mut screen, "agy", hook("UserPromptSubmit"));
         report_kind(&mut screen, "agy", hook("Stop"));
@@ -6471,7 +6559,7 @@ fn agy_confirmation_failure_retains_the_uncertain_submission_claim() {
     finish_paste(&writes);
     report_kind(&mut screen, "agy", hook("UserPromptSubmit"));
     let mut unavailable = hook("Stop");
-    unavailable.agy_turn_complete = Some(false);
+    unavailable.agy_mut().turn_complete = (Some(false)).into();
     report_kind(&mut screen, "agy", unavailable);
     let response = replies(&messages, CLIENT).pop().unwrap();
     assert_eq!(response.outcome, AgentOutcome::StatusUnavailable);
@@ -6508,13 +6596,13 @@ fn agy_subsequent_prompt_is_admitted_and_acknowledged() {
     screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
     finish_paste(&writes);
     let mut submit1 = hook("UserPromptSubmit");
-    submit1.prompt_id = Some("conv:1".into());
+    submit1.envelope.prompt_id = (Some("conv:1".into())).into();
     report_kind(&mut screen, "agy", submit1);
 
     let mut stop1 = hook("Stop");
-    stop1.prompt_id = Some("conv:1".into());
-    stop1.agy_turn_complete = Some(true);
-    stop1.last_assistant_message = Some("turn 1 complete".into());
+    stop1.envelope.prompt_id = (Some("conv:1".into())).into();
+    stop1.agy_mut().turn_complete = (Some(true)).into();
+    stop1.message_mut().last_assistant_message = (Some("turn 1 complete".into())).into();
     report_kind(&mut screen, "agy", stop1);
 
     let reply1 = replies(&messages, CLIENT).pop().unwrap();
@@ -6526,13 +6614,13 @@ fn agy_subsequent_prompt_is_admitted_and_acknowledged() {
     screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
     finish_paste(&writes);
     let mut submit2 = hook("UserPromptSubmit");
-    submit2.prompt_id = Some("conv:2".into());
+    submit2.envelope.prompt_id = (Some("conv:2".into())).into();
     report_kind(&mut screen, "agy", submit2);
 
     let mut stop2 = hook("Stop");
-    stop2.prompt_id = Some("conv:2".into());
-    stop2.agy_turn_complete = Some(true);
-    stop2.last_assistant_message = Some("turn 2 complete".into());
+    stop2.envelope.prompt_id = (Some("conv:2".into())).into();
+    stop2.agy_mut().turn_complete = (Some(true)).into();
+    stop2.message_mut().last_assistant_message = (Some("turn 2 complete".into())).into();
     report_kind(&mut screen, "agy", stop2);
 
     let reply2 = replies(&messages, CLIENT).pop().unwrap();
@@ -6547,14 +6635,14 @@ fn agy_switched_conversation_is_admitted_and_acknowledged() {
 
     // Turn 1 on conv-1
     let mut submit1 = hook("UserPromptSubmit");
-    submit1.session_id = "conv-1".into();
-    submit1.prompt_id = Some("conv-1:1".into());
+    submit1.envelope.session_id = Some("conv-1".into());
+    submit1.envelope.prompt_id = (Some("conv-1:1".into())).into();
     report_kind(&mut screen, "agy", submit1);
 
     let mut stop1 = hook("Stop");
-    stop1.session_id = "conv-1".into();
-    stop1.prompt_id = Some("conv-1:1".into());
-    stop1.agy_turn_complete = Some(true);
+    stop1.envelope.session_id = Some("conv-1".into());
+    stop1.envelope.prompt_id = (Some("conv-1:1".into())).into();
+    stop1.agy_mut().turn_complete = (Some(true)).into();
     report_kind(&mut screen, "agy", stop1.clone());
 
     screen.agent_control(
@@ -6576,14 +6664,14 @@ fn agy_switched_conversation_is_admitted_and_acknowledged() {
     // Conversation switches to conv-2: new prompt establishes identity
     // (previously discarded by the conversation check in ignore_agy_confirmation)
     let mut submit2 = hook("UserPromptSubmit");
-    submit2.session_id = "conv-2".into();
-    submit2.prompt_id = Some("conv-2:1".into());
+    submit2.envelope.session_id = Some("conv-2".into());
+    submit2.envelope.prompt_id = (Some("conv-2:1".into())).into();
     report_kind(&mut screen, "agy", submit2);
 
     let mut stop2 = hook("Stop");
-    stop2.session_id = "conv-2".into();
-    stop2.prompt_id = Some("conv-2:1".into());
-    stop2.agy_turn_complete = Some(true);
+    stop2.envelope.session_id = Some("conv-2".into());
+    stop2.envelope.prompt_id = (Some("conv-2:1".into())).into();
+    stop2.agy_mut().turn_complete = (Some(true)).into();
     report_kind(&mut screen, "agy", stop2);
 
     screen.agent_control(
@@ -6611,14 +6699,14 @@ fn agy_switched_conversation_is_admitted_and_acknowledged() {
 
     // Normal subsequent submission on conv-2 is admitted and acknowledged
     let mut submit3 = hook("UserPromptSubmit");
-    submit3.session_id = "conv-2".into();
-    submit3.prompt_id = Some("conv-2:2".into());
+    submit3.envelope.session_id = Some("conv-2".into());
+    submit3.envelope.prompt_id = (Some("conv-2:2".into())).into();
     report_kind(&mut screen, "agy", submit3);
 
     let mut stop3 = hook("Stop");
-    stop3.session_id = "conv-2".into();
-    stop3.prompt_id = Some("conv-2:2".into());
-    stop3.agy_turn_complete = Some(true);
+    stop3.envelope.session_id = Some("conv-2".into());
+    stop3.envelope.prompt_id = (Some("conv-2:2".into())).into();
+    stop3.agy_mut().turn_complete = (Some(true)).into();
     report_kind(&mut screen, "agy", stop3);
 
     screen.agent_control(
@@ -6650,8 +6738,8 @@ fn agy_confirmations_require_nonempty_matching_identities() {
         ("conversation", Some("stale")),
     ] {
         let mut confirmation = hook("Stop");
-        confirmation.session_id = conversation.into();
-        confirmation.prompt_id = prompt.map(str::to_owned);
+        confirmation.envelope.session_id = Some(conversation.into());
+        confirmation.envelope.prompt_id = (prompt.map(str::to_owned)).into();
         report_kind(&mut screen, "agy", confirmation);
     }
     screen.agent_control(wait(AgentState::Idle), CLIENT);
@@ -6695,7 +6783,7 @@ fn cli_pi_new_restores_readiness() {
         // A wait issued before the new conversation starts waits for it.
         screen.agent_control(wait(AgentState::Idle), CLIENT);
         assert!(replies(&messages, CLIENT).is_empty());
-        report_kind(&mut screen, "pi", HookEvent { ..clear_start() });
+        report_kind(&mut screen, "pi", with_fields(&(clear_start()), json!({})));
         let waited = replies(&messages, CLIENT).pop().unwrap();
         assert_eq!(waited.outcome, AgentOutcome::Ok);
         assert_eq!(
@@ -6710,10 +6798,12 @@ fn cli_pi_new_restores_readiness() {
             report_kind(
                 &mut screen,
                 "pi",
-                HookEvent {
-                    session_id: "cleared-conversation".into(),
-                    ..hook(name)
-                },
+                with_fields(
+                    &(hook(name)),
+                    json!({
+                        "session_id": "cleared-conversation",
+                    }),
+                ),
             );
         }
         let completed = replies(&messages, CLIENT).pop().unwrap();
@@ -6762,10 +6852,12 @@ fn pi_normalized_prompt_completes_and_allows_another_prompt() {
         report_kind(
             &mut screen,
             "pi",
-            HookEvent {
-                prompt: Some(received.into()),
-                ..hook("UserPromptSubmit")
-            },
+            with_fields(
+                &(hook("UserPromptSubmit")),
+                json!({
+                    "prompt": received,
+                }),
+            ),
         );
         assert!(replies(&messages, CLIENT).is_empty());
         report_kind(&mut screen, "pi", hook("Stop"));
@@ -6826,10 +6918,12 @@ fn pi_early_startup_dialog_consumes_only_its_answer() {
             report_kind(
                 &mut screen,
                 "pi",
-                HookEvent {
-                    turn_id: None,
-                    ..hook(name)
-                },
+                with_fields(
+                    &(hook(name)),
+                    json!({
+                        "turn_id": null,
+                    }),
+                ),
             );
         }
         screen.agent_control(wait(AgentState::Idle), CLIENT);
@@ -6845,11 +6939,13 @@ fn pi_early_startup_dialog_consumes_only_its_answer() {
         report_kind(
             &mut screen,
             "pi",
-            HookEvent {
-                source: Some("idle".into()),
-                turn_id: None,
-                ..hook("ElicitationResult")
-            },
+            with_fields(
+                &(hook("ElicitationResult")),
+                json!({
+                    "source": "idle",
+                    "turn_id": null,
+                }),
+            ),
         );
         // Pi now reaches Yinz's actual startup handler.
         report_kind(&mut screen, "pi", hook("SessionStart"));
@@ -6873,10 +6969,12 @@ fn pi_dialog_before_submit_keeps_claim_and_consumes_only_its_answer() {
         report_kind(
             &mut screen,
             "pi",
-            HookEvent {
-                turn_id: None,
-                ..hook("Elicitation")
-            },
+            with_fields(
+                &(hook("Elicitation")),
+                json!({
+                    "turn_id": null,
+                }),
+            ),
         );
         let result = replies(&messages, CLIENT).pop().unwrap();
         assert_eq!(result.outcome, AgentOutcome::NeedsInput);
@@ -6893,11 +6991,13 @@ fn pi_dialog_before_submit_keeps_claim_and_consumes_only_its_answer() {
         report_kind(
             &mut screen,
             "pi",
-            HookEvent {
-                turn_id: None,
-                source: Some("idle".into()),
-                ..hook("ElicitationResult")
-            },
+            with_fields(
+                &(hook("ElicitationResult")),
+                json!({
+                    "turn_id": null,
+                    "source": "idle",
+                }),
+            ),
         );
         // The idle dialog result cannot release the pending submission.
         screen.agent_control_with_clear(prompt(false), ClientId::new(2), &writes);
@@ -6911,10 +7011,12 @@ fn pi_dialog_before_submit_keeps_claim_and_consumes_only_its_answer() {
         report_kind(
             &mut screen,
             "pi",
-            HookEvent {
-                turn_id: Some("stale".into()),
-                ..hook("Stop")
-            },
+            with_fields(
+                &(hook("Stop")),
+                json!({
+                    "turn_id": "stale",
+                }),
+            ),
         );
         report_kind(&mut screen, "pi", hook("Stop"));
         assert!(
@@ -6955,17 +7057,19 @@ fn pi_unverified_dialog_keys_cannot_acquire_prompt_correlation() {
         if case == "manual-before" {
             screen.agent_write_for_test();
         }
-        let mut dialog = HookEvent {
-            turn_id: None,
-            ..hook("Elicitation")
-        };
+        let mut dialog = with_fields(
+            &(hook("Elicitation")),
+            json!({
+                "turn_id": null,
+            }),
+        );
         match case {
-            "stale-turn" => dialog.turn_id = Some("stale".into()),
-            "empty-turn" => dialog.turn_id = Some(String::new()),
-            "conversation" => dialog.session_id = "other".into(),
+            "stale-turn" => dialog.envelope.turn_id = (Some("stale".into())).into(),
+            "empty-turn" => dialog.envelope.turn_id = (Some(String::new())).into(),
+            "conversation" => dialog.envelope.session_id = Some("other".into()),
             "nonhuman" => {
-                dialog.hook_event_name = "PermissionRequest".into();
-                dialog.approvals_reviewer = Some("auto_review".into());
+                dialog.envelope.hook_event_name = "PermissionRequest".into();
+                dialog.notification_mut().approvals_reviewer = (Some("auto_review".into())).into();
             },
             _ => {},
         }
@@ -7052,10 +7156,12 @@ fn pi_needs_hooks_and_restores_idle_after_an_idle_dialog_or_compaction() {
         report_kind(
             &mut screen,
             "pi",
-            HookEvent {
-                source: Some("idle".into()),
-                ..hook(end)
-            },
+            with_fields(
+                &(hook(end)),
+                json!({
+                    "source": "idle",
+                }),
+            ),
         );
         screen.agent_control(wait(AgentState::Idle), CLIENT);
         let result = replies(&messages, CLIENT).pop().unwrap();
@@ -7092,10 +7198,12 @@ fn a_codex_plan_prompt_keeps_the_turn_complete_and_the_next_hook_clears_waiting(
     assert!(replies(&messages, CLIENT).is_empty());
     report(
         &mut screen,
-        HookEvent {
-            turn_id: Some("next".into()),
-            ..hook("UserPromptSubmit")
-        },
+        with_fields(
+            &(hook("UserPromptSubmit")),
+            json!({
+                "turn_id": "next",
+            }),
+        ),
     );
     let agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
     assert_eq!(agent.state, AgentState::Busy);
@@ -7233,10 +7341,12 @@ fn submission_wait_preserves_failure_after_permission_and_later_turns() {
         report_kind(
             &mut screen,
             kind,
-            HookEvent {
-                turn_id: turn_id.clone(),
-                ..hook("UserPromptSubmit")
-            },
+            with_fields(
+                &(hook("UserPromptSubmit")),
+                json!({
+                    "turn_id": turn_id.clone(),
+                }),
+            ),
         );
         report_kind(&mut screen, kind, permission_wait(kind));
         let waiting = replies(&messages, CLIENT).pop().unwrap();
@@ -7258,11 +7368,13 @@ fn submission_wait_preserves_failure_after_permission_and_later_turns() {
         report_kind(
             &mut screen,
             kind,
-            HookEvent {
-                turn_id: turn_id.clone(),
-                last_assistant_message: Some("provider failed".into()),
-                ..hook("StopFailure")
-            },
+            with_fields(
+                &(hook("StopFailure")),
+                json!({
+                    "turn_id": turn_id.clone(),
+                    "last_assistant_message": "provider failed",
+                }),
+            ),
         );
         let failed = replies(&messages, CLIENT).pop().unwrap();
         assert_eq!(failed.outcome, AgentOutcome::Failed, "{kind}");
@@ -7278,12 +7390,14 @@ fn submission_wait_preserves_failure_after_permission_and_later_turns() {
             report_kind(
                 &mut screen,
                 kind,
-                HookEvent {
-                    prompt_id: Some("second-prompt".into()),
-                    turn_id: Some("second-turn".into()),
-                    last_assistant_message: Some("second succeeded".into()),
-                    ..hook(name)
-                },
+                with_fields(
+                    &(hook(name)),
+                    json!({
+                        "prompt_id": "second-prompt",
+                        "turn_id": "second-turn",
+                        "last_assistant_message": "second succeeded",
+                    }),
+                ),
             );
         }
         assert_eq!(
@@ -7347,10 +7461,12 @@ fn submission_wait_survives_timeout_and_disconnect_without_resubmitting() {
         }
         report(
             &mut screen,
-            HookEvent {
-                last_assistant_message: Some("late completion".into()),
-                ..hook("Stop")
-            },
+            with_fields(
+                &(hook("Stop")),
+                json!({
+                    "last_assistant_message": "late completion",
+                }),
+            ),
         );
         let completed = replies(&messages, observer).pop().unwrap();
         assert_eq!(completed.outcome, AgentOutcome::Completed, "{ending}");
@@ -7409,10 +7525,12 @@ fn submission_history_is_bounded_and_closing_a_pane_releases_it() {
         for name in ["UserPromptSubmit", "Stop"] {
             report(
                 &mut screen,
-                HookEvent {
-                    turn_id: Some(format!("turn-{index}")),
-                    ..hook(name)
-                },
+                with_fields(
+                    &(hook(name)),
+                    json!({
+                        "turn_id": format!("turn-{index}"),
+                    }),
+                ),
             );
         }
         assert_eq!(
@@ -7468,10 +7586,12 @@ fn submission_wait_checks_conversation_pins_and_unknown_ids() {
     report(&mut screen, hook("Stop"));
     report(
         &mut screen,
-        HookEvent {
-            session_id: "replacement".into(),
-            ..hook("SessionStart")
-        },
+        with_fields(
+            &(hook("SessionStart")),
+            json!({
+                "session_id": "replacement",
+            }),
+        ),
     );
     screen.agent_control(
         AgentRequest::WaitTurn {
@@ -7569,10 +7689,12 @@ fn literal_claude_notification_xml_is_a_caller_turn() {
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            prompt: Some(text.into()),
-            ..hook("UserPromptSubmit")
-        },
+        with_fields(
+            &(hook("UserPromptSubmit")),
+            json!({
+                "prompt": text,
+            }),
+        ),
     );
     report_kind(
         &mut screen,
@@ -7662,18 +7784,22 @@ fn plugin_agent_input_uses_declared_bytes_delay_and_correlated_hooks() {
     report_kind(
         &mut screen,
         kind,
-        HookEvent {
-            prompt: Some("Instructions: review\rcode".into()),
-            ..hook("UserPromptSubmit")
-        },
+        with_fields(
+            &(hook("UserPromptSubmit")),
+            json!({
+                "prompt": "Instructions: review\rcode",
+            }),
+        ),
     );
     report_kind(
         &mut screen,
         kind,
-        HookEvent {
-            turn_id: Some("old".into()),
-            ..hook("Stop")
-        },
+        with_fields(
+            &(hook("Stop")),
+            json!({
+                "turn_id": "old",
+            }),
+        ),
     );
     assert!(replies(&messages, CLIENT).is_empty());
     report_kind(&mut screen, kind, hook("Stop"));
@@ -8698,10 +8824,12 @@ fn warped_codex_consumption_waits_for_parent_and_rejects_new_input() {
                         assert!(!destination.agent_status_for_test().status_available);
                         report(
                             &mut destination,
-                            HookEvent {
-                                agent_id: Some("worker".into()),
-                                ..hook("Stop")
-                            },
+                            with_fields(
+                                &(hook("Stop")),
+                                json!({
+                                    "agent_id": "worker",
+                                }),
+                            ),
                         );
                         assert!(!destination.agent_status_for_test().status_available);
                         (destination, messages, writes)
@@ -8723,10 +8851,10 @@ fn warped_codex_consumption_waits_for_parent_and_rejects_new_input() {
                     }
                     let mut completion = hook(parent_hook);
                     if case == "conversation" {
-                        completion.session_id = "different".into();
+                        completion.envelope.session_id = Some("different".into());
                     }
                     if case == "unverified" {
-                        completion.codex_hooks_ready = Some(false);
+                        completion.codex_mut().hooks_ready = (Some(false)).into();
                     }
                     report(&mut destination, completion);
                     assert_eq!(
@@ -8755,10 +8883,12 @@ fn warped_codex_consumption_waits_for_parent_and_rejects_new_input() {
                         destination.refresh_agent_controls();
                         report(
                             &mut destination,
-                            HookEvent {
-                                turn_id: Some("next-turn".into()),
-                                ..hook("UserPromptSubmit")
-                            },
+                            with_fields(
+                                &(hook("UserPromptSubmit")),
+                                json!({
+                                    "turn_id": "next-turn",
+                                }),
+                            ),
                         );
                         assert_eq!(
                             replies(&messages, CLIENT).pop().unwrap().outcome,
@@ -10411,10 +10541,12 @@ fn live_hook_recency_is_shared_repeated_and_excludes_replay_and_display_updates(
     let at = screen.get_pane_info(PANE).unwrap().process.last_hook_at_ms;
     report(
         &mut screen,
-        HookEvent {
-            archive_only: true,
-            ..hook("PreCompact")
-        },
+        with_fields(
+            &(hook("PreCompact")),
+            json!({
+                "archive_only": true,
+            }),
+        ),
     );
     screen.with_pane(PANE, |pane| {
         pane.update_name("changed title");
@@ -10510,18 +10642,24 @@ fn hook_flash_includes_all_title_states_but_excludes_replay_ignored_and_mismatch
     report_kind(&mut screen, "agy", hook("UserPromptSubmit"));
     screen.core.pinned_now = Some(start + Duration::from_millis(100));
     for event in [
-        HookEvent {
-            archive_only: true,
-            ..hook("PreCompact")
-        },
-        HookEvent {
-            prompt_id: Some("stale".into()),
-            ..hook("Stop")
-        },
-        HookEvent {
-            session_id: "other".into(),
-            ..hook("PreCompact")
-        },
+        with_fields(
+            &(hook("PreCompact")),
+            json!({
+                "archive_only": true,
+            }),
+        ),
+        with_fields(
+            &(hook("Stop")),
+            json!({
+                "prompt_id": "stale",
+            }),
+        ),
+        with_fields(
+            &(hook("PreCompact")),
+            json!({
+                "session_id": "other",
+            }),
+        ),
     ] {
         report_state(&mut screen, "agy", event, AgentReportState::Unchanged);
         let pane = screen.get_pane_info(PANE).unwrap();
@@ -10837,20 +10975,24 @@ fn hook_flash_idle_hooks_restart_title_deadline_without_arming_palette() {
     }
 }
 
-fn claude_worker(name: &str, id: &str) -> HookEvent {
-    HookEvent {
-        agent_id: Some(id.into()),
-        tool_use_id: matches!(name, "PreToolUse" | "PostToolUse").then(|| format!("input-{id}")),
-        ..hook(name)
-    }
+fn claude_worker(name: &str, id: &str) -> AgentHook {
+    with_fields(
+        &(hook(name)),
+        json!({
+            "agent_id": id,
+            "tool_use_id": matches!(name, "PreToolUse" | "PostToolUse").then(|| format!("input-{id}")),
+        }),
+    )
 }
 
-fn claude_worker_input(name: &str, task: &str, tool: Option<&str>) -> HookEvent {
-    HookEvent {
-        tool_name: Some("AskUserQuestion".into()),
-        tool_use_id: tool.map(str::to_owned),
-        ..claude_worker(name, task)
-    }
+fn claude_worker_input(name: &str, task: &str, tool: Option<&str>) -> AgentHook {
+    with_fields(
+        &(claude_worker(name, task)),
+        json!({
+            "tool_name": "AskUserQuestion",
+            "tool_use_id": tool.map(str::to_owned),
+        }),
+    )
 }
 
 #[test]
@@ -10884,14 +11026,18 @@ fn claude_worker_waits_release_only_the_matching_tool() {
             claude_worker_input(asking, task, Some("question-1")),
             claude_worker_input(release, task, Some("question-1")),
             claude_worker_input(release, task, None),
-            HookEvent {
-                session_id: "foreign".into(),
-                ..claude_worker_input(release, task, Some("question-2"))
-            },
-            HookEvent {
-                archive_only: true,
-                ..claude_worker_input(release, task, Some("question-2"))
-            },
+            with_fields(
+                &(claude_worker_input(release, task, Some("question-2"))),
+                json!({
+                    "session_id": "foreign",
+                }),
+            ),
+            with_fields(
+                &(claude_worker_input(release, task, Some("question-2"))),
+                json!({
+                    "archive_only": true,
+                }),
+            ),
             // A release received before its wait must suppress that late wait.
             claude_worker_input(asking, task, Some("question-1")),
         ] {
@@ -11017,16 +11163,18 @@ fn claude_worker_stop_archives_without_publishing_idle_or_clearing_waits() {
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            tool_name: Some("AskUserQuestion".into()),
-            ..claude_worker("PreToolUse", "worker")
-        },
+        with_fields(
+            &(claude_worker("PreToolUse", "worker")),
+            json!({
+                "tool_name": "AskUserQuestion",
+            }),
+        ),
     );
     let (sender, plugins) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
     let mut stop = claude_worker("SubagentStop", "worker");
-    stop.agent_type = Some("reviewer".into());
-    stop.last_assistant_message = Some("worker report".into());
+    stop.envelope.agent_type = (Some("reviewer".into())).into();
+    stop.message_mut().last_assistant_message = (Some("worker report".into())).into();
     report_kind(&mut screen, "claude", stop);
     assert_eq!(
         screen.agent_status_for_test().agent.state,
@@ -11049,17 +11197,14 @@ fn claude_worker_stop_archives_without_publishing_idle_or_clearing_waits() {
         .into_iter()
         .find_map(|event| match event {
             Event::AgentEvent(event) => {
-                Some(serde_json::from_str::<HookEvent>(&event.raw).unwrap())
+                Some(serde_json::from_str::<AgentHook>(&event.raw).unwrap())
             },
             _ => None,
         })
         .unwrap();
-    assert!(archived.archive_only);
-    assert_eq!(
-        archived.last_assistant_message.as_deref(),
-        Some("worker report")
-    );
-    assert_eq!(archived.agent_type.as_deref(), Some("reviewer"));
+    assert!(archived.archive_only());
+    assert_eq!(archived.last_assistant_message(), Some("worker report"));
+    assert_eq!(archived.agent_type(), Some("reviewer"));
 }
 
 fn steering_prompt(id: &str) -> AgentRequest {
@@ -11074,12 +11219,14 @@ fn steering_prompt(id: &str) -> AgentRequest {
     }
 }
 
-fn steering_ack(id: &str) -> HookEvent {
-    HookEvent {
-        prompt_id: Some(id.into()),
-        prompt: Some("steer".into()),
-        ..hook("UserPromptSubmit")
-    }
+fn steering_ack(id: &str) -> AgentHook {
+    with_fields(
+        &(hook("UserPromptSubmit")),
+        json!({
+            "prompt_id": id,
+            "prompt": "steer",
+        }),
+    )
 }
 
 fn deliver_steering(
@@ -11156,10 +11303,12 @@ fn claude_background_and_notifications_publish_aggregate_activity_without_idle_e
         report_kind(
             &mut screen,
             "claude",
-            HookEvent {
-                tool_name: Some("AskUserQuestion".into()),
-                ..claude_worker("PreToolUse", "one")
-            },
+            with_fields(
+                &(claude_worker("PreToolUse", "one")),
+                json!({
+                    "tool_name": "AskUserQuestion",
+                }),
+            ),
         );
         assert_eq!(
             screen.agent_status_for_test().agent.state,
@@ -11186,10 +11335,12 @@ fn claude_worker_waits_and_foreign_events_preserve_the_underlying_parent() {
         report_kind(
             &mut screen,
             "claude",
-            HookEvent {
-                tool_name: Some("AskUserQuestion".into()),
-                ..claude_worker("PreToolUse", "worker")
-            },
+            with_fields(
+                &(claude_worker("PreToolUse", "worker")),
+                json!({
+                    "tool_name": "AskUserQuestion",
+                }),
+            ),
         );
         assert_eq!(
             screen.agent_status_for_test().agent.state,
@@ -11199,10 +11350,12 @@ fn claude_worker_waits_and_foreign_events_preserve_the_underlying_parent() {
         report_kind(
             &mut screen,
             "claude",
-            HookEvent {
-                session_id: "foreign".into(),
-                ..claude_worker("SubagentStop", "worker")
-            },
+            with_fields(
+                &(claude_worker("SubagentStop", "worker")),
+                json!({
+                    "session_id": "foreign",
+                }),
+            ),
         );
         assert_eq!(
             screen.agent_status_for_test().agent.state,
@@ -11232,10 +11385,12 @@ fn claude_worker_waits_and_foreign_events_preserve_the_underlying_parent() {
         report_kind(
             &mut screen,
             "claude",
-            HookEvent {
-                session_id: "replacement".into(),
-                ..hook("SessionStart")
-            },
+            with_fields(
+                &(hook("SessionStart")),
+                json!({
+                    "session_id": "replacement",
+                }),
+            ),
         );
         report_kind(
             &mut screen,
@@ -11512,10 +11667,12 @@ fn claude_background_notifications_cannot_acknowledge_steering_or_hide_permissio
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            prompt_id: Some("notification".into()),
-            ..claude_permission_prompt()
-        },
+        with_fields(
+            &(claude_permission_prompt()),
+            json!({
+                "prompt_id": "notification",
+            }),
+        ),
     );
     assert_eq!(
         screen.agent_status_for_test().agent.state,
@@ -11524,10 +11681,12 @@ fn claude_background_notifications_cannot_acknowledge_steering_or_hide_permissio
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            prompt_id: Some("notification".into()),
-            ..hook("PostToolUse")
-        },
+        with_fields(
+            &(hook("PostToolUse")),
+            json!({
+                "prompt_id": "notification",
+            }),
+        ),
     );
     assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Busy);
     report_kind(
@@ -11597,10 +11756,12 @@ fn claude_late_uncertainty_is_retained_when_a_newer_steering_turn_completes() {
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            claude_turn_complete: Some(false),
-            ..claude_stop("prompt", "", false)
-        },
+        with_fields(
+            &(claude_stop("prompt", "", false)),
+            json!({
+                "_yinz_claude_turn_complete": false,
+            }),
+        ),
     );
     assert_eq!(
         replies(&messages, CLIENT)[0].outcome,
@@ -11687,10 +11848,12 @@ fn claude_overlapping_failures_only_finish_the_correlated_submission() {
         report_kind(
             &mut screen,
             "claude",
-            HookEvent {
-                prompt_id: older.then(|| "prompt".into()),
-                ..hook("StopFailure")
-            },
+            with_fields(
+                &(hook("StopFailure")),
+                json!({
+                    "prompt_id": older.then_some("prompt"),
+                }),
+            ),
         );
         let (failed, remaining, prompt_id, submission_id) = if older {
             (CLIENT, ClientId::new(2), "next", "next")
@@ -11728,10 +11891,12 @@ fn claude_uncorrelatable_failure_leaves_older_submissions_unresolved() {
         report_kind(
             &mut screen,
             "claude",
-            HookEvent {
-                prompt_id: None,
-                ..hook(name)
-            },
+            with_fields(
+                &(hook(name)),
+                json!({
+                    "prompt_id": null,
+                }),
+            ),
         );
     }
     assert!(replies(&messages, CLIENT).is_empty());
@@ -11751,12 +11916,14 @@ fn claude_resumed_workers_can_request_input_again() {
     for target in pane_targets() {
         let (mut screen, messages, _) = setup_on_target("claude", target);
         report_kind(&mut screen, "claude", hook("SessionStart"));
-        let mut question = HookEvent {
-            tool_name: Some("AskUserQuestion".into()),
-            ..claude_worker("PreToolUse", "worker")
-        };
+        let mut question = with_fields(
+            &(claude_worker("PreToolUse", "worker")),
+            json!({
+                "tool_name": "AskUserQuestion",
+            }),
+        );
         for run in ["first", "resumed"] {
-            question.tool_use_id = Some(format!("input-{run}"));
+            question.tool_mut().tool_use_id = (Some(format!("input-{run}"))).into();
             for _ in 0..2 {
                 report_kind(
                     &mut screen,
@@ -11783,10 +11950,12 @@ fn claude_resumed_workers_can_request_input_again() {
             report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    tool_use_id: question.tool_use_id.clone(),
-                    ..claude_worker("PostToolUse", "worker")
-                },
+                with_fields(
+                    &(claude_worker("PostToolUse", "worker")),
+                    json!({
+                        "tool_use_id": question.tool_use_id().map(str::to_owned),
+                    }),
+                ),
             );
             for _ in 0..2 {
                 report_kind(
@@ -11797,18 +11966,24 @@ fn claude_resumed_workers_can_request_input_again() {
                 assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Idle);
             }
             for stale in [
-                HookEvent {
-                    tool_use_id: question.tool_use_id.clone(),
-                    ..claude_worker("PostToolUse", "worker")
-                },
-                HookEvent {
-                    archive_only: true,
-                    ..claude_worker("SubagentStart", "worker")
-                },
-                HookEvent {
-                    session_id: "foreign".into(),
-                    ..claude_worker("SubagentStart", "worker")
-                },
+                with_fields(
+                    &(claude_worker("PostToolUse", "worker")),
+                    json!({
+                        "tool_use_id": question.tool_use_id().map(str::to_owned),
+                    }),
+                ),
+                with_fields(
+                    &(claude_worker("SubagentStart", "worker")),
+                    json!({
+                        "archive_only": true,
+                    }),
+                ),
+                with_fields(
+                    &(claude_worker("SubagentStart", "worker")),
+                    json!({
+                        "session_id": "foreign",
+                    }),
+                ),
             ] {
                 report_kind(&mut screen, "claude", stale);
                 assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Idle);
@@ -11953,10 +12128,12 @@ fn notification_permission_wait_clears_only_after_delivered_enter() {
         report_kind(
             &mut screen,
             "claude",
-            HookEvent {
-                prompt_id: Some("notification".into()),
-                ..claude_permission_prompt()
-            },
+            with_fields(
+                &(claude_permission_prompt()),
+                json!({
+                    "prompt_id": "notification",
+                }),
+            ),
         );
         assert_eq!(
             screen.agent_status_for_test().agent.state,
@@ -11988,12 +12165,14 @@ fn notification_permission_wait_clears_only_after_delivered_enter() {
             .terminal_mut()
             .unwrap()
             .set_suspended(false);
-        let worker = HookEvent {
-            agent_id: Some("worker".into()),
-            tool_use_id: Some("worker-question".into()),
-            tool_name: Some("AskUserQuestion".into()),
-            ..hook("PreToolUse")
-        };
+        let worker = with_fields(
+            &(hook("PreToolUse")),
+            json!({
+                "agent_id": "worker",
+                "tool_use_id": "worker-question",
+                "tool_name": "AskUserQuestion",
+            }),
+        );
         if cli {
             report_kind(&mut screen, "claude", worker.clone());
         }
@@ -12006,10 +12185,12 @@ fn notification_permission_wait_clears_only_after_delivered_enter() {
             report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    hook_event_name: "PostToolUse".into(),
-                    ..worker
-                },
+                with_fields(
+                    &worker,
+                    json!({
+                        "hook_event_name": "PostToolUse",
+                    }),
+                ),
             );
         }
         assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Busy);
@@ -12023,12 +12204,14 @@ fn notification_permission_wait_clears_only_after_delivered_enter() {
     }
 }
 
-fn claude_background_permission_request(name: &str) -> HookEvent {
-    HookEvent {
-        tool_name: Some("Bash".into()),
-        tool_use_id: Some("worker-bash".into()),
-        ..claude_worker(name, "worker")
-    }
+fn claude_background_permission_request(name: &str) -> AgentHook {
+    with_fields(
+        &(claude_worker(name, "worker")),
+        json!({
+            "tool_name": "Bash",
+            "tool_use_id": "worker-bash",
+        }),
+    )
 }
 
 fn claude_background_permission_wait(screen: &mut Screen, caller_id: bool) {
@@ -12040,10 +12223,12 @@ fn claude_background_permission_wait(screen: &mut Screen, caller_id: bool) {
     report_kind(
         screen,
         "claude",
-        HookEvent {
-            prompt_id: caller_id.then(|| "prompt".into()),
-            ..claude_permission_prompt()
-        },
+        with_fields(
+            &(claude_permission_prompt()),
+            json!({
+                "prompt_id": caller_id.then_some("prompt"),
+            }),
+        ),
     );
     assert_eq!(
         screen.agent_status_for_test().agent.state,
@@ -12234,10 +12419,12 @@ fn claude_background_permission_unconfirmed_callers_remain_busy_after_approval()
                 report_kind(
                     &mut screen,
                     "claude",
-                    HookEvent {
-                        claude_turn_complete: Some(complete),
-                        ..claude_stop("prompt", "still working", true)
-                    },
+                    with_fields(
+                        &(claude_stop("prompt", "still working", true)),
+                        json!({
+                            "_yinz_claude_turn_complete": complete,
+                        }),
+                    ),
                 );
             }
             claude_background_permission_wait(&mut screen, true);
@@ -12274,10 +12461,12 @@ fn claude_background_permission_new_callers_invalidate_old_completion_evidence()
                 if recovered {
                     recovered_prompt("newer", "prompt")
                 } else {
-                    HookEvent {
-                        prompt_id: Some("newer".into()),
-                        ..hook("UserPromptSubmit")
-                    }
+                    with_fields(
+                        &(hook("UserPromptSubmit")),
+                        json!({
+                            "prompt_id": "newer",
+                        }),
+                    )
                 },
             );
             if recovered {
@@ -12289,10 +12478,12 @@ fn claude_background_permission_new_callers_invalidate_old_completion_evidence()
                 report_kind(
                     &mut screen,
                     "claude",
-                    HookEvent {
-                        prompt_id: Some("newer".into()),
-                        ..claude_permission_prompt()
-                    },
+                    with_fields(
+                        &(claude_permission_prompt()),
+                        json!({
+                            "prompt_id": "newer",
+                        }),
+                    ),
                 );
             }
             permission_key(&mut screen, KeyWithModifier::new(BareKey::Enter), cli);
@@ -12496,10 +12687,12 @@ fn claude_steering_replaces_unconsumed_input_despite_unrelated_output() {
 fn claude_steering_preparation_stops_when_permission_or_question_hooks_arrive() {
     for waiting_hook in [
         claude_permission_prompt(),
-        HookEvent {
-            tool_name: Some("AskUserQuestion".into()),
-            ..hook("PreToolUse")
-        },
+        with_fields(
+            &(hook("PreToolUse")),
+            json!({
+                "tool_name": "AskUserQuestion",
+            }),
+        ),
     ] {
         for stage in ["marker", "clear", "settling"] {
             let (mut screen, messages, writes) = setup("claude");
@@ -12602,10 +12795,12 @@ fn claude_steering_preparation_reports_failures_without_sending_the_prompt() {
             "conversation" => report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    session_id: "replacement".into(),
-                    ..hook("SessionStart")
-                },
+                with_fields(
+                    &(hook("SessionStart")),
+                    json!({
+                        "session_id": "replacement",
+                    }),
+                ),
             ),
             _ => {},
         }
@@ -12655,10 +12850,12 @@ fn claude_terminal_hooks_retire_detached_confirmations_without_turn_ids() {
             report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    turn_id: None,
-                    ..hook("UserPromptSubmit")
-                },
+                with_fields(
+                    &(hook("UserPromptSubmit")),
+                    json!({
+                        "turn_id": null,
+                    }),
+                ),
             );
             if older {
                 deliver_steering(&mut screen, &writes, "next", ClientId::new(2));
@@ -12667,11 +12864,13 @@ fn claude_terminal_hooks_retire_detached_confirmations_without_turn_ids() {
             report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    prompt_id: older.then(|| "prompt".into()),
-                    turn_id: None,
-                    ..hook(terminal_hook)
-                },
+                with_fields(
+                    &(hook(terminal_hook)),
+                    json!({
+                        "prompt_id": older.then_some("prompt"),
+                        "turn_id": null,
+                    }),
+                ),
             );
             assert_eq!(
                 replies(&messages, CLIENT)[0].outcome,
@@ -12685,11 +12884,13 @@ fn claude_terminal_hooks_retire_detached_confirmations_without_turn_ids() {
                 report_kind(
                     &mut screen,
                     "claude",
-                    HookEvent {
-                        turn_id: None,
-                        claude_turn_complete: Some(complete),
-                        ..claude_stop("prompt", "stale", true)
-                    },
+                    with_fields(
+                        &(claude_stop("prompt", "stale", true)),
+                        json!({
+                            "turn_id": null,
+                            "_yinz_claude_turn_complete": complete,
+                        }),
+                    ),
                 );
                 assert_eq!(
                     pane_state(&screen),
@@ -13582,14 +13783,13 @@ fn controller_worker_stack_respects_subsequent_worker_pane_limit() {
     }
 }
 
-fn recovered_prompt(id: &str, predecessor: &str) -> HookEvent {
-    HookEvent {
-        hook_event_name: "UserPromptSubmit".into(),
-        session_id: "conversation".into(),
-        prompt_id: Some(id.into()),
-        claude_recovered_after: Some(predecessor.into()),
-        ..Default::default()
-    }
+fn recovered_prompt(id: &str, predecessor: &str) -> AgentHook {
+    flat_hook(json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "conversation",
+        "prompt_id": id,
+        "_yinz_claude_recovered_after": predecessor,
+    }))
 }
 
 #[test]
@@ -13601,9 +13801,9 @@ fn claude_queued_prompt_recovery_finishes_the_missed_hook_fixture() {
     for background in [false, true] {
         let (mut screen, _, _) = setup("claude");
         for (index, raw) in fixture["reports"].as_array().unwrap().iter().enumerate() {
-            let mut hook: HookEvent = serde_json::from_value(raw.clone()).unwrap();
+            let mut hook: AgentHook = serde_json::from_value(raw.clone()).unwrap();
             if background && index == 5 {
-                hook.claude_background = Some(true);
+                hook.claude_mut().background = (Some(true)).into();
             }
             report_kind(&mut screen, "claude", hook);
             let expected = if index == 1 || (index == 5 && !background) {
@@ -13621,10 +13821,12 @@ fn claude_queued_prompt_recovery_finishes_the_missed_hook_fixture() {
             report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    claude_recovered_after: Some("prompt".into()),
-                    ..background_idle("queued")
-                },
+                with_fields(
+                    &(background_idle("queued")),
+                    json!({
+                        "_yinz_claude_recovered_after": "prompt",
+                    }),
+                ),
             );
             assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Idle);
         }
@@ -13696,15 +13898,17 @@ fn claude_queued_prompt_recovery_rejects_stale_conversations_predecessors_and_id
             "conversation" => report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    session_id: "replacement".into(),
-                    ..hook("SessionStart")
-                },
+                with_fields(
+                    &(hook("SessionStart")),
+                    json!({
+                        "session_id": "replacement",
+                    }),
+                ),
             ),
-            "empty" => recovered.prompt_id = Some(" ".into()),
-            "missing" => recovered.prompt_id = None,
-            "predecessor" => recovered.claude_recovered_after = Some("wrong".into()),
-            "worker" => recovered.agent_id = Some("worker".into()),
+            "empty" => recovered.envelope.prompt_id = (Some(" ".into())).into(),
+            "missing" => recovered.envelope.prompt_id = None.into(),
+            "predecessor" => recovered.claude_mut().recovered_after = (Some("wrong".into())).into(),
+            "worker" => recovered.envelope.agent_id = (Some("worker".into())).into(),
             _ => unreachable!(),
         }
         let before = screen
@@ -13713,9 +13917,9 @@ fn claude_queued_prompt_recovery_rejects_stale_conversations_predecessors_and_id
             .lifecycle
             .unwrap();
         report_kind(&mut screen, "claude", recovered.clone());
-        recovered.hook_event_name = "Stop".into();
-        recovered.claude_turn_complete = Some(true);
-        recovered.last_assistant_message = Some("stale response".into());
+        recovered.envelope.hook_event_name = "Stop".into();
+        recovered.claude_mut().turn_complete = (Some(true)).into();
+        recovered.message_mut().last_assistant_message = (Some("stale response".into())).into();
         report_kind(&mut screen, "claude", recovered);
         let after = screen
             .capture_agent_tracking(PANE)
@@ -13757,11 +13961,11 @@ fn claude_queued_prompt_recovery_cannot_acknowledge_pending_input_or_consume_a_d
         let revision = screen.core.tabs[&TabId::new(0)].agent_input_revision(PANE);
         // Even identical prose is not correlation evidence in a recovered report.
         let mut recovered = recovered_prompt("queued", "prompt");
-        recovered.prompt = Some("steer".into());
+        recovered.prompt_mut().prompt = HookField::Set("steer".into());
         report_kind(&mut screen, "claude", recovered.clone());
-        recovered.hook_event_name = "Stop".into();
-        recovered.claude_turn_complete = Some(true);
-        recovered.last_assistant_message = Some("recovered response".into());
+        recovered.envelope.hook_event_name = "Stop".into();
+        recovered.claude_mut().turn_complete = (Some(true)).into();
+        recovered.message_mut().last_assistant_message = (Some("recovered response".into())).into();
         report_kind(&mut screen, "claude", recovered);
         let responses = replies(&messages, CLIENT);
         assert!(responses.is_empty(), "{responses:?}");
@@ -13843,7 +14047,7 @@ fn claude_queued_prompt_recovery_native_evidence_correlates_once_without_reopeni
                 screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
                 let mut native = steering_ack("queued");
                 if !matches {
-                    native.prompt = Some("different input".into());
+                    native.prompt_mut().prompt = HookField::Set("different input".into());
                 }
                 let recovered = recovered_prompt("queued", "prompt");
                 let (first, second) = if native_first {
@@ -14734,14 +14938,16 @@ fn notification_source() -> yinz_types::agent::claude_notifications::Source {
     }
 }
 
-fn sourced_stop(prompt: &str, text: &str) -> HookEvent {
-    HookEvent {
-        claude_notifications: Some(yinz_types::agent::claude_notifications::Evidence {
+fn sourced_stop(prompt: &str, text: &str) -> AgentHook {
+    with_fields(
+        &(claude_stop(prompt, text, false)),
+        json!({
+            "_yinz_claude_notifications": yinz_types::agent::claude_notifications::Evidence {
             source: Some(notification_source()),
             ..Default::default()
+        },
         }),
-        ..claude_stop(prompt, text, false)
-    }
+    )
 }
 
 fn lose_notification_observation(screen: &mut Screen, loss: &str) {
@@ -14763,10 +14969,12 @@ fn lose_notification_observation(screen: &mut Screen, loss: &str) {
                 if loss == "launch" { "prompt" } else { "notice" },
                 "not an answer",
             );
-            failed.claude_turn_complete = Some(false);
-            failed.claude_notifications.as_mut().unwrap().unavailable = true;
+            failed.claude_mut().turn_complete = (Some(false)).into();
+            failed
+                .claude_mut()
+                .update_notifications(|evidence| evidence.unavailable = true);
             if loss == "source" {
-                failed.prompt_id = None;
+                failed.envelope.prompt_id = None.into();
             }
             report_kind(screen, "claude", failed);
         },
@@ -14813,11 +15021,13 @@ fn unavailable_notification_observation_preserves_explicit_wait_until_native_rel
                 "claude",
                 identified_notice("notice", "bash", "tool", "run"),
             );
-            let waiting_hook = HookEvent {
-                prompt_id: Some("notice".into()),
-                tool_use_id: Some("permission-tool".into()),
-                ..claude_permission_prompt()
-            };
+            let waiting_hook = with_fields(
+                &(claude_permission_prompt()),
+                json!({
+                    "prompt_id": "notice",
+                    "tool_use_id": "permission-tool",
+                }),
+            );
             let HookOutcome::Reported(mut waiting) = hook_outcome("claude", &waiting_hook) else {
                 panic!("expected wait")
             };
@@ -14847,11 +15057,13 @@ fn unavailable_notification_observation_preserves_explicit_wait_until_native_rel
             report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    prompt_id: Some("notice".into()),
-                    tool_use_id: Some("permission-tool".into()),
-                    ..hook("PostToolUse")
-                },
+                with_fields(
+                    &(hook("PostToolUse")),
+                    json!({
+                        "prompt_id": "notice",
+                        "tool_use_id": "permission-tool",
+                    }),
+                ),
             );
             // Later normal use proves no failed processing latch was retained.
             report_kind(&mut screen, "claude", steering_ack("later"));
@@ -14991,14 +15203,21 @@ fn unavailable_identified_notification_releases_only_its_processing_lifetime() {
                     // The second observer's same false confirmation is deduplicated,
                     // but its new unavailable evidence must still publish cleanup.
                     let mut unknown = sourced_stop("notice", "");
-                    unknown.claude_turn_complete = Some(false);
+                    unknown.claude_mut().turn_complete = (Some(false)).into();
                     report_kind(&mut screen, "claude", unknown);
                     assert!(screen.agent_status_for_test().background);
                 }
                 let mut failed = sourced_stop("notice", "not a confirmed answer");
-                failed.claude_turn_complete = Some(false);
-                failed.claude_notifications = accepted.claude_notifications.clone();
-                failed.claude_notifications.as_mut().unwrap().unavailable = true;
+                failed.claude_mut().turn_complete = (Some(false)).into();
+                failed.claude_mut().set_notifications(
+                    accepted
+                        .claude()
+                        .and_then(|claude| claude.notification_evidence())
+                        .cloned(),
+                );
+                failed
+                    .claude_mut()
+                    .update_notifications(|evidence| evidence.unavailable = true);
                 report_kind(&mut screen, "claude", failed);
             }
             assert_eq!(
@@ -15011,7 +15230,12 @@ fn unavailable_identified_notification_releases_only_its_processing_lifetime() {
             );
             assert_eq!(screen.agent_status_for_test().background, concurrent);
             let mut late = sourced_stop("notice", "REAL_ANSWER");
-            late.claude_notifications = accepted.claude_notifications;
+            late.claude_mut().set_notifications(
+                accepted
+                    .claude()
+                    .and_then(|claude| claude.notification_evidence())
+                    .cloned(),
+            );
             for (reports, expected) in [
                 (vec![], "LAUNCH"),
                 (vec![late.clone()], "REAL_ANSWER"),
@@ -15054,9 +15278,12 @@ fn unavailable_identified_notification_releases_only_its_processing_lifetime() {
                     task_notification("other", &["agent"]),
                 );
                 let mut answer = sourced_stop("other", "FINAL_OTHER");
-                answer.claude_notifications =
+                answer.claude_mut().set_notifications(
                     identified_notice("other", "agent", "agent-tool", "other-run")
-                        .claude_notifications;
+                        .claude()
+                        .and_then(|claude| claude.notification_evidence())
+                        .cloned(),
+                );
                 report_kind(&mut screen, "claude", answer);
                 let responses = replies(&messages, CLIENT);
                 assert_eq!(responses.len(), 1);
@@ -15095,11 +15322,13 @@ fn ordinary_answer_history_cannot_disable_later_notification_tracking() {
         screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
         finish_paste(&writes);
         let mut submit = hook("UserPromptSubmit");
-        submit.prompt_id = Some("new-launch".into());
+        submit.envelope.prompt_id = (Some("new-launch".into())).into();
         report_kind(&mut screen, "claude", submit);
         let mut launch = native_background_launch("new-task", "new-tool", "Bash");
-        launch.prompt_id = Some("new-launch".into());
-        launch.claude_notifications.as_mut().unwrap().launches[0].prompt = "new-launch".into();
+        launch.envelope.prompt_id = (Some("new-launch".into())).into();
+        launch
+            .claude_mut()
+            .update_notifications(|evidence| evidence.launches[0].prompt = "new-launch".into());
         report_kind(&mut screen, "claude", launch);
         report_kind(
             &mut screen,
@@ -15197,13 +15426,17 @@ fn unrelated_answer_pruning_preserves_reordered_cancellation_and_run_guards() {
         .to_string(),
     )
     .unwrap();
-    cancel.claude_notifications.as_mut().unwrap().source = Some(notification_source());
+    cancel
+        .claude_mut()
+        .update_notifications(|evidence| evidence.source = Some(notification_source()));
     report_kind(&mut screen, "claude", cancel.clone());
     assert!(!screen.agent_status_for_test().background);
     report_kind(&mut screen, "claude", steering_ack("new"));
     let mut launch = native_background_launch("bash", "new-tool", "Bash");
-    launch.prompt_id = Some("new".into());
-    launch.claude_notifications.as_mut().unwrap().launches[0].prompt = "new".into();
+    launch.envelope.prompt_id = (Some("new".into())).into();
+    launch
+        .claude_mut()
+        .update_notifications(|evidence| evidence.launches[0].prompt = "new".into());
     report_kind(&mut screen, "claude", launch);
     report_kind(&mut screen, "claude", sourced_stop("new", "NEW_LAUNCH"));
     report_kind(&mut screen, "claude", cancel);
@@ -15217,8 +15450,12 @@ fn unrelated_answer_pruning_preserves_reordered_cancellation_and_run_guards() {
         task_notification("notice", &["bash"]),
     );
     let mut answer = sourced_stop("notice", "FINAL");
-    answer.claude_notifications =
-        identified_notice("notice", "bash", "new-tool", "new-run").claude_notifications;
+    answer.claude_mut().set_notifications(
+        identified_notice("notice", "bash", "new-tool", "new-run")
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
+            .cloned(),
+    );
     report_kind(&mut screen, "claude", answer);
     assert!(!screen.agent_status_for_test().background);
 }
@@ -15270,43 +15507,46 @@ fn identified_capacity_loss_does_not_orphan_an_accepted_notification() {
     );
     assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Busy);
     let mut failed = sourced_stop("future", "not an answer");
-    failed.claude_turn_complete = Some(false);
-    failed.claude_notifications.as_mut().unwrap().unavailable = true;
+    failed.claude_mut().turn_complete = (Some(false)).into();
+    failed
+        .claude_mut()
+        .update_notifications(|evidence| evidence.unavailable = true);
     report_kind(&mut screen, "claude", failed);
     assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Idle);
 }
 
-fn native_background_launch(task: &str, tool: &str, kind: &str) -> HookEvent {
+fn native_background_launch(task: &str, tool: &str, kind: &str) -> AgentHook {
     let raw = serde_json::json!({"hook_event_name":"PostToolUse", "session_id":"conversation", "prompt_id":"prompt",
         "tool_name":kind,"tool_use_id":tool,"tool_response":if kind == "Bash" {
             serde_json::json!({"backgroundTaskId":task})
         } else { serde_json::json!({"isAsync":true,"status":"async_launched","agentId":task}) }});
     let (mut event, _) =
         yinz_agent_runtime::hooks::parse_hook_event("claude", raw.to_string()).unwrap();
-    event.claude_notifications.as_mut().unwrap().source = Some(notification_source());
+    event
+        .claude_mut()
+        .update_notifications(|evidence| evidence.source = Some(notification_source()));
     event
 }
 
-fn identified_notice(prompt: &str, task: &str, tool: &str, run: &str) -> HookEvent {
+fn identified_notice(prompt: &str, task: &str, tool: &str, run: &str) -> AgentHook {
     use yinz_types::agent::claude_notifications::{Evidence, Notice};
-    HookEvent {
-        hook_event_name: "NotificationAccepted".into(),
-        session_id: "conversation".into(),
-        prompt_id: Some(prompt.into()),
-        claude_notifications: Some(Evidence {
-            source: Some(notification_source()),
-            notice: Some(Notice {
-                task: task.into(),
-                tool: tool.into(),
-                run: run.into(),
-                prompt: prompt.into(),
-                row: format!("row-{prompt}"),
-                queued: false,
-            }),
-            ..Default::default()
+    flat_hook(json!({
+        "hook_event_name": "NotificationAccepted",
+        "session_id": "conversation",
+        "prompt_id": prompt,
+        "_yinz_claude_notifications": Evidence {
+        source: Some(notification_source()),
+        notice: Some(Notice {
+            task: task.into(),
+            tool: tool.into(),
+            run: run.into(),
+            prompt: prompt.into(),
+            row: format!("row-{prompt}"),
+            queued: false,
         }),
         ..Default::default()
-    }
+    },
+    }))
 }
 
 #[test]
@@ -15354,11 +15594,12 @@ fn identified_launches_survive_every_sampled_idle_until_their_correlated_answers
                 if !answer_before_acceptance {
                     report_kind(&mut screen, "claude", notice.clone());
                 }
-                stop.claude_notifications =
-                    Some(yinz_types::agent::claude_notifications::Evidence {
+                stop.claude_mut().set_notifications(Some(
+                    yinz_types::agent::claude_notifications::Evidence {
                         source: Some(notification_source()),
                         ..Default::default()
-                    });
+                    },
+                ));
                 report_kind(&mut screen, "claude", stop);
                 if answer_before_acceptance {
                     report_kind(&mut screen, "claude", notice);
@@ -15411,21 +15652,24 @@ fn exact_local_cancellation_waits_for_cancelling_answer_and_budget_loss_is_not_s
         screen.agent_control(wait(AgentState::Idle), CLIENT);
         if cancel {
             let mut submit = hook("UserPromptSubmit");
-            submit.prompt_id = Some("cancel".into());
+            submit.envelope.prompt_id = (Some("cancel".into())).into();
             report_kind(&mut screen, "claude", submit);
             let raw = serde_json::json!({"hook_event_name":"PostToolUse","session_id":"conversation","prompt_id":"cancel",
                 "tool_use_id":"cancel-tool","tool_name":"TaskStop","tool_input":{"task_id":"bash"},
                 "tool_response":{"task_id":"bash","task_type":"local_bash","command":"private"}});
             let (mut post, _) =
                 yinz_agent_runtime::hooks::parse_hook_event("claude", raw.to_string()).unwrap();
-            post.claude_notifications.as_mut().unwrap().source = Some(notification_source());
+            post.claude_mut()
+                .update_notifications(|evidence| evidence.source = Some(notification_source()));
             report_kind(&mut screen, "claude", post);
             assert!(replies(&messages, CLIENT).is_empty());
             let mut stop = claude_stop("cancel", "CANCELLED", false);
-            stop.claude_notifications = Some(yinz_types::agent::claude_notifications::Evidence {
-                source: Some(notification_source()),
-                ..Default::default()
-            });
+            stop.claude_mut().set_notifications(Some(
+                yinz_types::agent::claude_notifications::Evidence {
+                    source: Some(notification_source()),
+                    ..Default::default()
+                },
+            ));
             report_kind(&mut screen, "claude", stop);
             assert_eq!(
                 replies(&messages, CLIENT).pop().unwrap().message.as_deref(),
@@ -15458,29 +15702,15 @@ fn unrelated_scope_old_runs_and_reused_tasks_cannot_settle_new_launches() {
     for mutate in ["worker", "archive", "foreign", "old-process", "wrong-tool"] {
         let mut notice = identified_notice("notice", "bash", "tool", "run");
         match mutate {
-            "worker" => notice.agent_id = Some("worker".into()),
-            "archive" => notice.archive_only = true,
-            "foreign" => notice.session_id = "foreign".into(),
-            "old-process" => {
-                notice
-                    .claude_notifications
-                    .as_mut()
-                    .unwrap()
-                    .source
-                    .as_mut()
-                    .unwrap()
-                    .started -= 1
-            },
-            _ => {
-                notice
-                    .claude_notifications
-                    .as_mut()
-                    .unwrap()
-                    .notice
-                    .as_mut()
-                    .unwrap()
-                    .tool = "wrong-tool".into()
-            },
+            "worker" => notice.envelope.agent_id = (Some("worker".into())).into(),
+            "archive" => notice.envelope.archive_only = Some(true),
+            "foreign" => notice.envelope.session_id = Some("foreign".into()),
+            "old-process" => notice
+                .claude_mut()
+                .update_notifications(|evidence| evidence.source.as_mut().unwrap().started -= 1),
+            _ => notice.claude_mut().update_notifications(|evidence| {
+                evidence.notice.as_mut().unwrap().tool = "wrong-tool".into()
+            }),
         }
         report_kind(&mut screen, "claude", notice);
         assert!(screen.agent_status_for_test().background);
@@ -15496,16 +15726,23 @@ fn unrelated_scope_old_runs_and_reused_tasks_cannot_settle_new_launches() {
     let accepted = identified_notice("notice", "bash", "tool", "actual-run");
     report_kind(&mut screen, "claude", accepted.clone());
     let mut stop = claude_stop("notice", "FINAL", false);
-    stop.claude_notifications = accepted.claude_notifications;
+    stop.claude_mut().set_notifications(
+        accepted
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
+            .cloned(),
+    );
     report_kind(&mut screen, "claude", stop);
     assert!(!screen.agent_status_for_test().background);
     // Reusing a task with a different positively acquired tool is a separate obligation.
     let mut submit = hook("UserPromptSubmit");
-    submit.prompt_id = Some("new".into());
+    submit.envelope.prompt_id = (Some("new".into())).into();
     report_kind(&mut screen, "claude", submit);
     let mut launch = native_background_launch("bash", "new-tool", "Bash");
-    launch.prompt_id = Some("new".into());
-    launch.claude_notifications.as_mut().unwrap().launches[0].prompt = "new".into();
+    launch.envelope.prompt_id = (Some("new".into())).into();
+    launch
+        .claude_mut()
+        .update_notifications(|evidence| evidence.launches[0].prompt = "new".into());
     report_kind(&mut screen, "claude", launch);
     report_kind(
         &mut screen,
@@ -15548,20 +15785,21 @@ fn unsupported_cancellation_degrades_only_unbound_observation_without_settling()
             "hook_event_name":"PostToolUse","session_id":"conversation","prompt_id":"cancel","tool_use_id":"cancel-tool",
             "tool_name":"TaskStop","tool_input":{"task_id":"agent"},"tool_response":{"task_id":"agent","task_type":"local_agent","command":"private"}
         }).to_string()).unwrap();
-        unsupported.claude_notifications.as_mut().unwrap().source = Some(notification_source());
+        unsupported
+            .claude_mut()
+            .update_notifications(|evidence| evidence.source = Some(notification_source()));
         report_kind(&mut screen, "claude", unsupported);
         assert_eq!(screen.agent_status_for_test().background, bound);
     }
 }
 
 fn with_notification_source(
-    mut event: HookEvent,
+    mut event: AgentHook,
     source: yinz_types::agent::claude_notifications::Source,
-) -> HookEvent {
+) -> AgentHook {
     event
-        .claude_notifications
-        .get_or_insert_with(Default::default)
-        .source = Some(source);
+        .claude_mut()
+        .update_notifications(|evidence| evidence.source = Some(source));
     event
 }
 
@@ -15572,7 +15810,7 @@ fn replacement_source() -> yinz_types::agent::claude_notifications::Source {
     }
 }
 
-fn provider_resume(source: yinz_types::agent::claude_notifications::Source) -> HookEvent {
+fn provider_resume(source: yinz_types::agent::claude_notifications::Source) -> AgentHook {
     let (event, _) = yinz_agent_runtime::hooks::parse_hook_event(
         "claude",
         serde_json::json!({
@@ -15671,18 +15909,24 @@ fn claude_provider_source_adoption_rejects_unrelated_callbacks_and_old_replay() 
         task_notification("notice", &["bash"]),
         background_idle("prompt"),
         hook("SessionEnd"),
-        HookEvent {
-            source: Some("compact".into()),
-            ..hook("SessionStart")
-        },
-        HookEvent {
-            archive_only: true,
-            ..provider_resume(replacement_source())
-        },
-        HookEvent {
-            agent_id: Some("worker".into()),
-            ..provider_resume(replacement_source())
-        },
+        with_fields(
+            &(hook("SessionStart")),
+            json!({
+                "source": "compact",
+            }),
+        ),
+        with_fields(
+            &(provider_resume(replacement_source())),
+            json!({
+                "archive_only": true,
+            }),
+        ),
+        with_fields(
+            &(provider_resume(replacement_source())),
+            json!({
+                "agent_id": "worker",
+            }),
+        ),
     ] {
         report_kind(
             &mut screen,
@@ -15751,7 +15995,12 @@ fn claude_provider_source_adoption_rejects_unrelated_callbacks_and_old_replay() 
     assert!(screen.agent_status_for_test().background);
     let mut answer =
         with_notification_source(sourced_stop("notice", "FINAL_NEW"), replacement_source());
-    answer.claude_notifications = notice.claude_notifications;
+    answer.claude_mut().set_notifications(
+        notice
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
+            .cloned(),
+    );
     report_kind(&mut screen, "claude", answer);
     assert!(!screen.agent_status_for_test().background);
 }
@@ -15781,10 +16030,12 @@ fn claude_same_source_resume_preserves_available_work_and_native_waits() {
         let waiting = if worker {
             claude_worker_input("PreToolUse", "worker", Some("question"))
         } else {
-            HookEvent {
-                prompt_id: Some("notice".into()),
-                ..claude_permission_prompt()
-            }
+            with_fields(
+                &(claude_permission_prompt()),
+                json!({
+                    "prompt_id": "notice",
+                }),
+            )
         };
         report_kind(
             &mut screen,
@@ -15893,29 +16144,17 @@ fn claude_provider_adoption_requires_live_local_native_authority() {
         report_kind(&mut screen, "claude", sourced_stop("prompt", "LAUNCH"));
         let mut start = provider_resume(replacement_source());
         match invalid {
-            "older" => {
-                start
-                    .claude_notifications
-                    .as_mut()
-                    .unwrap()
-                    .source
-                    .as_mut()
-                    .unwrap()
-                    .started = 455
-            },
-            "same-start" => {
-                start
-                    .claude_notifications
-                    .as_mut()
-                    .unwrap()
-                    .source
-                    .as_mut()
-                    .unwrap()
-                    .started = 456
-            },
-            "unavailable" => start.claude_notifications.as_mut().unwrap().unavailable = true,
-            "compact" => start.source = Some("compact".into()),
-            "confirmation" => start.claude_turn_complete = Some(true),
+            "older" => start
+                .claude_mut()
+                .update_notifications(|evidence| evidence.source.as_mut().unwrap().started = 455),
+            "same-start" => start
+                .claude_mut()
+                .update_notifications(|evidence| evidence.source.as_mut().unwrap().started = 456),
+            "unavailable" => start
+                .claude_mut()
+                .update_notifications(|evidence| evidence.unavailable = true),
+            "compact" => start.envelope.source = (Some("compact".into())).into(),
+            "confirmation" => start.claude_mut().turn_complete = (Some(true)).into(),
             "held" => screen
                 .tab_containing_pane_mut(PANE)
                 .unwrap()
@@ -15927,7 +16166,7 @@ fn claude_provider_adoption_requires_live_local_native_authority() {
             "foreign" => {
                 // A foreign detached notice cannot claim this lifecycle.
                 start = identified_notice("notice", "bash", "tool", "run");
-                start.session_id = "foreign".into();
+                start.envelope.session_id = Some("foreign".into());
                 start = with_notification_source(start, replacement_source());
             },
             _ => {},
@@ -15973,19 +16212,18 @@ fn claude_same_source_resume_does_not_answer_the_current_parent_turn_or_permissi
 fn permission_sample(
     status: yinz_types::agent::claude_permissions::Status,
     updated_ms: u64,
-) -> HookEvent {
+) -> AgentHook {
     with_notification_source(
-        HookEvent {
-            hook_event_name: yinz_types::agent::claude_permissions::EVENT.into(),
-            session_id: "conversation".into(),
-            claude_permission: Some(yinz_types::agent::claude_permissions::Sample {
-                source: notification_source(),
-                updated_ms,
-                observed_ms: updated_ms,
-                status,
-            }),
-            ..Default::default()
+        flat_hook(json!({
+            "hook_event_name": yinz_types::agent::claude_permissions::EVENT,
+            "session_id": "conversation",
+            "_yinz_claude_permission": yinz_types::agent::claude_permissions::Sample {
+            source: notification_source(),
+            updated_ms,
+            observed_ms: updated_ms,
+            status,
         },
+        })),
         notification_source(),
     )
 }
@@ -16072,12 +16310,14 @@ fn claude_permission_registry_overlays_parent_and_normalizes_late_reminders() {
         permission_sample(Status::Active, 500_001),
         permission_sample(Status::Inactive, 500_002),
     ] {
-        let reminder = HookEvent {
-            hook_event_name: "Notification".into(),
-            notification_type: Some("permission_prompt".into()),
-            message: Some("late prompt".into()),
-            ..sample
-        };
+        let reminder = with_fields(
+            &sample,
+            json!({
+                "hook_event_name": "Notification",
+                "notification_type": "permission_prompt",
+                "message": "late prompt",
+            }),
+        );
         report_kind(&mut screen, "claude", reminder);
         assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Busy);
     }
@@ -16105,10 +16345,12 @@ fn claude_permission_registry_loss_releases_only_overlay_and_fences_heartbeats()
             report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    tool_name: Some("AskUserQuestion".into()),
-                    ..hook("PreToolUse")
-                },
+                with_fields(
+                    &(hook("PreToolUse")),
+                    json!({
+                        "tool_name": "AskUserQuestion",
+                    }),
+                ),
             );
         }
         report_kind(
@@ -16177,10 +16419,12 @@ fn claude_permission_registry_worker_after_parent_completion_restores_aggregate(
         report_kind(
             &mut screen,
             "claude",
-            HookEvent {
-                tool_name: Some("Bash".into()),
-                ..claude_worker("PermissionRequest", "worker")
-            },
+            with_fields(
+                &(claude_worker("PermissionRequest", "worker")),
+                json!({
+                    "tool_name": "Bash",
+                }),
+            ),
         );
         assert_eq!(
             screen.agent_status_for_test().agent.state,
@@ -16199,11 +16443,13 @@ fn claude_permission_registry_worker_after_parent_completion_restores_aggregate(
 fn claude_permission_registry_preserves_other_worker_and_notification_fallback_waits() {
     use yinz_types::agent::claude_permissions::Status;
     let mut screen = permission_setup();
-    let worker = HookEvent {
-        tool_name: Some("AskUserQuestion".into()),
-        tool_use_id: Some("question".into()),
-        ..claude_worker("PreToolUse", "worker")
-    };
+    let worker = with_fields(
+        &(claude_worker("PreToolUse", "worker")),
+        json!({
+            "tool_name": "AskUserQuestion",
+            "tool_use_id": "question",
+        }),
+    );
     report_kind(&mut screen, "claude", worker);
     report_kind(
         &mut screen,
@@ -16226,21 +16472,25 @@ fn claude_permission_registry_preserves_other_worker_and_notification_fallback_w
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            tool_use_id: Some("question".into()),
-            ..claude_worker("PostToolUse", "worker")
-        },
+        with_fields(
+            &(claude_worker("PostToolUse", "worker")),
+            json!({
+                "tool_use_id": "question",
+            }),
+        ),
     );
     assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Busy);
     // No usable registry sample retains the established native permission lifetime.
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            notification_type: Some("permission_prompt".into()),
-            message: Some("native permission".into()),
-            ..hook("Notification")
-        },
+        with_fields(
+            &(hook("Notification")),
+            json!({
+                "notification_type": "permission_prompt",
+                "message": "native permission",
+            }),
+        ),
     );
     report_kind(
         &mut screen,
@@ -16281,11 +16531,13 @@ fn claude_permission_registry_preserves_native_enter_release_ownership() {
                 for updated in [500_000, 500_001] {
                     report_kind(&mut screen, "claude", permission_sample(status, updated));
                     if status == Status::Active {
-                        let reminder = HookEvent {
-                            hook_event_name: "Notification".into(),
-                            notification_type: Some("permission_prompt".into()),
-                            ..permission_sample(status, updated)
-                        };
+                        let reminder = with_fields(
+                            &(permission_sample(status, updated)),
+                            json!({
+                                "hook_event_name": "Notification",
+                                "notification_type": "permission_prompt",
+                            }),
+                        );
                         report_kind(&mut screen, "claude", reminder);
                     }
                     assert_eq!(screen.agent_status_for_test().agent, native);
@@ -16346,11 +16598,13 @@ fn claude_permission_registry_native_enter_preserves_worker_question() {
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            tool_name: Some("AskUserQuestion".into()),
-            tool_use_id: Some("question".into()),
-            ..claude_worker("PreToolUse", "worker")
-        },
+        with_fields(
+            &(claude_worker("PreToolUse", "worker")),
+            json!({
+                "tool_name": "AskUserQuestion",
+                "tool_use_id": "question",
+            }),
+        ),
     );
     report_kind(
         &mut screen,
@@ -16373,7 +16627,13 @@ fn claude_permission_registry_rejects_unowned_sources_and_fences_cancel_and_tran
     use yinz_types::agent::claude_permissions::Status;
     let mut screen = permission_setup();
     let mut foreign = permission_sample(Status::Active, 500_000);
-    foreign.claude_permission.as_mut().unwrap().source = replacement_source();
+    let mut sample = foreign
+        .claude()
+        .and_then(|claude| claude.permission_sample())
+        .cloned()
+        .unwrap();
+    sample.source = replacement_source();
+    foreign.claude_mut().set_permission(Some(sample));
     report_kind(&mut screen, "claude", foreign);
     assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Busy);
     report_kind(
@@ -16421,10 +16681,12 @@ fn claude_permission_registry_old_failure_cannot_answer_a_newer_dialog() {
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            prompt_id: Some("old".into()),
-            ..hook("StopFailure")
-        },
+        with_fields(
+            &(hook("StopFailure")),
+            json!({
+                "prompt_id": "old",
+            }),
+        ),
     );
     assert_eq!(
         screen.agent_status_for_test().agent.state,
@@ -16433,10 +16695,12 @@ fn claude_permission_registry_old_failure_cannot_answer_a_newer_dialog() {
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            prompt_id: Some("newer".into()),
-            ..hook("Interrupt")
-        },
+        with_fields(
+            &(hook("Interrupt")),
+            json!({
+                "prompt_id": "newer",
+            }),
+        ),
     );
     assert_ne!(
         screen.agent_status_for_test().agent.state,
@@ -16455,7 +16719,13 @@ fn claude_permission_registry_loss_recovers_from_fresh_read_without_a_rewrite() 
     report_kind(&mut screen, "claude", sample.clone());
     assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Busy);
     let mut fresh = sample;
-    fresh.claude_permission.as_mut().unwrap().observed_ms += LEASE_MS + 10;
+    let mut sample = fresh
+        .claude()
+        .and_then(|claude| claude.permission_sample())
+        .cloned()
+        .unwrap();
+    sample.observed_ms += LEASE_MS + 10;
+    fresh.claude_mut().set_permission(Some(sample));
     report_kind(&mut screen, "claude", fresh);
     assert_eq!(
         screen.agent_status_for_test().agent.state,
@@ -16554,13 +16824,15 @@ fn claude_permission_registry_recovery_passive_reports_preserve_cancellation() {
             } else {
                 permission_sample(status, 500_001)
             }
-            .claude_permission
+            .claude()
+            .and_then(|claude| claude.permission_sample())
+            .cloned()
             .unwrap();
             assert!(plugins.try_iter().any(|(instruction, _)| {
                 let PluginInstruction::Update(updates) = instruction else { return false };
                 updates.into_iter().any(|(_, _, event)| {
                     matches!(event, Event::AgentEvent(event) if event.hook == "ClaudePermissionStatus"
-                        && serde_json::from_str::<HookEvent>(&event.raw).unwrap().claude_permission.unwrap() == sample)
+                        && serde_json::from_str::<AgentHook>(&event.raw).unwrap().claude().and_then(|claude| claude.permission_sample()).unwrap() == &sample)
                 })
             }), "accepted passive observations still reach plugin consumers");
             screen.agent_control(recover(), CLIENT);
@@ -16694,11 +16966,13 @@ fn claude_permission_registry_recovery_retains_real_activity_fences() {
         let event = match activity {
             "worker" => claude_worker("SubagentStop", "worker"),
             "active" => permission_sample(Status::Active, 500_001),
-            "native-with-inactive" => HookEvent {
-                hook_event_name: "Notification".into(),
-                notification_type: Some("permission_prompt".into()),
-                ..permission_sample(Status::Inactive, 500_001)
-            },
+            "native-with-inactive" => with_fields(
+                &(permission_sample(Status::Inactive, 500_001)),
+                json!({
+                    "hook_event_name": "Notification",
+                    "notification_type": "permission_prompt",
+                }),
+            ),
             _ => hook("PreToolUse"),
         };
         report_kind(&mut screen, "claude", event);
@@ -16790,10 +17064,12 @@ fn claude_permission_registry_recovery_passive_reports_do_not_answer_unacted_wai
             &mut screen,
             "claude",
             if worker {
-                HookEvent {
-                    tool_name: Some("AskUserQuestion".into()),
-                    ..claude_worker("PreToolUse", "worker")
-                }
+                with_fields(
+                    &(claude_worker("PreToolUse", "worker")),
+                    json!({
+                        "tool_name": "AskUserQuestion",
+                    }),
+                )
             } else {
                 claude_permission_prompt()
             },
@@ -16922,10 +17198,12 @@ fn closeout_observes_the_controller_before_a_turn_and_while_workers_wait() {
     report(&mut screen, hook("UserPromptSubmit"));
     report(
         &mut screen,
-        HookEvent {
-            agent_id: Some("worker".into()),
-            ..hook("PermissionRequest")
-        },
+        with_fields(
+            &(hook("PermissionRequest")),
+            json!({
+                "agent_id": "worker",
+            }),
+        ),
     );
     assert!(screen.agent_status_for_test().agent.wait_needs_a_person);
     let fence = closeout_snapshot(&mut screen, &messages);
@@ -19671,19 +19949,19 @@ fn issue85_positive_completion_survives_closure_but_activity_and_expiry_block_it
         finish_paste(&writes);
         report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
         let mut unavailable = hook("Stop");
-        unavailable.claude_turn_complete = Some(false);
+        unavailable.claude_mut().turn_complete = (Some(false)).into();
         report_kind(&mut screen, "claude", unavailable);
         replies(&messages, CLIENT);
         let mut stop = hook("Stop");
-        stop.claude_answered = (case != "legacy").then_some(case != "interrupted");
-        stop.claude_background = Some(case == "background");
-        stop.last_assistant_message = Some("DONE".into());
-        stop.cwd = Some("/work".into());
+        stop.claude_mut().answered = ((case != "legacy").then_some(case != "interrupted")).into();
+        stop.claude_mut().background = (Some(case == "background")).into();
+        stop.message_mut().last_assistant_message = (Some("DONE".into())).into();
+        stop.envelope.cwd = (Some("/work".into())).into();
         report_kind(&mut screen, "claude", stop);
         if case == "input" {
             let mut next = hook("UserPromptSubmit");
-            next.prompt_id = Some("next".into());
-            next.turn_id = Some("next".into());
+            next.envelope.prompt_id = (Some("next".into())).into();
+            next.envelope.turn_id = (Some("next".into())).into();
             report_kind(&mut screen, "claude", next);
         }
         let now = Instant::now();
@@ -19730,18 +20008,20 @@ fn issue85_positive_completion_survives_closure_but_activity_and_expiry_block_it
     }
 }
 
-fn issue85_sourced(hook: HookEvent) -> HookEvent {
+fn issue85_sourced(hook: AgentHook) -> AgentHook {
     with_notification_source(hook, notification_source())
 }
 
-fn issue85_answer(background: bool) -> HookEvent {
-    issue85_sourced(HookEvent {
-        claude_answered: Some(true),
-        claude_background: Some(background),
-        cwd: Some("/work".into()),
-        last_assistant_message: Some("DONE".into()),
-        ..hook("Stop")
-    })
+fn issue85_answer(background: bool) -> AgentHook {
+    issue85_sourced(with_fields(
+        &(hook("Stop")),
+        json!({
+            "_yinz_claude_answered": true,
+            "_yinz_claude_background": background,
+            "cwd": "/work",
+            "last_assistant_message": "DONE",
+        }),
+    ))
 }
 
 #[test]
@@ -19815,7 +20095,7 @@ fn issue85_session_end_freezes_completion_before_clearing_identity() {
         if case != "busy" {
             let mut stop = issue85_answer(case == "background");
             if case == "legacy" {
-                stop.claude_answered = None;
+                stop.claude_mut().answered = None.into();
             }
             report_kind(&mut screen, "claude", stop);
         }
@@ -19949,11 +20229,11 @@ fn issue85_hold_without_session_end_preserves_completion_guards() {
         if case != "busy" {
             let mut answer = issue85_answer(case == "background");
             if case == "legacy" {
-                answer.claude_answered = None;
+                answer.claude_mut().answered = None.into();
             } else if case == "interrupted" {
-                answer.claude_answered = Some(false);
+                answer.claude_mut().answered = (Some(false)).into();
             } else if case == "unknown-idle" {
-                answer.claude_background = None;
+                answer.claude_mut().background = None.into();
             }
             report_kind(&mut screen, "claude", answer);
         }
@@ -20047,21 +20327,25 @@ fn issue85_positive_interruption_is_terminal_after_uncertainty_and_repeated_wait
                 issue85_sourced(hook("UserPromptSubmit")),
             );
             replies(&messages, CLIENT);
-            let uncertain = issue85_sourced(HookEvent {
-                claude_turn_complete: Some(false),
-                ..hook("Stop")
-            });
+            let uncertain = issue85_sourced(with_fields(
+                &(hook("Stop")),
+                json!({
+                    "_yinz_claude_turn_complete": false,
+                }),
+            ));
             if unavailable {
                 report_kind(&mut screen, "claude", uncertain.clone());
                 replies(&messages, CLIENT);
             }
-            let interrupted = issue85_sourced(HookEvent {
-                claude_turn_complete: Some(false),
-                claude_interrupted: Some(true),
-                claude_answered: Some(false),
-                claude_background: Some(false),
-                ..hook("Stop")
-            });
+            let interrupted = issue85_sourced(with_fields(
+                &(hook("Stop")),
+                json!({
+                    "_yinz_claude_turn_complete": false,
+                    "_yinz_claude_interrupted": true,
+                    "_yinz_claude_answered": false,
+                    "_yinz_claude_background": false,
+                }),
+            ));
             report_kind(&mut screen, "claude", interrupted.clone());
             let first = replies(&messages, CLIENT);
             if waiting_client && !unavailable {
@@ -20123,8 +20407,8 @@ fn issue85_interruption_preserves_background_and_newer_foreground_work() {
         replies(&messages, CLIENT);
         if matches!(case, "newer" | "newer-person") {
             let mut next = issue85_sourced(hook("UserPromptSubmit"));
-            next.prompt_id = Some("newer".into());
-            next.turn_id = Some("newer-turn".into());
+            next.envelope.prompt_id = (Some("newer".into())).into();
+            next.envelope.turn_id = (Some("newer-turn".into())).into();
             report_kind(&mut screen, "claude", next);
             if case == "newer-person" {
                 report_kind(
@@ -20134,20 +20418,22 @@ fn issue85_interruption_preserves_background_and_newer_foreground_work() {
                 );
             }
         }
-        let mut stop = issue85_sourced(HookEvent {
-            claude_turn_complete: Some(false),
-            claude_interrupted: Some(true),
-            claude_answered: Some(false),
-            claude_background: Some(case == "background"),
-            ..hook("Stop")
-        });
+        let mut stop = issue85_sourced(with_fields(
+            &(hook("Stop")),
+            json!({
+                "_yinz_claude_turn_complete": false,
+                "_yinz_claude_interrupted": true,
+                "_yinz_claude_answered": false,
+                "_yinz_claude_background": case == "background",
+            }),
+        ));
         match case {
-            "worker" => stop.agent_id = Some("worker".into()),
-            "archive" => stop.archive_only = true,
+            "worker" => stop.envelope.agent_id = (Some("worker".into())).into(),
+            "archive" => stop.envelope.archive_only = Some(true),
             "wrong-source" => stop = with_notification_source(stop, replacement_source()),
-            "wrong-prompt" => stop.prompt_id = Some("foreign".into()),
-            "wrong-conversation" => stop.session_id = "foreign".into(),
-            "unavailable" => stop.claude_interrupted = None,
+            "wrong-prompt" => stop.envelope.prompt_id = (Some("foreign".into())).into(),
+            "wrong-conversation" => stop.envelope.session_id = Some("foreign".into()),
+            "unavailable" => stop.claude_mut().interrupted = None.into(),
             _ => {},
         }
         report_kind(&mut screen, "claude", stop);
@@ -20200,7 +20486,7 @@ fn issue85_shutdown_proof_cannot_survive_later_input_replacement_or_clear() {
         );
         let mut answer = issue85_answer(false);
         if case == "unknown-idle" {
-            answer.claude_background = None;
+            answer.claude_mut().background = None.into();
         }
         report_kind(&mut screen, "claude", answer);
         replies(&messages, CLIENT);
@@ -20232,7 +20518,7 @@ fn issue85_shutdown_proof_cannot_survive_later_input_replacement_or_clear() {
             );
         } else if case == "replacement-after" {
             let mut start = with_notification_source(hook("SessionStart"), replacement_source());
-            start.session_id = "replacement".into();
+            start.envelope.session_id = Some("replacement".into());
             report_kind(&mut screen, "claude", start);
         }
         replies(&messages, CLIENT);
@@ -20411,7 +20697,7 @@ fn issue85_indirect_explicit_close_retains_each_qualified_worker() {
     }
 }
 
-fn issue85_report_at(screen: &mut Screen, pane: PaneId, event: HookEvent) {
+fn issue85_report_at(screen: &mut Screen, pane: PaneId, event: AgentHook) {
     let PaneId::Terminal(terminal) = pane else {
         panic!("terminal fixture required")
     };
@@ -20536,12 +20822,12 @@ fn issue85_composed_close_checks_each_member_and_does_not_archive_survivors() {
             if pane != sibling || case != "busy" {
                 let mut answer = issue85_answer(pane == sibling && case == "background");
                 if pane == sibling && case == "unknown" {
-                    answer.claude_answered = None;
+                    answer.claude_mut().answered = None.into();
                 }
                 if pane == sibling && case == "interrupted" {
-                    answer.claude_turn_complete = Some(false);
-                    answer.claude_answered = Some(false);
-                    answer.claude_interrupted = Some(true);
+                    answer.claude_mut().turn_complete = (Some(false)).into();
+                    answer.claude_mut().answered = (Some(false)).into();
+                    answer.claude_mut().interrupted = (Some(true)).into();
                 }
                 issue85_report_at(&mut screen, pane, answer);
             }
@@ -20556,11 +20842,13 @@ fn issue85_composed_close_checks_each_member_and_does_not_archive_survivors() {
             "new-turn" => issue85_report_at(
                 &mut screen,
                 sibling,
-                issue85_sourced(HookEvent {
-                    prompt_id: Some("next".into()),
-                    turn_id: Some("next".into()),
-                    ..hook("UserPromptSubmit")
-                }),
+                issue85_sourced(with_fields(
+                    &(hook("UserPromptSubmit")),
+                    json!({
+                        "prompt_id": "next",
+                        "turn_id": "next",
+                    }),
+                )),
             ),
             "input" => {
                 screen
@@ -20582,10 +20870,12 @@ fn issue85_composed_close_checks_each_member_and_does_not_archive_survivors() {
                 &mut screen,
                 sibling,
                 with_notification_source(
-                    HookEvent {
-                        session_id: "replacement".into(),
-                        ..hook("SessionStart")
-                    },
+                    with_fields(
+                        &(hook("SessionStart")),
+                        json!({
+                            "session_id": "replacement",
+                        }),
+                    ),
                     replacement_source(),
                 ),
             ),
@@ -20801,9 +21091,9 @@ fn issue85_plugin_pane_tabs_close_case(selected: &str, state: &str) {
         if pane != PANE || state != "busy" {
             let mut answer = issue85_answer(pane == PANE && state == "background");
             if pane == PANE && state == "interrupted" {
-                answer.claude_turn_complete = Some(false);
-                answer.claude_answered = Some(false);
-                answer.claude_interrupted = Some(true);
+                answer.claude_mut().turn_complete = (Some(false)).into();
+                answer.claude_mut().answered = (Some(false)).into();
+                answer.claude_mut().interrupted = (Some(true)).into();
             }
             issue85_report_at(&mut screen, pane, answer);
         }
@@ -20832,10 +21122,12 @@ fn issue85_plugin_pane_tabs_close_case(selected: &str, state: &str) {
             &mut screen,
             "claude",
             with_notification_source(
-                HookEvent {
-                    session_id: "replacement".into(),
-                    ..hook("SessionStart")
-                },
+                with_fields(
+                    &(hook("SessionStart")),
+                    json!({
+                        "session_id": "replacement",
+                    }),
+                ),
                 replacement_source(),
             ),
         ),
@@ -21079,18 +21371,18 @@ fn osc7501_unaccepted_stops_preserve_status() {
                 let mut stop = hook("Stop");
                 match case {
                     "uncorrelated" => {
-                        stop.prompt_id = Some("other-prompt".into());
-                        stop.turn_id = Some("other-turn".into());
+                        stop.envelope.prompt_id = (Some("other-prompt".into())).into();
+                        stop.envelope.turn_id = (Some("other-turn".into())).into();
                     },
                     "unconfirmed" => {
-                        stop.claude_turn_complete = None;
-                        stop.agy_turn_complete = None;
+                        stop.claude_mut().turn_complete = None.into();
+                        stop.agy_mut().turn_complete = None.into();
                         if kind == "codex" {
-                            stop.turn_id = None;
+                            stop.envelope.turn_id = None.into();
                         }
                     },
-                    "worker" => stop.agent_id = Some("worker".into()),
-                    "archive" => stop.archive_only = true,
+                    "worker" => stop.envelope.agent_id = (Some("worker".into())).into(),
+                    "archive" => stop.envelope.archive_only = Some(true),
                     _ => {},
                 }
                 report_kind(&mut screen, kind, stop);
@@ -21123,10 +21415,12 @@ fn osc7501_correlated_prompt_submission_retires_status() {
         report_kind(
             &mut screen,
             kind,
-            HookEvent {
-                agent_id: Some("worker".into()),
-                ..hook("UserPromptSubmit")
-            },
+            with_fields(
+                &(hook("UserPromptSubmit")),
+                json!({
+                    "agent_id": "worker",
+                }),
+            ),
         );
         assert_eq!(
             screen.get_pane_info(PANE).unwrap().process.program_status,
@@ -21405,18 +21699,20 @@ fn osc7501_programmatic_enter_publishes_retirement_without_pty_output() {
     }
 }
 
-fn sourced(hook: HookEvent) -> HookEvent {
-    HookEvent {
-        claude_notifications: Some(yinz_types::agent::claude_notifications::Evidence {
+fn sourced(hook: AgentHook) -> AgentHook {
+    with_fields(
+        &hook,
+        json!({
+            "_yinz_claude_notifications": yinz_types::agent::claude_notifications::Evidence {
             source: Some(notification_source()),
             ..Default::default()
+        },
         }),
-        ..hook
-    }
+    )
 }
 
 /// Claude's native root `Stop`, listing the background work still in flight.
-fn native_stop(prompt: &str, tasks: &[&str]) -> HookEvent {
+fn native_stop(prompt: &str, tasks: &[&str]) -> AgentHook {
     let tasks: Vec<_> = tasks
         .iter()
         .map(|id| serde_json::json!({"id":id, "type":"local_bash", "status":"running"}))
@@ -21425,9 +21721,16 @@ fn native_stop(prompt: &str, tasks: &[&str]) -> HookEvent {
         "prompt_id":prompt, "background_tasks":tasks});
     let (mut event, _) =
         yinz_agent_runtime::hooks::parse_hook_event("claude", raw.to_string()).unwrap();
-    let evidence = event.claude_notifications.as_mut().unwrap();
-    assert!(evidence.snapshot);
-    evidence.source = Some(notification_source());
+    assert!(
+        event
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
+            .unwrap()
+            .snapshot
+    );
+    event
+        .claude_mut()
+        .update_notifications(|evidence| evidence.source = Some(notification_source()));
     event
 }
 
@@ -21473,13 +21776,8 @@ fn a_notification_queued_into_the_running_turn_is_answered_by_that_turn() {
                 "0mwgkinw9-7de56f80",
             );
             notice
-                .claude_notifications
-                .as_mut()
-                .unwrap()
-                .notice
-                .as_mut()
-                .unwrap()
-                .queued = true;
+                .claude_mut()
+                .update_notifications(|evidence| evidence.notice.as_mut().unwrap().queued = true);
             report_kind(&mut screen, "claude", notice);
             // Binding alone is not the answer; the turn is still running.
             assert!(screen.agent_status_for_test().background);
@@ -21517,13 +21815,8 @@ fn a_queued_notice_settles_only_its_own_launch() {
     ]);
     let mut notice = identified_notice("prompt", "done", "done-tool", "run-done");
     notice
-        .claude_notifications
-        .as_mut()
-        .unwrap()
-        .notice
-        .as_mut()
-        .unwrap()
-        .queued = true;
+        .claude_mut()
+        .update_notifications(|evidence| evidence.notice.as_mut().unwrap().queued = true);
     report_kind(&mut screen, "claude", notice);
     report_kind(&mut screen, "claude", sourced_stop("prompt", "SUBMITTED"));
     let reply = replies(&messages, CLIENT).pop().unwrap();
@@ -21690,13 +21983,8 @@ fn a_stop_snapshot_drains_absent_tasks_only_with_that_turns_registry_idle() {
     let (mut screen, _messages, _writes) = launch_background(&tasks);
     let mut foreign = native_stop("prompt", &[]);
     foreign
-        .claude_notifications
-        .as_mut()
-        .unwrap()
-        .source
-        .as_mut()
-        .unwrap()
-        .pid = 999;
+        .claude_mut()
+        .update_notifications(|evidence| evidence.source.as_mut().unwrap().pid = 999);
     report_kind(&mut screen, "claude", foreign);
     report_kind(&mut screen, "claude", sourced_stop("prompt", "DONE"));
     outlast_drain_grace(&mut screen);
@@ -21841,7 +22129,7 @@ fn web_agents_slash_commands_use_command_input_and_never_claim_prompt_completion
             let switches = matches!(text, "/new" | "/clear");
             if switches {
                 let mut changed = hook("SessionStart");
-                changed.session_id = "replacement".into();
+                changed.envelope.session_id = Some("replacement".into());
                 report_kind(&mut screen, kind, changed);
                 screen.invalidate_agent_lifecycle(PANE, "conversation_changed");
             } else {
@@ -22053,10 +22341,12 @@ fn web_agents_snapshot_annotation_pane_lifetime() {
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            session_id: "second".into(),
-            ..hook("SessionStart")
-        },
+        with_fields(
+            &(hook("SessionStart")),
+            json!({
+                "session_id": "second",
+            }),
+        ),
     );
     let reported = snapshot(&mut screen).unwrap();
     assert_ne!(reported.run, original.run);
@@ -22137,12 +22427,14 @@ fn time_out_unacknowledged(
     assert!(!timeout.acknowledged);
 }
 
-fn submit_hook(text: &str, prompt_id: &str) -> HookEvent {
-    HookEvent {
-        prompt: Some(text.into()),
-        prompt_id: Some(prompt_id.into()),
-        ..hook("UserPromptSubmit")
-    }
+fn submit_hook(text: &str, prompt_id: &str) -> AgentHook {
+    with_fields(
+        &(hook("UserPromptSubmit")),
+        json!({
+            "prompt": text,
+            "prompt_id": prompt_id,
+        }),
+    )
 }
 
 #[test]
@@ -22174,7 +22466,7 @@ fn superseding_prompt_survives_the_old_prompts_late_submit() {
             hooks.into_iter().rev().collect()
         };
         for submit in ordered {
-            let new = submit.prompt.as_deref() == Some("other");
+            let new = submit.prompt_text() == Some("other");
             report_kind(&mut screen, "claude", submit);
             let answers = replies(&messages, client);
             if new {
@@ -22472,7 +22764,7 @@ fn held_prompts_are_cancelled_without_writing() {
             },
             "replacement" => {
                 let mut replacement = hook("SessionStart");
-                replacement.session_id = "replacement".into();
+                replacement.envelope.session_id = Some("replacement".into());
                 report(&mut screen, replacement);
                 let refused = replies(&messages, ClientId::new(2)).pop().unwrap();
                 assert_eq!(refused.outcome, AgentOutcome::TargetChanged);
@@ -22774,12 +23066,14 @@ fn a_dialog_before_the_blockers_acknowledgement_keeps_the_held_prompt() {
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            permission_mode: Some("auto".into()),
-            notification_type: Some("permission_prompt".into()),
-            message: Some("Allow Bash?".into()),
-            ..hook("Notification")
-        },
+        with_fields(
+            &(hook("Notification")),
+            json!({
+                "permission_mode": "auto",
+                "notification_type": "permission_prompt",
+                "message": "Allow Bash?",
+            }),
+        ),
     );
     assert_eq!(
         screen

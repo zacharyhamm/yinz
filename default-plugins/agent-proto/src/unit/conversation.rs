@@ -1,5 +1,7 @@
 use super::*;
+use crate::hook_fixtures::flat_hook;
 use crate::store::{self, shared_defs};
+use serde_json::json;
 fn backend() -> store::Local {
     let b = store::Local::shared("conversation");
     b.define_all(&shared_defs()).unwrap();
@@ -570,12 +572,11 @@ fn v4_archive_upgrade_adds_nullable_attribution_without_changing_legacy_rows() {
         .unwrap();
     // Write v4 rows directly: the current entry writer fills scalar attribution.
     for revision in 2..=102 {
-        let hook = yinz_tile::agent::HookEvent {
-            hook_event_name: "PostToolUse".into(),
-            tool_name: Some("shell".into()),
-            agent_id: Some(format!("worker-{revision:03}")),
-            ..Default::default()
-        };
+        let hook = flat_hook(json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "shell",
+            "agent_id": format!("worker-{revision:03}"),
+        }));
         let capture = yinz_tile::agent::tool_capture::prepare("claude", &hook).unwrap();
         b.apply(vec![yinz_tile::prelude::Mutation::put(rows::ENTRY_ENTITY)
             .uid(format!("legacy-tool-{revision:03}"))
@@ -859,11 +860,10 @@ fn dense_tool_gap_after_a_prompt_aggregates_after_one_scalar_batch() {
 #[test]
 fn collapsed_activity_never_reads_current_payloads_even_for_discarded_workers() {
     let b = backend();
-    let hook = yinz_tile::agent::HookEvent {
-        hook_event_name: "PostToolUse".into(),
-        tool_name: Some("shell".into()),
-        ..Default::default()
-    };
+    let hook = flat_hook(json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "shell",
+    }));
     let mut capture = yinz_tile::agent::tool_capture::prepare("claude", &hook).unwrap();
     capture.output = Some(yinz_tile::agent::tool_capture::Payload {
         text: "x".repeat(16_000),
@@ -1009,12 +1009,11 @@ fn delivered_activity_neighbors_ignore_completion_alternatives() {
 fn scalar_attribution_preserves_legacy_precedence_for_current_and_unmarked_rows() {
     use yinz_tile::prelude::*;
     let b = backend();
-    let hook = yinz_tile::agent::HookEvent {
-        hook_event_name: "PostToolUse".into(),
-        tool_name: Some("shell".into()),
-        agent_id: Some("payload-worker".into()),
-        ..Default::default()
-    };
+    let hook = flat_hook(json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "shell",
+        "agent_id": "payload-worker",
+    }));
     let tool = yinz_tile::agent::tool_capture::prepare("claude", &hook).unwrap();
     for legacy in [false, true] {
         let offset = if legacy { 10 } else { 0 };

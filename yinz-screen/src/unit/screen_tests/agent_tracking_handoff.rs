@@ -1,4 +1,6 @@
 use super::*;
+use crate::hook_fixtures::with_fields;
+use serde_json::json;
 use yinz_types::input::hooks::HookPoint;
 
 /// Drive the screen side of adoption, including the layout reply and held-state replay.
@@ -590,10 +592,12 @@ fn warp_tracking_claude_background_and_waits_survive_transfer() {
     report_kind(
         &mut source,
         "claude",
-        HookEvent {
-            tool_name: Some("AskUserQuestion".into()),
-            ..claude_worker("PreToolUse", "worker")
-        },
+        with_fields(
+            &(claude_worker("PreToolUse", "worker")),
+            json!({
+                "tool_name": "AskUserQuestion",
+            }),
+        ),
     );
     let (mut destination, _, _) = setup_tracking("claude");
     let outgoing = transfer_into(&mut source, &mut destination);
@@ -759,26 +763,32 @@ fn warp_tracking_keeps_overlapping_claude_turns_workers_and_background() {
     report_kind(
         &mut source,
         "claude",
-        HookEvent {
-            prompt_id: Some("new-prompt".into()),
-            ..hook("UserPromptSubmit")
-        },
+        with_fields(
+            &(hook("UserPromptSubmit")),
+            json!({
+                "prompt_id": "new-prompt",
+            }),
+        ),
     );
     report_kind(
         &mut source,
         "claude",
-        HookEvent {
-            agent_id: Some("worker".into()),
-            ..hook("PreToolUse")
-        },
+        with_fields(
+            &(hook("PreToolUse")),
+            json!({
+                "agent_id": "worker",
+            }),
+        ),
     );
     report_kind(
         &mut source,
         "claude",
-        HookEvent {
-            agent_id: Some("worker".into()),
-            ..permission_wait("claude")
-        },
+        with_fields(
+            &(permission_wait("claude")),
+            json!({
+                "agent_id": "worker",
+            }),
+        ),
     );
     let expected = source.capture_agent_tracking(PANE).unwrap();
     let mut destination = transfer(&mut source, "claude");
@@ -870,10 +880,12 @@ fn permission_wait_survives_transfers(notification: bool) {
                 report_kind(
                     &mut source,
                     "claude",
-                    HookEvent {
-                        prompt_id: notification.then(|| "notification".into()),
-                        ..claude_permission_prompt()
-                    },
+                    with_fields(
+                        &(claude_permission_prompt()),
+                        json!({
+                            "prompt_id": notification.then_some("notification"),
+                        }),
+                    ),
                 );
                 let waiting = source.agent_status_for_test().agent;
                 assert_eq!(waiting.state, AgentState::Waiting);
@@ -968,10 +980,12 @@ fn warp_tracking_failed_notification_observer_keeps_native_permission_ownership(
         report_kind(
             &mut source,
             "claude",
-            HookEvent {
-                prompt_id: Some("notice".into()),
-                ..claude_permission_prompt()
-            },
+            with_fields(
+                &(claude_permission_prompt()),
+                json!({
+                    "prompt_id": "notice",
+                }),
+            ),
         );
         if !loss_after_transfer {
             lose_notification_observation(&mut source, "notice");
@@ -1369,7 +1383,12 @@ fn warp_tracking_retains_identified_obligations_and_run_tombstones() {
         let accepted = identified_notice("notice", "bash", "tool", "run");
         report_kind(&mut destination, "claude", accepted.clone());
         let mut stop = claude_stop("notice", "FINAL", false);
-        stop.claude_notifications = accepted.claude_notifications;
+        stop.claude_mut().set_notifications(
+            accepted
+                .claude()
+                .and_then(|claude| claude.notification_evidence())
+                .cloned(),
+        );
         report_kind(&mut destination, "claude", stop);
         assert_eq!(
             destination.agent_status_for_test().agent.state,
@@ -1705,7 +1724,7 @@ fn restored_claude_registry_rejects_superseded_observations() {
                 let hook = hook("UserPromptSubmit");
                 report_kind(&mut screen, "claude", hook.clone());
                 sent_hook = screen.get_pane_info(PANE).unwrap().process.last_hook_at_ms;
-                assert!(reported_lifecycle(&screen, "claude", &hook.session_id));
+                assert!(reported_lifecycle(&screen, "claude", hook.session_id()));
             },
             "closed" => {
                 screen.close_pane_explicitly(PANE, None);

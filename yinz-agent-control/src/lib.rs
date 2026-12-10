@@ -17,3 +17,7 @@ pub type RestoredAgentObserver = std::sync::Arc<
         + Send
         + Sync,
 >;
+
+#[cfg(test)]
+#[path = "unit/hook_fixtures.rs"]
+mod hook_fixtures;

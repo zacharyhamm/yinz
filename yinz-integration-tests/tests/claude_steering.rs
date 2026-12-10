@@ -1,5 +1,7 @@
 #![cfg(unix)]
 //! Claude steering and background activity across IPC, screen, and PTY delivery.
+use hook_fixtures::flat_hook;
+use serde_json::{json, Value};
 use std::time::Duration;
 use yinz_integration_tests::{LayoutInfo, TestRunner, TERMINAL_SIZE};
 use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
@@ -7,7 +9,7 @@ use yinz_types::agent::{
     control::{AgentOutcome, AgentRequest, AgentResponse},
     hook_outcome,
     report::{AgentReport, AgentReportState},
-    AgentEvent, AgentState, HookEvent, HookOutcome, CLAUDE_BACKGROUND_IDLE,
+    AgentEvent, AgentHook, AgentState, HookOutcome, CLAUDE_BACKGROUND_IDLE,
 };
 use yinz_types::pane_id::PaneId;
 
@@ -46,7 +48,7 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
         (sender, receiver)
     };
     let (mut sender, mut receiver) = connect();
-    let send_report = |hook: HookEvent| {
+    let send_report = |hook: AgentHook| {
         let (mut reports, mut replies) = connect();
         let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
         reports
@@ -75,21 +77,21 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
         ));
     };
     let report = |name: &str, prompt_id: &str, worker: Option<&str>, background: Option<bool>| {
-        let hook = HookEvent {
-            hook_event_name: name.into(), session_id: "claude-session".into(),
-            source: (name == "SessionStart").then(|| "startup".into()),
-            prompt_id: Some(prompt_id.into()),
-            prompt: (name == "UserPromptSubmit").then(|| if prompt_id == "notification" {
-                "<task-notification><task-id>bash</task-id><status>completed</status></task-notification>".into()
-            } else if prompt_id == "initial" {
-                "start".into()
-            } else { "steer".into() }),
-            agent_id: worker.map(str::to_owned),
-            claude_turn_complete: (name == "Stop").then_some(true),
-            claude_background: background,
-            last_assistant_message: (name == "Stop").then(|| format!("finished {prompt_id}")),
-            ..Default::default()
-        };
+        let hook = flat_hook(json!({
+            "hook_event_name": name,
+            "session_id": "claude-session",
+            "source": (name == "SessionStart").then_some("startup"),
+            "prompt_id": prompt_id,
+            "prompt": (name == "UserPromptSubmit").then(|| if prompt_id == "notification" {
+            "<task-notification><task-id>bash</task-id><status>completed</status></task-notification>"
+        } else if prompt_id == "initial" {
+            "start"
+        } else { "steer" }),
+            "agent_id": worker.map(str::to_owned),
+            "_yinz_claude_turn_complete": (name == "Stop").then_some(true),
+            "_yinz_claude_background": background,
+            "last_assistant_message": (name == "Stop").then(|| format!("finished {prompt_id}")),
+        }));
         send_report(hook);
     };
     let reply =
@@ -182,11 +184,12 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
         .to_string(),
     )
     .unwrap();
-    launch.claude_notifications.as_mut().unwrap().source =
-        Some(yinz_types::agent::claude_notifications::Source {
+    launch.claude_mut().update_notifications(|evidence| {
+        evidence.source = Some(yinz_types::agent::claude_notifications::Source {
             pid: 123,
             started: 456,
-        });
+        })
+    });
     send_report(launch);
     // Claude's session registry still shows the worker and background Bash running.
     report("Stop", "initial", None, Some(true));
@@ -210,27 +213,26 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
     assert_eq!(gap.agents[0].agent.state, AgentState::Busy);
     assert!(gap.agents[0].background);
     report("UserPromptSubmit", "notification", None, None);
-    send_report(HookEvent {
-        hook_event_name: "NotificationAccepted".into(),
-        session_id: "claude-session".into(),
-        prompt_id: Some("notification".into()),
-        claude_notifications: Some(yinz_types::agent::claude_notifications::Evidence {
-            source: Some(yinz_types::agent::claude_notifications::Source {
-                pid: 123,
-                started: 456,
-            }),
-            notice: Some(yinz_types::agent::claude_notifications::Notice {
-                task: "bash".into(),
-                tool: "bash-tool".into(),
-                run: "run".into(),
-                prompt: "notification".into(),
-                row: "row".into(),
-                queued: false,
-            }),
-            ..Default::default()
+    send_report(flat_hook(json!({
+        "hook_event_name": "NotificationAccepted",
+        "session_id": "claude-session",
+        "prompt_id": "notification",
+        "_yinz_claude_notifications": yinz_types::agent::claude_notifications::Evidence {
+        source: Some(yinz_types::agent::claude_notifications::Source {
+            pid: 123,
+            started: 456,
+        }),
+        notice: Some(yinz_types::agent::claude_notifications::Notice {
+            task: "bash".into(),
+            tool: "bash-tool".into(),
+            run: "run".into(),
+            prompt: "notification".into(),
+            row: "row".into(),
+            queued: false,
         }),
         ..Default::default()
-    });
+    },
+    })));
     // A status reply is a screen-thread barrier after every preceding report.
     sender
         .send_client_msg(ClientToServerMsg::AgentControl(AgentRequest::Status {
@@ -263,22 +265,24 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
             timeout_ms: 30_000,
         }))
         .unwrap();
-    let mut confirmation = HookEvent {
-        hook_event_name: "Stop".into(),
-        session_id: "claude-session".into(),
-        prompt_id: Some("notification".into()),
-        claude_turn_complete: Some(true),
-        claude_background: Some(false),
-        last_assistant_message: Some("finished notification".into()),
-        ..Default::default()
-    };
-    confirmation.claude_notifications = Some(yinz_types::agent::claude_notifications::Evidence {
-        source: Some(yinz_types::agent::claude_notifications::Source {
-            pid: 123,
-            started: 456,
-        }),
-        ..Default::default()
-    });
+    let mut confirmation = flat_hook(json!({
+        "hook_event_name": "Stop",
+        "session_id": "claude-session",
+        "prompt_id": "notification",
+        "_yinz_claude_turn_complete": true,
+        "_yinz_claude_background": false,
+        "last_assistant_message": "finished notification",
+    }));
+    confirmation.claude_mut().notifications =
+        (Some(yinz_types::agent::claude_notifications::Evidence {
+            source: Some(yinz_types::agent::claude_notifications::Source {
+                pid: 123,
+                started: 456,
+            }),
+            ..Default::default()
+        }))
+        .map(Into::into)
+        .into();
     send_report(confirmation);
     let idle = reply(&mut receiver);
     assert_eq!(idle.outcome, AgentOutcome::Ok);
@@ -334,10 +338,12 @@ impl NotificationIpc {
             s.contains("Claude composer")
         });
         let fixture = Self { yinz, agent, pane };
-        fixture.report(HookEvent {
-            source: Some("startup".into()),
-            ..fixture.hook("SessionStart", "")
-        });
+        fixture.report(with_fields(
+            &(fixture.hook("SessionStart", "")),
+            json!({
+                "source": "startup",
+            }),
+        ));
         fixture
     }
 
@@ -388,16 +394,15 @@ impl NotificationIpc {
         })
     }
 
-    fn hook(&self, name: &str, prompt: &str) -> HookEvent {
-        HookEvent {
-            hook_event_name: name.into(),
-            session_id: "conversation".into(),
-            prompt_id: Some(prompt.into()),
-            ..Default::default()
-        }
+    fn hook(&self, name: &str, prompt: &str) -> AgentHook {
+        flat_hook(json!({
+            "hook_event_name": name,
+            "session_id": "conversation",
+            "prompt_id": prompt,
+        }))
     }
 
-    fn report(&self, hook: HookEvent) -> AgentResponse {
+    fn report(&self, hook: AgentHook) -> AgentResponse {
         let (mut sender, mut receiver) = self.connect();
         let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
         sender
@@ -434,23 +439,24 @@ impl NotificationIpc {
         }
     }
 
-    fn native(&self, raw: serde_json::Value) -> HookEvent {
+    fn native(&self, raw: serde_json::Value) -> AgentHook {
         let (mut hook, _) =
             yinz_agent_runtime::hooks::parse_hook_event("claude", raw.to_string()).unwrap();
-        hook.claude_notifications
-            .get_or_insert_with(Default::default)
-            .source = Some(Self::source());
+        hook.claude_mut()
+            .update_notifications(|evidence| evidence.source = Some(Self::source()));
         hook
     }
 
     fn submit(&self, prompt: &str, task: Option<&str>) {
-        self.report(HookEvent {
-            prompt: Some(task.map_or_else(
+        self.report(with_fields(
+            &(self.hook("UserPromptSubmit", prompt)),
+            json!({
+                "prompt": task.map_or_else(
                 || "human".into(),
                 |task| format!("<task-notification><task-id>{task}</task-id></task-notification>"),
-            )),
-            ..self.hook("UserPromptSubmit", prompt)
-        });
+            ),
+            }),
+        ));
     }
 
     fn launch(&self, task: &str, tool: &str) {
@@ -458,10 +464,12 @@ impl NotificationIpc {
             "tool_name":"Bash","tool_use_id":tool,"tool_response":{"backgroundTaskId":task}})));
     }
 
-    fn notice(&self, prompt: &str, task: &str, tool: &str) -> HookEvent {
+    fn notice(&self, prompt: &str, task: &str, tool: &str) -> AgentHook {
         use yinz_types::agent::claude_notifications::{Evidence, Notice};
-        HookEvent {
-            claude_notifications: Some(Evidence {
+        with_fields(
+            &(self.hook("NotificationAccepted", prompt)),
+            json!({
+                "_yinz_claude_notifications": Evidence {
                 source: Some(Self::source()),
                 notice: Some(Notice {
                     task: task.into(),
@@ -472,22 +480,24 @@ impl NotificationIpc {
                     queued: false,
                 }),
                 ..Default::default()
+            },
             }),
-            ..self.hook("NotificationAccepted", prompt)
-        }
+        )
     }
 
-    fn stop(&self, prompt: &str, text: &str) -> HookEvent {
-        HookEvent {
-            claude_turn_complete: Some(true),
-            claude_background: Some(false),
-            last_assistant_message: Some(text.into()),
-            claude_notifications: Some(yinz_types::agent::claude_notifications::Evidence {
+    fn stop(&self, prompt: &str, text: &str) -> AgentHook {
+        with_fields(
+            &(self.hook("Stop", prompt)),
+            json!({
+                "_yinz_claude_turn_complete": true,
+                "_yinz_claude_background": false,
+                "last_assistant_message": text,
+                "_yinz_claude_notifications": yinz_types::agent::claude_notifications::Evidence {
                 source: Some(Self::source()),
                 ..Default::default()
+            },
             }),
-            ..self.hook("Stop", prompt)
-        }
+        )
     }
 }
 
@@ -501,7 +511,7 @@ fn notification_disposition_over_ipc(disposition: &str) {
                 fixture.launch("other", "other-tool");
             }
             let mut stop = fixture.stop("launch", "LAUNCH");
-            stop.claude_background = Some(true);
+            stop.claude_mut().background = (Some(true)).into();
             fixture.report(stop);
             let events = fixture
                 .yinz
@@ -521,10 +531,12 @@ fn notification_disposition_over_ipc(disposition: &str) {
                 .send_client_msg(ClientToServerMsg::AgentControl(wait()))
                 .unwrap();
             let clear_registry = || {
-                fixture.report(HookEvent {
-                    claude_background: Some(false),
-                    ..fixture.hook(CLAUDE_BACKGROUND_IDLE, "launch")
-                })
+                fixture.report(with_fields(
+                    &(fixture.hook(CLAUDE_BACKGROUND_IDLE, "launch")),
+                    json!({
+                        "_yinz_claude_background": false,
+                    }),
+                ))
             };
             if registry_first {
                 assert_eq!(clear_registry().agents[0].agent.state, AgentState::Busy);
@@ -551,7 +563,7 @@ fn notification_disposition_over_ipc(disposition: &str) {
                 // A duplicate false Stop may add the first scoped loss evidence.
                 // Deduplicating its state must not skip the resulting publication.
                 let mut unknown = fixture.stop("notice", "");
-                unknown.claude_turn_complete = Some(false);
+                unknown.claude_mut().turn_complete = (Some(false)).into();
                 assert_eq!(
                     fixture.report(unknown).agents[0].agent.state,
                     AgentState::Busy
@@ -559,11 +571,17 @@ fn notification_disposition_over_ipc(disposition: &str) {
             }
             let mut answer = fixture.stop(final_prompt, "FINAL");
             if disposition == "unavailable" {
-                answer.claude_turn_complete = Some(false);
-                answer.claude_notifications = fixture
-                    .notice("notice", "bash", "tool")
-                    .claude_notifications;
-                answer.claude_notifications.as_mut().unwrap().unavailable = true;
+                answer.claude_mut().turn_complete = (Some(false)).into();
+                answer.claude_mut().set_notifications(
+                    fixture
+                        .notice("notice", "bash", "tool")
+                        .claude()
+                        .and_then(|claude| claude.notification_evidence())
+                        .cloned(),
+                );
+                answer
+                    .claude_mut()
+                    .update_notifications(|evidence| evidence.unavailable = true);
             }
             let after = fixture.report(answer);
             assert_eq!(after.agents[0].background, concurrent);
@@ -674,19 +692,23 @@ fn claude_steering_observer_loss_keeps_native_permission_wait_until_release() {
         fixture.submit("notice", Some("bash"));
         fixture.report(fixture.notice("notice", "bash", "tool"));
         let waiting_hook = if worker {
-            HookEvent {
-                agent_id: Some("worker".into()),
-                tool_name: Some("AskUserQuestion".into()),
-                tool_use_id: Some("question".into()),
-                ..fixture.hook("PreToolUse", "notice")
-            }
+            with_fields(
+                &(fixture.hook("PreToolUse", "notice")),
+                json!({
+                    "agent_id": "worker",
+                    "tool_name": "AskUserQuestion",
+                    "tool_use_id": "question",
+                }),
+            )
         } else {
-            HookEvent {
-                tool_name: Some("Bash".into()),
-                tool_use_id: Some("permission-tool".into()),
-                notification_type: Some("permission_prompt".into()),
-                ..fixture.hook("Notification", "notice")
-            }
+            with_fields(
+                &(fixture.hook("Notification", "notice")),
+                json!({
+                    "tool_name": "Bash",
+                    "tool_use_id": "permission-tool",
+                    "notification_type": "permission_prompt",
+                }),
+            )
         };
         let before = fixture.report(waiting_hook.clone());
         assert_eq!(before.agents[0].agent.state, AgentState::Waiting);
@@ -694,8 +716,9 @@ fn claude_steering_observer_loss_keeps_native_permission_wait_until_release() {
         // This is the real follow-error shape: no structural notice in the Stop,
         // no confirmed answer, and source-scoped unavailable evidence only.
         let mut loss = fixture.stop("notice", "");
-        loss.claude_turn_complete = Some(false);
-        loss.claude_notifications.as_mut().unwrap().unavailable = true;
+        loss.claude_mut().turn_complete = (Some(false)).into();
+        loss.claude_mut()
+            .update_notifications(|evidence| evidence.unavailable = true);
         let after = fixture.report(loss.clone());
         assert_eq!(after.agents[0].agent.state, AgentState::Waiting);
         assert!(after.agents[0].agent.wait_needs_a_person);
@@ -715,11 +738,11 @@ fn claude_steering_observer_loss_keeps_native_permission_wait_until_release() {
         fixture.report(loss);
         assert_eq!(fixture.status().agents[0].agent.state, AgentState::Waiting);
         let mut released = waiting_hook;
-        released.hook_event_name = "PostToolUse".into();
-        released.notification_type = None;
+        released.envelope.hook_event_name = "PostToolUse".into();
+        released.notification_mut().notification_type = None.into();
         if worker {
             let mut unrelated = released.clone();
-            unrelated.tool_use_id = Some("unrelated".into());
+            unrelated.tool_mut().tool_use_id = (Some("unrelated".into())).into();
             assert_eq!(
                 fixture.report(unrelated).agents[0].agent.state,
                 AgentState::Waiting
@@ -761,13 +784,11 @@ fn claude_steering_queued_notice_and_drained_snapshot_settle_over_ipc() {
         assert_eq!(status.agents[0].background_tasks, ["bsi01ktyo"]);
         if path == "queued" {
             let mut notice = fixture.notice("launch", "bsi01ktyo", "tool");
-            if let Some(notice) = notice
-                .claude_notifications
-                .as_mut()
-                .and_then(|e| e.notice.as_mut())
-            {
-                notice.queued = true;
-            }
+            notice.claude_mut().update_notifications(|evidence| {
+                if let Some(notice) = evidence.notice.as_mut() {
+                    notice.queued = true;
+                }
+            });
             assert!(fixture.report(notice).agents[0].background);
         } else {
             let snapshot = fixture.native(serde_json::json!({"hook_event_name":"Stop",
@@ -805,10 +826,9 @@ fn claude_steering_resume_replaces_provider_without_a_new_async_launch() {
         pid: 124,
         started: 457,
     };
-    let sourced = |mut hook: HookEvent, source: Source| {
-        hook.claude_notifications
-            .get_or_insert_with(Default::default)
-            .source = Some(source);
+    let sourced = |mut hook: AgentHook, source: Source| {
+        hook.claude_mut()
+            .update_notifications(|evidence| evidence.source = Some(source));
         hook
     };
     let resume = || {
@@ -959,10 +979,12 @@ fn claude_steering_resume_replaces_provider_without_a_new_async_launch() {
     assert!(fixture.report(fixture.stop("launch", "OLD_LAUNCH")).agents[0].background);
     // Use the native task-notification submit shape; the accepted row is separate.
     fixture.report(sourced(
-        HookEvent {
-            prompt: Some("<task-notification><task-id>bash</task-id></task-notification>".into()),
-            ..fixture.hook("UserPromptSubmit", "notice-actual")
-        },
+        with_fields(
+            &(fixture.hook("UserPromptSubmit", "notice-actual")),
+            json!({
+                "prompt": "<task-notification><task-id>bash</task-id></task-notification>",
+            }),
+        ),
         replacement.clone(),
     ));
     fixture.report(sourced(
@@ -992,3 +1014,17 @@ fn claude_steering_resume_replaces_provider_without_a_new_async_launch() {
 #[cfg(target_os = "linux")]
 #[path = "unit/claude_steering/permission_status.rs"]
 mod permission_status;
+
+#[path = "unit/hook_fixtures.rs"]
+mod hook_fixtures;
+
+/// `base` with the given flat fields set on top of it.
+#[track_caller]
+fn with_fields(base: &AgentHook, fields: Value) -> AgentHook {
+    let mut flat = serde_json::to_value(base).expect("a hook serializes");
+    let (Some(flat_fields), Value::Object(fields)) = (flat.as_object_mut(), fields) else {
+        panic!("flat hook fields are an object");
+    };
+    flat_fields.extend(fields);
+    hook_fixtures::flat_hook(flat)
+}

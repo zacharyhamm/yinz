@@ -2,13 +2,13 @@
 use super::*;
 
 pub(super) struct Prompts {
-    hook: HookEvent,
+    hook: AgentHook,
     previous: Option<String>,
     seen: HashSet<String>,
 }
 
 impl Prompts {
-    pub(super) fn new(hook: &HookEvent) -> Self {
+    pub(super) fn new(hook: &AgentHook) -> Self {
         Self {
             hook: hook.clone(),
             previous: None,
@@ -16,13 +16,13 @@ impl Prompts {
         }
     }
 
-    pub(super) fn record(&mut self, record: &Value) -> Result<Option<HookEvent>> {
+    pub(super) fn record(&mut self, record: &Value) -> Result<Option<AgentHook>> {
         if record["type"] != "user" {
             return Ok(None);
         }
         let queued = record["promptSource"] == "queued";
-        let reason = if self.hook.session_id.is_empty()
-            || record["sessionId"].as_str() != Some(&self.hook.session_id)
+        let reason = if self.hook.session_id().is_empty()
+            || record["sessionId"].as_str() != Some(self.hook.session_id())
         {
             Some("conversation_mismatch")
         } else if record["isSidechain"] != false {
@@ -61,7 +61,7 @@ impl Prompts {
         }
         self.seen.insert(prompt.into());
         if self.previous.is_none() {
-            if self.hook.prompt_id.as_deref() == Some(prompt) && !self.hook.is_worker() {
+            if self.hook.prompt_id() == Some(prompt) && !self.hook.is_worker() {
                 self.previous = Some(prompt.into());
             } else if queued {
                 self.diagnostic(Some(prompt), "before_anchor");
@@ -80,24 +80,24 @@ impl Prompts {
         }
         self.diagnostic(Some(prompt), "recovered");
         self.previous = Some(prompt.into());
-        Ok(Some(HookEvent {
-            hook_event_name: "UserPromptSubmit".into(),
-            session_id: self.hook.session_id.clone(),
-            prompt_id: Some(prompt.into()),
-            transcript_path: self.hook.transcript_path.clone(),
-            cwd: self.hook.cwd.clone(),
-            claude_recovered_after: predecessor,
-            // Neither text nor a fingerprint can prove which pending submission this
-            // consumed. Do not inherit correlation fields from the anchor's hook.
-            ..Default::default()
-        }))
+        // Neither text nor a fingerprint can prove which pending submission this
+        // consumed. Do not inherit correlation fields from the anchor's hook.
+        let mut recovered = AgentHook::new("UserPromptSubmit");
+        recovered.envelope.session_id = Some(self.hook.session_id().to_owned());
+        recovered.envelope.prompt_id = HookField::Set(prompt.into());
+        recovered.envelope.transcript_path = self.hook.transcript_path().map(str::to_owned).into();
+        recovered.envelope.cwd = self.hook.cwd().map(str::to_owned).into();
+        if let Some(predecessor) = predecessor {
+            recovered.claude_mut().recovered_after = HookField::Set(predecessor);
+        }
+        Ok(Some(recovered.canonical()))
     }
 
     fn diagnostic(&self, prompt: Option<&str>, reason: &str) {
         let bounded = |id: &str| id.chars().take(128).collect::<String>();
         log::debug!(
             "Claude transcript recovery conversation={:?} prompt={:?} predecessor={:?} reason={reason}",
-            bounded(&self.hook.session_id), bounded(prompt.unwrap_or_default()),
+            bounded(self.hook.session_id()), bounded(prompt.unwrap_or_default()),
             bounded(self.previous.as_deref().unwrap_or_default()),
         );
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::hook_wire::{flat::FlatHook, HookEvent};
 
 #[test]
 fn the_hook_settings_wire_every_event_to_the_command() {
@@ -324,44 +325,62 @@ fn each_hook_event_names_the_state_it_means() {
         source: Some(source.to_owned()),
         ..event("SessionStart")
     };
-    assert_eq!(hook_state(&start("startup")), Some(AgentState::Idle));
-    assert_eq!(hook_state(&start("resume")), Some(AgentState::Idle));
+    assert_eq!(
+        hook_state(&start("startup").model()),
+        Some(AgentState::Idle)
+    );
+    assert_eq!(hook_state(&start("resume").model()), Some(AgentState::Idle));
     let clear = start("clear");
-    assert_eq!(hook_state(&clear), Some(AgentState::Idle));
-    let HookOutcome::Reported(agent) = hook_outcome("claude", &clear) else {
+    assert_eq!(hook_state(&clear.model()), Some(AgentState::Idle));
+    let HookOutcome::Reported(agent) = hook_outcome("claude", &clear.model()) else {
         panic!("clear must restore the agent record");
     };
     assert_eq!(agent.state, AgentState::Idle);
     assert_eq!(agent.source, AgentSource::Reported);
-    assert_eq!(hook_state(&start("compact")), None);
-    assert_eq!(hook_state(&start("unknown")), None);
-    assert_eq!(hook_state(&event("SessionStart")), None);
-    assert_eq!(hook_state(&event("Stop")), Some(AgentState::Idle));
-    assert_eq!(hook_state(&event("Interrupt")), Some(AgentState::Idle));
+    assert_eq!(hook_state(&start("compact").model()), None);
+    assert_eq!(hook_state(&start("unknown").model()), None);
+    assert_eq!(hook_state(&event("SessionStart").model()), None);
+    assert_eq!(hook_state(&event("Stop").model()), Some(AgentState::Idle));
     assert_eq!(
-        hook_state(&event("UserPromptSubmit")),
+        hook_state(&event("Interrupt").model()),
+        Some(AgentState::Idle)
+    );
+    assert_eq!(
+        hook_state(&event("UserPromptSubmit").model()),
         Some(AgentState::Busy)
     );
-    assert_eq!(hook_state(&event("PreToolUse")), Some(AgentState::Busy));
-    assert_eq!(hook_state(&event("PostToolUse")), Some(AgentState::Busy));
     assert_eq!(
-        hook_state(&event("PermissionRequest")),
+        hook_state(&event("PreToolUse").model()),
+        Some(AgentState::Busy)
+    );
+    assert_eq!(
+        hook_state(&event("PostToolUse").model()),
+        Some(AgentState::Busy)
+    );
+    assert_eq!(
+        hook_state(&event("PermissionRequest").model()),
         Some(AgentState::Waiting)
     );
-    assert_eq!(hook_state(&notification("permission_prompt")), None);
+    assert_eq!(hook_state(&notification("permission_prompt").model()), None);
     assert_eq!(
-        hook_state(&notification("agent_needs_input")),
+        hook_state(&notification("agent_needs_input").model()),
         Some(AgentState::Waiting)
     );
-    assert_eq!(hook_state(&notification("idle_prompt")), None);
-    assert_eq!(hook_state(&notification("quota_auto_resume_fired")), None);
-    assert_eq!(hook_state(&event(HOOK_SESSION_END)), None);
-    assert_eq!(hook_state(&event("SomethingNewInAYearsTime")), None);
+    assert_eq!(hook_state(&notification("idle_prompt").model()), None);
+    assert_eq!(
+        hook_state(&notification("quota_auto_resume_fired").model()),
+        None
+    );
+    assert_eq!(hook_state(&event(HOOK_SESSION_END).model()), None);
+    assert_eq!(hook_state(&event("SomethingNewInAYearsTime").model()), None);
 
     // The nine events the table grew by. A turn that died on an API error ended; a
     // subagent, a compaction and a refused tool call are all the agent working; an MCP
     // form is a person being asked.
-    assert_eq!(hook_state(&event("StopFailure")), Some(AgentState::Idle));
+    assert_eq!(
+        hook_state(&event("StopFailure").model()),
+        Some(AgentState::Idle)
+    );
     for busy in [
         "PostToolUseFailure",
         "PermissionDenied",
@@ -369,14 +388,21 @@ fn each_hook_event_names_the_state_it_means() {
         "PreCompact",
         "PostCompact",
     ] {
-        assert_eq!(hook_state(&event(busy)), Some(AgentState::Busy), "{busy}");
+        assert_eq!(
+            hook_state(&event(busy).model()),
+            Some(AgentState::Busy),
+            "{busy}"
+        );
     }
-    assert_eq!(hook_state(&event("Elicitation")), Some(AgentState::Waiting));
+    assert_eq!(
+        hook_state(&event("Elicitation").model()),
+        Some(AgentState::Waiting)
+    );
     // The one notification that reads like a turn ending and is not: Claude Code raises
     // it for a *background* job this session started, from the same payload the
     // foreground would use. A pane whose agent launched one and worked on would be
     // marked idle mid-turn by it. `Stop` is the turn ending, and says so earlier.
-    assert_eq!(hook_state(&notification("agent_completed")), None);
+    assert_eq!(hook_state(&notification("agent_completed").model()), None);
 
     // The two tools that *are* the question. Every other tool starting is work.
     let tool = |name: &str, tool: &str| HookEvent {
@@ -385,18 +411,18 @@ fn each_hook_event_names_the_state_it_means() {
     };
     for asking in ["AskUserQuestion", "ExitPlanMode"] {
         assert_eq!(
-            hook_state(&tool("PreToolUse", asking)),
+            hook_state(&tool("PreToolUse", asking).model()),
             Some(AgentState::Waiting),
             "{asking}"
         );
         assert_eq!(
-            hook_state(&tool("PostToolUse", asking)),
+            hook_state(&tool("PostToolUse", asking).model()),
             Some(AgentState::Busy),
             "{asking} finishing is work again"
         );
     }
     assert_eq!(
-        hook_state(&tool("PreToolUse", "Bash")),
+        hook_state(&tool("PreToolUse", "Bash").model()),
         Some(AgentState::Busy)
     );
 
@@ -409,9 +435,9 @@ fn each_hook_event_names_the_state_it_means() {
             continue;
         }
         let said = match *wired {
-            "SessionStart" => hook_state(&start("startup")),
-            "PreToolUse" | "PostToolUse" => hook_state(&tool(wired, "Bash")),
-            _ => hook_state(&event(wired)),
+            "SessionStart" => hook_state(&start("startup").model()),
+            "PreToolUse" | "PostToolUse" => hook_state(&tool(wired, "Bash").model()),
+            _ => hook_state(&event(wired).model()),
         };
         assert!(said.is_some(), "{wired} is wired and says nothing");
     }
@@ -431,12 +457,12 @@ fn claude_compaction_preserves_state_without_claiming_a_turn_boundary() {
                 "compact_summary": "summary",
             });
             let hook: HookEvent = serde_json::from_value(raw.clone()).unwrap();
-            assert_eq!(hook_state_for("claude", &hook), None);
-            assert_eq!(hook_outcome("claude", &hook), HookOutcome::Nothing);
+            assert_eq!(hook_state_for("claude", &hook.model()), None);
+            assert_eq!(hook_outcome("claude", &hook.model()), HookOutcome::Nothing);
             let broadcast = AgentEvent::from_hook(
                 "claude",
                 yinz_core::internal_ids::TerminalId::new(7),
-                &hook,
+                &hook.model(),
                 raw.to_string(),
             );
             assert_eq!(broadcast.state, None);
@@ -451,16 +477,19 @@ fn claude_compaction_preserves_state_without_claiming_a_turn_boundary() {
     // The exception is provider-specific; Pi has its own explicit idle signal.
     for name in ["PreCompact", "PostCompact"] {
         assert_eq!(
-            hook_state_for("codex", &event(name)),
+            hook_state_for("codex", &event(name).model()),
             Some(AgentState::Busy)
         );
-        assert_eq!(hook_state_for("pi", &event(name)), Some(AgentState::Busy));
+        assert_eq!(
+            hook_state_for("pi", &event(name).model()),
+            Some(AgentState::Busy)
+        );
     }
     let idle = HookEvent {
         source: Some("idle".into()),
         ..event("PostCompact")
     };
-    assert_eq!(hook_state_for("pi", &idle), Some(AgentState::Idle));
+    assert_eq!(hook_state_for("pi", &idle.model()), Some(AgentState::Idle));
 }
 
 /// Other providers use the permission mode to distinguish automatic approval.
@@ -472,15 +501,18 @@ fn a_wait_the_mode_answers_needs_nobody() {
         tool_name: tool.map(str::to_owned),
         ..event("PermissionRequest")
     };
-    assert!(waiting_needs_a_person(&request(Some("Bash"), None)));
-    assert!(waiting_needs_a_person(&request(
-        Some("Bash"),
-        Some("default")
-    )));
-    assert!(waiting_needs_a_person(&request(Some("Bash"), Some("plan"))));
+    assert!(waiting_needs_a_person(
+        &(request(Some("Bash"), None)).model()
+    ));
+    assert!(waiting_needs_a_person(
+        &(request(Some("Bash"), Some("default"))).model()
+    ));
+    assert!(waiting_needs_a_person(
+        &(request(Some("Bash"), Some("plan"))).model()
+    ));
     for unattended in UNATTENDED_MODES {
         assert!(
-            !waiting_needs_a_person(&request(Some("Bash"), Some(unattended))),
+            !waiting_needs_a_person(&(request(Some("Bash"), Some(unattended))).model()),
             "{unattended} answers every prompt"
         );
     }
@@ -489,19 +521,21 @@ fn a_wait_the_mode_answers_needs_nobody() {
     // under `default`, and the mode alone cannot tell the two apart.
     for tool in AUTO_ACCEPTED_EDIT_TOOLS {
         assert!(
-            !waiting_needs_a_person(&request(Some(tool), Some("acceptEdits"))),
+            !waiting_needs_a_person(&(request(Some(tool), Some("acceptEdits"))).model()),
             "{tool} is accepted without anybody"
         );
     }
     for tool in ["Bash", "WebFetch", "mcp__github__create_pull_request"] {
         assert!(
-            waiting_needs_a_person(&request(Some(tool), Some("acceptEdits"))),
+            waiting_needs_a_person(&(request(Some(tool), Some("acceptEdits"))).model()),
             "{tool} still stops and waits"
         );
     }
     // No tool named is treated as attended: a toast too many costs a line, and one too
     // few costs a blocked agent nobody hears about.
-    assert!(waiting_needs_a_person(&request(None, Some("acceptEdits"))));
+    assert!(waiting_needs_a_person(
+        &(request(None, Some("acceptEdits"))).model()
+    ));
 
     // Direct questions and elicitation notifications are always waits. None is a
     // permission prompt, so no mode answers any of them.
@@ -513,7 +547,7 @@ fn a_wait_the_mode_answers_needs_nobody() {
                 ..event("PreToolUse")
             };
             assert!(
-                waiting_needs_a_person(&asking),
+                waiting_needs_a_person(&asking.model()),
                 "{tool} under {mode} is still a question"
             );
         }
@@ -521,16 +555,16 @@ fn a_wait_the_mode_answers_needs_nobody() {
             permission_mode: Some(mode.to_owned()),
             ..event("Elicitation")
         };
-        assert!(waiting_needs_a_person(&elicitation), "{mode}");
+        assert!(waiting_needs_a_person(&elicitation.model()), "{mode}");
         for kind in WAITING_NOTIFICATIONS {
             let notification = HookEvent {
                 permission_mode: Some(mode.to_owned()),
                 ..notification(kind)
             };
-            assert_eq!(hook_state(&notification), Some(AgentState::Waiting));
+            assert_eq!(hook_state(&notification.model()), Some(AgentState::Waiting));
         }
         for kind in ["permission_prompt", "worker_permission_prompt"] {
-            assert_eq!(hook_state(&notification(kind)), None);
+            assert_eq!(hook_state(&notification(kind).model()), None);
         }
     }
 }
@@ -552,7 +586,7 @@ fn claude_permission_evaluation_stays_busy_until_a_prompt_notification() {
             permission_mode: mode.map(str::to_owned),
             ..event("PermissionRequest")
         };
-        let HookOutcome::Reported(info) = hook_outcome("claude", &request) else {
+        let HookOutcome::Reported(info) = hook_outcome("claude", &request.model()) else {
             panic!("permission evaluation reports work");
         };
         assert_eq!(info.state, AgentState::Busy);
@@ -563,7 +597,7 @@ fn claude_permission_evaluation_stays_busy_until_a_prompt_notification() {
         let broadcast = AgentEvent::from_hook(
             "claude",
             yinz_core::internal_ids::TerminalId::new(7),
-            &request,
+            &request.model(),
             raw.clone(),
         );
         assert_eq!(broadcast.state, Some(info.state));
@@ -578,21 +612,26 @@ fn claude_permission_evaluation_stays_busy_until_a_prompt_notification() {
             assert_eq!(
                 hook_state_for(
                     "claude",
-                    &HookEvent {
+                    &(HookEvent {
                         hook_event_name: "PreToolUse".to_owned(),
                         ..asking.clone()
-                    }
+                    })
+                    .model()
                 ),
                 Some(AgentState::Waiting)
             );
-            assert_eq!(hook_outcome("claude", &asking), HookOutcome::Nothing);
+            assert_eq!(
+                hook_outcome("claude", &asking.model()),
+                HookOutcome::Nothing
+            );
             assert_eq!(
                 hook_state_for(
                     "claude",
-                    &HookEvent {
+                    &(HookEvent {
                         hook_event_name: "PostToolUse".to_owned(),
                         ..asking
-                    }
+                    })
+                    .model()
                 ),
                 Some(AgentState::Busy)
             );
@@ -610,23 +649,27 @@ fn claude_permission_evaluation_stays_busy_until_a_prompt_notification() {
                 };
                 let expected = (kind == "permission_prompt").then_some(AgentState::Waiting);
                 if worker.is_none() && expected.is_some() {
-                    let HookOutcome::Reported(info) = hook_outcome("claude", &prompt) else {
+                    let HookOutcome::Reported(info) = hook_outcome("claude", &prompt.model())
+                    else {
                         panic!("a prompt notification reports waiting");
                     };
                     assert_eq!(info.state, AgentState::Waiting);
                     assert_eq!(info.waiting_on.as_deref(), Some("Allow Bash?"));
                     assert!(info.wait_needs_a_person);
                 } else {
-                    assert_eq!(hook_outcome("claude", &prompt), HookOutcome::Nothing);
+                    assert_eq!(
+                        hook_outcome("claude", &prompt.model()),
+                        HookOutcome::Nothing
+                    );
                 }
-                assert_eq!(hook_state_for("claude", &prompt), expected);
+                assert_eq!(hook_state_for("claude", &prompt.model()), expected);
                 for provider in ["codex", "muse", "opencode"] {
-                    assert_eq!(hook_state_for(provider, &prompt), None);
+                    assert_eq!(hook_state_for(provider, &prompt.model()), None);
                 }
                 let broadcast = AgentEvent::from_hook(
                     "claude",
                     yinz_core::internal_ids::TerminalId::new(7),
-                    &prompt,
+                    &prompt.model(),
                     serde_json::to_string(&prompt).unwrap(),
                 );
                 assert_eq!(broadcast.state, expected);
@@ -647,7 +690,7 @@ fn a_wait_names_what_it_is_waiting_for() {
         ..event("PreToolUse")
     };
     assert_eq!(
-        waiting_detail(&ask).as_deref(),
+        waiting_detail(&ask.model()).as_deref(),
         Some("Which library for dates?"),
         "a line, not a word: the newline collapses to a space"
     );
@@ -655,13 +698,16 @@ fn a_wait_names_what_it_is_waiting_for() {
         tool_input: Some(serde_json::json!({ "questions": [{ "header": "Library" }] })),
         ..ask.clone()
     };
-    assert_eq!(waiting_detail(&headerless).as_deref(), Some("Library"));
+    assert_eq!(
+        waiting_detail(&headerless.model()).as_deref(),
+        Some("Library")
+    );
     let shapeless = HookEvent {
         tool_input: Some(serde_json::json!({ "nothing": "we know" })),
         ..ask
     };
     assert_eq!(
-        waiting_detail(&shapeless).as_deref(),
+        waiting_detail(&shapeless.model()).as_deref(),
         Some("a question"),
         "a reshaped tool_input costs the text, not the fact that a question was asked"
     );
@@ -670,34 +716,40 @@ fn a_wait_names_what_it_is_waiting_for() {
         tool_name: Some("ExitPlanMode".to_owned()),
         ..event("PreToolUse")
     };
-    assert_eq!(waiting_detail(&plan).as_deref(), Some("approve the plan"));
+    assert_eq!(
+        waiting_detail(&plan.model()).as_deref(),
+        Some("approve the plan")
+    );
 
     let permission = HookEvent {
         tool_name: Some("Bash".to_owned()),
         tool_input: Some(serde_json::json!({ "command": "rm -rf target" })),
         ..event("PermissionRequest")
     };
-    assert_eq!(waiting_detail(&permission).as_deref(), Some("Bash rm"));
+    assert_eq!(
+        waiting_detail(&permission.model()).as_deref(),
+        Some("Bash rm")
+    );
 
     let elicitation = HookEvent {
         message: Some("Which account should I use?".to_owned()),
         ..event("Elicitation")
     };
     assert_eq!(
-        waiting_detail(&elicitation).as_deref(),
+        waiting_detail(&elicitation.model()).as_deref(),
         Some("Which account should I use?")
     );
 
     // Nothing that is not a wait names one.
-    assert_eq!(waiting_detail(&event("PostToolUse")), None);
-    assert_eq!(waiting_detail(&event("Stop")), None);
+    assert_eq!(waiting_detail(&event("PostToolUse").model()), None);
+    assert_eq!(waiting_detail(&event("Stop").model()), None);
 
     // A long question is cut to what a toast holds, and the cut is marked.
     let long = HookEvent {
         message: Some("q ".repeat(200)),
         ..event("Notification")
     };
-    let line = waiting_detail(&long).expect("a line");
+    let line = waiting_detail(&long.model()).expect("a line");
     assert_eq!(line.chars().count(), WAITING_DETAIL_CHARS);
     assert!(line.ends_with('…'));
 }
@@ -710,7 +762,7 @@ fn a_reported_record_is_complete_and_an_end_is_an_end() {
         ..event("PreToolUse")
     };
     assert_eq!(
-        hook_outcome("claude", &pre),
+        hook_outcome("claude", &pre.model()),
         HookOutcome::Reported(AgentInfo {
             kind: "claude".to_owned(),
             state: AgentState::Busy,
@@ -730,7 +782,7 @@ fn a_reported_record_is_complete_and_an_end_is_an_end() {
         tool_input: Some(serde_json::json!({ "command": "rm -rf target" })),
         ..event("PermissionRequest")
     };
-    match hook_outcome("claude", &permission) {
+    match hook_outcome("claude", &permission.model()) {
         HookOutcome::Reported(info) => {
             assert_eq!(info.state, AgentState::Busy);
             assert_eq!(info.detail.as_deref(), Some("Bash rm"));
@@ -739,14 +791,14 @@ fn a_reported_record_is_complete_and_an_end_is_an_end() {
         other => panic!("{other:?}"),
     }
     assert_eq!(
-        hook_outcome("claude", &event(HOOK_SESSION_END)),
+        hook_outcome("claude", &event(HOOK_SESSION_END).model()),
         HookOutcome::Ended
     );
     assert_eq!(
-        hook_outcome("claude", &notification("auth_success")),
+        hook_outcome("claude", &notification("auth_success").model()),
         HookOutcome::Nothing
     );
-    match hook_outcome("claude", &event("PostToolUse")) {
+    match hook_outcome("claude", &event("PostToolUse").model()) {
         HookOutcome::Reported(info) => {
             assert_eq!(info.detail, None, "a finished tool clears the hint")
         },
@@ -761,7 +813,7 @@ fn a_reported_record_is_complete_and_an_end_is_an_end() {
         })),
         ..event("PreToolUse")
     };
-    match hook_outcome("codex", &question) {
+    match hook_outcome("codex", &question.model()) {
         HookOutcome::Reported(info) => {
             assert_eq!(info.kind, "codex");
             assert_eq!(info.state, AgentState::Waiting);
@@ -774,7 +826,7 @@ fn a_reported_record_is_complete_and_an_end_is_an_end() {
     }
     // And read the same way whoever asks, because every road that reads an event reads
     // this one function: a kind-keyed answer would reach the record and not the feed.
-    assert_eq!(hook_state(&question), Some(AgentState::Waiting));
+    assert_eq!(hook_state(&question.model()), Some(AgentState::Waiting));
 }
 
 /// A Muse session's feed, as the host parses it: startup is idle, a submitted turn
@@ -787,11 +839,11 @@ fn a_muse_feed_reads_as_the_lifecycle_it_is() {
         source: Some("startup".to_owned()),
         ..event("SessionStart")
     };
-    match hook_outcome("muse", &start) {
+    match hook_outcome("muse", &start.model()) {
         HookOutcome::Reported(info) => assert_eq!(info.state, AgentState::Idle),
         other => panic!("{other:?}"),
     }
-    match hook_outcome("muse", &event("UserPromptSubmit")) {
+    match hook_outcome("muse", &event("UserPromptSubmit").model()) {
         HookOutcome::Reported(info) => assert_eq!(info.state, AgentState::Busy),
         other => panic!("{other:?}"),
     }
@@ -800,19 +852,19 @@ fn a_muse_feed_reads_as_the_lifecycle_it_is() {
         tool_name: Some("read_skill".to_owned()),
         ..event("PreToolUse")
     };
-    match hook_outcome("muse", &pre) {
+    match hook_outcome("muse", &pre.model()) {
         HookOutcome::Reported(info) => {
             assert_eq!(info.state, AgentState::Busy);
             assert_eq!(info.detail.as_deref(), Some("read_skill"));
         },
         other => panic!("{other:?}"),
     }
-    match hook_outcome("muse", &event("Stop")) {
+    match hook_outcome("muse", &event("Stop").model()) {
         HookOutcome::Reported(info) => assert_eq!(info.state, AgentState::Idle),
         other => panic!("{other:?}"),
     }
     assert_eq!(
-        hook_outcome("muse", &event(HOOK_SESSION_END)),
+        hook_outcome("muse", &event(HOOK_SESSION_END).model()),
         HookOutcome::Ended
     );
     // The translated approval notification: a wait, on a person, carrying the
@@ -821,7 +873,7 @@ fn a_muse_feed_reads_as_the_lifecycle_it_is() {
         message: Some("Allow `cargo build`?".to_owned()),
         ..event("Elicitation")
     };
-    match hook_outcome("muse", &approval) {
+    match hook_outcome("muse", &approval.model()) {
         HookOutcome::Reported(info) => {
             assert_eq!(info.state, AgentState::Waiting);
             assert!(info.wait_needs_a_person);
@@ -843,7 +895,7 @@ fn a_record_says_whether_its_wait_wants_a_person() {
         tool_name: Some(tool.to_owned()),
         ..event("PermissionRequest")
     };
-    let reported = |event: &HookEvent| match hook_outcome("claude", event) {
+    let reported = |event: &HookEvent| match hook_outcome("claude", &event.model()) {
         HookOutcome::Reported(info) => info,
         other => panic!("{other:?}"),
     };
@@ -860,7 +912,7 @@ fn a_record_says_whether_its_wait_wants_a_person() {
                 permission_mode: mode.map(str::to_owned),
                 ..request("Bash", "default")
             };
-            let HookOutcome::Reported(info) = hook_outcome(kind, &event) else {
+            let HookOutcome::Reported(info) = hook_outcome(kind, &event.model()) else {
                 panic!("manual permission must report");
             };
             let expected = if kind == "claude" {
@@ -917,7 +969,7 @@ fn only_a_wait_carries_what_it_is_waiting_on() {
         message: Some("Which account?".to_owned()),
         ..event("Elicitation")
     };
-    match hook_outcome("claude", &elicitation) {
+    match hook_outcome("claude", &elicitation.model()) {
         HookOutcome::Reported(info) => {
             assert_eq!(info.state, AgentState::Waiting);
             assert_eq!(info.waiting_on.as_deref(), Some("Which account?"));
@@ -930,7 +982,7 @@ fn only_a_wait_carries_what_it_is_waiting_on() {
         message: Some("Which account?".to_owned()),
         ..event("ElicitationResult")
     };
-    match hook_outcome("claude", &answered) {
+    match hook_outcome("claude", &answered.model()) {
         HookOutcome::Reported(info) => {
             assert_eq!(info.state, AgentState::Busy);
             assert_eq!(info.waiting_on, None);
@@ -968,8 +1020,11 @@ fn a_pruned_event_keeps_what_is_read_and_drops_the_rest() {
     );
     // Every reading still works off the pruned event, which is the whole point of
     // cutting the strings rather than dropping the fields.
-    assert_eq!(hook_detail(&pruned).as_deref(), Some("Write main.rs"));
-    assert_eq!(hook_state(&pruned), hook_state(&write));
+    assert_eq!(
+        hook_detail(&pruned.model()).as_deref(),
+        Some("Write main.rs")
+    );
+    assert_eq!(hook_state(&pruned.model()), hook_state(&write.model()));
     assert!(pruned
         .last_assistant_message
         .as_ref()
@@ -985,7 +1040,7 @@ fn a_pruned_event_keeps_what_is_read_and_drops_the_rest() {
         ..event("PreToolUse")
     };
     assert_eq!(
-        waiting_detail(&asking.pruned()).as_deref(),
+        waiting_detail(&asking.pruned().model()).as_deref(),
         Some("Which library?")
     );
 
@@ -1034,9 +1089,9 @@ fn a_broadcast_is_bounded_whatever_alphabet_it_is_in() {
     // a first question, both of which fit whatever the budget came down to.
     let arrived: HookEvent =
         serde_json::from_str(&payload).expect("a pruned event is still an event");
-    assert_eq!(hook_state(&arrived), hook_state(&asking));
+    assert_eq!(hook_state(&arrived.model()), hook_state(&asking.model()));
     assert_eq!(arrived.tool_name.as_deref(), Some("AskUserQuestion"));
-    assert!(waiting_detail(&arrived).is_some());
+    assert!(waiting_detail(&arrived.model()).is_some());
 }
 
 /// The typed `prompt` and `last_message` are bounded the way `raw` is, and say what it
@@ -1054,7 +1109,7 @@ fn a_typed_events_prose_is_bounded_like_its_raw_json() {
     let typed = AgentEvent::from_hook(
         "claude",
         yinz_core::internal_ids::TerminalId::new(7),
-        &stop,
+        &stop.model(),
         json,
     );
     assert!(typed.raw.len() <= HOOK_BROADCAST_MAX_BYTES);
@@ -1079,7 +1134,7 @@ fn a_typed_events_prose_is_bounded_like_its_raw_json() {
     let typed = AgentEvent::from_hook(
         "claude",
         yinz_core::internal_ids::TerminalId::new(7),
-        &small,
+        &small.model(),
         json.clone(),
     );
     assert_eq!(typed.raw, json);
@@ -1263,7 +1318,7 @@ fn a_question_reaches_the_history_whole_while_the_toast_keeps_its_line() {
         ..event("PreToolUse")
     };
 
-    let text = question_text(&event).expect("a question");
+    let text = question_text(&event.model()).expect("a question");
     assert_eq!(
         text,
         "Library\nWhich library should we use for parsing the manifest?\n- serde_json\n- \
@@ -1271,7 +1326,7 @@ fn a_question_reaches_the_history_whole_while_the_toast_keeps_its_line() {
     );
 
     // The toast and the sidebar are unchanged: one line, and only the first question.
-    let line = waiting_detail(&event).expect("a wait");
+    let line = waiting_detail(&event.model()).expect("a wait");
     assert_eq!(
         line,
         "Which library should we use for parsing the manifest?"
@@ -1287,14 +1342,17 @@ fn an_unreadable_question_falls_back_to_the_one_line_detail() {
         tool_input: Some(serde_json::json!({ "queries": ["which one?"] })),
         ..event("PreToolUse")
     };
-    assert_eq!(question_text(&reshaped).as_deref(), Some("a question"));
+    assert_eq!(
+        question_text(&reshaped.model()).as_deref(),
+        Some("a question")
+    );
 
     let empty = HookEvent {
         tool_name: Some("AskUserQuestion".to_owned()),
         tool_input: Some(serde_json::json!({ "questions": [{ "options": [] }] })),
         ..event("PreToolUse")
     };
-    assert_eq!(question_text(&empty).as_deref(), Some("a question"));
+    assert_eq!(question_text(&empty.model()).as_deref(), Some("a question"));
 }
 
 /// The budget behind the per-string cut, for the shape the cut alone cannot bound: an
@@ -1595,14 +1653,20 @@ fn claude_permission_status_is_bounded_input_evidence_without_parent_state() {
         assert!(raw.len() <= HOOK_BROADCAST_MAX_BYTES);
         let bounded: HookEvent = serde_json::from_str(&raw).unwrap();
         assert_eq!(bounded.claude_permission, event.claude_permission);
-        assert_eq!(hook_outcome("claude", &bounded), HookOutcome::Nothing);
         assert_eq!(
-            hook_state_for("claude", &bounded),
+            hook_outcome("claude", &bounded.model()),
+            HookOutcome::Nothing
+        );
+        assert_eq!(
+            hook_state_for("claude", &bounded.model()),
             (status == Status::Active).then_some(AgentState::Waiting)
         );
-        assert_eq!(waiting_needs_a_person(&bounded), status == Status::Active);
+        assert_eq!(
+            waiting_needs_a_person(&bounded.model()),
+            status == Status::Active
+        );
         if status == Status::Active {
-            assert_eq!(waiting_detail(&bounded).as_deref(), Some(DETAIL));
+            assert_eq!(waiting_detail(&bounded.model()).as_deref(), Some(DETAIL));
         }
     }
 }
@@ -1688,8 +1752,11 @@ fn issue85_interrupted_root_stop_is_idle_without_claiming_an_answer() {
         claude_answered: Some(false),
         ..Default::default()
     };
-    assert_eq!(hook_state_for("claude", &hook), Some(AgentState::Idle));
-    assert_eq!(hook_state_for("agy", &hook), Some(AgentState::Busy));
+    assert_eq!(
+        hook_state_for("claude", &hook.model()),
+        Some(AgentState::Idle)
+    );
+    assert_eq!(hook_state_for("agy", &hook.model()), Some(AgentState::Busy));
     assert!(hook.pruned().is_claude_interruption());
     for change in ["worker", "archive", "unavailable", "answer"] {
         let mut invalid = hook.clone();

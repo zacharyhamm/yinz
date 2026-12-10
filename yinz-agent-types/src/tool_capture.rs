@@ -1,5 +1,5 @@
 //! Bounded archive previews. Redaction is heuristic, not a secret-free guarantee.
-use super::HookEvent;
+use super::hook_model::AgentHook;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -198,15 +198,15 @@ impl Payload {
     }
 }
 
-pub fn prepare(provider: &str, event: &HookEvent) -> Option<ToolCapture> {
-    let status = match event.hook_event_name.as_str() {
+pub fn prepare(provider: &str, event: &AgentHook) -> Option<ToolCapture> {
+    let status = match event.hook_event_name() {
         "PreToolUse" => "requested",
-        "PostToolUseFailure" if event.is_interrupt == Some(true) => "cancelled",
+        "PostToolUseFailure" if event.is_interrupt() == Some(true) => "cancelled",
         "PostToolUseFailure" => "failed",
         "ToolUseDenied" => "denied",
         "PostToolUse" => {
-            let response = event.tool_response.as_ref();
-            let reported_error = event.is_error.or_else(|| {
+            let response = event.tool_response();
+            let reported_error = event.is_error().or_else(|| {
                 response.and_then(|v| {
                     v.get("isError")
                         .or_else(|| v.get("is_error"))
@@ -221,9 +221,9 @@ pub fn prepare(provider: &str, event: &HookEvent) -> Option<ToolCapture> {
             };
             let failed = reported_error == Some(true)
                 || exit_code.is_some_and(|code| code != 0)
-                || event.error.as_ref().is_some_and(has_error)
+                || event.error().is_some_and(has_error)
                 || response.and_then(|v| v.get("error")).is_some_and(has_error);
-            if event.is_interrupt == Some(true) {
+            if event.is_interrupt() == Some(true) {
                 "cancelled"
             } else if failed {
                 "failed"
@@ -236,49 +236,40 @@ pub fn prepare(provider: &str, event: &HookEvent) -> Option<ToolCapture> {
         _ => return None,
     };
     // Identity-free permission reminders are not tool completions.
-    if event.tool_name.is_none() && event.tool_use_id.is_none() {
+    if event.tool_name().is_none() && event.tool_use_id().is_none() {
         return None;
     }
     let mut metadata_truncated = false;
     let mut metadata_redacted = false;
     let mut metadata = |text: &str| metadata(text, &mut metadata_truncated, &mut metadata_redacted);
     let capture = ToolCapture {
-        name: metadata(event.tool_name.as_deref().unwrap_or("unknown")),
+        name: metadata(event.tool_name().unwrap_or("unknown")),
         call_id: event
-            .tool_use_id
-            .as_deref()
+            .tool_use_id()
             .filter(|id| !id.is_empty())
             .map(&mut metadata),
-        turn_id: event.turn_id.as_deref().map(&mut metadata),
-        worker_id: event.agent_id.as_deref().map(&mut metadata),
-        parent_call_id: event.parent_tool_use_id.as_deref().map(&mut metadata),
-        source_event: metadata(&event.hook_event_name),
+        turn_id: event.turn_id().map(&mut metadata),
+        worker_id: event.agent_id().map(&mut metadata),
+        parent_call_id: event.parent_tool_use_id().map(&mut metadata),
+        source_event: metadata(event.hook_event_name()),
         status: status.into(),
-        arguments: event
-            .tool_input
-            .as_ref()
-            .map(|v| payload(v, ARGUMENT_BYTES, None)),
+        arguments: event.tool_input().map(|v| payload(v, ARGUMENT_BYTES, None)),
         output: event
-            .tool_response
-            .as_ref()
+            .tool_response()
             .map(|v| payload(v, OUTPUT_BYTES, None)),
-        error: event.error.as_ref().map(|v| payload(v, ERROR_BYTES, None)),
-        duration_ms: event.duration_ms,
-        output_unavailable: status != "requested" && event.tool_response.is_none(),
+        error: event.error().map(|v| payload(v, ERROR_BYTES, None)),
+        duration_ms: event.duration_ms(),
+        output_unavailable: status != "requested" && event.tool_response().is_none(),
         metadata_truncated,
         metadata_redacted,
-        identity: event
-            .tool_use_id
-            .as_ref()
-            .filter(|id| !id.is_empty())
-            .map(|id| {
-                format!(
-                    "tool:{}",
-                    crate::control::prompt_sha256(
-                        &serde_json::json!([event.agent_id, id, event.hook_event_name]).to_string()
-                    )
+        identity: event.tool_use_id().filter(|id| !id.is_empty()).map(|id| {
+            format!(
+                "tool:{}",
+                crate::control::prompt_sha256(
+                    &serde_json::json!([event.agent_id(), id, event.hook_event_name()]).to_string()
                 )
-            }),
+            )
+        }),
         payload_omitted: false,
     };
     Some(capture)

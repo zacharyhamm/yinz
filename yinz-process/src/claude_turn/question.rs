@@ -53,11 +53,10 @@ pub(super) struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    pub fn open(hook: &'a HookEvent, tool: &'a str, input: &'a Value) -> Option<Self> {
-        let path = Path::new(hook.transcript_path.as_deref()?);
+    pub fn open(hook: &'a AgentHook, tool: &'a str, input: &'a Value) -> Option<Self> {
+        let path = Path::new(hook.transcript_path()?);
         let id = hook
-            .tool_use_id
-            .as_deref()
+            .tool_use_id()
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
         let file = OpenOptions::new()
@@ -84,7 +83,7 @@ impl<'a> Request<'a> {
         }
         Some(Self {
             path,
-            session: &hook.session_id,
+            session: hook.session_id(),
             tool,
             id,
             input,
@@ -105,13 +104,13 @@ impl<'a> Request<'a> {
         directory: &'a Path,
         reference: &str,
         process: (u32, u64),
-        hook: &'a HookEvent,
+        hook: &'a AgentHook,
         clock: &'a dyn Fn() -> Result<u64>,
     ) -> Self {
         if let Ok(metadata) = self.reader.get_ref().metadata()
             && let Some(scope) = tool_calls::scope(process, reference, hook, &metadata)
         {
-            let prompt = hook.prompt_id.as_deref().filter(|id| !id.is_empty());
+            let prompt = hook.prompt_id().filter(|id| !id.is_empty());
             let mut evidence = Evidence {
                 directory,
                 scope,

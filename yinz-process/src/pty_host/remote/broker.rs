@@ -1168,8 +1168,8 @@ fn relay_agent_report(
     );
     trace.kind = kind.clone();
     trace.payload_bytes = json.len();
-    if let Ok(event) = serde_json::from_str::<yinz_types::agent::HookEvent>(&json) {
-        trace.event = event.hook_event_name;
+    if let Ok(event) = yinz_types::agent::hook_model::AgentHook::from_json(&json) {
+        trace.event = event.hook_event_name().to_owned();
     }
     trace.enter("relay_resolve");
     let result = (|| {
@@ -1245,7 +1245,7 @@ pub fn report_agent_hook(
         // written in opencode's own shape is accepted here rather than only further on.
         let (event, _) = yinz_agent_runtime::hooks::parse_hook_event(&kind, json.clone())
             .context("invalid agent hook JSON")?;
-        trace.event = event.hook_event_name.clone();
+        trace.event = event.hook_event_name().to_owned();
         trace.payload_bytes = json.len();
         let socket = broker_socket_path(paths.socket_dir());
         report_agent_hook_to_traced(&socket, &pane_token, &kind, &json, &mut trace)?;

@@ -13,7 +13,7 @@ use std::{
 };
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use yinz_runtime::errors::prelude::*;
-use yinz_types::agent::HookEvent;
+use yinz_types::agent::hook_model::{AgentHook, HookField};
 
 mod notifications;
 mod permissions;
@@ -178,7 +178,7 @@ fn default_claude_kind() -> String {
 struct Observation {
     #[serde(default = "default_claude_kind")]
     kind: String,
-    hook: HookEvent,
+    hook: AgentHook,
     route: Route,
     process: Option<(u32, u64)>,
     #[serde(default)]
@@ -382,18 +382,18 @@ fn working(status: &str) -> Option<bool> {
 /// Start only after the prompt report is delivered, so confirmation cannot overtake it.
 /// Each installed reporter may start one; the screen deduplicates by prompt identity.
 /// Start the observers a hook needs, with the reporting installation's directories.
-pub fn start(kind: &str, hook: &HookEvent, route: Route, paths: &ObserverPaths) -> Result<()> {
+pub fn start(kind: &str, hook: &AgentHook, route: Route, paths: &ObserverPaths) -> Result<()> {
     let tmp_dir = paths.tmp_dir.as_path();
     if kind == "claude" {
         permissions::start(hook, &route, paths)
             .context("start Claude permission observation")
             .non_fatal();
     }
-    if hook.claude_recovered_after.is_some()
+    if recovered_after(hook).is_some()
         || !matches!(kind, "claude" | "agy")
         || hook.is_worker()
         || !matches!(
-            hook.hook_event_name.as_str(),
+            hook.hook_event_name(),
             "UserPromptSubmit" | "SessionStart" | "SessionEnd"
         )
     {
@@ -401,8 +401,8 @@ pub fn start(kind: &str, hook: &HookEvent, route: Route, paths: &ObserverPaths) 
     }
     let result = (|| {
         let process = hook
-            .claude_notifications
-            .as_ref()
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
             .and_then(|e| e.source.as_ref())
             .map(|s| (s.pid, s.started))
             .or_else(|| agent_ancestor(kind));
@@ -426,7 +426,7 @@ pub fn start(kind: &str, hook: &HookEvent, route: Route, paths: &ObserverPaths) 
                 .and_then(|(pid, _)| ClaudeStatusObservation::new(pid)),
             paths: paths.clone(),
         };
-        if hook.hook_event_name != "UserPromptSubmit" {
+        if hook.hook_event_name() != "UserPromptSubmit" {
             return Ok(());
         }
         if kind == "claude" {
@@ -438,31 +438,51 @@ pub fn start(kind: &str, hook: &HookEvent, route: Route, paths: &ObserverPaths) 
             .context("start Claude prompt recovery")
             .non_fatal();
         }
-        if hook.prompt_id.as_deref().is_some_and(|id| !id.is_empty()) {
+        if hook.prompt_id().is_some_and(|id| !id.is_empty()) {
             spawn_observer(&observation)?;
         }
         Ok(())
     })();
     if result.is_err()
-        && hook.hook_event_name == "UserPromptSubmit"
-        && hook.prompt_id.as_deref().is_some_and(|id| !id.is_empty())
+        && hook.hook_event_name() == "UserPromptSubmit"
+        && hook.prompt_id().is_some_and(|id| !id.is_empty())
     {
         let mut unavailable = hook.clone();
-        unavailable.hook_event_name = "Stop".into();
-        unavailable.prompt = None;
+        unavailable.envelope.hook_event_name = "Stop".into();
+        clear_prompt(&mut unavailable, false);
         if kind == "claude" {
-            unavailable.claude_turn_complete = Some(false);
-            unavailable
-                .claude_notifications
-                .get_or_insert_with(Default::default)
-                .unavailable = true;
+            let claude = unavailable.claude_mut();
+            claude.turn_complete = HookField::Set(false);
+            claude.update_notifications(|evidence| evidence.unavailable = true);
         } else if kind == "agy" {
-            unavailable.agy_turn_complete = Some(false);
+            unavailable.agy_mut().turn_complete = HookField::Set(false);
         }
-        unavailable.last_assistant_message = None;
+        clear_last_assistant_message(&mut unavailable);
         return send(&route, kind, &unavailable, paths);
     }
     result
+}
+
+/// The preceding transcript prompt of a recovered Claude acceptance.
+fn recovered_after(hook: &AgentHook) -> Option<&str> {
+    hook.claude()?.recovered_after.as_str()
+}
+
+/// Drop the prompt text a host confirmation does not repeat, and its fingerprint too when
+/// `fingerprint` is set.
+fn clear_prompt(hook: &mut AgentHook, fingerprint: bool) {
+    if let Some(prompt) = hook.prompt.as_mut() {
+        prompt.prompt = HookField::Absent;
+        if fingerprint {
+            prompt.prompt_sha256 = HookField::Absent;
+        }
+    }
+}
+
+fn clear_last_assistant_message(hook: &mut AgentHook) {
+    if let Some(message) = hook.message.as_mut() {
+        message.last_assistant_message = HookField::Absent;
+    }
 }
 
 fn spawn_observer(observation: &Observation) -> Result<Child> {
@@ -516,36 +536,43 @@ fn stop_observer(child: &mut Child) {
 }
 
 /// Capture the provider incarnation while the synchronous reporter is still its descendant.
-pub fn prepare_hook(hook: &mut HookEvent, local: bool) {
-    use yinz_types::agent::claude_notifications::{Evidence, Source};
-    let evidence = hook
-        .claude_notifications
-        .get_or_insert_with(Evidence::default);
-    if !local {
-        evidence.source = None;
-    } else if evidence.source.is_none() {
-        evidence.source = agent_ancestor("claude").map(|(pid, started)| Source { pid, started });
-    }
-    if evidence.source.is_none() {
-        evidence.unavailable = true;
-    }
+pub fn prepare_hook(hook: &mut AgentHook, local: bool) {
+    use yinz_types::agent::claude_notifications::Source;
+    let session = hook.session_id().to_owned();
+    let event = hook.hook_event_name().to_owned();
+    let claude = hook.claude_mut();
+    let mut source = None;
+    claude.update_notifications(|evidence| {
+        if !local {
+            evidence.source = None;
+        } else if evidence.source.is_none() {
+            evidence.source =
+                agent_ancestor("claude").map(|(pid, started)| Source { pid, started });
+        }
+        if evidence.source.is_none() {
+            evidence.unavailable = true;
+        }
+        source = evidence.source.clone();
+    });
     if local
-        && hook.claude_permission.is_none()
+        && claude.permission_sample().is_none()
         && matches!(
-            hook.hook_event_name.as_str(),
+            event.as_str(),
             "PermissionRequest"
                 | "PostToolUse"
                 | "PostToolUseFailure"
                 | "PermissionDenied"
                 | "Notification"
         )
-        && let Some(source) = evidence.source.as_ref()
+        && let Some(source) = source
     {
-        hook.claude_permission = ClaudeStatusObservation::new(source.pid)
-            .and_then(|reader| reader.permission((source.pid, source.started), &hook.session_id));
+        claude.set_permission(
+            ClaudeStatusObservation::new(source.pid)
+                .and_then(|reader| reader.permission((source.pid, source.started), &session)),
+        );
     }
     if !local {
-        hook.claude_permission = None;
+        claude.set_permission(None);
     }
 }
 
@@ -553,7 +580,7 @@ pub fn prepare_hook(hook: &mut HookEvent, local: bool) {
 pub fn observe_tool_call(
     directory: &Path,
     reference: &str,
-    hook: &HookEvent,
+    hook: &AgentHook,
     received_at: SystemTime,
 ) -> Result<()> {
     tool_calls::observe(directory, reference, hook, received_at, || {
@@ -655,25 +682,21 @@ pub fn run(fallback_paths: impl FnOnce() -> Result<yinz_runtime::RuntimePaths>) 
         }
         return Ok(());
     }
-    observation.hook.hook_event_name = "Stop".into();
-    observation.hook.prompt = None;
-    observation.hook.prompt_sha256 = None;
+    observation.hook.envelope.hook_event_name = "Stop".into();
+    clear_prompt(&mut observation.hook, true);
     if observation.kind == "claude" {
-        observation.hook.claude_turn_complete = Some(completed.is_ok());
+        let claude = observation.hook.claude_mut();
+        claude.turn_complete = HookField::Set(completed.is_ok());
         if completed.is_err() {
-            observation
-                .hook
-                .claude_notifications
-                .get_or_insert_with(Default::default)
-                .unavailable = true;
+            claude.update_notifications(|evidence| evidence.unavailable = true);
         }
     } else if observation.kind == "agy" {
-        observation.hook.agy_turn_complete = Some(completed.is_ok());
+        observation.hook.agy_mut().turn_complete = HookField::Set(completed.is_ok());
     }
     if let Ok(turn) = completed {
-        observation.hook.last_assistant_message = turn.last_text;
+        observation.hook.message_mut().last_assistant_message = turn.last_text.into();
     } else {
-        observation.hook.last_assistant_message = None;
+        clear_last_assistant_message(&mut observation.hook);
     }
     send(
         &observation.route,
@@ -707,20 +730,20 @@ fn read_observation(
     serde_json::from_value(observation).context("decode turn observation")
 }
 
-fn conversation_marker(kind: &str, hook: &HookEvent) -> String {
+fn conversation_marker(kind: &str, hook: &AgentHook) -> String {
     if kind == "agy" {
-        serde_json::json!([hook.session_id, hook.prompt_id]).to_string()
+        serde_json::json!([hook.session_id(), hook.prompt_id()]).to_string()
     } else {
-        hook.session_id.clone()
+        hook.session_id().to_owned()
     }
 }
 
-fn update_conversation_marker(path: &Path, kind: &str, hook: &HookEvent) -> Result<()> {
+fn update_conversation_marker(path: &Path, kind: &str, hook: &AgentHook) -> Result<()> {
     yinz_runtime::shared::ensure_secure_dir(
         path.parent().context("conversation marker has no parent")?,
     )
     .with_context(|| format!("secure {kind} observation directory"))?;
-    if hook.hook_event_name == "SessionEnd" {
+    if hook.hook_event_name() == "SessionEnd" {
         let marker = match std::fs::read_to_string(path) {
             Ok(marker) => marker,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -730,18 +753,18 @@ fn update_conversation_marker(path: &Path, kind: &str, hook: &HookEvent) -> Resu
         };
         let matches_session = if kind == "agy" {
             serde_json::from_str::<(String, Option<String>)>(&marker)
-                .map(|(session, _)| session == hook.session_id)
+                .map(|(session, _)| session == hook.session_id())
                 .unwrap_or_else(|_| {
                     // Older AGY markers contain session: or session:session:<step>.
-                    marker == format!("{}:", hook.session_id)
+                    marker == format!("{}:", hook.session_id())
                         || marker
-                            .strip_prefix(&format!("{0}:{0}:", hook.session_id))
+                            .strip_prefix(&format!("{0}:{0}:", hook.session_id()))
                             .is_some_and(|step| {
                                 !step.is_empty() && step.bytes().all(|b| b.is_ascii_digit())
                             })
                 })
         } else {
-            marker == hook.session_id
+            marker == hook.session_id()
         };
         if matches_session {
             std::fs::remove_file(path)
@@ -794,7 +817,7 @@ fn follow_with_api(observation: &Observation, api: Option<AgyApi>) -> Result<Tur
 fn follow_with_api_reporting(
     observation: &Observation,
     api: Option<AgyApi>,
-    mut report: impl FnMut(&HookEvent) -> Result<()>,
+    mut report: impl FnMut(&AgentHook) -> Result<()>,
 ) -> Result<Turn> {
     follow_with_limits(
         observation,
@@ -808,7 +831,7 @@ fn follow_with_api_reporting(
 fn follow_with_limits(
     observation: &Observation,
     api: Option<AgyApi>,
-    mut report: impl FnMut(&HookEvent) -> Result<()>,
+    mut report: impl FnMut(&AgentHook) -> Result<()>,
     creation_window: Duration,
     observation_window: Duration,
 ) -> Result<Turn> {
@@ -818,8 +841,7 @@ fn follow_with_limits(
         .with_context(|| format!("cannot identify {kind} process"))?;
     let path = observation
         .hook
-        .transcript_path
-        .as_ref()
+        .transcript_path()
         .with_context(|| format!("{kind} transcript path missing"))?;
     let mut options = OpenOptions::new();
     options.read(true);
@@ -856,14 +878,13 @@ fn follow_with_limits(
                 if kind == "claude" && !unavailable_reported && Instant::now() >= creation_deadline
                 {
                     let mut hook = observation.hook.clone();
-                    hook.hook_event_name = "Stop".into();
-                    hook.prompt = None;
-                    hook.prompt_sha256 = None;
-                    hook.claude_turn_complete = Some(false);
+                    hook.envelope.hook_event_name = "Stop".into();
+                    clear_prompt(&mut hook, true);
+                    hook.claude_mut().turn_complete = HookField::Set(false);
                     log::debug!(
                         "Claude transcript acquisition retry process={:?} prompt={:?}",
                         observation.process,
-                        hook.prompt_id
+                        hook.prompt_id()
                     );
                     // This report is advisory; keep ownership of the original observation.
                     if report(&hook).is_ok() {
@@ -887,7 +908,7 @@ fn follow_with_limits(
     if kind == "agy"
         && (turn.session.is_empty()
             || turn.step_idx.is_none_or(|step| step == 0)
-            || observation.hook.prompt_id.as_deref()
+            || observation.hook.prompt_id()
                 != turn
                     .step_idx
                     .map(|step| format!("{}:{step}", turn.session))
@@ -952,11 +973,10 @@ fn follow_with_limits(
                     })
             {
                 let mut hook = observation.hook.clone();
-                hook.hook_event_name = "NotificationAccepted".into();
-                hook.prompt = None;
-                hook.claude_notifications
-                    .get_or_insert_with(Default::default)
-                    .notice = Some(notice.clone());
+                hook.envelope.hook_event_name = "NotificationAccepted".into();
+                clear_prompt(&mut hook, false);
+                hook.claude_mut()
+                    .update_notifications(|evidence| evidence.notice = Some(notice.clone()));
                 report_with_retry(observation, &hook, deadline, &mut report)?;
                 // A notification turn's own accepted notice still requires that turn's
                 // answer boundary at confirmation; a notice queued into it must not hide it.
@@ -1021,41 +1041,38 @@ fn confirm(
     observation: &Observation,
     turn: &mut Turn,
     deadline: Instant,
-    report: &mut impl FnMut(&HookEvent) -> Result<()>,
+    report: &mut impl FnMut(&AgentHook) -> Result<()>,
 ) -> Result<()> {
     let mut hook = observation.hook.clone();
-    hook.hook_event_name = "Stop".into();
-    hook.prompt = None;
-    hook.prompt_sha256 = None;
-    hook.claude_turn_complete = Some(!turn.interrupted);
-    hook.last_assistant_message = turn.last_text.clone();
+    hook.envelope.hook_event_name = "Stop".into();
+    clear_prompt(&mut hook, true);
+    hook.message_mut().last_assistant_message = turn.last_text.clone().into();
+    let claude = hook.claude_mut();
+    claude.turn_complete = HookField::Set(!turn.interrupted);
     if let Some(notice) = &turn.notice {
         // A separate notification turn's answer needs its own boundary. A queued notice
         // belongs to the observed turn, which completes exactly as it would without it.
         if !turn.answer_boundary && !notice.queued {
-            hook.claude_turn_complete = Some(false);
-            hook.claude_notifications
-                .get_or_insert_with(Default::default)
-                .unavailable = true;
+            claude.turn_complete = HookField::Set(false);
+            claude.update_notifications(|evidence| evidence.unavailable = true);
         }
-        hook.claude_notifications
-            .get_or_insert_with(Default::default)
-            .notice = Some(notice.clone());
+        claude.update_notifications(|evidence| evidence.notice = Some(notice.clone()));
     }
-    hook.claude_background = settle_background(observation);
-    hook.claude_answered = Some(turn.answer_boundary);
-    hook.claude_interrupted = Some(turn.interrupted);
+    let background = settle_background(observation);
+    claude.background = background.into();
+    claude.answered = HookField::Set(turn.answer_boundary);
+    claude.interrupted = HookField::Set(turn.interrupted);
     report_with_retry(observation, &hook, deadline, report)?;
     turn.reported = true;
-    turn.background = hook.claude_background == Some(true);
+    turn.background = background == Some(true);
     Ok(())
 }
 
 fn report_with_retry(
     observation: &Observation,
-    hook: &HookEvent,
+    hook: &AgentHook,
     deadline: Instant,
-    report: &mut impl FnMut(&HookEvent) -> Result<()>,
+    report: &mut impl FnMut(&AgentHook) -> Result<()>,
 ) -> Result<()> {
     let mut system = System::new();
     loop {
@@ -1068,7 +1085,7 @@ fn report_with_retry(
             Err(error) => {
                 log::debug!(
                     "Claude completion report retry prompt={:?}: {error:#}",
-                    hook.prompt_id
+                    hook.prompt_id()
                 );
                 std::thread::sleep(Duration::from_millis(100));
             },
@@ -1089,7 +1106,7 @@ fn settle_background(observation: &Observation) -> Option<bool> {
     let deadline = Instant::now() + BACKGROUND_SETTLE;
     loop {
         let settled = Instant::now() >= deadline;
-        match status.current(pid, since, &observation.hook.session_id) {
+        match status.current(pid, since, observation.hook.session_id()) {
             Some(current) if current != "busy" || settled => return working(&current),
             Some(_) => {},
             // A missing registry is no signal, but an existing record can be read mid-rewrite;
@@ -1109,7 +1126,7 @@ const BACKGROUND_SIGNAL_GRACE: Duration = Duration::from_secs(2);
 /// Lost identity or signal leaves background work unresolved.
 fn watch_background(
     observation: &Observation,
-    mut report: impl FnMut(&HookEvent) -> Result<()>,
+    mut report: impl FnMut(&AgentHook) -> Result<()>,
 ) -> Result<()> {
     let mut idle = false;
     if let (Some((pid, started)), Some(status)) = (observation.process, &observation.claude_status)
@@ -1121,7 +1138,7 @@ fn watch_background(
         let mut unknown_since = None;
         while Instant::now() < deadline && alive(&mut system, observation).is_ok() {
             match status
-                .current(pid, since, &observation.hook.session_id)
+                .current(pid, since, observation.hook.session_id())
                 .as_deref()
                 .and_then(working)
             {
@@ -1147,10 +1164,9 @@ fn watch_background(
         return Err(anyhow!("Claude background observation lost its identity or idle signal; completion remains unverified"));
     }
     let mut hook = observation.hook.clone();
-    hook.hook_event_name = yinz_types::agent::CLAUDE_BACKGROUND_IDLE.into();
-    hook.prompt = None;
-    hook.prompt_sha256 = None;
-    hook.claude_background = Some(false);
+    hook.envelope.hook_event_name = yinz_types::agent::CLAUDE_BACKGROUND_IDLE.into();
+    clear_prompt(&mut hook, true);
+    hook.claude_mut().background = HookField::Set(false);
     report(&hook)
 }
 
@@ -1189,19 +1205,16 @@ struct Turn {
 }
 
 impl Turn {
-    fn new(kind: &str, hook: &HookEvent) -> Self {
-        let step_idx = hook
-            .turn_id
-            .as_deref()
-            .and_then(|id| id.parse::<u64>().ok());
+    fn new(kind: &str, hook: &AgentHook) -> Self {
+        let step_idx = hook.turn_id().and_then(|id| id.parse::<u64>().ok());
         Self {
             notice: None,
             answer_boundary: false,
             interrupted: false,
             reported: false,
             kind: kind.to_owned(),
-            session: hook.session_id.clone(),
-            prompt: hook.prompt_id.clone().unwrap_or_default(),
+            session: hook.session_id().to_owned(),
+            prompt: hook.prompt_id().unwrap_or_default().to_owned(),
             found: false,
             ancestors: HashSet::new(),
             last_text: None,
@@ -1427,7 +1440,7 @@ impl AgyApi {
 pub(crate) fn send(
     route: &Route,
     kind: &str,
-    hook: &HookEvent,
+    hook: &AgentHook,
     paths: &ObserverPaths,
 ) -> Result<()> {
     let json = hook.broadcast_json(
@@ -1537,15 +1550,15 @@ fn answer_question_from(
 ) -> Result<()> {
     use crate::questions::{Pending, PermissionDecision, PermissionPrompt};
     use tokio::io::AsyncWriteExt;
-    let hook: HookEvent =
+    let hook: AgentHook =
         serde_json::from_value(raw.clone()).context("decode Claude question hook")?;
     if hook.is_worker()
-        || hook.hook_event_name != "PermissionRequest"
+        || hook.hook_event_name() != "PermissionRequest"
         || !raw["mcp_server"].is_null()
     {
         return Ok(());
     }
-    let Some(tool) = hook.tool_name.as_deref().filter(|tool| !tool.is_empty()) else {
+    let Some(tool) = hook.tool_name().filter(|tool| !tool.is_empty()) else {
         return Ok(());
     };
     let mut input = raw["tool_input"].clone();
@@ -1598,7 +1611,7 @@ fn answer_question_from(
         } else {
             "permission prompt"
         };
-        (record["sessionId"].as_str() == Some(hook.session_id.as_str())
+        (record["sessionId"].as_str() == Some(hook.session_id())
             && record["status"] == "waiting"
             && record["waitingFor"] == reason)
             .then(|| record["statusUpdatedAt"].as_u64())
@@ -1643,7 +1656,7 @@ fn answer_question_from(
                     if record["statusUpdatedAt"]
                         .as_u64()
                         .is_some_and(|at| at > status.after_ms)
-                        && (record["sessionId"].as_str() != Some(&hook.session_id)
+                        && (record["sessionId"].as_str() != Some(hook.session_id())
                             || matches!(record["status"].as_str(), Some("idle" | "waiting")))
                     {
                         break None;
@@ -1659,9 +1672,9 @@ fn answer_question_from(
         };
 
         let pending = if let Some(permission) = permission {
-            Pending::open_permission(sockets, reference, &hook.session_id, permission)?
+            Pending::open_permission(sockets, reference, hook.session_id(), permission)?
         } else {
-            Pending::open(sockets, reference, "claude", &hook.session_id, questions)?
+            Pending::open(sockets, reference, "claude", hook.session_id(), questions)?
         };
         let answer = pending.wait();
         tokio::pin!(answer);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::hook_wire::{flat::FlatHook, HookEvent};
 use yinz_core::internal_ids::TerminalId;
 
 #[test]
@@ -39,7 +40,9 @@ fn provider_usage_responses_preserve_legacy_and_unavailable_shapes() {
 fn observe(observation: &mut PromptObservation, event: &AgentEvent) -> Option<AgentOutcome> {
     observation.observe(
         event,
-        serde_json::from_str::<HookEvent>(&event.raw).ok().as_ref(),
+        serde_json::from_str::<crate::hook_model::AgentHook>(&event.raw)
+            .ok()
+            .as_ref(),
     )
 }
 
@@ -56,7 +59,7 @@ fn event(kind: &str, name: &str, turn: Option<&str>, prompt: Option<&str>) -> Ag
     AgentEvent::from_hook(
         kind,
         TerminalId::new(7),
-        &hook,
+        &hook.model(),
         serde_json::to_string(&hook).unwrap(),
     )
 }
@@ -203,7 +206,7 @@ fn an_unpinned_muse_prompt_binds_on_its_first_submit() {
     let foreign = AgentEvent::from_hook(
         "muse",
         TerminalId::new(7),
-        &hook,
+        &hook.model(),
         serde_json::to_string(&hook).unwrap(),
     );
     assert_eq!(
@@ -313,7 +316,7 @@ fn only_person_waits_end_the_operation_and_worker_hooks_do_not() {
         AgentEvent::from_hook(
             "codex",
             TerminalId::new(7),
-            hook,
+            &hook.model(),
             serde_json::to_string(hook).unwrap(),
         )
     };
@@ -373,7 +376,7 @@ fn a_session_scoped_human_wait_ends_the_operation_without_a_turn_id() {
         let broadcast = AgentEvent::from_hook(
             kind,
             TerminalId::new(7),
-            &hook,
+            &hook.model(),
             serde_json::to_string(&hook).unwrap(),
         );
         assert_eq!(observe(&mut observation, &broadcast), None, "{kind}");
@@ -514,7 +517,7 @@ fn claude_permission_evaluation_does_not_end_prompt_observation() {
         AgentEvent::from_hook(
             "claude",
             TerminalId::new(7),
-            hook,
+            &hook.model(),
             serde_json::to_string(hook).unwrap(),
         )
     };
@@ -608,14 +611,17 @@ fn worker_human_waits_match_the_parent_without_acknowledging_it() {
                 AgentEvent::from_hook(
                     kind,
                     TerminalId::new(7),
-                    hook,
+                    &hook.model(),
                     serde_json::to_string(hook).unwrap(),
                 )
             };
-            assert_eq!(observation.observe(&broadcast(&hook), Some(&hook)), None);
+            assert_eq!(
+                observation.observe(&broadcast(&hook), Some(&hook.model())),
+                None
+            );
             hook.session_id = "conversation".into();
             assert_eq!(
-                observation.observe(&broadcast(&hook), Some(&hook)),
+                observation.observe(&broadcast(&hook), Some(&hook.model())),
                 (kind != "claude" || name != "PermissionRequest")
                     .then_some(AgentOutcome::NeedsInput)
             );
@@ -800,7 +806,7 @@ fn claude_stop_needs_prompt_identity_and_internal_confirmation() {
         AgentEvent::from_hook(
             "claude",
             TerminalId::new(7),
-            hook,
+            &hook.model(),
             serde_json::to_string(hook).unwrap(),
         )
     };
@@ -880,15 +886,21 @@ fn task_notifications_are_recognized_only_at_the_start_of_a_claude_prompt() {
         ..Default::default()
     };
     let notification = "\n<task-notification>\n<task-id>bj30txqod</task-id>\n</task-notification>";
-    assert!(is_claude_task_notification("claude", &hook(notification)));
-    assert!(!is_claude_task_notification("codex", &hook(notification)));
+    assert!(is_claude_task_notification(
+        "claude",
+        &hook(notification).model()
+    ));
+    assert!(!is_claude_task_notification(
+        "codex",
+        &hook(notification).model()
+    ));
     for other in [
         "review",
         "Explain <task-notification><task-id>x</task-id></task-notification>",
         "/clear",
     ] {
         assert!(
-            !is_claude_task_notification("claude", &hook(other)),
+            !is_claude_task_notification("claude", &hook(other).model()),
             "{other}"
         );
     }
@@ -951,7 +963,7 @@ fn agy_continuation_invocation_is_treated_as_progress_not_prompt_acceptance() {
     let event_pre_inv = AgentEvent::from_hook(
         "agy",
         TerminalId::new(7),
-        &raw_pre_inv,
+        &raw_pre_inv.model(),
         serde_json::to_string(&raw_pre_inv).unwrap(),
     );
     assert_eq!(observe(&mut observation, &event_pre_inv), None);
@@ -969,7 +981,7 @@ fn agy_continuation_invocation_is_treated_as_progress_not_prompt_acceptance() {
     let event_submit = AgentEvent::from_hook(
         "agy",
         TerminalId::new(7),
-        &raw_submit,
+        &raw_submit.model(),
         serde_json::to_string(&raw_submit).unwrap(),
     );
     assert_eq!(
@@ -988,7 +1000,7 @@ fn agy_continuation_invocation_is_treated_as_progress_not_prompt_acceptance() {
     let event_tool = AgentEvent::from_hook(
         "agy",
         TerminalId::new(7),
-        &raw_tool,
+        &raw_tool.model(),
         serde_json::to_string(&raw_tool).unwrap(),
     );
     assert_eq!(observe(&mut observation, &event_tool), None);
@@ -1006,7 +1018,7 @@ fn agy_continuation_invocation_is_treated_as_progress_not_prompt_acceptance() {
     let event_stop = AgentEvent::from_hook(
         "agy",
         TerminalId::new(7),
-        &raw_stop,
+        &raw_stop.model(),
         serde_json::to_string(&raw_stop).unwrap(),
     );
     assert_eq!(observe(&mut observation, &event_stop), None);
@@ -1022,7 +1034,7 @@ fn agy_continuation_invocation_is_treated_as_progress_not_prompt_acceptance() {
     let event_confirmed = AgentEvent::from_hook(
         "agy",
         TerminalId::new(7),
-        &confirmed_stop,
+        &confirmed_stop.model(),
         serde_json::to_string(&confirmed_stop).unwrap(),
     );
     assert_eq!(
@@ -1039,7 +1051,7 @@ fn agy_complete_translated_hook_sequence_from_raw_payloads() {
         AgentEvent::from_hook(
             "agy",
             TerminalId::new(7),
-            hook,
+            &hook.model(),
             serde_json::to_string(hook).unwrap(),
         )
     };
@@ -1052,7 +1064,7 @@ fn agy_complete_translated_hook_sequence_from_raw_payloads() {
         "invocationNum": 0,
         "stepIdx": 5,
     });
-    let mut hook_start = super::super::agy::to_hook_event(&payload_turn_start);
+    let mut hook_start = HookEvent::from(&super::super::agy::to_hook_event(&payload_turn_start));
     assert_eq!(hook_start.hook_event_name, "UserPromptSubmit");
     hook_start.prompt = Some("review code".into());
     hook_start.prompt_sha256 = Some(prompt_sha256("review code"));
@@ -1072,7 +1084,7 @@ fn agy_complete_translated_hook_sequence_from_raw_payloads() {
         },
         "stepIdx": 6,
     });
-    let hook_pre_tool = super::super::agy::to_hook_event(&payload_pre_tool);
+    let hook_pre_tool = HookEvent::from(&super::super::agy::to_hook_event(&payload_pre_tool));
     assert_eq!(observe(&mut observation, &broadcast(&hook_pre_tool)), None);
 
     // 3. PostToolUse
@@ -1085,7 +1097,7 @@ fn agy_complete_translated_hook_sequence_from_raw_payloads() {
         },
         "stepIdx": 6,
     });
-    let hook_post_tool = super::super::agy::to_hook_event(&payload_post_tool);
+    let hook_post_tool = HookEvent::from(&super::super::agy::to_hook_event(&payload_post_tool));
     assert_eq!(observe(&mut observation, &broadcast(&hook_post_tool)), None);
 
     // 4. Continuation PreInvocation (invocationNum: 1, stepIdx: 7) preserves PreInvocation
@@ -1095,7 +1107,8 @@ fn agy_complete_translated_hook_sequence_from_raw_payloads() {
         "invocationNum": 1,
         "stepIdx": 7,
     });
-    let hook_continuation = super::super::agy::to_hook_event(&payload_continuation);
+    let hook_continuation =
+        HookEvent::from(&super::super::agy::to_hook_event(&payload_continuation));
     assert_eq!(hook_continuation.hook_event_name, "PreInvocation");
     assert!(hook_continuation.prompt_sha256.is_none());
     assert_eq!(
@@ -1115,7 +1128,7 @@ fn agy_complete_translated_hook_sequence_from_raw_payloads() {
         },
         "stepIdx": 8,
     });
-    let hook_question = super::super::agy::to_hook_event(&payload_question);
+    let hook_question = HookEvent::from(&super::super::agy::to_hook_event(&payload_question));
     assert_eq!(
         observe(&mut observation, &broadcast(&hook_question)),
         Some(AgentOutcome::NeedsInput)
@@ -1127,7 +1140,7 @@ fn agy_complete_translated_hook_sequence_from_raw_payloads() {
         "conversationId": "conv-1234",
         "terminationReason": "model_stop",
     });
-    let hook_stop = super::super::agy::to_hook_event(&payload_stop);
+    let hook_stop = HookEvent::from(&super::super::agy::to_hook_event(&payload_stop));
     assert_eq!(observe(&mut observation, &broadcast(&hook_stop)), None);
 
     // 7. Confirmed Stop completes the turn
@@ -1137,7 +1150,7 @@ fn agy_complete_translated_hook_sequence_from_raw_payloads() {
         "terminationReason": "model_stop",
         "_yinz_agy_turn_complete": true,
     });
-    let mut hook_confirmed = super::super::agy::to_hook_event(&payload_confirmed);
+    let mut hook_confirmed = HookEvent::from(&super::super::agy::to_hook_event(&payload_confirmed));
     hook_confirmed.prompt_id = hook_start.prompt_id.clone();
     assert_eq!(
         observe(&mut observation, &broadcast(&hook_confirmed)),
@@ -1153,7 +1166,7 @@ fn agy_blocking_stop_and_continuation_resumes_loop() {
         AgentEvent::from_hook(
             "agy",
             TerminalId::new(7),
-            hook,
+            &hook.model(),
             serde_json::to_string(hook).unwrap(),
         )
     };
@@ -1189,7 +1202,7 @@ fn agy_blocking_stop_and_continuation_resumes_loop() {
         ..Default::default()
     };
     assert_eq!(
-        crate::hooks::hook_state_for("agy", &pre_decision_stop),
+        crate::hooks::hook_state_for("agy", &pre_decision_stop.model()),
         Some(crate::AgentState::Busy)
     );
     assert_eq!(
@@ -1224,7 +1237,7 @@ fn agy_blocking_stop_and_continuation_resumes_loop() {
         ..Default::default()
     };
     assert_eq!(
-        crate::hooks::hook_state_for("agy", &confirmed_stop),
+        crate::hooks::hook_state_for("agy", &confirmed_stop.model()),
         Some(crate::AgentState::Idle)
     );
     assert_eq!(
@@ -1241,7 +1254,7 @@ fn agy_stop_confirmation_failure_returns_status_unavailable() {
         AgentEvent::from_hook(
             "agy",
             TerminalId::new(7),
-            hook,
+            &hook.model(),
             serde_json::to_string(hook).unwrap(),
         )
     };
@@ -1281,7 +1294,7 @@ fn agy_competing_prompt_and_stop_failure() {
         AgentEvent::from_hook(
             "agy",
             TerminalId::new(7),
-            hook,
+            &hook.model(),
             serde_json::to_string(hook).unwrap(),
         )
     };
@@ -1363,10 +1376,11 @@ fn only_pi_normalizes_editor_input_before_correlating_a_prompt() {
                     prompt: Some(received.into()),
                     ..Default::default()
                 };
-                let event = AgentEvent::from_hook(kind, TerminalId::new(7), &hook, String::new());
+                let event =
+                    AgentEvent::from_hook(kind, TerminalId::new(7), &hook.model(), String::new());
                 let matches = (kind == "pi") == (received == normalized);
                 assert_eq!(
-                    observation.observe(&event, Some(&hook)),
+                    observation.observe(&event, Some(&hook.model())),
                     Some(if matches {
                         AgentOutcome::Submitted
                     } else {
@@ -1437,7 +1451,8 @@ fn pi_dialog_before_submit_requires_matching_conversation_and_agent() {
             hook.hook_event_name = "PermissionRequest".into();
             hook.approvals_reviewer = Some("auto_review".into());
         }
-        let mut event = AgentEvent::from_hook("pi", TerminalId::new(7), &hook, String::new());
+        let mut event =
+            AgentEvent::from_hook("pi", TerminalId::new(7), &hook.model(), String::new());
         match mismatch {
             "hook-conversation" => hook.session_id = "other".into(),
             "event-conversation" => event.session_id = Some("other".into()),
@@ -1445,7 +1460,7 @@ fn pi_dialog_before_submit_requires_matching_conversation_and_agent() {
             _ => {},
         }
         assert_eq!(
-            observation.observe(&event, Some(&hook)),
+            observation.observe(&event, Some(&hook.model())),
             if mismatch == "nonhuman" {
                 None
             } else {
@@ -1697,8 +1712,10 @@ fn claude_failure_requires_the_acknowledged_prompt_identity() {
             prompt_id: identity.map(str::to_owned),
             ..Default::default()
         };
-        let failed =
-            observation.observe(&event("claude", "StopFailure", None, None), Some(&failure));
+        let failed = observation.observe(
+            &event("claude", "StopFailure", None, None),
+            Some(&failure.model()),
+        );
         assert_eq!(
             failed,
             (identity == Some("current")).then_some(AgentOutcome::Failed)
@@ -1741,7 +1758,7 @@ fn claude_observation_keeps_only_its_successfully_confirmed_tasks() {
         assert_eq!(
             observation.observe(
                 &event("claude", "Stop", Some(identity), None),
-                Some(&confirmation)
+                Some(&confirmation.model())
             ),
             expected
         );
@@ -1808,7 +1825,7 @@ fn claude_permission_status_observes_needs_input_without_claiming_completion() {
         let event = AgentEvent::from_hook(
             "claude",
             TerminalId::new(7),
-            &hook,
+            &hook.model(),
             serde_json::to_string(&hook).unwrap(),
         );
         assert_eq!(
@@ -1890,7 +1907,7 @@ fn issue85_confirmed_interruption_cannot_become_a_completed_answer() {
     assert_eq!(
         observation.observe(
             &event("claude", "Stop", Some("current"), None),
-            Some(&confirmation)
+            Some(&confirmation.model())
         ),
         Some(AgentOutcome::Interrupted)
     );
@@ -1917,17 +1934,17 @@ fn issue85_positive_interruption_finishes_observation_but_uncertainty_does_not()
     };
     let stop = event("claude", "Stop", Some("current"), None);
     assert_eq!(
-        observation.observe(&stop, Some(&hook)),
+        observation.observe(&stop, Some(&hook.model())),
         Some(AgentOutcome::StatusUnavailable)
     );
     hook.claude_interrupted = Some(true);
     assert_eq!(
-        observation.observe(&stop, Some(&hook)),
+        observation.observe(&stop, Some(&hook.model())),
         Some(AgentOutcome::Interrupted)
     );
     hook.claude_turn_complete = Some(true);
     hook.claude_interrupted = Some(false);
-    assert_eq!(observation.observe(&stop, Some(&hook)), None);
+    assert_eq!(observation.observe(&stop, Some(&hook.model())), None);
 }
 
 #[test]
@@ -1953,7 +1970,10 @@ fn issue85_conflicting_interruption_provenance_cannot_complete_a_turn() {
             ..Default::default()
         };
         assert_eq!(
-            observation.observe(&event("claude", "Stop", Some("current"), None), Some(&hook)),
+            observation.observe(
+                &event("claude", "Stop", Some("current"), None),
+                Some(&hook.model())
+            ),
             Some(AgentOutcome::StatusUnavailable)
         );
     }

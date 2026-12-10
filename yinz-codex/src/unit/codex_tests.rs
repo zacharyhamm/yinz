@@ -1087,11 +1087,11 @@ fn routed_native_hooks_preserve_small_payloads_and_bound_large_ones() {
     assert!(submit.len() > yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
     let forwarded = forward(&submit);
     assert!(forwarded.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
-    let hook: yinz_types::agent::HookEvent = serde_json::from_str(&forwarded).unwrap();
-    assert_eq!(hook.session_id, session);
-    assert_eq!(hook.turn_id.as_deref(), Some("turn-1"));
+    let hook: yinz_types::agent::AgentHook = serde_json::from_str(&forwarded).unwrap();
+    assert_eq!(hook.session_id(), session);
+    assert_eq!(hook.turn_id(), Some("turn-1"));
     assert_eq!(
-        hook.prompt_sha256.as_deref(),
+        hook.prompt_sha256(),
         Some(yinz_types::agent::control::prompt_sha256(&prompt)).as_deref()
     );
     let event = yinz_types::agent::AgentEvent::from_hook(
@@ -1117,10 +1117,10 @@ fn routed_native_hooks_preserve_small_payloads_and_bound_large_ones() {
     assert!(stop.len() > yinz_types::agent::NATIVE_HOOK_MAX_BYTES);
     let forwarded = forward(&stop);
     assert!(forwarded.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
-    let hook: yinz_types::agent::HookEvent = serde_json::from_str(&forwarded).unwrap();
-    assert_eq!(hook.hook_event_name, "Stop");
-    assert_eq!(hook.session_id, session);
-    assert_eq!(hook.turn_id.as_deref(), Some("turn-1"));
+    let hook: yinz_types::agent::AgentHook = serde_json::from_str(&forwarded).unwrap();
+    assert_eq!(hook.hook_event_name(), "Stop");
+    assert_eq!(hook.session_id(), session);
+    assert_eq!(hook.turn_id(), Some("turn-1"));
     assert_eq!(
         yinz_types::agent::hook_state(&hook),
         Some(yinz_types::agent::AgentState::Idle)
@@ -1158,15 +1158,15 @@ fn routed_native_hooks_preserve_small_payloads_and_bound_large_ones() {
         assert!(tool.len() > yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
         let (prepared, _) =
             yinz_agent_runtime::hooks::parse_hook_event("codex", tool.clone()).unwrap();
-        let expected = prepared.tool_capture.unwrap();
+        let expected = prepared.tool_capture().unwrap();
         let forwarded = forward(&tool);
         assert!(forwarded.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
         let (hook, raw) = yinz_agent_runtime::hooks::parse_hook_event("codex", forwarded).unwrap();
-        assert_eq!(hook.session_id, session);
-        assert_eq!(hook.turn_id.as_deref(), Some("turn-1"));
-        assert!(hook.tool_response.is_none());
-        assert!(hook.error.is_none());
-        let capture = hook.tool_capture.unwrap();
+        assert_eq!(hook.session_id(), session);
+        assert_eq!(hook.turn_id(), Some("turn-1"));
+        assert!(hook.tool_response().is_none());
+        assert!(hook.error().is_none());
+        let capture = hook.tool_capture().unwrap();
         assert_eq!(capture.status, status);
         assert!(capture.identity.is_some());
         assert_eq!(capture.identity, expected.identity);
@@ -1178,8 +1178,8 @@ fn routed_native_hooks_preserve_small_payloads_and_bound_large_ones() {
         assert!(!capture.text().contains("must-not-persist"));
         assert!(capture.metadata_truncated && capture.metadata_redacted);
         assert_eq!(capture, expected);
-        let serialized: yinz_types::agent::HookEvent = serde_json::from_str(&raw).unwrap();
-        assert_eq!(serialized.tool_capture, Some(expected));
+        let serialized: yinz_types::agent::AgentHook = serde_json::from_str(&raw).unwrap();
+        assert_eq!(serialized.tool_capture(), Some(expected));
     }
 
     let small = format!(
@@ -2569,12 +2569,12 @@ async fn bridge_reports_failures_and_reviews_in_order_without_changing_traffic()
                 "action agent-report --hook-json --kind codex"
             }
         );
-        let hook: yinz_types::agent::HookEvent = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(hook.hook_event_name, "StopFailure");
-        assert_eq!(hook.session_id, "selected");
-        assert_eq!(hook.turn_id.as_deref(), Some("current"));
+        let hook: yinz_types::agent::AgentHook = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(hook.hook_event_name(), "StopFailure");
+        assert_eq!(hook.session_id(), "selected");
+        assert_eq!(hook.turn_id(), Some("current"));
         assert_eq!(
-            hook.last_assistant_message.as_deref(),
+            hook.last_assistant_message(),
             Some("HTTP 400: unsupported model")
         );
     }

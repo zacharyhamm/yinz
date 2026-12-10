@@ -26,17 +26,17 @@ pub(super) fn input_digest(input: &Value) -> DigestBytes {
 pub(super) fn scope(
     process: (u32, u64),
     reference: &str,
-    hook: &HookEvent,
+    hook: &AgentHook,
     file: &Metadata,
 ) -> Option<DigestBytes> {
-    if hook.session_id.is_empty() || !file.is_file() {
+    if hook.session_id().is_empty() || !file.is_file() {
         return None;
     }
     let identity = serde_json::to_vec(&(
         process,
         reference,
-        &hook.session_id,
-        hook.transcript_path.as_deref()?,
+        &hook.session_id(),
+        hook.transcript_path()?,
         file.dev(),
         file.ino(),
     ))
@@ -231,7 +231,7 @@ pub(super) fn bound_is_live(directory: &Path, now: u64, original: &Call) -> bool
 pub(super) fn observe(
     directory: &Path,
     reference: &str,
-    hook: &HookEvent,
+    hook: &AgentHook,
     received_at: SystemTime,
     process: impl FnOnce() -> Option<(u32, u64)>,
 ) -> Result<()> {
@@ -248,27 +248,26 @@ pub(super) fn observe(
 pub(super) fn observe_with_clock(
     directory: &Path,
     reference: &str,
-    hook: &HookEvent,
+    hook: &AgentHook,
     recorded_ms: u64,
     process: impl FnOnce() -> Option<(u32, u64)>,
     clock: impl Fn() -> Result<u64>,
 ) -> Result<()> {
-    let before = match hook.hook_event_name.as_str() {
+    let before = match hook.hook_event_name() {
         "PreToolUse" => true,
         "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => false,
         _ => return Ok(()),
     };
-    if hook.is_worker() || hook.archive_only {
+    if hook.is_worker() || hook.archive_only() {
         return Ok(());
     }
     let Some(id) = hook
-        .tool_use_id
-        .as_deref()
+        .tool_use_id()
         .filter(|id| !id.trim().is_empty() && id.len() <= METADATA_LIMIT)
     else {
         return Ok(());
     };
-    let Some((process, path)) = process().zip(hook.transcript_path.as_deref()) else {
+    let Some((process, path)) = process().zip(hook.transcript_path()) else {
         return Ok(());
     };
     let Ok(file) = std::fs::metadata(path) else {
@@ -278,10 +277,13 @@ pub(super) fn observe_with_clock(
         return Ok(());
     };
     let new = if before {
-        let Some((tool, input)) = hook.tool_name.as_deref().zip(hook.tool_input.as_ref()) else {
+        let Some((tool, input)) = hook.tool_name().zip(hook.tool_input()) else {
             return Ok(());
         };
-        let prompt = hook.prompt_id.clone().filter(|id| !id.is_empty());
+        let prompt = hook
+            .prompt_id()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         if tool.len() > METADATA_LIMIT
             || prompt.as_ref().is_some_and(|id| id.len() > METADATA_LIMIT)
             || !input.is_object()

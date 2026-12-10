@@ -472,7 +472,7 @@ fn an_agent_report_is_carried_on_the_pane() {
     agent_events.wait_for_event("PaneUpdate");
     let json =
         r#"{"hook_event_name":"Stop","session_id":"cc-1","last_assistant_message":"all green"}"#;
-    let hook: yinz_types::agent::HookEvent = serde_json::from_str(json).unwrap();
+    let hook: yinz_types::agent::AgentHook = serde_json::from_str(json).unwrap();
     let (exit_code, reported) =
         yinz.run_actions_reporting(yinz_types::input::actions::hook_report_actions(
             "claude",

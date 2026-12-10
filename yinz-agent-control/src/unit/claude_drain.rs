@@ -1,4 +1,6 @@
 use super::*;
+use crate::hook_fixtures::flat_hook;
+use serde_json::json;
 use yinz_types::agent::claude_notifications::{Launch, TaskKind};
 
 #[test]
@@ -25,11 +27,10 @@ fn idle_drain_settles_at_the_provider_grace_deadline() {
             snapshot: true,
             ..Default::default()
         },
-        &HookEvent {
-            hook_event_name: "Stop".into(),
-            prompt_id: Some("turn".into()),
-            ..Default::default()
-        },
+        &flat_hook(json!({
+            "hook_event_name": "Stop",
+            "prompt_id": "turn",
+        })),
         TurnFacts {
             newest: Some("turn"),
             idle: true,

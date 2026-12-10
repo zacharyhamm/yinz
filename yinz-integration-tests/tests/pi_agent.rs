@@ -1,5 +1,7 @@
 #![cfg(unix)]
 //! Pi's launch and prompt-control path through the host, PTY and screen threads.
+use crate::hook_fixtures::flat_hook;
+use serde_json::json;
 use std::time::Duration;
 use yinz_integration_tests::{TestRunner, TERMINAL_SIZE};
 use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
@@ -8,7 +10,7 @@ use yinz_types::{
         control::{AgentOutcome, AgentPlacement, AgentRequest},
         hook_outcome,
         report::{AgentReport, AgentReportState},
-        AgentEvent, AgentSpawnSpec, AgentState, HookEvent, HookOutcome,
+        AgentEvent, AgentSpawnSpec, AgentState, HookOutcome,
     },
     pane_id::PaneId,
 };
@@ -108,15 +110,14 @@ fn exercise_pi_launch(suppressed: bool) {
         });
     }
     let report = |yinz: &mut yinz_integration_tests::TestSession, name: &str, turn: &str| {
-        let hook = HookEvent {
-            hook_event_name: name.into(),
-            session_id: "pi-session".into(),
-            source: (name == "SessionStart").then(|| "startup".into()),
-            turn_id: Some(turn.into()),
-            prompt: (name == "UserPromptSubmit").then(|| "review".into()),
-            last_assistant_message: (name == "Stop").then(|| "done".into()),
-            ..Default::default()
-        };
+        let hook = flat_hook(json!({
+            "hook_event_name": name,
+            "session_id": "pi-session",
+            "source": (name == "SessionStart").then(|| "startup"),
+            "turn_id": turn,
+            "prompt": (name == "UserPromptSubmit").then(|| "review"),
+            "last_assistant_message": (name == "Stop").then(|| "done"),
+        }));
         let raw = serde_json::to_string(&hook).unwrap();
         let socket = yinz_ipc::consts::ipc_connect(
             &yinz_integration_tests::test_env::paths()
@@ -267,3 +268,6 @@ fn exercise_pi_launch(suppressed: bool) {
     drop(receiver);
     yinz.quit();
 }
+
+#[path = "unit/hook_fixtures.rs"]
+mod hook_fixtures;

@@ -7,7 +7,8 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
-use yinz_types::agent::{CapturedMessage, HookEvent};
+use yinz_types::agent::hook_model::{AgentHook, HookField};
+use yinz_types::agent::CapturedMessage;
 
 const FILE_BYTES: u64 = 8 * 1024 * 1024;
 const TOTAL_BYTES: u64 = 128 * 1024 * 1024;
@@ -224,13 +225,13 @@ pub fn transcript(cwd: &str, session: &str) -> Option<PathBuf> {
         .join(format!("{session}.jsonl"));
     open(&path).map(|_| path)
 }
-fn prompt_for_report(event: &HookEvent, data: &[u8]) -> Option<String> {
+fn prompt_for_report(event: &AgentHook, data: &[u8]) -> Option<String> {
     let rows: Vec<Value> = data
         .split(|c| *c == b'\n')
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
         .filter(|row| {
-            row["sessionId"] == event.session_id
-                && match event.agent_id.as_deref() {
+            row["sessionId"] == event.session_id()
+                && match event.agent_id() {
                     Some(worker) => {
                         row["agentId"].as_str() == Some(worker) && row["isSidechain"] == true
                     },
@@ -246,9 +247,9 @@ fn prompt_for_report(event: &HookEvent, data: &[u8]) -> Option<String> {
     };
     let target = rows.iter().rfind(|row| {
         row["type"] == "assistant"
-            && (event.message_id.as_deref().is_some_and(|id| {
+            && (event.message_id().is_some_and(|id| {
                 row["uuid"].as_str() == Some(id) || row["message"]["id"].as_str() == Some(id)
-            }) || event.last_assistant_message.as_deref().is_some_and(|text| {
+            }) || event.last_assistant_message().is_some_and(|text| {
                 row["message"]["content"].as_array().is_some_and(|ps| {
                     ps.iter()
                         .filter(|p| p["type"] == "text")
@@ -287,31 +288,40 @@ fn prompt_for_report(event: &HookEvent, data: &[u8]) -> Option<String> {
 
 /// Native Stop and observer confirmation share Claude's prompt identity. Worker
 /// completion and session restoration also recover message-hook gaps.
-pub fn enrich(event: &mut HookEvent) {
-    if let Some(prompt) = event.prompt_id.as_ref().filter(|p| !p.is_empty()) {
-        event.turn_id = Some(prompt.clone());
+pub fn enrich(event: &mut AgentHook) {
+    if let Some(prompt) = event.prompt_id().filter(|p| !p.is_empty()) {
+        event.envelope.turn_id = HookField::Set(prompt.to_owned());
     }
-    let Some(path) = event.transcript_path.as_deref().map(Path::new) else {
+    let Some(path) = event
+        .transcript_path()
+        .map(|path| Path::new(path).to_owned())
+    else {
         return;
     };
-    if event.turn_id.is_none()
+    if event.turn_id().is_none()
         && matches!(
-            event.hook_event_name.as_str(),
+            event.hook_event_name(),
             "Stop" | "StopFailure" | "MessageDisplay"
         )
-        && let Some((data, _)) = tail(path, &mut { FILE_BYTES })
+        && let Some((data, _)) = tail(&path, &mut { FILE_BYTES })
     {
-        event.turn_id = prompt_for_report(event, &data);
-        event.prompt_id = event.turn_id.clone();
+        let prompt = prompt_for_report(event, &data);
+        event.envelope.turn_id = prompt.clone().into();
+        event.envelope.prompt_id = prompt.into();
     }
     if matches!(
-        event.hook_event_name.as_str(),
+        event.hook_event_name(),
         "SubagentStop" | "SessionStart" | "SessionEnd"
-    ) || event.claude_recovered_after.is_some()
+    ) || event
+        .claude()
+        .is_some_and(|claude| claude.recovered_after.get().is_some())
     {
-        event
-            .assistant_messages
-            .extend(recover(path, &event.session_id, event.agent_id.as_deref()).messages);
+        let recovered = recover(&path, event.session_id(), event.agent_id()).messages;
+        if !recovered.is_empty() {
+            let mut messages = event.assistant_messages().to_vec();
+            messages.extend(recovered);
+            event.message_mut().assistant_messages = Some(messages.into());
+        }
     }
 }
 

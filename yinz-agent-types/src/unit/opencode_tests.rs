@@ -1,5 +1,11 @@
 use super::*;
+use crate::hook_wire::{flat::FlatHook, HookEvent};
 use crate::{hook_state, AgentState};
+
+/// The translation read as the flat struct the assertions below were written against.
+fn to_hook_event(event: &Value) -> HookEvent {
+    HookEvent::from(&super::to_hook_event(event))
+}
 
 fn event(json: &str) -> HookEvent {
     to_hook_event(&serde_json::from_str(json).expect("the test's own event parses"))
@@ -13,7 +19,7 @@ fn a_session_lifecycle_reports_the_states_the_reader_knows() {
     assert_eq!(started.source.as_deref(), Some("startup"));
     assert_eq!(started.session_id, "ses_1");
     assert_eq!(started.cwd.as_deref(), Some("/work"));
-    assert_eq!(hook_state(&started), Some(AgentState::Idle));
+    assert_eq!(hook_state(&started.model()), Some(AgentState::Idle));
 
     let idle = event(
         r#"{"type":"session.idle","properties":{"sessionID":"ses_1",
@@ -25,19 +31,19 @@ fn a_session_lifecycle_reports_the_states_the_reader_knows() {
         Some("Ran the tests; they pass.")
     );
     assert_eq!(idle.turn_id.as_deref(), Some("msg_9"));
-    assert_eq!(hook_state(&idle), Some(AgentState::Idle));
+    assert_eq!(hook_state(&idle.model()), Some(AgentState::Idle));
 
     assert_eq!(
-        hook_state(&event(
-            r#"{"type":"session.error","properties":{"sessionID":"ses_1"}}"#
-        )),
+        hook_state(
+            &event(r#"{"type":"session.error","properties":{"sessionID":"ses_1"}}"#).model()
+        ),
         Some(AgentState::Idle),
         "an errored turn ended"
     );
     assert_eq!(
-        hook_state(&event(
-            r#"{"type":"session.compacted","properties":{"sessionID":"ses_1"}}"#
-        )),
+        hook_state(
+            &event(r#"{"type":"session.compacted","properties":{"sessionID":"ses_1"}}"#).model()
+        ),
         Some(AgentState::Busy)
     );
     assert_eq!(
@@ -55,7 +61,7 @@ fn a_prompt_names_the_turn_that_is_about_to_start() {
     );
     assert_eq!(event.hook_event_name, "UserPromptSubmit");
     assert_eq!(event.prompt.as_deref(), Some("fix the parser"));
-    assert_eq!(hook_state(&event), Some(AgentState::Busy));
+    assert_eq!(hook_state(&event.model()), Some(AgentState::Busy));
 }
 
 #[test]
@@ -67,8 +73,11 @@ fn a_tool_is_named_and_its_arguments_spelled_the_way_the_readers_read_them() {
     assert_eq!(before.hook_event_name, "PreToolUse");
     assert_eq!(before.tool_name.as_deref(), Some("Bash"));
     assert_eq!(before.tool_use_id.as_deref(), Some("call_1"));
-    assert_eq!(hook_state(&before), Some(AgentState::Busy));
-    assert_eq!(crate::hook_detail(&before).as_deref(), Some("Bash cargo"));
+    assert_eq!(hook_state(&before.model()), Some(AgentState::Busy));
+    assert_eq!(
+        crate::hook_detail(&before.model()).as_deref(),
+        Some("Bash cargo")
+    );
 
     let read = event(
         r#"{"type":"tool.execute.before","properties":{"sessionID":"ses_1",
@@ -82,7 +91,10 @@ fn a_tool_is_named_and_its_arguments_spelled_the_way_the_readers_read_them() {
             .and_then(Value::as_str),
         Some("/work/src/main.rs")
     );
-    assert_eq!(crate::hook_detail(&read).as_deref(), Some("Read main.rs"));
+    assert_eq!(
+        crate::hook_detail(&read.model()).as_deref(),
+        Some("Read main.rs")
+    );
 
     let after = event(
         r#"{"type":"tool.execute.after","properties":{"sessionID":"ses_1",
@@ -90,7 +102,7 @@ fn a_tool_is_named_and_its_arguments_spelled_the_way_the_readers_read_them() {
     );
     assert_eq!(after.hook_event_name, "PostToolUse");
     assert_eq!(
-        crate::hook_detail(&after),
+        crate::hook_detail(&after.model()),
         None,
         "a finished tool clears the hint"
     );
@@ -104,9 +116,9 @@ fn opencodes_question_tool_is_the_wait_ask_user_question_names() {
                     {"header":"Library","question":"Which library should we use?"}]}}}"#,
     );
     assert_eq!(ask.tool_name.as_deref(), Some("AskUserQuestion"));
-    assert_eq!(hook_state(&ask), Some(AgentState::Waiting));
+    assert_eq!(hook_state(&ask.model()), Some(AgentState::Waiting));
     assert_eq!(
-        crate::waiting_detail(&ask).as_deref(),
+        crate::waiting_detail(&ask.model()).as_deref(),
         Some("Which library should we use?")
     );
 }
@@ -120,8 +132,11 @@ fn a_permission_prompt_waits_and_names_what_it_is_about() {
     assert_eq!(bash.hook_event_name, "PermissionRequest");
     assert_eq!(bash.tool_use_id.as_deref(), Some("call_4"));
     assert_eq!(bash.tool_name.as_deref(), Some("Bash"));
-    assert_eq!(hook_state(&bash), Some(AgentState::Waiting));
-    assert_eq!(crate::waiting_detail(&bash).as_deref(), Some("Bash rm"));
+    assert_eq!(hook_state(&bash.model()), Some(AgentState::Waiting));
+    assert_eq!(
+        crate::waiting_detail(&bash.model()).as_deref(),
+        Some("Bash rm")
+    );
 
     let file = event(
         r#"{"type":"permission.updated","properties":{"sessionID":"ses_1",
@@ -141,7 +156,7 @@ fn a_permission_prompt_waits_and_names_what_it_is_about() {
                 "permissionID":"per_1","response":"once"}}"#,
     );
     assert_eq!(replied.hook_event_name, "PostToolUse");
-    assert_eq!(hook_state(&replied), Some(AgentState::Busy));
+    assert_eq!(hook_state(&replied.model()), Some(AgentState::Busy));
 }
 
 #[test]
@@ -188,8 +203,11 @@ fn current_opencode_permissions_use_call_identity_metadata_and_pattern_fallback(
         assert_eq!(hook.session_id, "ses_1");
         assert_eq!(hook.tool_use_id.as_deref(), Some("call_current"));
         assert_eq!(hook.tool_input, Some(input));
-        assert_eq!(hook_state(&hook), Some(AgentState::Waiting));
-        assert_eq!(crate::waiting_detail(&hook).as_deref(), Some(detail));
+        assert_eq!(hook_state(&hook.model()), Some(AgentState::Waiting));
+        assert_eq!(
+            crate::waiting_detail(&hook.model()).as_deref(),
+            Some(detail)
+        );
     }
     let legacy = event(
         r#"{"type":"permission.updated","properties":{"type":"bash","callID":"legacy",
@@ -201,7 +219,7 @@ fn current_opencode_permissions_use_call_identity_metadata_and_pattern_fallback(
         Some(serde_json::json!({"command":"cargo test","extra":true}))
     );
     assert_eq!(
-        crate::waiting_detail(&legacy).as_deref(),
+        crate::waiting_detail(&legacy.model()).as_deref(),
         Some("Bash cargo")
     );
 }
@@ -222,7 +240,7 @@ fn a_completed_assistant_message_is_one_display_batch() {
         Some("Parser verified with Unicode")
     );
     assert_eq!(
-        hook_state(&message),
+        hook_state(&message.model()),
         None,
         "a display leaves the record alone"
     );
@@ -238,7 +256,7 @@ fn an_unknown_event_reports_nothing_and_still_names_itself() {
         "properties": { "sessionID": "ses_1", "status": { "type": "busy" } },
     }));
     assert_eq!(unknown.hook_event_name, "session.status");
-    assert_eq!(hook_state(&unknown), None);
+    assert_eq!(hook_state(&unknown.model()), None);
 }
 
 #[test]

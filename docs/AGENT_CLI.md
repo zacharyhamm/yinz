@@ -1312,7 +1312,7 @@ Use `yinz-agent-control` for guarded requests. `yinz-agent-send` and
 `yinz-agent-prompt` also use guarded delivery for provider agents. Handle the
 returned deferred with `yinz-then` and `yinz-catch` to observe submission failures.
 
-Hook adapters emit the existing `HookEvent` format through
+Hook adapters emit the flat hook JSON that the host reads into `AgentHook` through
 `yinz action agent-report --hook-json --kind KIND`. Events include `SessionStart`,
 `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `Stop`, and `SessionEnd`.
 Include the same `session_id` in every event. For prompt acknowledgement, include

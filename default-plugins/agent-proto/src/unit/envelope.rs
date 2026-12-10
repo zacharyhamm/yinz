@@ -155,7 +155,7 @@ fn a_same_named_child_does_not_close_its_parent_early() {
     assert_eq!(prompt.prose, "trailing prose");
 }
 
-/// `HookEvent::pruned_to` cuts a long prompt, so an element that never closes is a real
+/// `AgentHook::pruned_to` cuts a long prompt, so an element that never closes is a real
 /// case. Everything that arrived is kept, and the cut is reported rather than hidden.
 #[test]
 fn an_envelope_cut_off_mid_result_keeps_what_arrived_and_says_it_was_cut() {

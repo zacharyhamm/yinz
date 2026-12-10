@@ -1,5 +1,7 @@
 use super::tests::{backend, entry, run, write};
 use super::*;
+use crate::hook_fixtures::flat_hook;
+use serde_json::json;
 
 #[test]
 fn one_entry_matching_text_and_tool_payload_produces_one_hit() {
@@ -8,12 +10,11 @@ fn one_entry_matching_text_and_tool_payload_produces_one_hit() {
     let mut entry = entry(7, RunEntryKind::Message, "matching needle", 1);
     entry.tool = yinz_tile::agent::tool_capture::prepare(
         "codex",
-        &yinz_tile::agent::HookEvent {
-            hook_event_name: "PostToolUse".into(),
-            tool_name: Some("exec".into()),
-            tool_response: Some(serde_json::json!("tool needle")),
-            ..Default::default()
-        },
+        &flat_hook(json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "exec",
+            "tool_response": serde_json::json!("tool needle"),
+        })),
     );
     assert!(entry.tool.is_some());
     run.entries = vec![entry];

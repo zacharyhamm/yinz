@@ -18,6 +18,8 @@
 //! owner while it is in flight — that the pane leaves one session, arrives in the
 //! other keeping everything it had, and is never told to exit.
 
+use crate::hook_fixtures::flat_hook;
+use serde_json::json;
 use yinz_cli::args::CliAction;
 use yinz_integration_tests::{
     keys, FakePtyHandle, GridSnapshot, LayoutInfo, TestRunner, TestSession, WarpFailure, PROMPT,
@@ -1817,19 +1819,18 @@ fn tracking_report(
     use yinz_types::agent::{
         hook_outcome,
         report::{AgentReport, AgentReportState},
-        AgentEvent, HookEvent, HookOutcome,
+        AgentEvent, HookOutcome,
     };
-    let hook = HookEvent {
-        hook_event_name: name.into(),
-        session_id: "warp-conversation".into(),
-        source: (name == "SessionStart").then(|| "startup".into()),
-        turn_id: Some(turn.into()),
-        prompt_id: Some(turn.into()),
-        claude_turn_complete: (name == "Stop").then_some(true),
-        agy_turn_complete: (name == "Stop").then_some(true),
-        prompt: (name == "UserPromptSubmit").then(|| prompt.into()),
-        ..Default::default()
-    };
+    let hook = flat_hook(json!({
+        "hook_event_name": name,
+        "session_id": "warp-conversation",
+        "source": (name == "SessionStart").then(|| "startup"),
+        "turn_id": turn,
+        "prompt_id": turn,
+        "_yinz_claude_turn_complete": (name == "Stop").then_some(true),
+        "_yinz_agy_turn_complete": (name == "Stop").then_some(true),
+        "prompt": (name == "UserPromptSubmit").then_some(prompt),
+    }));
     let trace = yinz_agent_runtime::report::ReportTrace::new(std::time::Instant::now(), None);
     let (mut sender, mut receiver) = agent_connection(session);
     sender
@@ -2331,7 +2332,7 @@ fn restored_claude_observer_after_adoption() {
         control::AgentRequest,
         hook_outcome,
         report::{AgentReport, AgentReportState},
-        AgentState, HookEvent, HookOutcome,
+        AgentState, HookOutcome,
     };
     use yinz_types::pane_id::PaneId;
 
@@ -2351,11 +2352,10 @@ fn restored_claude_observer_after_adoption() {
         .into_iter()
         .find(|pane| pane.run_command().command.ends_with("claude"))
         .unwrap();
-    let hook = HookEvent {
-        session_id: "warp-conversation".into(),
-        hook_event_name: "UserPromptSubmit".into(),
-        ..Default::default()
-    };
+    let hook = flat_hook(json!({
+        "session_id": "warp-conversation",
+        "hook_event_name": "UserPromptSubmit",
+    }));
     let HookOutcome::Reported(agent) = hook_outcome("claude", &hook) else {
         panic!("expected Claude agent state");
     };
@@ -2531,3 +2531,6 @@ fn semantic_warp_preserves_fullscreen_prompt_redraws_for_panes_tabs_companions_a
         );
     }
 }
+
+#[path = "unit/hook_fixtures.rs"]
+mod hook_fixtures;

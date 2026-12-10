@@ -5,12 +5,14 @@ use super::history::{
 use super::presentation::{awaiting_confirmation, compact_kind, PREVIEW_CHARS, PREVIEW_LINES};
 use super::summaries::{SUMMARY_MIN_CHARS, SUMMARY_TEXT_CHARS, SUMMARY_TITLE_CHARS};
 use super::*;
+use crate::hook_fixtures::{flat_hook, with_fields};
 use crate::markdown::{MdLine, MdStyle};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 use yinz_tile::prelude::HostId;
+use yinz_types::agent::AgentHook;
 use yinz_types::internal_ids::DataRevision;
 use yinz_types::plugin_data::REV_ABSENT;
 
@@ -903,9 +905,10 @@ fn a_run_summary_asks_about_the_history_and_the_request_behind_it() {
 
 #[test]
 fn run_history_keeps_only_meaningful_hook_events() {
-    let event = |name: &str| crate::wire::HookEvent {
-        hook_event_name: name.to_owned(),
-        ..Default::default()
+    let event = |name: &str| {
+        flat_hook(json!({
+            "hook_event_name": name.to_owned(),
+        }))
     };
     assert_eq!(run_entry(&event("PostToolUse")), None);
     assert_eq!(
@@ -914,30 +917,34 @@ fn run_history_keeps_only_meaningful_hook_events() {
         "unnamed tools are noise"
     );
 
-    let prompt = crate::wire::HookEvent {
-        prompt: Some("build the history".to_owned()),
-        ..event("UserPromptSubmit")
-    };
+    let prompt = with_fields(
+        &(event("UserPromptSubmit")),
+        json!({
+            "prompt": "build the history",
+        }),
+    );
     assert_eq!(
         run_entry(&prompt),
         Some((RunEntryKind::Prompt, "build the history".to_owned()))
     );
-    let pasted = crate::wire::HookEvent {
-        prompt: Some(
-            "Follow the instructions in the pasted text: \n\n<pasted_content id=\"8c9e\">\nbuild\nthe history\n</pasted_content id=\"8c9e\">\n"
+    let pasted = with_fields(
+        &(event("UserPromptSubmit")),
+        json!({
+            "prompt": "Follow the instructions in the pasted text: \n\n<pasted_content id=\"8c9e\">\nbuild\nthe history\n</pasted_content id=\"8c9e\">\n"
                 .to_owned(),
-        ),
-        ..event("UserPromptSubmit")
-    };
+        }),
+    );
     assert_eq!(
         run_entry(&pasted),
         Some((RunEntryKind::Prompt, "build\nthe history".to_owned()))
     );
-    let plan = crate::wire::HookEvent {
-        tool_name: Some("ExitPlanMode".to_owned()),
-        tool_input: Some(json!({"plan": "store prompt, plan, steps, result"})),
-        ..event("PreToolUse")
-    };
+    let plan = with_fields(
+        &(event("PreToolUse")),
+        json!({
+            "tool_name": "ExitPlanMode",
+            "tool_input": json!({"plan": "store prompt, plan, steps, result"}),
+        }),
+    );
     assert_eq!(
         run_entry(&plan),
         Some((
@@ -945,28 +952,34 @@ fn run_history_keeps_only_meaningful_hook_events() {
             "store prompt, plan, steps, result".to_owned()
         ))
     );
-    let ask = crate::wire::HookEvent {
-        tool_name: Some("AskUserQuestion".to_owned()),
-        tool_input: Some(json!({"questions": [{"question": "Which library?"}]})),
-        ..event("PreToolUse")
-    };
+    let ask = with_fields(
+        &(event("PreToolUse")),
+        json!({
+            "tool_name": "AskUserQuestion",
+            "tool_input": json!({"questions": [{"question": "Which library?"}]}),
+        }),
+    );
     assert_eq!(
         run_entry(&ask),
         Some((RunEntryKind::Question, "Which library?".to_owned()))
     );
-    let codex_ask = crate::wire::HookEvent {
-        tool_name: Some("request_user_input".to_owned()),
-        tool_input: Some(json!({"questions": [{"question": "Which history?"}]})),
-        ..event("PreToolUse")
-    };
+    let codex_ask = with_fields(
+        &(event("PreToolUse")),
+        json!({
+            "tool_name": "request_user_input",
+            "tool_input": json!({"questions": [{"question": "Which history?"}]}),
+        }),
+    );
     assert_eq!(
         run_entry(&codex_ask),
         Some((RunEntryKind::Question, "Which history?".to_owned()))
     );
-    let result = crate::wire::HookEvent {
-        last_assistant_message: Some("Implemented and tested.".to_owned()),
-        ..event("Stop")
-    };
+    let result = with_fields(
+        &(event("Stop")),
+        json!({
+            "last_assistant_message": "Implemented and tested.",
+        }),
+    );
     assert_eq!(
         run_entry(&result),
         Some((RunEntryKind::Result, "Implemented and tested.".to_owned()))
@@ -976,10 +989,12 @@ fn run_history_keeps_only_meaningful_hook_events() {
         Some((RunEntryKind::Result, "Turn failed".to_owned()))
     );
     assert_eq!(
-        run_entry(&crate::wire::HookEvent {
-            tool_name: Some("Bash".to_owned()),
-            ..event("PreToolUse")
-        }),
+        run_entry(&with_fields(
+            &(event("PreToolUse")),
+            json!({
+                "tool_name": "Bash",
+            })
+        )),
         None
     );
     assert_eq!(run_entry(&event("PermissionRequest")), None);
@@ -993,42 +1008,39 @@ fn run_history_keeps_only_meaningful_hook_events() {
 #[test]
 fn a_retained_entry_keeps_the_whole_of_what_the_event_said() {
     let long = "word ".repeat(4000);
-    let prompt = crate::wire::HookEvent {
-        hook_event_name: "UserPromptSubmit".to_owned(),
-        prompt: Some(long.clone()),
-        ..Default::default()
-    };
+    let prompt = flat_hook(json!({
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": long.clone(),
+    }));
     assert_eq!(
         run_entry(&prompt),
         Some((RunEntryKind::Prompt, long.trim().to_owned()))
     );
 
-    let plan = crate::wire::HookEvent {
-        hook_event_name: "PreToolUse".to_owned(),
-        tool_name: Some("ExitPlanMode".to_owned()),
-        tool_input: Some(json!({ "plan": long.clone() })),
-        ..Default::default()
-    };
+    let plan = flat_hook(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "ExitPlanMode",
+        "tool_input": json!({ "plan": long.clone() }),
+    }));
     assert_eq!(
         run_entry(&plan),
         Some((RunEntryKind::Plan, long.trim().to_owned()))
     );
 
-    let ask = crate::wire::HookEvent {
-        hook_event_name: "PreToolUse".to_owned(),
-        tool_name: Some("AskUserQuestion".to_owned()),
-        tool_input: Some(json!({
-            "questions": [
-                {
-                    "header": "Caps",
-                    "question": "Which of these should the history keep whole?",
-                    "options": [{ "label": "all of them" }, { "label": "none of them" }],
-                },
-                { "question": "And the second question?" },
-            ],
-        })),
-        ..Default::default()
-    };
+    let ask = flat_hook(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "AskUserQuestion",
+        "tool_input": json!({
+        "questions": [
+            {
+                "header": "Caps",
+                "question": "Which of these should the history keep whole?",
+                "options": [{ "label": "all of them" }, { "label": "none of them" }],
+            },
+            { "question": "And the second question?" },
+        ],
+    }),
+    }));
     let (kind, text) = run_entry(&ask).expect("a question");
     assert_eq!(kind, RunEntryKind::Question);
     assert!(
@@ -2961,20 +2973,18 @@ fn a_running_tool_is_named_in_the_status_cell() {
 }
 
 /// One hook event carrying nothing but its name.
-fn event(name: &str) -> crate::wire::HookEvent {
-    crate::wire::HookEvent {
-        hook_event_name: name.to_owned(),
-        ..Default::default()
-    }
+fn event(name: &str) -> AgentHook {
+    flat_hook(json!({
+        "hook_event_name": name.to_owned(),
+    }))
 }
 
 /// One `Notification` of the kind named.
-fn notification(kind: &str) -> crate::wire::HookEvent {
-    crate::wire::HookEvent {
-        hook_event_name: "Notification".to_owned(),
-        notification_type: Some(kind.to_owned()),
-        ..Default::default()
-    }
+fn notification(kind: &str) -> AgentHook {
+    flat_hook(json!({
+        "hook_event_name": "Notification",
+        "notification_type": kind.to_owned(),
+    }))
 }
 
 /// Every event we wire, and the states they name. The three that say nothing are
@@ -2986,10 +2996,12 @@ fn hook_events_map_to_the_states_they_name() {
         assert_eq!(
             hook_phase(
                 "claude",
-                &crate::wire::HookEvent {
-                    source: Some(source.to_owned()),
-                    ..event("SessionStart")
-                }
+                &with_fields(
+                    &(event("SessionStart")),
+                    json!({
+                        "source": source.to_owned(),
+                    })
+                )
             ),
             Some(HookPhase::Idle)
         );
@@ -2998,10 +3010,12 @@ fn hook_events_map_to_the_states_they_name() {
         assert_eq!(
             hook_phase(
                 "claude",
-                &crate::wire::HookEvent {
-                    source: Some(source.to_owned()),
-                    ..event("SessionStart")
-                }
+                &with_fields(
+                    &(event("SessionStart")),
+                    json!({
+                        "source": source.to_owned(),
+                    })
+                )
             ),
             None
         );
@@ -3058,11 +3072,10 @@ fn hook_events_map_to_the_states_they_name() {
 /// user types again" means exactly that.
 #[test]
 fn a_turn_that_failed_ends_the_agents_work_like_one_that_finished() {
-    let failed = crate::wire::HookEvent {
-        hook_event_name: "StopFailure".to_owned(),
-        last_assistant_message: Some("I was about to run the tests.".to_owned()),
-        ..Default::default()
-    };
+    let failed = flat_hook(json!({
+        "hook_event_name": "StopFailure",
+        "last_assistant_message": "I was about to run the tests.",
+    }));
     assert_eq!(hook_phase("claude", &failed), Some(HookPhase::Idle));
 }
 
@@ -3071,10 +3084,11 @@ fn a_turn_that_failed_ends_the_agents_work_like_one_that_finished() {
 /// wait rather than the busy every other `PreToolUse` is.
 #[test]
 fn a_tool_that_asks_the_user_something_is_a_wait_not_work() {
-    let pre = |tool: &str| crate::wire::HookEvent {
-        hook_event_name: "PreToolUse".to_owned(),
-        tool_name: Some(tool.to_owned()),
-        ..Default::default()
+    let pre = |tool: &str| {
+        flat_hook(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool.to_owned(),
+        }))
     };
     assert_eq!(
         hook_phase("claude", &pre("AskUserQuestion")),
@@ -3088,11 +3102,10 @@ fn a_tool_that_asks_the_user_something_is_a_wait_not_work() {
 
     // And the answer coming back is ordinary work again, which is what clears the
     // wait without either tool needing a case of its own on the way out.
-    let post = crate::wire::HookEvent {
-        hook_event_name: "PostToolUse".to_owned(),
-        tool_name: Some("AskUserQuestion".to_owned()),
-        ..Default::default()
-    };
+    let post = flat_hook(json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "AskUserQuestion",
+    }));
     assert_eq!(hook_phase("claude", &post), Some(HookPhase::Busy));
 }
 
@@ -3125,13 +3138,12 @@ fn the_rest_of_the_lifecycle_names_the_state_it_is_in() {
 }
 
 /// One `PermissionRequest` for a tool, under a mode.
-fn request(tool: Option<&str>, mode: Option<&str>) -> crate::wire::HookEvent {
-    crate::wire::HookEvent {
-        hook_event_name: "PermissionRequest".to_owned(),
-        tool_name: tool.map(str::to_owned),
-        permission_mode: mode.map(str::to_owned),
-        ..Default::default()
-    }
+fn request(tool: Option<&str>, mode: Option<&str>) -> AgentHook {
+    flat_hook(json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": tool.map(str::to_owned),
+        "permission_mode": mode.map(str::to_owned),
+    }))
 }
 
 /// Manual approval waits; automatic approval is work on both reporting paths.
@@ -3156,43 +3168,39 @@ fn permission_phases_distinguish_manual_and_automatic_approval() {
 /// say. This is what the toast carries, so it is worth pinning exactly.
 #[test]
 fn a_wait_says_what_it_is_waiting_for() {
-    let ask = crate::wire::HookEvent {
-        hook_event_name: "PreToolUse".to_owned(),
-        tool_name: Some("AskUserQuestion".to_owned()),
-        tool_input: Some(json!({
-            "questions": [{
-                "question": "Which library should we use for date formatting?",
-                "header": "Library",
-                "options": [{"label": "chrono", "description": "the usual one"}],
-            }],
-        })),
-        ..Default::default()
-    };
+    let ask = flat_hook(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "AskUserQuestion",
+        "tool_input": json!({
+        "questions": [{
+            "question": "Which library should we use for date formatting?",
+            "header": "Library",
+            "options": [{"label": "chrono", "description": "the usual one"}],
+        }],
+    }),
+    }));
     assert_eq!(
         waiting_detail(&ask).as_deref(),
         Some("Which library should we use for date formatting?")
     );
 
-    let plan = crate::wire::HookEvent {
-        hook_event_name: "PreToolUse".to_owned(),
-        tool_name: Some("ExitPlanMode".to_owned()),
-        ..Default::default()
-    };
+    let plan = flat_hook(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "ExitPlanMode",
+    }));
     assert_eq!(waiting_detail(&plan).as_deref(), Some("approve the plan"));
 
-    let permission = crate::wire::HookEvent {
-        hook_event_name: "PermissionRequest".to_owned(),
-        tool_name: Some("Bash".to_owned()),
-        tool_input: Some(json!({"command": "cargo x test -p agent-proto"})),
-        ..Default::default()
-    };
+    let permission = flat_hook(json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "Bash",
+        "tool_input": json!({"command": "cargo x test -p agent-proto"}),
+    }));
     assert_eq!(waiting_detail(&permission).as_deref(), Some("Bash cargo"));
 
-    let elicitation = crate::wire::HookEvent {
-        hook_event_name: "Elicitation".to_owned(),
-        message: Some("Pick a repository".to_owned()),
-        ..Default::default()
-    };
+    let elicitation = flat_hook(json!({
+        "hook_event_name": "Elicitation",
+        "message": "Pick a repository",
+    }));
     assert_eq!(
         waiting_detail(&elicitation).as_deref(),
         Some("Pick a repository")
@@ -3208,11 +3216,12 @@ fn a_wait_says_what_it_is_waiting_for() {
 /// that a question was asked — and must never cost us a panic.
 #[test]
 fn a_question_we_cannot_read_still_says_a_question_was_asked() {
-    let ask = |input: serde_json::Value| crate::wire::HookEvent {
-        hook_event_name: "PreToolUse".to_owned(),
-        tool_name: Some("AskUserQuestion".to_owned()),
-        tool_input: Some(input),
-        ..Default::default()
+    let ask = |input: serde_json::Value| {
+        flat_hook(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "AskUserQuestion",
+            "tool_input": input,
+        }))
     };
     for input in [
         json!({}),
@@ -3240,11 +3249,12 @@ fn a_question_we_cannot_read_still_says_a_question_was_asked() {
 /// question is cut rather than allowed to fill the box.
 #[test]
 fn a_wait_detail_is_one_clean_line_of_bounded_length() {
-    let ask = |question: &str| crate::wire::HookEvent {
-        hook_event_name: "PreToolUse".to_owned(),
-        tool_name: Some("AskUserQuestion".to_owned()),
-        tool_input: Some(json!({"questions": [{"question": question}]})),
-        ..Default::default()
+    let ask = |question: &str| {
+        flat_hook(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "AskUserQuestion",
+            "tool_input": json!({"questions": [{"question": question}]}),
+        }))
     };
 
     let detail =
@@ -3315,11 +3325,12 @@ fn a_waiting_row_carries_the_question_cut_to_the_sidebars_budget() {
 /// cursor or break a row.
 #[test]
 fn a_tool_hint_is_short_and_holds_no_control_characters() {
-    let pre = |tool: &str, input: serde_json::Value| crate::wire::HookEvent {
-        hook_event_name: "PreToolUse".to_owned(),
-        tool_name: Some(tool.to_owned()),
-        tool_input: Some(input),
-        ..Default::default()
+    let pre = |tool: &str, input: serde_json::Value| {
+        flat_hook(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool.to_owned(),
+            "tool_input": input,
+        }))
     };
 
     assert_eq!(
@@ -3366,11 +3377,10 @@ fn a_tool_hint_is_short_and_holds_no_control_characters() {
 
     // Only a tool *starting* has a hint; anything else clears it.
     assert_eq!(
-        hook_detail(&crate::wire::HookEvent {
-            hook_event_name: "PostToolUse".to_owned(),
-            tool_name: Some("Bash".to_owned()),
-            ..Default::default()
-        }),
+        hook_detail(&flat_hook(json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+        }))),
         None
     );
 }
@@ -3438,12 +3448,14 @@ fn list_json_reports_a_waiting_agent_that_has_no_summary_yet() {
 #[test]
 fn automatic_permissions_have_no_waiting_marker() {
     for kind in ["claude", "codex"] {
-        let event = crate::wire::HookEvent {
-            permission_mode: Some("auto".to_owned()),
-            tool_name: Some("Bash".to_owned()),
-            tool_input: Some(json!({"command": "git status"})),
-            ..event("PermissionRequest")
-        };
+        let event = with_fields(
+            &(event("PermissionRequest")),
+            json!({
+                "permission_mode": "auto",
+                "tool_name": "Bash",
+                "tool_input": json!({"command": "git status"}),
+            }),
+        );
         let crate::agent::HookOutcome::Reported(record) = crate::agent::hook_outcome(kind, &event)
         else {
             panic!("permission request must report a record");
@@ -5700,12 +5712,11 @@ fn a_run_that_a_person_later_typed_into_is_titled_by_what_they_typed() {
     assert_eq!(run_title(&run), "rebase onto main and rerun the suite");
 }
 
-fn prompt_event(prompt: &str) -> yinz_tile::agent::HookEvent {
-    yinz_tile::agent::HookEvent {
-        hook_event_name: "UserPromptSubmit".to_owned(),
-        prompt: Some(prompt.to_owned()),
-        ..Default::default()
-    }
+fn prompt_event(prompt: &str) -> AgentHook {
+    flat_hook(json!({
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": prompt.to_owned(),
+    }))
 }
 
 /// The id of a prompt, composed exactly as the ingest path composes it: the text the entry
@@ -5754,10 +5765,11 @@ fn a_notification_cut_by_the_broadcast_cap_gets_no_id() {
         id_of(&task_notification(lines + 1))
     );
     assert_eq!(
-        first.prompt, second.prompt,
+        first.prompt_text(),
+        second.prompt_text(),
         "the cap took the difference between them"
     );
-    assert_ne!(first.prompt_sha256, second.prompt_sha256);
+    assert_ne!(first.prompt_sha256(), second.prompt_sha256());
     for event in [&first, &second] {
         let (_, text) = run_entry(event).expect("an entry");
         assert_eq!(run_event_id(event, &text), None);

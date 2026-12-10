@@ -81,7 +81,7 @@ pub struct Envelope<'a> {
     /// answers today.
     pub raw: &'a str,
     /// No closing tag was ever found — the event was cut on the way in by
-    /// `yinz_tile::agent::HookEvent::pruned_to`, or the writer was.
+    /// `yinz_tile::agent::AgentHook::pruned_to`, or the writer was.
     pub truncated: bool,
 }
 
@@ -691,7 +691,7 @@ pub fn sections(text: &str) -> Vec<Section> {
 /// What a redelivery of this prompt would share, for the ingest dedupe. See
 /// `crate::agents::run_event_id`.
 ///
-/// **A cut envelope has no identity.** `HookEvent::pruned_to` takes a prompt at a fixed length
+/// **A cut envelope has no identity.** `AgentHook::pruned_to` takes a prompt at a fixed length
 /// with no marker, so a `<task-notification>` whose `<result>` runs to tens of kilobytes always
 /// arrives cut at the same offset — and two reports of one resumed task agree on every byte
 /// before it. The bytes that tell them apart are exactly the bytes that did not arrive, so no

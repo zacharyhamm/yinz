@@ -2,12 +2,12 @@
 use super::*;
 use yinz_types::agent::claude_permissions::{Overlay, Status, DETAIL, EVENT, LEASE_MS};
 
-pub(in crate::controller) fn owned_notification(hook: &HookEvent) -> bool {
-    hook.hook_event_name == "Notification"
-        && hook.notification_type.as_deref() == Some("permission_prompt")
+pub(in crate::controller) fn owned_notification(hook: &AgentHook) -> bool {
+    hook.hook_event_name() == "Notification"
+        && hook.notification_type() == Some("permission_prompt")
         && hook
-            .claude_permission
-            .as_ref()
+            .claude()
+            .and_then(|claude| claude.permission_sample())
             .is_some_and(|sample| sample.status != Status::Unavailable)
 }
 
@@ -53,13 +53,13 @@ impl super::AgentController {
         &mut self,
         host: &impl AgentHost,
         pane: PaneId,
-        hook: &mut HookEvent,
+        hook: &mut AgentHook,
     ) -> bool {
-        let synthetic = hook.hook_event_name == EVENT;
-        let Some(sample) = hook.claude_permission.as_ref() else {
+        let synthetic = hook.hook_event_name() == EVENT;
+        let Some(sample) = hook.claude().and_then(|claude| claude.permission_sample()) else {
             return !synthetic;
         };
-        let valid = !hook.archive_only
+        let valid = !hook.archive_only()
             && sample.source.pid != 0
             && sample.source.started != 0
             && host.agent_process_matches(pane, "claude")
@@ -69,16 +69,16 @@ impl super::AgentController {
                     && info.process.target == yinz_types::command::PaneTarget::Local
                     && info.process.agent.as_ref().is_some_and(|agent| {
                         agent.kind == "claude"
-                            && agent.session_id.as_ref() == Some(&hook.session_id)
+                            && agent.session_id.as_deref() == Some(hook.session_id())
                     })
             })
             && self.agent_lifecycle.get(&pane).is_some_and(|l| {
                 l.kind == "claude"
-                    && l.conversation == hook.session_id
+                    && l.conversation == hook.session_id()
                     && l.claude.activity.obligations.source.as_ref() == Some(&sample.source)
             });
         if !valid {
-            hook.claude_permission = None;
+            hook.claude_mut().set_permission(None);
             return !synthetic;
         }
         let lifecycle = self
@@ -119,7 +119,7 @@ impl super::AgentController {
         {
             normalized.status = Status::Inactive;
         }
-        hook.claude_permission = Some(normalized);
+        hook.claude_mut().set_permission(Some(normalized));
         true
     }
 

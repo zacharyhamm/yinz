@@ -1,6 +1,9 @@
 use super::AgentController;
 use super::{close_completed::AgentClose, host::*, request::Completion, Reply};
+use crate::hook_fixtures::{flat_hook, with_fields};
+use serde_json::json;
 use std::{cell::RefCell, time::Instant};
+use yinz_types::agent::AgentHook;
 use yinz_types::{
     agent::{
         control::{AgentOutcome, AgentRequest, AgentResponse, AgentRestartSession, RestartedAgent},
@@ -550,8 +553,6 @@ fn closed_submission_retention_keeps_the_newest_1024_and_expires_at_one_day() {
 
 #[test]
 fn claude_permission_wait_requires_the_waiting_conversation_and_keeps_its_input_revision() {
-    use yinz_types::agent::HookEvent;
-
     let mut agents = AgentController::default();
     let host = RecordingHost::new();
     let pane = host.pane;
@@ -559,18 +560,17 @@ fn claude_permission_wait_requires_the_waiting_conversation_and_keeps_its_input_
         state: AgentState::Waiting,
         ..host.current.clone()
     };
-    let mut hook = HookEvent {
-        hook_event_name: "Notification".into(),
-        notification_type: Some("permission_prompt".into()),
-        session_id: "other".into(),
-        ..Default::default()
-    };
+    let mut hook = flat_hook(json!({
+        "hook_event_name": "Notification",
+        "notification_type": "permission_prompt",
+        "session_id": "other",
+    }));
     for (conversation, agent, accepted) in [
         ("other", &waiting, false),
         ("old", &host.current, false),
         ("old", &waiting, true),
     ] {
-        hook.session_id = conversation.into();
+        hook.envelope.session_id = Some(conversation.into());
         let wait = agents.claude.report_permission_wait(
             &host,
             pane,
@@ -594,7 +594,7 @@ fn claude_permission_wait_requires_the_waiting_conversation_and_keeps_its_input_
     assert_eq!(agents.claude.permission_waits.get(&pane), Some(&expected));
 }
 
-fn observe(agents: &mut AgentController, host: &RecordingHost, hook: &super::HookEvent) {
+fn observe(agents: &mut AgentController, host: &RecordingHost, hook: &AgentHook) {
     let event = super::AgentEvent::from_hook(
         &host.current.kind,
         TerminalId::new(7),
@@ -604,13 +604,12 @@ fn observe(agents: &mut AgentController, host: &RecordingHost, hook: &super::Hoo
     agents.observe_control_hook(host, &event, Some(hook));
 }
 
-fn hook(name: &str) -> super::HookEvent {
-    super::HookEvent {
-        source: (name == "SessionStart").then(|| "startup".into()),
-        hook_event_name: name.into(),
-        session_id: "old".into(),
-        ..Default::default()
-    }
+fn hook(name: &str) -> AgentHook {
+    flat_hook(json!({
+        "source": (name == "SessionStart").then_some("startup"),
+        "hook_event_name": name,
+        "session_id": "old",
+    }))
 }
 
 #[test]
@@ -652,10 +651,12 @@ fn codex_cleanup_discards_pending_dialog_input() {
             "unverified" => observe(
                 &mut agents,
                 &host,
-                &super::HookEvent {
-                    codex_hooks_ready: Some(false),
-                    ..hook("SessionStart")
-                },
+                &with_fields(
+                    &(hook("SessionStart")),
+                    json!({
+                        "_yinz_codex_hooks_ready": false,
+                    }),
+                ),
             ),
             _ => unreachable!(),
         }
@@ -784,17 +785,19 @@ fn expiry_preserves_wait_ownership_and_run_identity_through_handoff() {
             &restored.claude.activity.obligations.launches,
             expected_launches
         );
-        let replay = super::HookEvent {
-            claude_notifications: Some(Evidence {
+        let replay = with_fields(
+            &(hook("Stop")),
+            json!({
+                "_yinz_claude_notifications": Evidence {
                 source: Some(source),
                 notice: Some(Notice {
                     prompt: "duplicate".into(),
                     ..notice.clone()
                 }),
                 ..Default::default()
+            },
             }),
-            ..hook("Stop")
-        };
+        );
         destination.retain_claude_evidence(pane, &replay);
         let restored = &destination.agent_lifecycle[&pane];
         assert_eq!(restored.claude.activity.obligations.notices, [notice]);
@@ -809,9 +812,13 @@ fn previous_prompt_blocks_agy_replay_only_after_confirmation_in_that_conversatio
     let mut agents = AgentController::default();
     let mut host = RecordingHost::new();
     host.current.kind = "agy".into();
-    let submit = |id: &str| super::HookEvent {
-        prompt_id: Some(id.into()),
-        ..hook("UserPromptSubmit")
+    let submit = |id: &str| {
+        with_fields(
+            &(hook("UserPromptSubmit")),
+            json!({
+                "prompt_id": id,
+            }),
+        )
     };
     observe(&mut agents, &host, &submit("first"));
     observe(&mut agents, &host, &submit("unconfirmed"));
@@ -819,11 +826,13 @@ fn previous_prompt_blocks_agy_replay_only_after_confirmation_in_that_conversatio
     observe(
         &mut agents,
         &host,
-        &super::HookEvent {
-            prompt_id: Some("unconfirmed".into()),
-            agy_turn_complete: Some(true),
-            ..hook("Stop")
-        },
+        &with_fields(
+            &(hook("Stop")),
+            json!({
+                "prompt_id": "unconfirmed",
+                "_yinz_agy_turn_complete": true,
+            }),
+        ),
     );
     observe(&mut agents, &host, &submit("new"));
     assert_eq!(
@@ -836,10 +845,12 @@ fn previous_prompt_blocks_agy_replay_only_after_confirmation_in_that_conversatio
     assert!(!agents.ignore_agy_confirmation(host.pane, &submit("next")));
     assert!(!agents.ignore_agy_confirmation(
         host.pane,
-        &super::HookEvent {
-            session_id: "other".into(),
-            ..submit("unconfirmed")
-        }
+        &with_fields(
+            &(submit("unconfirmed")),
+            json!({
+                "session_id": "other",
+            })
+        )
     ));
 }
 
@@ -987,8 +998,10 @@ fn passive_permission_samples_preserve_the_report_fence_and_turn() {
         observe(
             &mut agents,
             &host,
-            &super::HookEvent {
-                claude_permission: Some(Sample {
+            &with_fields(
+                &(hook(EVENT)),
+                json!({
+                    "_yinz_claude_permission": Sample {
                     source: Source {
                         pid: 123,
                         started: 456,
@@ -996,9 +1009,9 @@ fn passive_permission_samples_preserve_the_report_fence_and_turn() {
                     updated_ms: 500_001,
                     observed_ms: 500_001,
                     status,
+                },
                 }),
-                ..hook(EVENT)
-            },
+            ),
         );
         let state = &agents.agent_lifecycle[&pane];
         assert_eq!(state.last_report > baseline, status == Status::Active);
@@ -1076,7 +1089,7 @@ fn permission_enter_restores_the_raw_parent_and_preserves_worker_waits() {
 
 #[test]
 fn prompt_claim_and_event_identity_follow_delivery_acceptance_and_completion() {
-    use super::{AgentEvent, HookEvent};
+    use super::AgentEvent;
     use std::time::Duration;
     let mut agents = AgentController::default();
     let mut host = RecordingHost::new();
@@ -1106,13 +1119,15 @@ fn prompt_claim_and_event_identity_follow_delivery_acceptance_and_completion() {
     }
     assert!(!agents.agent_draft_clears.contains_key(&pane));
     assert_eq!(agents.agent_controls.len(), 1);
-    let submit = HookEvent {
-        prompt_id: Some("p".into()),
-        turn_id: Some("t".into()),
-        prompt: Some("review".into()),
-        ..hook("UserPromptSubmit")
-    };
-    let event = |hook: &HookEvent| {
+    let submit = with_fields(
+        &(hook("UserPromptSubmit")),
+        json!({
+            "prompt_id": "p",
+            "turn_id": "t",
+            "prompt": "review",
+        }),
+    );
+    let event = |hook: &AgentHook| {
         AgentEvent::from_hook(
             "claude",
             TerminalId::new(7),
@@ -1130,12 +1145,14 @@ fn prompt_claim_and_event_identity_follow_delivery_acceptance_and_completion() {
     );
     assert!(agents.submission(pane, "work").unwrap().acknowledged);
     assert_eq!(agents.agent_controls.len(), 1);
-    let stop = HookEvent {
-        hook_event_name: "Stop".into(),
-        claude_turn_complete: Some(true),
-        last_assistant_message: Some("DONE".into()),
-        ..submit.clone()
-    };
+    let stop = with_fields(
+        &submit,
+        json!({
+            "hook_event_name": "Stop",
+            "_yinz_claude_turn_complete": true,
+            "last_assistant_message": "DONE",
+        }),
+    );
     agents.correlate_agent_submissions(&host, &event(&stop), Some(&stop));
     assert_eq!(agents.event_submission(pane, &submit), None);
     assert!(agents.agent_controls.is_empty());
@@ -1211,28 +1228,36 @@ fn replacing_the_provider_retires_its_native_waits_and_blocks_old_replays() {
             session_ended: false,
         },
     );
-    let resume = |source: Source| super::HookEvent {
-        claude_notifications: Some(Evidence {
-            source: Some(source),
-            ..Default::default()
-        }),
-        source: Some("resume".into()),
-        ..hook("SessionStart")
+    let resume = |source: Source| {
+        with_fields(
+            &(hook("SessionStart")),
+            json!({
+                "_yinz_claude_notifications": Evidence {
+                source: Some(source),
+                ..Default::default()
+            },
+                "source": "resume",
+            }),
+        )
     };
     for (report, accepted) in [
         (resume(old.clone()), true),
         (
-            super::HookEvent {
-                archive_only: true,
-                ..resume(new.clone())
-            },
+            with_fields(
+                &(resume(new.clone())),
+                json!({
+                    "archive_only": true,
+                }),
+            ),
             false,
         ),
         (
-            super::HookEvent {
-                agent_id: Some("worker".into()),
-                ..resume(new.clone())
-            },
+            with_fields(
+                &(resume(new.clone())),
+                json!({
+                    "agent_id": "worker",
+                }),
+            ),
             false,
         ),
     ] {

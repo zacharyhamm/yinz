@@ -172,7 +172,7 @@ impl super::AgentController {
         now: Instant,
         pane: PaneId,
         kind: &str,
-        hook: &yinz_types::agent::HookEvent,
+        hook: &yinz_types::agent::AgentHook,
         cleared_agent: Option<AgentInfo>,
     ) {
         let Some(info) = host.pane_info(pane) else {
@@ -182,7 +182,7 @@ impl super::AgentController {
         let Some(agent) = info.process.agent.or(cleared_agent).filter(|agent| {
             !info.process.exited
                 && agent.kind == kind
-                && agent.session_id.as_deref().unwrap_or_default() == hook.session_id
+                && agent.session_id.as_deref().unwrap_or_default() == hook.session_id()
         }) else {
             return;
         };
@@ -236,7 +236,7 @@ impl super::AgentController {
         &mut self,
         host: &mut impl AgentHost,
         report: &yinz_types::agent::report::AgentReport,
-        hook: Option<&HookEvent>,
+        hook: Option<&AgentHook>,
     ) -> Result<bool> {
         use yinz_types::agent::report::AgentReportState;
         use yinz_types::agent::{
@@ -253,8 +253,8 @@ impl super::AgentController {
                 && report.event.as_ref().is_some_and(|event| {
                     event.kind == report.kind
                         && PaneId::Terminal(event.pane_id) == pane
-                        && event.hook == hook.hook_event_name
-                        && event.session_id.as_deref() == Some(hook.session_id.as_str())
+                        && event.hook == hook.hook_event_name()
+                        && event.session_id.as_deref() == Some(hook.session_id())
                 })
                 && host.agent_process_matches(pane, &report.kind)
                 && host
@@ -263,28 +263,28 @@ impl super::AgentController {
                 && self.agent_clear_inputs.get(&pane).is_some_and(|input| {
                     input.kind == report.kind
                         && Instant::now() < input.deadline
-                        && ((hook.hook_event_name == "SessionEnd"
-                            && hook.session_id == input.conversation)
+                        && ((hook.hook_event_name() == "SessionEnd"
+                            && hook.session_id() == input.conversation)
                             || (input.session_ended
-                                && hook.hook_event_name == "SessionStart"
-                                && hook.source.as_deref() == Some("clear")
-                                && !hook.session_id.is_empty()
-                                && hook.session_id != input.conversation))
+                                && hook.hook_event_name() == "SessionStart"
+                                && hook.source() == Some("clear")
+                                && !hook.session_id().is_empty()
+                                && hook.session_id() != input.conversation))
                 })
         });
         let preserve_shutdown = !clear_transition
             && report.kind == "claude"
             && matches!(report.state, AgentReportState::Clear)
             && hook.is_some_and(|hook| {
-                hook.hook_event_name == "SessionEnd"
+                hook.hook_event_name() == "SessionEnd"
                     && !hook.is_worker()
-                    && !hook.archive_only
-                    && self.has_agent_lifecycle(pane, "claude", &hook.session_id)
+                    && !hook.archive_only()
+                    && self.has_agent_lifecycle(pane, "claude", hook.session_id())
                     && report.event.as_ref().is_some_and(|event| {
                         event.kind == report.kind
                             && PaneId::Terminal(event.pane_id) == pane
-                            && event.hook == hook.hook_event_name
-                            && event.session_id.as_deref() == Some(hook.session_id.as_str())
+                            && event.hook == hook.hook_event_name()
+                            && event.session_id.as_deref() == Some(hook.session_id())
                     })
             })
             && self.closed_agent_proof(host, pane).is_some();
@@ -293,8 +293,7 @@ impl super::AgentController {
         }
         if !clear_transition
             && hook.is_some_and(|hook| {
-                !hook.is_worker()
-                    && matches!(hook.hook_event_name.as_str(), "SessionStart" | "SessionEnd")
+                !hook.is_worker() && matches!(hook.hook_event_name(), "SessionStart" | "SessionEnd")
             })
         {
             self.agent_clear_inputs.remove(&pane);
@@ -326,25 +325,24 @@ impl super::AgentController {
                 parent.wait_reason = workers.parent.wait_reason;
                 parent.wait_needs_a_person = workers.parent.wait_needs_a_person;
             }
-            if parent.kind != report.kind
-                || parent.session_id.as_deref() != Some(hook.session_id.as_str())
+            if parent.kind != report.kind || parent.session_id.as_deref() != Some(hook.session_id())
             {
                 if let Some(workers) = workers {
                     self.agent_worker_waits.insert(pane, workers);
                 }
                 return Ok(false);
             }
-            if let Some(id) = &hook.agent_id {
+            if let Some(id) = hook.agent_id() {
                 let claude = self
                     .agent_lifecycle
                     .get_mut(&pane)
-                    .filter(|l| report.kind == "claude" && l.conversation == hook.session_id)
+                    .filter(|l| report.kind == "claude" && l.conversation == hook.session_id())
                     .map(|l| &mut l.claude.activity);
                 let release = if let Some(claude) = claude {
                     providers::claude::worker_wait_released(claude, workers.as_ref(), id, hook)
                 } else {
                     hook_state_for(&report.kind, hook).is_some()
-                        || matches!(hook.hook_event_name.as_str(), "SubagentStop" | "SessionEnd")
+                        || matches!(hook.hook_event_name(), "SubagentStop" | "SessionEnd")
                 };
                 if hook_state_for(&report.kind, hook) == Some(AgentState::Waiting)
                     && waiting_needs_a_person(hook)
@@ -354,10 +352,10 @@ impl super::AgentController {
                         waits: Default::default(),
                         wait_reasons: Default::default(),
                     });
-                    workers.waits.insert(id.clone(), waiting_detail(hook));
+                    workers.waits.insert(id.to_owned(), waiting_detail(hook));
                     workers
                         .wait_reasons
-                        .insert(id.clone(), hook_wait_reason(&report.kind, hook));
+                        .insert(id.to_owned(), hook_wait_reason(&report.kind, hook));
                 } else if release && let Some(workers) = &mut workers {
                     workers.waits.remove(id);
                     workers.wait_reasons.remove(id);
@@ -430,20 +428,20 @@ impl super::AgentController {
         let startup_input = hook
             .filter(|hook| {
                 !hook.is_worker()
-                    && hook.codex_hooks_ready != Some(false)
+                    && hook.codex().and_then(|codex| codex.hooks_ready.value()) != Some(false)
                     && self.agent_dialog_inputs.get(&pane).is_some_and(|input| {
                         input.startup
                             && input.kind == report.kind
                             && input
                                 .conversation
                                 .as_deref()
-                                .is_none_or(|conversation| conversation == hook.session_id)
+                                .is_none_or(|conversation| conversation == hook.session_id())
                     })
                     && ((hook_state_for(&report.kind, hook) == Some(AgentState::Idle)
-                        && hook.hook_event_name == "SessionStart")
+                        && hook.hook_event_name() == "SessionStart")
                         || (report.kind == "agy"
                             && matches!(
-                                hook.hook_event_name.as_str(),
+                                hook.hook_event_name(),
                                 "UserPromptSubmit" | "PreInvocation"
                             )))
             })
@@ -481,7 +479,7 @@ impl super::AgentController {
         let foreground = applies_to_parent
             && !notification_report
             && hook.is_none_or(|h| {
-                !h.archive_only
+                !h.archive_only()
                     && !h.is_worker()
                     && !self.agent_task_notification(pane, &report.kind, h)
             });

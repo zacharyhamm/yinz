@@ -419,21 +419,15 @@ pub fn stored_run_id(agent: &AgentInfo) -> Option<String> {
 /// this used to cut to — `WAITING_DETAIL_CHARS`, and a bare `600` for a prompt — are a toast's
 /// budget and a sidebar cell's, and they were only ever applied here because the timeline was
 /// stored as one blob that grew with every event.
-pub fn run_entry(event: &yinz_tile::agent::HookEvent) -> Option<(RunEntryKind, String)> {
-    let (kind, text) = match event.hook_event_name.as_str() {
+pub fn run_entry(event: &yinz_tile::agent::AgentHook) -> Option<(RunEntryKind, String)> {
+    let (kind, text) = match event.hook_event_name() {
         "UserPromptSubmit" => (
             RunEntryKind::Prompt,
-            submitted_prompt(event.prompt.as_deref()?).into_owned(),
+            submitted_prompt(event.prompt_text()?).into_owned(),
         ),
-        "PreToolUse"
-            if matches!(
-                event.tool_name.as_deref(),
-                Some("ExitPlanMode" | "update_plan")
-            ) =>
-        {
+        "PreToolUse" if matches!(event.tool_name(), Some("ExitPlanMode" | "update_plan")) => {
             let plan = event
-                .tool_input
-                .as_ref()
+                .tool_input()
                 .and_then(|input| input.get("plan"))
                 .map(|plan| match plan {
                     Value::String(plan) => plan.clone(),
@@ -450,18 +444,21 @@ pub fn run_entry(event: &yinz_tile::agent::HookEvent) -> Option<(RunEntryKind, S
         },
         "PreToolUse"
             if matches!(
-                event.tool_name.as_deref(),
+                event.tool_name(),
                 Some("AskUserQuestion" | "request_user_input")
             ) =>
         {
             (RunEntryKind::Question, question_text(event)?)
         },
-        "Stop" => (RunEntryKind::Result, event.last_assistant_message.clone()?),
+        "Stop" => (
+            RunEntryKind::Result,
+            event.last_assistant_message().map(str::to_owned)?,
+        ),
         "StopFailure" => (
             RunEntryKind::Result,
             event
-                .last_assistant_message
-                .clone()
+                .last_assistant_message()
+                .map(str::to_owned)
                 .unwrap_or_else(|| "Turn failed".to_owned()),
         ),
         _ => return None,
@@ -495,12 +492,11 @@ const PROMPT_EVENT: &str = "UserPromptSubmit";
 /// besides — `crate::text::sanitize` drops the `\r` that leaves a CRLF notification looking cut
 /// to the scanner, and expands the tabs that would otherwise make one delivery differ from the
 /// next. Stable for exactly as long as `sanitize` and [`crate::envelope`] are.
-pub fn run_event_id(event: &yinz_tile::agent::HookEvent, recorded: &str) -> Option<String> {
+pub fn run_event_id(event: &yinz_tile::agent::AgentHook, recorded: &str) -> Option<String> {
     if let Some(id) = event
-        .tool_use_id
-        .as_deref()
+        .tool_use_id()
         .filter(|id| !id.is_empty())
-        .map(|id| format!("{}:{id}", event.hook_event_name))
+        .map(|id| format!("{}:{id}", event.hook_event_name()))
     {
         return Some(id);
     }
@@ -508,7 +504,7 @@ pub fn run_event_id(event: &yinz_tile::agent::HookEvent, recorded: &str) -> Opti
     // notification that woke the agent — which is what an agent describing its own wake-up
     // writes — would otherwise take on that notification's identity and suppress the real one
     // when it arrives.
-    (event.hook_event_name == PROMPT_EVENT)
+    (event.hook_event_name() == PROMPT_EVENT)
         .then(|| prompt_event_id(recorded))
         .flatten()
 }

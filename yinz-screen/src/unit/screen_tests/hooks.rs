@@ -11,8 +11,10 @@ const TERMINAL_2: yinz_types::internal_ids::TerminalId =
     yinz_types::internal_ids::TerminalId::new(2);
 
 use super::*;
+use crate::hook_fixtures::flat_hook;
 use crate::plugins::HookFiring;
 use crate::screen::{agent_hook_edges, apply_pane_agent_report};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
 use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
@@ -1893,7 +1895,7 @@ fn provider_session_ids_survive_exit_and_follow_conversation_changes() {
     use crate::screen::thread_main::apply_queued_agent_report;
     use yinz_types::agent::control::AgentRestartSession;
     use yinz_types::agent::report::{AgentReport, AgentReportState};
-    use yinz_types::agent::{hook_outcome, AgentEvent, HookEvent, HookOutcome};
+    use yinz_types::agent::{hook_outcome, AgentEvent, HookOutcome};
 
     let pane = PaneId::Terminal(TERMINAL_2);
     for kind in ["claude", "codex", "pi", "muse", "agy"] {
@@ -1917,12 +1919,11 @@ fn provider_session_ids_survive_exit_and_follow_conversation_changes() {
                 };
                 let deliver =
                     |screen: &mut Screen, name: &str, session: &str, source: Option<&str>| {
-                        let hook = HookEvent {
-                            hook_event_name: name.into(),
-                            session_id: session.into(),
-                            source: source.map(str::to_owned),
-                            ..Default::default()
-                        };
+                        let hook = flat_hook(json!({
+                            "hook_event_name": name,
+                            "session_id": session,
+                            "source": source.map(str::to_owned),
+                        }));
                         let state = match hook_outcome(kind, &hook) {
                             HookOutcome::Reported(agent) => AgentReportState::Set(agent),
                             HookOutcome::Ended => AgentReportState::Clear,

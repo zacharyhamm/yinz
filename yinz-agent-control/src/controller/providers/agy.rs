@@ -23,7 +23,7 @@ impl super::super::AgentController {
     pub(in crate::controller) fn ignore_agy_confirmation(
         &self,
         pane: PaneId,
-        hook: &HookEvent,
+        hook: &AgentHook,
     ) -> bool {
         ignore_confirmation(
             hook,
@@ -73,12 +73,14 @@ impl AgentController {
         &mut self,
         pane: PaneId,
         event: &AgentEvent,
-        hook: Option<&HookEvent>,
+        hook: Option<&AgentHook>,
         parent: bool,
     ) {
         if parent
             && event.kind == "agy"
-            && hook.is_some_and(|hook| hook.agy_turn_complete == Some(false))
+            && hook.is_some_and(|hook| {
+                hook.agy().and_then(|agy| agy.turn_complete.value()) == Some(false)
+            })
             && let Some(lifecycle) = self.agent_lifecycle.get_mut(&pane)
         {
             lifecycle.agy = providers::AgyLifecycle::from_confirmation(Some(false));

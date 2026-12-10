@@ -52,13 +52,16 @@ impl Provider {
         }
     }
 
-    pub fn incomplete_stop(self, hook: &yinz_types::agent::HookEvent) -> bool {
-        hook.hook_event_name == "Stop"
+    pub fn incomplete_stop(self, hook: &yinz_types::agent::AgentHook) -> bool {
+        hook.hook_event_name() == "Stop"
             && match self {
                 Self::Claude => {
-                    hook.claude_turn_complete != Some(true) && !hook.is_claude_interruption()
+                    hook.claude()
+                        .and_then(|claude| claude.turn_complete.value())
+                        != Some(true)
+                        && !hook.is_claude_interruption()
                 },
-                Self::Agy => hook.agy_turn_complete != Some(true),
+                Self::Agy => hook.agy().and_then(|agy| agy.turn_complete.value()) != Some(true),
                 _ => false,
             }
     }

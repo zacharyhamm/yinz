@@ -1,5 +1,8 @@
 use super::*;
+use crate::hook_fixtures::{flat_hook, with_fields};
 use serde_json::json;
+use yinz_types::agent::hook_model::HookField;
+use yinz_types::agent::AgentHook;
 
 fn follow(observation: &Observation) -> Result<Turn> {
     follow_with_api_reporting(observation, None, |_| Ok(()))
@@ -9,12 +12,12 @@ fn follow_with_api(observation: &Observation, api: Option<AgyApi>) -> Result<Tur
     follow_with_api_reporting(observation, api, |_| Ok(()))
 }
 
-fn hook() -> HookEvent {
-    HookEvent {
-        session_id: "conversation".into(),
-        prompt_id: Some("prompt".into()),
-        ..Default::default()
-    }
+fn hook() -> AgentHook {
+    flat_hook(json!({
+        "hook_event_name": "",
+        "session_id": "conversation",
+        "prompt_id": "prompt",
+    }))
 }
 
 #[derive(Clone)]
@@ -124,7 +127,7 @@ pub(crate) fn record_tool_hook(
     directory: &Path,
     reference: &str,
     process: (u32, u64),
-    hook: &HookEvent,
+    hook: &AgentHook,
 ) {
     tool_calls::observe(directory, reference, hook, SystemTime::now(), || {
         Some(process)
@@ -147,11 +150,13 @@ fn claude_question_transcript_retires_on_completion_or_supersession() {
     let result = |id| row("user", json!({"type":"tool_result","tool_use_id":id}));
     for terminal in [result("first"), call("second")] {
         let mut file = std::fs::File::create(&path).unwrap();
-        let hook = HookEvent {
-            tool_use_id: Some("first".into()),
-            transcript_path: Some(path.to_str().unwrap().into()),
-            ..hook()
-        };
+        let hook = with_fields(
+            &(hook()),
+            json!({
+                "tool_use_id": "first",
+                "transcript_path": path.to_str().unwrap(),
+            }),
+        );
         let mut request = question::Request::open(&hook, "AskUserQuestion", &Value::Null).unwrap();
         assert_eq!(request.current(), Some(false));
         writeln!(file, "{}", call("first")).unwrap();
@@ -172,10 +177,12 @@ fn claude_question_without_hook_id_requires_a_unique_outstanding_input() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("root.jsonl");
     let input = question_input("Which color?");
-    let hook = HookEvent {
-        transcript_path: Some(path.to_str().unwrap().into()),
-        ..hook()
-    };
+    let hook = with_fields(
+        &(hook()),
+        json!({
+            "transcript_path": path.to_str().unwrap(),
+        }),
+    );
     let call = |id, input: &Value| {
         json!({"sessionId":"conversation","type":"assistant",
         "message":{"content":[{"type":"tool_use","name":"AskUserQuestion","id":id,"input":input}]}})
@@ -212,10 +219,12 @@ fn claude_permission_transcript_tracks_only_matching_unresolved_calls() {
     let path = dir.path().join("root.jsonl");
     let input = json!({"command":"printf first"});
     let different = json!({"command":"printf second"});
-    let hook = HookEvent {
-        transcript_path: Some(path.to_str().unwrap().into()),
-        ..hook()
-    };
+    let hook = with_fields(
+        &(hook()),
+        json!({
+            "transcript_path": path.to_str().unwrap(),
+        }),
+    );
     let row =
         |role, block| json!({"sessionId":"conversation","type":role,"message":{"content":[block]}});
     let call = |id, input: &Value| {
@@ -288,35 +297,39 @@ fn claude_permission_rewrite_requires_unique_scoped_and_corroborated_evidence() 
             .write(true)
             .open(&path)
             .unwrap();
-        let mut before = HookEvent {
-            hook_event_name: "PreToolUse".into(),
-            transcript_path: Some(path.to_str().unwrap().into()),
-            tool_name: Some("Bash".into()),
-            tool_use_id: Some("call".into()),
-            tool_input: Some(original.clone()),
-            ..hook()
-        };
-        let request_hook = HookEvent {
-            hook_event_name: "PermissionRequest".into(),
-            tool_use_id: None,
-            tool_input: Some(revised.clone()),
-            ..before.clone()
-        };
+        let mut before = with_fields(
+            &(hook()),
+            json!({
+                "hook_event_name": "PreToolUse",
+                "transcript_path": path.to_str().unwrap(),
+                "tool_name": "Bash",
+                "tool_use_id": "call",
+                "tool_input": original.clone(),
+            }),
+        );
+        let request_hook = with_fields(
+            &before,
+            json!({
+                "hook_event_name": "PermissionRequest",
+                "tool_use_id": null,
+                "tool_input": revised.clone(),
+            }),
+        );
         let mut recorder = (reference, identity);
         let mut row_tool = "Bash";
         match case {
             "process" => recorder.1 .1 += 1,
             "pane" => recorder.0 = "ba9876543210",
-            "session" => before.session_id = "other".into(),
+            "session" => before.envelope.session_id = Some("other".into()),
             "transcript" => {
                 let other = dir.path().join("other.jsonl");
                 std::fs::hard_link(&path, &other).unwrap();
-                before.transcript_path = Some(other.to_str().unwrap().into());
+                before.envelope.transcript_path = (Some(other.to_str().unwrap().into())).into();
             },
-            "prompt" => before.prompt_id = Some("other".into()),
-            "no-prompt" => before.prompt_id = None,
-            "input" => before.tool_input = Some(json!({"command":"different"})),
-            "call" => before.tool_use_id = Some("other".into()),
+            "prompt" => before.envelope.prompt_id = (Some("other".into())).into(),
+            "no-prompt" => before.envelope.prompt_id = None.into(),
+            "input" => before.tool_mut().tool_input = (Some(json!({"command":"different"}))).into(),
+            "call" => before.tool_mut().tool_use_id = (Some("other".into())).into(),
             "tool" => row_tool = "PowerShell",
             _ => {},
         }
@@ -329,10 +342,12 @@ fn claude_permission_rewrite_requires_unique_scoped_and_corroborated_evidence() 
                         dir.path(),
                         reference,
                         identity,
-                        &HookEvent {
-                            tool_use_id: Some("competing".into()),
-                            ..before.clone()
-                        },
+                        &with_fields(
+                            &before,
+                            json!({
+                                "tool_use_id": "competing",
+                            }),
+                        ),
                     )
                 });
             });
@@ -349,10 +364,12 @@ fn claude_permission_rewrite_requires_unique_scoped_and_corroborated_evidence() 
                 dir.path(),
                 reference,
                 identity,
-                &HookEvent {
-                    hook_event_name: event.into(),
-                    ..before.clone()
-                },
+                &with_fields(
+                    &before,
+                    json!({
+                        "hook_event_name": event,
+                    }),
+                ),
             );
         }
         if case == "replaced-file" {
@@ -425,14 +442,14 @@ fn recovery_observer_lock_scopes_process_conversation_and_route_and_releases_on_
     let mut observation = observation(&dir.path().join("root.jsonl"), None);
     let held = recovery::lock(&observation, dir.path()).unwrap().unwrap();
     assert!(recovery::lock(&observation, dir.path()).unwrap().is_none());
-    observation.hook.prompt_id = Some("another-prompt".into());
+    observation.hook.envelope.prompt_id = (Some("another-prompt".into())).into();
     assert!(recovery::lock(&observation, dir.path()).unwrap().is_none());
     for changed in ["process", "conversation", "route"] {
         let mut other: Observation =
             serde_json::from_value(serde_json::to_value(&observation).unwrap()).unwrap();
         match changed {
             "process" => other.process.as_mut().unwrap().1 += 1,
-            "conversation" => other.hook.session_id = "replacement".into(),
+            "conversation" => other.hook.envelope.session_id = Some("replacement".into()),
             _ => {
                 other.route = Route::Local {
                     session: "different".into(),
@@ -572,10 +589,12 @@ fn interruption_cannot_confirm_a_different_conversation_or_prompt() {
 fn a_task_notification_turn_is_followed_by_its_own_prompt_id() {
     let mut turn = Turn::new(
         "claude",
-        &HookEvent {
-            prompt_id: Some("notification".into()),
-            ..hook()
-        },
+        &with_fields(
+            &(hook()),
+            json!({
+                "prompt_id": "notification",
+            }),
+        ),
     );
     for record in [
         json!({"type":"user","promptId":"prompt","uuid":"earlier"}),
@@ -608,10 +627,12 @@ fn missing_transcripts_and_exited_processes_are_unavailable() {
     let started = start_token(system.process(process).unwrap()).unwrap();
     let observation = Observation {
         kind: "claude".into(),
-        hook: HookEvent {
-            transcript_path: Some("/nonexistent/yinz-claude.jsonl".into()),
-            ..hook()
-        },
+        hook: with_fields(
+            &(hook()),
+            json!({
+                "transcript_path": "/nonexistent/yinz-claude.jsonl",
+            }),
+        ),
         route: Route::Local {
             session: "test".into(),
             pane: "7".into(),
@@ -636,10 +657,12 @@ fn missing_transcripts_and_exited_processes_are_unavailable() {
     std::fs::write(&path, "").unwrap();
     let observation = Observation {
         kind: "claude".into(),
-        hook: HookEvent {
-            transcript_path: Some(path.to_string_lossy().into_owned()),
-            ..hook()
-        },
+        hook: with_fields(
+            &(hook()),
+            json!({
+                "transcript_path": path.to_string_lossy().into_owned(),
+            }),
+        ),
         process: Some((std::process::id(), started + 10)),
         ..observation
     };
@@ -700,10 +723,12 @@ fn observation(path: &std::path::Path, marker: Option<PathBuf>) -> Observation {
     system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
     Observation {
         kind: "claude".into(),
-        hook: HookEvent {
-            transcript_path: Some(path.to_string_lossy().into_owned()),
-            ..hook()
-        },
+        hook: with_fields(
+            &(hook()),
+            json!({
+                "transcript_path": path.to_string_lossy().into_owned(),
+            }),
+        ),
         route: Route::Local {
             session: "test".into(),
             pane: "7".into(),
@@ -800,7 +825,12 @@ fn claude_early_interruption_uses_the_registry_without_a_transcript_boundary() {
     .unwrap();
     assert!(turn.last_text.is_none());
     assert!(!turn.background);
-    assert_eq!(reports[0].claude_background, Some(false));
+    assert_eq!(
+        reports[0]
+            .claude()
+            .and_then(|claude| claude.background.value()),
+        Some(false)
+    );
 
     // A turn that leaves only background Bash running also ends, as background work.
     std::fs::write(&status_path, registry("shell", now_ms() + 1)).unwrap();
@@ -811,8 +841,18 @@ fn claude_early_interruption_uses_the_registry_without_a_transcript_boundary() {
     })
     .unwrap();
     assert!(turn.background);
-    assert_eq!(reports[0].claude_turn_complete, Some(true));
-    assert_eq!(reports[0].claude_background, Some(true));
+    assert_eq!(
+        reports[0]
+            .claude()
+            .and_then(|claude| claude.turn_complete.value()),
+        Some(true)
+    );
+    assert_eq!(
+        reports[0]
+            .claude()
+            .and_then(|claude| claude.background.value()),
+        Some(true)
+    );
 
     let next = json!({"type":"user","sessionId":"conversation",
         "promptId":"next","uuid":"new-user"});
@@ -859,8 +899,16 @@ fn a_transcript_ended_turn_reports_registry_background_work() {
         })
         .unwrap();
         assert_eq!(reports.len(), 1);
-        assert_eq!(turn.background, reports[0].claude_background == Some(true));
-        reports[0].claude_background
+        assert_eq!(
+            turn.background,
+            reports[0]
+                .claude()
+                .and_then(|claude| claude.background.value())
+                == Some(true)
+        );
+        reports[0]
+            .claude()
+            .and_then(|claude| claude.background.value())
     };
     // Background agents keep the busy record written before this prompt; it outlasts the
     // settle period. Records from before this process started, or of other kinds, are unknown.
@@ -913,8 +961,8 @@ fn background_watch_reports_idle_for_the_turn_once_the_registry_is_idle() {
         path: status_path.clone(),
         after_ms: now_ms(),
     });
-    observation.hook.hook_event_name = "UserPromptSubmit".into();
-    observation.hook.prompt = Some("review".into());
+    observation.hook.envelope.hook_event_name = "UserPromptSubmit".into();
+    observation.hook.prompt_mut().prompt = HookField::Set("review".into());
     std::fs::write(&status_path, registry("shell", now_ms())).unwrap();
     let writer = {
         let status_path = status_path.clone();
@@ -936,12 +984,17 @@ fn background_watch_reports_idle_for_the_turn_once_the_registry_is_idle() {
     assert!(watching.elapsed() >= Duration::from_millis(600));
     assert_eq!(reports.len(), 1);
     assert_eq!(
-        reports[0].hook_event_name,
+        reports[0].hook_event_name(),
         yinz_types::agent::CLAUDE_BACKGROUND_IDLE
     );
-    assert_eq!(reports[0].prompt_id.as_deref(), Some("prompt"));
-    assert_eq!(reports[0].claude_background, Some(false));
-    assert!(reports[0].prompt.is_none());
+    assert_eq!(reports[0].prompt_id(), Some("prompt"));
+    assert_eq!(
+        reports[0]
+            .claude()
+            .and_then(|claude| claude.background.value()),
+        Some(false)
+    );
+    assert!(reports[0].prompt_text().is_none());
 
     // Lost identity or signal must never clear background work.
     std::fs::write(&status_path, registry("busy", now_ms())).unwrap();
@@ -972,11 +1025,10 @@ fn conversation_markers_reject_symlink_directories_before_writing_or_removing() 
     let link = dir.path().join("observations");
     std::os::unix::fs::symlink(&outside, &link).unwrap();
     for event in ["SessionStart", "SessionEnd"] {
-        let hook = HookEvent {
-            hook_event_name: event.into(),
-            session_id: "conversation".into(),
-            ..Default::default()
-        };
+        let hook = flat_hook(json!({
+            "hook_event_name": event,
+            "session_id": "conversation",
+        }));
         assert!(update_conversation_marker(&link.join("marker"), "claude", &hook).is_err());
         assert_eq!(
             std::fs::read_to_string(outside.join("marker")).unwrap(),
@@ -992,27 +1044,31 @@ fn conversation_markers_are_removed_on_session_end_without_a_prompt_id() {
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("observations/marker");
             let session = "conversation:with\"quotes\nand:colons";
-            let hook = HookEvent {
-                hook_event_name: event.into(),
-                session_id: session.into(),
-                prompt_id: (event == "UserPromptSubmit").then(|| format!("{session}:1")),
-                ..Default::default()
-            };
+            let hook = flat_hook(json!({
+                "hook_event_name": event,
+                "session_id": session,
+                "prompt_id": (event == "UserPromptSubmit").then(|| format!("{session}:1")),
+            }));
             update_conversation_marker(&marker, kind, &hook).unwrap();
             let contents = std::fs::read_to_string(&marker).unwrap();
             if kind == "agy" {
                 assert_eq!(
                     serde_json::from_str::<(String, Option<String>)>(&contents).unwrap(),
-                    (hook.session_id.clone(), hook.prompt_id.clone())
+                    (
+                        hook.session_id().to_owned(),
+                        hook.prompt_id().map(str::to_owned)
+                    )
                 );
             } else {
                 assert_eq!(contents, session);
             }
-            let end = HookEvent {
-                hook_event_name: "SessionEnd".into(),
-                prompt_id: None,
-                ..hook
-            };
+            let end = with_fields(
+                &hook,
+                json!({
+                    "hook_event_name": "SessionEnd",
+                    "prompt_id": null,
+                }),
+            );
             update_conversation_marker(&marker, kind, &end).unwrap();
             assert!(!marker.exists());
             update_conversation_marker(&marker, kind, &end).unwrap();
@@ -1031,22 +1087,20 @@ fn session_end_preserves_other_sessions_including_shared_prefixes() {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("marker");
-            let hook = HookEvent {
-                hook_event_name: "UserPromptSubmit".into(),
-                session_id: current.into(),
-                prompt_id: Some(format!("{current}:1")),
-                ..Default::default()
-            };
+            let hook = flat_hook(json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": current,
+                "prompt_id": format!("{current}:1"),
+            }));
             update_conversation_marker(&marker, kind, &hook).unwrap();
             let contents = std::fs::read_to_string(&marker).unwrap();
             update_conversation_marker(
                 &marker,
                 kind,
-                &HookEvent {
-                    hook_event_name: "SessionEnd".into(),
-                    session_id: ended.into(),
-                    ..Default::default()
-                },
+                &flat_hook(json!({
+                    "hook_event_name": "SessionEnd",
+                    "session_id": ended,
+                })),
             )
             .unwrap();
             assert_eq!(std::fs::read_to_string(&marker).unwrap(), contents);
@@ -1058,11 +1112,10 @@ fn session_end_preserves_other_sessions_including_shared_prefixes() {
 fn agy_session_end_only_removes_exact_legacy_session_markers() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("marker");
-    let end = HookEvent {
-        hook_event_name: "SessionEnd".into(),
-        session_id: "conversation".into(),
-        ..Default::default()
-    };
+    let end = flat_hook(json!({
+        "hook_event_name": "SessionEnd",
+        "session_id": "conversation",
+    }));
     for (contents, removed) in [
         ("conversation:", true),
         ("conversation:conversation:1", true),
@@ -1085,15 +1138,17 @@ fn agy_session_end_only_removes_exact_legacy_session_markers() {
     }
     for event in ["SessionStart", "UserPromptSubmit"] {
         std::fs::write(&marker, "conversation:conversation:1").unwrap();
-        let hook = HookEvent {
-            hook_event_name: event.into(),
-            prompt_id: (event == "UserPromptSubmit").then(|| "conversation:2".into()),
-            ..end.clone()
-        };
+        let hook = with_fields(
+            &end,
+            json!({
+                "hook_event_name": event,
+                "prompt_id": (event == "UserPromptSubmit").then_some("conversation:2"),
+            }),
+        );
         update_conversation_marker(&marker, "agy", &hook).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&std::fs::read_to_string(&marker).unwrap()).unwrap(),
-            json!([hook.session_id, hook.prompt_id])
+            json!([hook.session_id(), hook.prompt_id()])
         );
     }
 }
@@ -1154,12 +1209,12 @@ fn transcript_loss_and_conversation_replacement_stop_the_observer() {
 
 #[test]
 fn an_agy_model_response_never_confirms_completion() {
-    let hook = HookEvent {
-        session_id: "agy-conv".into(),
-        turn_id: Some("1".into()),
-        prompt: Some("fix auth".into()),
-        ..Default::default()
-    };
+    let hook = flat_hook(json!({
+        "hook_event_name": "",
+        "session_id": "agy-conv",
+        "turn_id": "1",
+        "prompt": "fix auth",
+    }));
     let mut turn = Turn::new("agy", &hook);
 
     // 1. Initial user request
@@ -1205,12 +1260,12 @@ fn an_agy_model_response_never_confirms_completion() {
 
 #[test]
 fn an_agy_turn_observer_detects_prompt_replacement() {
-    let hook = HookEvent {
-        session_id: "agy-conv".into(),
-        turn_id: Some("1".into()),
-        prompt: Some("initial prompt".into()),
-        ..Default::default()
-    };
+    let hook = flat_hook(json!({
+        "hook_event_name": "",
+        "session_id": "agy-conv",
+        "turn_id": "1",
+        "prompt": "initial prompt",
+    }));
     let mut turn = Turn::new("agy", &hook);
 
     let prompt1 = json!({
@@ -1233,12 +1288,12 @@ fn an_agy_turn_observer_detects_prompt_replacement() {
 
 #[test]
 fn an_agy_turn_observer_detects_error_status() {
-    let hook = HookEvent {
-        session_id: "agy-conv".into(),
-        turn_id: Some("1".into()),
-        prompt: Some("do task".into()),
-        ..Default::default()
-    };
+    let hook = flat_hook(json!({
+        "hook_event_name": "",
+        "session_id": "agy-conv",
+        "turn_id": "1",
+        "prompt": "do task",
+    }));
     let mut turn = Turn::new("agy", &hook);
 
     let prompt = json!({
@@ -1267,10 +1322,12 @@ fn agy_response(status: &str) -> Value {
 
 #[test]
 fn agy_api_requires_matching_identity_and_execution_evidence() {
-    let hook = HookEvent {
-        turn_id: Some("1".into()),
-        ..hook()
-    };
+    let hook = with_fields(
+        &(hook()),
+        json!({
+            "turn_id": "1",
+        }),
+    );
     let mut turn = Turn::new("agy", &hook);
     let idle = agy_response("CASCADE_RUN_STATUS_IDLE");
     assert!(!AgyApi::trajectory_idle(&turn, &idle).unwrap());
@@ -1311,10 +1368,12 @@ fn agy_api_requires_matching_identity_and_execution_evidence() {
         .is_err());
     let mut next = Turn::new(
         "agy",
-        &HookEvent {
-            turn_id: Some("3".into()),
-            ..hook
-        },
+        &with_fields(
+            &hook,
+            json!({
+                "turn_id": "3",
+            }),
+        ),
     );
     next.record(&json!({"step_index":0,"type":"USER_INPUT","content":"same text"}))
         .unwrap();
@@ -1412,8 +1471,8 @@ fn agy_observer_waits_for_api_idle_after_model_completion() {
     )).unwrap();
     let mut observation = observation(&path, None);
     observation.kind = "agy".into();
-    observation.hook.turn_id = Some("1".into());
-    observation.hook.prompt_id = Some("conversation:1".into());
+    observation.hook.envelope.turn_id = (Some("1".into())).into();
+    observation.hook.envelope.prompt_id = (Some("conversation:1".into())).into();
     let (tx, rx) = std::sync::mpsc::channel();
     let observer =
         std::thread::spawn(move || tx.send(follow_with_api(&observation, Some(api))).unwrap());
@@ -1448,10 +1507,12 @@ fn agy_unavailable_api_and_invalid_responses_fail_closed() {
     use std::net::TcpListener;
     let turn = Turn::new(
         "agy",
-        &HookEvent {
-            turn_id: Some("1".into()),
-            ..hook()
-        },
+        &with_fields(
+            &(hook()),
+            json!({
+                "turn_id": "1",
+            }),
+        ),
     );
     assert!(AgyApi::new("192.0.2.1:1234", "secret".into()).is_err());
     assert!(AgyApi::new("127.0.0.1:1234", String::new()).is_err());
@@ -1493,15 +1554,17 @@ fn agy_missing_identity_process_exit_replacement_and_session_end_are_unavailable
     std::fs::write(&path, "").unwrap();
     let mut observation = observation(&path, Some(marker.clone()));
     observation.kind = "agy".into();
-    observation.hook.hook_event_name = "UserPromptSubmit".into();
-    observation.hook.prompt_id = Some("conversation:1".into());
-    observation.hook.turn_id = Some("1".into());
+    observation.hook.envelope.hook_event_name = "UserPromptSubmit".into();
+    observation.hook.envelope.prompt_id = (Some("conversation:1".into())).into();
+    observation.hook.envelope.turn_id = (Some("1".into())).into();
     for (session, prompt) in [("other", "other:1"), ("conversation", "conversation:3")] {
-        let replacement = HookEvent {
-            session_id: session.into(),
-            prompt_id: Some(prompt.into()),
-            ..observation.hook.clone()
-        };
+        let replacement = with_fields(
+            &observation.hook,
+            json!({
+                "session_id": session,
+                "prompt_id": prompt,
+            }),
+        );
         update_conversation_marker(&marker, "agy", &replacement).unwrap();
         assert_eq!(
             follow_with_api(&observation, None)
@@ -1515,11 +1578,13 @@ fn agy_missing_identity_process_exit_replacement_and_session_end_are_unavailable
     update_conversation_marker(
         &marker,
         "agy",
-        &HookEvent {
-            hook_event_name: "SessionEnd".into(),
-            prompt_id: None,
-            ..observation.hook.clone()
-        },
+        &with_fields(
+            &observation.hook,
+            json!({
+                "hook_event_name": "SessionEnd",
+                "prompt_id": null,
+            }),
+        ),
     )
     .unwrap();
     assert_eq!(
@@ -1530,7 +1595,7 @@ fn agy_missing_identity_process_exit_replacement_and_session_end_are_unavailable
         "agy conversation ended"
     );
     let mut missing = observation.hook.clone();
-    missing.prompt_id = None;
+    missing.envelope.prompt_id = None.into();
     let original = std::mem::replace(&mut observation.hook, missing);
     observation.conversation_file = None;
     assert!(follow_with_api(&observation, None).is_err());
@@ -1544,10 +1609,12 @@ fn overlapping_claude_prompts_keep_their_own_results_and_boundaries() {
     let mut first = Turn::new("claude", &hook());
     let mut second = Turn::new(
         "claude",
-        &HookEvent {
-            prompt_id: Some("next".into()),
-            ..hook()
-        },
+        &with_fields(
+            &(hook()),
+            json!({
+                "prompt_id": "next",
+            }),
+        ),
     );
     for record in [
         json!({"type":"user","promptId":"prompt","uuid":"one"}),
@@ -1586,11 +1653,16 @@ fn queued_prompt_recovery_replays_once_and_confirms_the_correct_response() {
         .collect();
     assert_eq!(recovered.len(), 1);
     let recovered = &recovered[0];
-    assert_eq!(recovered.prompt_id.as_deref(), Some("queued"));
-    assert_eq!(recovered.claude_recovered_after.as_deref(), Some("prompt"));
-    assert!(recovered.prompt.is_none());
-    assert!(recovered.prompt_sha256.is_none());
-    assert!(recovered.turn_id.is_none());
+    assert_eq!(recovered.prompt_id(), Some("queued"));
+    assert_eq!(
+        recovered
+            .claude()
+            .and_then(|claude| claude.recovered_after.as_str()),
+        Some("prompt")
+    );
+    assert!(recovered.prompt_text().is_none());
+    assert!(recovered.prompt_sha256().is_none());
+    assert!(recovered.turn_id().is_none());
     for record in records {
         assert!(prompts.record(record).unwrap().is_none());
     }
@@ -1648,8 +1720,8 @@ fn queued_prompt_recovery_requires_anchor_identity_and_explicit_human_metadata()
             .record(&later)
             .unwrap()
             .unwrap()
-            .claude_recovered_after
-            .as_deref(),
+            .claude()
+            .and_then(|claude| claude.recovered_after.as_str()),
         Some("prompt")
     );
 }
@@ -1663,7 +1735,12 @@ fn queued_prompt_recovery_tracks_intervening_native_prompts() {
     native["promptId"] = json!("native");
     assert!(prompts.record(&native).unwrap().is_none());
     let recovered = prompts.record(&fixture["transcript"][3]).unwrap().unwrap();
-    assert_eq!(recovered.claude_recovered_after.as_deref(), Some("native"));
+    assert_eq!(
+        recovered
+            .claude()
+            .and_then(|claude| claude.recovered_after.as_str()),
+        Some("native")
+    );
 }
 
 #[test]
@@ -1716,9 +1793,14 @@ fn queued_prompt_observer_inherits_process_route_and_marker_after_acceptance() {
     .unwrap();
     let reports = reports.into_inner();
     assert_eq!(reports.len(), 2);
-    assert_eq!(reports[1].claude_turn_complete, Some(true));
     assert_eq!(
-        reports[1].last_assistant_message.as_deref(),
+        reports[1]
+            .claude()
+            .and_then(|claude| claude.turn_complete.value()),
+        Some(true)
+    );
+    assert_eq!(
+        reports[1].last_assistant_message(),
         Some("Second task finished.")
     );
     // A reporter child must not initialize a marker or spawn more observers.
@@ -1736,10 +1818,12 @@ fn queued_prompt_idle_freshness_uses_transcript_time_before_recovery() {
     });
     let prompt = json!({"type":"user", "sessionId":"conversation", "promptId":"queued",
         "uuid":"queued-user", "timestamp":"1970-01-01T00:00:00.100Z"});
-    let recovered_hook = HookEvent {
-        prompt_id: Some("queued".into()),
-        ..original.hook.clone()
-    };
+    let recovered_hook = with_fields(
+        &original.hook,
+        json!({
+            "prompt_id": "queued",
+        }),
+    );
     let recovered = recovery::recovered_observation(&original, recovered_hook.clone(), &prompt);
     let status = recovered.claude_status.as_ref().unwrap();
     assert_eq!(status.after_ms, 100);
@@ -2015,12 +2099,21 @@ fn notification_follow_reports_acceptance_and_only_ancestral_answer_completion()
     .unwrap();
     assert!(turn.answer_boundary);
     assert_eq!(reports.len(), 2);
-    assert_eq!(reports[0].hook_event_name, "NotificationAccepted");
-    assert_eq!(reports[1].claude_turn_complete, Some(true));
-    assert_eq!(reports[1].last_assistant_message.as_deref(), Some("FINAL"));
+    assert_eq!(reports[0].hook_event_name(), "NotificationAccepted");
     assert_eq!(
-        reports[0].claude_notifications,
-        reports[1].claude_notifications
+        reports[1]
+            .claude()
+            .and_then(|claude| claude.turn_complete.value()),
+        Some(true)
+    );
+    assert_eq!(reports[1].last_assistant_message(), Some("FINAL"));
+    assert_eq!(
+        reports[0]
+            .claude()
+            .and_then(|claude| claude.notification_evidence()),
+        reports[1]
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
     );
 }
 
@@ -2157,11 +2250,11 @@ fn queued_notification_is_reported_once_and_answered_by_the_observed_turn() {
     .unwrap();
     assert!(turn.answer_boundary);
     assert_eq!(reports.len(), 2, "{reports:#?}");
-    assert_eq!(reports[0].hook_event_name, "NotificationAccepted");
-    assert_eq!(reports[0].prompt_id.as_deref(), Some("prompt"));
+    assert_eq!(reports[0].hook_event_name(), "NotificationAccepted");
+    assert_eq!(reports[0].prompt_id(), Some("prompt"));
     let notice = reports[0]
-        .claude_notifications
-        .as_ref()
+        .claude()
+        .and_then(|claude| claude.notification_evidence())
         .unwrap()
         .notice
         .clone()
@@ -2169,13 +2262,18 @@ fn queued_notification_is_reported_once_and_answered_by_the_observed_turn() {
     assert_eq!(notice.task, "bsi01ktyo");
     assert_eq!(notice.prompt, "prompt");
     assert!(notice.queued);
-    assert_eq!(reports[1].hook_event_name, "Stop");
-    assert_eq!(reports[1].claude_turn_complete, Some(true));
+    assert_eq!(reports[1].hook_event_name(), "Stop");
     assert_eq!(
-        reports[1].last_assistant_message.as_deref(),
-        Some("SUBMITTED")
+        reports[1]
+            .claude()
+            .and_then(|claude| claude.turn_complete.value()),
+        Some(true)
     );
-    let confirmed = reports[1].claude_notifications.as_ref().unwrap();
+    assert_eq!(reports[1].last_assistant_message(), Some("SUBMITTED"));
+    let confirmed = reports[1]
+        .claude()
+        .and_then(|claude| claude.notification_evidence())
+        .unwrap();
     assert_eq!(confirmed.notice.as_ref(), Some(&notice));
     assert!(!confirmed.unavailable);
 }
@@ -2215,18 +2313,20 @@ fn a_queued_notice_keeps_a_registry_ended_turn_complete() {
         .unwrap();
         assert!(!turn.answer_boundary);
         assert_eq!(reports.len(), 2, "{reports:#?}");
-        assert_eq!(reports[0].hook_event_name, "NotificationAccepted");
-        assert_eq!(reports[1].hook_event_name, "Stop");
+        assert_eq!(reports[0].hook_event_name(), "NotificationAccepted");
+        assert_eq!(reports[1].hook_event_name(), "Stop");
         assert_eq!(
-            reports[1].claude_turn_complete,
+            reports[1]
+                .claude()
+                .and_then(|claude| claude.turn_complete.value()),
             Some(true),
             "{registry_status}"
         );
-        assert_eq!(
-            reports[1].last_assistant_message.as_deref(),
-            Some("SUBMITTED")
-        );
-        let confirmed = reports[1].claude_notifications.as_ref().unwrap();
+        assert_eq!(reports[1].last_assistant_message(), Some("SUBMITTED"));
+        let confirmed = reports[1]
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
+            .unwrap();
         assert!(confirmed.notice.as_ref().is_some_and(|n| n.queued));
         // Loss would mark every launch from this prompt unavailable, including work
         // that is still running.
@@ -2259,8 +2359,8 @@ fn a_notice_queued_into_a_notification_turn_keeps_its_answer_boundary_requiremen
     assert_eq!(reports.len(), 3, "{reports:#?}");
     let notice = |i: usize| {
         reports[i]
-            .claude_notifications
-            .as_ref()
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
             .unwrap()
             .notice
             .clone()
@@ -2268,8 +2368,16 @@ fn a_notice_queued_into_a_notification_turn_keeps_its_answer_boundary_requiremen
     };
     assert!(!notice(0).queued && notice(1).queued);
     // The registry-ended notification turn still lacks its own answer boundary.
-    assert_eq!(reports[2].claude_turn_complete, Some(false));
-    let confirmed = reports[2].claude_notifications.as_ref().unwrap();
+    assert_eq!(
+        reports[2]
+            .claude()
+            .and_then(|claude| claude.turn_complete.value()),
+        Some(false)
+    );
+    let confirmed = reports[2]
+        .claude()
+        .and_then(|claude| claude.notification_evidence())
+        .unwrap();
     assert!(confirmed.unavailable);
     assert_eq!(confirmed.notice.as_ref(), Some(&notice(0)));
 }
@@ -2295,11 +2403,16 @@ fn a_registry_only_notice_end_is_unavailable_answer_evidence() {
     })
     .unwrap();
     assert_eq!(reports.len(), 2);
-    assert_eq!(reports[1].claude_turn_complete, Some(false));
+    assert_eq!(
+        reports[1]
+            .claude()
+            .and_then(|claude| claude.turn_complete.value()),
+        Some(false)
+    );
     assert!(
         reports[1]
-            .claude_notifications
-            .as_ref()
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
             .unwrap()
             .unavailable
     );
@@ -2448,7 +2561,7 @@ fn issue85_missing_transcript_then_lost_confirmation_ack_recovers_original_promp
     let turn = follow_with_limits(
         &observation, None,
         |hook| {
-            if hook.claude_turn_complete == Some(false) {
+            if hook.claude().and_then(|claude| claude.turn_complete.value()) == Some(false) {
                 unavailable += 1;
                 std::fs::write(&path, [
                     json!({"type":"user","promptId":"prompt","uuid":"accepted"}),
@@ -2469,8 +2582,13 @@ fn issue85_missing_transcript_then_lost_confirmation_ack_recovers_original_promp
     assert_eq!(unavailable, 1);
     assert_eq!(confirmations.len(), 2);
     assert_eq!(confirmations[0], confirmations[1]);
-    assert_eq!(confirmations[1].prompt_id.as_deref(), Some("prompt"));
-    assert_eq!(confirmations[1].claude_answered, Some(true));
+    assert_eq!(confirmations[1].prompt_id(), Some("prompt"));
+    assert_eq!(
+        confirmations[1]
+            .claude()
+            .and_then(|claude| claude.answered.value()),
+        Some(true)
+    );
     assert_eq!(turn.last_text.as_deref(), Some("DONE"));
     assert!(turn.reported);
 }
@@ -2772,7 +2890,7 @@ fn observation_without_paths_takes_the_observer_processes_own_paths() {
     assert_eq!(received.paths.tmp_dir, resolved.tmp_dir());
     assert_eq!(received.paths.log_dir, resolved.log_dir());
     assert_eq!(received.paths.log_file, resolved.log_file());
-    assert_eq!(received.hook.session_id, "conversation");
+    assert_eq!(received.hook.session_id(), "conversation");
 }
 
 #[test]

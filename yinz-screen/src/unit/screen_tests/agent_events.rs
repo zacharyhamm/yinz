@@ -1,4 +1,5 @@
 use super::*;
+use crate::hook_fixtures::with_fields;
 use serde_json::{json, Value};
 use yinz_ipc::ipc::EventSubscription;
 
@@ -145,8 +146,8 @@ fn lifecycle_idle_is_not_completion_and_provider_confirmation_is_required() {
             .any(|e| e["event_type"] == "turn_completed"));
         if kind != "codex" {
             let mut stop = hook("Stop");
-            stop.claude_turn_complete = None;
-            stop.agy_turn_complete = None;
+            stop.claude_mut().turn_complete = None.into();
+            stop.agy_mut().turn_complete = None.into();
             report_kind(&mut screen, kind, stop);
             assert!(!events(&mut screen, &messages)
                 .iter()
@@ -179,20 +180,24 @@ fn lifecycle_claude_failures_preserve_other_overlapping_turns() {
             report_kind(
                 &mut screen,
                 "claude",
-                HookEvent {
-                    prompt_id: None,
-                    ..hook("UserPromptSubmit")
-                },
+                with_fields(
+                    &(hook("UserPromptSubmit")),
+                    json!({
+                        "prompt_id": null,
+                    }),
+                ),
             );
         }
         events(&mut screen, &messages);
         report_kind(
             &mut screen,
             "claude",
-            HookEvent {
-                prompt_id: (target == "older").then(|| "prompt".into()),
-                ..hook("StopFailure")
-            },
+            with_fields(
+                &(hook("StopFailure")),
+                json!({
+                    "prompt_id": (target == "older").then_some("prompt"),
+                }),
+            ),
         );
         let all = events(&mut screen, &messages);
         let failures: Vec<_> = all
@@ -432,7 +437,7 @@ fn lifecycle_conversation_reset_closure_exit_and_background_notifications() {
         && e["provider_prompt_id"] == "notification"
         && e["submission_id"].is_null()));
     let mut changed = hook("SessionStart");
-    changed.session_id = "new-conversation".into();
+    changed.envelope.session_id = Some("new-conversation".into());
     report_kind(&mut screen, "claude", changed);
     let all = events(&mut screen, &messages);
     assert!(all
@@ -512,18 +517,22 @@ fn lifecycle_identical_human_prompt_does_not_inherit_a_submission_id() {
     screen.agent_control_with_clear(request, CLIENT, &writes);
     report(&mut screen, hook("UserPromptSubmit"));
     events(&mut screen, &messages);
-    let human = HookEvent {
-        turn_id: Some("human-turn".into()),
-        prompt_id: Some("human-prompt".into()),
-        ..hook("UserPromptSubmit")
-    };
+    let human = with_fields(
+        &(hook("UserPromptSubmit")),
+        json!({
+            "turn_id": "human-turn",
+            "prompt_id": "human-prompt",
+        }),
+    );
     report(&mut screen, human.clone());
     report(
         &mut screen,
-        HookEvent {
-            hook_event_name: "Stop".into(),
-            ..human
-        },
+        with_fields(
+            &human,
+            json!({
+                "hook_event_name": "Stop",
+            }),
+        ),
     );
     let all = events(&mut screen, &messages);
     for name in ["submission_acknowledged", "turn_completed"] {
@@ -542,10 +551,12 @@ fn lifecycle_pi_question_and_permission_publish_distinct_waits() {
     report_kind(
         &mut screen,
         "pi",
-        HookEvent {
-            tool_name: Some("bash".into()),
-            ..hook("PreToolUse")
-        },
+        with_fields(
+            &(hook("PreToolUse")),
+            json!({
+                "tool_name": "bash",
+            }),
+        ),
     );
     for (dialog_kind, title, reason) in [
         (Some("confirm"), "Approve?", "other"),
@@ -555,11 +566,13 @@ fn lifecycle_pi_question_and_permission_publish_distinct_waits() {
         (Some("unknown"), "Continue?", "other"),
         (None, "Approve?", "other"),
     ] {
-        let dialog = HookEvent {
-            pi_dialog_kind: dialog_kind.map(str::to_owned),
-            message: Some(title.into()),
-            ..hook("Elicitation")
-        };
+        let dialog = with_fields(
+            &(hook("Elicitation")),
+            json!({
+                "pi_dialog_kind": dialog_kind.map(str::to_owned),
+                "message": title,
+            }),
+        );
         if dialog_kind.is_none() {
             let HookOutcome::Reported(mut legacy) = hook_outcome("pi", &dialog) else {
                 unreachable!()
@@ -741,11 +754,13 @@ fn lifecycle_turn_window_eviction_is_explicit() {
     for turn in 0..33 {
         report(
             &mut screen,
-            HookEvent {
-                turn_id: Some(format!("turn-{turn}")),
-                prompt_id: Some(format!("prompt-{turn}")),
-                ..hook("UserPromptSubmit")
-            },
+            with_fields(
+                &(hook("UserPromptSubmit")),
+                json!({
+                    "turn_id": format!("turn-{turn}"),
+                    "prompt_id": format!("prompt-{turn}"),
+                }),
+            ),
         );
     }
     let mut all = events(&mut screen, &messages);
@@ -768,9 +783,9 @@ fn lifecycle_outcomes_use_the_same_provider_identity_as_wait() {
         report_kind(&mut screen, kind, hook("UserPromptSubmit"));
         let mut complete = hook("Stop");
         if kind == "codex" {
-            complete.prompt_id = None;
+            complete.envelope.prompt_id = None.into();
         } else {
-            complete.turn_id = None;
+            complete.envelope.turn_id = None.into();
         }
         report_kind(&mut screen, kind, complete);
         assert_eq!(
@@ -791,10 +806,12 @@ fn lifecycle_missing_provider_identity_is_uncertain_not_acknowledged() {
     start(&mut screen, &messages, Default::default());
     report(
         &mut screen,
-        HookEvent {
-            turn_id: None,
-            ..hook("UserPromptSubmit")
-        },
+        with_fields(
+            &(hook("UserPromptSubmit")),
+            json!({
+                "turn_id": null,
+            }),
+        ),
     );
     let all = events(&mut screen, &messages);
     assert!(all
@@ -814,10 +831,12 @@ fn lifecycle_restart_of_the_same_conversation_reports_uncertain_observation() {
     events(&mut screen, &messages);
     report(
         &mut screen,
-        HookEvent {
-            source: Some("resume".into()),
-            ..hook("SessionStart")
-        },
+        with_fields(
+            &(hook("SessionStart")),
+            json!({
+                "source": "resume",
+            }),
+        ),
     );
     let reset = events(&mut screen, &messages);
     assert!(reset
@@ -844,11 +863,13 @@ fn lifecycle_busy_edge_uses_the_new_turns_correlation() {
     events(&mut screen, &messages);
     report(
         &mut screen,
-        HookEvent {
-            turn_id: Some("human-turn".into()),
-            prompt_id: Some("human-prompt".into()),
-            ..hook("UserPromptSubmit")
-        },
+        with_fields(
+            &(hook("UserPromptSubmit")),
+            json!({
+                "turn_id": "human-turn",
+                "prompt_id": "human-prompt",
+            }),
+        ),
     );
     let all = events(&mut screen, &messages);
     let busy = all
@@ -873,16 +894,20 @@ fn lifecycle_older_turn_uncertainty_preserves_identity_and_outcome() {
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            turn_id: Some("background-turn".into()),
-            ..task_notification("background", &["task"])
-        },
+        with_fields(
+            &(task_notification("background", &["task"])),
+            json!({
+                "turn_id": "background-turn",
+            }),
+        ),
     );
     events(&mut screen, &messages);
-    let uncertain = HookEvent {
-        claude_turn_complete: Some(false),
-        ..hook("Stop")
-    };
+    let uncertain = with_fields(
+        &(hook("Stop")),
+        json!({
+            "_yinz_claude_turn_complete": false,
+        }),
+    );
     report_kind(&mut screen, "claude", uncertain.clone());
     let all = events(&mut screen, &messages);
     let facts: Vec<_> = all
@@ -912,12 +937,14 @@ fn lifecycle_older_turn_uncertainty_preserves_identity_and_outcome() {
     report_kind(
         &mut screen,
         "claude",
-        HookEvent {
-            turn_id: None,
-            prompt_id: None,
-            source: Some("resume".into()),
-            ..hook("SessionStart")
-        },
+        with_fields(
+            &(hook("SessionStart")),
+            json!({
+                "turn_id": null,
+                "prompt_id": null,
+                "source": "resume",
+            }),
+        ),
     );
     let all = events(&mut screen, &messages);
     let fact = all
@@ -946,11 +973,13 @@ fn lifecycle_human_and_background_uncertainty_is_deduplicated_per_turn() {
         report_kind(
             &mut screen,
             "claude",
-            HookEvent {
-                prompt_id: Some(prompt.into()),
-                claude_turn_complete: Some(false),
-                ..hook("Stop")
-            },
+            with_fields(
+                &(hook("Stop")),
+                json!({
+                    "prompt_id": prompt,
+                    "_yinz_claude_turn_complete": false,
+                }),
+            ),
         );
     }
     let all = events(&mut screen, &messages);
@@ -978,11 +1007,13 @@ fn lifecycle_submission_uncertainty_never_inherits_the_latest_turn() {
     report(&mut screen, hook("UserPromptSubmit"));
     report(
         &mut screen,
-        HookEvent {
-            turn_id: Some("new-turn".into()),
-            prompt_id: Some("new-prompt".into()),
-            ..hook("UserPromptSubmit")
-        },
+        with_fields(
+            &(hook("UserPromptSubmit")),
+            json!({
+                "turn_id": "new-turn",
+                "prompt_id": "new-prompt",
+            }),
+        ),
     );
     events(&mut screen, &messages);
     for submission in [Some("older-submission"), Some("unacknowledged"), None] {
@@ -1466,8 +1497,12 @@ fn lifecycle_identified_notification_gap_never_publishes_idle() {
     );
     assert!(trace.iter().any(|event| event["background"] == true));
     let mut stop = claude_stop("notice", "FINAL", false);
-    stop.claude_notifications =
-        identified_notice("notice", "bash", "tool", "run").claude_notifications;
+    stop.claude_mut().set_notifications(
+        identified_notice("notice", "bash", "tool", "run")
+            .claude()
+            .and_then(|claude| claude.notification_evidence())
+            .cloned(),
+    );
     report_kind(&mut screen, "claude", stop);
     assert!(events(&mut screen, &messages)
         .iter()
@@ -1686,15 +1721,19 @@ fn question_request(
     kind: &str,
 ) -> AgentRequest {
     let question = if kind == "claude" {
-        HookEvent {
-            tool_name: Some("AskUserQuestion".into()),
-            ..hook("PreToolUse")
-        }
+        with_fields(
+            &(hook("PreToolUse")),
+            json!({
+                "tool_name": "AskUserQuestion",
+            }),
+        )
     } else {
-        HookEvent {
-            pi_dialog_kind: Some("input".into()),
-            ..hook("Elicitation")
-        }
+        with_fields(
+            &(hook("Elicitation")),
+            json!({
+                "pi_dialog_kind": "input",
+            }),
+        )
     };
     report_kind(screen, kind, question);
     let facts = events(screen, messages);
@@ -1736,10 +1775,12 @@ fn notify_if_yielded_question_survives_an_older_claude_stop() {
         report_kind(
             &mut screen,
             "claude",
-            HookEvent {
-                prompt_id: Some("older".into()),
-                ..hook(name)
-            },
+            with_fields(
+                &(hook(name)),
+                json!({
+                    "prompt_id": "older",
+                }),
+            ),
         );
         screen.agent_control(request, CLIENT);
         assert_eq!(
@@ -1804,10 +1845,12 @@ fn notify_if_yielded_rechecks_payload_loss_at_dispatch() {
             report_kind(
                 &mut screen,
                 "pi",
-                HookEvent {
-                    source: Some("idle".into()),
-                    ..hook("Stop")
-                },
+                with_fields(
+                    &(hook("Stop")),
+                    json!({
+                        "source": "idle",
+                    }),
+                ),
             );
             let fence = closeout_snapshot(&mut screen, &messages);
             notify_request(
@@ -1877,17 +1920,21 @@ fn notify_if_yielded_worker_background_and_unidentified_questions_stay_silent_on
                     "claude",
                     task_notification("background", &["one"]),
                 );
-                HookEvent {
-                    prompt_id: Some("background".into()),
-                    ..hook("PreToolUse")
-                }
+                with_fields(
+                    &(hook("PreToolUse")),
+                    json!({
+                        "prompt_id": "background",
+                    }),
+                )
             },
-            _ => HookEvent {
-                prompt_id: None,
-                ..hook("PreToolUse")
-            },
+            _ => with_fields(
+                &(hook("PreToolUse")),
+                json!({
+                    "prompt_id": null,
+                }),
+            ),
         };
-        question.tool_name = Some("AskUserQuestion".into());
+        question.tool_mut().tool_name = (Some("AskUserQuestion".into())).into();
         report_kind(&mut screen, "claude", question);
         let live = events(&mut screen, &messages);
         let replay = start(
@@ -1934,10 +1981,12 @@ fn notify_if_yielded_rechecks_question_after_intervening_screen_updates() {
             _ => report_kind(
                 &mut screen,
                 "pi",
-                HookEvent {
-                    turn_id: Some("new".into()),
-                    ..hook("UserPromptSubmit")
-                },
+                with_fields(
+                    &(hook("UserPromptSubmit")),
+                    json!({
+                        "turn_id": "new",
+                    }),
+                ),
             ),
         }
         screen.agent_control(request, CLIENT);
@@ -2024,10 +2073,12 @@ fn notify_if_yielded_requires_recorded_success_even_when_idle() {
         report_kind(
             &mut screen,
             "pi",
-            HookEvent {
-                source: Some("idle".into()),
-                ..hook(name)
-            },
+            with_fields(
+                &(hook(name)),
+                json!({
+                    "source": "idle",
+                }),
+            ),
         );
         let fence = closeout_snapshot(&mut screen, &messages);
         assert_eq!(screen.agent_status_for_test().agent.state, AgentState::Idle);

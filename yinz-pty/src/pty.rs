@@ -245,12 +245,12 @@ fn handle_remote_agent_report(
 ) -> Result<()> {
     use yinz_agent_runtime::report::ReportTrace;
     use yinz_types::agent::report::{AgentReport, AgentReportState};
-    use {yinz_types::agent, yinz_types::agent::HookEvent, yinz_types::agent::HookOutcome};
+    use {yinz_types::agent, yinz_types::agent::AgentHook, yinz_types::agent::HookOutcome};
     let accepted_at = Instant::now();
     if json.len() > agent::HOOK_BROADCAST_MAX_BYTES {
         return Err(anyhow!("agent hook event exceeds the broadcast limit"));
     }
-    let event: HookEvent = serde_json::from_str(&json).context("invalid remote agent report")?;
+    let event = AgentHook::from_json(&json).context("invalid remote agent report")?;
     let state = match agent::hook_outcome(kind, &event) {
         HookOutcome::Ended => AgentReportState::Clear,
         HookOutcome::Reported(agent) => AgentReportState::Set(agent),

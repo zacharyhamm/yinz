@@ -649,9 +649,13 @@ fn delayed_observer_resolves_the_pane_again_after_it_moves() {
         panic!("expected completion");
     };
     assert_eq!(report.pane_id, PaneId::Terminal(TerminalId::new(8)));
-    let hook: yinz_types::agent::HookEvent =
+    let hook: yinz_types::agent::AgentHook =
         serde_json::from_str(&report.event.unwrap().raw).unwrap();
-    assert_eq!(hook.claude_turn_complete, Some(true));
+    assert_eq!(
+        hook.claude()
+            .and_then(|claude| claude.turn_complete.value()),
+        Some(true)
+    );
     writeln!(claude.stdin.take().unwrap(), "exit").unwrap();
     assert!(claude.wait().unwrap().success());
     assert!(initial.messages.try_recv().is_err());

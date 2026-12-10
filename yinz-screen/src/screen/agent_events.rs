@@ -3,7 +3,7 @@ use crate::ClientId;
 use std::time::Instant;
 use yinz_ipc::ipc::EventSubscription;
 #[cfg(test)]
-use yinz_types::agent::{AgentEvent, HookEvent};
+use yinz_types::agent::{AgentEvent, AgentHook};
 use yinz_types::pane_id::PaneId;
 #[cfg(test)]
 use {serde_json::Value, yinz_types::agent::control::AgentOutcome};
@@ -36,7 +36,7 @@ impl Screen {
     pub(super) fn observe_agent_event(
         &mut self,
         event: &AgentEvent,
-        hook: Option<&HookEvent>,
+        hook: Option<&AgentHook>,
         submission: Option<String>,
     ) {
         self.agents

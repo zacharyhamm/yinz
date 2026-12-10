@@ -1,10 +1,10 @@
 //! Compatibility reader for OpenCode hook files installed before agent plugins.
 //!
-//! The current provider hook owns event translation and emits [`HookEvent`] directly.
+//! The current provider hook owns event translation and emits the flat hook JSON directly.
 //! This reader accepts the native payloads from older installed hook files until users run
 //! `yinz hooks install --agent opencode` again. New providers need no Rust adapter.
 
-use super::HookEvent;
+use super::hook_model::{AgentHook, HookField};
 use serde_json::Value;
 
 /// The opencode events and interception hooks the generated plugin forwards.
@@ -34,11 +34,11 @@ pub const OPENCODE_HOOK_TIMEOUT_SECONDS: u64 = 5;
 ///
 /// Every forwarded type maps to an event [`super::hook_state`] already understands, or
 /// to one it deliberately ignores (`MessageDisplay`): unknown types become a
-/// [`HookEvent`] named for themselves, which reports no state but still reaches the
+/// hook named for themselves, which reports no state but still reaches the
 /// plugins subscribed to the broadcast. A type the plugin never forwards is a shape
 /// this module has not been taught, and answering with "nothing to say" rather than a
 /// guess is the same contract Claude Code's reader keeps.
-pub fn to_hook_event(event: &Value) -> HookEvent {
+pub fn to_hook_event(event: &Value) -> AgentHook {
     let event_type = event
         .get("type")
         .and_then(Value::as_str)
@@ -72,51 +72,48 @@ pub fn to_hook_event(event: &Value) -> HookEvent {
                 .map(str::to_owned)
         });
 
-    let mut hook = HookEvent {
-        hook_event_name: event_type.to_owned(),
-        session_id,
-        cwd,
-        ..Default::default()
-    };
+    let mut hook = AgentHook::new(event_type);
+    hook.envelope.session_id = Some(session_id);
+    hook.envelope.cwd = cwd.into();
 
     match event_type {
         // A session beginning is the feed beginning: the pane is proved to run opencode.
         "session.created" => {
-            hook.hook_event_name = "SessionStart".to_owned();
-            hook.source = Some("startup".to_owned());
+            hook.envelope.hook_event_name = "SessionStart".to_owned();
+            hook.envelope.source = HookField::Set("startup".to_owned());
         },
         // opencode has no `SessionEnd` of its own; a deleted session is the feed ending.
         "session.deleted" => {
-            hook.hook_event_name = "SessionEnd".to_owned();
+            hook.envelope.hook_event_name = "SessionEnd".to_owned();
         },
         // The turn ended. `last_assistant_message` and `turn_id` are tracked by the
         // plugin across the turn's message events, because opencode's idle event carries
         // neither.
         "session.idle" => {
-            hook.hook_event_name = "Stop".to_owned();
-            hook.last_assistant_message = string(prop("lastAssistantMessage"));
-            hook.turn_id = string(prop("turnID"));
+            hook.envelope.hook_event_name = "Stop".to_owned();
+            hook.message_mut().last_assistant_message = string(prop("lastAssistantMessage")).into();
+            hook.envelope.turn_id = string(prop("turnID")).into();
         },
         "session.error" => {
-            hook.hook_event_name = "StopFailure".to_owned();
-            hook.last_assistant_message = string(prop("lastAssistantMessage"));
-            hook.turn_id = string(prop("turnID"));
+            hook.envelope.hook_event_name = "StopFailure".to_owned();
+            hook.message_mut().last_assistant_message = string(prop("lastAssistantMessage")).into();
+            hook.envelope.turn_id = string(prop("turnID")).into();
         },
         "session.compacted" => {
-            hook.hook_event_name = "PostCompact".to_owned();
+            hook.envelope.hook_event_name = "PostCompact".to_owned();
         },
         // The user asked for something. opencode's `chat.message` hook hands the parts
         // over whole; the plugin has already joined their text.
         "chat.message" => {
-            hook.hook_event_name = "UserPromptSubmit".to_owned();
-            hook.prompt = string(prop("prompt"));
+            hook.envelope.hook_event_name = "UserPromptSubmit".to_owned();
+            hook.prompt_mut().prompt = string(prop("prompt")).into();
         },
         "tool.execute.before" => {
-            hook.hook_event_name = "PreToolUse".to_owned();
+            hook.envelope.hook_event_name = "PreToolUse".to_owned();
             tool_call(&mut hook, properties);
         },
         "tool.execute.after" => {
-            hook.hook_event_name = "PostToolUse".to_owned();
+            hook.envelope.hook_event_name = "PostToolUse".to_owned();
             tool_call(&mut hook, properties);
         },
         // opencode's permission prompt. Automatic approval under `--auto` emits no
@@ -124,11 +121,13 @@ pub fn to_hook_event(event: &Value) -> HookEvent {
         // the record's `waiting_needs_a_person` therefore comes out true, which is the
         // right reading for the only events that arrive.
         "permission.asked" => {
-            hook.hook_event_name = "PermissionRequest".to_owned();
-            hook.tool_name = prop("permission")
+            hook.envelope.hook_event_name = "PermissionRequest".to_owned();
+            let tool = hook.tool_mut();
+            tool.tool_name = prop("permission")
                 .and_then(Value::as_str)
-                .map(normalize_tool);
-            hook.tool_use_id = string(prop("tool").and_then(|tool| tool.get("callID")));
+                .map(normalize_tool)
+                .into();
+            tool.tool_use_id = string(prop("tool").and_then(|tool| tool.get("callID"))).into();
             let patterns = prop("patterns")
                 .and_then(Value::as_array)
                 .map(|patterns| {
@@ -140,43 +139,53 @@ pub fn to_hook_event(event: &Value) -> HookEvent {
                 })
                 .map(Value::String);
             let metadata = prop("metadata").map(normalize_args);
-            hook.tool_input =
-                permission_input(prop("permission"), patterns.as_ref(), metadata.as_ref());
+            hook.tool_mut().tool_input =
+                permission_input(prop("permission"), patterns.as_ref(), metadata.as_ref()).into();
         },
         // Older OpenCode versions use a type/title and a top-level call ID.
         "permission.updated" => {
-            hook.hook_event_name = "PermissionRequest".to_owned();
-            hook.tool_name = prop("type").and_then(Value::as_str).map(normalize_tool);
-            hook.tool_use_id = string(prop("callID"));
-            hook.tool_input = permission_input(prop("type"), prop("title"), prop("metadata"));
+            hook.envelope.hook_event_name = "PermissionRequest".to_owned();
+            let tool = hook.tool_mut();
+            tool.tool_name = prop("type")
+                .and_then(Value::as_str)
+                .map(normalize_tool)
+                .into();
+            tool.tool_use_id = string(prop("callID")).into();
+            tool.tool_input =
+                permission_input(prop("type"), prop("title"), prop("metadata")).into();
         },
         // The answer came back: the agent is working again, and the wait clears.
         "permission.replied" => {
-            hook.hook_event_name = "PostToolUse".to_owned();
+            hook.envelope.hook_event_name = "PostToolUse".to_owned();
         },
         // One completed assistant message, handed over as the batch `MessageDisplay`
         // already means to the run history. The plugin only sends it once per message,
         // with the whole text, so one batch at index zero is the complete message.
         "assistant.message" => {
-            hook.hook_event_name = "MessageDisplay".to_owned();
-            hook.message_id = string(prop("messageID"));
-            hook.turn_id = string(prop("messageID"));
-            hook.index = Some(0);
-            hook.final_batch = Some(true);
-            hook.delta = string(prop("text"));
+            hook.envelope.hook_event_name = "MessageDisplay".to_owned();
+            hook.envelope.turn_id = string(prop("messageID")).into();
+            let message = hook.message_mut();
+            message.message_id = string(prop("messageID")).into();
+            message.index = HookField::Set(0);
+            message.final_batch = HookField::Set(true);
+            message.delta = string(prop("text")).into();
         },
         _ => {},
     }
-    hook
+    hook.canonical()
 }
 
 /// A tool about to run or just finished, in opencode's lowercase spelling.
-fn tool_call(hook: &mut HookEvent, properties: Option<&Value>) {
+fn tool_call(hook: &mut AgentHook, properties: Option<&Value>) {
     let prop = |key: &str| properties.and_then(|p| p.get(key));
-    hook.tool_name = prop("tool").and_then(Value::as_str).map(normalize_tool);
-    hook.tool_use_id = string(prop("callID"));
-    hook.tool_input = prop("args").map(normalize_args);
-    hook.tool_response = prop("output").cloned();
+    let tool = hook.tool_mut();
+    tool.tool_name = prop("tool")
+        .and_then(Value::as_str)
+        .map(normalize_tool)
+        .into();
+    tool.tool_use_id = string(prop("callID")).into();
+    tool.tool_input = prop("args").map(normalize_args).into();
+    tool.tool_response = prop("output").cloned().into();
 }
 
 /// opencode's tool name as the equivalent the shared readers already know.

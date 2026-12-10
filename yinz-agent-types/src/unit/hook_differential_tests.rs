@@ -18,6 +18,7 @@
 use super::*;
 use crate::control::{is_claude_task_notification, PromptObservation};
 use crate::hook_model::AgentHook;
+use crate::hook_wire::{flat::FlatHook, HookEvent};
 use serde::Deserialize;
 use serde_json::Map;
 use sha2::{Digest, Sha256};
@@ -185,15 +186,15 @@ fn ungrouped(grouped: &Value) -> Value {
 /// the call changed.
 fn observe_from(mut observation: PromptObservation, kind: &str, event: &HookEvent) -> Value {
     let before = to_value(&observation);
-    let matches = observation.matches_submission(event);
-    let acknowledges = observation.acknowledges(event);
+    let matches = observation.matches_submission(&event.model());
+    let acknowledges = observation.acknowledges(&event.model());
     let agent_event = AgentEvent {
         kind: kind.to_owned(),
         hook: event.hook_event_name.clone(),
         session_id: Some(event.session_id.clone()).filter(|id| !id.is_empty()),
         ..Default::default()
     };
-    let result = observation.observe(&agent_event, Some(event));
+    let result = observation.observe(&agent_event, Some(&event.model()));
     let mut summary = format!(
         "{} matches={matches} acknowledges={acknowledges}",
         to_value(result)
@@ -234,11 +235,11 @@ fn observations(kind: &str, event: &HookEvent) -> Value {
         ("new-unpinned", PromptObservation::new(kind, "", prompt)),
         (
             "accepted",
-            PromptObservation::from_accepted_hook(kind, event),
+            PromptObservation::from_accepted_hook(kind, &event.model()),
         ),
         (
             "accepted-other-turn",
-            PromptObservation::from_accepted_hook(kind, &other_turn),
+            PromptObservation::from_accepted_hook(kind, &other_turn.model()),
         ),
     ];
     Value::Object(
@@ -251,11 +252,11 @@ fn observations(kind: &str, event: &HookEvent) -> Value {
 
 fn kind_results(kind: &str, event: &HookEvent) -> Value {
     json!({
-        "hook_state_for": to_value(hook_state_for(kind, event)),
-        "hook_wait_reason": to_value(hook_wait_reason(kind, event)),
-        "hook_detail_for": optional_text(hook_detail_for(kind, event)),
-        "hook_outcome": outcome(kind, hook_outcome(kind, event)),
-        "is_claude_task_notification": is_claude_task_notification(kind, event),
+        "hook_state_for": to_value(hook_state_for(kind, &event.model())),
+        "hook_wait_reason": to_value(hook_wait_reason(kind, &event.model())),
+        "hook_detail_for": optional_text(hook_detail_for(kind, &event.model())),
+        "hook_outcome": outcome(kind, hook_outcome(kind, &event.model())),
+        "is_claude_task_notification": is_claude_task_notification(kind, &event.model()),
     })
 }
 
@@ -285,7 +286,7 @@ fn agent_event(fixture: &Fixture, event: &HookEvent, json: String) -> Value {
     let mut reported = to_value(AgentEvent::from_hook(
         &fixture.provider,
         TerminalId::new(7),
-        event,
+        &event.model(),
         json,
     ));
     let raw = output(reported["raw"].as_str().expect("raw is text"), &input);
@@ -297,12 +298,12 @@ fn fixture_results(fixture: &Fixture) -> Value {
     let event = hook_event(fixture);
     let json = to_string(&fixture.flat);
     json!({
-        "hook_state": to_value(hook_state(&event)),
-        "waiting_needs_a_person": waiting_needs_a_person(&event),
-        "hook_detail": optional_text(hook_detail(&event)),
+        "hook_state": to_value(hook_state(&event.model())),
+        "waiting_needs_a_person": waiting_needs_a_person(&event.model()),
+        "hook_detail": optional_text(hook_detail(&event.model())),
         "tool_summary": optional_text(tool_summary_of(&event)),
-        "waiting_detail": optional_text(waiting_detail(&event)),
-        "question_text": optional_text(question_text(&event)),
+        "waiting_detail": optional_text(waiting_detail(&event.model())),
+        "question_text": optional_text(question_text(&event.model())),
         "is_claude_interruption": event.is_claude_interruption(),
         "is_worker": event.is_worker(),
         "pruned": pruned(&event),

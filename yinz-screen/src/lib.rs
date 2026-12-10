@@ -40,3 +40,7 @@ pub(crate) use {
     route::NotificationEnd, thread_bus::ThreadSenders, yinz_runtime::channels,
     yinz_types::internal_ids::PluginId,
 };
+
+#[cfg(test)]
+#[path = "unit/hook_fixtures.rs"]
+mod hook_fixtures;

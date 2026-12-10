@@ -504,11 +504,11 @@ fn oversized_hooks_are_pruned_not_dropped() {
     .to_string();
     let forwarded = prune_for_forward(submit).unwrap();
     assert!(forwarded.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
-    let event: yinz_types::agent::HookEvent = serde_json::from_str(&forwarded).unwrap();
-    assert_eq!(event.hook_event_name, "UserPromptSubmit");
-    assert_eq!(event.turn_id.as_deref(), Some("turn_1"));
+    let event: yinz_types::agent::AgentHook = serde_json::from_str(&forwarded).unwrap();
+    assert_eq!(event.hook_event_name(), "UserPromptSubmit");
+    assert_eq!(event.turn_id(), Some("turn_1"));
     assert_eq!(
-        event.prompt_sha256.as_deref(),
+        event.prompt_sha256(),
         Some(yinz_types::agent::control::prompt_sha256(&prompt)).as_deref()
     );
     let broadcast = yinz_types::agent::AgentEvent::from_hook(
@@ -522,7 +522,7 @@ fn oversized_hooks_are_pruned_not_dropped() {
     assert_eq!(
         observation.observe(
             &broadcast,
-            serde_json::from_str::<yinz_types::agent::HookEvent>(&broadcast.raw)
+            serde_json::from_str::<yinz_types::agent::AgentHook>(&broadcast.raw)
                 .ok()
                 .as_ref(),
         ),
@@ -540,9 +540,9 @@ fn oversized_hooks_are_pruned_not_dropped() {
     .to_string();
     let forwarded = prune_for_forward(stop).unwrap();
     assert!(forwarded.len() <= yinz_types::agent::HOOK_BROADCAST_MAX_BYTES);
-    let event: yinz_types::agent::HookEvent = serde_json::from_str(&forwarded).unwrap();
-    assert_eq!(event.hook_event_name, "Stop");
-    assert_eq!(event.turn_id.as_deref(), Some("turn_1"));
+    let event: yinz_types::agent::AgentHook = serde_json::from_str(&forwarded).unwrap();
+    assert_eq!(event.hook_event_name(), "Stop");
+    assert_eq!(event.turn_id(), Some("turn_1"));
     assert_eq!(
         yinz_types::agent::hook_state(&event),
         Some(yinz_types::agent::AgentState::Idle)

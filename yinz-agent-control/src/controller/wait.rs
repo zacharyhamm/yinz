@@ -329,7 +329,7 @@ impl super::AgentController {
         &mut self,
         host: &impl AgentHost,
         event: &AgentEvent,
-        hook: Option<&HookEvent>,
+        hook: Option<&AgentHook>,
     ) -> bool {
         let pane = PaneId::Terminal(event.pane_id);
         let parent = hook.is_some_and(|hook| !hook.is_worker());
@@ -344,7 +344,7 @@ impl super::AgentController {
                     // Match the live source-admission contract for older reporters.
                     // An explicitly different process cannot reuse the snapshot.
                     let same_source = hook
-                        .and_then(|h| h.claude_notifications.as_ref())
+                        .and_then(|h| h.claude().and_then(|claude| claude.notification_evidence()))
                         .and_then(|e| e.source.as_ref())
                         .is_none_or(|incoming| source.as_ref().is_none_or(|old| old == incoming));
                     proof.pane_id == pane
@@ -356,13 +356,13 @@ impl super::AgentController {
         if !passive_claude_permission(event, hook)
             && !frozen_shutdown
             && !hook.is_some_and(|hook| {
-                hook.hook_event_name == "Stop"
-                    && hook.claude_answered == Some(true)
-                    && hook.claude_background == Some(false)
+                hook.hook_event_name() == "Stop"
+                    && hook.claude().and_then(|claude| claude.answered.value()) == Some(true)
+                    && hook.claude().and_then(|claude| claude.background.value()) == Some(false)
                     && self
                         .agent_terminal_claims
                         .get(&pane)
-                        .is_none_or(|(_, _, prompt)| hook.prompt_id.as_ref() == Some(prompt))
+                        .is_none_or(|(_, _, prompt)| hook.prompt_id() == Some(prompt))
             })
         {
             self.agent_terminal_claims.remove(&pane);
@@ -384,7 +384,7 @@ impl super::AgentController {
         // A superseded claim and the prompt admitted past it each own only their own submit:
         // the other's acceptance is neither a mismatch nor an interruption for them.
         let submit_owner = hook
-            .filter(|hook| parent && hook.hook_event_name == "UserPromptSubmit")
+            .filter(|hook| parent && hook.hook_event_name() == "UserPromptSubmit")
             .and_then(|hook| {
                 self.agent_controls
                     .iter()
@@ -424,9 +424,9 @@ impl super::AgentController {
                 && event.kind == pending.kind
                 && pending.conversation.is_some()
                 && pending.conversation == event.session_id
-                && hook.as_ref().is_some_and(|hook| {
-                    Some(hook.session_id.as_str()) == pending.conversation.as_deref()
-                })
+                && hook
+                    .as_ref()
+                    .is_some_and(|hook| Some(hook.session_id()) == pending.conversation.as_deref())
                 && pending.prompt.is_none()
                 && pending.until == AgentState::Exited
             {
@@ -442,7 +442,7 @@ impl super::AgentController {
                 && event.hook == "SessionStart"
                 && hook
                     .as_ref()
-                    .is_none_or(|hook| hook.source.as_deref() != Some("compact"))
+                    .is_none_or(|hook| hook.source() != Some("compact"))
                 && pending.conversation.is_some()
                 // The same conversation can start more than once: Codex announces it when the UI
                 // selects it and again when its first turn starts, and Claude repeats every hook
@@ -465,11 +465,12 @@ impl super::AgentController {
             if outcome == Some(AgentOutcome::Completed)
                 && parent
                 && hook.is_some_and(|hook| {
-                    hook.claude_answered == Some(true) && hook.claude_background == Some(false)
+                    hook.claude().and_then(|claude| claude.answered.value()) == Some(true)
+                        && hook.claude().and_then(|claude| claude.background.value()) == Some(false)
                 })
                 && let (Some(id), Some(prompt_id)) = (
                     pending.submission_id.clone(),
-                    hook.and_then(|hook| hook.prompt_id.clone()),
+                    hook.and_then(|hook| hook.prompt_id().map(str::to_owned)),
                 )
             {
                 terminal_claim = Some((pending.input_revision, id, prompt_id));
@@ -480,7 +481,7 @@ impl super::AgentController {
             let positive_interrupt = outcome == Some(AgentOutcome::Interrupted)
                 && (event.hook == "Interrupt"
                     || (event.kind == "claude"
-                        && hook.is_some_and(HookEvent::is_claude_interruption)));
+                        && hook.is_some_and(AgentHook::is_claude_interruption)));
             let interrupted = positive_interrupt.then(|| SubmissionResult {
                 outcome: AgentOutcome::Interrupted,
                 message: Some(
@@ -580,16 +581,15 @@ impl super::AgentController {
         &mut self,
         host: &impl AgentHost,
         event: &AgentEvent,
-        hook: &HookEvent,
+        hook: &AgentHook,
     ) {
         let pane = PaneId::Terminal(event.pane_id);
         let Some(turn) = self
             .agent_lifecycle
             .get_mut(&pane)
-            .filter(|l| l.kind == "claude" && l.conversation == hook.session_id)
+            .filter(|l| l.kind == "claude" && l.conversation == hook.session_id())
             .and_then(|l| {
-                hook.prompt_id
-                    .as_ref()
+                hook.prompt_id()
                     .and_then(|id| l.claude.activity.turns.get_mut(id))
             })
             .filter(|turn| turn.awaiting_native_submit)

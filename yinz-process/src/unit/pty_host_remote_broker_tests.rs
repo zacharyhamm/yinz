@@ -7,6 +7,8 @@
 //! is where the cross-machine failure modes live.
 
 use super::*;
+use crate::hook_fixtures::flat_hook;
+use serde_json::json;
 use yinz_types::internal_ids::ProcessId;
 
 use std::io::Cursor;
@@ -655,24 +657,23 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
             if kind == "claude" && json == r#"{"hook_event_name":"Stop"}"#
     ));
 
-    let confirmation = yinz_types::agent::HookEvent {
-        hook_event_name: "Stop".into(),
-        session_id: "remote-session".into(),
-        turn_id: Some("remote-prompt".into()),
-        prompt_id: Some("remote-prompt".into()),
-        claude_turn_complete: Some(true),
-        last_assistant_message: Some("final remote answer".into()),
-        claude_notifications: Some(yinz_types::agent::claude_notifications::Evidence {
-            unavailable: true,
-            tasks: vec![yinz_types::agent::claude_notifications::TaskSnapshot {
-                id: "task".into(),
-                kind: "local_bash".into(),
-                status: "running".into(),
-            }],
-            ..Default::default()
-        }),
+    let confirmation = flat_hook(json!({
+        "hook_event_name": "Stop",
+        "session_id": "remote-session",
+        "turn_id": "remote-prompt",
+        "prompt_id": "remote-prompt",
+        "_yinz_claude_turn_complete": true,
+        "last_assistant_message": "final remote answer",
+        "_yinz_claude_notifications": yinz_types::agent::claude_notifications::Evidence {
+        unavailable: true,
+        tasks: vec![yinz_types::agent::claude_notifications::TaskSnapshot {
+            id: "task".into(),
+            kind: "local_bash".into(),
+            status: "running".into(),
+        }],
         ..Default::default()
-    };
+    },
+    }));
     crate::claude_turn::send(
         &crate::claude_turn::Route::Remote {
             socket: socket.clone(),
@@ -693,18 +694,17 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
     };
     assert_eq!(kind, "claude");
     assert_eq!(
-        serde_json::from_str::<yinz_types::agent::HookEvent>(&json).unwrap(),
+        serde_json::from_str::<yinz_types::agent::AgentHook>(&json).unwrap(),
         confirmation
     );
 
-    let background_idle = yinz_types::agent::HookEvent {
-        hook_event_name: yinz_types::agent::CLAUDE_BACKGROUND_IDLE.into(),
-        session_id: "remote-session".into(),
-        turn_id: Some("prompt".into()),
-        prompt_id: Some("prompt".into()),
-        claude_background: Some(false),
-        ..Default::default()
-    };
+    let background_idle = flat_hook(json!({
+        "hook_event_name": yinz_types::agent::CLAUDE_BACKGROUND_IDLE,
+        "session_id": "remote-session",
+        "turn_id": "prompt",
+        "prompt_id": "prompt",
+        "_yinz_claude_background": false,
+    }));
     crate::claude_turn::send(
         &crate::claude_turn::Route::Remote {
             socket: socket.clone(),
@@ -724,7 +724,7 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
         panic!("expected background idle")
     };
     assert_eq!(
-        serde_json::from_str::<yinz_types::agent::HookEvent>(&json).unwrap(),
+        serde_json::from_str::<yinz_types::agent::AgentHook>(&json).unwrap(),
         background_idle
     );
 
@@ -749,11 +749,11 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
         else {
             panic!("expected worker input report")
         };
-        let hook: yinz_types::agent::HookEvent = serde_json::from_str(&json).unwrap();
-        assert_eq!(hook.hook_event_name, name);
-        assert_eq!(hook.tool_use_id.as_deref(), Some("worker-question"));
-        assert_eq!(hook.agent_id.as_deref(), Some("worker"));
-        assert_eq!(hook.session_id, "remote-session");
+        let hook: yinz_types::agent::AgentHook = serde_json::from_str(&json).unwrap();
+        assert_eq!(hook.hook_event_name(), name);
+        assert_eq!(hook.tool_use_id(), Some("worker-question"));
+        assert_eq!(hook.agent_id(), Some("worker"));
+        assert_eq!(hook.session_id(), "remote-session");
     }
 
     for (hook, mode, notification, state) in [
@@ -908,10 +908,10 @@ fn oversized_native_hooks_are_read_for_pruning_not_rejected_at_intake() {
     let (event, json) = yinz_agent_runtime::hooks::parse_hook_event("muse", submit).unwrap();
     let pruned = event.broadcast_json(json);
     assert!(pruned.len() <= HOOK_BROADCAST_MAX_BYTES);
-    let event: yinz_types::agent::HookEvent = serde_json::from_str(&pruned).unwrap();
-    assert_eq!(event.turn_id.as_deref(), Some("remote-turn"));
+    let event: yinz_types::agent::AgentHook = serde_json::from_str(&pruned).unwrap();
+    assert_eq!(event.turn_id(), Some("remote-turn"));
     assert_eq!(
-        event.prompt_sha256.as_deref(),
+        event.prompt_sha256(),
         Some(yinz_types::agent::control::prompt_sha256(&prompt)).as_deref()
     );
 
@@ -929,7 +929,7 @@ fn oversized_native_hooks_are_read_for_pruning_not_rejected_at_intake() {
     assert_eq!(bytes.len(), json.len());
     let pruned = event.broadcast_json(json);
     assert!(pruned.len() <= HOOK_BROADCAST_MAX_BYTES);
-    let event: yinz_types::agent::HookEvent = serde_json::from_str(&pruned).unwrap();
+    let event: yinz_types::agent::AgentHook = serde_json::from_str(&pruned).unwrap();
     assert_eq!(
         yinz_types::agent::hook_state(&event),
         Some(yinz_types::agent::AgentState::Idle)
