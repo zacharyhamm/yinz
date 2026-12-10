@@ -154,6 +154,11 @@ fn line_names_bootstrap_flag_or_subcommand(line: &str) -> bool {
     line.contains("unrecognized subcommand") || line.contains("'--bootstrap-version'")
 }
 
+/// Checks that `host` is a destination ssh would accept as one, not as an option.
+pub fn validate_host(host: &str) -> Result<()> {
+    ssh::validate_ssh_host(host)
+}
+
 pub fn validate_name(name: &str) -> Result<()> {
     validate_session_name(name).map_err(anyhow::Error::msg)?;
     anyhow::ensure!(

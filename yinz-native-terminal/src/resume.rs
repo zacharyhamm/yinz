@@ -105,7 +105,7 @@ impl NativeResume {
                     "unsupported native resume remote target revision {}",
                     remote.revision
                 );
-                yinz_process::ssh::validate_ssh_host(&remote.host)
+                yinz_client::remote_sessions::validate_host(&remote.host)
                     .map_err(|_| anyhow!("invalid native resume SSH host"))?;
                 yinz_client::remote_sessions::validate_name(target.as_str())
                     .map_err(|_| anyhow!("invalid native resume session name"))?;
