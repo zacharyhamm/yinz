@@ -2207,6 +2207,21 @@ updates; no installation was published`. The check uses the server's staged imag
 window's installation stages the same release or pinned source on its own host.
 Installations on a different architecture from the server are not validated.
 
+The Docker SSH acceptance (`src/unit/sequential_update_ssh_native.rs`) runs the production
+window surface-free from the `native_restart` shim against a session in the SSH container,
+beside a same-named local session, and lets the remote server's own coordinator update it:
+stable and prerelease restarts in place (each followed by a second update of the promoted
+successor), the untouched local session, a forward lost before the successor's promotion
+(the `before-promotion` hold) and while the source's restart is held (`source-held`), and
+a failed exec. The source-channel case is not covered there: its successor is the real
+`yinz`, which needs a desktop. Run it with:
+
+```sh
+cargo build --example native_restart
+cargo x remote-test --build --update-fixtures
+cargo x remote-test --test -- --exact live_update::tests::client_update_real::sequential_ssh::native_window::prerelease_update_restarts_remote_window_in_place
+```
+
 #### Native restart recovery
 
 After a native restart failed, the coordinator ends in RecoveryRequired with the

@@ -303,9 +303,10 @@ fn restarts_remote_window_in_place(channel: ReleaseChannel) {
     let journal = window.journal_in(&[Phase::Complete, Phase::Failed, Phase::RecoveryRequired]);
     assert_eq!(journal.phase, Phase::Complete, "{journal:?}");
     assert_eq!(journal.restarted_clients, vec![successor]);
-    let launches = window.source.named("launch");
-    assert_eq!(launches.len(), 2, "the successor restarted again");
-    assert_eq!(launches[1].value["failed"], false);
+    // The successor has no exec seam: its second restart execs the published shim, whose
+    // successor enters, promotes and retires again in the same process.
+    let entered = window.source.nth("entered", 1, |_| true);
+    assert_eq!(entered.value["pid"], window.source.pid());
     window
         .source
         .nth("retired", 1, |value| value["complete"] == true);

@@ -633,6 +633,17 @@ impl App {
         self.release_attachment();
         self.args.session_name = Some(name.to_owned());
         self.endpoint = session::Endpoint::Forwarded(Some(host.to_owned()));
+        // The fallback is a participant, as the local fallback's ordinary attachment is: its
+        // recovery opens through recovery, never `open_connection`, so it serves updates here.
+        if self.remote_participation().participant() {
+            let data_dir = self
+                .opts
+                .data_dir
+                .as_deref()
+                .unwrap_or(self.paths.data_dir())
+                .to_owned();
+            self.updates = Some(Updates::new(Some(data_dir)));
+        }
         self.adopted_notice = Some(fallback_notice(name, original, Some(host)));
         self.begin_reconnecting(&format!("{error:#}"), Instant::now());
     }

@@ -597,6 +597,12 @@ fn native_successor_remote_admission_failure_falls_back_to_the_recorded_host() {
                 "the fallback never attaches a same-named local session"
             );
             assert!(app.recovering(), "the fallback reconnects through recovery");
+            assert!(app.updates.is_some());
+            assert_eq!(
+                session::Participation::of(&app.opening_handshake()),
+                session::Participation::Participant,
+                "the fallback's reconnect is a participant"
+            );
             let notice = app.adopted_notice.clone().expect("the fallback's notice");
             assert!(
                 notice.contains("Reattached to host / active")
