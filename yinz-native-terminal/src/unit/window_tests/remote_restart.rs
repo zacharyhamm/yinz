@@ -575,20 +575,26 @@ fn remote_native_restart_refused_before_exec_stays_attached_until_the_reconnect_
             .as_ref()
             .is_some_and(|pending| matches!(pending.handshake, session::Handshake::Offered(..)))
     });
+    assert!(
+        participant
+            .window
+            .app
+            .reconnecting_beside_source()
+            .is_some(),
+        "the offer leaves the source attached"
+    );
+    // The source's session end reads until the detach and then closes, as a session does,
+    // which the adoption waits for before it releases the source's forward.
+    let source = session_end(participant.window.peer.take().unwrap(), true);
     peer.select();
     peer.send(destination_frame());
     participant.window.pump("the reconnect's adoption", |app| {
         app.pending_switch.is_none()
     });
-    // Only the adoption detached the source, after its refusal was sent.
-    let source = participant.peer();
-    loop {
-        match source.recv() {
-            ClientToServerMsg::ClientExited => break,
-            ClientToServerMsg::UpdateReply(reply) => panic!("unexpected reply {reply:?}"),
-            _ => {},
-        }
-    }
+    // Only the adoption detached the source, after its refusal was sent, and the detach
+    // reached the session before the forward ended.
+    let (replies, _source) = source.join().unwrap();
+    assert!(replies.is_empty(), "unexpected replies {replies:?}");
     let app = &participant.window.app;
     assert_eq!(*participant.replacements.names.lock().unwrap(), ["work"]);
     assert!(app.startup_error.is_none() && app.restart_recovery.is_none());

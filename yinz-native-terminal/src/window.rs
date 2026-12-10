@@ -3799,6 +3799,13 @@ impl App {
         }
         self.retire_updates(self.connection_id);
         self.requests.cancel();
+        if pending.attempt.is_some() {
+            // A recovery attempt brings its own forward. A source still attached beside it,
+            // after a failed restart (#260), is detached and its forward released only once
+            // the session closed the attachment, so its ssh carries the detach rather than
+            // dying with it unsent.
+            self.release_source(Instant::now() + restart::FORWARD_RELEASE_LIMIT);
+        }
         self.connection_id = pending.id;
         self.endpoint = pending.endpoint();
         self.inventory_source = session_requests::Source::new(self.endpoint.machine());

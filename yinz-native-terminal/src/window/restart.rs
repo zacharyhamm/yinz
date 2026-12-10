@@ -1115,6 +1115,14 @@ impl App {
     /// unanswered until the server's request window ends. The successor prepares its own.
     fn detach_for_exec(&mut self, deadline: Instant) {
         self.requests.detach();
+        self.release_source(deadline);
+    }
+
+    /// Detach the current attachment and release its forward gracefully, as
+    /// [`Self::detach_for_exec`] describes, without touching the session requests: an
+    /// adoption calls this after installing its destination's interrupt. Without a forward,
+    /// the attachment is dropped, which detaches it.
+    pub(super) fn release_source(&mut self, deadline: Instant) {
         let messages = self.messages.take();
         let sender = self.sender.take();
         let Some(prepared) = self.prepared.take() else {
