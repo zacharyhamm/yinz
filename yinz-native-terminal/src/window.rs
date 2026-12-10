@@ -4907,6 +4907,10 @@ pub(crate) mod live_window;
 #[path = "unit/live_forward.rs"]
 pub(crate) mod live_forward;
 
+#[cfg(feature = "attachment-test-support")]
+#[path = "unit/live_restart.rs"]
+pub(crate) mod live_restart;
+
 #[cfg(all(target_os = "linux", feature = "attachment-test-support"))]
 #[path = "unit/live_clipboard.rs"]
 pub(crate) mod live_clipboard;

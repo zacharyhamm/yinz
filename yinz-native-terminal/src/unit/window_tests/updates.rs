@@ -1791,10 +1791,15 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
     let current = state.window.current.clone();
     let (release, wait) = std::sync::mpsc::channel();
     let (started, observe) = std::sync::mpsc::channel();
-    app.start_clipboard_capture(id.connection, "local".into(), state, move |deadline, _publish| {
-        started.send(deadline).unwrap();
-        wait.recv_timeout(Duration::from_secs(60)).unwrap();
-    })
+    app.start_clipboard_capture(
+        id.connection,
+        "local".into(),
+        state,
+        move |deadline, _publish| {
+            started.send(deadline).unwrap();
+            wait.recv_timeout(Duration::from_secs(60)).unwrap();
+        },
+    )
     .unwrap();
     let deadline = observe.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(app
@@ -1829,15 +1834,20 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
     let later_id = later.operation;
     let (release_later, wait_later) = std::sync::mpsc::channel();
     let (published, observe_later) = std::sync::mpsc::channel();
-    app.start_clipboard_capture(app.connection_id, "peer".into(), later, move |deadline, publish| {
-        publish(ClipboardRead::Complete(ClipboardState {
-            memory: true,
-            regular: ClipboardText::Text("later regular".into()),
-            primary: ClipboardText::Text("later primary".into()),
-        }));
-        published.send(deadline).unwrap();
-        wait_later.recv_timeout(Duration::from_secs(60)).unwrap();
-    })
+    app.start_clipboard_capture(
+        app.connection_id,
+        "peer".into(),
+        later,
+        move |deadline, publish| {
+            publish(ClipboardRead::Complete(ClipboardState {
+                memory: true,
+                regular: ClipboardText::Text("later regular".into()),
+                primary: ClipboardText::Text("later primary".into()),
+            }));
+            published.send(deadline).unwrap();
+            wait_later.recv_timeout(Duration::from_secs(60)).unwrap();
+        },
+    )
     .unwrap();
     let later_deadline = observe_later.recv_timeout(Duration::from_secs(10)).unwrap();
     let later_record = app.poll_capture(later_deadline).unwrap().unwrap();

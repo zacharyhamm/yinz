@@ -75,7 +75,11 @@ yinz-client = { path = "../yinz-client", features = ["attachment-test-support"] 
 yinz-test-support = { path = "../yinz-test-support" }
 
 [features]
-attachment-test-support = ["yinz-session/attachment-test-support"]
+# The restart fixture names its participant's prepared installation through the client.
+attachment-test-support = [
+    "yinz-session/attachment-test-support",
+    "yinz-client/attachment-test-support",
+]
 
 [build-dependencies]
 cc = "1"

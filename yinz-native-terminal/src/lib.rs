@@ -358,6 +358,11 @@ mod remote_tests;
 pub use window::live_forward::ForwardedWindow;
 #[cfg(feature = "attachment-test-support")]
 pub use window::live_window::exercise_live_switch;
+/// The production window as a surface-free native update participant (#257).
+#[cfg(feature = "attachment-test-support")]
+pub mod restart_fixture {
+    pub use crate::window::live_restart::{Launch, NativeParticipant};
+}
 
 /// Independent clients, raw publisher drivers and the surface-free window driver for the
 /// private graphical clipboard publisher fixtures.

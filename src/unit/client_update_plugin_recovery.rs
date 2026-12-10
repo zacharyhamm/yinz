@@ -4,7 +4,7 @@ use crate::live_update::{
     transport::Connection,
 };
 
-const BROKEN: &str = "(define (load config) (error \"UPDATE_PLUGIN_REPAIR_REQUIRED\"))";
+pub(super) const BROKEN: &str = "(define (load config) (error \"UPDATE_PLUGIN_REPAIR_REQUIRED\"))";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PluginRecoveryFixture {
@@ -82,6 +82,7 @@ fn run_worker(fixture: &Fixture, operation: &str, release: &crate::update::Relea
                 release: release.clone(),
                 expect_recovery: false,
                 resume: None,
+                recovery_error: None,
             },
             initial,
         })
@@ -151,7 +152,7 @@ fn run_worker(fixture: &Fixture, operation: &str, release: &crate::update::Relea
     );
 }
 
-fn wait_for_plugin_log(fixture: &Fixture, marker: &str) {
+pub(super) fn wait_for_plugin_log(fixture: &Fixture, marker: &str) {
     let observed = Watched::new(String::new());
     std::thread::scope(|scope| {
         let observed = &observed;

@@ -971,8 +971,7 @@ done
                 // when it aborts, without moving the session's socket.
                 Revocation::Prepare => {
                     let next = uuid::Uuid::new_v4().to_string();
-                    yinz_bus::migration::prepare_update(&senders, &next, active_id, WAIT)
-                        .unwrap();
+                    yinz_bus::migration::prepare_update(&senders, &next, active_id, WAIT).unwrap();
                     yinz_bus::migration::abort_session(&senders, &next, WAIT).unwrap();
                 },
                 // An ordinary rename: Screen revokes the receipt before it moves the socket.

@@ -56,13 +56,16 @@ const RETRYABLE: [&str; 5] = [
     "authorize-busy",
 ];
 
-/// Execs the pinned image; returns only on failure. Tests inject a failure here.
-pub(crate) type Exec = fn(&BoundRecord, &PinnedExecutable, &AttemptTicket) -> anyhow::Error;
+/// Execs the pinned image; returns only on failure. Tests inject a failure here, or hand the
+/// attempt's grant to a test-played successor.
+pub(crate) type Exec =
+    fn(&BoundRecord, &PinnedExecutable, &AttemptTicket, &NativeGrant) -> anyhow::Error;
 
 pub(crate) fn exec(
     record: &BoundRecord,
     executable: &PinnedExecutable,
     ticket: &AttemptTicket,
+    _grant: &NativeGrant,
 ) -> anyhow::Error {
     record.exec(executable, ticket)
 }
@@ -752,7 +755,7 @@ impl App {
         mark_close_on_exec()
             .context("close inherited descriptors on exec")
             .non_fatal();
-        let error = (self.exec)(&prepared.record, &prepared.forward, &ticket);
+        let error = (self.exec)(&prepared.record, &prepared.forward, &ticket, &grant);
         log::error!("native restart exec failed: {error:#}");
         #[cfg(target_os = "linux")]
         if released {

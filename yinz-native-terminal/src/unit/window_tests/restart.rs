@@ -285,12 +285,22 @@ impl Fixture {
     }
 }
 
-fn refuse_exec(_: &BoundRecord, _: &PinnedExecutable, _: &AttemptTicket) -> anyhow::Error {
+fn refuse_exec(
+    _: &BoundRecord,
+    _: &PinnedExecutable,
+    _: &AttemptTicket,
+    _: &NativeGrant,
+) -> anyhow::Error {
     anyhow::Error::new(NativeInputError::ExecFailed(nix::libc::ENOEXEC))
         .context("exec pinned native resume executable")
 }
 
-fn mismatch_exec(_: &BoundRecord, _: &PinnedExecutable, _: &AttemptTicket) -> anyhow::Error {
+fn mismatch_exec(
+    _: &BoundRecord,
+    _: &PinnedExecutable,
+    _: &AttemptTicket,
+    _: &NativeGrant,
+) -> anyhow::Error {
     anyhow::Error::new(NativeInputError::IdentityMismatch).context("refuse native resume exec")
 }
 

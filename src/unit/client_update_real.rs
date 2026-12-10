@@ -1350,6 +1350,9 @@ struct CoordinatorFixture {
     /// Run `--resume-client ORIGINAL --client CURRENT` instead of the update (#257).
     #[serde(default)]
     resume: Option<(ClientId, ClientId)>,
+    /// Text the recovery error must contain, when not the `--resume-client` guidance.
+    #[serde(default)]
+    recovery_error: Option<String>,
 }
 
 #[test]
@@ -1415,10 +1418,11 @@ fn coordinator_test_worker() {
     if request.expect_recovery {
         let error = executed.unwrap_err();
         eprintln!("coordinator stage: recovery required: {error:#}");
-        assert!(
-            format!("{error:#}").contains("--resume-client"),
-            "{error:#}"
-        );
+        let expected = request
+            .recovery_error
+            .as_deref()
+            .unwrap_or("--resume-client");
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
         assert_eq!(
             store.journal.phase,
             crate::live_update::journal::Phase::RecoveryRequired
@@ -1616,6 +1620,7 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool) {
             stale_clients,
             expect_recovery: false,
             resume: None,
+            recovery_error: None,
         })
         .unwrap(),
     )
