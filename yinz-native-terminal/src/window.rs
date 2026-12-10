@@ -2023,6 +2023,22 @@ fn pointer_cell(
     )
 }
 
+/// Whether [`pointer_cell`] clamps `pointer` to an edge cell: the pointer lies in the
+/// padding or outside the window, not over a grid cell.
+fn pointer_past_grid(
+    pointer: (f64, f64),
+    origin: (i32, i32),
+    metrics: crate::text::font::CellMetrics,
+    size: crate::emulation::screen_buffer::TermSize,
+) -> bool {
+    let x = pointer.0 - f64::from(origin.0);
+    let y = pointer.1 - f64::from(origin.1);
+    x < 0.0
+        || y < 0.0
+        || x >= size.cols as f64 * f64::from(metrics.width.max(1))
+        || y >= size.rows as f64 * f64::from(metrics.height.max(1))
+}
+
 fn host_query_geometry(
     reported: Option<Geometry>,
     fallback: Size,
@@ -3256,10 +3272,21 @@ impl App {
         let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
         self.cell_at(window)
     }
+    /// Whether [`App::cell`] clamped the pointer to an edge cell.
+    fn pointer_past_grid(&self) -> bool {
+        let window = self.surfaces.as_ref().map_or((0, 0), Surfaces::size);
+        pointer_past_grid(
+            self.pointer,
+            self.content_origin(window),
+            self.cache.metrics(),
+            self.state.size(),
+        )
+    }
 
     /// Sends a session mouse event. Pointer events arrive per pixel, but the session takes
     /// reports per cell, like the TTY client and xterm: a motion repeating the last report's
-    /// cell, buttons and modifiers is dropped (#467).
+    /// cell, buttons and modifiers is dropped (#467). Held-button motion past the grid is
+    /// always sent.
     fn mouse(&mut self, kind: MouseEventType, wheel: (bool, bool, bool, bool)) -> Result<()> {
         let (row, col) = self.cell();
         let event = MouseEvent {
@@ -3277,7 +3304,11 @@ impl App {
             position: Position::new(row as i32, col as u16),
         };
         let reported = ReportedMouse::of(&event);
-        if kind == MouseEventType::Motion && self.last_mouse == Some(reported) {
+        // Every position past the grid clamps to an edge cell, but the server auto-scrolls a
+        // drag selection one step per held-button motion beyond the pane, with no timer of its
+        // own. Dropping those motions as repeats would stall the scroll after one step.
+        let edge_drag = (event.left || event.right || event.middle) && self.pointer_past_grid();
+        if kind == MouseEventType::Motion && !edge_drag && self.last_mouse == Some(reported) {
             return Ok(());
         }
         self.action(Action::MouseEvent { event })?;

@@ -1365,6 +1365,150 @@ fn mouse_mode_wheel_focus_and_pointer_crossings_reset_motion() {
     }
 }
 
+// The server scrolls a drag selection one step per held-button motion beyond the pane and has
+// no timer of its own, so motion past the grid keeps reporting its clamped edge cell.
+#[test]
+fn held_motion_past_the_grid_reports_every_move() {
+    let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
+    let metrics = app.cache.metrics();
+    let (width, height) = (f64::from(metrics.width), f64::from(metrics.height));
+    let size = app.state.size();
+    let (last_row, last_col) = (size.rows as i32 - 1, size.cols as u16 - 1);
+    let below = size.rows as f64 * height;
+    point_at_pixel(&mut app, 0.5 * width, 1.5 * height);
+    assert_eq!(motion_cells(&sent_mouse(&mut app, &mut peer)), [at(1, 0)]);
+
+    left_button(&mut app, ElementState::Pressed);
+    for step in 0..4 {
+        point_at_pixel(&mut app, 0.5 * width, -1.0 - 3.0 * f64::from(step));
+    }
+    // Back over the edge cell, the same report is a repeat again.
+    point_at_pixel(&mut app, 0.25 * width, 0.25 * height);
+    point_at_pixel(&mut app, 0.5 * width, 0.5 * height);
+    for step in 0..4 {
+        point_at_pixel(&mut app, 0.5 * width, below + 1.0 + f64::from(step));
+    }
+    left_button(&mut app, ElementState::Released);
+    let events = sent_mouse(&mut app, &mut peer);
+    assert_eq!(events.len(), 10, "{events:?}");
+    assert_eq!(events[0].event_type, MouseEventType::Press);
+    assert_eq!(motion_cells(&events[1..5]), [at(0, 0); 4]);
+    assert_eq!(motion_cells(&events[5..9]), [at(last_row, 0); 4]);
+    assert_eq!(events[9].event_type, MouseEventType::Release);
+    assert!(events.iter().all(|event| event.left));
+
+    // Buttonless motion past the grid is hover, reported once per clamped cell.
+    for step in 0..4 {
+        point_at_pixel(&mut app, 0.5 * width, below + 1.0 + f64::from(step));
+    }
+    assert_eq!(
+        motion_cells(&sent_mouse(&mut app, &mut peer)),
+        [at(last_row, 0)]
+    );
+
+    // Any held button counts, and so do positions past a side edge.
+    let right = |app: &mut App, state| {
+        app.event(
+            WindowEvent::MouseInput {
+                device_id: winit::event::DeviceId::dummy(),
+                state,
+                button: MouseButton::Right,
+            },
+            || panic!("unexpected exit during drag"),
+        )
+        .unwrap();
+    };
+    right(&mut app, ElementState::Pressed);
+    for step in 0..3 {
+        point_at_pixel(
+            &mut app,
+            (size.cols as f64 + 1.0) * width + f64::from(step),
+            0.5 * height,
+        );
+    }
+    right(&mut app, ElementState::Released);
+    let events = sent_mouse(&mut app, &mut peer);
+    assert_eq!(events.len(), 5, "{events:?}");
+    assert_eq!(motion_cells(&events[1..4]), [at(0, last_col); 3]);
+    assert!(events[1..4].iter().all(|event| event.right && !event.left));
+}
+
+/// Reports a motion in `cell` (arriving from the next column), then checks that after `reset`
+/// the next two motions in the same cell send exactly one report. They go to the peer `reset`
+/// returns, if any, else to `peer`.
+fn assert_resets_motion(
+    app: &mut App,
+    peer: &mut Peer,
+    cell: (usize, usize),
+    reset: impl FnOnce(&mut App, &mut Peer) -> Option<Peer>,
+) -> Option<Peer> {
+    let expected = at(cell.0 as i32, cell.1 as u16);
+    point_at(app, cell.0, cell.1 + 1);
+    point_at(app, cell.0, cell.1);
+    point_at(app, cell.0, cell.1);
+    assert_eq!(
+        motion_cells(&sent_mouse(app, peer)),
+        [at(cell.0 as i32, cell.1 as u16 + 1), expected]
+    );
+    let mut replaced = reset(app, peer);
+    point_at(app, cell.0, cell.1);
+    point_at(app, cell.0, cell.1);
+    let after = replaced.as_mut().unwrap_or(peer);
+    assert_eq!(motion_cells(&sent_mouse(app, after)), [expected]);
+    replaced
+}
+
+#[test]
+fn attachment_adoption_and_unready_pane_reset_motion() {
+    let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
+    // Until adoption the old attachment stays active and takes the motion, so only adoption
+    // tells the next same-cell motion to reach the new session.
+    let mut destination = assert_resets_motion(&mut app, &mut peer, (1, 2), |app, source| {
+        let mut destination = stage(app);
+        point_at(app, 1, 2);
+        assert_eq!(motion_cells(&sent_mouse(app, source)), []);
+        destination.promote(app);
+        Some(destination)
+    })
+    .unwrap();
+
+    // A pane that is not ready drops motion, and the first motion once it is ready is sent.
+    assert_resets_motion(&mut app, &mut destination, (1, 2), |app, peer| {
+        app.connection_geometry.received_frame = false;
+        point_at(app, 1, 2);
+        peer.frame(app);
+        None
+    });
+}
+
+#[test]
+fn local_link_and_selection_gestures_reset_motion() {
+    const URI: &str = "https://example.org/link";
+    let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
+    crate::testing::painter::Painter::apply(&mut app.state, |p| {
+        p.links(&[(1, URI)]);
+        p.linked(0, 0, "link", 1);
+    });
+    links::launch::forget_opened();
+    assert_resets_motion(&mut app, &mut peer, (0, 1), |app, _| {
+        app.modifiers = ModifiersState::CONTROL;
+        left_button(app, ElementState::Pressed);
+        left_button(app, ElementState::Released);
+        app.modifiers = ModifiersState::empty();
+        None
+    });
+    assert_eq!(links::launch::opened()[0].1, URI);
+
+    assert_resets_motion(&mut app, &mut peer, (0, 1), |app, _| {
+        app.modifiers = ModifiersState::SHIFT;
+        left_button(app, ElementState::Pressed);
+        assert!(app.selection.dragging());
+        left_button(app, ElementState::Released);
+        app.modifiers = ModifiersState::empty();
+        None
+    });
+}
+
 #[test]
 fn local_link_and_canceled_drag_consume_motion_and_release() {
     const URI: &str = "https://example.org/link";
