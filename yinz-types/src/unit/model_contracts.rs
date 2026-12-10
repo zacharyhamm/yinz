@@ -386,3 +386,408 @@ fn pane_hook_recency_is_optional_and_roundtrips() {
     assert_eq!(pane.last_hook_at_ms, Some(123));
     assert_eq!(serde_json::to_value(pane).unwrap(), value);
 }
+
+/// `PaneInfo` fixtures for the byte-identical wire goldens below.
+///
+/// The golden strings were produced by the serializer at facd23623, before `PaneInfo` grouped
+/// its fields, and pasted in verbatim. Only the construction code here may follow the Rust
+/// layout; a golden string must never be regenerated to match a new serializer.
+mod pane_info_fixtures {
+    use crate::agent::AgentInfo;
+    use crate::command::PaneTarget;
+    use crate::data::PaneInfo;
+    use crate::internal_ids::ClientId;
+    use crate::multipane::{MultipaneDirection, MultipaneId, MultipaneInfo, MultipaneSplit};
+    use crate::pane_id::PaneId;
+    use crate::pane_tabs::{PaneTabsId, PaneTabsInfo};
+    use crate::position::{CellCoordinates, Column, ColumnCount, Row, RowCount};
+    use crate::program_status::{ProgramState, ProgramStatusRecord, ProgramStatusView};
+
+    fn rects(pane: &mut PaneInfo, outer: [usize; 4], content: [usize; 4]) {
+        pane.pane_x = Column::new(outer[0]);
+        pane.pane_y = Row::new(outer[1]);
+        pane.pane_columns = ColumnCount::new(outer[2]);
+        pane.pane_rows = RowCount::new(outer[3]);
+        pane.pane_content_x = Column::new(content[0]);
+        pane.pane_content_y = Row::new(content[1]);
+        pane.pane_content_columns = ColumnCount::new(content[2]);
+        pane.pane_content_rows = RowCount::new(content[3]);
+    }
+
+    /// A focused, framed terminal pane running a shell.
+    pub fn terminal() -> PaneInfo {
+        let mut pane = PaneInfo {
+            id: PaneId::from_legacy(3, false),
+            ..Default::default()
+        };
+        pane.is_focused = true;
+        pane.is_selectable = true;
+        pane.title = "zsh".to_owned();
+        rects(&mut pane, [0, 0, 80, 24], [1, 1, 78, 22]);
+        pane.cursor_coordinates_in_pane = Some(CellCoordinates::new(Column::new(4), Row::new(2)));
+        pane.cwd = Some("/home/me/work".to_owned());
+        pane
+    }
+
+    /// An unselectable, borderless plugin pane.
+    pub fn plugin() -> PaneInfo {
+        let mut pane = PaneInfo {
+            id: PaneId::from_legacy(7, true),
+            ..Default::default()
+        };
+        pane.title = "compact-bar".to_owned();
+        rects(&mut pane, [0, 24, 80, 1], [0, 24, 80, 1]);
+        pane.plugin_url = Some("yinz:compact-bar".to_owned());
+        pane
+    }
+
+    /// Every optional field absent: the defaults plus an id.
+    pub fn absent() -> PaneInfo {
+        PaneInfo {
+            id: PaneId::from_legacy(1, false),
+            ..Default::default()
+        }
+    }
+
+    /// Every optional field set, with awkward values where serde has edge cases.
+    pub fn all_set() -> PaneInfo {
+        let mut pane = PaneInfo {
+            id: PaneId::from_legacy(u32::MAX, false),
+            ..Default::default()
+        };
+        pane.metadata
+            .insert("note".to_owned(), serde_json::json!({"k": [1, "two"]}));
+        pane.metadata.insert("n".to_owned(), serde_json::json!(-3));
+        pane.pane_tabs = Some(PaneTabsInfo {
+            overlay_group: true,
+            id: PaneTabsId(9),
+            pane_id: PaneId::from_legacy(u32::MAX, false),
+            tabs: Vec::new(),
+            active: 0,
+            bar_focused: vec![ClientId::new(2)],
+        });
+        pane.multipane = Some(MultipaneInfo {
+            id: MultipaneId(4),
+            children: [PaneId::from_legacy(5, false), PaneId::from_legacy(6, true)],
+            x: 1,
+            y: 2,
+            rows: 3,
+            columns: 4,
+            split: MultipaneSplit {
+                direction: MultipaneDirection::TopBottom,
+                ratio: 2500,
+            },
+        });
+        pane.is_focused = true;
+        pane.is_fullscreen = true;
+        pane.is_floating = true;
+        pane.is_suppressed = true;
+        pane.is_stack_list_member = true;
+        pane.title = "claude \"q\"".to_owned();
+        pane.display_title = Some("Claude – ünïcode".to_owned());
+        pane.exited = true;
+        pane.exit_status = Some(-9);
+        pane.is_held = true;
+        pane.restart_error = Some("no restart".to_owned());
+        pane.last_agent_session_id = Some("session-1".to_owned());
+        rects(&mut pane, [10, 5, 60, 20], [11, 6, 58, 18]);
+        pane.cursor_coordinates_in_pane = Some(CellCoordinates::new(Column::new(57), Row::new(17)));
+        pane.terminal_command = Some("claude --resume".to_owned());
+        pane.plugin_url = Some("file:/tmp/p.scm".to_owned());
+        pane.is_selectable = true;
+        pane.index_in_pane_group.insert(ClientId::new(1), 0);
+        pane.index_in_pane_group.insert(ClientId::new(3), 2);
+        pane.default_fg = Some("#00e000".to_owned());
+        pane.default_bg = Some("#001a3a".to_owned());
+        pane.cwd = Some("/srv/x".to_owned());
+        pane.host = Some("build-box".to_owned());
+        pane.target = PaneTarget::Ssh {
+            host: "me@build-box".to_owned(),
+        };
+        let mut agent: AgentInfo =
+            serde_json::from_str(r#"{"kind":"claude","state":"Waiting"}"#).unwrap();
+        agent.detail = Some("Bash".to_owned());
+        agent.session_id = Some("session-1".to_owned());
+        pane.agent = Some(agent);
+        let record = ProgramStatusRecord {
+            id: Some("job".to_owned()),
+            state: Some(ProgramState::Blocked),
+            progress: Some(40),
+            updated_ms: u64::MAX,
+            ..Default::default()
+        };
+        pane.program_status = ProgramStatusView {
+            records: vec![record.clone()],
+            current: Some(record),
+        };
+        pane.last_hook_at_ms = Some(-1);
+        pane
+    }
+
+    /// A floating pane whose outer and content rectangles differ on every axis.
+    pub fn outer_differs_from_content() -> PaneInfo {
+        let mut pane = PaneInfo {
+            id: PaneId::from_legacy(12, false),
+            ..Default::default()
+        };
+        pane.is_floating = true;
+        pane.is_selectable = true;
+        pane.title = "floating".to_owned();
+        rects(&mut pane, [20, 8, 40, 12], [21, 9, 38, 10]);
+        pane
+    }
+}
+
+/// Wire strings serialized at facd23623, before `PaneInfo` grouped its fields. Never regenerate
+/// them: they are the compatibility contract, compared as exact strings because
+/// `serde_json::Value` equality ignores key order even with `preserve_order`.
+#[rustfmt::skip]
+mod pane_info_goldens {
+    pub const TERMINAL: &str = r##"{"metadata":{},"id":3,"is_plugin":false,"is_focused":true,"is_fullscreen":false,"is_floating":false,"is_suppressed":false,"is_stack_list_member":false,"title":"zsh","exited":false,"exit_status":null,"is_held":false,"restart_error":null,"pane_x":0,"pane_content_x":1,"pane_y":0,"pane_content_y":1,"pane_rows":24,"pane_content_rows":22,"pane_columns":80,"pane_content_columns":78,"cursor_coordinates_in_pane":[4,2],"terminal_command":null,"plugin_url":null,"is_selectable":true,"index_in_pane_group":{},"default_fg":null,"default_bg":null,"cwd":"/home/me/work","host":null,"target":"Local","agent":null}"##;
+    pub const PLUGIN: &str = r##"{"metadata":{},"id":7,"is_plugin":true,"is_focused":false,"is_fullscreen":false,"is_floating":false,"is_suppressed":false,"is_stack_list_member":false,"title":"compact-bar","exited":false,"exit_status":null,"is_held":false,"restart_error":null,"pane_x":0,"pane_content_x":0,"pane_y":24,"pane_content_y":24,"pane_rows":1,"pane_content_rows":1,"pane_columns":80,"pane_content_columns":80,"cursor_coordinates_in_pane":null,"terminal_command":null,"plugin_url":"yinz:compact-bar","is_selectable":false,"index_in_pane_group":{},"default_fg":null,"default_bg":null,"cwd":null,"host":null,"target":"Local","agent":null}"##;
+    pub const ABSENT: &str = r##"{"metadata":{},"id":1,"is_plugin":false,"is_focused":false,"is_fullscreen":false,"is_floating":false,"is_suppressed":false,"is_stack_list_member":false,"title":"","exited":false,"exit_status":null,"is_held":false,"restart_error":null,"pane_x":0,"pane_content_x":0,"pane_y":0,"pane_content_y":0,"pane_rows":0,"pane_content_rows":0,"pane_columns":0,"pane_content_columns":0,"cursor_coordinates_in_pane":null,"terminal_command":null,"plugin_url":null,"is_selectable":false,"index_in_pane_group":{},"default_fg":null,"default_bg":null,"cwd":null,"host":null,"target":"Local","agent":null}"##;
+    pub const ALL_SET: &str = r##"{"metadata":{"n":-3,"note":{"k":[1,"two"]}},"pane_tabs":{"overlay_group":true,"id":9,"pane_id":{"Terminal":4294967295},"tabs":[],"active":0,"bar_focused":[2]},"multipane":{"id":4,"children":[{"Terminal":5},{"Plugin":6}],"x":1,"y":2,"rows":3,"columns":4,"split":{"direction":"TopBottom","ratio":2500}},"id":4294967295,"is_plugin":false,"is_focused":true,"is_fullscreen":true,"is_floating":true,"is_suppressed":true,"is_stack_list_member":true,"title":"claude \"q\"","display_title":"Claude – ünïcode","exited":true,"exit_status":-9,"is_held":true,"restart_error":"no restart","last_agent_session_id":"session-1","pane_x":10,"pane_content_x":11,"pane_y":5,"pane_content_y":6,"pane_rows":20,"pane_content_rows":18,"pane_columns":60,"pane_content_columns":58,"cursor_coordinates_in_pane":[57,17],"terminal_command":"claude --resume","plugin_url":"file:/tmp/p.scm","is_selectable":true,"index_in_pane_group":{"1":0,"3":2},"default_fg":"#00e000","default_bg":"#001a3a","cwd":"/srv/x","host":"build-box","target":{"Ssh":{"host":"me@build-box"}},"agent":{"kind":"claude","state":"Waiting","source":"Spawned","detail":"Bash","waiting_on":null,"wait_needs_a_person":false,"cwd":null,"session_id":"session-1","run_id":null},"program_status":{"records":[{"id":"job","state":"Blocked","kind":null,"progress":40,"app":null,"title":null,"msg":null,"updated_ms":18446744073709551615}],"current":{"id":"job","state":"Blocked","kind":null,"progress":40,"app":null,"title":null,"msg":null,"updated_ms":18446744073709551615}},"last_hook_at_ms":-1}"##;
+    pub const OUTER_DIFFERS_FROM_CONTENT: &str = r##"{"metadata":{},"id":12,"is_plugin":false,"is_focused":false,"is_fullscreen":false,"is_floating":true,"is_suppressed":false,"is_stack_list_member":false,"title":"floating","exited":false,"exit_status":null,"is_held":false,"restart_error":null,"pane_x":20,"pane_content_x":21,"pane_y":8,"pane_content_y":9,"pane_rows":12,"pane_content_rows":10,"pane_columns":40,"pane_content_columns":38,"cursor_coordinates_in_pane":null,"terminal_command":null,"plugin_url":null,"is_selectable":true,"index_in_pane_group":{},"default_fg":null,"default_bg":null,"cwd":null,"host":null,"target":"Local","agent":null}"##;
+    /// `yinz action list-panes --json` output for one entry wrapping [`super::pane_info_fixtures::all_set`].
+    pub const LIST_PANES_ALL_SET: &str = r##"[
+  {
+    "metadata": {
+      "n": -3,
+      "note": {
+        "k": [
+          1,
+          "two"
+        ]
+      }
+    },
+    "pane_tabs": {
+      "overlay_group": true,
+      "id": 9,
+      "pane_id": {
+        "Terminal": 4294967295
+      },
+      "tabs": [],
+      "active": 0,
+      "bar_focused": [
+        2
+      ]
+    },
+    "multipane": {
+      "id": 4,
+      "children": [
+        {
+          "Terminal": 5
+        },
+        {
+          "Plugin": 6
+        }
+      ],
+      "x": 1,
+      "y": 2,
+      "rows": 3,
+      "columns": 4,
+      "split": {
+        "direction": "TopBottom",
+        "ratio": 2500
+      }
+    },
+    "id": 4294967295,
+    "is_plugin": false,
+    "is_focused": true,
+    "is_fullscreen": true,
+    "is_floating": true,
+    "is_suppressed": true,
+    "is_stack_list_member": true,
+    "title": "claude \"q\"",
+    "display_title": "Claude – ünïcode",
+    "exited": true,
+    "exit_status": -9,
+    "is_held": true,
+    "restart_error": "no restart",
+    "last_agent_session_id": "session-1",
+    "pane_x": 10,
+    "pane_content_x": 11,
+    "pane_y": 5,
+    "pane_content_y": 6,
+    "pane_rows": 20,
+    "pane_content_rows": 18,
+    "pane_columns": 60,
+    "pane_content_columns": 58,
+    "cursor_coordinates_in_pane": [
+      57,
+      17
+    ],
+    "terminal_command": "claude --resume",
+    "plugin_url": "file:/tmp/p.scm",
+    "is_selectable": true,
+    "index_in_pane_group": {
+      "1": 0,
+      "3": 2
+    },
+    "default_fg": "#00e000",
+    "default_bg": "#001a3a",
+    "cwd": "/srv/x",
+    "host": "build-box",
+    "target": {
+      "Ssh": {
+        "host": "me@build-box"
+      }
+    },
+    "agent": {
+      "kind": "claude",
+      "state": "Waiting",
+      "source": "Spawned",
+      "detail": "Bash",
+      "waiting_on": null,
+      "wait_needs_a_person": false,
+      "cwd": null,
+      "session_id": "session-1",
+      "run_id": null
+    },
+    "program_status": {
+      "records": [
+        {
+          "id": "job",
+          "state": "Blocked",
+          "kind": null,
+          "progress": 40,
+          "app": null,
+          "title": null,
+          "msg": null,
+          "updated_ms": 18446744073709551615
+        }
+      ],
+      "current": {
+        "id": "job",
+        "state": "Blocked",
+        "kind": null,
+        "progress": 40,
+        "app": null,
+        "title": null,
+        "msg": null,
+        "updated_ms": 18446744073709551615
+      }
+    },
+    "last_hook_at_ms": -1,
+    "tab_id": 2,
+    "tab_position": 1,
+    "tab_name": "agents",
+    "pane_command": "claude --resume",
+    "pane_cwd": "/srv/x"
+  }
+]"##;
+}
+
+#[test]
+fn pane_info_json_is_byte_identical_to_main() {
+    use crate::data::PaneInfo;
+    use pane_info_fixtures::*;
+    use pane_info_goldens::*;
+    for (name, pane, golden) in [
+        ("terminal", terminal(), TERMINAL),
+        ("plugin", plugin(), PLUGIN),
+        ("absent", absent(), ABSENT),
+        ("all set", all_set(), ALL_SET),
+        (
+            "outer differs from content",
+            outer_differs_from_content(),
+            OUTER_DIFFERS_FROM_CONTENT,
+        ),
+    ] {
+        assert_eq!(serde_json::to_string(&pane).unwrap(), golden, "{name}");
+        assert_eq!(
+            serde_json::from_str::<PaneInfo>(golden).unwrap(),
+            pane,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn list_panes_json_is_byte_identical_to_main() {
+    use crate::data::PaneListEntry;
+    use crate::internal_ids::{TabId, TabPosition};
+    let mut entry = PaneListEntry {
+        pane_info: pane_info_fixtures::all_set(),
+        tab_id: TabId::new(2),
+        tab_position: TabPosition::new(1),
+        tab_name: "agents".to_owned(),
+        pane_command: Some("claude --resume".to_owned()),
+        pane_cwd: Some("/srv/x".to_owned()),
+    };
+    // The exact `list-panes --json` path: a pretty-printed slice of entries.
+    assert_eq!(
+        serde_json::to_string_pretty(std::slice::from_ref(&entry)).unwrap(),
+        pane_info_goldens::LIST_PANES_ALL_SET
+    );
+    // `PaneListEntry` flattens `PaneInfo`, and serde cannot read integer map keys back through
+    // `flatten`, so a non-empty pane group does not round-trip today. That predates this
+    // contract; read the golden back with the group emptied.
+    let grouped = "\"index_in_pane_group\": {\n      \"1\": 0,\n      \"3\": 2\n    }";
+    assert!(pane_info_goldens::LIST_PANES_ALL_SET.contains(grouped));
+    let ungrouped =
+        pane_info_goldens::LIST_PANES_ALL_SET.replace(grouped, "\"index_in_pane_group\": {}");
+    entry.pane_info.index_in_pane_group.clear();
+    assert_eq!(
+        serde_json::from_str::<Vec<PaneListEntry>>(&ungrouped).unwrap(),
+        vec![entry]
+    );
+}
+
+#[test]
+fn pane_info_without_defaulted_keys_reads_todays_defaults() {
+    use crate::command::PaneTarget;
+    use crate::data::PaneInfo;
+    use crate::pane_id::PaneId;
+    use crate::position::{Column, ColumnCount, Row, RowCount};
+    // Only the keys today's `PaneInfo` requires, all with non-default values.
+    let json = r#"{"id":5,"is_plugin":true,"is_focused":true,"is_fullscreen":true,"is_floating":true,"is_suppressed":true,"title":"t","exited":true,"is_held":true,"pane_x":1,"pane_content_x":2,"pane_y":3,"pane_content_y":4,"pane_rows":5,"pane_content_rows":6,"pane_columns":7,"pane_content_columns":8,"is_selectable":true,"index_in_pane_group":{"1":0}}"#;
+    let pane: PaneInfo = serde_json::from_str(json).unwrap();
+
+    let mut expected = PaneInfo {
+        id: PaneId::from_legacy(5, true),
+        ..Default::default()
+    };
+    expected.is_focused = true;
+    expected.is_fullscreen = true;
+    expected.is_floating = true;
+    expected.is_suppressed = true;
+    expected.title = "t".to_owned();
+    expected.exited = true;
+    expected.is_held = true;
+    expected.pane_x = Column::new(1);
+    expected.pane_content_x = Column::new(2);
+    expected.pane_y = Row::new(3);
+    expected.pane_content_y = Row::new(4);
+    expected.pane_rows = RowCount::new(5);
+    expected.pane_content_rows = RowCount::new(6);
+    expected.pane_columns = ColumnCount::new(7);
+    expected.pane_content_columns = ColumnCount::new(8);
+    expected.is_selectable = true;
+    expected
+        .index_in_pane_group
+        .insert(crate::internal_ids::ClientId::new(1), 0);
+    assert_eq!(pane, expected);
+
+    // Keys with `#[serde(default)]`.
+    assert!(pane.metadata.is_empty());
+    assert_eq!(pane.pane_tabs, None);
+    assert_eq!(pane.multipane, None);
+    assert!(!pane.is_stack_list_member);
+    assert_eq!(pane.display_title, None);
+    assert_eq!(pane.restart_error, None);
+    assert_eq!(pane.last_agent_session_id, None);
+    assert_eq!(pane.cwd, None);
+    assert_eq!(pane.host, None);
+    assert_eq!(pane.target, PaneTarget::Local);
+    assert_eq!(pane.agent, None);
+    assert!(pane.program_status.is_empty());
+    assert_eq!(pane.last_hook_at_ms, None);
+    // `Option` keys without `#[serde(default)]` are accepted when missing, too.
+    assert_eq!(pane.exit_status, None);
+    assert_eq!(pane.cursor_coordinates_in_pane, None);
+    assert_eq!(pane.terminal_command, None);
+    assert_eq!(pane.plugin_url, None);
+    assert_eq!(pane.default_fg, None);
+    assert_eq!(pane.default_bg, None);
+}
