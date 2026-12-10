@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent::hooks::{hook_state, waiting_detail};
+use crate::hooks::{hook_state, waiting_detail};
 use serde_json::json;
 
 #[test]
@@ -55,7 +55,7 @@ fn translates_pre_tool_use_and_waiting_tools() {
         event.tool_input.as_ref().unwrap()["CommandLine"],
         "cargo test"
     );
-    assert_eq!(hook_state(&event), Some(crate::agent::AgentState::Busy));
+    assert_eq!(hook_state(&event), Some(crate::AgentState::Busy));
 
     let question_payload = json!({
         "hook_event_name": "PreToolUse",
@@ -72,7 +72,7 @@ fn translates_pre_tool_use_and_waiting_tools() {
     let event = to_hook_event(&question_payload);
     assert_eq!(event.hook_event_name, "PreToolUse");
     assert_eq!(event.tool_name.as_deref(), Some("ask_question"));
-    assert_eq!(hook_state(&event), Some(crate::agent::AgentState::Waiting));
+    assert_eq!(hook_state(&event), Some(crate::AgentState::Waiting));
     assert_eq!(
         waiting_detail(&event).as_deref(),
         Some("Proceed with refactor?")
@@ -107,8 +107,8 @@ fn translates_stop_success_and_failure() {
     assert_eq!(event.hook_event_name, "Stop");
     assert_eq!(event.agy_turn_complete, None);
     assert_eq!(
-        crate::agent::hooks::hook_state_for("agy", &event),
-        Some(crate::agent::AgentState::Busy)
+        crate::hooks::hook_state_for("agy", &event),
+        Some(crate::AgentState::Busy)
     );
 
     let confirmed_payload = json!({
@@ -122,8 +122,8 @@ fn translates_stop_success_and_failure() {
     assert_eq!(confirmed_event.hook_event_name, "Stop");
     assert_eq!(confirmed_event.agy_turn_complete, Some(true));
     assert_eq!(
-        crate::agent::hooks::hook_state_for("agy", &confirmed_event),
-        Some(crate::agent::AgentState::Idle)
+        crate::hooks::hook_state_for("agy", &confirmed_event),
+        Some(crate::AgentState::Idle)
     );
 
     let err_payload = json!({
@@ -136,7 +136,7 @@ fn translates_stop_success_and_failure() {
     assert_eq!(event.hook_event_name, "StopFailure");
     assert_eq!(event.message.as_deref(), Some("context deadline exceeded"));
     assert_eq!(
-        crate::agent::hooks::hook_state_for("agy", &event),
-        Some(crate::agent::AgentState::Idle)
+        crate::hooks::hook_state_for("agy", &event),
+        Some(crate::AgentState::Idle)
     );
 }

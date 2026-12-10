@@ -361,7 +361,7 @@ impl AgentThemeSnapshot {
 }
 
 #[cfg(test)]
-#[path = "unit/theme_tests.rs"]
+#[path = "unit/agent_theme_tests.rs"]
 mod tests;
 
 impl std::fmt::Display for AgentThemeMapping {

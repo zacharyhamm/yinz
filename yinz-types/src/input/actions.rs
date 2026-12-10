@@ -980,3 +980,7 @@ impl From<OnForceClose> for Action {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "unit/actions_tests.rs"]
+mod actions_tests;

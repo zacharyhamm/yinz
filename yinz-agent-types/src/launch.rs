@@ -1,9 +1,9 @@
 //! Version two managed launches. Prompt acknowledgement is deliberately independent.
 use super::{control::AgentPlacement, AgentLaunchResources, AgentSpawnSpec, SpawnedAgent};
-use crate::{internal_ids::TabId, pane_id::PaneId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
+use yinz_core::{internal_ids::TabId, pane_id::PaneId};
 
 pub const CAPABILITY: &str = "agent-launch-transaction-v2";
 /// Advertised in `AgentResponse::launch_features` when launches accept `LaunchRequest::metadata`.
@@ -24,7 +24,7 @@ pub struct LaunchRequest {
     /// Entries written to the new pane when it is placed. An empty map is not serialized, so
     /// the digests of requests without metadata are unchanged.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub metadata: crate::data::PaneMetadataMap,
+    pub metadata: yinz_core::pane_metadata::PaneMetadataMap,
 }
 
 impl LaunchRequest {
@@ -75,7 +75,7 @@ impl LaunchRequest {
         if self.metadata.keys().any(String::is_empty) {
             return Err("pane metadata keys must not be empty".into());
         }
-        crate::data::pane_metadata_bytes(&self.metadata)
+        yinz_core::pane_metadata::pane_metadata_bytes(&self.metadata)
             .map(drop)
             .map_err(str::to_owned)
     }

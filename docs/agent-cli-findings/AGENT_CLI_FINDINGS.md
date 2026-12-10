@@ -465,7 +465,7 @@ interactive-mode equivalence, or reconnect behavior.
 
 #### Why current transport is insufficient
 
-- `yinz-types/src/agent/hooks.rs`: the inline reporter exits successfully if
+- `yinz-agent-types/src/hooks.rs`: the inline reporter exits successfully if
   `yinz` is absent; generated handlers do not request onFailure blocking.
   Oversized broadcasts discard `tool_response`. The new pruning
   characterization proves that a nested launch's success and revived ID vanish

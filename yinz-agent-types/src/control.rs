@@ -4,7 +4,6 @@ use super::{
     hook_model::AgentHook, provider::AgentInput, AgentEvent, AgentInfo, AgentSpawnSpec, AgentState,
     HookEvent, SpawnedAgent,
 };
-use crate::{keys::KeyWithModifier, pane_id::PaneId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,6 +11,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
 };
+use yinz_core::{keys::KeyWithModifier, pane_id::PaneId};
 
 pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 pub const MAX_TIMEOUT_MS: u64 = 86_400_000;
@@ -35,13 +35,13 @@ pub fn validate_submission_id(value: &str) -> Result<(), &'static str> {
 pub enum AgentPlacement {
     #[default]
     Automatic,
-    Tab(crate::internal_ids::TabId),
+    Tab(yinz_core::internal_ids::TabId),
     NewTab(Option<String>),
-    Suppressed(Option<crate::internal_ids::TabId>),
+    Suppressed(Option<yinz_core::internal_ids::TabId>),
     ControllerStack(PaneId),
     NewTabInGroup(u32),
     ControllerRef {
-        reference: crate::internal_ids::SupervisorId,
+        reference: yinz_core::internal_ids::SupervisorId,
         stack: bool,
     },
 }
@@ -89,12 +89,12 @@ impl AgentPlacement {
                 return Err("suppressed and new_tab are mutually exclusive");
             }
             return Ok(Self::Suppressed(
-                existing.map(crate::internal_ids::TabId::new),
+                existing.map(yinz_core::internal_ids::TabId::new),
             ));
         }
         let placement = match (existing, new) {
             (Some(_), Some(_)) => return Err("tab and new_tab are mutually exclusive"),
-            (Some(id), None) => Self::Tab(crate::internal_ids::TabId::new(id)),
+            (Some(id), None) => Self::Tab(yinz_core::internal_ids::TabId::new(id)),
             (None, Some(name)) => Self::NewTab(name),
             (None, None) => Self::Automatic,
         };
@@ -161,7 +161,7 @@ pub enum WebTerminalInput {
 
 impl WebTerminalInput {
     pub fn validate(&self) -> Result<(), &'static str> {
-        use crate::keys::BareKey;
+        use yinz_core::keys::BareKey;
         match self {
             Self::Bytes(data) | Self::Mouse { mouse: data }
                 if data.is_empty() || data.len() > 32768 =>
@@ -435,17 +435,17 @@ pub enum AgentRequest {
         provider: String,
     },
     CaptureController {
-        pane_ref: crate::internal_ids::SupervisorId,
+        pane_ref: yinz_core::internal_ids::SupervisorId,
         pane_id: PaneId,
     },
     // Older servers ignore unknown struct fields. A distinct wire tag prevents
     // them from enqueueing a notification after its deadline.
     #[serde(rename = "NotifyIfYieldedBefore")]
     NotifyIfYielded {
-        pane_ref: crate::internal_ids::SupervisorId,
+        pane_ref: yinz_core::internal_ids::SupervisorId,
         target: ControllerTarget,
         expected: ControllerYield,
-        expires_at_unix_ms: crate::units::UnixMillis,
+        expires_at_unix_ms: yinz_core::units::UnixMillis,
         message: String,
     },
     CloseoutSupport,
@@ -824,11 +824,11 @@ pub struct AgentStatus {
     #[serde(with = "pane_string")]
     pub pane_id: PaneId,
     pub session: String,
-    pub host_id: crate::internal_ids::HostId,
-    pub tab_id: Option<crate::internal_ids::TabId>,
+    pub host_id: yinz_core::internal_ids::HostId,
+    pub tab_id: Option<yinz_core::internal_ids::TabId>,
     #[serde(default)]
     pub is_suppressed: bool,
-    pub target: crate::command::PaneTarget,
+    pub target: yinz_core::command::PaneTarget,
     pub agent: AgentInfo,
     /// Reported presentation only, never completion evidence.
     #[serde(

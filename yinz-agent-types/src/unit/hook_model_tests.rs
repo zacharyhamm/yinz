@@ -1,8 +1,8 @@
 use super::*;
-use crate::agent::claude_notifications::{Launch, Source, TaskKind};
-use crate::agent::claude_permissions::Status;
-use crate::agent::tool_capture::Payload;
-use crate::agent::{HookEvent, HOOK_BROADCAST_MAX_BYTES};
+use crate::claude_notifications::{Launch, Source, TaskKind};
+use crate::claude_permissions::Status;
+use crate::tool_capture::Payload;
+use crate::{HookEvent, HOOK_BROADCAST_MAX_BYTES};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeSet;

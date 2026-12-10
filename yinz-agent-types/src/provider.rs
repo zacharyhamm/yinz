@@ -1,11 +1,11 @@
 //! Agent behavior registered by plugins and shared with host and guest callers.
-use crate::keys::KeyWithModifier;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Component, Path},
     sync::{Arc, LazyLock, RwLock},
 };
+use yinz_core::keys::KeyWithModifier;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

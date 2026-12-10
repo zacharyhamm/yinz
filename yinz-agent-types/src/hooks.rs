@@ -170,7 +170,7 @@ pub fn claude_prompt_hook(command: &str) -> Value {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentEvent {
     /// The terminal pane the agent runs in.
-    pub pane_id: crate::internal_ids::TerminalId,
+    pub pane_id: yinz_core::internal_ids::TerminalId,
     /// `claude`, `codex`, … as the report named it.
     pub kind: String,
     /// The agent's own name for the event: `SessionStart`, `UserPromptSubmit`, `Stop`, …
@@ -198,7 +198,7 @@ impl AgentEvent {
     /// record cannot disagree about what the event meant - and keep `json` as it arrived.
     pub fn from_hook(
         kind: &str,
-        pane_id: crate::internal_ids::TerminalId,
+        pane_id: yinz_core::internal_ids::TerminalId,
         event: &HookEvent,
         json: String,
     ) -> Self {
@@ -699,7 +699,7 @@ pub struct HookEvent {
         skip_serializing_if = "Option::is_none"
     )]
     pub agy_turn_complete: Option<bool>,
-    /// [`crate::agent::control::prompt_sha256`] of the prompt, taken before pruning.
+    /// [`crate::control::prompt_sha256`] of the prompt, taken before pruning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_sha256: Option<String>,
     /// Bridge selection announcement; only verified idle Codex conversations may bootstrap readiness.
@@ -899,12 +899,12 @@ impl HookEvent {
         if let Some(whole) = source.prompt_text().map(str::to_owned) {
             let prompt = source.prompt.get_or_insert_with(PromptPayload::default);
             if prompt.prompt_sha256.get().is_none() {
-                prompt.prompt_sha256 = HookField::Set(crate::agent::control::prompt_sha256(&whole));
+                prompt.prompt_sha256 = HookField::Set(crate::control::prompt_sha256(&whole));
             }
             // Unwrapped before it is cut: a cut can drop a collapsed paste's closer, and an
             // opener with no closer stays in the prompt readers show.
             prompt.prompt =
-                HookField::Set(crate::agent::control::unwrap_pasted_content(&whole).into_owned());
+                HookField::Set(crate::control::unwrap_pasted_content(&whole).into_owned());
         }
         let candidate = |budget: usize| {
             let pruned = HookEvent::from(&source.pruned_to(budget));

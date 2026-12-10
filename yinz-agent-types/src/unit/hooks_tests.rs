@@ -1,36 +1,6 @@
 use super::*;
 
 #[test]
-fn worker_hooks_only_broadcast_without_a_parent_state_change() {
-    for kind in ["claude", "codex", "muse"] {
-        for name in [
-            "SubagentStart",
-            "SubagentStop",
-            "Stop",
-            "SessionEnd",
-            "SessionStart",
-        ] {
-            let mut event = event(name);
-            if !matches!(name, "SubagentStart" | "SubagentStop") {
-                event.agent_id = Some("worker".into());
-                event.source = Some("startup".into());
-            }
-            assert!(matches!(hook_outcome(kind, &event), HookOutcome::Nothing));
-            let actions = crate::input::actions::hook_report_actions(
-                kind,
-                crate::pane_id::PaneId::Terminal(crate::internal_ids::TerminalId::new(9)),
-                &event,
-                serde_json::to_string(&event).unwrap(),
-            );
-            assert!(
-                matches!(actions.as_slice(), [crate::input::actions::Action::AgentEvent(event)]
-                    if event.hook == name)
-            );
-        }
-    }
-}
-
-#[test]
 fn the_hook_settings_wire_every_event_to_the_command() {
     let settings = claude_hook_settings("yinz action agent-report --hook-json");
     let hooks = settings["hooks"].as_object().unwrap();
@@ -465,7 +435,7 @@ fn claude_compaction_preserves_state_without_claiming_a_turn_boundary() {
             assert_eq!(hook_outcome("claude", &hook), HookOutcome::Nothing);
             let broadcast = AgentEvent::from_hook(
                 "claude",
-                crate::internal_ids::TerminalId::new(7),
+                yinz_core::internal_ids::TerminalId::new(7),
                 &hook,
                 raw.to_string(),
             );
@@ -592,7 +562,7 @@ fn claude_permission_evaluation_stays_busy_until_a_prompt_notification() {
         let raw = serde_json::to_string(&request).unwrap();
         let broadcast = AgentEvent::from_hook(
             "claude",
-            crate::internal_ids::TerminalId::new(7),
+            yinz_core::internal_ids::TerminalId::new(7),
             &request,
             raw.clone(),
         );
@@ -655,7 +625,7 @@ fn claude_permission_evaluation_stays_busy_until_a_prompt_notification() {
                 }
                 let broadcast = AgentEvent::from_hook(
                     "claude",
-                    crate::internal_ids::TerminalId::new(7),
+                    yinz_core::internal_ids::TerminalId::new(7),
                     &prompt,
                     serde_json::to_string(&prompt).unwrap(),
                 );
@@ -1083,7 +1053,7 @@ fn a_typed_events_prose_is_bounded_like_its_raw_json() {
     let json = serde_json::to_string(&stop).expect("the event serializes");
     let typed = AgentEvent::from_hook(
         "claude",
-        crate::internal_ids::TerminalId::new(7),
+        yinz_core::internal_ids::TerminalId::new(7),
         &stop,
         json,
     );
@@ -1108,7 +1078,7 @@ fn a_typed_events_prose_is_bounded_like_its_raw_json() {
     let json = serde_json::to_string(&small).expect("the event serializes");
     let typed = AgentEvent::from_hook(
         "claude",
-        crate::internal_ids::TerminalId::new(7),
+        yinz_core::internal_ids::TerminalId::new(7),
         &small,
         json.clone(),
     );
@@ -1183,7 +1153,7 @@ fn hook_json_boundaries_and_full_prompt_identity() {
         assert_eq!(bounded.agy_turn_complete, hook.agy_turn_complete);
         assert_eq!(
             bounded.prompt_sha256,
-            Some(crate::agent::control::prompt_sha256(&prompt))
+            Some(crate::control::prompt_sha256(&prompt))
         );
         let arrived: HookEvent = serde_json::from_str(&raw).unwrap();
         assert_eq!(&arrived, bounded.as_ref());
@@ -1218,7 +1188,7 @@ fn an_oversize_collapsed_paste_is_unwrapped_before_it_is_cut() {
     let body = "x\n".repeat(HOOK_BROADCAST_MAX_BYTES);
     let prompt = format!(
         "{} \n\n<pasted_content id=\"8c9e\">\n{body}\n</pasted_content id=\"8c9e\">\n",
-        crate::agent::control::PASTE_LEAD_IN
+        crate::control::PASTE_LEAD_IN
     );
     let hook = HookEvent {
         prompt: Some(prompt.clone()),
@@ -1228,12 +1198,12 @@ fn an_oversize_collapsed_paste_is_unwrapped_before_it_is_cut() {
     assert!(raw.len() <= HOOK_BROADCAST_MAX_BYTES);
     let kept = bounded.prompt.as_deref().unwrap();
     assert!(!kept.contains("pasted_content"));
-    let submitted = crate::agent::control::submitted_prompt(kept);
+    let submitted = crate::control::submitted_prompt(kept);
     assert!(submitted.len() > 8192);
     assert!(body.starts_with(submitted.as_ref()));
     assert_eq!(
         bounded.prompt_sha256,
-        Some(crate::agent::control::prompt_sha256(&prompt))
+        Some(crate::control::prompt_sha256(&prompt))
     );
 }
 
@@ -1484,7 +1454,7 @@ fn recovered_claude_prompt_metadata_survives_serialization_and_pruning() {
 
 #[test]
 fn notification_identity_is_never_truncated_and_transfer_retains_remaining_budget() {
-    use crate::agent::claude_notifications::*;
+    use crate::claude_notifications::*;
     let mut hook = HookEvent {
         claude_notifications: Some(Evidence {
             launches: vec![Launch {
@@ -1537,7 +1507,7 @@ fn notification_identity_is_never_truncated_and_transfer_retains_remaining_budge
     assert!(!transferred.active());
     assert!(!transferred.launches[0].settled);
     assert!(transferred.launches[0].unavailable);
-    let old: crate::agent::tracking::ClaudeActivity = serde_json::from_value(serde_json::json!({
+    let old: crate::tracking::ClaudeActivity = serde_json::from_value(serde_json::json!({
         "parent":null, "turns":{}, "sequence":0, "message_sequence":0}))
     .unwrap();
     assert!(!old.obligations.active());
@@ -1562,7 +1532,7 @@ fn notification_identity_is_never_truncated_and_transfer_retains_remaining_budge
 
 #[test]
 fn reordered_notification_answer_dependency_survives_handoff_and_old_payloads() {
-    use crate::agent::claude_notifications::{Answer, Pending};
+    use crate::claude_notifications::{Answer, Pending};
     let old: Answer = serde_json::from_value(serde_json::json!({
         "prompt":"human", "sequence":1, "text":"ordinary"
     }))
@@ -1583,7 +1553,7 @@ fn reordered_notification_answer_dependency_survives_handoff_and_old_payloads() 
 
 #[test]
 fn notification_observation_loss_and_native_wait_have_independent_handoff_lifetimes() {
-    use crate::agent::tracking::ClaudeNotification;
+    use crate::tracking::ClaudeNotification;
     let old: ClaudeNotification = serde_json::from_value(serde_json::json!({
         "waiting": null, "permission_revision": 17
     }))
@@ -1601,7 +1571,7 @@ fn notification_observation_loss_and_native_wait_have_independent_handoff_lifeti
 
 #[test]
 fn claude_permission_status_is_bounded_input_evidence_without_parent_state() {
-    use crate::agent::{
+    use crate::{
         claude_notifications::Source,
         claude_permissions::{Sample, Status, DETAIL, EVENT},
     };
@@ -1639,7 +1609,7 @@ fn claude_permission_status_is_bounded_input_evidence_without_parent_state() {
 
 #[test]
 fn claude_permission_watermark_fences_reordered_release_loss_and_cancel() {
-    use crate::agent::{
+    use crate::{
         claude_notifications::Source,
         claude_permissions::{Overlay, Sample, Status, LEASE_MS},
     };

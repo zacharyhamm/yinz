@@ -3,15 +3,16 @@ name = "yinz-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Identities and shared key, coordinate, geometry and value types for Yinz"
+description = "Identities, shared key, coordinate, geometry and value types, and style and agent theme models for Yinz"
 
 [lints]
 workspace = true
 
-# No workspace crates: everything here is a low-churn identity or value type that leaves such as
-# the key codec, the terminal graphics engine and `yinz-errors` can link without the rest of
-# `yinz-types`. External crates are fine.
+# No workspace crates: everything here is a low-churn identity, value type or style and theme
+# model that leaves such as the key codec, the terminal graphics engine and `yinz-errors` can link
+# without the rest of `yinz-types` or the agent contracts. External crates are fine.
 [dependencies]
+colorsys = { version = "0.6.5", default-features = false, features = ["std"] }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

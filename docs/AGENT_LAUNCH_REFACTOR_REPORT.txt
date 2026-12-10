@@ -58,7 +58,7 @@ state migrations must retain the optional AgentState.launch* fields. Launch
 receipts do not replace task/prompt/approval/conversation/submission correlation.
 
 Principal affected source areas:
-- yinz-types/src/agent/{control,launch}.rs: versioned request, receipt, identity,
+- yinz-agent-types/src/{control,launch}.rs: versioned request, receipt, identity,
   reason, process, disposition, and resource contracts.
 - yinz-bus/src/agent_launch.rs and route/screen/pty/pty_writer contracts: shared
   coordinator runtime, one-use gate, typed decisions, and acknowledgements.

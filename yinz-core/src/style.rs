@@ -198,7 +198,7 @@ impl Default for ApplicationBaseline {
 pub struct Style {
     // Renderer policy is carried by Options, not the plugin styling contract.
     #[serde(skip)]
-    pub agent_theme_mapping: crate::agent::theme::AgentThemeMapping,
+    pub agent_theme_mapping: crate::agent_theme::AgentThemeMapping,
     /// Server-owned color-query answers; never part of the plugin contract.
     #[serde(skip)]
     pub application: ApplicationBaseline,

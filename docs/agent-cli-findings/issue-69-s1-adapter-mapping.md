@@ -199,7 +199,7 @@ for the demonstrated subset **if** normalization runs before generic pruning:
   fields suffice at ingress; extract typed internal identity facts there.
 - Preserve those facts across `HookEvent::pruned_to` and forwarding. Today
   `background_tasks` is not a typed HookEvent field, and `pruned_to` drops
-  `tool_response` (`yinz-types/src/agent/hooks.rs:826`). Small raw JSON preserves
+  `tool_response` (`yinz-agent-types/src/hooks.rs:826`). Small raw JSON preserves
   unknown fields; oversized raw reserialization loses them. Archive
   `tool_capture` previews are bounded/redacted prose, not an authoritative ID
   channel (`yinz-runtime/src/agent/hooks.rs:24`). Never recover IDs from a cut

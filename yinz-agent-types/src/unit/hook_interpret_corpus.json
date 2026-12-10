@@ -3,7 +3,7 @@
     "name": "interp-ask-header-equals-question",
     "provider": "claude",
     "kind": "questions",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_question_reaches_the_history_whole_while_the_toast_keeps_its_line",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_question_reaches_the_history_whole_while_the_toast_keeps_its_line",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -31,7 +31,7 @@
     "name": "interp-ask-header-only-bare-options",
     "provider": "claude",
     "kind": "questions",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_question_reaches_the_history_whole_while_the_toast_keeps_its_line",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_question_reaches_the_history_whole_while_the_toast_keeps_its_line",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -55,7 +55,7 @@
     "name": "interp-ask-two-questions",
     "provider": "claude",
     "kind": "questions",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_question_reaches_the_history_whole_while_the_toast_keeps_its_line",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_question_reaches_the_history_whole_while_the_toast_keeps_its_line",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -94,7 +94,7 @@
     "name": "interp-codex-request-user-input",
     "provider": "codex",
     "kind": "questions",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_question_reaches_the_history_whole_while_the_toast_keeps_its_line",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_question_reaches_the_history_whole_while_the_toast_keeps_its_line",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -114,7 +114,7 @@
     "name": "interp-agy-ask-question-blank",
     "provider": "agy",
     "kind": "questions",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::an_unreadable_question_falls_back_to_the_one_line_detail",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::an_unreadable_question_falls_back_to_the_one_line_detail",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -133,7 +133,7 @@
     "name": "interp-ask-malformed-questions",
     "provider": "claude",
     "kind": "questions",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::an_unreadable_question_falls_back_to_the_one_line_detail",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::an_unreadable_question_falls_back_to_the_one_line_detail",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -147,7 +147,7 @@
     "name": "interp-ask-long-control-question",
     "provider": "claude",
     "kind": "questions",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_names_what_it_is_waiting_for",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_names_what_it_is_waiting_for",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -166,7 +166,7 @@
     "name": "interp-exit-plan-mode-long-plan",
     "provider": "claude",
     "kind": "plan",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_prune_keeps_a_plan_at_length_and_still_cuts_an_argument",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_prune_keeps_a_plan_at_length_and_still_cuts_an_argument",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -188,7 +188,7 @@
     "name": "interp-permission-exit-plan-mode",
     "provider": "claude",
     "kind": "plan",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_permission_evaluation_stays_busy_until_a_prompt_notification",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::claude_permission_evaluation_stays_busy_until_a_prompt_notification",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -203,7 +203,7 @@
     "name": "interp-hint-read",
     "provider": "claude",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -217,7 +217,7 @@
     "name": "interp-hint-edit-long-name",
     "provider": "claude",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -232,7 +232,7 @@
     "name": "interp-hint-write-relative",
     "provider": "claude",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -247,7 +247,7 @@
     "name": "interp-hint-notebook-edit",
     "provider": "claude",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -261,7 +261,7 @@
     "name": "interp-hint-read-root",
     "provider": "claude",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -275,7 +275,7 @@
     "name": "interp-hint-read-no-path",
     "provider": "claude",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -289,7 +289,7 @@
     "name": "interp-hint-view-file",
     "provider": "agy",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -303,7 +303,7 @@
     "name": "interp-hint-write-to-file",
     "provider": "agy",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -317,7 +317,7 @@
     "name": "interp-hint-replace-file-content-controls",
     "provider": "agy",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -331,7 +331,7 @@
     "name": "interp-hint-run-command",
     "provider": "agy",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -345,7 +345,7 @@
     "name": "interp-hint-bash-controls",
     "provider": "claude",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -359,7 +359,7 @@
     "name": "interp-hint-bash-blank-command",
     "provider": "claude",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -373,7 +373,7 @@
     "name": "interp-hint-bash-no-input",
     "provider": "claude",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -384,7 +384,7 @@
     "name": "interp-hint-bash-long-program",
     "provider": "codex",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -398,7 +398,7 @@
     "name": "interp-hint-tool-name-whitespace",
     "provider": "claude",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -412,7 +412,7 @@
     "name": "interp-hint-tool-name-empty",
     "provider": "claude",
     "kind": "hint",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -426,7 +426,7 @@
     "name": "interp-notification-elicitation-dialog",
     "provider": "claude",
     "kind": "notification",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
     "flat": {
       "hook_event_name": "Notification",
       "session_id": "conversation",
@@ -438,7 +438,7 @@
     "name": "interp-notification-elicitation-url-dialog",
     "provider": "claude",
     "kind": "notification",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
     "flat": {
       "hook_event_name": "Notification",
       "session_id": "conversation",
@@ -450,7 +450,7 @@
     "name": "interp-notification-idle-prompt",
     "provider": "claude",
     "kind": "notification",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
     "flat": {
       "hook_event_name": "Notification",
       "session_id": "conversation",
@@ -462,7 +462,7 @@
     "name": "interp-notification-agent-needs-input",
     "provider": "claude",
     "kind": "notification",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
     "flat": {
       "hook_event_name": "Notification",
       "session_id": "conversation",
@@ -474,7 +474,7 @@
     "name": "interp-notification-auth-success",
     "provider": "claude",
     "kind": "notification",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
     "flat": {
       "hook_event_name": "Notification",
       "session_id": "conversation",
@@ -486,7 +486,7 @@
     "name": "interp-notification-permission-active",
     "provider": "claude",
     "kind": "notification",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_permission_watermark_fences_reordered_release_loss_and_cancel",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::claude_permission_watermark_fences_reordered_release_loss_and_cancel",
     "flat": {
       "hook_event_name": "Notification",
       "session_id": "conversation",
@@ -507,7 +507,7 @@
     "name": "interp-notification-permission-inactive",
     "provider": "claude",
     "kind": "notification",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_permission_watermark_fences_reordered_release_loss_and_cancel",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::claude_permission_watermark_fences_reordered_release_loss_and_cancel",
     "flat": {
       "hook_event_name": "Notification",
       "session_id": "conversation",
@@ -528,7 +528,7 @@
     "name": "interp-permission-status-inactive",
     "provider": "claude",
     "kind": "notification",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_permission_status_is_bounded_input_evidence_without_parent_state",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::claude_permission_status_is_bounded_input_evidence_without_parent_state",
     "flat": {
       "hook_event_name": "ClaudePermissionStatus",
       "session_id": "conversation",
@@ -547,7 +547,7 @@
     "name": "interp-notification-message-controls",
     "provider": "claude",
     "kind": "notification",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_names_what_it_is_waiting_for",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_names_what_it_is_waiting_for",
     "flat": {
       "hook_event_name": "Notification",
       "session_id": "conversation",
@@ -559,7 +559,7 @@
     "name": "interp-permission-bypass-claude",
     "provider": "claude",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -575,7 +575,7 @@
     "name": "interp-permission-bypass-codex",
     "provider": "codex",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -591,7 +591,7 @@
     "name": "interp-permission-dont-ask-claude",
     "provider": "claude",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -607,7 +607,7 @@
     "name": "interp-permission-dont-ask-codex",
     "provider": "codex",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -623,7 +623,7 @@
     "name": "interp-permission-auto-claude",
     "provider": "claude",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -639,7 +639,7 @@
     "name": "interp-permission-auto-codex",
     "provider": "codex",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -655,7 +655,7 @@
     "name": "interp-permission-accept-edits-edit-claude",
     "provider": "claude",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -671,7 +671,7 @@
     "name": "interp-permission-accept-edits-edit-codex",
     "provider": "codex",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -687,7 +687,7 @@
     "name": "interp-permission-accept-edits-bash-claude",
     "provider": "claude",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -703,7 +703,7 @@
     "name": "interp-permission-accept-edits-bash-codex",
     "provider": "codex",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -719,7 +719,7 @@
     "name": "interp-permission-default-auto-review-claude",
     "provider": "claude",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -736,7 +736,7 @@
     "name": "interp-permission-default-auto-review-codex",
     "provider": "codex",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -753,7 +753,7 @@
     "name": "interp-permission-no-mode-claude",
     "provider": "claude",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -768,7 +768,7 @@
     "name": "interp-permission-no-mode-codex",
     "provider": "codex",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -783,7 +783,7 @@
     "name": "interp-permission-plan-write-claude",
     "provider": "claude",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -799,7 +799,7 @@
     "name": "interp-permission-plan-write-codex",
     "provider": "codex",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -815,7 +815,7 @@
     "name": "interp-permission-ask-user-question-claude",
     "provider": "claude",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -831,7 +831,7 @@
     "name": "interp-permission-ask-user-question-codex",
     "provider": "codex",
     "kind": "permission",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -847,7 +847,7 @@
     "name": "interp-elicitation-permission-prompt",
     "provider": "claude",
     "kind": "elicitation",
-    "origin": "yinz-types/src/agent/hooks.rs hook_wait_reason",
+    "origin": "yinz-agent-types/src/hooks.rs hook_wait_reason",
     "flat": {
       "hook_event_name": "Elicitation",
       "session_id": "conversation",
@@ -859,7 +859,7 @@
     "name": "interp-pi-elicitation-input",
     "provider": "pi",
     "kind": "elicitation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::pi_dialog_before_submit_needs_input_without_acknowledging",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::pi_dialog_before_submit_needs_input_without_acknowledging",
     "flat": {
       "hook_event_name": "Elicitation",
       "session_id": "conversation",
@@ -871,7 +871,7 @@
     "name": "interp-pi-elicitation-permission",
     "provider": "pi",
     "kind": "elicitation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::pi_dialog_before_submit_needs_input_without_acknowledging",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::pi_dialog_before_submit_needs_input_without_acknowledging",
     "flat": {
       "hook_event_name": "Elicitation",
       "session_id": "conversation",
@@ -883,7 +883,7 @@
     "name": "interp-pi-elicitation-confirm",
     "provider": "pi",
     "kind": "elicitation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::pi_dialog_before_submit_needs_input_without_acknowledging",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::pi_dialog_before_submit_needs_input_without_acknowledging",
     "flat": {
       "hook_event_name": "Elicitation",
       "session_id": "conversation",
@@ -895,7 +895,7 @@
     "name": "interp-pi-elicitation-with-turn",
     "provider": "pi",
     "kind": "elicitation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::pi_requires_matching_prompt_conversation_and_turn",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::pi_requires_matching_prompt_conversation_and_turn",
     "flat": {
       "hook_event_name": "Elicitation",
       "session_id": "conversation",
@@ -908,7 +908,7 @@
     "name": "interp-pi-elicitation-result-idle",
     "provider": "pi",
     "kind": "elicitation",
-    "origin": "yinz-types/src/agent/hooks.rs hook_state_for",
+    "origin": "yinz-agent-types/src/hooks.rs hook_state_for",
     "flat": {
       "hook_event_name": "ElicitationResult",
       "session_id": "conversation",
@@ -920,7 +920,7 @@
     "name": "interp-pi-post-compact-idle",
     "provider": "pi",
     "kind": "elicitation",
-    "origin": "yinz-types/src/agent/hooks.rs hook_state_for",
+    "origin": "yinz-agent-types/src/hooks.rs hook_state_for",
     "flat": {
       "hook_event_name": "PostCompact",
       "session_id": "conversation",
@@ -931,7 +931,7 @@
     "name": "interp-pi-submit",
     "provider": "pi",
     "kind": "event",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::pi_requires_matching_prompt_conversation_and_turn",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::pi_requires_matching_prompt_conversation_and_turn",
     "flat": {
       "hook_event_name": "UserPromptSubmit",
       "session_id": "conversation",
@@ -943,7 +943,7 @@
     "name": "interp-claude-stop-complete-answered",
     "provider": "claude",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -957,7 +957,7 @@
     "name": "interp-claude-stop-interrupted",
     "provider": "claude",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -971,7 +971,7 @@
     "name": "interp-claude-stop-interrupted-answered",
     "provider": "claude",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -986,7 +986,7 @@
     "name": "interp-claude-stop-complete-interrupted",
     "provider": "claude",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -1000,7 +1000,7 @@
     "name": "interp-claude-stop-complete-background",
     "provider": "claude",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -1014,7 +1014,7 @@
     "name": "interp-claude-stop-complete-foreground",
     "provider": "claude",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -1028,7 +1028,7 @@
     "name": "interp-claude-stop-incomplete",
     "provider": "claude",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -1041,7 +1041,7 @@
     "name": "interp-claude-stop-archive-only",
     "provider": "claude",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -1055,7 +1055,7 @@
     "name": "interp-claude-stop-worker-interrupted",
     "provider": "claude",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -1070,7 +1070,7 @@
     "name": "interp-claude-stop-other-prompt",
     "provider": "claude",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -1083,7 +1083,7 @@
     "name": "interp-agy-stop-complete",
     "provider": "agy",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::agy_stop_confirmation_failure_returns_status_unavailable",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::agy_stop_confirmation_failure_returns_status_unavailable",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -1095,7 +1095,7 @@
     "name": "interp-agy-stop-incomplete",
     "provider": "agy",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::agy_stop_confirmation_failure_returns_status_unavailable",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::agy_stop_confirmation_failure_returns_status_unavailable",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -1107,7 +1107,7 @@
     "name": "interp-agy-continuation-no-prompt-id",
     "provider": "agy",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::agy_continuation_invocation_is_treated_as_progress_not_prompt_acceptance",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::agy_continuation_invocation_is_treated_as_progress_not_prompt_acceptance",
     "flat": {
       "hook_event_name": "PreInvocation",
       "session_id": "conversation",
@@ -1118,7 +1118,7 @@
     "name": "interp-claude-stop-failure",
     "provider": "claude",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::claude_failure_requires_the_acknowledged_prompt_identity",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::claude_failure_requires_the_acknowledged_prompt_identity",
     "flat": {
       "hook_event_name": "StopFailure",
       "session_id": "conversation",
@@ -1130,7 +1130,7 @@
     "name": "interp-codex-interrupt",
     "provider": "codex",
     "kind": "turn-end",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
     "flat": {
       "hook_event_name": "Interrupt",
       "session_id": "conversation",
@@ -1141,7 +1141,7 @@
     "name": "interp-worker-ask-user-question",
     "provider": "claude",
     "kind": "worker",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::worker_human_waits_match_the_parent_without_acknowledging_it",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::worker_human_waits_match_the_parent_without_acknowledging_it",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -1161,7 +1161,7 @@
     "name": "interp-worker-permission-request",
     "provider": "codex",
     "kind": "worker",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::worker_human_waits_match_the_parent_without_acknowledging_it",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::worker_human_waits_match_the_parent_without_acknowledging_it",
     "flat": {
       "hook_event_name": "PermissionRequest",
       "session_id": "conversation",
@@ -1177,7 +1177,7 @@
     "name": "interp-subagent-stop-no-agent-id",
     "provider": "claude",
     "kind": "worker",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::worker_hooks_only_broadcast_without_a_parent_state_change",
+    "origin": "yinz-types/src/input/unit/actions_tests.rs::worker_hooks_only_broadcast_without_a_parent_state_change",
     "flat": {
       "hook_event_name": "SubagentStop",
       "session_id": "conversation",
@@ -1188,7 +1188,7 @@
     "name": "interp-claude-submit-recovered",
     "provider": "claude",
     "kind": "observation",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::recovered_claude_prompt_metadata_survives_serialization_and_pruning",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::recovered_claude_prompt_metadata_survives_serialization_and_pruning",
     "flat": {
       "hook_event_name": "UserPromptSubmit",
       "session_id": "conversation",
@@ -1201,7 +1201,7 @@
     "name": "interp-claude-stop-recovered",
     "provider": "claude",
     "kind": "observation",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::recovered_claude_prompt_metadata_survives_serialization_and_pruning",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::recovered_claude_prompt_metadata_survives_serialization_and_pruning",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -1214,7 +1214,7 @@
     "name": "interp-claude-submit-task-notification",
     "provider": "claude",
     "kind": "observation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::task_notifications_are_recognized_only_at_the_start_of_a_claude_prompt",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::task_notifications_are_recognized_only_at_the_start_of_a_claude_prompt",
     "flat": {
       "hook_event_name": "UserPromptSubmit",
       "session_id": "conversation",
@@ -1226,7 +1226,7 @@
     "name": "interp-claude-submit-inner-task-notification",
     "provider": "claude",
     "kind": "observation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::task_notifications_are_recognized_only_at_the_start_of_a_claude_prompt",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::task_notifications_are_recognized_only_at_the_start_of_a_claude_prompt",
     "flat": {
       "hook_event_name": "UserPromptSubmit",
       "session_id": "conversation",
@@ -1238,7 +1238,7 @@
     "name": "interp-submit-preset-fingerprint",
     "provider": "codex",
     "kind": "observation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::fingerprints_survive_pruning_and_preserve_failure_and_interrupt_outcomes",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::fingerprints_survive_pruning_and_preserve_failure_and_interrupt_outcomes",
     "flat": {
       "hook_event_name": "UserPromptSubmit",
       "session_id": "conversation",
@@ -1251,7 +1251,7 @@
     "name": "interp-submit-empty-identity",
     "provider": "claude",
     "kind": "observation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::codex_and_muse_require_turn_identity_while_claude_requires_prompt_identity",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::codex_and_muse_require_turn_identity_while_claude_requires_prompt_identity",
     "flat": {
       "hook_event_name": "UserPromptSubmit",
       "session_id": "conversation",
@@ -1264,7 +1264,7 @@
     "name": "interp-submit-no-session",
     "provider": "codex",
     "kind": "observation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::a_missing_conversation_is_unavailable_evidence_not_a_known_replacement",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::a_missing_conversation_is_unavailable_evidence_not_a_known_replacement",
     "flat": {
       "hook_event_name": "UserPromptSubmit",
       "turn_id": "turn",
@@ -1275,7 +1275,7 @@
     "name": "interp-claude-submit-pasted",
     "provider": "claude",
     "kind": "observation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::collapsed_pastes_unwrap_to_what_was_pasted",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::collapsed_pastes_unwrap_to_what_was_pasted",
     "flat": {
       "hook_event_name": "UserPromptSubmit",
       "session_id": "conversation",
@@ -1287,7 +1287,7 @@
     "name": "interp-claude-submit-unicode-controls",
     "provider": "claude",
     "kind": "observation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::claude_unicode_acknowledgement_accepts_preserved_or_stripped_controls_only",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::claude_unicode_acknowledgement_accepts_preserved_or_stripped_controls_only",
     "flat": {
       "hook_event_name": "UserPromptSubmit",
       "session_id": "conversation",
@@ -1299,7 +1299,7 @@
     "name": "interp-session-start-startup",
     "provider": "codex",
     "kind": "observation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::repeated_startup_does_not_retarget_a_prompt_to_the_same_conversation",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::repeated_startup_does_not_retarget_a_prompt_to_the_same_conversation",
     "flat": {
       "hook_event_name": "SessionStart",
       "session_id": "conversation",
@@ -1310,7 +1310,7 @@
     "name": "interp-session-start-compact-turn",
     "provider": "codex",
     "kind": "observation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::repeated_startup_does_not_retarget_a_prompt_to_the_same_conversation",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::repeated_startup_does_not_retarget_a_prompt_to_the_same_conversation",
     "flat": {
       "hook_event_name": "SessionStart",
       "session_id": "conversation",
@@ -1322,7 +1322,7 @@
     "name": "interp-session-end",
     "provider": "claude",
     "kind": "observation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::an_unpinned_muse_prompt_rejects_conflicts_before_it_binds",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::an_unpinned_muse_prompt_rejects_conflicts_before_it_binds",
     "flat": {
       "hook_event_name": "SessionEnd",
       "session_id": "conversation",
@@ -1333,7 +1333,7 @@
     "name": "interp-muse-submit-unpinned",
     "provider": "muse",
     "kind": "observation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::an_unpinned_muse_prompt_binds_on_its_first_submit",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::an_unpinned_muse_prompt_binds_on_its_first_submit",
     "flat": {
       "hook_event_name": "UserPromptSubmit",
       "session_id": "muse-session",
@@ -1345,7 +1345,7 @@
     "name": "interp-muse-submit-no-turn",
     "provider": "muse",
     "kind": "observation",
-    "origin": "yinz-types/src/agent/unit/control_tests.rs::an_unpinned_muse_prompt_rejects_conflicts_before_it_binds",
+    "origin": "yinz-agent-types/src/unit/control_tests.rs::an_unpinned_muse_prompt_rejects_conflicts_before_it_binds",
     "flat": {
       "hook_event_name": "UserPromptSubmit",
       "session_id": "muse-session",
@@ -1356,7 +1356,7 @@
     "name": "interp-prose-prompt",
     "provider": "claude",
     "kind": "prose",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_broadcast_is_bounded_whatever_alphabet_it_is_in",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_broadcast_is_bounded_whatever_alphabet_it_is_in",
     "flat": {
       "hook_event_name": "UserPromptSubmit",
       "session_id": "conversation",
@@ -1368,7 +1368,7 @@
     "name": "interp-prose-message",
     "provider": "claude",
     "kind": "prose",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_broadcast_is_bounded_whatever_alphabet_it_is_in",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_broadcast_is_bounded_whatever_alphabet_it_is_in",
     "flat": {
       "hook_event_name": "Notification",
       "session_id": "conversation",
@@ -1380,7 +1380,7 @@
     "name": "interp-prose-last-assistant-message",
     "provider": "claude",
     "kind": "prose",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_stop_event_carries_the_agents_last_words",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_stop_event_carries_the_agents_last_words",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -1393,7 +1393,7 @@
     "name": "interp-prose-delta",
     "provider": "codex",
     "kind": "prose",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_broadcast_is_bounded_whatever_alphabet_it_is_in",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_broadcast_is_bounded_whatever_alphabet_it_is_in",
     "flat": {
       "hook_event_name": "MessageDisplay",
       "session_id": "conversation",
@@ -1408,7 +1408,7 @@
     "name": "interp-prose-assistant-messages",
     "provider": "claude",
     "kind": "prose",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_typed_events_prose_is_bounded_like_its_raw_json",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_typed_events_prose_is_bounded_like_its_raw_json",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -1441,7 +1441,7 @@
     "name": "interp-wide-nested-tool-input",
     "provider": "codex",
     "kind": "prose",
-    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_prune_bounds_an_object_no_string_cut_could",
+    "origin": "yinz-agent-types/src/unit/hooks_tests.rs::a_prune_bounds_an_object_no_string_cut_could",
     "flat": {
       "hook_event_name": "PreToolUse",
       "session_id": "conversation",
@@ -1587,7 +1587,7 @@
     "name": "interp-prose-assistant-messages-drop-oldest",
     "provider": "claude",
     "kind": "prose",
-    "origin": "yinz-types/src/agent/hooks.rs pruned_to: a budget that keeps the three newest assistant_messages and drops exactly the oldest",
+    "origin": "yinz-agent-types/src/hooks.rs pruned_to: a budget that keeps the three newest assistant_messages and drops exactly the oldest",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",
@@ -1624,7 +1624,7 @@
     "name": "interp-prose-assistant-messages-drop-two",
     "provider": "claude",
     "kind": "prose",
-    "origin": "yinz-types/src/agent/hooks.rs pruned_to: the newest-first walk stops at the first message that cannot fit, so the two oldest assistant_messages are dropped",
+    "origin": "yinz-agent-types/src/hooks.rs pruned_to: the newest-first walk stops at the first message that cannot fit, so the two oldest assistant_messages are dropped",
     "flat": {
       "hook_event_name": "Stop",
       "session_id": "conversation",

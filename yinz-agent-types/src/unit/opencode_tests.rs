@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent::{hook_state, AgentState};
+use crate::{hook_state, AgentState};
 
 fn event(json: &str) -> HookEvent {
     to_hook_event(&serde_json::from_str(json).expect("the test's own event parses"))
@@ -68,10 +68,7 @@ fn a_tool_is_named_and_its_arguments_spelled_the_way_the_readers_read_them() {
     assert_eq!(before.tool_name.as_deref(), Some("Bash"));
     assert_eq!(before.tool_use_id.as_deref(), Some("call_1"));
     assert_eq!(hook_state(&before), Some(AgentState::Busy));
-    assert_eq!(
-        crate::agent::hook_detail(&before).as_deref(),
-        Some("Bash cargo")
-    );
+    assert_eq!(crate::hook_detail(&before).as_deref(), Some("Bash cargo"));
 
     let read = event(
         r#"{"type":"tool.execute.before","properties":{"sessionID":"ses_1",
@@ -85,10 +82,7 @@ fn a_tool_is_named_and_its_arguments_spelled_the_way_the_readers_read_them() {
             .and_then(Value::as_str),
         Some("/work/src/main.rs")
     );
-    assert_eq!(
-        crate::agent::hook_detail(&read).as_deref(),
-        Some("Read main.rs")
-    );
+    assert_eq!(crate::hook_detail(&read).as_deref(), Some("Read main.rs"));
 
     let after = event(
         r#"{"type":"tool.execute.after","properties":{"sessionID":"ses_1",
@@ -96,7 +90,7 @@ fn a_tool_is_named_and_its_arguments_spelled_the_way_the_readers_read_them() {
     );
     assert_eq!(after.hook_event_name, "PostToolUse");
     assert_eq!(
-        crate::agent::hook_detail(&after),
+        crate::hook_detail(&after),
         None,
         "a finished tool clears the hint"
     );
@@ -112,7 +106,7 @@ fn opencodes_question_tool_is_the_wait_ask_user_question_names() {
     assert_eq!(ask.tool_name.as_deref(), Some("AskUserQuestion"));
     assert_eq!(hook_state(&ask), Some(AgentState::Waiting));
     assert_eq!(
-        crate::agent::waiting_detail(&ask).as_deref(),
+        crate::waiting_detail(&ask).as_deref(),
         Some("Which library should we use?")
     );
 }
@@ -127,10 +121,7 @@ fn a_permission_prompt_waits_and_names_what_it_is_about() {
     assert_eq!(bash.tool_use_id.as_deref(), Some("call_4"));
     assert_eq!(bash.tool_name.as_deref(), Some("Bash"));
     assert_eq!(hook_state(&bash), Some(AgentState::Waiting));
-    assert_eq!(
-        crate::agent::waiting_detail(&bash).as_deref(),
-        Some("Bash rm")
-    );
+    assert_eq!(crate::waiting_detail(&bash).as_deref(), Some("Bash rm"));
 
     let file = event(
         r#"{"type":"permission.updated","properties":{"sessionID":"ses_1",
@@ -198,7 +189,7 @@ fn current_opencode_permissions_use_call_identity_metadata_and_pattern_fallback(
         assert_eq!(hook.tool_use_id.as_deref(), Some("call_current"));
         assert_eq!(hook.tool_input, Some(input));
         assert_eq!(hook_state(&hook), Some(AgentState::Waiting));
-        assert_eq!(crate::agent::waiting_detail(&hook).as_deref(), Some(detail));
+        assert_eq!(crate::waiting_detail(&hook).as_deref(), Some(detail));
     }
     let legacy = event(
         r#"{"type":"permission.updated","properties":{"type":"bash","callID":"legacy",
@@ -210,7 +201,7 @@ fn current_opencode_permissions_use_call_identity_metadata_and_pattern_fallback(
         Some(serde_json::json!({"command":"cargo test","extra":true}))
     );
     assert_eq!(
-        crate::agent::waiting_detail(&legacy).as_deref(),
+        crate::waiting_detail(&legacy).as_deref(),
         Some("Bash cargo")
     );
 }

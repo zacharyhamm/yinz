@@ -39,7 +39,11 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     // Low-churn identities and shared key, coordinate, geometry and value types: no workspace
     // crates.
     ("yinz-core", &[]),
-    ("yinz-types", &["yinz-core"]),
+    // The agent contracts (hooks, control, launch, providers, tracking, tool capture, program
+    // status): above the core identities, below yinz-types, and free of layout or plugin
+    // contracts.
+    ("yinz-agent-types", &["yinz-core"]),
+    ("yinz-types", &["yinz-core", "yinz-agent-types"]),
     // The error prelude and logging traits, without the host runtime or the shared models: error
     // variants name only identities from yinz-core.
     ("yinz-errors", &["yinz-core"]),

@@ -91,7 +91,7 @@ On timeout or a lost reply, outcome is unknown. Do not close tabs or repeat spaw
 
 ## Response contract
 
-Extend [`SpawnedAgent` and `AgentLaunchResources`](../../yinz-types/src/agent.rs) with optional fields and serde defaults for compatibility:
+Extend [`SpawnedAgent` and `AgentLaunchResources`](../../yinz-agent-types/src/lib.rs) with optional fields and serde defaults for compatibility:
 
 - `spawned.tab_id`: the tab that actually accepted the pane, observed at successful placement. New successful direct CLI launches must supply it, including automatic placement.
 - `spawned.created_tab_id`: a tab created by this launch, if any, including automatic overflow. Absent for a pre-existing destination.
@@ -107,7 +107,7 @@ The success tab ID is an observation at placement, not a promise against later m
 | Area | Planned change |
 | --- | --- |
 | `yinz-cli/src/args.rs`, `src/agent.rs` | Flags, optional name parsing, file normalization, conflict validation, text output/help. |
-| `yinz-types/src/agent/control.rs`, `yinz-types/src/agent.rs` | Optional typed request placement and additive response/resource metadata. |
+| `yinz-agent-types/src/control.rs`, `yinz-agent-types/src/lib.rs` | Optional typed request placement and additive response/resource metadata. |
 | `yinz-plugin-host/src/agent_control.rs`, `yinz_exports.rs` | Placement coordination around existing preparation, failure/resource propagation, registration handling. |
 | `yinz-bus/src/screen.rs`, `pty.rs`, `route.rs` | Minimal request/reply and in-flight placement data. Reuse `affected_tab_id`; add created-tab metadata where needed. |
 | `yinz-screen/src/screen/{panes,agent_placement,warp_ops,tabs,tab_layout}.rs` | Resolve, create, invalidate on close, place, report, and conditionally clean up. Audit close paths outside these files too. |

@@ -1,7 +1,7 @@
 use super::{AgentEvent, AgentInfo};
-use crate::internal_ids::ProcessId;
-use crate::pane_id::PaneId;
 use serde::{Deserialize, Serialize};
+use yinz_core::internal_ids::ProcessId;
+use yinz_core::pane_id::PaneId;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentReportState {

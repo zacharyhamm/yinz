@@ -1,0 +1,21 @@
+[package]
+name = "yinz-agent-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Agent contracts for Yinz: hook events, control and launch models, providers, tracking and tool capture"
+
+[lints]
+workspace = true
+
+# Only `yinz-core` among workspace crates: the agent contracts sit above the core identities and
+# below `yinz-types`, and must not depend on layout or plugin contracts.
+[dependencies]
+yinz-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+strip-ansi-escapes = { workspace = true }
+strum = { workspace = true }
+strum_macros = { workspace = true }
+thiserror = { workspace = true }

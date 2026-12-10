@@ -81,8 +81,8 @@ impl ProgramState {
         }
     }
     /// Basic display only: never use this to authorize input or complete a submission.
-    pub fn agent_state(self, fallback: crate::agent::AgentState) -> crate::agent::AgentState {
-        use crate::agent::AgentState;
+    pub fn agent_state(self, fallback: crate::AgentState) -> crate::AgentState {
+        use crate::AgentState;
         if fallback == AgentState::Exited {
             return fallback;
         }
@@ -132,7 +132,7 @@ impl ProgramStatusView {
         self.records.is_empty() && self.current.is_none()
     }
     /// Basic display only: never use this to authorize input or complete a submission.
-    pub fn agent_state(&self, fallback: crate::agent::AgentState) -> crate::agent::AgentState {
+    pub fn agent_state(&self, fallback: crate::AgentState) -> crate::AgentState {
         self.current
             .as_ref()
             .map_or(fallback, |record| record.state().agent_state(fallback))

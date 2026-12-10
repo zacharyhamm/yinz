@@ -39,7 +39,7 @@ pub struct ToolCapture {
     pub payload_omitted: bool,
 }
 
-pub use crate::secrets::redact_secrets;
+pub use yinz_core::secrets::redact_secrets;
 
 fn credential(key: &str) -> bool {
     let key = key.to_ascii_lowercase().replace(['-', '_'], "");
@@ -274,7 +274,7 @@ pub fn prepare(provider: &str, event: &HookEvent) -> Option<ToolCapture> {
             .map(|id| {
                 format!(
                     "tool:{}",
-                    crate::agent::control::prompt_sha256(
+                    crate::control::prompt_sha256(
                         &serde_json::json!([event.agent_id, id, event.hook_event_name]).to_string()
                     )
                 )

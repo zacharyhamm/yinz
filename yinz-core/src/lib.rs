@@ -2,13 +2,17 @@
 //!
 //! This crate depends on no other workspace crate. It holds the canonical identities
 //! (`internal_ids`, including `AttachmentGeneration`, and `pane_id`), plugin pane metadata
-//! limits (`pane_metadata`), and value types that contract modules share (`command`, `units`,
-//! `secrets`, `tab_bar`). The agent, plugin and layout contracts that use them stay above this
-//! crate. `yinz-types` re-exports each module at its old path, so
-//! `yinz_types::keys::KeyWithModifier` and `yinz_core::keys::KeyWithModifier`, or
-//! `yinz_types::internal_ids::ClientId` and `yinz_core::internal_ids::ClientId`, name the same
-//! type.
+//! limits (`pane_metadata`), value types that contract modules share (`command`, `units`,
+//! `secrets`, `tab_bar`), and the style, color and agent theme models (`style`, `colors`,
+//! `agent_theme`), which sit here because `style` holds an agent theme mapping. The other agent
+//! contracts live above this crate in `yinz-agent-types`, which re-exports `agent_theme` as
+//! `theme`; the plugin and layout contracts stay in `yinz-types`. `yinz-types` re-exports each
+//! module at its old path, so `yinz_types::keys::KeyWithModifier` and
+//! `yinz_core::keys::KeyWithModifier`, or `yinz_types::style::Palette` and
+//! `yinz_core::style::Palette`, name the same type.
 
+pub mod agent_theme;
+pub mod colors;
 pub mod command;
 pub mod geometry;
 pub mod internal_ids;
@@ -19,5 +23,6 @@ pub mod pane_metadata;
 pub mod pane_size;
 pub mod position;
 pub mod secrets;
+pub mod style;
 pub mod tab_bar;
 pub mod units;

@@ -7,7 +7,7 @@
 //! comparison test fails on any difference and names the fixture, kind and field.
 //!
 //! The goldens were recorded from `main` before interpretation moved onto
-//! [`AgentHook`](crate::agent::hook_model::AgentHook), and they are never re-recorded to make a
+//! [`AgentHook`](crate::hook_model::AgentHook), and they are never re-recorded to make a
 //! rewrite pass. Recording is explicit: [`record_hook_interpret_goldens`] is ignored and also
 //! does nothing unless `YINZ_RECORD_HOOK_INTERPRET_GOLDENS=1` is set, so an ordinary
 //! `--run-ignored` run cannot rewrite the file. The comparison reads the file through
@@ -16,18 +16,18 @@
 //! Text outputs longer than [`VERBATIM_BYTES`] are stored as their length and SHA-256.
 
 use super::*;
-use crate::agent::control::{is_claude_task_notification, PromptObservation};
-use crate::agent::hook_model::AgentHook;
-use crate::internal_ids::TerminalId;
+use crate::control::{is_claude_task_notification, PromptObservation};
+use crate::hook_model::AgentHook;
 use serde::Deserialize;
 use serde_json::Map;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use yinz_core::internal_ids::TerminalId;
 
 const GOLDENS: &str = include_str!("hook_interpret_goldens.json");
 const GOLDENS_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/src/agent/unit/hook_interpret_goldens.json"
+    "/src/unit/hook_interpret_goldens.json"
 );
 const RECORD_ENV: &str = "YINZ_RECORD_HOOK_INTERPRET_GOLDENS";
 
@@ -340,7 +340,7 @@ fn oversize_variants(fixture: &Fixture) -> Vec<(&'static str, Map<String, Value>
     };
     let paste = format!(
         "{} \n\n<pasted_content id=\"8c9e\">\n{}\n</pasted_content id=\"8c9e\">\n",
-        crate::agent::control::PASTE_LEAD_IN,
+        crate::control::PASTE_LEAD_IN,
         "x\n".repeat(HOOK_BROADCAST_MAX_BYTES)
     );
     let wide: Map<String, Value> = (0..2048)

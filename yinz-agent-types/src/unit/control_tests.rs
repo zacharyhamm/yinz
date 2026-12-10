@@ -1,5 +1,5 @@
 use super::*;
-use crate::internal_ids::TerminalId;
+use yinz_core::internal_ids::TerminalId;
 
 #[test]
 fn provider_usage_responses_preserve_legacy_and_unavailable_shapes() {
@@ -1189,8 +1189,8 @@ fn agy_blocking_stop_and_continuation_resumes_loop() {
         ..Default::default()
     };
     assert_eq!(
-        crate::agent::hooks::hook_state_for("agy", &pre_decision_stop),
-        Some(crate::agent::AgentState::Busy)
+        crate::hooks::hook_state_for("agy", &pre_decision_stop),
+        Some(crate::AgentState::Busy)
     );
     assert_eq!(
         observe(&mut observation, &broadcast(&pre_decision_stop)),
@@ -1224,8 +1224,8 @@ fn agy_blocking_stop_and_continuation_resumes_loop() {
         ..Default::default()
     };
     assert_eq!(
-        crate::agent::hooks::hook_state_for("agy", &confirmed_stop),
-        Some(crate::agent::AgentState::Idle)
+        crate::hooks::hook_state_for("agy", &confirmed_stop),
+        Some(crate::AgentState::Idle)
     );
     assert_eq!(
         observe(&mut observation, &broadcast(&confirmed_stop)),
@@ -1533,7 +1533,7 @@ fn pi_requires_matching_prompt_conversation_and_turn() {
 
 #[test]
 fn plugin_prompt_observation_requires_the_acknowledged_turn_and_matches_input_quirks() {
-    use crate::agent::provider::{register, unregister_owner, AgentInput, AgentProvider};
+    use crate::provider::{register, unregister_owner, AgentInput, AgentProvider};
     let kind = "control-observation-test";
     let owner = 70_001;
     register(
@@ -1781,7 +1781,7 @@ fn prompt_delivery_roundtrips_without_inventing_legacy_evidence() {
 
 #[test]
 fn claude_permission_status_observes_needs_input_without_claiming_completion() {
-    use crate::agent::{
+    use crate::{
         claude_notifications::Source,
         claude_permissions::{Sample, Status, EVENT},
     };

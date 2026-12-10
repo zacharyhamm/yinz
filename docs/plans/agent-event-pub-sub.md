@@ -15,16 +15,16 @@ Paths below are relative to the repository root. Function names identify the rel
 | Area | Verified behavior and source |
 | --- | --- |
 | CLI | `yinz-cli/src/args.rs` defines `Agent::{List,Prompt,Wait}`. Execution is in `src/agent.rs`, rather than entirely in `yinz-cli`. `run_inner` resolves one session. `exchange` opens IPC, sends `AgentControl`, receives one response, and sends `ClientExited`. |
-| Submission identity | `src/agent.rs::submission_id` creates a caller-visible UUID before IPC. `yinz-types/src/agent/control.rs` defines `Prompt`, state-based `Wait`, and submission-based `WaitTurn`. `--conversation` guards the provider conversation, not the Yinz session. |
-| Correlation | `yinz-types/src/agent/control.rs::PromptObservation` verifies prompt fingerprints, provider prompt/turn IDs, conversation identity, and provider-specific confirmations. A successful PTY write does not mean acceptance. Claude notification turns cannot complete an unrelated caller submission. |
+| Submission identity | `src/agent.rs::submission_id` creates a caller-visible UUID before IPC. `yinz-agent-types/src/control.rs` defines `Prompt`, state-based `Wait`, and submission-based `WaitTurn`. `--conversation` guards the provider conversation, not the Yinz session. |
+| Correlation | `yinz-agent-types/src/control.rs::PromptObservation` verifies prompt fingerprints, provider prompt/turn IDs, conversation identity, and provider-specific confirmations. A successful PTY write does not mean acceptance. Claude notification turns cannot complete an unrelated caller submission. |
 | Screen ownership | `yinz-screen/src/screen/agent_control.rs` owns pending controls, lifecycle, background task tracking, and submission results. `SUBMISSION_HISTORY_LIMIT` is 32 per retained conversation. Lifecycle invalidation removes that history. `detach_agent_controls` detaches clients but retains prompt observation. |
-| State | `yinz-types/src/agent.rs::AgentInfo` appears in `yinz-types/src/data.rs::PaneInfo.agent`. States are Busy, Waiting, Idle, and Exited. `is_waiting_on_a_person()` combines Waiting with `wait_needs_a_person`. `session_id` means provider conversation ID. `run_id` belongs to plugin history and is optional. |
+| State | `yinz-agent-types/src/lib.rs::AgentInfo` appears in `yinz-types/src/data.rs::PaneInfo.agent`. States are Busy, Waiting, Idle, and Exited. `is_waiting_on_a_person()` combines Waiting with `wait_needs_a_person`. `session_id` means provider conversation ID. `run_id` belongs to plugin history and is optional. |
 | Hook installation | `src/agent_hooks.rs` installs provider integrations. Generated local reporters call `yinz action agent-report --hook-json`. Remote reporters use the pane broker. This differs from session configuration hooks. |
 | Report ingestion | `src/agent_report.rs`, `yinz-cli/src/actions.rs`, and `yinz-runtime/src/agent/report.rs` construct and validate reports. `yinz-server/src/client_router.rs::accept_agent_report` acknowledges successful screen enqueue, not completed state application. |
 | Report application | `yinz-screen/src/screen/thread_main.rs::apply_queued_agent_report` rejects stale evidence, normalizes confirmations, applies state, calls `agent_control_event`, then broadcasts `Event::AgentEvent` through `PluginInstruction::Update`. Pre-creation reports are buffered and replayed before newer queued instructions. |
 | State mutation | `apply_pane_agent_report` in that same file preserves `run_id`, invalidates changed lifecycles, and reports changed pane state. Repeated identical records do not cause another manifest update. Spawn, rerun, closure, and direct plugin writes also affect agent state. |
 | Existing event stream | `yinz events --event-type agent_event` already works at the code-contract level. `yinz-types/src/data.rs::CLI_STREAMABLE` includes AgentEvent. `yinz-client/src/cli_client.rs::start_events_client` streams flushed NDJSON. `yinz-plugin-host/src/plugin_bridge.rs` registers CLI subscribers, requests initial state, and forwards events. It coalesces consecutive state reports. It has no replay cursor or correlated submission envelope. |
-| Raw payload | `yinz-types/src/agent/hooks.rs::AgentEvent` carries hook name, pane, kind, provider session, optional state, prompt, last message, and bounded raw JSON. It is a hook notification, not a normalized turn-result contract. |
+| Raw payload | `yinz-agent-types/src/hooks.rs::AgentEvent` carries hook name, pane, kind, provider session, optional state, prompt, last message, and bounded raw JSON. It is a hook notification, not a normalized turn-result contract. |
 | Permissions | `yinz-plugin-host/src/plugin_bridge.rs` requires `ReadApplicationState` for plugin AgentEvent subscriptions. CLI subscriptions use session socket access. `yinz-server/src/lib.rs` sets socket permissions. |
 | Writes to clients | `yinz-server-os/src/os_input_output.rs::CoalescingSendQueue` has a bounded ordered queue and separate client writer threads. Only eligible pane render snapshots are coalesced. Overflow disconnects a client. Ordinary control messages have a count bound, but the existing byte accounting covers renders. |
 | Project selection | `yinz-plugin-host/src/agent_control.rs::filter_project` uses the project registry, host/session-owned assignments, replacement project IDs, repository probes, and location-aware cwd matching. It is more than a path prefix test. |
@@ -33,7 +33,7 @@ Paths below are relative to the repository root. Function names identify the rel
 
 ## Public event model
 
-Add separate normalized types under `yinz-types/src/agent/`, for example `events.rs`. Do not rename or overload the existing raw `AgentEvent`.
+Add separate normalized types under `yinz-agent-types/src/`, for example `events.rs`. Do not rename or overload the existing raw `AgentEvent`.
 
 Each event has this envelope:
 
