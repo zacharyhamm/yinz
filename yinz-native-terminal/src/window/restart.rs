@@ -377,6 +377,8 @@ impl App {
                 };
                 if let Err(error) = self.begin_restart(request.clone(), native) {
                     log::error!("refusing a native restart: {error:#}");
+                    #[cfg(feature = "attachment-test-support")]
+                    self.restart_failures.push(format!("{error:#}"));
                     self.send_update_reply(request.token, Err(refusal_text(&error)))?;
                 }
                 Ok(None)
@@ -506,6 +508,9 @@ impl App {
         if restart.request.connection != self.connection_id {
             // The window moved to another attachment; the restart was for the old one.
             log::info!("abandoning a native restart for a departed attachment");
+            #[cfg(feature = "attachment-test-support")]
+            self.restart_failures
+                .push("abandoned a native restart for a departed attachment".into());
             self.capture_pending = None;
             self.abandon_stage(restart.stage, true);
             return;
@@ -648,6 +653,8 @@ impl App {
         replied: bool,
     ) {
         log::error!("native restart failed: {error:#}");
+        #[cfg(feature = "attachment-test-support")]
+        self.restart_failures.push(format!("{error:#}"));
         if !replied {
             self.send_update_reply(request.token.clone(), Err(refusal_text(&error)))
                 .context("refuse native restart")
@@ -757,6 +764,8 @@ impl App {
             .non_fatal();
         let error = (self.exec)(&prepared.record, &prepared.forward, &ticket, &grant);
         log::error!("native restart exec failed: {error:#}");
+        #[cfg(feature = "attachment-test-support")]
+        self.restart_failures.push(format!("{error:#}"));
         #[cfg(target_os = "linux")]
         if released {
             self.reclaim_lease(&prepared, &ticket);

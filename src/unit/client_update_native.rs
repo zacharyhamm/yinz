@@ -7,9 +7,10 @@
 //! destination's provisional socket, applies and acknowledges the baseline and promotes, as
 //! the graphical successor does. Every server and the coordinator are production code.
 use super::*;
+use anyhow::{Context, Result};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
+    mpsc, Arc, Mutex,
 };
 use yinz_client::update::native_attach::ProvisionalAttachment;
 use yinz_types::input::cli_assets::CliAssets;
@@ -36,23 +37,76 @@ enum Event {
     Promoted,
 }
 
+/// Failures of the test's own threads. The coordinator only sees their effect, a readiness
+/// that never arrives, so each one is recorded with its cause for the test to check.
+#[derive(Clone, Default)]
+struct Failures(Arc<Mutex<Vec<String>>>);
+
+impl Failures {
+    /// Run `work` on a named thread, recording its error or panic.
+    fn spawn(&self, name: &str, work: impl FnOnce() -> Result<()> + Send + 'static) {
+        let failures = self.clone();
+        let thread = name.to_owned();
+        let spawned = std::thread::Builder::new()
+            .name(thread.clone())
+            .spawn(move || {
+                let failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                    Ok(Ok(())) => return,
+                    Ok(Err(error)) => format!("{thread}: {error:#}"),
+                    Err(panic) => format!(
+                        "{thread} panicked: {}",
+                        panic
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| panic.downcast_ref::<&str>().copied())
+                            .unwrap_or("non-string panic")
+                    ),
+                };
+                eprintln!("native fixture failure: {failure}");
+                failures.record(failure);
+            });
+        if let Err(error) = spawned {
+            self.record(format!("start {name}: {error}"));
+        }
+    }
+
+    fn record(&self, failure: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(failure);
+    }
+
+    fn list(&self) -> Vec<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 struct Window {
     receiver: IpcReceiverWithContext<ServerToClientMsg>,
     sender: IpcSenderWithContext<ClientToServerMsg>,
+    /// How the server ended the attachment, once it did.
+    ended: Option<String>,
 }
 
 impl Window {
-    fn attach(socket: &Path, assets: CliAssets) -> Self {
-        let receiver = IpcReceiverWithContext::new(yinz_ipc::consts::ipc_connect(socket).unwrap());
-        let mut sender = receiver.get_sender().unwrap();
+    fn attach(socket: &Path, assets: CliAssets) -> Result<Self> {
+        let stream = yinz_ipc::consts::ipc_connect(socket)
+            .with_context(|| format!("connect to {}", socket.display()))?;
+        let receiver = IpcReceiverWithContext::new(stream);
+        let mut sender = receiver.get_sender().context("window sender")?;
         sender
             .send_client_msg(ClientToServerMsg::AttachClient {
                 cli_assets: assets,
                 tab_number_to_focus: None,
                 pane_to_focus: None,
             })
-            .unwrap();
-        Self { receiver, sender }
+            .context("send AttachClient")?;
+        Ok(Self {
+            receiver,
+            sender,
+            ended: None,
+        })
     }
 
     fn send(&mut self, message: ClientToServerMsg) -> bool {
@@ -65,8 +119,10 @@ impl Window {
         ))
     }
 
-    /// The next message for the window's own loop, after the attachment's rendering chores.
-    fn next(&mut self, stop: &AtomicBool) -> Option<ServerToClientMsg> {
+    /// The next message for the window's own loop, after the attachment's rendering chores;
+    /// a native frame comes back once acknowledged. `None` once the server ends the
+    /// attachment or the test stops.
+    fn next(&mut self, stop: &AtomicBool) -> Result<Option<ServerToClientMsg>> {
         use yinz_types::render_negotiation::{Offer, Request as Negotiation};
         while !stop.load(Ordering::Relaxed) {
             let deadline = Instant::now() + Duration::from_millis(100);
@@ -78,17 +134,25 @@ impl Window {
                 },
                 IpcRecv::Msg(ServerToClientMsg::RenderFrame { frame }, _) => {
                     let seq = yinz_types::structured_render::decode(&frame)
-                        .unwrap()
+                        .context("decode a native render frame")?
                         .header()
                         .seq;
                     self.send(ClientToServerMsg::RenderFrameAck { seq });
+                    return Ok(Some(ServerToClientMsg::RenderFrame { frame }));
                 },
-                IpcRecv::Msg(ServerToClientMsg::Exit { .. }, _) | IpcRecv::Eof => return None,
-                IpcRecv::Msg(message, _) => return Some(message),
+                IpcRecv::Msg(ServerToClientMsg::Exit { exit_reason }, _) => {
+                    self.ended = Some(format!("exit: {exit_reason}"));
+                    return Ok(None);
+                },
+                IpcRecv::Eof => {
+                    self.ended = Some("end of stream".into());
+                    return Ok(None);
+                },
+                IpcRecv::Msg(message, _) => return Ok(Some(message)),
                 _ => {},
             }
         }
-        None
+        Ok(None)
     }
 }
 
@@ -109,19 +173,23 @@ struct Scripted {
     records: PathBuf,
     events: mpsc::Sender<Event>,
     stop: Arc<AtomicBool>,
+    failures: Failures,
 }
 
 impl Scripted {
-    fn spawn(self: &Arc<Self>, plan: Plan) -> std::thread::JoinHandle<()> {
+    fn spawn(self: &Arc<Self>, plan: Plan) {
         let this = self.clone();
-        std::thread::spawn(move || this.run(plan))
+        self.failures
+            .spawn(&format!("scripted window ({plan:?})"), move || {
+                this.run(plan)
+            });
     }
 
-    fn run(self: Arc<Self>, plan: Plan) {
-        let mut window = Window::attach(&self.socket, participant_assets());
+    fn run(self: Arc<Self>, plan: Plan) -> Result<()> {
+        let mut window = Window::attach(&self.socket, participant_assets())?;
         let mut updates = yinz_client::update::Updates::new(Some(self.data.clone()));
         updates.set_test_executable(self.binary.clone());
-        while let Some(message) = window.next(&self.stop) {
+        while let Some(message) = window.next(&self.stop)? {
             let ServerToClientMsg::UpdateRequest(request) = message else {
                 continue;
             };
@@ -141,10 +209,10 @@ impl Scripted {
                         self.spawn(Plan::Succeed);
                         continue;
                     }
-                    let record = native
-                        .record
-                        .clone()
-                        .unwrap_or_else(|| self.write_record(&operation, source_client));
+                    let record = match native.record.clone() {
+                        Some(record) => record,
+                        None => self.write_record(&operation, source_client)?,
+                    };
                     let _ = self.events.send(Event::Prepared {
                         named: native.record,
                         record: record.clone(),
@@ -158,10 +226,9 @@ impl Scripted {
                     if plan == Plan::FailExec {
                         self.spawn(Plan::Succeed);
                     } else {
-                        let this = self.clone();
-                        std::thread::spawn(move || this.successor(grant));
+                        self.spawn_successor(grant);
                     }
-                    return;
+                    return Ok(());
                 },
                 request_body => {
                     let request = yinz_types::update_client::Request {
@@ -173,34 +240,41 @@ impl Scripted {
                             anyhow::ensure!(window.send(ClientToServerMsg::UpdateReply(reply)));
                             Ok(())
                         })
-                        .unwrap();
+                        .context("answer a participant request")?;
                 },
             }
         }
+        Ok(())
     }
 
-    fn write_record(&self, operation: &str, original: ClientId) -> PathBuf {
+    fn write_record(&self, operation: &str, original: ClientId) -> Result<PathBuf> {
         use yinz_client::update::resume::{BoundRecord, ExecutableIdentity, Executables};
-        let image = ExecutableIdentity::of_path(&self.binary).unwrap();
-        BoundRecord::create_in(
+        let image = ExecutableIdentity::of_path(&self.binary)?;
+        Ok(BoundRecord::create_in(
             &self.records,
-            uuid::Uuid::parse_str(operation).unwrap(),
+            uuid::Uuid::parse_str(operation)?,
             original,
             Executables {
                 forward: image,
                 rollback: image,
             },
             &serde_json::json!({ "scripted": true }),
-        )
-        .unwrap()
-        .hand_off()
+        )?
+        .hand_off())
+    }
+
+    fn spawn_successor(self: &Arc<Self>, grant: NativeGrant) {
+        let this = self.clone();
+        self.failures
+            .spawn("scripted successor", move || this.successor(grant));
     }
 
     /// Present the grant, apply and acknowledge the baseline, promote, and answer readiness.
-    fn successor(self: Arc<Self>, grant: NativeGrant) {
+    fn successor(self: Arc<Self>, grant: NativeGrant) -> Result<()> {
         let deadline = Instant::now() + TIMEOUT;
         let (mut driver, mut receiver) = ProvisionalAttachment::open(
-            yinz_ipc::consts::ipc_connect(&self.socket).unwrap(),
+            yinz_ipc::consts::ipc_connect(&self.socket)
+                .context("connect the provisional socket")?,
             grant.clone(),
             CliAssets {
                 terminal_window_size: SIZE,
@@ -208,24 +282,39 @@ impl Scripted {
             },
             deadline,
         )
-        .unwrap();
+        .context("open the provisional attachment")?;
         let (header, _) = driver
             .first_baseline(&mut receiver, deadline, || {
                 (80, 24, Some([640, 432]), Some([8, 18]))
             })
-            .unwrap();
-        driver.acknowledge(&header).unwrap();
+            .context("apply the first baseline")?;
+        driver
+            .acknowledge(&header)
+            .context("acknowledge the baseline")?;
         let assets = driver
             .promotion_assets(CliAssets {
                 terminal_window_size: SIZE,
                 ..Default::default()
             })
-            .unwrap();
-        assert_eq!(assets.native_participant, Some(NATIVE_PARTICIPANT_REVISION));
-        let mut window = Window::attach(&self.socket, assets);
+            .context("promotion assets")?;
+        anyhow::ensure!(
+            assets.native_participant == Some(NATIVE_PARTICIPANT_REVISION),
+            "the promoted successor is not a native participant"
+        );
+        let mut window = Window::attach(&self.socket, assets).context("promotion attach")?;
         let mut provisional = Some(driver);
-        while let Some(message) = window.next(&self.stop) {
-            if let Some(driver) = provisional.take() {
+        let mut answered = false;
+        while let Some(message) = window.next(&self.stop)? {
+            // As the production successor does (`finish_reopen`), release the provisional
+            // socket only after the promoted attachment's first frame. Earlier messages prove
+            // nothing: the router sends `UnblockInputThread` once it has forwarded the opening,
+            // before the server loop checks the ticket. A provisional EOF that the server loop
+            // sees first retires the attempt, and the promotion is refused.
+            let rendered = matches!(
+                message,
+                ServerToClientMsg::Render { .. } | ServerToClientMsg::RenderFrame { .. }
+            );
+            if rendered && let Some(driver) = provisional.take() {
                 driver.release();
                 let _ = self.events.send(Event::Promoted);
             }
@@ -235,6 +324,7 @@ impl Scripted {
                         operation,
                         source_client,
                     } if operation == grant.operation && source_client == grant.source_client => {
+                        answered = true;
                         Ok(ClientReply::Resumed {
                             operation,
                             source_client,
@@ -242,9 +332,20 @@ impl Scripted {
                     },
                     other => Err(format!("the successor does not answer {other:?}")),
                 };
-                window.reply(request.token, result);
+                anyhow::ensure!(
+                    window.reply(request.token, result),
+                    "send the successor's reply"
+                );
             }
         }
+        // The successor stays attached to the replacement until the test ends.
+        anyhow::ensure!(
+            self.stop.load(Ordering::Relaxed),
+            "the successor's attachment ended ({}; promoted: {}, answered Ready: {answered})",
+            window.ended.as_deref().unwrap_or("unknown"),
+            provisional.is_none()
+        );
+        Ok(())
     }
 }
 
@@ -256,6 +357,8 @@ struct Scenario {
     native: ClientId,
     /// What the worker's recovery error must name, when not `--resume-client`.
     recovery_error: Option<String>,
+    /// The production window, when it is the participant.
+    participant: Option<std::rc::Rc<yinz_native_terminal::restart_fixture::NativeParticipant>>,
     _first: Attached,
 }
 
@@ -291,6 +394,7 @@ impl Scenario {
             records,
             events,
             stop: Arc::new(AtomicBool::new(false)),
+            failures: Failures::default(),
         });
         scripted.spawn(plan);
         let mut source = Peer::connect(&fixture.socket());
@@ -322,6 +426,7 @@ impl Scenario {
             events: receive,
             native,
             recovery_error: None,
+            participant: None,
             _first: first,
         };
         scenario.write_request(None, false);
@@ -361,8 +466,49 @@ impl Scenario {
         path
     }
 
+    /// Every failure of the test's own threads and the production window's restart failures,
+    /// each list from its start.
+    fn fixture_failures(&self) -> (Vec<String>, Vec<String>) {
+        let mut threads = self.scripted.failures.list();
+        let mut restarts = Vec::new();
+        if let Some(participant) = &self.participant {
+            threads.extend(
+                participant
+                    .failure()
+                    .map(|stopped| format!("native window stopped: {stopped}")),
+            );
+            restarts = participant.restart_failures();
+        }
+        (threads, restarts)
+    }
+
+    /// The coordinator's state with the fixture failures that explain a missing readiness.
+    fn diagnostics(&self, log_path: &Path) -> String {
+        let (threads, restarts) = self.fixture_failures();
+        format!(
+            "{}\nfixture thread failures: {threads:?}\nnative window restart failures: {restarts:?}",
+            coordinator_diagnostics(&self.fixture, &self.operation, log_path)
+        )
+    }
+
+    /// Assert that none of the test's threads failed and the production window refused,
+    /// abandoned or failed no restart beyond the `expected` ones.
+    fn assert_healthy(&self, expected: usize) {
+        let (threads, restarts) = self.fixture_failures();
+        assert!(threads.is_empty(), "fixture thread failures: {threads:?}");
+        assert_eq!(
+            restarts.len(),
+            expected,
+            "native window restart failures: {restarts:?}"
+        );
+    }
+
     /// Run the coordinator worker, the production coordinator in an isolated environment.
+    /// A fixture failure ends it at once: without it the coordinator would wait out its
+    /// readiness timeout and report only a missing acknowledgement. Unless the run expects
+    /// recovery, a new restart failure of the production window ends it too.
     fn coordinate(&self, resume: Option<(ClientId, ClientId)>, expect_recovery: bool) {
+        let (threads_before, restarts_before) = self.fixture_failures();
         let request = self.write_request(resume, expect_recovery);
         let log_path = self.fixture.root.path().join("coordinator.log");
         let log = File::create(&log_path).unwrap();
@@ -394,12 +540,20 @@ impl Scenario {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
             }
-            if Instant::now() >= deadline {
+            let (threads, restarts) = self.fixture_failures();
+            let failed = threads.len() > threads_before.len()
+                || (!expect_recovery && restarts.len() > restarts_before.len());
+            if failed || Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!(
-                    "coordinator timed out: {}",
-                    coordinator_diagnostics(&self.fixture, &self.operation, &log_path)
+                    "coordinator {}: {}",
+                    if failed {
+                        "stopped after a fixture failure"
+                    } else {
+                        "timed out"
+                    },
+                    self.diagnostics(&log_path)
                 );
             }
             std::thread::park_timeout(Duration::from_millis(10));
@@ -407,7 +561,7 @@ impl Scenario {
         assert!(
             status.success(),
             "coordinator: {}",
-            coordinator_diagnostics(&self.fixture, &self.operation, &log_path)
+            self.diagnostics(&log_path)
         );
     }
 
@@ -480,6 +634,7 @@ fn full_update_coordinator_replaces_native_window() {
         !record.parent().unwrap().exists(),
         "Complete discards the unclaimed record"
     );
+    scenario.assert_healthy(0);
 }
 
 #[test]
@@ -506,6 +661,7 @@ fn native_coordinator_refusal_continues_into_recovery_required() {
     assert!(!journal.restarted_clients.contains(&scenario.native));
     // The refusing window reconnected to the replacement as a participant.
     scenario.reconnected();
+    scenario.assert_healthy(0);
 }
 
 #[test]
@@ -525,6 +681,7 @@ fn native_coordinator_resume_client_recovers_a_native_window() {
     assert!(journal.restarted_clients.contains(&scenario.native));
     assert!(journal.restart_required.is_empty(), "{journal:?}");
     assert!(!record.parent().unwrap().exists());
+    scenario.assert_healthy(0);
 }
 
 #[test]
@@ -572,6 +729,7 @@ fn native_coordinator_failed_exec_then_retry() {
     let journal = scenario.journal();
     assert_eq!(journal.phase, crate::live_update::journal::Phase::Complete);
     assert!(journal.restarted_clients.contains(&scenario.native));
+    scenario.assert_healthy(0);
 }
 
 /// What the production window's exec seam handed over, with the bound state's target.
@@ -585,7 +743,7 @@ struct Launched {
 /// installation, and the entry refuses that image.
 struct Production {
     scenario: Scenario,
-    participant: yinz_native_terminal::restart_fixture::NativeParticipant,
+    participant: std::rc::Rc<yinz_native_terminal::restart_fixture::NativeParticipant>,
     launched: mpsc::Receiver<Launched>,
 }
 
@@ -620,7 +778,7 @@ impl Production {
             data_dir: Some(fixture.data.clone()),
             ..Default::default()
         };
-        let participant = yinz_native_terminal::restart_fixture::NativeParticipant::attach(
+        let mut participant = yinz_native_terminal::restart_fixture::NativeParticipant::attach(
             paths,
             opts,
             SESSION,
@@ -628,6 +786,8 @@ impl Production {
             failures,
         )
         .unwrap();
+        let launches = participant.launches.take().unwrap();
+        let participant = std::rc::Rc::new(participant);
         let (events, receive) = mpsc::channel();
         let scripted = Arc::new(Scripted {
             socket: fixture.socket(),
@@ -636,6 +796,7 @@ impl Production {
             records: root.join("records"),
             events,
             stop: Arc::new(AtomicBool::new(false)),
+            failures: Failures::default(),
         });
         let mut source = Peer::connect(&fixture.socket());
         let native = wait_for_native(&mut source, &operation, |_| true);
@@ -655,6 +816,7 @@ impl Production {
             events: receive,
             native,
             recovery_error: None,
+            participant: Some(participant.clone()),
             _first: first,
         };
         fs::write(
@@ -663,37 +825,39 @@ impl Production {
         )
         .unwrap();
         scenario.write_request(None, false);
-        let mut production = Self {
+        let launched = Self::forward_launches(&scenario.scripted, launches);
+        Self {
             scenario,
             participant,
-            launched: mpsc::channel().1,
-        };
-        production.forward_launches();
-        production
+            launched,
+        }
     }
 
     /// Hand every successful launch's grant to a scripted successor, as the exec'd image
     /// would present it, and report what each launch named.
-    fn forward_launches(&mut self) {
+    fn forward_launches(
+        scripted: &Arc<Scripted>,
+        launches: mpsc::Receiver<yinz_native_terminal::restart_fixture::Launch>,
+    ) -> mpsc::Receiver<Launched> {
         let (send, launched) = mpsc::channel();
-        let participant_launches = self.participant.launches.take().unwrap();
-        let scripted = self.scenario.scripted.clone();
-        std::thread::spawn(move || {
-            while let Ok(launch) = participant_launches.recv() {
-                let envelope: serde_json::Value =
-                    serde_json::from_slice(&fs::read(&launch.record).unwrap()).unwrap();
-                let target = envelope["state"]["target"]["name"].clone();
+        let forwarder = scripted.clone();
+        scripted.failures.spawn("launch forwarder", move || {
+            while let Ok(launch) = launches.recv() {
                 if !launch.failed {
-                    let scripted = scripted.clone();
-                    let grant = launch.grant.clone();
-                    std::thread::spawn(move || scripted.successor(grant));
+                    forwarder.spawn_successor(launch.grant.clone());
                 }
+                let record = fs::read(&launch.record)
+                    .with_context(|| format!("read the launched record {:?}", launch.record))?;
+                let envelope: serde_json::Value =
+                    serde_json::from_slice(&record).context("decode the launched record")?;
+                let target = envelope["state"]["target"]["name"].clone();
                 if send.send(Launched { launch, target }).is_err() {
                     break;
                 }
             }
+            Ok(())
         });
-        self.launched = launched;
+        launched
     }
 
     fn launch(&self) -> Launched {
@@ -720,7 +884,7 @@ fn full_update_coordinator_restarts_the_production_native_window() {
         "the window pins the prepared installation"
     );
     assert!(matches!(scenario.event(), Event::Promoted));
-    assert_eq!(production.participant.failure(), None);
+    scenario.assert_healthy(0);
     let journal = scenario.journal();
     assert_eq!(journal.phase, crate::live_update::journal::Phase::Complete);
     assert!(journal.restarted_clients.contains(&scenario.native));
@@ -742,6 +906,10 @@ fn native_coordinator_production_window_failed_exec_then_retry() {
         "the first exec fails with exec-failed"
     );
     assert_eq!(failed.target, SESSION);
+    // The injected exec failure is the window's only restart failure.
+    scenario.assert_healthy(1);
+    let restarts = production.participant.restart_failures();
+    assert!(restarts[0].contains("(injected)"), "{restarts:?}");
     let journal = scenario.journal();
     assert_eq!(
         journal.phase,
@@ -775,7 +943,7 @@ fn native_coordinator_production_window_failed_exec_then_retry() {
         "the retry authorizes a newer attempt"
     );
     assert!(matches!(scenario.event(), Event::Promoted));
-    assert_eq!(production.participant.failure(), None);
+    scenario.assert_healthy(1);
     let journal = scenario.journal();
     assert_eq!(journal.phase, crate::live_update::journal::Phase::Complete);
     assert!(journal.restarted_clients.contains(&scenario.native));
@@ -842,5 +1010,8 @@ fn native_coordinator_production_window_hold_expiry_after_failed_finish() {
         production.launched.try_recv().is_err(),
         "no launch follows a failed grant"
     );
-    assert_eq!(production.participant.failure(), None);
+    // The hold expiry is the window's only restart failure.
+    scenario.assert_healthy(1);
+    let restarts = production.participant.restart_failures();
+    assert!(restarts[0].contains("hold limit"), "{restarts:?}");
 }

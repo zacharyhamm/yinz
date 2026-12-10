@@ -153,6 +153,10 @@ struct App {
     /// The bound record this window launched from, kept for a newer attempt after a failure.
     native_record: Option<yinz_client::update::resume::BoundRecord>,
     exec: restart::Exec,
+    /// Every native restart failure the window recovered from, in order, for the root
+    /// coordinator fixture to check: production code only logs them.
+    #[cfg(feature = "attachment-test-support")]
+    restart_failures: Vec<String>,
     /// A successor admitted from a bound record, until its record is retired (#257).
     successor: Option<successor::Successor>,
     requests: session_requests::Requests,
@@ -2044,6 +2048,8 @@ impl App {
             restart: None,
             native_record: None,
             exec: restart::exec,
+            #[cfg(feature = "attachment-test-support")]
+            restart_failures: Vec::new(),
             successor: None,
             capture_workers: Default::default(),
             surfaces: None,

@@ -68,6 +68,7 @@ pub struct NativeParticipant {
     /// Every launch the window's restarts reached, in order.
     pub launches: Option<mpsc::Receiver<Launch>>,
     failure: Arc<Mutex<Option<String>>>,
+    restart_failures: Arc<Mutex<Vec<String>>>,
 }
 
 impl Drop for NativeParticipant {
@@ -96,6 +97,8 @@ impl NativeParticipant {
         let thread_stop = stop.clone();
         let failure = Arc::new(Mutex::new(None));
         let thread_failure = failure.clone();
+        let restart_failures = Arc::new(Mutex::new(Vec::new()));
+        let thread_restart_failures = restart_failures.clone();
         std::thread::Builder::new()
             .name("native-participant".into())
             .spawn(move || {
@@ -132,7 +135,7 @@ impl NativeParticipant {
                         .context("a local CLI window participates in updates")?
                         .set_test_executable(installation);
                     let _ = attached.send(Ok(()));
-                    drive(&mut app, &wakes, &thread_stop)
+                    drive(&mut app, &wakes, &thread_stop, &thread_restart_failures)
                 };
                 let stopped = match run() {
                     Ok(()) if thread_stop.load(Ordering::Relaxed) => return,
@@ -153,6 +156,7 @@ impl NativeParticipant {
             stop,
             launches: Some(launches),
             failure,
+            restart_failures,
         })
     }
 
@@ -163,11 +167,25 @@ impl NativeParticipant {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    /// Every restart the window refused, abandoned or failed to exec, in order. Each one
+    /// reconnects the window instead of stopping it, so [`Self::failure`] never shows it.
+    pub fn restart_failures(&self) -> Vec<String> {
+        self.restart_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 /// The event loop's work without a surface: one wake at a time, then the timed steps
-/// `about_to_wait` runs.
-fn drive(app: &mut App, wakes: &mpsc::Receiver<u64>, stop: &AtomicBool) -> Result<()> {
+/// `about_to_wait` runs. Restart failures move to `failures` as they happen.
+fn drive(
+    app: &mut App,
+    wakes: &mpsc::Receiver<u64>,
+    stop: &AtomicBool,
+    failures: &Mutex<Vec<String>>,
+) -> Result<()> {
     while !stop.load(Ordering::Relaxed) {
         match wakes.recv_timeout(Duration::from_millis(10)) {
             Ok(id) => {
@@ -182,6 +200,14 @@ fn drive(app: &mut App, wakes: &mpsc::Receiver<u64>, stop: &AtomicBool) -> Resul
         app.restart_tick(now);
         app.successor_tick(now);
         app.recovery_tick(now, SystemTime::now());
+        if !app.restart_failures.is_empty() {
+            let mut failures = failures.lock().unwrap_or_else(|e| e.into_inner());
+            for failure in app.restart_failures.drain(..) {
+                // The test process may have no logger: say why the restart did not launch.
+                eprintln!("native participant restart failed: {failure}");
+                failures.push(failure);
+            }
+        }
         if let Some(error) = &app.error {
             bail!("the native window failed: {error:#}");
         }
