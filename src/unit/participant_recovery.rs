@@ -131,7 +131,10 @@ fn participant_recovery_order_legacy_lock_alias_and_receipt_write_retry() {
         "was rolled back",
     );
     assert_eq!(fs::read(&pin).unwrap(), marker);
-    assert!(!fixture.root.path().join(".yinz.yinz-update.json").exists());
+    assert!(!fixture
+        .executables()
+        .join(".yinz.yinz-update.json")
+        .exists());
     refused(
         invoke(&fixture, &alias, rollback("../invalid", true)),
         "invalid update operation id",
@@ -188,7 +191,7 @@ fn participant_recovery_order_cli_reports_resumed_terminal_cleanup() {
                 .publish()
                 .unwrap();
         }
-        let record = fixture.root.path().join(".yinz.yinz-update.json");
+        let record = fixture.executables().join(".yinz.yinz-update.json");
         let mut journal: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
         journal["status"] = json!(status);
         fs::write(&record, serde_json::to_vec(&journal).unwrap()).unwrap();
@@ -266,14 +269,14 @@ fn participant_recovery_order_missing_pin_resumes_cleanup_before_acknowledging()
     let pin = ParticipantReceipt::new(&fixture.binary, &fixture.data, &op)
         .unwrap()
         .path;
-    let record = fixture.root.path().join(".yinz.yinz-update.json");
+    let record = fixture.executables().join(".yinz.yinz-update.json");
     let mut journal: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     // A participant that lost power after persisting its decision but before
     // cleanup can have its old generation and claim, without any release pin.
     journal["status"] = json!("rolled_back");
     fs::write(&record, serde_json::to_vec(&journal).unwrap()).unwrap();
     let generation = Path::new(journal["binary_root"].as_str().unwrap());
-    let moved = fixture.root.path().join("saved-generation");
+    let moved = fixture.executables().join("saved-generation");
     fs::rename(generation, &moved).unwrap();
     fs::create_dir(generation).unwrap();
     let call = || invoke(&fixture, &fixture.binary, rollback(&op, false));
@@ -299,9 +302,9 @@ fn participant_recovery_order_strict_retry_checks_shared_builtin_claim() {
     assert_eq!(retry(false).unwrap(), "rolled_back");
 
     let second = operation();
-    let other_binary = fixture.root.path().join("other-yinz");
+    let other_binary = fixture.executables().join("other-yinz");
     fs::write(&other_binary, b"other executable").unwrap();
-    let release = fixture.root.path().join("release");
+    let release = fixture.release();
     fs::write(release.join("plugins/builtins/second.scm"), b"second").unwrap();
     Transaction::prepare(&release, &other_binary, &fixture.data, &second)
         .unwrap()
@@ -335,7 +338,7 @@ fn participant_recovery_order_cancelled_prepare_preserves_foreign_installation()
     drop(transaction);
     let op = operation();
     let call = |request| invoke(&fixture, &fixture.binary, request);
-    let journal = fixture.root.path().join(".yinz.yinz-update.json");
+    let journal = fixture.executables().join(".yinz.yinz-update.json");
     let claim = fixture.data.join("plugins/.yinz-update-active.json");
     let original = (fs::read(&journal).unwrap(), fs::read(&claim).unwrap());
     let inodes = || {
@@ -574,7 +577,7 @@ echo 'yinz {}'"#,
         serde_json::from_slice::<Value>(&fs::read(&pin).unwrap()).unwrap(),
         release
     );
-    let journal = fixture.root.path().join(".yinz.yinz-update.json");
+    let journal = fixture.executables().join(".yinz.yinz-update.json");
     assert!(!journal.exists());
     assert_eq!(orphan.finish(), WaitStatus::Exited(pid, 0));
     let reply: Reply = serde_json::from_slice(&fs::read(home.join("reply")).unwrap()).unwrap();
@@ -669,7 +672,10 @@ fn participant_recovery_order_preflight_refusal_and_rollback_during_preflight() 
                 assert!(!fixture.data.join("updates").join(&op).exists());
             } else {
                 refused(outcome, "was rolled back");
-                assert!(!fixture.root.path().join(".yinz.yinz-update.json").exists());
+                assert!(!fixture
+                    .executables()
+                    .join(".yinz.yinz-update.json")
+                    .exists());
             }
         });
     }

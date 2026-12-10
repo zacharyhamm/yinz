@@ -119,12 +119,22 @@ filter = 'test(=live_update::tests::client_update_real::full_update_coordinator_
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 # The native coordinator fixtures (#257) each stage several copies of the debug executable
-# under the temporary root; cap them so concurrent runs cannot exhaust a tmpfs. A failed
-# exec is noticed only at the worker's readiness deadline, so allow reaping after it.
+# in their storage trees; cap them to bound peak disk use. A failed exec is noticed only at
+# the worker's readiness deadline, so allow reaping after it.
 [[profile.unit.overrides]]
 filter = 'binary(yinz) & test(/^live_update::tests::client_update_real::native::/)'
 test-group = 'native-coordinator'
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+# Every other real update fixture installs, releases and stages up to three copies of the
+# debug executable (about 460 MB each), plus second installations in some cases. They live
+# in each fixture's storage tree under this worktree's target/, not the shared /tmp tmpfs
+# (see src/unit/real_fixture.rs). This cap bounds their peak disk use on filesystems that
+# cannot share extents between copies. It must follow the native-coordinator override:
+# the first matching override assigns a test's group.
+[[profile.unit.overrides]]
+filter = 'binary(yinz) & test(/^live_update::tests::client_update_real::/)'
+test-group = 'real-update-fixtures'
 
 # The real listener/host regression crosses the production 60-second unpublished deadline
 # before the first backoff and replacement. Its condition wait is explicitly 90 seconds.
@@ -146,3 +156,4 @@ priority = 50
 
 [test-groups]
 native-coordinator = { max-threads = 2 }
+real-update-fixtures = { max-threads = 8 }

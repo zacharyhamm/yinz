@@ -59,8 +59,10 @@ struct Fixture {
     data: PathBuf,
 }
 impl Fixture {
+    /// Executables are installed, staged and backed up in the fixture's disk-backed storage
+    /// tree. Several copies of the debug executable per fixture exhausted a shared tmpfs.
     fn new() -> Self {
-        Self::with_root(real_fixture::RealFixture::new("ycu-"), None)
+        Self::with_root(real_fixture::RealFixture::with_storage("ycu-"), None)
     }
     #[cfg(target_os = "linux")]
     fn new_in(temporary: &Path, installation: Option<&Path>) -> Self {
@@ -78,7 +80,12 @@ impl Fixture {
             built.is_file(),
             "build the worktree binary before running this test"
         );
-        let binary = installation.unwrap_or(root.path()).join("yinz");
+        let binary = installation
+            .or(root.storage())
+            .unwrap_or(root.path())
+            .join("yinz");
+        // A copy, never a link: tests replace, append to and compare identities of these
+        // files. Within one copy-on-write filesystem the kernel may share the extents.
         fs::copy(built, &binary).unwrap();
         let data = installation
             .map(|directory| directory.join("data/yinz"))
@@ -95,6 +102,16 @@ impl Fixture {
         std::env::var_os("YINZ_COMPILATION_WORKER")
             .map(PathBuf::from)
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/yinz"))
+    }
+    /// Where large executable copies belong: beside the installed executable, so the
+    /// fixture's storage tree when it has one.
+    fn executables(&self) -> &Path {
+        self.binary
+            .parent()
+            .expect("installed executable has a parent")
+    }
+    fn release(&self) -> PathBuf {
+        self.executables().join("release")
     }
     fn command(&self) -> Command {
         self.command_for(&self.binary, &self.data)
@@ -148,7 +165,7 @@ impl Fixture {
             .join(SESSION)
     }
     fn prepare(&self, operation: &str) {
-        let release = self.root.path().join("release");
+        let release = self.release();
         fs::create_dir(&release).unwrap();
         fs::copy(&self.binary, release.join("yinz")).unwrap();
         yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &release).unwrap();
@@ -718,6 +735,8 @@ fn native_reopen_refuses_dead_session_without_resurrection() {
 struct NativeEntryRuntime {
     root: tempfile::TempDir,
     binary: PathBuf,
+    /// Holds `binary` on disk, not in the shared tmpfs; removed after the entry exits.
+    _executables: tempfile::TempDir,
 }
 
 #[cfg(feature = "native-terminal")]
@@ -729,7 +748,7 @@ impl NativeEntryRuntime {
             .tempdir_in("/tmp")
             .unwrap();
         for name in [
-            "bin", "home", "tmp", "config", "data", "cache", "runtime", "records",
+            "home", "tmp", "config", "data", "cache", "runtime", "records",
         ] {
             let directory = root.path().join(name);
             fs::create_dir(&directory).unwrap();
@@ -740,9 +759,14 @@ impl NativeEntryRuntime {
             built.is_file(),
             "build the worktree binary before running this test"
         );
-        let binary = root.path().join("bin/yinz");
+        let executables = real_fixture::storage_dir("yne-").unwrap();
+        let binary = executables.path().join("yinz");
         yinz_test_support::copy_executable(&built, &binary);
-        Self { root, binary }
+        Self {
+            root,
+            binary,
+            _executables: executables,
+        }
     }
 
     fn command(&self) -> Command {
@@ -1512,7 +1536,7 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool) {
     // Source updates must stream to a separate client installation, so this
     // client cannot satisfy preparation by reading the server's staging files.
     let second_binary = if from_source || stale_clients {
-        let binary = fixture.root.path().join("second-client-yinz");
+        let binary = fixture.executables().join("second-client-yinz");
         fs::copy(&fixture.binary, &binary).unwrap();
         binary
     } else {
@@ -1584,13 +1608,8 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool) {
         .unwrap();
         if stale_clients {
             drop(
-                Transaction::prepare(
-                    &fixture.root.path().join("release"),
-                    &second_binary,
-                    &second_data,
-                    &operation,
-                )
-                .unwrap(),
+                Transaction::prepare(&fixture.release(), &second_binary, &second_data, &operation)
+                    .unwrap(),
             );
             let receipts = second_data
                 .join("updates")
@@ -1842,7 +1861,7 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool) {
 fn source_fixture_release(fixture: &Fixture, operation: &str) -> crate::update::Release {
     use crate::live_update::artifacts;
     let target = crate::update::target(std::env::consts::OS, std::env::consts::ARCH).unwrap();
-    let binary = fixture.root.path().join("source-yinz");
+    let binary = fixture.executables().join("source-yinz");
     fs::copy(&fixture.binary, &binary).unwrap();
     // Release packages strip symbols. Keep all of this checkout's executable
     // code, but omit compiler/debug metadata from the transport fixture too.

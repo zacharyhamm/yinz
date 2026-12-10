@@ -9,6 +9,11 @@
 //! killed guard leaves its private trees and diagnostics in place; there is no prefix/age/PID
 //! janitor. In particular, TestRun/OwnedDir reclamation cannot safely delete these trees while
 //! servers are alive, and Drop cannot recover a guard that is itself SIGKILLed.
+//!
+//! Fixtures that stage executables also own a storage tree under this worktree's `target/`.
+//! A debug executable is hundreds of megabytes and update fixtures hold several copies of it;
+//! on a shared tmpfs, concurrent fixtures exhausted memory-backed `/tmp` (ENOSPC). The guard
+//! removes the storage tree together with the others, and retains it on failure.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions, TryLockError},
@@ -23,12 +28,14 @@ use yinz_runtime::errors::prelude::*;
 
 const GUARD_ROOT: &str = "YINZ_REAL_FIXTURE_GUARD";
 const GUARD_SOCKETS: &str = "YINZ_REAL_FIXTURE_SOCKETS";
+const GUARD_STORAGE: &str = "YINZ_REAL_FIXTURE_STORAGE";
 const RESPONSE: &str = "YINZ_FIXTURE_RESULT ";
 const BUDGET: Duration = Duration::from_secs(30);
 
 pub(super) struct RealFixture {
     path: PathBuf,
     sockets: PathBuf,
+    storage: Option<PathBuf>,
     users: Option<Arc<File>>,
     guard: Child,
     result: Mutex<mpsc::Receiver<Result<(), String>>>,
@@ -37,18 +44,24 @@ pub(super) struct RealFixture {
 
 impl RealFixture {
     pub(super) fn new(prefix: &str) -> Self {
-        Self::create(prefix, None).expect("create owned real-server fixture")
+        Self::create(prefix, None, false).expect("create owned real-server fixture")
+    }
+
+    /// Like [`Self::new`], with a disk-backed [`Self::storage`] tree for large executables.
+    pub(super) fn with_storage(prefix: &str) -> Self {
+        Self::create(prefix, None, true).expect("create owned real-server fixture")
     }
 
     pub(super) fn new_in(prefix: &str, parent: &Path) -> Self {
         Self::create(
             prefix,
             Some(&parent.join(format!("yz-fixtures-{}", nix::unistd::Uid::current()))),
+            false,
         )
         .expect("create owned real-server fixture")
     }
 
-    fn create(prefix: &str, parent: Option<&Path>) -> Result<Self> {
+    fn create(prefix: &str, parent: Option<&Path>, storage: bool) -> Result<Self> {
         // Siblings of TestRun, not children: nextest may finish while an interrupted test's
         // guard is still cleaning up. Honor the managed location without letting TestRun
         // remove a live fixture. /tmp remains the short fallback for direct cargo test.
@@ -75,6 +88,20 @@ impl RealFixture {
             .context("canonicalize fixture sockets")?;
         std::os::unix::fs::symlink(&socket_path, path.join("sockets"))
             .context("link fixture socket namespace")?;
+        // This checkout's own target/ is disk-backed and private to the worktree; nothing in
+        // it is a Unix endpoint, so its longer path is harmless.
+        let storage = storage
+            .then(|| -> Result<_> {
+                let storage = storage_dir(prefix)?;
+                let storage_path = storage
+                    .path()
+                    .canonicalize()
+                    .context("canonicalize fixture storage")?;
+                std::os::unix::fs::symlink(&storage_path, path.join("storage"))
+                    .context("link fixture storage")?;
+                Ok((storage, storage_path))
+            })
+            .transpose()?;
         let users = File::create(path.join(".users")).context("create fixture lifetime lease")?;
         users.lock_shared().context("lock fixture lifetime lease")?;
         let log = File::create(path.join("teardown.log")).context("create guard log")?;
@@ -89,6 +116,11 @@ impl RealFixture {
             .args(["--exact", &worker, "--ignored", "--nocapture"])
             .env(GUARD_ROOT, &path)
             .env(GUARD_SOCKETS, &socket_path)
+            .envs(
+                storage
+                    .as_ref()
+                    .map(|(_, storage)| (GUARD_STORAGE, storage.as_os_str())),
+            )
             // Nextest may terminate the test's process group. The guard must survive it.
             .process_group(0)
             .stdin(Stdio::piped())
@@ -99,6 +131,10 @@ impl RealFixture {
         // Once the guard exists it owns deletion, including constructor failure/unwind.
         let _retained = root.into_path();
         let _retained_sockets = sockets.into_path();
+        let storage = storage.map(|(retained, storage)| {
+            let _ = retained.into_path();
+            storage
+        });
         let stages = yinz_test_support::Watched::new(Vec::new());
         let observed = stages.clone();
         let stdout = guard.stdout.take().context("fixture guard stdout")?;
@@ -129,6 +165,7 @@ impl RealFixture {
         Ok(Self {
             path,
             sockets: socket_path,
+            storage,
             users: Some(Arc::new(users)),
             guard,
             result: Mutex::new(result),
@@ -142,6 +179,11 @@ impl RealFixture {
 
     pub(super) fn socket_dir(&self) -> &Path {
         &self.sockets
+    }
+
+    /// The disk-backed tree created by [`Self::with_storage`], removed with the fixture.
+    pub(super) fn storage(&self) -> Option<&Path> {
+        self.storage.as_deref()
     }
 
     /// Pass only this fixture's lease, including through daemonization and re-exec.
@@ -175,6 +217,20 @@ impl RealFixture {
         anyhow::ensure!(status.success(), "fixture guard failed: {status}");
         Ok(())
     }
+}
+
+/// A private disk-backed directory under this worktree's own `target/` for large executable
+/// copies. The caller owns its removal.
+pub(super) fn storage_dir(prefix: &str) -> Result<tempfile::TempDir> {
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "target/yz-fixture-storage-{}",
+        nix::unistd::Uid::current()
+    ));
+    yinz_runtime::shared::ensure_secure_dir(&parent).context("secure fixture storage registry")?;
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(parent)
+        .context("create fixture storage directory")
 }
 
 impl Drop for RealFixture {
@@ -217,6 +273,7 @@ fn diagnostics(root: &Path) {
 fn guard_worker() {
     let path = PathBuf::from(std::env::var_os(GUARD_ROOT).expect("private fixture root"));
     let sockets = PathBuf::from(std::env::var_os(GUARD_SOCKETS).expect("private socket namespace"));
+    let storage = std::env::var_os(GUARD_STORAGE).map(PathBuf::from);
     let guard_lease = File::create(path.join(".guard")).expect("create guard ownership lease");
     guard_lease.lock().expect("claim fixture guard");
     stage("ready");
@@ -226,7 +283,9 @@ fn guard_worker() {
         .map_err(|e| e.to_string());
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = result.and_then(|_| cleanup(&path, &sockets).map_err(|e| format!("{e:#}")));
+        let result = result.and_then(|_| {
+            cleanup(&path, &sockets, storage.as_deref()).map_err(|e| format!("{e:#}"))
+        });
         let _ = send.send(result);
     });
     let result = match receive.recv_timeout(BUDGET) {
@@ -271,9 +330,9 @@ fn try_lock(file: &File) -> Result<bool> {
     }
 }
 
-fn cleanup(root: &Path, sockets: &Path) -> Result<()> {
+fn cleanup(root: &Path, sockets: &Path, storage: Option<&Path>) -> Result<()> {
     // The guard receives these exact created paths before any fixture commands run.
-    // The diagnostic symlink at root/sockets is never used to choose shutdown targets.
+    // The diagnostic symlinks at root/sockets and root/storage never choose targets.
     let directory = sockets.join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR);
     let mut errors = Vec::new();
     // Also covers servers in daemon startup, final client flushing, and pane descendants.
@@ -418,16 +477,20 @@ fn cleanup(root: &Path, sockets: &Path) -> Result<()> {
     }
     anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
     stage("remove tree");
-    remove_trees(root, sockets, |path| fs::remove_dir_all(path))
+    remove_trees(root, sockets, storage, |path| fs::remove_dir_all(path))
 }
 
 fn remove_trees(
     root: &Path,
     sockets: &Path,
+    storage: Option<&Path>,
     remove: impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<()> {
     remove(sockets)
         .with_context(|| format!("remove fixture socket namespace {}", sockets.display()))?;
+    if let Some(storage) = storage {
+        remove(storage).with_context(|| format!("remove fixture storage {}", storage.display()))?;
+    }
     remove(root).with_context(|| format!("remove fixture tree {}", root.display()))
 }
 
@@ -585,7 +648,7 @@ fn unwinding_with_missing_diagnostic_directory_still_removes_tree() {
 fn removal_errors_report_the_path_and_retain_the_tree() {
     let fixture = RealFixture::new("ysr-");
     let root = fixture.path().to_owned();
-    let error = remove_trees(&root, fixture.socket_dir(), |path| {
+    let error = remove_trees(&root, fixture.socket_dir(), None, |path| {
         if path == root {
             Err(std::io::Error::other("injected removal failure"))
         } else {
@@ -653,7 +716,7 @@ fn cleanup_failure_fails_normal_drop_and_preserves_the_original_unwind() {
         assert!(fs::read_to_string(root.join("teardown.log"))
             .unwrap()
             .contains("deliberate shutdown failure"));
-        cleanup(&root, &sockets).unwrap();
+        cleanup(&root, &sockets, None).unwrap();
         assert!(!root.exists());
         assert!(!sockets.exists());
     }
@@ -671,6 +734,31 @@ fn diagnostic_socket_symlink_cannot_redirect_cleanup() {
     drop(fixture);
     assert!(!root.exists());
     assert!(!sockets.exists());
+    assert_eq!(
+        fs::read_to_string(unrelated.path().join("keep")).unwrap(),
+        "unrelated fixture"
+    );
+}
+
+#[test]
+fn storage_lives_under_target_and_is_removed_without_following_its_link() {
+    let fixture = RealFixture::with_storage("yst-");
+    let root = fixture.path().to_owned();
+    let storage = fixture.storage().unwrap().to_owned();
+    let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .canonicalize()
+        .unwrap();
+    assert!(storage.starts_with(&target), "{}", storage.display());
+    assert_eq!(fs::read_link(root.join("storage")).unwrap(), storage);
+    fs::write(storage.join("yinz"), "staged executable").unwrap();
+    let unrelated = tempfile::tempdir().unwrap();
+    fs::write(unrelated.path().join("keep"), "unrelated fixture").unwrap();
+    fs::remove_file(root.join("storage")).unwrap();
+    std::os::unix::fs::symlink(unrelated.path(), root.join("storage")).unwrap();
+    drop(fixture);
+    assert!(!root.exists());
+    assert!(!storage.exists());
     assert_eq!(
         fs::read_to_string(unrelated.path().join("keep")).unwrap(),
         "unrelated fixture"
