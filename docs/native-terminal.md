@@ -2048,12 +2048,16 @@ An in-place update restarts a native window in two phases, so the destination's
 1. **Prepare** (`Restart` with native data, within 20 seconds). The window checks the
    request (publication acknowledged for this operation, the prepared installation as
    the executable, an attach-only target naming its own session), captures its state,
-   prepares the Linux publisher lease, and writes the bound record pinned to the
-   forward image (the prepared installation) and the rollback image (the running one).
-   A record the window kept from a failed launch, or the one the request names, is
-   reused when it is pinned to the same executable. The window probes the forward
-   image's support (and, when leased, both images' lease support) and replies
-   `NativePrepared` with the record path. The coordinator records it in its journal.
+   with the request's target as the session the successor reopens. When the coordinator
+   has already renamed the source `.retired-<operation>` and that rename reached the
+   window, the target is the name the session had before it, which the replacement now
+   holds; the record never names the retired source. The window then prepares the
+   Linux publisher lease and writes the bound record pinned to the forward image (the
+   prepared installation) and the rollback image (the running one). A record the window
+   kept from a failed launch, or the one the request names, is reused when it is pinned
+   to the same executable. The window probes the forward image's support (and, when
+   leased, both images' lease support) and replies `NativePrepared` with the record
+   path. The coordinator records it in its journal.
 2. **Hold** (at most 10 seconds). The coordinator obtains a grant for the original from
    the replacement. A window whose launch does not arrive ends its lease, keeps the
    record and reconnects.
