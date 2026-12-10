@@ -1,8 +1,8 @@
 //! Direct CLI control contracts and correlation of one submitted prompt with its hooks.
 
 use super::{
-    provider::AgentInput, AgentEvent, AgentInfo, AgentSpawnSpec, AgentState, HookEvent,
-    SpawnedAgent,
+    hook_model::AgentHook, provider::AgentInput, AgentEvent, AgentInfo, AgentSpawnSpec, AgentState,
+    HookEvent, SpawnedAgent,
 };
 use crate::{keys::KeyWithModifier, pane_id::PaneId};
 use serde::{Deserialize, Serialize};
@@ -965,10 +965,14 @@ impl PromptObservation {
 
     /// Whether this is the exact provider turn accepted by this observation.
     pub fn acknowledges(&self, hook: &HookEvent) -> bool {
+        self.acknowledges_hook(&AgentHook::from(hook))
+    }
+
+    fn acknowledges_hook(&self, hook: &AgentHook) -> bool {
         self.acknowledged
-            && self.conversation_id == hook.session_id
-            && self.turn_id.as_deref() == hook.turn_id.as_deref().filter(|id| !id.is_empty())
-            && self.prompt_id.as_deref() == hook.prompt_id.as_deref().filter(|id| !id.is_empty())
+            && self.conversation_id == hook.session_id()
+            && self.turn_id.as_deref() == hook.turn_id().filter(|id| !id.is_empty())
+            && self.prompt_id.as_deref() == hook.prompt_id().filter(|id| !id.is_empty())
     }
 
     pub fn belongs_to_conversation(&self, kind: &str, conversation: &str) -> bool {
@@ -1005,10 +1009,14 @@ impl PromptObservation {
     /// A caller may submit literal notification XML as ordinary task text. A matching
     /// fingerprint takes precedence over recognizing a provider-generated notification.
     pub fn matches_submission(&self, hook: &HookEvent) -> bool {
-        hook.hook_event_name == "UserPromptSubmit"
-            && hook.claude_recovered_after.is_none()
-            && (!self.acknowledged || self.acknowledges(hook))
-            && (self.conversation_id.is_empty() || hook.session_id == self.conversation_id)
+        self.matches_submission_hook(&AgentHook::from(hook))
+    }
+
+    fn matches_submission_hook(&self, hook: &AgentHook) -> bool {
+        hook.hook_event_name() == "UserPromptSubmit"
+            && claude_recovered_after(hook).is_none()
+            && (!self.acknowledged || self.acknowledges_hook(hook))
+            && (self.conversation_id.is_empty() || hook.session_id() == self.conversation_id)
             && submit_matches(
                 hook,
                 &self.kind,
@@ -1040,12 +1048,16 @@ impl PromptObservation {
     /// `Submitted` means a matching prompt hook arrived, never merely a successful PTY write.
     /// Completion is emitted at most once. Uncertainty keeps observing valid late hooks.
     /// An old completion cannot accept a prompt.
+    ///
+    /// The hook is read from its [`AgentHook`] model, converted once per call.
     pub fn observe(
         &mut self,
         event: &AgentEvent,
         hook: Option<&HookEvent>,
     ) -> Option<AgentOutcome> {
-        if hook.is_some_and(|hook| hook.archive_only) {
+        let hook = hook.map(AgentHook::from);
+        let hook = hook.as_ref();
+        if hook.is_some_and(AgentHook::archive_only) {
             return None;
         }
         self.waiting_before_submit = false;
@@ -1060,7 +1072,7 @@ impl PromptObservation {
             )
         }) || (outcome == Some(AgentOutcome::Interrupted)
             && self.kind == "claude"
-            && hook.is_some_and(HookEvent::is_claude_interruption))
+            && hook.is_some_and(AgentHook::is_claude_interruption))
         {
             self.finished = true;
         }
@@ -1070,7 +1082,7 @@ impl PromptObservation {
     fn observe_event(
         &mut self,
         event: &AgentEvent,
-        hook: Option<&HookEvent>,
+        hook: Option<&AgentHook>,
     ) -> Option<AgentOutcome> {
         if !self.supported {
             return Some(AgentOutcome::StatusUnavailable);
@@ -1079,27 +1091,27 @@ impl PromptObservation {
             return Some(AgentOutcome::StatusUnavailable);
         };
         // Transcript recovery knows a provider prompt, not which caller submitted it.
-        if hook.claude_recovered_after.is_some() && !self.acknowledged {
+        if claude_recovered_after(hook).is_some() && !self.acknowledged {
             return None;
         }
         if hook.is_worker() {
             return (event.kind == self.kind
-                && hook.session_id == self.conversation_id
+                && hook.session_id() == self.conversation_id
                 && event.session_id.as_deref() == Some(self.conversation_id.as_str())
-                && super::hook_state_for(&event.kind, hook) == Some(AgentState::Waiting)
-                && super::waiting_needs_a_person(hook))
+                && hook.state_for(&event.kind) == Some(AgentState::Waiting)
+                && hook.needs_a_person())
             .then_some(AgentOutcome::NeedsInput);
         }
         if self.kind == "agy"
-            && hook.agy_turn_complete.is_some()
-            && (hook.session_id.is_empty()
-                || hook.session_id != self.conversation_id
-                || hook.prompt_id.as_deref().is_none_or(str::is_empty)
-                || hook.prompt_id != self.prompt_id)
+            && agy_turn_complete(hook).is_some()
+            && (hook.session_id().is_empty()
+                || hook.session_id() != self.conversation_id
+                || hook.prompt_id().is_none_or(str::is_empty)
+                || hook.prompt_id() != self.prompt_id.as_deref())
         {
             return None;
         }
-        if hook.session_id.is_empty() || event.session_id.as_deref().is_none_or(str::is_empty) {
+        if hook.session_id().is_empty() || event.session_id.as_deref().is_none_or(str::is_empty) {
             return Some(AgentOutcome::StatusUnavailable);
         }
         // A Muse pane verified at startup has no conversation until its first turn
@@ -1111,12 +1123,12 @@ impl PromptObservation {
             && self.conversation_id.is_empty()
             && !self.acknowledged
             && event.kind == self.kind
-            && event.session_id.as_deref() == Some(hook.session_id.as_str())
+            && event.session_id.as_deref() == Some(hook.session_id())
         {
-            if hook.hook_event_name == "SessionStart" && hook.source.as_deref() != Some("compact") {
+            if hook.hook_event_name() == "SessionStart" && hook.source() != Some("compact") {
                 return None;
             }
-            if hook.hook_event_name == "UserPromptSubmit" {
+            if hook.hook_event_name() == "UserPromptSubmit" {
                 if !submit_matches(
                     hook,
                     self.kind.as_str(),
@@ -1126,31 +1138,31 @@ impl PromptObservation {
                 ) {
                     return Some(AgentOutcome::Interrupted);
                 }
-                if hook.turn_id.clone().filter(|id| !id.is_empty()).is_none() {
+                if hook.turn_id().filter(|id| !id.is_empty()).is_none() {
                     return Some(AgentOutcome::StatusUnavailable);
                 }
-                self.conversation_id = hook.session_id.clone();
+                self.conversation_id = hook.session_id().to_owned();
             }
         }
         if event.kind != self.kind
-            || hook.session_id != self.conversation_id
+            || hook.session_id() != self.conversation_id
             || event.session_id.as_deref() != Some(self.conversation_id.as_str())
-            || hook.hook_event_name == "SessionEnd"
+            || hook.hook_event_name() == "SessionEnd"
         {
             return Some(AgentOutcome::TargetChanged);
         }
-        if hook.hook_event_name == "SessionStart" && hook.source.as_deref() != Some("compact") {
+        if hook.hook_event_name() == "SessionStart" && hook.source() != Some("compact") {
             // A repeat start of this conversation is not a replacement until a turn is accepted:
             // Codex defers its own SessionStart until the first turn begins, after Yinz announced
             // the conversation, and Claude repeats hooks once per hook registration.
             return self.acknowledged.then_some(AgentOutcome::TargetChanged);
         }
-        if is_claude_task_notification(&self.kind, hook) && !self.matches_submission(hook) {
+        if claude_task_notification(&self.kind, hook) && !self.matches_submission_hook(hook) {
             // Claude starts these turns itself when background work finishes, possibly before
             // this prompt's own submission or confirmation arrives. They carry no caller input.
             return None;
         }
-        if hook.hook_event_name == "UserPromptSubmit" {
+        if hook.hook_event_name() == "UserPromptSubmit" {
             // A steering prompt starts another observation; it never replaces this one.
             if self.kind == "claude" && self.acknowledged {
                 return None;
@@ -1164,8 +1176,14 @@ impl PromptObservation {
             ) {
                 return Some(AgentOutcome::Interrupted);
             }
-            let turn_id = hook.turn_id.clone().filter(|id| !id.is_empty());
-            let prompt_id = hook.prompt_id.clone().filter(|id| !id.is_empty());
+            let turn_id = hook
+                .turn_id()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            let prompt_id = hook
+                .prompt_id()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
             if (!matches!(self.kind.as_str(), "claude" | "agy") && turn_id.is_none())
                 || (matches!(self.kind.as_str(), "claude" | "agy") && prompt_id.is_none())
             {
@@ -1182,60 +1200,66 @@ impl PromptObservation {
         }
         if !self.acknowledged {
             self.waiting_before_submit = self.kind == "pi"
-                && hook.hook_event_name == "Elicitation"
-                && hook.turn_id.is_none();
+                && hook.hook_event_name() == "Elicitation"
+                && hook.turn_id().is_none();
             return self
                 .waiting_before_submit
                 .then_some(AgentOutcome::NeedsInput);
         }
-        if self.kind == "pi" && hook.turn_id != self.turn_id {
+        if self.kind == "pi" && hook.turn_id() != self.turn_id.as_deref() {
             return None;
         }
         // A human wait in this conversation ends the wait even without turn
         // identity: Muse's approval notification is session-scoped, and a pane
         // blocked on a person is blocked whatever turn the provider names.
         // Completions below still require the acknowledged turn.
-        if super::hook_state_for(&event.kind, hook) == Some(AgentState::Waiting)
-            && super::waiting_needs_a_person(hook)
-        {
+        if hook.state_for(&event.kind) == Some(AgentState::Waiting) && hook.needs_a_person() {
             return Some(AgentOutcome::NeedsInput);
         }
         if !matches!(self.kind.as_str(), "claude" | "agy")
             && self
                 .turn_id
                 .as_deref()
-                .is_some_and(|turn| hook.turn_id.as_deref() != Some(turn))
+                .is_some_and(|turn| hook.turn_id() != Some(turn))
         {
             return None;
         }
-        if self.kind == "claude" && hook.prompt_id.is_some() && hook.prompt_id != self.prompt_id {
+        if self.kind == "claude"
+            && hook.prompt_id().is_some()
+            && hook.prompt_id() != self.prompt_id.as_deref()
+        {
             return None;
         }
-        match hook.hook_event_name.as_str() {
+        let claude = hook.claude();
+        match hook.hook_event_name() {
             "Stop" if self.kind == "claude" => {
-                if hook.prompt_id != self.prompt_id {
+                if hook.prompt_id() != self.prompt_id.as_deref() {
                     return None;
                 }
-                hook.claude_turn_complete.map(|complete| {
-                    if hook.claude_interrupted == Some(true) {
-                        if hook.is_claude_interruption() {
-                            AgentOutcome::Interrupted
+                let interrupted = claude.and_then(|claude| claude.interrupted.value());
+                let background = claude.and_then(|claude| claude.background.value());
+                claude
+                    .and_then(|claude| claude.turn_complete.value())
+                    .map(|complete| {
+                        if interrupted == Some(true) {
+                            if hook.is_claude_interruption() {
+                                AgentOutcome::Interrupted
+                            } else {
+                                AgentOutcome::StatusUnavailable
+                            }
+                        } else if complete {
+                            self.background = background == Some(true);
+                            AgentOutcome::Completed
                         } else {
                             AgentOutcome::StatusUnavailable
                         }
-                    } else if complete {
-                        self.background = hook.claude_background == Some(true);
-                        AgentOutcome::Completed
-                    } else {
-                        AgentOutcome::StatusUnavailable
-                    }
-                })
+                    })
             },
             "Stop" if self.kind == "agy" => {
-                if hook.prompt_id != self.prompt_id {
+                if hook.prompt_id() != self.prompt_id.as_deref() {
                     return None;
                 }
-                hook.agy_turn_complete.map(|complete| {
+                agy_turn_complete(hook).map(|complete| {
                     if complete {
                         AgentOutcome::Completed
                     } else {
@@ -1245,8 +1269,8 @@ impl PromptObservation {
             },
             "Stop" => Some(AgentOutcome::Completed),
             "StopFailure" if self.kind == "claude" => (self.prompt_id.is_some()
-                && hook.prompt_id == self.prompt_id)
-                .then_some(AgentOutcome::Failed),
+                && hook.prompt_id() == self.prompt_id.as_deref())
+            .then_some(AgentOutcome::Failed),
             "StopFailure" => Some(AgentOutcome::Failed),
             "Interrupt" => Some(AgentOutcome::Interrupted),
             _ => None,
@@ -1258,16 +1282,16 @@ impl PromptObservation {
 /// prompt itself hashed the same way, matches what was sent. One reading for the pinned
 /// acknowledgement and the provisional Muse bind, so the two cannot disagree.
 fn submit_matches(
-    hook: &HookEvent,
+    hook: &AgentHook,
     kind: &str,
     expected: &str,
     claude_expected: &Option<String>,
     provider_expected: &Option<String>,
 ) -> bool {
     let fingerprint = hook
-        .prompt_sha256
-        .clone()
-        .or_else(|| hook.prompt.as_deref().map(prompt_sha256));
+        .prompt_sha256()
+        .map(str::to_owned)
+        .or_else(|| hook.prompt_text().map(prompt_sha256));
     fingerprint.as_deref() == Some(expected)
         || (kind == "claude" && fingerprint == *claude_expected)
         || (provider_expected.is_some() && fingerprint == *provider_expected)
@@ -1371,12 +1395,25 @@ pub fn web_slash_input(kind: &str, text: &str) -> Result<(Vec<u8>, Vec<u8>), &'s
 /// Whether a hook submits a turn Claude starts by itself when background work finishes. Its
 /// `UserPromptSubmit.prompt` is one or more `<task-notification>` elements.
 pub fn is_claude_task_notification(kind: &str, hook: &HookEvent) -> bool {
+    claude_task_notification(kind, &AgentHook::from(hook))
+}
+
+fn claude_task_notification(kind: &str, hook: &AgentHook) -> bool {
     kind == "claude"
-        && hook.hook_event_name == "UserPromptSubmit"
+        && hook.hook_event_name() == "UserPromptSubmit"
         && hook
-            .prompt
-            .as_deref()
+            .prompt_text()
             .is_some_and(|prompt| prompt.trim_start().starts_with("<task-notification>"))
+}
+
+/// The preceding transcript prompt of a recovered Claude acceptance.
+fn claude_recovered_after(hook: &AgentHook) -> Option<&str> {
+    hook.claude()?.recovered_after.as_str()
+}
+
+/// Antigravity's host-side turn confirmation.
+fn agy_turn_complete(hook: &AgentHook) -> Option<bool> {
+    hook.agy()?.turn_complete.value()
 }
 
 /// Typed ahead of an ordinary paste Claude may collapse, to identify its body as instructions.

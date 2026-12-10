@@ -615,3 +615,107 @@ fn corpus_covers_each_provider_and_event_kind() {
         "{keys:?}"
     );
 }
+
+/// Every accepted fixture of both corpora: `hook_corpus.json` and the interpretation goldens'
+/// `hook_interpret_corpus.json`.
+fn every_accepted_fixture() -> impl Iterator<Item = Fixture> {
+    let interpret: Vec<Fixture> = serde_json::from_str(include_str!("hook_interpret_corpus.json"))
+        .expect("the interpretation corpus parses");
+    accepted().chain(interpret)
+}
+
+/// The direct conversion is the model of the JSON `HookEvent` writes, so a reader of the
+/// converted model sees what a reader of that JSON would.
+#[test]
+fn from_hookevent_is_the_model_of_its_serialized_json() {
+    for fixture in every_accepted_fixture() {
+        let event = hookevent(&fixture.flat);
+        let direct = AgentHook::from(&event);
+        let Value::Object(shaped) = serde_json::to_value(&event).unwrap() else {
+            panic!("{} serializes as an object", fixture.name)
+        };
+        assert_eq!(
+            direct,
+            AgentHook::from_flat(shaped).unwrap(),
+            "{}",
+            fixture.name
+        );
+    }
+}
+
+#[test]
+fn hookevent_to_model_and_back_is_the_same_event() {
+    for fixture in every_accepted_fixture() {
+        let event = hookevent(&fixture.flat);
+        assert_eq!(
+            HookEvent::from(&AgentHook::from(&event)),
+            event,
+            "{}",
+            fixture.name
+        );
+    }
+}
+
+/// Reading a model straight into a `HookEvent` agrees with deserializing its flat JSON,
+/// including for models read from flat JSON with nested values as they arrived.
+#[test]
+fn model_to_hookevent_reads_what_its_flat_json_says() {
+    for fixture in every_accepted_fixture() {
+        let hook = model(&fixture.flat);
+        let from_flat: HookEvent = serde_json::from_value(Value::Object(hook.to_flat())).unwrap();
+        assert_eq!(HookEvent::from(&hook), from_flat, "{}", fixture.name);
+        let pruned = hook.pruned_to(64);
+        let from_pruned_flat: HookEvent =
+            serde_json::from_value(Value::Object(pruned.to_flat())).unwrap();
+        assert_eq!(
+            HookEvent::from(&pruned),
+            from_pruned_flat,
+            "{}",
+            fixture.name
+        );
+    }
+}
+
+/// A pruned model holds nested values as `HookEvent` writes them, never as they arrived.
+#[test]
+fn a_pruned_model_rebuilds_nested_values_from_their_types() {
+    let fixture = fixture("claude-notifications-old-evidence");
+    let hook = model(&fixture.flat);
+    let arrived = hook.evidence.claude.as_ref().unwrap().notifications.get();
+    assert_eq!(arrived.unwrap().value(), &json!({"tasks": []}));
+    let pruned = hook.pruned();
+    let rebuilt = pruned.evidence.claude.as_ref().unwrap().notifications.get();
+    let rebuilt = rebuilt.unwrap();
+    assert_eq!(
+        rebuilt.value(),
+        &serde_json::to_value(rebuilt.parsed()).unwrap()
+    );
+    assert_ne!(rebuilt.value(), &json!({"tasks": []}));
+    let checked = Checked::from_parsed(rebuilt.parsed().clone());
+    assert_eq!(&checked, rebuilt);
+}
+
+#[test]
+fn readers_treat_absent_and_null_alike() {
+    let absent = model(&json!({"hook_event_name": "Stop"}));
+    let null = model(&json!({
+        "hook_event_name": "Stop", "cwd": null, "tool_name": null, "prompt": null,
+        "_yinz_claude_turn_complete": null,
+    }));
+    for hook in [&absent, &null] {
+        assert_eq!(hook.session_id(), "");
+        assert!(!hook.archive_only());
+        assert_eq!(hook.cwd(), None);
+        assert_eq!(hook.tool_name(), None);
+        assert_eq!(hook.prompt_text(), None);
+        assert_eq!(
+            hook.claude()
+                .and_then(|claude| claude.turn_complete.value()),
+            None
+        );
+    }
+    let explicit =
+        model(&json!({"hook_event_name": "Stop", "session_id": "", "archive_only": false}));
+    assert_eq!(explicit.session_id(), "");
+    assert!(!explicit.archive_only());
+}

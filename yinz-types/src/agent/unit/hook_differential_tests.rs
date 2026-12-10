@@ -132,7 +132,7 @@ fn to_string(value: impl Serialize) -> String {
 
 /// `tool_summary` is private to `hooks.rs`; this is the one place the goldens reach it.
 fn tool_summary_of(event: &HookEvent) -> Option<String> {
-    tool_summary(event)
+    AgentHook::from(event).tool_summary()
 }
 
 /// `HookOutcome` has no `Serialize`. The reported record's `kind` is the kind asked for, so it

@@ -6,6 +6,10 @@
 //! --hook-json`. This module reads the common Claude Code/Codex hook shape so the binary and the
 //! plugins that draw the result cannot drift apart.
 
+use super::hook_model::{
+    present, AgentHook, Checked, ClaudeEvidence, HookField, MessagePayload, PromptPayload,
+    ToolPayload,
+};
 use super::{AgentInfo, AgentSource, AgentState, AgentWaitReason};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -202,13 +206,14 @@ impl AgentEvent {
         // no bound in Claude Code's schema, and copying it whole beside a pruned `raw` would
         // hand every subscribing plugin the very bytes the prune exists to keep out.
         let (bounded, raw) = event.broadcast(json);
+        let hook = AgentHook::from(event);
         AgentEvent {
             pane_id,
             kind: kind.to_owned(),
             hook: event.hook_event_name.clone(),
             session_id: Some(event.session_id.clone()).filter(|id| !id.is_empty()),
-            state: hook_state_for(kind, event),
-            detail: hook_detail_for(kind, event),
+            state: hook.state_for(kind),
+            detail: hook.detail_for(kind),
             prompt: bounded.prompt.clone(),
             last_message: bounded.last_assistant_message.clone(),
             tool_name: event.tool_name.clone(),
@@ -831,122 +836,38 @@ pub struct CapturedMessage {
 }
 
 impl HookEvent {
-    /// Internal root-transcript evidence, never an unverified Stop or worker event.
+    /// See [`AgentHook::is_claude_interruption`].
     pub fn is_claude_interruption(&self) -> bool {
-        self.hook_event_name == "Stop"
-            && self.claude_turn_complete == Some(false)
-            && self.claude_interrupted == Some(true)
-            && self.claude_answered != Some(true)
-            && !self.is_worker()
-            && !self.archive_only
+        claude_interruption(
+            &self.hook_event_name,
+            ClaudeTurn {
+                complete: self.claude_turn_complete,
+                interrupted: self.claude_interrupted,
+                answered: self.claude_answered,
+            },
+            self.is_worker(),
+            self.archive_only,
+        )
     }
 
+    /// See [`AgentHook::is_worker`].
     pub fn is_worker(&self) -> bool {
-        self.agent_id.is_some()
-            || matches!(
-                self.hook_event_name.as_str(),
-                "SubagentStart" | "SubagentStop"
-            )
+        worker(&self.hook_event_name, self.agent_id.as_deref())
     }
 
     /// This event, cut to a size worth broadcasting. See [`HOOK_BROADCAST_MAX_BYTES`].
     ///
-    /// Every field survives — what is cut is how much of each one does. Strings first and a
-    /// budget second, deliberately in that order: the keys a reader actually looks at inside
-    /// `tool_input` are `command`, `file_path` and `questions[0]`, none of which is long, so
-    /// cutting each string to [`PRUNED_STRING_CHARS`] leaves them all intact whatever order
-    /// they arrived in. The budget only ever bites on an object with more keys than a tool
-    /// call has any business carrying, and it drops the tail rather than the head.
-    ///
-    /// Unknown provider fields and raw responses are dropped. The archive-specific
-    /// `tool_capture` was prepared before pruning and survives with its own bounds.
+    /// [`AgentHook::pruned`] on the model of this event, read back as a `HookEvent`.
     pub fn pruned(&self) -> HookEvent {
         self.pruned_to(PRUNED_INPUT_BUDGET)
     }
 
     /// [`pruned`](Self::pruned) with the budget named, so a payload that is still too big
-    /// after a prune can be pruned harder rather than sent anyway. See [`broadcast_json`].
-    ///
-    /// `budget` bounds `tool_input` and every prose field alike: each is cut to its char cap
-    /// and then to the budget in *bytes*, which is the unit the cap that matters is in. The
-    /// two disagree by up to four times on text that is not ASCII, and a plan written in
-    /// Japanese is exactly the case where the char cap alone let a "pruned" event out at
-    /// several times the size a prune exists to enforce.
-    ///
-    /// A budget of zero leaves the metadata and nothing else, which is what makes
-    /// [`broadcast_json`]'s descent terminate.
+    /// after a prune can be pruned harder rather than sent anyway. See
+    /// [`broadcast_json`](Self::broadcast_json) and [`AgentHook::pruned_to`], which this
+    /// converts to and from.
     pub fn pruned_to(&self, budget: usize) -> HookEvent {
-        let cut = |text: &Option<String>, chars: usize| {
-            text.as_deref()
-                .map(|text| truncate_within(text, chars, budget))
-        };
-        let mut remaining = budget;
-        let mut retained_messages = Vec::new();
-        for message in self.assistant_messages.iter().rev() {
-            let mut message = message.clone();
-            let text = truncate_within(&message.text, PRUNED_MESSAGE_CHARS, remaining / 2);
-            message.incomplete |= text != message.text;
-            message.text = text;
-            let size = serde_json::to_vec(&message).map_or(usize::MAX, |json| json.len());
-            if size > remaining {
-                break;
-            }
-            remaining -= size;
-            retained_messages.push(message);
-        }
-        retained_messages.reverse();
-        HookEvent {
-            hook_event_name: self.hook_event_name.clone(),
-            session_id: self.session_id.clone(),
-            turn_id: self.turn_id.clone(),
-            prompt_id: self.prompt_id.clone(),
-            transcript_path: self.transcript_path.clone(),
-            claude_turn_complete: self.claude_turn_complete,
-            claude_answered: self.claude_answered,
-            claude_interrupted: self.claude_interrupted,
-            claude_recovered_after: self.claude_recovered_after.clone(),
-            claude_background: self.claude_background,
-            claude_notifications: self.claude_notifications.as_ref().map(|e| e.bounded()),
-            claude_permission: self.claude_permission.clone(),
-            agy_turn_complete: self.agy_turn_complete,
-            prompt_sha256: self.prompt_sha256.clone(),
-            codex_hooks_ready: self.codex_hooks_ready,
-            muse_hooks_ready: self.muse_hooks_ready,
-            source: self.source.clone(),
-            cwd: self.cwd.clone(),
-            notification_type: self.notification_type.clone(),
-            pi_dialog_kind: self.pi_dialog_kind.clone(),
-            tool_use_id: self.tool_use_id.clone(),
-            tool_name: self.tool_name.clone(),
-            tool_response: None,
-            error: None,
-            is_interrupt: self.is_interrupt,
-            is_error: self.is_error,
-            duration_ms: self.duration_ms,
-            parent_tool_use_id: self.parent_tool_use_id.clone(),
-            tool_capture: self.tool_capture.clone(),
-            archive_only: self.archive_only,
-            tool_input: self.tool_input.as_ref().map(|input| {
-                let mut budget = budget;
-                prune_value(input, None, &mut budget)
-            }),
-            last_assistant_message: cut(&self.last_assistant_message, PRUNED_MESSAGE_CHARS),
-            message: cut(&self.message, PRUNED_MESSAGE_CHARS),
-            permission_mode: self.permission_mode.clone(),
-            approvals_reviewer: self.approvals_reviewer.clone(),
-            prompt: cut(&self.prompt, PRUNED_MESSAGE_CHARS),
-            agent_id: self.agent_id.clone(),
-            agent_type: self.agent_type.clone(),
-            message_id: self.message_id.clone(),
-            index: self.index,
-            final_batch: self.final_batch,
-            delta: cut(&self.delta, PRUNED_MESSAGE_CHARS),
-            message_incomplete: self.message_incomplete
-                || cut(&self.delta, PRUNED_MESSAGE_CHARS) != self.delta,
-            messages_omitted: self.messages_omitted
-                || retained_messages.len() < self.assistant_messages.len(),
-            assistant_messages: retained_messages,
-        }
+        HookEvent::from(&AgentHook::from(self).pruned_to(budget))
     }
 
     /// This event as the bytes to broadcast, at or under [`HOOK_BROADCAST_MAX_BYTES`].
@@ -958,6 +879,10 @@ impl HookEvent {
     /// control character — and there are several fields drawing on the budget. The last step
     /// spends nothing on prose. Pathological metadata is bounded separately. A pruned prompt
     /// is carried with its pasted content unwrapped; its `prompt_sha256` is of the whole one.
+    ///
+    /// The prunes run on the event's [`AgentHook`] model, after the hash is taken from the whole
+    /// prompt and before any of it is unwrapped or cut. Each candidate is converted back to a
+    /// `HookEvent` and serialized by it, so the bytes keep `HookEvent`'s key order and nulls.
     pub fn broadcast_json(&self, json: String) -> String {
         self.broadcast(json).1
     }
@@ -970,23 +895,25 @@ impl HookEvent {
         if json.len() <= HOOK_BROADCAST_MAX_BYTES {
             return (Cow::Borrowed(self), json);
         }
-        let mut source = self.clone();
-        if let Some(prompt) = self
-            .prompt
-            .as_ref()
-            .filter(|_| self.prompt_sha256.is_none())
-        {
-            source.prompt_sha256 = Some(crate::agent::control::prompt_sha256(prompt));
+        let mut source = AgentHook::from(self);
+        if let Some(whole) = source.prompt_text().map(str::to_owned) {
+            let prompt = source.prompt.get_or_insert_with(PromptPayload::default);
+            if prompt.prompt_sha256.get().is_none() {
+                prompt.prompt_sha256 = HookField::Set(crate::agent::control::prompt_sha256(&whole));
+            }
+            // Unwrapped before it is cut: a cut can drop a collapsed paste's closer, and an
+            // opener with no closer stays in the prompt readers show.
+            prompt.prompt =
+                HookField::Set(crate::agent::control::unwrap_pasted_content(&whole).into_owned());
         }
-        // Unwrapped before it is cut: a cut can drop a collapsed paste's closer, and an
-        // opener with no closer stays in the prompt readers show.
-        if let Some(prompt) = &self.prompt {
-            source.prompt = Some(crate::agent::control::unwrap_pasted_content(prompt).into_owned());
-        }
+        let candidate = |budget: usize| {
+            let pruned = HookEvent::from(&source.pruned_to(budget));
+            let raw = serde_json::to_string(&pruned).expect("hook fields serialize");
+            (pruned, raw)
+        };
         let mut low = 0;
         let mut high = PRUNED_INPUT_BUDGET;
-        let mut best = source.pruned_to(0);
-        let mut raw = serde_json::to_string(&best).expect("hook fields serialize");
+        let (mut best, mut raw) = candidate(0);
         // Metadata is normally tiny. Bound pathological metadata too so even the
         // zero-prose candidate respects the JSON ceiling.
         if raw.len() > HOOK_BROADCAST_MAX_BYTES {
@@ -1006,8 +933,7 @@ impl HookEvent {
         }
         while low < high {
             let budget = low + (high - low).div_ceil(2);
-            let pruned = source.pruned_to(budget);
-            let candidate = serde_json::to_string(&pruned).expect("hook fields serialize");
+            let (pruned, candidate) = candidate(budget);
             if candidate.len() <= HOOK_BROADCAST_MAX_BYTES {
                 low = budget;
                 best = pruned;
@@ -1017,6 +943,190 @@ impl HookEvent {
             }
         }
         (Cow::Owned(best), raw)
+    }
+}
+
+/// Claude's turn evidence on a `Stop`: `_yinz_claude_turn_complete`, `_yinz_claude_interrupted`
+/// and `_yinz_claude_answered`.
+struct ClaudeTurn {
+    complete: Option<bool>,
+    interrupted: Option<bool>,
+    answered: Option<bool>,
+}
+
+/// One reading for [`HookEvent::is_claude_interruption`] and
+/// [`AgentHook::is_claude_interruption`], from the fields alone, so neither converts.
+fn claude_interruption(
+    hook_event_name: &str,
+    turn: ClaudeTurn,
+    is_worker: bool,
+    archive_only: bool,
+) -> bool {
+    hook_event_name == "Stop"
+        && turn.complete == Some(false)
+        && turn.interrupted == Some(true)
+        && turn.answered != Some(true)
+        && !is_worker
+        && !archive_only
+}
+
+/// One reading for [`HookEvent::is_worker`] and [`AgentHook::is_worker`], from the fields alone.
+fn worker(hook_event_name: &str, agent_id: Option<&str>) -> bool {
+    agent_id.is_some() || matches!(hook_event_name, "SubagentStart" | "SubagentStop")
+}
+
+impl AgentHook {
+    /// Internal root-transcript evidence, never an unverified Stop or worker event.
+    pub fn is_claude_interruption(&self) -> bool {
+        let claude = self.claude();
+        claude_interruption(
+            self.hook_event_name(),
+            ClaudeTurn {
+                complete: claude.and_then(|claude| claude.turn_complete.value()),
+                interrupted: claude.and_then(|claude| claude.interrupted.value()),
+                answered: claude.and_then(|claude| claude.answered.value()),
+            },
+            self.is_worker(),
+            self.archive_only(),
+        )
+    }
+
+    /// A hook fired inside a subagent, or a subagent starting or stopping.
+    pub fn is_worker(&self) -> bool {
+        worker(self.hook_event_name(), self.agent_id())
+    }
+
+    /// This hook, cut to a size worth broadcasting. See [`HOOK_BROADCAST_MAX_BYTES`].
+    ///
+    /// Every field survives — what is cut is how much of each one does. Strings first and a
+    /// budget second, deliberately in that order: the keys a reader actually looks at inside
+    /// `tool_input` are `command`, `file_path` and `questions[0]`, none of which is long, so
+    /// cutting each string to [`PRUNED_STRING_CHARS`] leaves them all intact whatever order
+    /// they arrived in. The budget only ever bites on an object with more keys than a tool
+    /// call has any business carrying, and it drops the tail rather than the head.
+    ///
+    /// Unknown provider fields and raw responses are dropped. The archive-specific
+    /// `tool_capture` was prepared before pruning and survives with its own bounds.
+    pub fn pruned(&self) -> AgentHook {
+        self.pruned_to(PRUNED_INPUT_BUDGET)
+    }
+
+    /// [`pruned`](Self::pruned) with the budget named.
+    ///
+    /// `budget` bounds `tool_input` and every prose field alike: each is cut to its char cap
+    /// and then to the budget in *bytes*, which is the unit the cap that matters is in. The
+    /// two disagree by up to four times on text that is not ASCII, and a plan written in
+    /// Japanese is exactly the case where the char cap alone let a "pruned" event out at
+    /// several times the size a prune exists to enforce.
+    ///
+    /// A budget of zero leaves the metadata and nothing else, which is what makes
+    /// [`HookEvent::broadcast_json`]'s descent terminate.
+    ///
+    /// Nested values are rebuilt from what they were validated as, never from the JSON that
+    /// arrived, so a pruned hook writes them as [`HookEvent`] does: unknown nested keys
+    /// dropped and defaults written.
+    pub fn pruned_to(&self, budget: usize) -> AgentHook {
+        let cut = |text: &HookField<String>| match text {
+            HookField::Set(text) => {
+                HookField::Set(truncate_within(text, PRUNED_MESSAGE_CHARS, budget))
+            },
+            absent_or_null => absent_or_null.clone(),
+        };
+        let messages = self
+            .message
+            .as_ref()
+            .and_then(|message| message.assistant_messages.as_ref())
+            .map_or(&[][..], |messages| messages.parsed().as_slice());
+        let mut remaining = budget;
+        let mut retained_messages = Vec::new();
+        for message in messages.iter().rev() {
+            let mut message = message.clone();
+            let text = truncate_within(&message.text, PRUNED_MESSAGE_CHARS, remaining / 2);
+            message.incomplete |= text != message.text;
+            message.text = text;
+            let size = serde_json::to_vec(&message).map_or(usize::MAX, |json| json.len());
+            if size > remaining {
+                break;
+            }
+            remaining -= size;
+            retained_messages.push(message);
+        }
+        retained_messages.reverse();
+        let claude = self.evidence.claude.as_ref().map(|claude| ClaudeEvidence {
+            turn_complete: claude.turn_complete.clone(),
+            answered: claude.answered.clone(),
+            interrupted: claude.interrupted.clone(),
+            recovered_after: claude.recovered_after.clone(),
+            background: claude.background.clone(),
+            notifications: rebuilt(&claude.notifications, |evidence| evidence.bounded()),
+            permission: rebuilt(&claude.permission, Clone::clone),
+        });
+        AgentHook {
+            envelope: self.envelope.clone(),
+            tool: self.tool.as_ref().and_then(|tool| {
+                present(ToolPayload {
+                    tool_use_id: tool.tool_use_id.clone(),
+                    tool_name: tool.tool_name.clone(),
+                    tool_input: match &tool.tool_input {
+                        HookField::Set(input) => {
+                            let mut budget = budget;
+                            HookField::Set(prune_value(input, None, &mut budget))
+                        },
+                        absent_or_null => absent_or_null.clone(),
+                    },
+                    tool_response: HookField::Absent,
+                    error: HookField::Absent,
+                    is_interrupt: tool.is_interrupt.clone(),
+                    is_error: tool.is_error.clone(),
+                    duration_ms: tool.duration_ms.clone(),
+                    parent_tool_use_id: tool.parent_tool_use_id.clone(),
+                    tool_capture: rebuilt(&tool.tool_capture, Clone::clone),
+                })
+            }),
+            prompt: self.prompt.as_ref().map(|prompt| PromptPayload {
+                prompt: cut(&prompt.prompt),
+                prompt_sha256: prompt.prompt_sha256.clone(),
+            }),
+            message: self.message.as_ref().map(|message| {
+                let delta = cut(&message.delta);
+                MessagePayload {
+                    last_assistant_message: cut(&message.last_assistant_message),
+                    message: cut(&message.message),
+                    message_id: message.message_id.clone(),
+                    index: message.index.clone(),
+                    final_batch: message.final_batch.clone(),
+                    message_incomplete: (message.message_incomplete == Some(true)
+                        || delta.get() != message.delta.get())
+                    .then_some(true),
+                    delta,
+                    messages_omitted: (message.messages_omitted == Some(true)
+                        || retained_messages.len() < messages.len())
+                    .then_some(true),
+                    assistant_messages: (!retained_messages.is_empty())
+                        .then(|| Checked::from_parsed(retained_messages)),
+                }
+            }),
+            notification: self.notification.clone(),
+            evidence: super::hook_model::ProviderEvidence {
+                claude,
+                agy: self.evidence.agy.clone(),
+                codex: self.evidence.codex.clone(),
+                muse: self.evidence.muse.clone(),
+            },
+            unrecognised: serde_json::Map::new(),
+        }
+    }
+}
+
+/// A nested value rebuilt from what it was validated as, with `null` and absence kept.
+fn rebuilt<T, U: Serialize>(
+    field: &HookField<Checked<T>>,
+    rebuild: impl FnOnce(&T) -> U,
+) -> HookField<Checked<U>> {
+    match field {
+        HookField::Absent => HookField::Absent,
+        HookField::Null => HookField::Null,
+        HookField::Set(checked) => HookField::Set(Checked::from_parsed(rebuild(checked.parsed()))),
     }
 }
 
@@ -1098,368 +1208,446 @@ fn prune_value(
     }
 }
 
-/// The state one hook event names, or `None` for an event that says nothing about the agent's
-/// state — an unrecognised name, or a notification that is not about the user being waited on.
-///
-/// `SessionEnd` is `None` here too, and deliberately: it does not move the record to a state,
-/// it ends one. [`hook_outcome`] is the reading that tells the two apart.
-/// Claude and Antigravity Stop hooks run before blocking hooks can continue the turn.
+/// The state one hook event names. See [`AgentHook::state_for`].
 pub fn hook_state_for(kind: &str, event: &HookEvent) -> Option<AgentState> {
-    if event.archive_only {
-        return None;
-    }
-    if kind == "pi"
-        && matches!(
-            event.hook_event_name.as_str(),
-            "ElicitationResult" | "PostCompact"
-        )
-        && event.source.as_deref() == Some("idle")
-    {
-        return Some(AgentState::Idle);
-    }
-    if kind == "claude" && event.is_claude_interruption() {
-        return Some(AgentState::Idle);
-    }
-    if event.hook_event_name == "Stop"
-        && ((kind == "claude" && event.claude_turn_complete != Some(true))
-            || (kind == "agy" && event.agy_turn_complete != Some(true)))
-    {
-        return Some(AgentState::Busy);
-    }
-    if kind == "claude" {
-        match event.hook_event_name.as_str() {
-            super::claude_permissions::EVENT => {
-                return event
-                    .claude_permission
-                    .as_ref()
-                    .filter(|s| s.status == super::claude_permissions::Status::Active)
-                    .map(|_| AgentState::Waiting);
-            },
-            // Claude uses trigger=auto both during a turn and while idle. Neither
-            // compaction hook establishes a turn boundary, so preserve the last
-            // reported state (also when no managed-agent lifecycle exists).
-            // SessionStart(source=compact) is already stateless for the same reason.
-            "PreCompact" | "PostCompact" => return None,
-            "Stop" if event.claude_turn_complete != Some(true) => {
-                return Some(AgentState::Busy);
-            },
-            // Hooks and automatic approval can answer a permission request before a
-            // person sees it. Dedicated input tools already established their wait.
-            "PermissionRequest" => {
-                return (!event
-                    .tool_name
-                    .as_deref()
-                    .is_some_and(|tool| WAITING_TOOLS.contains(&tool)))
-                .then_some(AgentState::Busy);
-            },
-            "Notification" if event.notification_type.as_deref() == Some("permission_prompt") => {
-                return match event.claude_permission.as_ref().map(|s| s.status) {
-                    Some(super::claude_permissions::Status::Inactive) => None,
-                    _ => Some(AgentState::Waiting),
-                };
-            },
-            _ => {},
-        }
-    }
-    hook_state(event)
+    AgentHook::from(event).state_for(kind)
 }
 
+/// The state any agent's hook event names. See [`AgentHook::state`].
 pub fn hook_state(event: &HookEvent) -> Option<AgentState> {
-    if event.archive_only {
-        return None;
-    }
-    match event.hook_event_name.as_str() {
-        "SessionStart"
-            if matches!(
-                event.source.as_deref(),
-                Some("startup" | "resume" | "fork" | "clear")
-            ) =>
-        {
-            Some(AgentState::Idle)
-        },
-        // A turn that died on an API error ends just as surely as one that finished, and
-        // `StopFailure` is the only event that says so. Without it the record sits on `busy`
-        // until the user types again — the worst case for a record that, by design, expires on
-        // nothing. `Interrupt` is Codex's word for a turn the user cancelled, which ends it
-        // just as flatly.
-        "Stop" | "StopFailure" | "Interrupt" => Some(AgentState::Idle),
-        // The tools that are themselves a question. Everything else starting is work; see
-        // [`WAITING_TOOLS`]. This arm must precede the general `PreToolUse` one below.
-        "PreToolUse"
-            if event
-                .tool_name
-                .as_deref()
-                .is_some_and(|tool| WAITING_TOOLS.contains(&tool)) =>
-        {
-            Some(AgentState::Waiting)
-        },
-        // An MCP server asking for input, said as the form goes up.
-        "Elicitation" => Some(AgentState::Waiting),
-        "PermissionRequest" => Some(if waiting_needs_a_person(event) {
-            AgentState::Waiting
-        } else {
-            AgentState::Busy
-        }),
-        // Workers can start or finish after the parent stops, or while it waits for input.
-        "SubagentStart" | "SubagentStop" => None,
-        // Work by the parent, including compaction.
-        "UserPromptSubmit" | "PreInvocation" | "PostInvocation" | "PreToolUse" | "PostToolUse"
-        | "PostToolUseFailure" | "PermissionDenied" | "ElicitationResult" | "PreCompact"
-        | "PostCompact" => Some(AgentState::Busy),
-        // Waiting or nothing, never idle: see [`WAITING_NOTIFICATIONS`] for why no
-        // notification is read as the turn ending, `agent_completed` included.
-        "Notification" => match event.notification_type.as_deref() {
-            Some(kind) if WAITING_NOTIFICATIONS.contains(&kind) => Some(AgentState::Waiting),
-            _ => None,
-        },
-        _ => None,
-    }
+    AgentHook::from(event).state()
 }
 
-/// Classify a hook that has already been determined to be a wait.
+/// Classify a hook that has already been determined to be a wait. See
+/// [`AgentHook::wait_reason`].
 pub fn hook_wait_reason(kind: &str, event: &HookEvent) -> AgentWaitReason {
-    match (
-        event.hook_event_name.as_str(),
-        event.notification_type.as_deref(),
-    ) {
-        ("Elicitation", Some("permission_prompt")) => AgentWaitReason::Permission,
-        ("Elicitation", _) if kind == "pi" => match event.pi_dialog_kind.as_deref() {
-            Some("input" | "select") => AgentWaitReason::Question,
-            Some("permission") => AgentWaitReason::Permission,
-            _ => AgentWaitReason::Other,
-        },
-        ("Elicitation", _)
-        | ("Notification", Some("elicitation_dialog" | "elicitation_url_dialog")) => {
-            AgentWaitReason::Question
-        },
-        ("PreToolUse", _)
-            if event
-                .tool_name
-                .as_deref()
-                .is_some_and(|tool| WAITING_TOOLS.contains(&tool)) =>
-        {
-            AgentWaitReason::Question
-        },
-        ("PermissionRequest" | super::claude_permissions::EVENT, _)
-        | ("Notification", Some("permission_prompt")) => AgentWaitReason::Permission,
-        _ => AgentWaitReason::Other,
-    }
+    AgentHook::from(event).wait_reason(kind)
 }
 
-/// Whether this event needs a person. Automatic permission approval is busy;
-/// explicit questions and elicitation always wait, regardless of approval mode.
-/// Missing or unknown modes, and unknown tools under `acceptEdits`, stay manual.
+/// Whether this event needs a person. See [`AgentHook::needs_a_person`].
 pub fn waiting_needs_a_person(event: &HookEvent) -> bool {
-    if event.hook_event_name == super::claude_permissions::EVENT {
-        return event
-            .claude_permission
-            .as_ref()
-            .is_some_and(|s| s.status == super::claude_permissions::Status::Active);
-    }
-    if event.hook_event_name != "PermissionRequest" {
-        return true;
-    }
-    if event.approvals_reviewer.as_deref() == Some("auto_review") {
-        return false;
-    }
-    let Some(mode) = event.permission_mode.as_deref() else {
-        return true;
-    };
-    if UNATTENDED_MODES.contains(&mode) {
-        return false;
-    }
-    if mode != "acceptEdits" {
-        return true;
-    }
-    !event
-        .tool_name
-        .as_deref()
-        .is_some_and(|tool| AUTO_ACCEPTED_EDIT_TOOLS.contains(&tool))
+    AgentHook::from(event).needs_a_person()
 }
 
-/// The tool hint for `PreToolUse` or permission evaluation classified as busy.
-///
-/// The tool's own name, and one argument's worth of hint where the tool has an obvious one:
-/// which file, or which program. Everything else about `tool_input` is ignored rather than
-/// summarised — it is free-form text of arbitrary size that the agent's *input* can steer, so
-/// what little is taken is cut to [`HOOK_DETAIL_CHARS`] and stripped of anything that is not
-/// printable.
-///
-/// `None` for other events, which clears the hint when the tool finishes.
+/// The tool hint for `PreToolUse` or permission evaluation classified as busy. See
+/// [`AgentHook::detail_for`].
 pub fn hook_detail_for(kind: &str, event: &HookEvent) -> Option<String> {
-    if event.hook_event_name == "PermissionRequest"
-        && hook_state_for(kind, event) == Some(AgentState::Busy)
-    {
-        tool_summary(event)
-    } else {
-        hook_detail(event)
-    }
+    AgentHook::from(event).detail_for(kind)
 }
 
+/// See [`AgentHook::detail`].
 pub fn hook_detail(event: &HookEvent) -> Option<String> {
-    if event.hook_event_name != "PreToolUse"
-        && (event.hook_event_name != "PermissionRequest" || waiting_needs_a_person(event))
-    {
-        return None;
-    }
-    tool_summary(event)
+    AgentHook::from(event).detail()
 }
 
-/// A tool named, with one argument's worth of hint where it has an obvious one.
-///
-/// Shared by [`hook_detail`], which puts it on the record for a tool that is running, and by
-/// [`waiting_detail`], which describes a tool that is waiting to be allowed to run. One reading
-/// of `tool_input`, so the two cannot name the same tool call two different ways.
-fn tool_summary(event: &HookEvent) -> Option<String> {
-    let tool = clean_hint(event.tool_name.as_deref()?)?;
-    let input = event.tool_input.as_ref();
-    let hint = match tool.as_str() {
-        // The program, not the command line: a row has room for `git`, not for the rest of it.
-        "Bash" => input
-            .and_then(|input| input.get("command")?.as_str())
-            .and_then(|command| command.split_whitespace().next()),
-        "run_command" => input
-            .and_then(|input| input.get("CommandLine")?.as_str())
-            .and_then(|command| command.split_whitespace().next()),
-        "Read" | "Edit" | "Write" | "NotebookEdit" => input
-            .and_then(|input| input.get("file_path")?.as_str())
-            .map(|path| {
-                Path::new(path)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(path)
-            }),
-        "view_file" => input
-            .and_then(|input| input.get("AbsolutePath")?.as_str())
-            .map(|path| {
-                Path::new(path)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(path)
-            }),
-        "write_to_file" | "replace_file_content" => input
-            .and_then(|input| input.get("TargetFile")?.as_str())
-            .map(|path| {
-                Path::new(path)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(path)
-            }),
-        _ => None,
-    };
-    match hint.and_then(clean_hint) {
-        Some(hint) => Some(format!("{tool} {hint}")),
-        None => Some(tool),
-    }
-}
-
-/// What the agent is blocked on, in one line, or `None` for an event that is not a wait.
-///
-/// The counterpart of [`hook_detail`] for the other half of a record. Every source here is
-/// text the agent or an MCP server wrote, so all of it goes through [`clean_line`] — but with
-/// [`WAITING_DETAIL_CHARS`] rather than the row's much tighter cap, because what this feeds is
-/// a toast with two lines to spend.
-///
-/// Read defensively throughout: `tool_input` has no schema we control, and a Claude Code that
-/// reshapes `AskUserQuestion`'s arguments must cost us the question's text, not the fact that a
-/// question was asked.
+/// What the agent is blocked on, in one line. See [`AgentHook::waiting_detail`].
 pub fn waiting_detail(event: &HookEvent) -> Option<String> {
-    let question = || {
-        event
-            .tool_input
-            .as_ref()
-            .and_then(|input| input.get("questions")?.get(0))
-            .and_then(|question| {
-                let text = question.get("question").and_then(|v| v.as_str());
-                let header = question.get("header").and_then(|v| v.as_str());
-                text.or(header).and_then(clean_line)
-            })
-            .or_else(|| Some("a question".to_owned()))
-    };
-    match event.hook_event_name.as_str() {
-        "PreToolUse" => match event.tool_name.as_deref() {
-            Some("AskUserQuestion" | "request_user_input" | "ask_question") => question(),
-            Some("ExitPlanMode") => Some("approve the plan".to_owned()),
-            _ => None,
-        },
-        // The tool it wants to run is the whole of what is being asked. No fallback:
-        // `tool_name` is required in Claude Code's own schema, and a bare "permission" beside a
-        // `waiting` that already says as much is a word for nothing.
-        super::claude_permissions::EVENT => Some(super::claude_permissions::DETAIL.into()),
-        "PermissionRequest" => tool_summary(event),
-        // Both of these carry the sentence Claude Code would have shown the user, which is a
-        // better line than anything reconstructed from the event around it.
-        "Elicitation" | "Notification" => event.message.as_deref().and_then(clean_line),
-        _ => None,
-    }
+    AgentHook::from(event).waiting_detail()
 }
 
-/// Everything an `AskUserQuestion` asks, for a reader with room to show it.
-///
-/// [`waiting_detail`]'s counterpart for the run history rather than for a toast: the same
-/// event, read for what it says instead of for what fits on two lines. Every question, not
-/// only the first; each one's header where it adds something the question does not already
-/// say; and the options, so a timeline shows what the choice actually was.
-///
-/// Newlines are kept. The history renders as markdown into a wrapping half-pane, so `- ` in
-/// front of an option is a bullet there — and a question flattened into one line, which is
-/// what `clean_line` would do, is unreadable as soon as there are two of them.
-///
-/// Read as defensively as [`waiting_detail`], and for the same reason: `tool_input` has no
-/// schema we control. A shape this does not recognise falls back to the one-line detail, so a
-/// Claude Code that rearranges the arguments costs the question's *text* rather than the fact
-/// that a question was asked.
+/// Everything an `AskUserQuestion` asks. See [`AgentHook::question_text`].
 pub fn question_text(event: &HookEvent) -> Option<String> {
-    let questions = event
-        .tool_input
-        .as_ref()
-        .and_then(|input| input.get("questions")?.as_array());
-    let mut blocks: Vec<String> = Vec::new();
-    for question in questions.into_iter().flatten() {
-        let text = question
-            .get("question")
-            .and_then(|value| value.as_str())
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
-        let header = question
-            .get("header")
-            .and_then(|value| value.as_str())
-            .map(str::trim)
-            .filter(|header| !header.is_empty() && Some(*header) != text);
-        let mut block = match (header, text) {
-            // The header is a chip above the question rather than a sentence, so it goes on
-            // its own line rather than being run into one.
-            (Some(header), Some(text)) => format!("{header}\n{text}"),
-            (None, Some(text)) => text.to_owned(),
-            (Some(header), None) => header.to_owned(),
-            (None, None) => continue,
-        };
-        let options = question
-            .get("options")
-            .and_then(|value| value.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|option| match option {
-                // An option is normally `{label, description}`, but a bare string is a shape
-                // worth reading rather than dropping.
-                Value::String(label) => Some(label.trim()),
-                option => option
-                    .get("label")
-                    .and_then(|value| value.as_str())
-                    .map(str::trim),
-            })
-            .filter(|label| !label.is_empty());
-        for label in options {
-            block.push_str("\n- ");
-            block.push_str(label);
+    AgentHook::from(event).question_text()
+}
+
+impl AgentHook {
+    /// The state one hook event names, or `None` for an event that says nothing about the
+    /// agent's state — an unrecognised name, or a notification that is not about the user
+    /// being waited on.
+    ///
+    /// `SessionEnd` is `None` here too, and deliberately: it does not move the record to a
+    /// state, it ends one. [`outcome`](Self::outcome) is the reading that tells the two apart.
+    /// Claude and Antigravity Stop hooks run before blocking hooks can continue the turn.
+    pub fn state_for(&self, kind: &str) -> Option<AgentState> {
+        if self.archive_only() {
+            return None;
         }
-        blocks.push(block);
+        let name = self.hook_event_name();
+        if kind == "pi"
+            && matches!(name, "ElicitationResult" | "PostCompact")
+            && self.source() == Some("idle")
+        {
+            return Some(AgentState::Idle);
+        }
+        if kind == "claude" && self.is_claude_interruption() {
+            return Some(AgentState::Idle);
+        }
+        let claude_turn_complete = self
+            .claude()
+            .and_then(|claude| claude.turn_complete.value());
+        let agy_turn_complete = self.agy().and_then(|agy| agy.turn_complete.value());
+        if name == "Stop"
+            && ((kind == "claude" && claude_turn_complete != Some(true))
+                || (kind == "agy" && agy_turn_complete != Some(true)))
+        {
+            return Some(AgentState::Busy);
+        }
+        if kind == "claude" {
+            match name {
+                super::claude_permissions::EVENT => {
+                    return self
+                        .claude_permission_status()
+                        .filter(|status| *status == super::claude_permissions::Status::Active)
+                        .map(|_| AgentState::Waiting);
+                },
+                // Claude uses trigger=auto both during a turn and while idle. Neither
+                // compaction hook establishes a turn boundary, so preserve the last
+                // reported state (also when no managed-agent lifecycle exists).
+                // SessionStart(source=compact) is already stateless for the same reason.
+                "PreCompact" | "PostCompact" => return None,
+                "Stop" if claude_turn_complete != Some(true) => {
+                    return Some(AgentState::Busy);
+                },
+                // Hooks and automatic approval can answer a permission request before a
+                // person sees it. Dedicated input tools already established their wait.
+                "PermissionRequest" => {
+                    return (!self
+                        .tool_name()
+                        .is_some_and(|tool| WAITING_TOOLS.contains(&tool)))
+                    .then_some(AgentState::Busy);
+                },
+                "Notification" if self.notification_type() == Some("permission_prompt") => {
+                    return match self.claude_permission_status() {
+                        Some(super::claude_permissions::Status::Inactive) => None,
+                        _ => Some(AgentState::Waiting),
+                    };
+                },
+                _ => {},
+            }
+        }
+        self.state()
     }
-    match blocks.is_empty() {
-        // Nothing recognisable in the arguments — but an `AskUserQuestion` still happened, and
-        // the toast's reading of it is the best remaining answer.
-        true => waiting_detail(event),
-        false => Some(blocks.join("\n\n")),
+
+    /// The state the hook names for any agent, before the kind-specific readings in
+    /// [`state_for`](Self::state_for).
+    pub fn state(&self) -> Option<AgentState> {
+        if self.archive_only() {
+            return None;
+        }
+        match self.hook_event_name() {
+            "SessionStart"
+                if matches!(self.source(), Some("startup" | "resume" | "fork" | "clear")) =>
+            {
+                Some(AgentState::Idle)
+            },
+            // A turn that died on an API error ends just as surely as one that finished, and
+            // `StopFailure` is the only event that says so. Without it the record sits on `busy`
+            // until the user types again — the worst case for a record that, by design, expires on
+            // nothing. `Interrupt` is Codex's word for a turn the user cancelled, which ends it
+            // just as flatly.
+            "Stop" | "StopFailure" | "Interrupt" => Some(AgentState::Idle),
+            // The tools that are themselves a question. Everything else starting is work; see
+            // [`WAITING_TOOLS`]. This arm must precede the general `PreToolUse` one below.
+            "PreToolUse"
+                if self
+                    .tool_name()
+                    .is_some_and(|tool| WAITING_TOOLS.contains(&tool)) =>
+            {
+                Some(AgentState::Waiting)
+            },
+            // An MCP server asking for input, said as the form goes up.
+            "Elicitation" => Some(AgentState::Waiting),
+            "PermissionRequest" => Some(if self.needs_a_person() {
+                AgentState::Waiting
+            } else {
+                AgentState::Busy
+            }),
+            // Workers can start or finish after the parent stops, or while it waits for input.
+            "SubagentStart" | "SubagentStop" => None,
+            // Work by the parent, including compaction.
+            "UserPromptSubmit" | "PreInvocation" | "PostInvocation" | "PreToolUse"
+            | "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" | "ElicitationResult"
+            | "PreCompact" | "PostCompact" => Some(AgentState::Busy),
+            // Waiting or nothing, never idle: see [`WAITING_NOTIFICATIONS`] for why no
+            // notification is read as the turn ending, `agent_completed` included.
+            "Notification" => match self.notification_type() {
+                Some(kind) if WAITING_NOTIFICATIONS.contains(&kind) => Some(AgentState::Waiting),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Classify a hook that has already been determined to be a wait.
+    pub fn wait_reason(&self, kind: &str) -> AgentWaitReason {
+        match (self.hook_event_name(), self.notification_type()) {
+            ("Elicitation", Some("permission_prompt")) => AgentWaitReason::Permission,
+            ("Elicitation", _) if kind == "pi" => match self.pi_dialog_kind() {
+                Some("input" | "select") => AgentWaitReason::Question,
+                Some("permission") => AgentWaitReason::Permission,
+                _ => AgentWaitReason::Other,
+            },
+            ("Elicitation", _)
+            | ("Notification", Some("elicitation_dialog" | "elicitation_url_dialog")) => {
+                AgentWaitReason::Question
+            },
+            ("PreToolUse", _)
+                if self
+                    .tool_name()
+                    .is_some_and(|tool| WAITING_TOOLS.contains(&tool)) =>
+            {
+                AgentWaitReason::Question
+            },
+            ("PermissionRequest" | super::claude_permissions::EVENT, _)
+            | ("Notification", Some("permission_prompt")) => AgentWaitReason::Permission,
+            _ => AgentWaitReason::Other,
+        }
+    }
+
+    /// Whether this event needs a person. Automatic permission approval is busy;
+    /// explicit questions and elicitation always wait, regardless of approval mode.
+    /// Missing or unknown modes, and unknown tools under `acceptEdits`, stay manual.
+    pub fn needs_a_person(&self) -> bool {
+        let name = self.hook_event_name();
+        if name == super::claude_permissions::EVENT {
+            return self.claude_permission_status()
+                == Some(super::claude_permissions::Status::Active);
+        }
+        if name != "PermissionRequest" {
+            return true;
+        }
+        if self.approvals_reviewer() == Some("auto_review") {
+            return false;
+        }
+        let Some(mode) = self.permission_mode() else {
+            return true;
+        };
+        if UNATTENDED_MODES.contains(&mode) {
+            return false;
+        }
+        if mode != "acceptEdits" {
+            return true;
+        }
+        !self
+            .tool_name()
+            .is_some_and(|tool| AUTO_ACCEPTED_EDIT_TOOLS.contains(&tool))
+    }
+
+    /// The tool hint for `PreToolUse` or permission evaluation classified as busy.
+    ///
+    /// The tool's own name, and one argument's worth of hint where the tool has an obvious one:
+    /// which file, or which program. Everything else about `tool_input` is ignored rather than
+    /// summarised — it is free-form text of arbitrary size that the agent's *input* can steer, so
+    /// what little is taken is cut to [`HOOK_DETAIL_CHARS`] and stripped of anything that is not
+    /// printable.
+    ///
+    /// `None` for other events, which clears the hint when the tool finishes.
+    pub fn detail_for(&self, kind: &str) -> Option<String> {
+        if self.hook_event_name() == "PermissionRequest"
+            && self.state_for(kind) == Some(AgentState::Busy)
+        {
+            self.tool_summary()
+        } else {
+            self.detail()
+        }
+    }
+
+    /// The tool hint for a `PreToolUse`, or a permission request nobody needs to answer.
+    pub fn detail(&self) -> Option<String> {
+        let name = self.hook_event_name();
+        if name != "PreToolUse" && (name != "PermissionRequest" || self.needs_a_person()) {
+            return None;
+        }
+        self.tool_summary()
+    }
+
+    /// A tool named, with one argument's worth of hint where it has an obvious one.
+    ///
+    /// Shared by [`detail`](Self::detail), which puts it on the record for a tool that is
+    /// running, and by [`waiting_detail`](Self::waiting_detail), which describes a tool that is
+    /// waiting to be allowed to run. One reading of `tool_input`, so the two cannot name the
+    /// same tool call two different ways.
+    fn tool_summary(&self) -> Option<String> {
+        let tool = clean_hint(self.tool_name()?)?;
+        let input = self.tool_input();
+        fn file_name(path: &str) -> &str {
+            Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(path)
+        }
+        let hint = match tool.as_str() {
+            // The program, not the command line: a row has room for `git`, not for the rest of it.
+            "Bash" => input
+                .and_then(|input| input.get("command")?.as_str())
+                .and_then(|command| command.split_whitespace().next()),
+            "run_command" => input
+                .and_then(|input| input.get("CommandLine")?.as_str())
+                .and_then(|command| command.split_whitespace().next()),
+            "Read" | "Edit" | "Write" | "NotebookEdit" => input
+                .and_then(|input| input.get("file_path")?.as_str())
+                .map(file_name),
+            "view_file" => input
+                .and_then(|input| input.get("AbsolutePath")?.as_str())
+                .map(file_name),
+            "write_to_file" | "replace_file_content" => input
+                .and_then(|input| input.get("TargetFile")?.as_str())
+                .map(file_name),
+            _ => None,
+        };
+        match hint.and_then(clean_hint) {
+            Some(hint) => Some(format!("{tool} {hint}")),
+            None => Some(tool),
+        }
+    }
+
+    /// What the agent is blocked on, in one line, or `None` for an event that is not a wait.
+    ///
+    /// The counterpart of [`detail`](Self::detail) for the other half of a record. Every
+    /// source here is text the agent or an MCP server wrote, so all of it goes through
+    /// [`clean_line`] — but with [`WAITING_DETAIL_CHARS`] rather than the row's much tighter
+    /// cap, because what this feeds is a toast with two lines to spend.
+    ///
+    /// Read defensively throughout: `tool_input` has no schema we control, and a Claude Code that
+    /// reshapes `AskUserQuestion`'s arguments must cost us the question's text, not the fact that a
+    /// question was asked.
+    pub fn waiting_detail(&self) -> Option<String> {
+        let question = || {
+            self.tool_input()
+                .and_then(|input| input.get("questions")?.get(0))
+                .and_then(|question| {
+                    let text = question.get("question").and_then(|v| v.as_str());
+                    let header = question.get("header").and_then(|v| v.as_str());
+                    text.or(header).and_then(clean_line)
+                })
+                .or_else(|| Some("a question".to_owned()))
+        };
+        match self.hook_event_name() {
+            "PreToolUse" => match self.tool_name() {
+                Some("AskUserQuestion" | "request_user_input" | "ask_question") => question(),
+                Some("ExitPlanMode") => Some("approve the plan".to_owned()),
+                _ => None,
+            },
+            // The tool it wants to run is the whole of what is being asked. No fallback:
+            // `tool_name` is required in Claude Code's own schema, and a bare "permission" beside a
+            // `waiting` that already says as much is a word for nothing.
+            super::claude_permissions::EVENT => Some(super::claude_permissions::DETAIL.into()),
+            "PermissionRequest" => self.tool_summary(),
+            // Both of these carry the sentence Claude Code would have shown the user, which is a
+            // better line than anything reconstructed from the event around it.
+            "Elicitation" | "Notification" => self.message_text().and_then(clean_line),
+            _ => None,
+        }
+    }
+
+    /// Everything an `AskUserQuestion` asks, for a reader with room to show it.
+    ///
+    /// [`waiting_detail`](Self::waiting_detail)'s counterpart for the run history rather than
+    /// for a toast: the same event, read for what it says instead of for what fits on two
+    /// lines. Every question, not only the first; each one's header where it adds something the
+    /// question does not already say; and the options, so a timeline shows what the choice
+    /// actually was.
+    ///
+    /// Newlines are kept. The history renders as markdown into a wrapping half-pane, so `- ` in
+    /// front of an option is a bullet there — and a question flattened into one line, which is
+    /// what `clean_line` would do, is unreadable as soon as there are two of them.
+    ///
+    /// Read as defensively as [`waiting_detail`](Self::waiting_detail), and for the same reason:
+    /// `tool_input` has no schema we control. A shape this does not recognise falls back to the
+    /// one-line detail, so a Claude Code that rearranges the arguments costs the question's
+    /// *text* rather than the fact that a question was asked.
+    pub fn question_text(&self) -> Option<String> {
+        let questions = self
+            .tool_input()
+            .and_then(|input| input.get("questions")?.as_array());
+        let mut blocks: Vec<String> = Vec::new();
+        for question in questions.into_iter().flatten() {
+            let text = question
+                .get("question")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            let header = question
+                .get("header")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|header| !header.is_empty() && Some(*header) != text);
+            let mut block = match (header, text) {
+                // The header is a chip above the question rather than a sentence, so it goes on
+                // its own line rather than being run into one.
+                (Some(header), Some(text)) => format!("{header}\n{text}"),
+                (None, Some(text)) => text.to_owned(),
+                (Some(header), None) => header.to_owned(),
+                (None, None) => continue,
+            };
+            let options = question
+                .get("options")
+                .and_then(|value| value.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|option| match option {
+                    // An option is normally `{label, description}`, but a bare string is a shape
+                    // worth reading rather than dropping.
+                    Value::String(label) => Some(label.trim()),
+                    option => option
+                        .get("label")
+                        .and_then(|value| value.as_str())
+                        .map(str::trim),
+                })
+                .filter(|label| !label.is_empty());
+            for label in options {
+                block.push_str("\n- ");
+                block.push_str(label);
+            }
+            blocks.push(block);
+        }
+        match blocks.is_empty() {
+            // Nothing recognisable in the arguments — but an `AskUserQuestion` still happened, and
+            // the toast's reading of it is the best remaining answer.
+            true => self.waiting_detail(),
+            false => Some(blocks.join("\n\n")),
+        }
+    }
+
+    /// Read one hook event from an agent of `kind`. Every reported record is complete — kind,
+    /// state, hint, folder, session — so setting it needs no merge with what came before.
+    pub fn outcome(&self, kind: &str) -> HookOutcome {
+        if self.is_worker()
+            || self.archive_only()
+            || (kind == "claude" && self.hook_event_name() == super::claude_permissions::EVENT)
+        {
+            return HookOutcome::Nothing;
+        }
+        if self.hook_event_name() == HOOK_SESSION_END {
+            return HookOutcome::Ended;
+        }
+        match self.state_for(kind) {
+            Some(state) => HookOutcome::Reported(AgentInfo {
+                kind: kind.to_owned(),
+                state,
+                source: AgentSource::Reported,
+                detail: self.detail_for(kind),
+                // Only on a wait, the way the plugin-side feed clears it on every phase that is
+                // not one. A record that says `idle` and carries a question is a record that
+                // disagrees with itself, and the row, the toast and `agent_list` all read both
+                // halves of it.
+                waiting_on: (state == AgentState::Waiting)
+                    .then(|| self.waiting_detail())
+                    .flatten(),
+                wait_reason: (state == AgentState::Waiting).then(|| self.wait_reason(kind)),
+                // Gated on the state for the same reason: a record that is not a wait has no
+                // wait for anybody to answer. `needs_a_person` is the one place the permission
+                // mode is read, so this is where its answer is written down.
+                wait_needs_a_person: state == AgentState::Waiting && self.needs_a_person(),
+                cwd: self.cwd().map(str::to_owned),
+                session_id: Some(self.session_id())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned),
+                // A hook says everything the agent knows about itself, and the agent does not
+                // know whose books it is being kept in. The pane's own run id is carried forward
+                // over this — see `AgentInfo::run_id`.
+                run_id: None,
+            }),
+            None => HookOutcome::Nothing,
+        }
+    }
+
+    /// The status of Claude's permission registry sample, when the hook carries one.
+    fn claude_permission_status(&self) -> Option<super::claude_permissions::Status> {
+        self.claude()?
+            .permission
+            .get()
+            .map(|sample| sample.parsed().status)
     }
 }
 
@@ -1535,45 +1723,9 @@ pub enum HookOutcome {
     Nothing,
 }
 
-/// Read one hook event from an agent of `kind`. Every reported record is complete — kind,
-/// state, hint, folder, session — so setting it needs no merge with what came before.
+/// Read one hook event from an agent of `kind`. See [`AgentHook::outcome`].
 pub fn hook_outcome(kind: &str, event: &HookEvent) -> HookOutcome {
-    if event.is_worker()
-        || event.archive_only
-        || (kind == "claude" && event.hook_event_name == super::claude_permissions::EVENT)
-    {
-        return HookOutcome::Nothing;
-    }
-    if event.hook_event_name == HOOK_SESSION_END {
-        return HookOutcome::Ended;
-    }
-    match hook_state_for(kind, event) {
-        Some(state) => HookOutcome::Reported(AgentInfo {
-            kind: kind.to_owned(),
-            state,
-            source: AgentSource::Reported,
-            detail: hook_detail_for(kind, event),
-            // Only on a wait, the way the plugin-side feed clears it on every phase that is
-            // not one. A record that says `idle` and carries a question is a record that
-            // disagrees with itself, and the row, the toast and `agent_list` all read both
-            // halves of it.
-            waiting_on: (state == AgentState::Waiting)
-                .then(|| waiting_detail(event))
-                .flatten(),
-            wait_reason: (state == AgentState::Waiting).then(|| hook_wait_reason(kind, event)),
-            // Gated on the state for the same reason: a record that is not a wait has no
-            // wait for anybody to answer. `waiting_needs_a_person` is the one place the
-            // permission mode is read, so this is where its answer is written down.
-            wait_needs_a_person: state == AgentState::Waiting && waiting_needs_a_person(event),
-            cwd: event.cwd.clone(),
-            session_id: (!event.session_id.is_empty()).then(|| event.session_id.clone()),
-            // A hook says everything the agent knows about itself, and the agent does not
-            // know whose books it is being kept in. The pane's own run id is carried forward
-            // over this — see `AgentInfo::run_id`.
-            run_id: None,
-        }),
-        None => HookOutcome::Nothing,
-    }
+    AgentHook::from(event).outcome(kind)
 }
 
 #[cfg(test)]
