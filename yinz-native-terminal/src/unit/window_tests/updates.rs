@@ -1107,6 +1107,7 @@ fn capture_identity(
         connection,
         operation,
         original,
+        target: None,
         grant: Some(yinz_types::update_client::NativeGrant {
             revision: yinz_types::update_client::NATIVE_RESUME_REVISION,
             operation: operation.to_string(),
@@ -1790,7 +1791,7 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
     let current = state.window.current.clone();
     let (release, wait) = std::sync::mpsc::channel();
     let (started, observe) = std::sync::mpsc::channel();
-    app.start_clipboard_capture(id.connection, state, move |deadline, _publish| {
+    app.start_clipboard_capture(id.connection, "local".into(), state, move |deadline, _publish| {
         started.send(deadline).unwrap();
         wait.recv_timeout(Duration::from_secs(60)).unwrap();
     })
@@ -1828,7 +1829,7 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
     let later_id = later.operation;
     let (release_later, wait_later) = std::sync::mpsc::channel();
     let (published, observe_later) = std::sync::mpsc::channel();
-    app.start_clipboard_capture(app.connection_id, later, move |deadline, publish| {
+    app.start_clipboard_capture(app.connection_id, "peer".into(), later, move |deadline, publish| {
         publish(ClipboardRead::Complete(ClipboardState {
             memory: true,
             regular: ClipboardText::Text("later regular".into()),
@@ -1849,7 +1850,7 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
     let capped = state_for("peer", uuid::Uuid::new_v4());
     let capped_id = capped.operation;
     let (ran, never) = std::sync::mpsc::channel();
-    app.start_clipboard_capture(app.connection_id, capped, move |_, _| {
+    app.start_clipboard_capture(app.connection_id, "peer".into(), capped, move |_, _| {
         ran.send(()).unwrap();
     })
     .unwrap();

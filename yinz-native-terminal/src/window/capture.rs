@@ -16,6 +16,10 @@ pub(super) struct CaptureIdentity {
     pub operation: uuid::Uuid,
     pub original: ClientId,
     pub grant: Option<yinz_types::update_client::NativeGrant>,
+    /// The session the record reopens, when it differs from the attached session's current
+    /// name: a restart after the source was retired targets the replacement's name. `None`
+    /// captures the attached session's name.
+    pub target: Option<String>,
 }
 
 /// Live clipboard capture workers, each holding its capture deadline.
@@ -56,6 +60,8 @@ impl CaptureWorkers {
 pub(super) struct PendingCapture {
     state: NativeResume,
     connection: u64,
+    /// The attached session's name when the capture began.
+    source: String,
     clipboard: Receiver<ClipboardRead>,
     deadline: Instant,
 }
@@ -106,11 +112,12 @@ impl App {
         maximized: bool,
         fullscreen: bool,
     ) -> Result<()> {
-        let target = self.capture_target(identity.connection)?;
+        let source = self.capture_target(identity.connection)?.to_owned();
         anyhow::ensure!(
             self.capture_pending.is_none(),
             "window capture already in progress"
         );
+        let target = identity.target.unwrap_or_else(|| source.clone());
         let state = NativeResume {
             operation: identity.operation,
             source_client: identity.original,
@@ -140,12 +147,13 @@ impl App {
             .lock()
             .map_err(|_| anyhow!("clipboard lock poisoned"))?
             .snapshot()?;
-        self.start_clipboard_capture(identity.connection, state, read)
+        self.start_clipboard_capture(identity.connection, source, state, read)
     }
 
     pub(super) fn start_clipboard_capture(
         &mut self,
         connection: u64,
+        source: String,
         mut state: NativeResume,
         read: impl FnOnce(Instant, &mut dyn FnMut(ClipboardRead)) + Send + 'static,
     ) -> Result<()> {
@@ -169,6 +177,7 @@ impl App {
         self.capture_pending = Some(PendingCapture {
             state,
             connection,
+            source,
             clipboard,
             deadline,
         });
@@ -191,8 +200,7 @@ impl App {
             .take()
             .context("no pending capture on this attachment")?;
         anyhow::ensure!(
-            Some(self.capture_target(pending.connection)?)
-                == pending.state.target.name.as_ref().map(|name| name.as_str()),
+            self.capture_target(pending.connection)? == pending.source,
             "capture source changed"
         );
         loop {

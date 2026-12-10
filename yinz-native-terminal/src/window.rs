@@ -144,6 +144,10 @@ struct App {
     configure_pending: bool,
     capture_pending: Option<PendingCapture>,
     capture_workers: capture::CaptureWorkers,
+    /// The attached session's name before its latest rename on this attachment. An in-place
+    /// update retires the source as `.retired-<operation>` before it restarts its clients, so
+    /// a native restart targets this name, which the replacement now holds.
+    renamed_from: Option<String>,
     /// A native restart this window is preparing or holding (#257).
     restart: Option<restart::Restart>,
     /// The bound record this window launched from, kept for a newer attempt after a failure.
@@ -2036,6 +2040,7 @@ impl App {
             normal_bounds: None,
             configure_pending: false,
             capture_pending: None,
+            renamed_from: None,
             restart: None,
             native_record: None,
             exec: restart::exec,
@@ -2436,6 +2441,7 @@ impl App {
         self.inventory_source = session_requests::Source::new(self.endpoint.machine());
         self.sender = Some(sender);
         self.indexed_startup = connection.indexed.then(|| connection.name.clone());
+        self.renamed_from = None;
         self.args.session_name = Some(connection.name);
         self.messages = Some(rx);
         Ok(())
@@ -3327,7 +3333,7 @@ impl App {
             // Recovery reattaches to the session's current name.
             ServerToClientMsg::RenamedSession { name } => {
                 self.capture_pending = None;
-                self.args.session_name = Some(name.as_str().to_owned());
+                self.renamed_from = self.args.session_name.replace(name.as_str().to_owned());
             },
             // An initial ANSI repaint may already be queued before capability negotiation.
             ServerToClientMsg::Render { .. } => {},
@@ -3697,6 +3703,7 @@ impl App {
         self.sender = pending.sender;
         self.handshake = pending.handshake;
         self.indexed_startup = None;
+        self.renamed_from = None;
         self.args.session_name = Some(pending.destination);
         if let Some(attempt) = &pending.attempt {
             self.adopted_recovery(attempt, now);

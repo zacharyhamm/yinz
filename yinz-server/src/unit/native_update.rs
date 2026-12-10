@@ -404,24 +404,60 @@ fn trigger_pane(path: &Path) {
     }
 }
 
-#[test]
-fn native_update_provisional_destination_ipc() {
+/// Run scenarios with a server log that is printed when one fails.
+fn with_failure_log(scenarios: &[Scenario]) {
     let log_root = tempfile::tempdir().unwrap();
     let log_paths =
         RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(log_root.path())).unwrap();
     yinz_runtime::logging::configure_logger(&log_paths);
     let _failure_log = FailureLog(log_paths.log_file().to_path_buf());
-    for scenario in [
+    for scenario in scenarios {
+        verify_native_admission(*scenario);
+    }
+}
+
+#[test]
+fn native_update_provisional_destination_ipc() {
+    with_failure_log(&[
         Scenario::Forward,
         Scenario::InheritedLock,
         Scenario::Recovery,
         Scenario::PrepareAbort,
         Scenario::Rename,
         Scenario::FailedRename,
-        Scenario::Promotion,
-    ] {
-        verify_native_admission(scenario);
-    }
+        Scenario::Promotion(Retirement::AfterSupersession(Revocation::Prepare)),
+    ]);
+}
+
+// Session retirement between readiness observed (V1) and consume authorized (V2), and between
+// V2 and activate authorized (V3), for both triggers. Each needs its own migration: the
+// migration's single receipt epoch is revoked for good.
+#[test]
+fn native_update_rename_between_readiness_and_consume_refuses_consume() {
+    with_failure_log(&[Scenario::Promotion(Retirement::BeforeConsume(
+        Revocation::Rename,
+    ))]);
+}
+
+#[test]
+fn native_update_prepare_between_readiness_and_consume_refuses_consume() {
+    with_failure_log(&[Scenario::Promotion(Retirement::BeforeConsume(
+        Revocation::Prepare,
+    ))]);
+}
+
+#[test]
+fn native_update_rename_between_consume_and_activate_refuses_activate() {
+    with_failure_log(&[Scenario::Promotion(Retirement::BeforeActivate(
+        Revocation::Rename,
+    ))]);
+}
+
+#[test]
+fn native_update_prepare_between_consume_and_activate_refuses_activate() {
+    with_failure_log(&[Scenario::Promotion(Retirement::BeforeActivate(
+        Revocation::Prepare,
+    ))]);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -432,7 +468,37 @@ enum Scenario {
     PrepareAbort,
     Rename,
     FailedRename,
-    Promotion,
+    Promotion(Retirement),
+}
+
+/// How Screen revokes the destination's receipt epoch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Revocation {
+    /// A migration preparation, even one that aborts, without moving the socket.
+    Prepare,
+    /// A session rename, which also moves the socket to `renamed`.
+    Rename,
+}
+
+/// When a promoted successor's session retires.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Retirement {
+    /// After consume was authorized and a newer grant superseded the successor.
+    AfterSupersession(Revocation),
+    /// After readiness was observed (V1), before consume was authorized (V2).
+    BeforeConsume(Revocation),
+    /// After consume was authorized (V2), before activate (V3).
+    BeforeActivate(Revocation),
+}
+
+impl Retirement {
+    fn revocation(self) -> Revocation {
+        match self {
+            Self::AfterSupersession(revocation)
+            | Self::BeforeConsume(revocation)
+            | Self::BeforeActivate(revocation) => revocation,
+        }
+    }
 }
 
 fn verify_native_admission(scenario: Scenario) {
@@ -713,7 +779,7 @@ done
             },
         );
     }
-    if scenario == Scenario::Promotion {
+    if matches!(scenario, Scenario::Promotion(_)) {
         // As the coordinator does, before Finish: the frozen originals' saved state.
         target.request(
             &operation,
@@ -885,7 +951,7 @@ done
     let active_id = attachments
         .resolve_client(ClientId::new(public_id))
         .unwrap();
-    if scenario == Scenario::Promotion {
+    if let Scenario::Promotion(retirement) = scenario {
         trigger_pane(&finish);
         synchronized.wait_until("adopted synchronized output unlock", WAIT, |events| {
             events.iter().any(|(locked, _)| !locked).then_some(())
@@ -899,17 +965,42 @@ done
             &mut target,
             &before,
             &attachments,
-            &|| {
+            retirement,
+            &|target: &mut Peer| match retirement.revocation() {
                 // A migration preparation revokes the receipt epoch permanently, even
                 // when it aborts, without moving the session's socket.
-                let next = uuid::Uuid::new_v4().to_string();
-                yinz_bus::migration::prepare_update(&senders, &next, active_id, WAIT).unwrap();
-                yinz_bus::migration::abort_session(&senders, &next, WAIT).unwrap();
+                Revocation::Prepare => {
+                    let next = uuid::Uuid::new_v4().to_string();
+                    yinz_bus::migration::prepare_update(&senders, &next, active_id, WAIT)
+                        .unwrap();
+                    yinz_bus::migration::abort_session(&senders, &next, WAIT).unwrap();
+                },
+                // An ordinary rename: Screen revokes the receipt before it moves the socket.
+                Revocation::Rename => {
+                    target.send(ClientToServerMsg::Action {
+                        action: yinz_types::input::actions::Action::RenameSession {
+                            name: "renamed".into(),
+                        },
+                        terminal_id: None,
+                        client_id: None,
+                        is_cli_client: false,
+                    });
+                    let deadline = Instant::now() + WAIT;
+                    while !renamed.exists() || endpoint.exists() {
+                        assert!(Instant::now() < deadline, "the session never moved");
+                        thread::park_timeout(Duration::from_millis(10));
+                    }
+                },
             },
         );
+        // The retired session keeps its ordinary attachments.
         active.write_to_pane("after-promotion");
         active.wait_for_render("ECHO:ACTIVE-CLIENT:after-promotion");
-        yinz_ipc::ipc::kill_session_with_completion(&endpoint).unwrap();
+        yinz_ipc::ipc::kill_session_with_completion(match retirement.revocation() {
+            Revocation::Prepare => &endpoint,
+            Revocation::Rename => &renamed,
+        })
+        .unwrap();
         target_thread.join().unwrap();
         return;
     }
@@ -1634,7 +1725,8 @@ fn verify_native_promotion(
     target: &mut Peer,
     before: &serde_json::Value,
     attachments: &envs::SessionState,
-    retire: &dyn Fn(),
+    retirement: Retirement,
+    retire: &dyn Fn(&mut Peer),
 ) {
     use yinz_client::update::native_attach::{Progress, ProvisionalAttachment};
     use yinz_types::update_client::NativePromotion;
@@ -1794,6 +1886,7 @@ fn verify_native_promotion(
         &mut promoted,
         promoted_id,
         target,
+        retirement,
         retire,
     );
     promoted.send(ClientToServerMsg::ClientExited);
@@ -1839,7 +1932,8 @@ fn verify_native_transitions(
     promoted: &mut Peer,
     promoted_id: ClientId,
     target: &mut Peer,
-    retire: &dyn Fn(),
+    retirement: Retirement,
+    retire: &dyn Fn(&mut Peer),
 ) {
     use yinz_types::update_client::{NativeTransition as T, NativeTransitionRefusal as R};
     // native_participant_*: the promotion carried the participant revision.
@@ -1869,6 +1963,46 @@ fn verify_native_transitions(
     );
     assert_eq!(transition(&mut plain, grant, T::Consume), Err(R::Detached));
     plain.send(ClientToServerMsg::ClientExited);
+    let no_grant_follows = |target: &mut Peer| {
+        assert!(
+            target
+                .request_result(operation, Command::NativeGrant { client: source })
+                .is_err(),
+            "no grant can follow a revoked epoch"
+        );
+    };
+    match retirement {
+        Retirement::AfterSupersession(_) => {},
+        Retirement::BeforeConsume(_) => {
+            // Readiness was observed (V1); the session retires before consume (V2). The
+            // stale consume is refused, so the record stays whole for a newer attempt from
+            // another destination.
+            retire(target);
+            assert_eq!(transition(promoted, grant, T::Consume), Err(R::Retired));
+            assert_eq!(
+                transition(promoted, grant, T::Activate),
+                Err(R::Stage),
+                "nothing was consumed, so there is nothing to activate"
+            );
+            assert_eq!(transition(promoted, grant, T::Consume), Err(R::Retired));
+            no_grant_follows(target);
+            return;
+        },
+        Retirement::BeforeActivate(_) => {
+            // Consume was authorized (V2); the session retires before activate (V3). The
+            // lease is never activated, so it returns to released for a claimant within grace.
+            assert_eq!(transition(promoted, grant, T::Consume), Ok(()));
+            retire(target);
+            assert_eq!(transition(promoted, grant, T::Activate), Err(R::Retired));
+            assert_eq!(
+                transition(promoted, grant, T::Consume),
+                Err(R::Retired),
+                "a replay is refused once the epoch is revoked"
+            );
+            no_grant_follows(target);
+            return;
+        },
+    }
     assert_eq!(transition(promoted, grant, T::Consume), Ok(()));
     assert_eq!(
         transition(promoted, grant, T::Consume),
@@ -1882,15 +2016,10 @@ fn verify_native_transitions(
     assert!(newer.claim.generation > grant.claim.generation);
     assert_eq!(transition(promoted, grant, T::Activate), Err(R::Superseded));
     // Retirement revokes the epoch for good: every later decision and grant is refused.
-    retire();
+    retire(target);
     assert_eq!(transition(promoted, grant, T::Activate), Err(R::Retired));
     assert_eq!(transition(promoted, grant, T::Consume), Err(R::Retired));
-    assert!(
-        target
-            .request_result(operation, Command::NativeGrant { client: source })
-            .is_err(),
-        "no grant can follow a revoked epoch"
-    );
+    no_grant_follows(target);
 }
 
 /// A replayed ticket or a ticketless reattach after promotion is refused.

@@ -522,3 +522,72 @@ fn native_restart_closing_the_window_discards_an_unclaimed_record() {
     assert!(fixture.app.restart.is_none());
     assert!(!record.exists(), "closing discards the held record");
 }
+
+impl Fixture {
+    /// The coordinator retires the source before it restarts clients; Screen tells every
+    /// attached client the new name.
+    fn rename(&mut self, name: &str) {
+        self.app
+            .handle_message(
+                ServerToClientMsg::RenamedSession { name: name.into() },
+                || panic!("unexpected exit"),
+            )
+            .unwrap();
+        assert_eq!(self.app.args.session_name.as_deref(), Some(name));
+    }
+}
+
+/// The state's session target in a bound record.
+fn recorded_target(record: &Path) -> serde_json::Value {
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+    envelope["state"]["target"]["name"].clone()
+}
+
+#[test]
+fn native_restart_after_source_retirement_targets_the_replacement_name() {
+    let mut fixture = fixture();
+    let retired = format!(".retired-{}", fixture.operation);
+    fixture.rename(&retired);
+    // The retired source itself is never a target: commit kills it.
+    let mut request = fixture.restart(None);
+    if let ClientRequest::Restart { target, .. } = &mut request {
+        target.name = Some(retired.clone().into());
+    }
+    let error = fixture.request("retired", request).result.unwrap_err();
+    assert!(error.contains("not this window's session"), "{error}");
+    // The coordinator names the original session, which the replacement now holds.
+    let record = fixture.prepared_record();
+    assert_eq!(
+        recorded_target(&record),
+        "local",
+        "the bound state reopens the replacement, never the retired source"
+    );
+    fixture.app.exec = refuse_exec;
+    assert_eq!(
+        fixture.launch(fixture.grant(1)),
+        Ok(ClientReply::Restarting)
+    );
+    fixture.detached();
+    fixture.reconnecting();
+}
+
+#[test]
+fn native_restart_refuses_the_pre_rename_name_unless_retired_for_this_operation() {
+    let mut fixture = fixture();
+    // Another operation's retirement, or an ordinary rename, does not make the old name this
+    // window's session.
+    fixture.rename(&format!(".retired-{}", uuid::Uuid::new_v4()));
+    let error = fixture
+        .request("other-operation", fixture.restart(None))
+        .result
+        .unwrap_err();
+    assert!(error.contains("not this window's session"), "{error}");
+    fixture.rename("renamed");
+    let error = fixture
+        .request("user-rename", fixture.restart(None))
+        .result
+        .unwrap_err();
+    assert!(error.contains("not this window's session"), "{error}");
+    assert!(fixture.app.restart.is_none() && fixture.app.sender.is_some());
+}

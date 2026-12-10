@@ -206,3 +206,101 @@ fn native_promotion_ticket_matches_only_the_current_baseline() {
         "closing socket"
     );
 }
+
+/// Decision order for a promoted successor at each validity point (#257): a removed client is
+/// `Detached` whatever it had been authorized, a revoked epoch refuses the next step as
+/// `Retired` from readiness observed (V1) and from consume authorized (V2), and a step whose
+/// precondition never held stays `Stage`.
+#[test]
+fn native_transition_decisions_order_detachment_retirement_and_stage() {
+    use NativeTransition::{Activate, Consume};
+    use NativeTransitionRefusal as R;
+    let (wake, _) = channels::bounded(1);
+    let attachments = Attachments::new(wake);
+    let grant = NativeGrant {
+        revision: NATIVE_RESUME_REVISION,
+        operation: uuid::Uuid::new_v4().to_string(),
+        source_client: ClientId::new(3),
+        claim: update_client::NativeClaim {
+            attempt: uuid::Uuid::new_v4(),
+            generation: 1,
+            destination: identity(),
+        },
+    };
+    let request = |transition| NativeTransitionRequest {
+        grant: grant.clone(),
+        transition,
+    };
+    // A promoted successor, its readiness at `stage` under a fresh epoch.
+    let promoted = |stage: ReadinessStage| {
+        let mut state = crate::SessionState::new();
+        let client = state.new_client().unwrap();
+        state.attach_interactive(client, false);
+        let epoch = ReceiptEpoch::new();
+        state.native_readiness.insert(
+            client,
+            NativeReadiness {
+                grant: grant.clone(),
+                epoch: epoch.clone(),
+                stage: ReadinessStage::Promoted,
+            },
+        );
+        if stage != ReadinessStage::Promoted {
+            let readiness = state.native_readiness.get_mut(&client).unwrap();
+            readiness.observe(&key(&grant));
+            readiness.stage = stage;
+        }
+        (RwLock::new(state), client, epoch)
+    };
+    let decide = |state: &RwLock<crate::SessionState>, client, transition| {
+        attachments.decide(client, &request(transition), state)
+    };
+
+    // Readiness is observed only for the successor's own original.
+    let (state, client, _) = promoted(ReadinessStage::Promoted);
+    assert_eq!(decide(&state, client, Consume), Err(R::Stage));
+    state
+        .write()
+        .unwrap()
+        .native_readiness
+        .get_mut(&client)
+        .unwrap()
+        .observe(&(grant.operation.clone(), ClientId::new(4)));
+    assert_eq!(decide(&state, client, Consume), Err(R::Stage));
+
+    // Retirement between V1 and V2: the stale consume is refused, activate never had its
+    // precondition.
+    let (state, client, epoch) = promoted(ReadinessStage::Observed);
+    epoch.revoke();
+    assert_eq!(decide(&state, client, Consume), Err(R::Retired));
+    assert_eq!(decide(&state, client, Activate), Err(R::Stage));
+    assert_eq!(
+        state.read().unwrap().native_readiness[&client].stage,
+        ReadinessStage::Observed,
+        "a refused decision records nothing"
+    );
+
+    // Retirement between V2 and V3: the stale activate and a consume replay are refused.
+    let (state, client, epoch) = promoted(ReadinessStage::Observed);
+    assert_eq!(decide(&state, client, Consume), Ok(()));
+    epoch.revoke();
+    assert_eq!(decide(&state, client, Activate), Err(R::Retired));
+    assert_eq!(decide(&state, client, Consume), Err(R::Retired));
+    assert_eq!(
+        state.read().unwrap().native_readiness[&client].stage,
+        ReadinessStage::ConsumeAuthorized
+    );
+
+    // Client removal after promotion, at V1 and after V2: detached, under a live epoch.
+    for authorized in [false, true] {
+        let (state, client, epoch) = promoted(ReadinessStage::Observed);
+        if authorized {
+            assert_eq!(decide(&state, client, Consume), Ok(()));
+        }
+        state.write().unwrap().remove_client(client);
+        assert!(epoch.live());
+        assert!(!state.read().unwrap().native_readiness.contains_key(&client));
+        assert_eq!(decide(&state, client, Consume), Err(R::Detached));
+        assert_eq!(decide(&state, client, Activate), Err(R::Detached));
+    }
+}

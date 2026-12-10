@@ -431,11 +431,7 @@ impl App {
             .validate_restart(&request.operation, &request.executable, &request.target)?;
         request.id = uuid::Uuid::parse_str(&request.operation)
             .context("the native restart operation is not a UUID")?;
-        let name = self.capture_target(self.connection_id)?;
-        anyhow::ensure!(
-            request.target.name.as_ref().map(|name| name.as_str()) == Some(name),
-            "the restart target is not this window's session"
-        );
+        let target = self.restart_target(&request)?;
         anyhow::ensure!(
             self.capture_pending.is_none(),
             "window capture already in progress"
@@ -446,6 +442,7 @@ impl App {
             operation: request.id,
             original: request.original,
             grant: None,
+            target: Some(target),
         })?;
         self.restart = Some(Restart {
             request,
@@ -455,6 +452,26 @@ impl App {
         });
         self.pacer.schedule();
         Ok(())
+    }
+
+    /// The session a restart reopens: this window's, or, once the coordinator retired the
+    /// source as `.retired-<operation>`, the name the session had before, which the
+    /// replacement now holds. The record never names the retired source, which commit kills.
+    fn restart_target(&self, request: &Request) -> Result<String> {
+        let current = self.capture_target(self.connection_id)?;
+        let target = request
+            .target
+            .name
+            .as_ref()
+            .map(|name| name.as_str())
+            .context("the restart target has no session name")?;
+        let retired = format!(".retired-{}", request.operation);
+        let renamed = current == retired && self.renamed_from.as_deref() == Some(target);
+        anyhow::ensure!(
+            target != retired && (target == current || renamed),
+            "the restart target is not this window's session"
+        );
+        Ok(target.to_owned())
     }
 
     /// Capture the live window, or, in a surface-free fixture, the last measured content area.
