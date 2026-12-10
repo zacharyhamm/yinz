@@ -90,6 +90,12 @@ struct Preparation {
     socket: Option<PathBuf>,
     operation: String,
     release: crate::update::Release,
+    /// The channel the journal records; prerelease unless a case picks one.
+    #[serde(default = "prerelease")]
+    channel: ReleaseChannel,
+}
+fn prerelease() -> ReleaseChannel {
+    ReleaseChannel::Prerelease
 }
 impl Preparation {
     fn run(&self) {
@@ -129,14 +135,9 @@ impl Preparation {
         )
         .unwrap();
         if let Some(socket) = &self.socket {
-            let mut store = Store::open_with_channel(
-                socket,
-                &self.data,
-                &self.operation,
-                false,
-                ReleaseChannel::Prerelease,
-            )
-            .unwrap();
+            let mut store =
+                Store::open_with_channel(socket, &self.data, &self.operation, false, self.channel)
+                    .unwrap();
             store.journal.release = Some(serde_json::to_value(&self.release).unwrap());
             store.save().unwrap();
         }
@@ -417,6 +418,7 @@ impl Sessions {
             socket: (!far).then(|| self.local.socket()),
             operation: operation.into(),
             release: release.clone(),
+            channel: ReleaseChannel::Prerelease,
         };
         local.run();
         if far {
@@ -427,9 +429,16 @@ impl Sessions {
                 socket: Some(self.remote_socket.clone()),
                 operation: operation.into(),
                 release,
+                channel: ReleaseChannel::Prerelease,
             };
+            self.prepare_far_with(&request);
+        }
+    }
+    /// Stage only the remote server's installation and journal for `request`.
+    fn prepare_far_with(&self, request: &Preparation) {
+        {
             let path = self.far.join("preparation.json");
-            write_remote(&path, &serde_json::to_string(&request).unwrap());
+            write_remote(&path, &serde_json::to_string(request).unwrap());
             docker(&[
                 "env",
                 &format!("YINZ_SEQUENTIAL_PREPARATION={}", path.display()),
@@ -988,3 +997,6 @@ fn sequence(remote_first: bool) {
         assert!(forwarding_paths(&fixture.local).is_empty());
     }
 }
+
+#[path = "sequential_update_ssh_native.rs"]
+mod native_window;
