@@ -435,3 +435,21 @@ fn native_successor_budget_expiry_falls_back_without_consuming() {
         assert!(explained.contains("yinz terminal --"), "{explained}");
     });
 }
+
+#[test]
+fn native_successor_fallback_notice_says_how_to_dismiss_and_recover() {
+    let notice = crate::window::successor::fallback_notice(
+        "my session",
+        Some(yinz_types::data::ClientId::new(7)),
+    );
+    for expected in [
+        "Reattached to my session without restoring the update's window state. Esc dismisses.",
+        "`yinz update --resume-client 7 --client CURRENT --session 'my session'`",
+        "this window's ID in `yinz action list-clients`",
+    ] {
+        assert!(notice.contains(expected), "{notice:?} lacks {expected:?}");
+    }
+    // Without a bound identity the guidance keeps the placeholder.
+    let notice = crate::window::successor::fallback_notice("local", None);
+    assert!(notice.contains("--resume-client ORIGINAL"), "{notice}");
+}

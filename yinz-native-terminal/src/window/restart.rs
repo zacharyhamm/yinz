@@ -13,7 +13,9 @@
 //! its lease (held copies go out in their order), keeps the record when a newer attempt can
 //! still use it, and reconnects to the restart target through the ordinary switch path. That
 //! opening advertises the native participant revision, so the reconnected window stays an
-//! update participant and a valid CURRENT for `yinz update --resume-client`.
+//! update participant and a valid CURRENT for `yinz update --resume-client`. Esc cannot
+//! cancel that reconnect; a failed one opens an error window, and a landed one leaves a
+//! notice naming the recovery (see [`FailedRestart`]).
 use super::capture::CaptureIdentity;
 use super::*;
 use crate::resume::NativeResume;
@@ -68,6 +70,72 @@ pub(crate) fn exec(
     _grant: &NativeGrant,
 ) -> anyhow::Error {
     record.exec(executable, ticket)
+}
+
+/// A failed restart's reconnect to the restart target. After a failed exec the window has no
+/// attachment left, and before one it is attached to the source that commit retires, so the
+/// reconnect cannot be cancelled. Its failure ends in an error window, never in a dismissible
+/// switch notice. Once it lands, the window says it was not updated and how to recover.
+pub(super) struct FailedRestart {
+    original: ClientId,
+    session: String,
+    reason: String,
+    /// What the pending reconnect shows in place of the cancellable switch overlay.
+    pub(super) overlay: String,
+}
+
+impl FailedRestart {
+    fn new(original: ClientId, target: &SessionConnection, reason: String) -> Self {
+        let session = target
+            .name
+            .as_ref()
+            .map_or_else(|| "SESSION".to_owned(), |name| name.to_string());
+        let overlay = format!(
+            "This window was not updated. Reconnecting to {session}; input resumes when it \
+             appears.\n{reason}"
+        );
+        Self {
+            original,
+            session,
+            reason,
+            overlay,
+        }
+    }
+
+    fn recovery(&self, current: &str) -> String {
+        format!(
+            "yinz update --resume-client {} --client {current} --session {}",
+            self.original,
+            yinz_runtime::session_checkpoint::shell_argument(&self.session)
+        )
+    }
+
+    /// The notice the reconnected window shows until Esc.
+    pub(super) fn notice(&self) -> String {
+        format!(
+            "This window was not updated and still runs the previous version. Esc dismisses.\n\
+             Recover with `{}`, where CURRENT is this window's ID in `yinz action list-clients`.\n\
+             {}",
+            self.recovery("CURRENT"),
+            self.reason
+        )
+    }
+
+    /// The error window shown when the reconnect itself fails.
+    fn reconnect_failed_text(&self, error: &anyhow::Error, log_file: &Path) -> String {
+        format!(
+            "This window was not updated and could not reconnect to {session}. Press Esc or \
+             close this window to exit.\n\
+             The session {session} may still be running. {reattach} Then recover with `{}`, \
+             where CURRENT is the reopened window's ID in `yinz action list-clients`.\n\
+             The update stopped: {}\nThe reconnect failed: {error:#}\nDetails: {}",
+            self.recovery("CURRENT"),
+            self.reason,
+            log_file.display(),
+            session = self.session,
+            reattach = super::reopen::reattach_guidance(&self.session),
+        )
+    }
 }
 
 /// The restart request a window is working on.
@@ -655,8 +723,9 @@ impl App {
         log::error!("native restart failed: {error:#}");
         #[cfg(feature = "attachment-test-support")]
         self.restart_failures.push(format!("{error:#}"));
+        let reason = refusal_text(&error);
         if !replied {
-            self.send_update_reply(request.token.clone(), Err(refusal_text(&error)))
+            self.send_update_reply(request.token.clone(), Err(reason.clone()))
                 .context("refuse native restart")
                 .non_fatal();
         }
@@ -668,14 +737,51 @@ impl App {
                 log_cleanup("refused native resume record", prepared.record.discard());
             }
         }
-        self.reconnect_after_restart(request.target);
+        self.reconnect_after_restart(request.target, request.original, reason);
     }
 
     /// Never stay on the retired source: attach to the restart target, the replacement
-    /// server, through the ordinary switch path.
-    fn reconnect_after_restart(&mut self, target: SessionConnection) {
+    /// server, as an ordinary participant. The reconnect replaces any other staged switch,
+    /// since cancelling that one would leave the window on the retired source.
+    fn reconnect_after_restart(
+        &mut self,
+        target: SessionConnection,
+        original: ClientId,
+        reason: String,
+    ) {
         log::info!("reconnecting the native window to {:?}", target.name);
-        self.begin_switch(target, PendingSwitch::stage);
+        if let Some(pending) = self.pending_switch.take() {
+            self.retire_updates(pending.id);
+        }
+        let failed = FailedRestart::new(original, &target, reason);
+        let id = self.next_connection_id;
+        self.next_connection_id += 1;
+        let destination = failed.session.clone();
+        match PendingSwitch::stage(self, id, target, destination) {
+            Ok(mut pending) => {
+                pending.restart = Some(failed);
+                self.switch_notice = None;
+                self.capture_pending = None;
+                self.pending_switch = Some(pending);
+                self.pacer.schedule();
+            },
+            Err(error) => self.restart_reconnect_failed(failed, error),
+        }
+    }
+
+    /// The reconnect after a failed restart failed or timed out: show the way back instead
+    /// of leaving a window that silently drops input.
+    pub(super) fn restart_reconnect_failed(&mut self, failed: FailedRestart, error: anyhow::Error) {
+        log::error!(
+            "the native window could not reconnect to {} after a failed restart: {error:#}",
+            failed.session
+        );
+        self.startup_error = Some(failed.reconnect_failed_text(&error, self.paths.log_file()));
+        self.error_title = "Yinz: update failed".to_owned();
+        self.error_screen = ErrorScreen::ConnectionLost;
+        self.error = Some(error.context("reconnect after a failed native restart"));
+        self.release_error_window_state();
+        self.show_error_window();
     }
 
     fn launch(
@@ -782,7 +888,7 @@ impl App {
         } else {
             log_cleanup("refused native resume record", record.discard());
         }
-        self.reconnect_after_restart(request.target);
+        self.reconnect_after_restart(request.target, request.original, refusal_text(&error));
         Ok(())
     }
 

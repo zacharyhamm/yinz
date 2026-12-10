@@ -2091,8 +2091,15 @@ it (`exec-failed`, `stale-attempt`, `older-generation`, `busy`, `authorize-busy`
 `Restarting`, a refused release cancels the lease, and a failed exec reclaims the
 released lease with the window's own attempt and keeps the record. In every failure the
 window reconnects to the restart target, the replacement, as a participant, never
-staying on the retired source. Closing a window discards a record no launch claimed,
-and Complete discards every unclaimed record in the journal.
+staying on the retired source. Esc cannot cancel that reconnect: after a failed exec
+the window has no attachment left, and before one it is still on the source that commit
+retires. Its overlay says the window was not updated and that input resumes when the
+session appears. If the reconnect fails or times out, the window shows an error window
+with `yinz terminal -- SESSION` and the `--resume-client` recovery instead of silently
+dropping input. Once it lands, a notice says the window was not updated and gives
+`yinz update --resume-client ORIGINAL --client CURRENT --session SESSION` with the
+original filled in; Esc dismisses it. Closing a window discards a record no launch
+claimed, and Complete discards every unclaimed record in the journal.
 
 | Failure | What remains | Recovery |
 |---|---|---|
@@ -2105,7 +2112,10 @@ and Complete discards every unclaimed record in the journal.
 #### Native restart recovery
 
 After a native restart failed, the coordinator ends in RecoveryRequired with the
-original listed in its guidance. The failed window has reconnected itself as a
+original listed in its guidance. A window that refused while still attached is listed
+with its refusal, typed code first. Resolve that reason before retrying, because a retry
+repeats an unchanged refusal. The successor fallback's notice gives the same recovery
+command and says Esc dismisses it. The failed window has reconnected itself as a
 participant: list the replacement's clients, then run
 `yinz update --resume-client ORIGINAL --client CURRENT --session SESSION` with that
 window as CURRENT. The coordinator prepares it with the journal's record, obtains a

@@ -431,6 +431,9 @@ struct PendingSwitch {
     messages: ReaderMessages,
     mouse_mode: bool,
     reload: bool,
+    /// Set for the reconnect after a failed native restart (#257): Esc cannot cancel it, its
+    /// failure opens an error window, and adoption leaves a recovery notice.
+    restart: Option<restart::FailedRestart>,
     /// The recovery attempt this stages; `None` for a local session switch. Declared last, so
     /// the attempt's forward outlives the detach its sender sends when dropped.
     attempt: Option<Attempt>,
@@ -532,6 +535,7 @@ impl PendingSwitch {
             messages,
             mouse_mode: true,
             reload: false,
+            restart: None,
             attempt: None,
         })
     }
@@ -3717,7 +3721,8 @@ impl App {
         self.selection.clear();
         self.composition = Composition::new();
         self.mouse_mode = pending.mouse_mode;
-        self.switch_notice = None;
+        // A failed restart's reconnect says the window was not updated and how to recover.
+        self.switch_notice = pending.restart.as_ref().map(restart::FailedRestart::notice);
         self.connection_geometry = ConnectionGeometry::new(size, now);
         self.connection_geometry.reported = geometry;
         self.connection_geometry.received_frame = true;
@@ -3756,6 +3761,12 @@ impl App {
             Notice::Text(&connecting.notice)
         } else if let Some(text) = self.switch_notice.as_deref() {
             Notice::Text(text)
+        } else if let Some(failed) = self
+            .pending_switch
+            .as_ref()
+            .and_then(|pending| pending.restart.as_ref())
+        {
+            Notice::Text(&failed.overlay)
         } else if let Some(pending) = &self.pending_switch {
             Notice::Pending {
                 destination: &pending.destination,
@@ -4243,7 +4254,13 @@ impl App {
             }
             if !repeat {
                 self.canceled_switch_escape = false;
+                // A failed restart's reconnect is the window's only way back to a live
+                // attachment, so Esc never cancels it.
                 if press.modifiers.is_empty()
+                    && self
+                        .pending_switch
+                        .as_ref()
+                        .is_some_and(|pending| pending.restart.is_none())
                     && let Some(pending) = self.pending_switch.take()
                 {
                     self.retire_updates(pending.id);

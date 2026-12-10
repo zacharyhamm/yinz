@@ -1597,9 +1597,9 @@ fn reconnect_clients(
         serde_json::from_value(replacement.request(&operation, Command::Inventory)?)
             .context("read replacement clients")?;
     let mut expected = Vec::new();
-    // Native windows that refused while still attached; each reconnects itself to the
-    // replacement as a participant, a valid CURRENT for `--resume-client`.
-    let mut refused = Vec::new();
+    // Native windows that refused while still attached, with their refusals; each reconnects
+    // itself to the replacement as a participant, a valid CURRENT for `--resume-client`.
+    let mut refused: Vec<(ClientId, String)> = Vec::new();
     for client in &inventory.clients {
         if current.clients.iter().any(|c| {
             c.resumed
@@ -1703,7 +1703,7 @@ fn reconnect_clients(
                         "Native client {} refused restart: {error:#}",
                         client.id
                     ));
-                    refused.push(client.id);
+                    refused.push((client.id, format!("{error:#}")));
                     store.save()?;
                     continue;
                 }
@@ -1785,7 +1785,7 @@ fn reconnect_clients(
         }
         std::thread::park_timeout(Duration::from_millis(50));
     }
-    expected.extend(refused);
+    expected.extend(refused.iter().map(|(id, _)| *id));
     if !expected.is_empty() {
         for id in &expected {
             if !store.journal.restart_required.contains(id) {
@@ -1793,9 +1793,30 @@ fn reconnect_clients(
             }
         }
         store.save()?;
-        bail!("{} capable clients did not acknowledge replacement readiness (original IDs: {:?}); repair/reconnect those clients, then use `yinz update --resume-client ORIGINAL_ID --client CURRENT_ID --session SESSION` on the server host with its original --data-dir; backups retained",expected.len(),expected.iter().map(|id| id.get()).collect::<Vec<_>>());
+        bail!(
+            "{} capable clients did not acknowledge replacement readiness (original IDs: {:?}); repair/reconnect those clients, then use `yinz update --resume-client ORIGINAL_ID --client CURRENT_ID --session SESSION` on the server host with its original --data-dir; backups retained{}",
+            expected.len(),
+            expected.iter().map(|id| id.get()).collect::<Vec<_>>(),
+            native_refusals(&refused)
+        );
     }
     Ok(())
+}
+
+/// The reasons native windows gave for refusing their restart, for the readiness failure. A
+/// retry repeats a refusal whose cause is unchanged, so the user sees each one.
+fn native_refusals(refused: &[(ClientId, String)]) -> String {
+    if refused.is_empty() {
+        return String::new();
+    }
+    let reasons: String = refused
+        .iter()
+        .map(|(id, reason)| format!("\n  native client {}: {reason}", id.get()))
+        .collect();
+    format!(
+        "\nNative windows refused the restart and reconnected without updating; resolve each \
+         reason before retrying it, since a retry repeats an unchanged refusal:{reasons}"
+    )
 }
 
 /// Restart a native participant window in two phases (#257): it prepares its bound record

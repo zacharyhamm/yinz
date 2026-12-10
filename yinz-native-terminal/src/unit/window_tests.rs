@@ -183,6 +183,7 @@ fn stage_test_switch(
         messages,
         mouse_mode: true,
         reload: false,
+        restart: None,
         attempt: None,
     });
     tx
@@ -264,6 +265,7 @@ fn begin_test_switch(
                 messages,
                 mouse_mode: true,
                 reload: false,
+                restart: None,
                 attempt: None,
             })
         },

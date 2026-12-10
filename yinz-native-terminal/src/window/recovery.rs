@@ -287,6 +287,7 @@ impl PendingSwitch {
             messages,
             mouse_mode: true,
             reload: false,
+            restart: None,
             attempt: Some(Attempt {
                 number,
                 host,
@@ -573,9 +574,20 @@ impl App {
         if self.stop_if_recovery_cancelled() {
             return true;
         }
-        let Some(pending) = self.take_failed_switch() else {
+        let Some(mut pending) = self.take_failed_switch() else {
             return true;
         };
+        if let Some(failed) = pending.restart.take() {
+            let error = anyhow!(
+                "timed out waiting for destination: {}",
+                pending
+                    .handshake
+                    .timeout(&session::Endpoint::Local, &pending.destination)
+            );
+            drop(pending);
+            self.restart_reconnect_failed(failed, error);
+            return true;
+        }
         if let Some(attempt) = &pending.attempt {
             let number = attempt.number;
             let diagnostic = Self::attempt_timeout(&pending, attempt);
@@ -632,9 +644,14 @@ impl App {
             self.stop_recovery(error);
             return;
         }
-        let Some(pending) = self.take_failed_switch() else {
+        let Some(mut pending) = self.take_failed_switch() else {
             return;
         };
+        if let Some(failed) = pending.restart.take() {
+            drop(pending);
+            self.restart_reconnect_failed(failed, error);
+            return;
+        }
         match &pending.attempt {
             None => self.show_switch_notice(&pending.destination, &error),
             Some(attempt) => {

@@ -55,7 +55,9 @@ fn window() -> App {
         Clipboard::in_memory,
     )
     .unwrap();
+    // No surface ever presents here, so nothing waits for the splash's live presentation.
     app.splash = None;
+    app.awaiting_live_presentation = false;
     app.last_measured_geometry = Some(Geometry {
         cell: SizeInPixels {
             width: 8,
@@ -258,31 +260,80 @@ impl Fixture {
         assert!(self.app.sender.is_none() && self.app.messages.is_none());
     }
 
-    /// Every failure reconnects to the restart target as a participant, never staying on
-    /// the retired source.
+    /// Every failure stages a reconnect to the restart target as a participant, never
+    /// staying on the retired source. The reconnect carries the failed restart, so Esc cannot
+    /// cancel it and its overlay never offers to.
     fn reconnecting(&self) {
         assert!(self.app.restart.is_none());
-        let staged = self
+        let pending = self
             .app
             .pending_switch
             .as_ref()
-            .map(|pending| pending.destination.clone());
+            .expect("the window stages its reconnect to the restart target");
+        assert_eq!(pending.destination, "local");
+        let failed = pending
+            .restart
+            .as_ref()
+            .expect("the reconnect carries the failed restart");
         assert!(
-            staged.as_deref() == Some("local")
-                || self
-                    .app
-                    .switch_notice
-                    .as_deref()
-                    .is_some_and(|notice| notice.contains("local")),
-            "the window must switch to the restart target: {staged:?} {:?}",
-            self.app.switch_notice
+            failed.overlay.starts_with("This window was not updated.")
+                && !failed.overlay.contains("Esc"),
+            "{}",
+            failed.overlay
         );
+        assert!(self.app.switch_notice.is_none());
         assert_eq!(
             session::Participation::of(&self.app.opening_handshake()),
             session::Participation::Participant,
             "the reconnect opening advertises native participation"
         );
     }
+
+    /// Esc leaves the failed restart's reconnect staged.
+    fn escape_keeps_reconnect(&mut self) {
+        let escape = keyboard::Press::new(Key::Named(NamedKey::Escape), ModifiersState::empty());
+        self.app.key_pressed(&escape, false).unwrap();
+        self.reconnecting();
+    }
+
+    /// After a failed exec: an exec refusal, then the detach, with the reconnect staged.
+    fn failed_exec(&mut self) {
+        self.prepared_record();
+        self.app.exec = refuse_exec;
+        assert_eq!(self.launch(self.grant(1)), Ok(ClientReply::Restarting));
+        self.detached();
+        self.reconnecting();
+    }
+
+    /// The window shows the way back instead of dropping input.
+    fn assert_reconnect_failed(&self, cause: &str) {
+        assert!(self.app.pending_switch.is_none());
+        assert!(self.app.sender.is_none() && self.app.messages.is_none());
+        assert!(matches!(self.app.error_screen, ErrorScreen::ConnectionLost));
+        let text = self.app.startup_error.as_deref().expect("an error window");
+        for expected in [
+            "This window was not updated and could not reconnect to local.",
+            "Press Esc or close this window to exit.",
+            "`yinz terminal -- local`",
+            "`yinz update --resume-client 7 --client CURRENT --session local`",
+            "exec-failed",
+            cause,
+        ] {
+            assert!(text.contains(expected), "{text:?} lacks {expected:?}");
+        }
+        assert!(
+            self.app.error.is_some(),
+            "the run fails after the window closes"
+        );
+    }
+}
+
+fn reconnect_peer() -> (AttachedSender, IpcReceiverWithContext<ClientToServerMsg>) {
+    let (local, remote) = UnixStream::pair().unwrap();
+    let sender = IpcSenderWithContext::new(UdsStream::from(local).into());
+    let peer = IpcReceiverWithContext::new(UdsStream::from(remote).into());
+    peer.set_recv_timeout(Some(Duration::from_secs(5))).unwrap();
+    (AttachedSender(Arc::new(Mutex::new(sender))), peer)
 }
 
 fn refuse_exec(
@@ -600,4 +651,108 @@ fn native_restart_refuses_the_pre_rename_name_unless_retired_for_this_operation(
         .unwrap_err();
     assert!(error.contains("not this window's session"), "{error}");
     assert!(fixture.app.restart.is_none() && fixture.app.sender.is_some());
+}
+
+#[test]
+fn native_restart_failed_exec_reconnect_ignores_esc() {
+    let mut fixture = fixture();
+    fixture.failed_exec();
+    fixture.escape_keeps_reconnect();
+    // Input has nowhere to go until the reconnect lands, and the overlay says so.
+    let failed = fixture.app.pending_switch.as_ref().unwrap();
+    let overlay = &failed.restart.as_ref().unwrap().overlay;
+    assert!(
+        overlay.contains("input resumes when it appears"),
+        "{overlay}"
+    );
+}
+
+#[test]
+fn native_restart_hold_limit_reconnect_ignores_esc() {
+    let mut fixture = fixture();
+    fixture.prepared_record();
+    fixture.app.restart.as_mut().unwrap().expire();
+    fixture.app.restart_tick(Instant::now());
+    // Still attached to the source that commit retires: Esc must not leave it there.
+    assert!(fixture.app.sender.is_some());
+    fixture.escape_keeps_reconnect();
+}
+
+#[test]
+fn native_restart_failed_reconnect_opens_an_error_window() {
+    let mut fixture = fixture();
+    fixture.failed_exec();
+    fixture.app.pending_failed(
+        anyhow!("replacement refused the attachment"),
+        Instant::now(),
+    );
+    fixture.assert_reconnect_failed("replacement refused the attachment");
+}
+
+#[test]
+fn native_restart_expired_reconnect_opens_an_error_window() {
+    let mut fixture = fixture();
+    fixture.failed_exec();
+    assert!(fixture
+        .app
+        .expire_pending(Instant::now() + FIRST_FRAME_TIMEOUT + Duration::from_secs(1)));
+    fixture.assert_reconnect_failed("timed out waiting for destination");
+}
+
+#[test]
+fn native_restart_completed_reconnect_accepts_input_and_explains_recovery() {
+    let mut fixture = fixture();
+    fixture.failed_exec();
+    // Stand in for the replacement: the staged reconnect opens this peer.
+    let (destination, mut destination_peer) = reconnect_peer();
+    let (opening_tx, opening) = mpsc::channel();
+    opening_tx.send(Ok(("local".into(), destination))).unwrap();
+    let (events, messages) = reader_queue();
+    let pending = fixture.app.pending_switch.as_mut().unwrap();
+    let id = pending.id;
+    pending.handshake = session::Handshake::Selected(Default::default(), None);
+    pending.opening = Some(opening);
+    pending.messages = messages;
+    fixture.app.receive_switch(id, Instant::now()).unwrap();
+    let mut frame = yinz_types::structured_render::FrameBuilder::new(18, 2, 3);
+    frame.set_full_repaint(true);
+    events
+        .send(Ok(ServerToClientMsg::RenderFrame {
+            frame: frame.finish(),
+        }))
+        .unwrap();
+    fixture.app.receive_switch(id, Instant::now()).unwrap();
+    assert!(fixture.app.pending_switch.is_none(), "the reconnect landed");
+    assert_eq!(fixture.app.connection_id, id);
+    assert!(fixture.app.sender.is_some() && fixture.app.messages.is_some());
+    let notice = fixture
+        .app
+        .switch_notice
+        .clone()
+        .expect("a recovery notice");
+    for expected in [
+        "This window was not updated and still runs the previous version. Esc dismisses.",
+        "`yinz update --resume-client 7 --client CURRENT --session local`",
+        "`yinz action list-clients`",
+        "exec-failed",
+    ] {
+        assert!(notice.contains(expected), "{notice:?} lacks {expected:?}");
+    }
+    // Esc dismisses the notice like any other switch notice.
+    let escape = keyboard::Press::new(Key::Named(NamedKey::Escape), ModifiersState::empty());
+    fixture.app.key_pressed(&escape, false).unwrap();
+    assert!(fixture.app.switch_notice.is_none());
+    // The window accepts input on its new attachment.
+    let key = keyboard::Press::new(Key::Character("x".into()), ModifiersState::empty());
+    fixture.app.key_pressed(&key, false).unwrap();
+    loop {
+        match destination_peer.recv_client_msg().msg() {
+            Some((ClientToServerMsg::Key { key, .. }, _)) => {
+                assert_eq!(key.bare_key, yinz_types::data::BareKey::Char('x'));
+                break;
+            },
+            Some(_) => {},
+            None => panic!("input never reached the replacement"),
+        }
+    }
 }

@@ -379,6 +379,7 @@ impl App {
         exit: impl FnOnce(),
     ) {
         let identity = reopen.bound_identity();
+        let original = identity.as_ref().map(|(_, _, original)| *original);
         let name = reopen.name().to_owned();
         reopen.abandon();
         #[cfg(target_os = "linux")]
@@ -409,12 +410,22 @@ impl App {
             Ok(()) => {
                 self.connection_geometry.first_frame_deadline =
                     Instant::now() + FIRST_FRAME_TIMEOUT;
-                self.switch_notice = Some(format!(
-                    "Reattached to {name} without restoring the update's window state."
-                ));
+                self.switch_notice = Some(fallback_notice(&name, original));
                 self.pacer.schedule();
             },
             Err(attach) => self.fail_with(attach.context(error).context(guidance), exit),
         }
     }
+}
+
+/// The notice an ordinary fallback attachment shows until Esc: what happened, how to remove
+/// it, and the `--resume-client` recovery this window still supports as CURRENT.
+pub(super) fn fallback_notice(name: &str, original: Option<ClientId>) -> String {
+    let session = yinz_runtime::session_checkpoint::shell_argument(name);
+    let original = original.map_or_else(|| "ORIGINAL".to_owned(), |id| id.to_string());
+    format!(
+        "Reattached to {name} without restoring the update's window state. Esc dismisses.\n\
+         Recover the update with `yinz update --resume-client {original} --client CURRENT \
+         --session {session}`, where CURRENT is this window's ID in `yinz action list-clients`."
+    )
 }

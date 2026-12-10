@@ -639,8 +639,23 @@ fn full_update_coordinator_replaces_native_window() {
 
 #[test]
 fn native_coordinator_refusal_continues_into_recovery_required() {
-    let scenario = Scenario::start(Plan::RefusePrepare);
+    let mut scenario = Scenario::start(Plan::RefusePrepare);
+    // `yinz update` names the refusing window and its reason, not only generic readiness.
+    scenario.recovery_error = Some(format!("native client {}: ", scenario.native.get()));
     scenario.coordinate(None, true);
+    let log = fs::read_to_string(scenario.fixture.root.path().join("coordinator.log")).unwrap();
+    let failure = log
+        .lines()
+        .skip_while(|line| !line.contains("coordinator stage: recovery required"))
+        .take_while(|line| !line.contains("coordinator stage: complete"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        failure.contains("Native windows refused the restart")
+            && failure.contains(&format!("native client {}: ", scenario.native.get()))
+            && failure.contains("unsupported-executable"),
+        "{failure}"
+    );
     let journal = scenario.journal();
     assert_eq!(
         journal.phase,
