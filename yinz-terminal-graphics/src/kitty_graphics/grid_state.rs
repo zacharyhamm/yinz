@@ -4,7 +4,7 @@ use crate::sixel::PixelRect;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use yinz_types::pane_size::SizeInPixels;
+use yinz_core::pane_size::SizeInPixels;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KittyImageChunk {

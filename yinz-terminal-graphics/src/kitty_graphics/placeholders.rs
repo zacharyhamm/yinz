@@ -2,11 +2,12 @@
 //! parsed off the wire.
 //!
 //! The character and the diacritic table themselves live in
-//! [`yinz_types::kitty_placeholders`], because plugins emit placeholder cells too and a second
-//! copy of 297 codepoints is a second copy to keep right. They are re-exported here so the rest of
-//! this module reads as it always did.
+//! [`yinz_core::kitty_placeholders`] (re-exported as `yinz_types::kitty_placeholders`, which the
+//! plugin side uses), because plugins emit placeholder cells too and a second copy of 297
+//! codepoints is a second copy to keep right. They are re-exported here so the rest of this module
+//! reads as it always did.
 
-pub use yinz_types::kitty_placeholders::{diacritic_value, PLACEHOLDER, ROWCOLUMN_DIACRITICS};
+pub use yinz_core::kitty_placeholders::{diacritic_value, PLACEHOLDER, ROWCOLUMN_DIACRITICS};
 
 /// The row, column and image-id byte a single placeholder cell spells out, in the order the marks
 /// arrive. A field left `None` is inherited from the cell to the left when the placements are

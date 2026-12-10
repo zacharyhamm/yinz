@@ -36,7 +36,9 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-test-support",
         ],
     ),
-    ("yinz-types", &[]),
+    // Low-churn key, coordinate and geometry primitives: no workspace crates.
+    ("yinz-core", &[]),
+    ("yinz-types", &["yinz-core"]),
     // The error prelude and logging traits, without the host runtime.
     ("yinz-errors", &["yinz-types"]),
     ("yinz-plugin-location", &["yinz-types"]),
@@ -72,7 +74,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-agent-runtime",
         ],
     ),
-    ("yinz-key-codec", &["yinz-types"]),
+    ("yinz-key-codec", &["yinz-core"]),
     ("yinz-host-protocol", &["yinz-types"]),
     ("yinz-storage", &["yinz-types", "yinz-runtime"]),
     (
@@ -151,7 +153,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-session",
         ],
     ),
-    ("yinz-terminal-graphics", &["yinz-types"]),
+    ("yinz-terminal-graphics", &["yinz-core"]),
     (
         "yinz-terminal",
         &[

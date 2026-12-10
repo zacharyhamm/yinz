@@ -7,7 +7,7 @@ use sixel_tokenizer::SixelEvent;
 
 use std::fmt::Debug;
 
-use yinz_types::pane_size::SizeInPixels;
+use yinz_core::pane_size::SizeInPixels;
 
 const MAX_SIXEL_PIXELS: usize = 64 * 1024 * 1024;
 const MAX_SIXEL_DIMENSION: usize = 16_384;

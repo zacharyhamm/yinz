@@ -58,6 +58,7 @@ here:
   plugin has to transmit into each of them - see agent's `wand_transmitted`.
 
 The plugin-side helpers are `yinz-tile/src/ui_components/image.rs`; the diacritic table they
-share with this module lives in `yinz_types::kitty_placeholders`. agent's empty-chat wand is the
+share with this module lives in `yinz_core::kitty_placeholders` (re-exported as
+`yinz_types::kitty_placeholders`, the path the plugin side uses). agent's empty-chat wand is the
 first consumer, and it is also the first thing to drive frames off its own timer, which is what
 the "no playback clock" note below means in practice.

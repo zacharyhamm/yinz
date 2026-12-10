@@ -62,7 +62,7 @@ macro_rules! coordinate {
 coordinate!(
     /// A signed line coordinate, including scrollback positions.
     /// ```compile_fail
-    /// use yinz_types::position::{Line, Column};
+    /// use yinz_core::position::{Line, Column};
     /// let _: Line = Column::new(0);
     /// ```
     Line(isize)
@@ -78,7 +78,7 @@ coordinate!(
 coordinate!(
     /// A height measured in terminal cell rows.
     /// ```compile_fail
-    /// use yinz_types::position::{Row, RowCount};
+    /// use yinz_core::position::{Row, RowCount};
     /// let _: RowCount = Row::new(0);
     /// ```
     RowCount(usize)

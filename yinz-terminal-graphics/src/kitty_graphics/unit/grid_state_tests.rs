@@ -4,7 +4,7 @@ use crate::sixel::PixelRect;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use yinz_types::pane_size::SizeInPixels;
+use yinz_core::pane_size::SizeInPixels;
 
 fn rgba_pixel(value: u8) -> [u8; 4] {
     [value, value, value, 255]

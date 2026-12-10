@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-yinz-types = { workspace = true }
+yinz-core = { workspace = true }
 bitflags = { version = "2.5.0", default-features = false }
 
 [dev-dependencies]

@@ -1,0 +1,20 @@
+[package]
+name = "yinz-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Key, coordinate and geometry primitives for Yinz"
+
+[lints]
+workspace = true
+
+# No workspace crates: everything here is a low-churn primitive that leaves such as the key codec
+# and the terminal graphics engine can link without the rest of `yinz-types`.
+[dependencies]
+serde = { workspace = true }
+strum_macros = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+hegeltest = "0.29.3"
+serde_json = { workspace = true }

@@ -12,6 +12,7 @@ workspace = true
 test-support = ["dep:hegeltest"]
 
 [dependencies]
+yinz-core = { workspace = true }
 hegeltest = { version = "0.29.3", optional = true }
 unicode-segmentation = "1.12"
 base64 = { version = "0.22", default-features = false, features = ["std"] }

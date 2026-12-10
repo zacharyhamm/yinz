@@ -4,7 +4,7 @@ use crate::vendored::termwiz::input::{
     KeyCode, KeyCodeEncodeModes, KeyboardEncoding, KittyKeyboardFlags, Modifiers,
 };
 use std::{collections::BTreeSet, str};
-use yinz_types::keys::{BareKey, KeyModifier, KeyWithModifier};
+use yinz_core::keys::{BareKey, KeyModifier, KeyWithModifier};
 
 #[cfg(test)]
 #[path = "unit/encoding_tests.rs"]

@@ -12,7 +12,7 @@ workspace = true
 # `SixelGrid` and their stores, never the other way round.
 [dependencies]
 serde = { workspace = true }
-yinz-types = { workspace = true }
+yinz-core = { workspace = true }
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 # Image payloads are megabytes of base64 each way; this is several times faster than `base64`.
 base64-simd = "0.8"

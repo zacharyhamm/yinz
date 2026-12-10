@@ -7200,6 +7200,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "yinz-core"
+version = "0.1.2-alpha.38"
+dependencies = [
+ "hegeltest",
+ "serde",
+ "serde_json",
+ "strum_macros",
+ "thiserror 2.0.19",
+]
+
+[[package]]
 name = "yinz-errors"
 version = "0.1.2-alpha.38"
 dependencies = [
@@ -7288,7 +7299,7 @@ version = "0.1.2-alpha.38"
 dependencies = [
  "bitflags 2.11.0",
  "hegeltest",
- "yinz-types",
+ "yinz-core",
 ]
 
 [[package]]
@@ -7863,7 +7874,7 @@ dependencies = [
  "sixel-tokenizer",
  "tempfile",
  "vte 0.15.0",
- "yinz-types",
+ "yinz-core",
 ]
 
 [[package]]
@@ -7931,6 +7942,7 @@ dependencies = [
  "unicode-width 0.2.2",
  "url",
  "uuid",
+ "yinz-core",
 ]
 
 [[package]]

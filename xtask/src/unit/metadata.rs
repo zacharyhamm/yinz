@@ -52,6 +52,9 @@ fn boundaries_cover_all_dependency_kinds_targets_and_aliases() {
     validate_dependency_boundaries(&metadata).unwrap();
     for (source, destination) in [
         ("yinz-types", "yinz-cli"),
+        ("yinz-core", "yinz-types"),
+        ("yinz-key-codec", "yinz-types"),
+        ("yinz-terminal-graphics", "yinz-types"),
         ("yinz-steel", "yinz-steel-builtins"),
         ("yinz-plugin-authoring", "yinz-steel-builtins"),
         ("yinz-terminal", "yinz-ipc"),

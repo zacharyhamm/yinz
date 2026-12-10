@@ -17,7 +17,7 @@ use super::super::store::KittyImageStore;
 use super::super::test_support::*;
 use std::cell::RefCell;
 use std::rc::Rc;
-use yinz_types::pane_size::SizeInPixels;
+use yinz_core::pane_size::SizeInPixels;
 
 const CELL: SizeInPixels = SizeInPixels {
     width: 10,

@@ -1,5 +1,9 @@
 //! Shared models, without host facilities or configuration parsers.
 
+// Key, coordinate and geometry primitives live in `yinz-core`; these re-exports keep their
+// `yinz_types::` paths naming the same items.
+pub use yinz_core::{geometry, keys, kitty_placeholders, pane_size, position};
+
 pub mod animation;
 pub mod cli;
 pub mod colors;
@@ -7,14 +11,10 @@ pub mod compact_bytes;
 pub mod diagnostics;
 pub mod envs;
 pub mod internal_ids;
-pub mod kitty_placeholders;
 pub mod plugin_data;
-pub mod position;
 pub mod text;
 pub mod text_input;
 pub mod ui_components;
-
-pub mod keys;
 
 pub mod style;
 
@@ -25,9 +25,7 @@ pub mod multiplayer;
 pub mod notifications;
 pub mod own_pane;
 
-pub mod geometry;
 pub mod multipane;
-pub mod pane_size;
 pub mod pane_tabs;
 pub mod tab_bar;
 
