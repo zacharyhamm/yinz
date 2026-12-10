@@ -188,6 +188,7 @@ fn progress_lines(progress: &str, columns: u32, rows: usize) -> Option<Vec<Strin
     Some(lines)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RecoveryNotice {
     pub(crate) destination: String,
     pub(crate) progress: String,

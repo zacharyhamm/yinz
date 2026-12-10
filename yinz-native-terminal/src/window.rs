@@ -219,6 +219,9 @@ struct App {
     /// When the blink phase next flips; `None` while nothing on screen blinks, so an idle
     /// window does not wake for it (#463).
     next_blink: Option<Instant>,
+    /// The recovery overlay as of the last draw. Its countdown and hints change with time
+    /// alone, so the loop redraws when the current text differs from this.
+    drawn_recovery: Option<RecoveryNotice>,
     scale: f64,
     zoom: f32,
     startup_mode: StartupMode,
@@ -2157,6 +2160,7 @@ impl App {
             scroll_layer: ScrollLayer::default(),
             blink: BlinkPhase::On,
             next_blink: None,
+            drawn_recovery: None,
             scale: 1.0,
             zoom: 1.0,
             startup_mode,
@@ -3850,12 +3854,14 @@ impl App {
 
     fn switch_overlay(&mut self, size: (u32, u32), origin: (i32, i32)) -> Option<RowScene> {
         let margins = self.padding_layout().margins;
+        let recovery = self.recovery_overlay(Instant::now());
+        self.drawn_recovery.clone_from(&recovery);
         let notice = if let Some(text) = self.startup_error.as_deref() {
             match &mut self.error_screen {
                 ErrorScreen::RecoveryStopped { scroll, .. } => Notice::Stopped(text, scroll),
                 _ => Notice::Startup(text),
             }
-        } else if let Some(recovery) = self.recovery_overlay(Instant::now()) {
+        } else if let Some(recovery) = recovery {
             // A staged recovery attempt never reads as a switch.
             Notice::Recovery(recovery)
         } else if let Some(connecting) = &self.connecting {
@@ -4714,13 +4720,16 @@ impl App {
     }
 
     /// Schedules the draws whose time has come without a frame or event behind them: the
-    /// splash's next step and a retry of a glyph atlas overflow.
+    /// splash's next step, a retry of a glyph atlas overflow and a recovery overlay whose
+    /// countdown or hints have changed since the last draw.
     fn schedule_due_redraws(&mut self, now: Instant) {
         let splash = self.splash.as_ref().and_then(splash::Splash::wake_at);
-        if [splash, self.cache.retry_at()]
-            .into_iter()
-            .flatten()
-            .any(|at| at <= now)
+        let recovery_stale = self.recovery_overlay(now) != self.drawn_recovery;
+        if recovery_stale
+            || [splash, self.cache.retry_at()]
+                .into_iter()
+                .flatten()
+                .any(|at| at <= now)
         {
             self.pacer.schedule();
         }

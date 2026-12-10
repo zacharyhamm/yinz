@@ -12583,3 +12583,120 @@ fn suspend_wake_replaces_the_blink_wake_only_for_a_connected_recoverable_attachm
     assert!(window.app.recovery_wake(now).is_some());
     window.finish();
 }
+
+/// Walks a recovery overlay through `steps` wakes from `from`, emulating a draw at each.
+/// Every wake is the first instant the overlay's text changes. The loop schedules a draw
+/// then and not a nanosecond before, although the blink timer stays idle.
+#[cfg(unix)]
+fn assert_recovery_redraws_follow_the_overlay(
+    app: &mut App,
+    from: Instant,
+    steps: usize,
+    context: &str,
+) {
+    let mut at = from;
+    for step in 0..steps {
+        let context = format!("{context}, step {step}");
+        // What a draw at `at` records.
+        app.drawn_recovery = app.recovery_overlay(at);
+        app.pacer.drawn(at);
+        let wake = app.recovery_wake(at).unwrap();
+        assert!(
+            wake > at && wake <= at + Duration::from_secs(1),
+            "{context}: wake"
+        );
+        assert!(
+            app.next_wake(at, Decision::Idle)
+                .is_some_and(|next| next <= wake),
+            "{context}: loop wake"
+        );
+        let before = wake - Duration::from_nanos(1);
+        assert_eq!(
+            app.recovery_overlay(before),
+            app.drawn_recovery,
+            "{context}: changed before the wake"
+        );
+        app.blink_tick(before);
+        app.schedule_due_redraws(before);
+        assert_eq!(
+            app.pacer.decide(before),
+            Decision::Idle,
+            "{context}: early draw"
+        );
+        assert_ne!(
+            app.recovery_overlay(wake),
+            app.drawn_recovery,
+            "{context}: unchanged at the wake"
+        );
+        app.blink_tick(wake);
+        assert_eq!(app.next_blink, None, "{context}: blink armed");
+        app.schedule_due_redraws(wake);
+        assert_ne!(app.pacer.decide(wake), Decision::Idle, "{context}: no draw");
+        at = wake;
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn blink_idle_recovery_overlay_redraws_as_its_countdown_advances() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    const TEST: &str =
+        "window::tests::blink_idle_recovery_overlay_redraws_as_its_countdown_advances";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    // Unfocused, the default hollow cursor does not blink, so no blink tick repaints.
+    window.app.focused = false;
+    window.app.settings.cursor_unfocused_hollow = None;
+    window.lose();
+    window.tick(Instant::now());
+    window.pump("the first attempt to fail", |app| {
+        app.pending_switch.is_none()
+    });
+    let shown = Instant::now();
+    // A backoff of a fractional number of seconds, so the countdown's whole-second text
+    // changes between the loop's one-second wakes.
+    let next_retry = shown + Duration::from_millis(4_300);
+    window
+        .app
+        .recovery
+        .as_mut()
+        .and_then(|recovery| recovery.reconnecting.as_mut())
+        .unwrap()
+        .next_retry = Some(next_retry);
+    window.app.recovery_frame_presented(shown);
+    window.app.blink_tick(shown);
+    assert_eq!(window.app.next_blink, None, "nothing blinks");
+
+    // A draw records the overlay it showed, and a drawn overlay is not stale.
+    assert!(window.overlay().is_some());
+    let drawn = window.app.drawn_recovery.clone().expect("recorded overlay");
+    assert!(drawn.progress.contains("next retry"), "{drawn:?}");
+    window.app.drawn_recovery = window.app.recovery_overlay(shown);
+    window.app.pacer.drawn(shown);
+    window.app.schedule_due_redraws(shown);
+    assert_eq!(window.app.pacer.decide(shown), Decision::Idle);
+
+    // The backoff countdown and the arming of the Ctrl+Shift+Q and retry hints.
+    let armed = shown + recovery::RECOVERY_CANCEL_ARMING;
+    assert!(!drawn.cancel_armed);
+    assert!(window.app.recovery_overlay(armed).unwrap().cancel_armed);
+    // 5s, then 4s at 0.3 s, the hints at 1 s, then 3s, 2s and 1s a second apart.
+    assert_recovery_redraws_follow_the_overlay(&mut window.app, shown, 5, "backoff");
+
+    // A staged attempt counts down its connection deadline the same way.
+    let (staged, prepared) = Fixture::start(TEST, Mode::Relay);
+    replacements.push(Ok(prepared));
+    window.tick(next_retry);
+    let _peer = staged.accept_peer();
+    assert!(window
+        .app
+        .recovery_overlay(next_retry)
+        .unwrap()
+        .progress
+        .contains("connecting"));
+    assert_recovery_redraws_follow_the_overlay(&mut window.app, next_retry, 3, "attempt");
+    window.finish();
+}

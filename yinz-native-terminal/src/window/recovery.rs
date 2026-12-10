@@ -942,13 +942,26 @@ impl App {
     }
 
     /// When the loop must wake for recovery: the next retry, the arming instant and the next
-    /// second of the countdown.
+    /// second of the countdown, the instant its whole-second text changes. The loop redraws
+    /// the overlay when its text differs from the last draw.
     pub(super) fn recovery_wake(&self, now: Instant) -> Option<Instant> {
         if self.sender.is_some() {
             return None;
         }
         let reconnecting = self.recovery.as_ref()?.reconnecting.as_ref()?;
-        let mut wake = now + Duration::from_secs(1);
+        let attempt = self
+            .pending_switch
+            .as_ref()
+            .filter(|pending| pending.attempt.is_some())
+            .map(|pending| pending.deadline);
+        let countdown = attempt
+            .or(reconnecting.next_retry)
+            .map(|deadline| deadline.saturating_duration_since(now))
+            .filter(|remaining| remaining.subsec_nanos() != 0)
+            .map_or(Duration::from_secs(1), |remaining| {
+                Duration::from_nanos(u64::from(remaining.subsec_nanos()))
+            });
+        let mut wake = now + countdown;
         if let Some(at) = reconnecting.next_retry {
             wake = wake.min(at.max(now));
         }
