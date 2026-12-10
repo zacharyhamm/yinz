@@ -496,7 +496,7 @@ location names it explicitly. There is no automatic discovery.
   directory is the plugin root.
 - An unspecified git entrypoint keeps today's `main.scm` default, applied at
   parse time (`yinz-config/src/kdl/plugin_aliases.rs`,
-  `yinz-types/src/input/git_plugin.rs`). Existing aliases, their descriptors and
+  `yinz-layout-types/src/git_plugin.rs`). Existing aliases, their descriptors and
   plugin identities are unchanged. A repository containing both `plugin.kdl` and
   `main.scm` loads as Steel unless the alias names `plugin.kdl`. An explicitly
   configured entrypoint always wins.

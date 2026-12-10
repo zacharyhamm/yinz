@@ -1,5 +1,5 @@
 use super::*;
-use yinz_types::input::git_plugin::{GitPlugin, GitRevision};
+use yinz_layout_types::git_plugin::{GitPlugin, GitRevision};
 
 #[test]
 fn scheme_repository_entrypoints_preserve_their_extension_and_boundary() {

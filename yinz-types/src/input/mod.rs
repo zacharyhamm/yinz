@@ -1,13 +1,13 @@
+// The layout contracts live in `yinz-layout-types`; these re-exports keep their
+// `yinz_types::input::` paths naming the same items.
+pub use yinz_layout_types::{command, git_plugin, layout, plugins};
+
 pub mod actions;
 pub mod cli_assets;
-pub mod command;
 pub mod context_menu;
-pub mod git_plugin;
 pub mod hooks;
 pub mod keybinds;
-pub mod layout;
 pub mod options;
-pub mod plugins;
 pub mod web;
 
 pub mod native_terminal;

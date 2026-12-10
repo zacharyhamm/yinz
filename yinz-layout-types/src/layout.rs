@@ -1,9 +1,9 @@
 //! Shared layout and plugin launch models.
-use super::{command::RunCommand, plugins::PluginAliases};
-use crate::data::{OverlayPlacement, PluginTag};
-use crate::geometry::{PercentOrFixed, SplitDirection, SplitSize};
-use crate::internal_ids::TabPosition;
-use crate::pane_size::{Dimension, PaneGeom, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
+use crate::{
+    command::RunCommand,
+    overlay::OverlayPlacement,
+    plugins::{PluginAliases, PluginTag},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -13,6 +13,9 @@ use std::{
     str::FromStr,
 };
 use url::Url;
+use yinz_core::geometry::{PercentOrFixed, SplitDirection, SplitSize};
+use yinz_core::internal_ids::TabPosition;
+use yinz_core::pane_size::{Dimension, PaneGeom, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RunPluginOrAlias {
     RunPlugin(RunPlugin),
@@ -551,7 +554,7 @@ impl PluginAlias {
     }
     pub fn set_caller_terminal_pane_id_if_not_set(
         &mut self,
-        pane_id: Option<crate::internal_ids::TerminalId>,
+        pane_id: Option<yinz_core::internal_ids::TerminalId>,
     ) {
         if let Some(pane_id) = pane_id {
             let configuration = self
@@ -680,7 +683,7 @@ impl FromStr for PluginUserConfiguration {
 pub enum RunPluginLocation {
     File(PathBuf),
     Yinz(PluginTag),
-    Git(super::git_plugin::GitPlugin),
+    Git(crate::git_plugin::GitPlugin),
 }
 
 impl Default for RunPluginLocation {
@@ -791,17 +794,17 @@ pub struct FloatingPaneLayout {
     pub pane_initial_contents: Option<String>,
     pub logical_position: Option<usize>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub metadata: crate::data::PaneMetadataMap,
+    pub metadata: yinz_core::pane_metadata::PaneMetadataMap,
     pub default_fg: Option<String>,
     pub default_bg: Option<String>,
 }
 
 /// Bytes stored by a layout slot after the active descriptor is merged into its pane.
 pub fn layout_slot_metadata_bytes(
-    map: &crate::data::PaneMetadataMap,
+    map: &yinz_core::pane_metadata::PaneMetadataMap,
     tabs: Option<&crate::pane_tabs::PaneTabsLayout>,
 ) -> Result<usize, &'static str> {
-    use crate::data::pane_metadata_bytes;
+    use yinz_core::pane_metadata::pane_metadata_bytes;
     match tabs {
         Some(tabs) => pane_tab_mount_metadata_bytes(map, tabs, tabs.active),
         None => pane_metadata_bytes(map),
@@ -809,11 +812,11 @@ pub fn layout_slot_metadata_bytes(
 }
 
 pub fn pane_tab_mount_metadata_bytes(
-    map: &crate::data::PaneMetadataMap,
+    map: &yinz_core::pane_metadata::PaneMetadataMap,
     tabs: &crate::pane_tabs::PaneTabsLayout,
     existing: usize,
 ) -> Result<usize, &'static str> {
-    use crate::data::pane_metadata_bytes;
+    use yinz_core::pane_metadata::pane_metadata_bytes;
     let mut active_bytes = pane_metadata_bytes(map)?;
     let mut dormant_bytes = 0;
     for (index, descriptor) in tabs.tabs.iter().enumerate() {
@@ -945,12 +948,12 @@ pub struct TiledPaneLayout {
     #[serde(default)]
     pub user_named: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tab_group: Option<crate::tab_bar::TabGroupInfo>,
+    pub tab_group: Option<yinz_core::tab_bar::TabGroupInfo>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub group_focused: bool,
     pub pane_initial_contents: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub metadata: crate::data::PaneMetadataMap,
+    pub metadata: yinz_core::pane_metadata::PaneMetadataMap,
     pub default_fg: Option<String>,
     pub default_bg: Option<String>,
 }

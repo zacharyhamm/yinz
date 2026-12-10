@@ -7320,6 +7320,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "yinz-layout-types"
+version = "0.1.2-alpha.38"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
+ "url",
+ "yinz-agent-types",
+ "yinz-core",
+]
+
+[[package]]
 name = "yinz-muse"
 version = "0.1.2-alpha.38"
 dependencies = [
@@ -7503,7 +7515,7 @@ dependencies = [
  "serde_json",
  "shellexpand",
  "url",
- "yinz-types",
+ "yinz-layout-types",
 ]
 
 [[package]]
@@ -7956,10 +7968,10 @@ dependencies = [
  "thiserror 2.0.19",
  "unicode-segmentation",
  "unicode-width 0.2.2",
- "url",
  "uuid",
  "yinz-agent-types",
  "yinz-core",
+ "yinz-layout-types",
 ]
 
 [[package]]

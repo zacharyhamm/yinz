@@ -1,7 +1,7 @@
 //! Decode plugin locations using host path expansion.
 use std::{collections::BTreeMap, path::PathBuf};
 use url::Url;
-use yinz_types::input::{
+use yinz_layout_types::{
     layout::{
         PluginAlias, PluginUserConfiguration, RunPlugin, RunPluginLocation, RunPluginOrAlias,
     },
@@ -110,7 +110,7 @@ fn parse_location(
     match url.scheme() {
         "git" => Ok(RunPlugin {
             location: RunPluginLocation::Git(
-                yinz_types::input::git_plugin::GitPlugin::from_descriptor(location)
+                yinz_layout_types::git_plugin::GitPlugin::from_descriptor(location)
                     .map_err(|e| PluginsConfigError::InvalidRepository(e.into()))?,
             ),
             ..Default::default()
@@ -218,7 +218,7 @@ mod retired_script_tests;
 
 /// Resolve a declaration's local repository against the active configuration directory.
 pub fn resolve_repository_path(
-    plugin: &mut yinz_types::input::git_plugin::GitPlugin,
+    plugin: &mut yinz_layout_types::git_plugin::GitPlugin,
     base: &std::path::Path,
 ) -> Result<(), PluginsConfigError> {
     if plugin.repo.is_empty() || plugin.repo == "file:" {

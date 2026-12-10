@@ -1,7 +1,7 @@
 //! Composition identities and geometry shared by the host and plugin APIs.
 use serde::{Deserialize, Serialize};
 
-use crate::{pane_id::PaneId, pane_size::PaneGeom};
+use yinz_core::{pane_id::PaneId, pane_size::PaneGeom};
 
 /// A container identity, independent of either child's process or plugin identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -106,7 +106,7 @@ mod tests;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MultipaneChild {
     Existing(PaneId),
-    Terminal(crate::command::CommandToRun),
+    Terminal(yinz_core::command::CommandToRun),
     Plugin {
         url: String,
         configuration: std::collections::BTreeMap<String, String>,
@@ -115,7 +115,7 @@ pub enum MultipaneChild {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateMultipane {
     pub children: [MultipaneChild; 2],
-    pub placement: crate::data::OverlayPlacement,
+    pub placement: crate::overlay::OverlayPlacement,
     pub split: MultipaneSplit,
     /// Child index to focus for the requesting client; None preserves current focus.
     pub focus: Option<usize>,
@@ -128,7 +128,7 @@ pub struct CreateMultipane {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateMultipane {
     pub id: MultipaneId,
-    pub coordinates: Option<crate::geometry::FloatingPaneCoordinates>,
+    pub coordinates: Option<yinz_core::geometry::FloatingPaneCoordinates>,
     pub split: Option<MultipaneSplit>,
     pub override_user_placement: bool,
     /// Below 100 opts into global background_opacity; the percentage does not override it.
@@ -148,7 +148,7 @@ pub enum MultipaneOperation {
     Validate(Vec<PaneId>),
     Create {
         children: [PaneId; 2],
-        placement: crate::data::OverlayPlacement,
+        placement: crate::overlay::OverlayPlacement,
         split: MultipaneSplit,
         focus: Option<usize>,
         min_cells: u16,

@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-yinz-types = { workspace = true }
+yinz-layout-types = { workspace = true }
 log = { workspace = true }
 percent-encoding = { version = "2.1.0", default-features = false, features = ["std"] }
 shellexpand = { version = "3.0.0", default-features = false, features = ["base-0", "tilde"] }

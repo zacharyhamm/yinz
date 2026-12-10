@@ -55,6 +55,12 @@ fn boundaries_cover_all_dependency_kinds_targets_and_aliases() {
         ("yinz-core", "yinz-types"),
         ("yinz-core", "yinz-agent-types"),
         ("yinz-agent-types", "yinz-types"),
+        // Plugin contracts still live in yinz-types, so this row is the layout crate gaining a
+        // plugin dependency.
+        ("yinz-layout-types", "yinz-types"),
+        ("yinz-core", "yinz-layout-types"),
+        ("yinz-agent-types", "yinz-layout-types"),
+        ("yinz-plugin-location", "yinz-types"),
         ("yinz-key-codec", "yinz-agent-types"),
         ("yinz-terminal-graphics", "yinz-agent-types"),
         ("yinz-errors", "yinz-types"),

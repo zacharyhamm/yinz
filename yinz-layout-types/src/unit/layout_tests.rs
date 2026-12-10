@@ -1,6 +1,6 @@
 //! Tests for placing a `TiledPaneLayout` in a space.
 use super::*;
-use crate::pane_size::{Constraint, Size, MIN_TERMINAL_HEIGHT};
+use yinz_core::pane_size::{Constraint, Size, MIN_TERMINAL_HEIGHT};
 
 fn stack_of(members: usize, expanded: Option<usize>) -> TiledPaneLayout {
     let mut children = vec![TiledPaneLayout::default(); members];

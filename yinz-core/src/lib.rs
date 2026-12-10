@@ -6,10 +6,10 @@
 //! `secrets`, `tab_bar`), and the style, color and agent theme models (`style`, `colors`,
 //! `agent_theme`), which sit here because `style` holds an agent theme mapping. The other agent
 //! contracts live above this crate in `yinz-agent-types`, which re-exports `agent_theme` as
-//! `theme`; the plugin and layout contracts stay in `yinz-types`. `yinz-types` re-exports each
-//! module at its old path, so `yinz_types::keys::KeyWithModifier` and
-//! `yinz_core::keys::KeyWithModifier`, or `yinz_types::style::Palette` and
-//! `yinz_core::style::Palette`, name the same type.
+//! `theme`; the layout contracts live in `yinz-layout-types`, and the plugin contracts stay in
+//! `yinz-types`. `yinz-types` re-exports each module at its old path, so
+//! `yinz_types::keys::KeyWithModifier` and `yinz_core::keys::KeyWithModifier`, or
+//! `yinz_types::style::Palette` and `yinz_core::style::Palette`, name the same type.
 
 pub mod agent_theme;
 pub mod colors;

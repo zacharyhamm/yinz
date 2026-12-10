@@ -1,5 +1,5 @@
 use super::*;
-use crate::input::layout::PluginAlias;
+use crate::layout::PluginAlias;
 
 #[test]
 fn presentation_uses_the_resolved_location_not_the_alias_name() {

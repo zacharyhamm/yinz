@@ -1,7 +1,32 @@
-use super::layout::{RunPlugin, RunPluginLocation, RunPluginOrAlias};
-pub use crate::data::PluginTag;
+use crate::layout::{RunPlugin, RunPluginLocation, RunPluginOrAlias};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
+
+/// Tag used to identify the plugin in layout and config kdl files
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Deserialize, Serialize, PartialOrd, Ord)]
+pub struct PluginTag(String);
+
+impl PluginTag {
+    pub fn new(url: impl Into<String>) -> Self {
+        PluginTag(url.into())
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<PluginTag> for String {
+    fn from(tag: PluginTag) -> Self {
+        tag.0
+    }
+}
+
+impl fmt::Display for PluginTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
 
 /// Presentation policy for a resolved plugin, independent of its launch alias.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

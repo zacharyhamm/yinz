@@ -1,9 +1,9 @@
 //! Trigger a command
-use crate::command::PaneTarget;
-use crate::data::OriginatingPlugin;
-use crate::geometry::Direction;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use yinz_core::command::PaneTarget;
+use yinz_core::geometry::Direction;
+use yinz_core::internal_ids::ClientId;
 
 #[derive(Debug, Clone)]
 pub enum TerminalAction {
@@ -62,10 +62,10 @@ impl OpenFilePayload {
 pub struct RunCommand {
     /// Conversation to restore when launching a saved agent pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_agent: Option<crate::agent::AgentInfo>,
+    pub resume_agent: Option<yinz_agent_types::AgentInfo>,
     /// Launch-time palette retained by the supervisor across adoption.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_theme: Option<crate::agent::theme::AgentThemeLaunch>,
+    pub agent_theme: Option<yinz_agent_types::theme::AgentThemeLaunch>,
     #[serde(alias = "cmd")]
     pub command: PathBuf,
     #[serde(default)]
@@ -142,7 +142,7 @@ impl std::fmt::Display for RunCommand {
             if arg == "--extension"
                 && args
                     .peek()
-                    .is_some_and(|value| crate::agent::is_pi_extension_argument(value))
+                    .is_some_and(|value| yinz_agent_types::is_pi_extension_argument(value))
             {
                 args.next();
                 continue;
@@ -268,6 +268,30 @@ impl RunCommand {
     /// a remote target, whose connection failures the user has to read, and otherwise only when asked.
     pub fn shows_start_failure(&self) -> bool {
         self.hold_on_close || !self.target.is_local()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OriginatingPlugin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    pub plugin_id: yinz_core::internal_ids::PluginId,
+    pub client_id: ClientId,
+    pub context: std::collections::BTreeMap<String, String>,
+}
+
+impl OriginatingPlugin {
+    pub fn new(
+        plugin_id: yinz_core::internal_ids::PluginId,
+        client_id: ClientId,
+        context: std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        OriginatingPlugin {
+            generation: None,
+            plugin_id,
+            client_id,
+            context,
+        }
     }
 }
 

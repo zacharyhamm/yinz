@@ -147,7 +147,7 @@ fn old_serialized_plugins_keep_their_loading_path() {
 #[test]
 #[cfg(unix)]
 fn focus_compares_canonical_identity_after_retargeting_a_declaration() {
-    use yinz_types::input::layout::Run;
+    use yinz_layout_types::layout::Run;
 
     let root = std::env::temp_dir().join(format!("yinz-plugin-focus-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

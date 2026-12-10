@@ -144,6 +144,7 @@ members = [
     "yinz-types",
     "yinz-core",
     "yinz-agent-types",
+    "yinz-layout-types",
     "yinz-runtime",
     "yinz-errors",
     "yinz-agent-runtime",
@@ -205,6 +206,7 @@ yinz-storage = { path = "yinz-storage", version = "0.1.2-alpha.38" }
 yinz-types = { path = "yinz-types", version = "0.1.2-alpha.38" }
 yinz-core = { path = "yinz-core", version = "0.1.2-alpha.38" }
 yinz-agent-types = { path = "yinz-agent-types", version = "0.1.2-alpha.38" }
+yinz-layout-types = { path = "yinz-layout-types", version = "0.1.2-alpha.38" }
 yinz-process-api = { path = "yinz-process-api", version = "0.1.2-alpha.38" }
 yinz-runtime = { path = "yinz-runtime", version = "0.1.2-alpha.38" }
 yinz-errors = { path = "yinz-errors", version = "0.1.2-alpha.38" }

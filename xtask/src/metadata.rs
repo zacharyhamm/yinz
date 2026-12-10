@@ -43,11 +43,18 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     // status): above the core identities, below yinz-types, and free of layout or plugin
     // contracts.
     ("yinz-agent-types", &["yinz-core"]),
-    ("yinz-types", &["yinz-core", "yinz-agent-types"]),
+    // The layout contracts (layout tree, run commands, plugin locations, git plugin descriptors,
+    // plugin aliases, pane tabs, multipanes): above the core identities and agent contracts,
+    // below yinz-types, and free of plugin contracts.
+    ("yinz-layout-types", &["yinz-core", "yinz-agent-types"]),
+    (
+        "yinz-types",
+        &["yinz-core", "yinz-agent-types", "yinz-layout-types"],
+    ),
     // The error prelude and logging traits, without the host runtime or the shared models: error
     // variants name only identities from yinz-core.
     ("yinz-errors", &["yinz-core"]),
-    ("yinz-plugin-location", &["yinz-types"]),
+    ("yinz-plugin-location", &["yinz-layout-types"]),
     (
         "yinz-runtime",
         &[

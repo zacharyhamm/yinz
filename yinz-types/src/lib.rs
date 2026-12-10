@@ -24,8 +24,10 @@ pub mod multiplayer;
 pub mod notifications;
 pub mod own_pane;
 
-pub mod multipane;
-pub mod pane_tabs;
+// The layout contracts live in `yinz-layout-types`: `multipane` and `pane_tabs` keep their paths
+// here, and `input::{command, git_plugin, layout, plugins}` and the `data` overlay, plugin tag and
+// originating-plugin items re-export the rest.
+pub use yinz_layout_types::{multipane, pane_tabs};
 
 pub mod agent;
 pub mod command_palette;

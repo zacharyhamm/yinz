@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
+use yinz_core::{
     internal_ids::{ClientId, PluginId},
     pane_id::PaneId,
 };
@@ -17,7 +17,7 @@ pub struct PaneTabsId(pub u64);
 pub struct PaneTabDescriptor {
     /// Saved entries for this slot until its pane is instantiated.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub metadata: crate::data::PaneMetadataMap,
+    pub metadata: yinz_core::pane_metadata::PaneMetadataMap,
     pub label: String,
     pub location: String,
     #[serde(default)]
@@ -28,7 +28,7 @@ pub struct PaneTabDescriptor {
 
 impl PaneTabDescriptor {
     /// Resolve aliases before identifying or loading companion plugins.
-    pub fn populate_plugin_alias(&mut self, aliases: &crate::input::plugins::PluginAliases) {
+    pub fn populate_plugin_alias(&mut self, aliases: &crate::plugins::PluginAliases) {
         if let Some(plugin) = aliases.aliases.get(&self.location) {
             let mut plugin = plugin
                 .clone()
@@ -65,7 +65,7 @@ pub struct PaneTabInfo {
     pub descriptor: PaneTabDescriptor,
     pub plugin_id: Option<PluginId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_id: Option<crate::internal_ids::TerminalId>,
+    pub terminal_id: Option<yinz_core::internal_ids::TerminalId>,
     pub state: PaneTabLoadState,
 }
 
@@ -94,7 +94,7 @@ impl PaneTabsInfo {
     pub fn layout_with_metadata(
         &self,
         blank_slot: Option<usize>,
-        live_metadata: impl Fn(PaneId) -> Option<crate::data::PaneMetadataMap>,
+        live_metadata: impl Fn(PaneId) -> Option<yinz_core::pane_metadata::PaneMetadataMap>,
     ) -> Option<PaneTabsLayout> {
         if self.tabs.iter().any(|slot| slot.terminal_id.is_some()) {
             return None;

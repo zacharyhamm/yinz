@@ -14,12 +14,12 @@ test-support = ["dep:hegeltest"]
 [dependencies]
 yinz-core = { workspace = true }
 yinz-agent-types = { workspace = true }
+yinz-layout-types = { workspace = true }
 hegeltest = { version = "0.29.3", optional = true }
 unicode-segmentation = "1.12"
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 regex = { workspace = true }
 sha2 = { workspace = true }
-url = { workspace = true, features = ["std"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }

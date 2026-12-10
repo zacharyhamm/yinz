@@ -1,5 +1,5 @@
 use super::*;
-use crate::pane_size::Size;
+use yinz_core::pane_size::Size;
 
 #[test]
 fn both_directions_partition_content_even_on_tiny_surfaces() {
@@ -77,9 +77,9 @@ fn a_floor_keeps_both_halves_usable_whatever_the_ratio() {
 fn a_create_request_without_a_floor_still_parses() {
     let request = CreateMultipane {
         children: [1, 2].map(|id| {
-            MultipaneChild::Existing(PaneId::Plugin(crate::internal_ids::PluginId::new(id)))
+            MultipaneChild::Existing(PaneId::Plugin(yinz_core::internal_ids::PluginId::new(id)))
         }),
-        placement: crate::data::OverlayPlacement::default(),
+        placement: crate::overlay::OverlayPlacement::default(),
         split: MultipaneSplit {
             direction: MultipaneDirection::LeftRight,
             ratio: 5000,

@@ -1,0 +1,22 @@
+[package]
+name = "yinz-layout-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layout contracts for Yinz: layout tree, run commands, plugin locations, git plugin descriptors, plugin aliases, pane tabs and multipanes"
+
+[lints]
+workspace = true
+
+# Only `yinz-core` and `yinz-agent-types` among workspace crates: the layout contracts sit above
+# the core identities and agent contracts and below `yinz-types`, and must not depend on
+# `yinz-types` or the plugin contracts.
+[dependencies]
+yinz-core = { workspace = true }
+yinz-agent-types = { workspace = true }
+serde = { workspace = true }
+url = { workspace = true, features = ["std"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -101,7 +101,7 @@ pub(super) fn parse_layout(layout_string: String) -> Result<DecodedResponse> {
         },
         Err(config_error) => {
             // Build LayoutParsingError following list_available_layouts pattern
-            // See yinz-types/src/input/layout.rs
+            // See yinz-layout-types/src/layout.rs
             let file_name = "parse_layout_api".to_string();
             let source_code = layout_string;
 
