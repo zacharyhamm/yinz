@@ -2652,8 +2652,8 @@ fn waiting_pulse_uses_elapsed_time_and_rearms_only_for_a_new_wait() {
 }
 
 #[test]
-fn waiting_pulse_settles_on_a_static_peak_after_its_bounded_window() {
-    use super::{waiting_pulse_cap, WAITING_PULSE_PEAK};
+fn waiting_pulse_settles_on_a_static_midpoint_after_its_bounded_window() {
+    use super::{waiting_pulse_cap, WAITING_PULSE_HOLD, WAITING_PULSE_PEAK};
     use std::time::Duration;
     let mut pane = agent_pane();
     let waiting = AgentInfo {
@@ -2676,7 +2676,7 @@ fn waiting_pulse_settles_on_a_static_peak_after_its_bounded_window() {
     // A first sample taken long after the cap already shows the hold, not a fresh pulse.
     pane.set_should_render(false);
     pane.sample_waiting_pulse(start + Duration::from_secs(3600), true);
-    assert_eq!(pane.waiting_pulse(), Some(WAITING_PULSE_PEAK));
+    assert_eq!(pane.waiting_pulse(), Some(WAITING_PULSE_HOLD));
     assert!(pane.should_render(), "the first held frame still paints");
 
     assert!(pane.waiting_pulse_is_animating(start));
@@ -2684,20 +2684,22 @@ fn waiting_pulse_settles_on_a_static_peak_after_its_bounded_window() {
     assert!(!pane.waiting_pulse_is_animating(start + cap));
     assert!(!pane.waiting_pulse_is_animating(start + Duration::from_secs(3600)));
 
-    // Inside the window the pulse still varies: the last trough comes a half period before the
-    // cap, and the window closes on the rise back to the peak.
-    pane.sample_waiting_pulse(start + cap - Duration::from_millis(900), true);
+    // Inside the window the pulse still varies: the last trough comes 1.35 s before the cap,
+    // the last peak 0.45 s before it, and the window closes on the fall to the midpoint.
+    pane.sample_waiting_pulse(start + cap - Duration::from_millis(1350), true);
     assert_eq!(pane.waiting_pulse(), Some(0.0));
+    pane.sample_waiting_pulse(start + cap - Duration::from_millis(450), true);
+    assert_eq!(pane.waiting_pulse(), Some(WAITING_PULSE_PEAK));
     pane.sample_waiting_pulse(just_before, true);
-    let rising = pane.waiting_pulse().unwrap();
+    let falling = pane.waiting_pulse().unwrap();
     assert!(
-        rising > 0.69 && rising < WAITING_PULSE_PEAK,
-        "the final rise hands off at the peak without a jump: {rising}"
+        falling > WAITING_PULSE_HOLD && falling < WAITING_PULSE_HOLD + 0.01,
+        "the final fall hands off at the hold without a jump: {falling}"
     );
 
     pane.set_should_render(false);
     pane.sample_waiting_pulse(start + cap, true);
-    assert_eq!(pane.waiting_pulse(), Some(WAITING_PULSE_PEAK));
+    assert_eq!(pane.waiting_pulse(), Some(WAITING_PULSE_HOLD));
     assert!(pane.should_render(), "the settling frame paints the hold");
     // Elapsed time, not tick count: late, repeated or far-off samples all stay on the hold and
     // never ask for another repaint.
@@ -2709,7 +2711,7 @@ fn waiting_pulse_settles_on_a_static_peak_after_its_bounded_window() {
     ] {
         pane.set_should_render(false);
         pane.sample_waiting_pulse(start + later, true);
-        assert_eq!(pane.waiting_pulse(), Some(WAITING_PULSE_PEAK));
+        assert_eq!(pane.waiting_pulse(), Some(WAITING_PULSE_HOLD));
         assert!(!pane.should_render(), "a held border does not repaint");
         assert!(!pane.waiting_pulse_is_animating(start + later));
     }
@@ -2719,7 +2721,7 @@ fn waiting_pulse_settles_on_a_static_peak_after_its_bounded_window() {
     pane.sample_waiting_pulse(start + cap + Duration::from_secs(1), false);
     assert_eq!(pane.waiting_pulse(), None);
     pane.sample_waiting_pulse(start + cap + Duration::from_secs(2), true);
-    assert_eq!(pane.waiting_pulse(), Some(WAITING_PULSE_PEAK));
+    assert_eq!(pane.waiting_pulse(), Some(WAITING_PULSE_HOLD));
     assert!(!pane.waiting_pulse_is_animating(start + cap + Duration::from_secs(2)));
     assert_eq!(pane.waiting_pulse_started_at(), Some(start));
 

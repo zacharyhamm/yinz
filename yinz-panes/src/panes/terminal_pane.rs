@@ -74,15 +74,21 @@ const BACKSPACE_KEY: &str = "\u{0008}";
 
 /// One full rise and fall of the agent waiting pulse.
 const WAITING_PULSE_PERIOD: time::Duration = time::Duration::from_millis(1800);
-/// Strength of the brightest pulse frame, also held once the pulse settles.
+/// Strength of the brightest pulse frame.
 const WAITING_PULSE_PEAK: f32 = 0.7;
+/// Strength held once the pulse settles: the pulse's midpoint. Most themes blend the waiting
+/// border towards the focused-frame color, and without motion a border held at the peak would
+/// read as a second focused pane. Below half strength the hold stays nearer the pane's idle
+/// border than the focus color in every palette, while still differing from the idle border.
+pub(crate) const WAITING_PULSE_HOLD: f32 = WAITING_PULSE_PEAK / 2.0;
 /// Full pulse cycles before the border settles on a static highlight.
 const WAITING_PULSE_CYCLES: u32 = 3;
 
-/// How long after a wait starts the border keeps pulsing: the full cycles plus a final rise, so
-/// the hand-off to the static [`WAITING_PULSE_PEAK`] hold happens at the peak with no jump.
+/// How long after a wait starts the border keeps pulsing: the full cycles, a final rise to the
+/// peak and the fall back to its midpoint, so the hand-off to the static [`WAITING_PULSE_HOLD`]
+/// happens where the eased pulse already passes through that strength, with no jump.
 fn waiting_pulse_cap() -> time::Duration {
-    WAITING_PULSE_PERIOD * WAITING_PULSE_CYCLES + WAITING_PULSE_PERIOD / 2
+    WAITING_PULSE_PERIOD * WAITING_PULSE_CYCLES + WAITING_PULSE_PERIOD * 3 / 4
 }
 
 /// The ansi encoding of some keys
@@ -2219,7 +2225,7 @@ impl Pane for TerminalPane {
                 let elapsed = now.saturating_duration_since(start);
                 if elapsed >= waiting_pulse_cap() {
                     // Settled: a constant value leaves `should_render` alone below.
-                    return WAITING_PULSE_PEAK;
+                    return WAITING_PULSE_HOLD;
                 }
                 let period = WAITING_PULSE_PERIOD.as_nanos();
                 let phase = (elapsed.as_nanos() % period) as f32 / (period / 2) as f32;

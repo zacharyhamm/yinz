@@ -375,6 +375,70 @@ fn coincident_pulse_targets_blend_toward_the_farther_black_or_white() {
 }
 
 #[test]
+fn a_settled_waiting_border_stays_nearer_the_idle_border_than_the_focus_color_in_themes() {
+    use crate::panes::terminal_pane::WAITING_PULSE_HOLD;
+    let distance = |a: PaletteColor, b: PaletteColor| {
+        let rgb = |color| match color {
+            PaletteColor::Rgb(rgb) => rgb,
+            PaletteColor::EightBit(index) => yinz_types::colors::eightbit_to_rgb(index),
+        };
+        let ((ar, ag, ab), (br, bg, bb)) = (rgb(a), rgb(b));
+        let channel = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
+        channel(ar, br) + channel(ag, bg) + channel(ab, bb)
+    };
+    // Bundled themes name the same color for unselected text and idle frames, so the waiting
+    // blend falls back to the focused-frame color: seed-flip-pulse, abernathy, 0x96f and a dark
+    // palette.
+    for (idle, focus) in [
+        ((255, 255, 255), (79, 227, 128)),
+        ((238, 238, 236), (0, 205, 0)),
+        ((252, 252, 250), (179, 224, 58)),
+        ((40, 40, 40), (200, 60, 60)),
+    ] {
+        let (idle, focus) = (PaletteColor::Rgb(idle), PaletteColor::Rgb(focus));
+        for named_idle_frame in [true, false] {
+            let mut style = default_style();
+            style.colors.text_unselected.base = idle;
+            style.colors.frame_selected.base = focus;
+            style.colors.frame_unselected = named_idle_frame.then(|| {
+                let mut frame = style.colors.text_unselected;
+                frame.base = idle;
+                frame
+            });
+            let unfocused = FrameColorState {
+                host_colors: (idle, state().host_colors.1),
+                ..state()
+            };
+            assert_eq!(
+                color_of(
+                    &style,
+                    FrameColorState {
+                        pane_is_focused: true,
+                        ..unfocused
+                    }
+                ),
+                Some((focus, 8))
+            );
+            let (held, precedence) = color_of(
+                &style,
+                FrameColorState {
+                    waiting_pulse: Some(WAITING_PULSE_HOLD),
+                    ..unfocused
+                },
+            )
+            .unwrap();
+            assert_eq!(precedence, 1);
+            assert_eq!(held, blend(idle, focus, WAITING_PULSE_HOLD));
+            assert_ne!(held, idle, "the hold still marks the pane as waiting");
+            assert!(
+                distance(held, idle) < distance(held, focus),
+                "a held waiting border {held:?} must not read as the focus color {focus:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn unthemed_pulses_start_at_the_host_foreground() {
     let style = default_style();
     for foreground in [
