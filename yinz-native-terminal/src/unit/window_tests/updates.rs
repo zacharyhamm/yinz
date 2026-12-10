@@ -1111,19 +1111,258 @@ fn left_button(app: &mut App, state: ElementState) {
 }
 
 fn point_at(app: &mut App, row: usize, column: usize) {
-    let (x, y) = app.content_origin((0, 0));
     let metrics = app.cache.metrics();
+    point_at_pixel(
+        app,
+        (column as f64 + 0.5) * f64::from(metrics.width),
+        (row as f64 + 0.5) * f64::from(metrics.height),
+    );
+}
+
+/// Moves the pointer to `(dx, dy)` pixels from the grid's top-left corner.
+fn point_at_pixel(app: &mut App, dx: f64, dy: f64) {
+    let (x, y) = app.content_origin((0, 0));
     app.event(
         WindowEvent::CursorMoved {
             device_id: winit::event::DeviceId::dummy(),
-            position: winit::dpi::PhysicalPosition::new(
-                f64::from(x) + (column as f64 + 0.5) * f64::from(metrics.width),
-                f64::from(y) + (row as f64 + 0.5) * f64::from(metrics.height),
-            ),
+            position: winit::dpi::PhysicalPosition::new(f64::from(x) + dx, f64::from(y) + dy),
         },
         || panic!("unexpected exit during motion"),
     )
     .unwrap();
+}
+
+const MOUSE_SENTINEL: &str = "mouse-sentinel";
+
+/// Drains the session mouse events sent so far. A poll for an unknown update token always
+/// replies and leaves the pointer state alone. A focus change would not: a repeated focus value
+/// sends nothing, and a focus change resets the last reported motion.
+fn sent_mouse(app: &mut App, peer: &mut Peer) -> Vec<MouseEvent> {
+    peer.message(
+        app,
+        ServerToClientMsg::UpdateRequest(Request {
+            token: MOUSE_SENTINEL.into(),
+            request: poll("no-such-update-job"),
+        }),
+    );
+    let mut events = Vec::new();
+    loop {
+        match peer.receive() {
+            ClientToServerMsg::Action {
+                action: Action::MouseEvent { event },
+                ..
+            } => events.push(event),
+            ClientToServerMsg::UpdateReply(reply) if reply.token == MOUSE_SENTINEL => {
+                return events;
+            },
+            other => panic!("expected a session mouse event, got {other:?}"),
+        }
+    }
+}
+
+fn kinds(events: &[MouseEvent]) -> Vec<MouseEventType> {
+    events.iter().map(|event| event.event_type).collect()
+}
+
+/// The cells of `events`, which must all be motions.
+fn motion_cells(events: &[MouseEvent]) -> Vec<Position> {
+    events
+        .iter()
+        .map(|event| {
+            assert_eq!(event.event_type, MouseEventType::Motion);
+            event.position
+        })
+        .collect()
+}
+
+fn at(row: i32, column: u16) -> Position {
+    Position::new(row, column)
+}
+
+/// Moves across `cells` cells of `row` one pixel at a time, starting `start` pixels into the
+/// row, and returns the number of pointer events.
+fn sweep(app: &mut App, row: usize, start: f64, cells: usize) -> usize {
+    let metrics = app.cache.metrics();
+    let (width, height) = (f64::from(metrics.width), f64::from(metrics.height));
+    let mut moves = 0;
+    let mut x = start;
+    while x < start + cells as f64 * width {
+        point_at_pixel(app, x, (row as f64 + 0.5) * height);
+        moves += 1;
+        x += 1.0;
+    }
+    moves
+}
+
+// Before #467 every pointer event was one session write: with 8x20 px cells, 8 sub-cell moves
+// sent 8 motions, a one-pixel sweep across 3 cells sent 24, and 8 moves over the padding sent 8.
+#[test]
+fn sub_cell_and_padding_motion_reports_each_cell_once() {
+    let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
+    let metrics = app.cache.metrics();
+    let (width, height) = (f64::from(metrics.width), f64::from(metrics.height));
+    assert!(width >= 8.0, "cells need room for sub-cell moves");
+    for step in 0..8 {
+        point_at_pixel(
+            &mut app,
+            2.0 * width + f64::from(step) * (width - 1.0) / 8.0,
+            1.5 * height,
+        );
+    }
+    assert_eq!(motion_cells(&sent_mouse(&mut app, &mut peer)), [at(1, 2)]);
+
+    let moves = sweep(&mut app, 1, 0.25, 3);
+    assert!(moves >= 3 * 8);
+    assert_eq!(
+        motion_cells(&sent_mouse(&mut app, &mut peer)),
+        [at(1, 0), at(1, 1), at(1, 2)]
+    );
+    point_at(&mut app, 1, 3);
+    point_at(&mut app, 1, 3);
+    assert_eq!(motion_cells(&sent_mouse(&mut app, &mut peer)), [at(1, 3)]);
+
+    // Padding and positions past the grid clamp to the edge cell, which is reported once.
+    for step in 0..8 {
+        point_at_pixel(&mut app, -1.0 - f64::from(step), -1.0 - f64::from(step));
+    }
+    let size = app.state.size();
+    for step in 0..8 {
+        point_at_pixel(
+            &mut app,
+            (size.cols as f64 + 1.0) * width + f64::from(step),
+            1.5 * height,
+        );
+    }
+    assert_eq!(
+        motion_cells(&sent_mouse(&mut app, &mut peer)),
+        [at(0, 0), at(1, size.cols as u16 - 1)]
+    );
+
+    // A modifier change makes the same cell's motion a different report.
+    app.modifiers = ModifiersState::ALT;
+    point_at_pixel(&mut app, (size.cols as f64 + 2.0) * width, 1.5 * height);
+    point_at_pixel(&mut app, (size.cols as f64 + 3.0) * width, 1.5 * height);
+    let events = sent_mouse(&mut app, &mut peer);
+    assert_eq!(motion_cells(&events), [at(1, size.cols as u16 - 1)]);
+    assert!(events[0].alt);
+}
+
+#[test]
+fn held_drag_and_click_report_each_cell_once() {
+    let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
+    let width = f64::from(app.cache.metrics().width);
+    point_at_pixel(&mut app, 0.25, 30.0);
+    assert_eq!(motion_cells(&sent_mouse(&mut app, &mut peer)), [at(1, 0)]);
+
+    // A press holds its cell: same-cell motion with the button held adds nothing.
+    left_button(&mut app, ElementState::Pressed);
+    for x in [1.25, 2.25, width - 1.0] {
+        point_at_pixel(&mut app, x, 30.0);
+    }
+    let events = sent_mouse(&mut app, &mut peer);
+    assert_eq!(kinds(&events), [MouseEventType::Press]);
+    assert_eq!(events[0].position, at(1, 0));
+    assert!(events[0].left);
+
+    let moves = sweep(&mut app, 1, width, 2);
+    assert!(moves >= 2 * 8);
+    left_button(&mut app, ElementState::Released);
+    let events = sent_mouse(&mut app, &mut peer);
+    assert_eq!(
+        kinds(&events),
+        [
+            MouseEventType::Motion,
+            MouseEventType::Motion,
+            MouseEventType::Release
+        ]
+    );
+    assert_eq!(events[0].position, at(1, 1));
+    assert_eq!(events[1].position, at(1, 2));
+    assert!(events.iter().all(|event| event.left));
+
+    // The server clears hover on a press, so the first motion after a click is sent even in
+    // the same cell; later ones are not.
+    left_button(&mut app, ElementState::Pressed);
+    left_button(&mut app, ElementState::Released);
+    for step in 0..4 {
+        point_at_pixel(&mut app, 3.0 * width - 1.0 - f64::from(step), 30.0);
+    }
+    let events = sent_mouse(&mut app, &mut peer);
+    assert_eq!(
+        kinds(&events),
+        [
+            MouseEventType::Press,
+            MouseEventType::Release,
+            MouseEventType::Motion
+        ]
+    );
+    assert_eq!(events[2].position, at(1, 2));
+    assert!(!events[2].left && !events[2].right && !events[2].middle);
+}
+
+#[test]
+fn mouse_mode_wheel_focus_and_pointer_crossings_reset_motion() {
+    let (mut app, mut peer) = open_local(CliArgs::default(), cli_window);
+    point_at(&mut app, 0, 1);
+    point_at(&mut app, 0, 1);
+    assert_eq!(motion_cells(&sent_mouse(&mut app, &mut peer)), [at(0, 1)]);
+
+    peer.message(&mut app, ServerToClientMsg::SetMouseMode { enabled: false });
+    point_at(&mut app, 0, 1);
+    peer.message(&mut app, ServerToClientMsg::SetMouseMode { enabled: true });
+    point_at(&mut app, 0, 1);
+    point_at(&mut app, 0, 1);
+    assert_eq!(motion_cells(&sent_mouse(&mut app, &mut peer)), [at(0, 1)]);
+
+    // Every wheel step is sent, and the next same-cell motion is too.
+    for _ in 0..2 {
+        app.event(
+            WindowEvent::MouseWheel {
+                device_id: winit::event::DeviceId::dummy(),
+                delta: MouseScrollDelta::LineDelta(0.0, 2.0),
+                phase: winit::event::TouchPhase::Moved,
+            },
+            || panic!("unexpected exit during scroll"),
+        )
+        .unwrap();
+    }
+    point_at(&mut app, 0, 1);
+    point_at(&mut app, 0, 1);
+    let events = sent_mouse(&mut app, &mut peer);
+    assert_eq!(
+        kinds(&events),
+        [
+            MouseEventType::Press,
+            MouseEventType::Press,
+            MouseEventType::Press,
+            MouseEventType::Press,
+            MouseEventType::Motion
+        ]
+    );
+    assert!(events[..4].iter().all(|event| event.wheel_up));
+
+    for focused in [false, true] {
+        app.event(WindowEvent::Focused(focused), || panic!())
+            .unwrap();
+        assert_eq!(
+            peer.receive(),
+            ClientToServerMsg::HostTerminalFocusChanged { focused }
+        );
+        point_at(&mut app, 0, 1);
+        point_at(&mut app, 0, 1);
+        assert_eq!(motion_cells(&sent_mouse(&mut app, &mut peer)), [at(0, 1)]);
+    }
+
+    let device_id = winit::event::DeviceId::dummy();
+    for crossing in [
+        WindowEvent::CursorLeft { device_id },
+        WindowEvent::CursorEntered { device_id },
+    ] {
+        app.event(crossing, || panic!()).unwrap();
+        point_at(&mut app, 0, 1);
+        point_at(&mut app, 0, 1);
+        assert_eq!(motion_cells(&sent_mouse(&mut app, &mut peer)), [at(0, 1)]);
+    }
 }
 
 #[test]

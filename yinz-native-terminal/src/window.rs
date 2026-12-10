@@ -204,6 +204,9 @@ struct App {
     buttons: (bool, bool, bool),
     local_left_press: bool,
     buttons_pressed_before_repaint: HashSet<MouseButton>,
+    /// The last mouse report sent to the session, while a same-cell motion repeating it can be
+    /// dropped (#467). Cleared whenever the next motion must reach the session.
+    last_mouse: Option<ReportedMouse>,
     selection: LocalSelection,
     mouse_mode: bool,
     focused: bool,
@@ -1976,6 +1979,33 @@ impl Geometry {
     }
 }
 
+/// The fields of a session mouse report that a motion repeats: everything but the event type
+/// and wheel directions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReportedMouse {
+    position: Position,
+    left: bool,
+    right: bool,
+    middle: bool,
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+}
+
+impl ReportedMouse {
+    fn of(event: &MouseEvent) -> Self {
+        Self {
+            position: event.position,
+            left: event.left,
+            right: event.right,
+            middle: event.middle,
+            shift: event.shift,
+            alt: event.alt,
+            ctrl: event.ctrl,
+        }
+    }
+}
+
 /// Maps a pointer position to a grid cell. `origin` is the grid's top-left
 /// pixel ([`App::content_origin`]); positions in the padding clamp to the
 /// nearest edge cell.
@@ -2150,6 +2180,7 @@ impl App {
             buttons: (false, false, false),
             local_left_press: false,
             buttons_pressed_before_repaint: HashSet::new(),
+            last_mouse: None,
             selection: LocalSelection::default(),
             mouse_mode: true,
             focused: true,
@@ -3226,24 +3257,45 @@ impl App {
         self.cell_at(window)
     }
 
-    fn mouse(&self, kind: MouseEventType, wheel: (bool, bool, bool, bool)) -> Result<()> {
+    /// Sends a session mouse event. Pointer events arrive per pixel, but the session takes
+    /// reports per cell, like the TTY client and xterm: a motion repeating the last report's
+    /// cell, buttons and modifiers is dropped (#467).
+    fn mouse(&mut self, kind: MouseEventType, wheel: (bool, bool, bool, bool)) -> Result<()> {
         let (row, col) = self.cell();
-        self.action(Action::MouseEvent {
-            event: MouseEvent {
-                event_type: kind,
-                left: self.buttons.0 && !self.local_left_press,
-                right: self.buttons.1,
-                middle: self.buttons.2,
-                wheel_up: wheel.0,
-                wheel_down: wheel.1,
-                wheel_left: wheel.2,
-                wheel_right: wheel.3,
-                shift: self.modifiers.shift_key(),
-                alt: self.modifiers.alt_key(),
-                ctrl: self.modifiers.control_key(),
-                position: Position::new(row as i32, col as u16),
-            },
-        })
+        let event = MouseEvent {
+            event_type: kind,
+            left: self.buttons.0 && !self.local_left_press,
+            right: self.buttons.1,
+            middle: self.buttons.2,
+            wheel_up: wheel.0,
+            wheel_down: wheel.1,
+            wheel_left: wheel.2,
+            wheel_right: wheel.3,
+            shift: self.modifiers.shift_key(),
+            alt: self.modifiers.alt_key(),
+            ctrl: self.modifiers.control_key(),
+            position: Position::new(row as i32, col as u16),
+        };
+        let reported = ReportedMouse::of(&event);
+        if kind == MouseEventType::Motion && self.last_mouse == Some(reported) {
+            return Ok(());
+        }
+        self.action(Action::MouseEvent { event })?;
+        // A press holds its cell until the pointer leaves it, as in xterm. The server clears
+        // hover on presses and pane-consumed scrolls and restores it only from a later motion,
+        // so a release or wheel step lets the next motion through even in the same cell.
+        // Success does not prove delivery: a lost attachment or held opening drops writes, so a
+        // dropped report is not recorded. Recovery also adopts an attachment or blocks the
+        // pane, and both clear this state.
+        let dropped = self.lost.borrow().is_some() || self.opening_writes.pending();
+        let wheel = wheel.0 || wheel.1 || wheel.2 || wheel.3;
+        self.last_mouse = match kind {
+            _ if dropped => None,
+            MouseEventType::Motion => Some(reported),
+            MouseEventType::Press if !wheel => Some(reported),
+            _ => None,
+        };
+        Ok(())
     }
     fn reload(&mut self) -> Result<()> {
         let reload = match PreparedReload::load(
@@ -3411,7 +3463,10 @@ impl App {
                 }
             },
             ServerToClientMsg::ConfigFileUpdated => self.reload()?,
-            ServerToClientMsg::SetMouseMode { enabled } => self.mouse_mode = enabled,
+            ServerToClientMsg::SetMouseMode { enabled } => {
+                self.mouse_mode = enabled;
+                self.last_mouse = None;
+            },
             ServerToClientMsg::ForwardQueryToHost {
                 token, query_bytes, ..
             } => {
@@ -3823,6 +3878,8 @@ impl App {
         self.selection.clear();
         self.composition = Composition::new();
         self.mouse_mode = pending.mouse_mode;
+        // The adopted attachment holds no pointer state for this client.
+        self.last_mouse = None;
         // A failed restart's reconnect says the window was not updated and how to recover, as
         // does a remote successor's fallback once its recovery attempt lands (#260).
         let (restarted, adopted) = match pending.attempt {
@@ -4135,7 +4192,15 @@ impl App {
                 }
             },
             WindowEvent::RedrawRequested => self.draw()?,
-            WindowEvent::Focused(focused) => self.set_focused(focused)?,
+            WindowEvent::Focused(focused) => {
+                // Focus, tabs or hover may change on the server while the window is unfocused.
+                self.last_mouse = None;
+                self.set_focused(focused)?;
+            },
+            // The session hears no pointer leave, so its state may change while it is outside.
+            WindowEvent::CursorEntered { .. } | WindowEvent::CursorLeft { .. } => {
+                self.last_mouse = None;
+            },
             WindowEvent::Ime(event) if pane_ready => match self.composition.ime(event) {
                 Reaction::Commit(chars) => {
                     self.type_text(chars)?;
@@ -4170,6 +4235,7 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = (position.x, position.y);
                 if !pane_ready {
+                    self.last_mouse = None;
                     return Ok(());
                 }
                 if self.buttons.0 && self.local_left_press {
@@ -4216,6 +4282,7 @@ impl App {
                     }
                 {
                     self.local_left_press = true;
+                    self.last_mouse = None;
                     open_link(&link.uri);
                 } else if button == MouseButton::Left
                     && pressed
@@ -4223,9 +4290,11 @@ impl App {
                 {
                     let (row, col) = self.cell();
                     self.local_left_press = true;
+                    self.last_mouse = None;
                     self.selection.start(&self.state, row, col);
                     self.pacer.schedule();
                 } else if !pressed && was_local {
+                    self.last_mouse = None;
                     if self.selection.dragging() {
                         self.selection.finalize_selection(&self.state);
                         self.pacer.schedule();
