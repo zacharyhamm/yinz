@@ -11187,10 +11187,14 @@ fn remote_recovery_dispatches_enqueued_close_during_replacement_output() {
         let post = post.clone();
         let loading = loading.clone();
         move |id| {
+            // Sample the flag before posting. The test sets it only after consuming every
+            // staging wake, so a staging wake cannot also publish a stale frame token that
+            // would let the producer run one frame ahead of the event queue.
+            let publishing = loading.load(Ordering::Acquire);
             if post.send(Event::Wake(id)).is_err() {
                 return false;
             }
-            if loading.load(Ordering::Acquire) {
+            if publishing {
                 ready.send(id).ok();
             }
             true
@@ -11289,11 +11293,16 @@ fn remote_recovery_dispatches_enqueued_close_during_replacement_output() {
             published.recv_timeout(yinz_test_support::default_timeout()),
             Ok(id)
         );
-        let at = Instant::now();
         post.send(Event::Window(WindowEvent::CloseRequested))
             .unwrap();
         send_frame(&mut peer, 23, 'B' as u32);
-        posted.send(at).unwrap();
+        // Frame 23's wake follows the close in the event queue, so the close is dispatched
+        // while replacement output is still queued behind it.
+        assert_eq!(
+            published.recv_timeout(yinz_test_support::default_timeout()),
+            Ok(id)
+        );
+        posted.send(()).unwrap();
         // Keep the producer and peer running through dispatch, draining the replies.
         assert!(matches!(
             peer.recv(),
@@ -11311,7 +11320,7 @@ fn remote_recovery_dispatches_enqueued_close_during_replacement_output() {
     for _ in 10..22 {
         deliver_wake(&mut window.app, next_wake());
     }
-    let enqueued = enqueued
+    enqueued
         .recv_timeout(yinz_test_support::default_timeout())
         .unwrap();
     assert_eq!(window.app.state.screen().cell(0, 0).character(), 'w');
@@ -11323,11 +11332,10 @@ fn remote_recovery_dispatches_enqueued_close_during_replacement_output() {
         {
             Event::Wake(generation) => deliver_wake(&mut window.app, generation),
             Event::Window(event) => {
+                // Ordering, not wall-clock time, is the behaviour: the close dispatches after
+                // frame 22's acknowledgement and before frame 23 applies.
                 output_progress
-                    .recv_timeout(
-                        (enqueued + Duration::from_secs(1))
-                            .saturating_duration_since(Instant::now()),
-                    )
+                    .recv_timeout(yinz_test_support::default_timeout())
                     .expect("the producer must observe frame progress before cancellation");
                 assert!(!producer.is_finished());
                 assert_eq!(window.app.connection_id, id);
@@ -11337,10 +11345,11 @@ fn remote_recovery_dispatches_enqueued_close_during_replacement_output() {
             },
         }
     }
+    // The close claims the cancellation while it dispatches, not from a later wake or timer.
     let claim = claim
-        .recv_timeout(yinz_test_support::default_timeout())
-        .unwrap();
-    assert!(claim.duration_since(enqueued) < Duration::from_secs(1));
+        .try_recv()
+        .expect("the close dispatch must claim the cancellation");
+    assert_eq!(window.app.state.screen().cell(0, 0).character(), 'A');
     assert_eq!(window.app.cancelled, Some(130));
     producer.join().unwrap();
     assert!(forward.reaped() && !forward.socket().exists());
