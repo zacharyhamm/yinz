@@ -216,5 +216,7 @@ session updates keep their original channel and pinned release when retried.
 
 Install a build containing this option before using it. Older live-session
 participants that cannot prepare prereleases must be updated manually first.
+Native terminal windows of the session restart in place under both actions; see
+[Release updates](docs/native-terminal.md#release-updates) for which windows take part.
 Checksums, executable-version checks, compatibility checks, rollback, and downgrade
 protection apply to prereleases too. Local-source updates are unchanged.

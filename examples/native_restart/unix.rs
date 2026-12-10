@@ -131,6 +131,9 @@ fn observed(event: &Observed) {
             serde_json::json!({ "event": "relinquished", "why": why })
         },
         Observed::Fallback { error } => serde_json::json!({ "event": "fallback", "error": error }),
+        Observed::Screen { text } => {
+            serde_json::json!({ "event": "screen", "pid": pid(), "text": text })
+        },
     };
     report(line);
 }
@@ -237,6 +240,8 @@ fn source(args: &[OsString]) -> anyhow::Result<i32> {
     }
     let session = session.ok_or_else(|| anyhow::anyhow!("source needs --session"))?;
     let paths = process_paths()?;
+    // The source window's screens, so a case sees pane content before the update (#258).
+    fx::set_observer(observed);
     let options = fx::SourceOptions {
         installation: None,
         failures,
@@ -285,6 +290,31 @@ fn desktop_source(
     Ok(0)
 }
 
+/// Type each stdin line `type:<text>` into the successor's window as `<text>` and a newline,
+/// through the production typed-text path, until end of input. Reads are unbuffered, as for
+/// held points.
+fn type_lines() {
+    let mut line = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        match nix::unistd::read(std::io::stdin(), &mut byte) {
+            Ok(1) if byte[0] == b'\n' => {
+                let text = String::from_utf8_lossy(&std::mem::take(&mut line)).into_owned();
+                match text.strip_prefix("type:") {
+                    Some(text) => {
+                        fx::type_text(format!("{text}\n"));
+                        report(serde_json::json!({ "event": "typed", "text": text }));
+                    },
+                    None => report(serde_json::json!({ "event": "ignored-line", "line": text })),
+                }
+            },
+            Ok(1) => line.push(byte[0]),
+            Err(nix::errno::Errno::EINTR) => {},
+            _ => return,
+        }
+    }
+}
+
 /// The attempt sequence the leased entry names, if any.
 fn attempt_sequence(args: &[OsString]) -> Option<u64> {
     let expect = args.iter().position(|arg| arg == NATIVE_EXPECT_ARG)?;
@@ -318,6 +348,11 @@ fn resume_entry(args: &[OsString]) -> i32 {
     }
     fx::set_hold(hold_point);
     fx::set_observer(observed);
+    if holds.points.is_empty() && !desktop() {
+        // Held points own stdin bytes, and only the surface-free driver types queued text:
+        // an unheld headless successor takes typed lines (#258).
+        std::thread::spawn(type_lines);
+    }
     let paths = match process_paths() {
         Ok(paths) => Arc::new(paths),
         Err(error) => {

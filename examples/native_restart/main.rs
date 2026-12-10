@@ -26,6 +26,11 @@
 //! and `interrupt-consume` (killed after the consumption marker, before the unlink). Each held
 //! point waits for one unbuffered stdin byte, so a byte meant for an exec'd image is never
 //! consumed early. The hooks it arms are compiled only with `attachment-test-support`.
+//!
+//! Headless source windows and successors report their visible text as `screen` lines whenever it
+//! changes (#258). A headless successor with no armed point reads stdin lines `type:<text>`
+//! and types `<text>` and a newline into its window through the production typed-text path;
+//! with an armed point, stdin belongs to the holds and no line reader runs.
 #[cfg(unix)]
 mod unix;
 

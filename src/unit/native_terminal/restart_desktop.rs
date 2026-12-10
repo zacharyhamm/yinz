@@ -59,6 +59,7 @@ impl Case {
         let socket = desktop.socket_name.clone();
         let restart = Restart::start_on(
             "desktop",
+            yinz_types::session_update::ReleaseChannel::Prerelease,
             holds,
             failures,
             &shim_binary(),

@@ -15,6 +15,21 @@ std::thread_local! {
     /// Subprocess regressions exercise failed readiness without waiting a minute.
     pub(super) static CLIENT_READY_TIMEOUT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::from_secs(60)) };
     pub(super) static PREPARATION_TIMEOUT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::from_secs(60)) };
+    /// The version this worktree's staged build reports for the pinned release, when the
+    /// release's label differs from it: a stable-labelled fixture update of a prerelease build
+    /// (#258). Only comparisons with a participant's or replacement's actual running or
+    /// installed version use it; label decisions keep the tag.
+    pub(super) static PINNED_BUILD_VERSION: std::cell::RefCell<Option<semver::Version>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The version an executable built for `release` reports. That is the release label, except
+/// for a test fixture that pins this worktree's build under another label (#258).
+fn pinned_build_version(release: &update::Release) -> Result<semver::Version> {
+    #[cfg(test)]
+    if let Some(version) = PINNED_BUILD_VERSION.with_borrow(Clone::clone) {
+        return Ok(version);
+    }
+    update::version(&release.tag_name)
 }
 
 /// An explicit user selection binds a current attachment to one missing original.
@@ -127,8 +142,8 @@ pub(super) fn resume_client(
                     .context("missing pinned update release")?,
             )
             .context("decode pinned recovery release")?;
-            anyhow::ensure!(update::version(&actual.installed_version)? == update::version(&release.tag_name)?, "selected client's installed executable is not the pinned release; repair that installation before retrying");
-            anyhow::ensure!(release.source.is_some() || update::version(&actual.running_version)? <= update::version(&release.tag_name)?, "selected client is running a newer release; refusing to downgrade it during recovery");
+            anyhow::ensure!(update::version(&actual.installed_version)? == pinned_build_version(&release)?, "selected client's installed executable is not the pinned release; repair that installation before retrying");
+            anyhow::ensure!(release.source.is_some() || update::version(&actual.running_version)? <= pinned_build_version(&release)?, "selected client is running a newer release; refusing to downgrade it during recovery");
             anyhow::ensure!(
                 release.source.is_none() || attached.supports_source_update,
                 "selected recovery client does not support source updates"
@@ -940,12 +955,13 @@ pub(super) fn execute_release(
             .context("missing migration inventory")?
             .remote_hosts
             .clone();
+        let built = pinned_build_version(&release)?;
         let mut already_current = release.source.is_none()
             && store.journal.participants.iter().all(|participant| {
                 update::version(&participant.installation.running_version)
-                    .is_ok_and(|running| running >= target)
+                    .is_ok_and(|running| running >= built)
                     && update::version(&participant.installation.installed_version)
-                        .is_ok_and(|installed| installed >= target)
+                        .is_ok_and(|installed| installed >= built)
             });
         if already_current {
             for host in &hosts {
@@ -969,7 +985,7 @@ pub(super) fn execute_release(
                     .trim()
                     .strip_prefix("yinz ")
                     .context("unexpected remote version response")?;
-                already_current &= update::version(remote)? >= target;
+                already_current &= update::version(remote)? >= built;
             }
         }
         if already_current {
@@ -1597,12 +1613,11 @@ fn initialize_replacement(store: &Store, connection: &mut Connection) -> Result<
             .context("check private replacement initialization")?;
     anyhow::ensure!(
         ready.running_version
-            == update::version(
+            == pinned_build_version(
                 &serde_json::from_value::<update::Release>(
                     store.journal.release.clone().context("missing release")?
                 )
                 .context("decode pinned release")?
-                .tag_name
             )?
             .to_string(),
         "replacement server is not running the staged release"
@@ -2329,7 +2344,7 @@ pub(super) fn manual_commit_matches(
         );
         return Ok(true);
     }
-    let target = update::version(&release.tag_name)?;
+    let target = pinned_build_version(release)?;
     anyhow::ensure!(
         update::version(&attached.running_version)? >= target
             && update::version(&attached.installed_version)? >= target,

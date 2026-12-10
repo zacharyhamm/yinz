@@ -401,12 +401,7 @@ impl Scenario {
         let mut source = Peer::connect(&fixture.socket());
         let native = wait_for_native(&mut source, &operation, |_| true);
         fixture.prepare(&operation);
-        let release = crate::update::Release {
-            channel: yinz_types::session_update::ReleaseChannel::Prerelease,
-            source: None,
-            tag_name: yinz_runtime::consts::VERSION.into(),
-            assets: vec![],
-        };
+        let release = fixture_release();
         let receipts = fixture
             .data
             .join("updates")
@@ -455,6 +450,10 @@ impl Scenario {
                 expect_recovery,
                 resume,
                 recovery_error: self.recovery_error.clone(),
+                build_version: channel_release(
+                    yinz_types::session_update::ReleaseChannel::Prerelease,
+                )
+                .build_version,
             })
             .unwrap(),
         )
@@ -658,14 +657,53 @@ pub(super) fn write_receipt(
     .unwrap();
 }
 
-/// The release every fixture client installs: this worktree's executable, labelled newer.
-pub(super) fn fixture_release() -> crate::update::Release {
-    crate::update::Release {
-        channel: yinz_types::session_update::ReleaseChannel::Prerelease,
-        source: None,
-        tag_name: yinz_runtime::consts::VERSION.into(),
-        assets: vec![],
+/// A fixture update's release on one channel: this worktree's executable under a label of that
+/// channel's kind (#258).
+pub(super) struct ChannelRelease {
+    pub release: crate::update::Release,
+    /// The version the staged build reports, when the label is not that version. The
+    /// coordinator worker pins it for the comparisons with actual running and installed
+    /// versions; every label decision still reads the label.
+    pub build_version: Option<String>,
+}
+
+/// The release a fixture update installs on `channel`, labelled from this build's version so
+/// that the label's kind always matches the channel across version bumps: a prerelease
+/// channel uses the build's own version when it is a prerelease (otherwise
+/// `MAJOR.MINOR.PATCH-alpha.0`); a stable channel uses `MAJOR.MINOR.PATCH`.
+pub(super) fn channel_release(
+    channel: yinz_types::session_update::ReleaseChannel,
+) -> ChannelRelease {
+    use yinz_types::session_update::ReleaseChannel;
+    let build = crate::update::version(yinz_runtime::consts::VERSION).unwrap();
+    let core = semver::Version::new(build.major, build.minor, build.patch);
+    let label = match channel {
+        ReleaseChannel::Prerelease if !build.pre.is_empty() => build.clone(),
+        ReleaseChannel::Prerelease => semver::Version {
+            pre: semver::Prerelease::new("alpha.0").unwrap(),
+            ..core
+        },
+        ReleaseChannel::Stable => core,
+    };
+    assert_eq!(
+        label.pre.is_empty(),
+        channel == ReleaseChannel::Stable,
+        "the label {label} must exercise the {channel:?} channel's gates"
+    );
+    ChannelRelease {
+        release: crate::update::Release {
+            channel,
+            source: None,
+            tag_name: label.to_string(),
+            assets: vec![],
+        },
+        build_version: (label != build).then(|| build.to_string()),
     }
+}
+
+/// The prerelease every fixture client installs unless a case picks a channel.
+pub(super) fn fixture_release() -> crate::update::Release {
+    channel_release(yinz_types::session_update::ReleaseChannel::Prerelease).release
 }
 
 pub(super) fn wait_for_native(

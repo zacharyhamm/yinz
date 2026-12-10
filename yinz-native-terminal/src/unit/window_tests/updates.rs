@@ -464,6 +464,85 @@ fn native_update_route_forwarded_and_embedded_windows_decline_before_dispatch() 
     }
 }
 
+/// Release updates (#258) reach only the CLI window's own interactive opening: recording,
+/// timed, headless and embedded openings decline, and only a local CLI opening installs the
+/// participant `Updates`. Forwarded windows are covered by the tests above.
+#[test]
+fn local_participation_is_only_the_interactive_cli_window() {
+    let participation = |host: Host, args: TerminalArgs| {
+        let mut app = switch_app(CliArgs::default());
+        app.args = args;
+        app.local_participation(host)
+    };
+    assert_eq!(
+        participation(Host::YinzCli, TerminalArgs::default()),
+        session::Participation::Participant
+    );
+    for (what, args) in [
+        (
+            "--record",
+            TerminalArgs {
+                record: Some("recording.cast".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "--duration-secs",
+            TerminalArgs {
+                duration_secs: Some(1),
+                ..Default::default()
+            },
+        ),
+        (
+            "--headless",
+            TerminalArgs {
+                headless: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        assert_eq!(
+            participation(Host::YinzCli, args),
+            session::Participation::Declined,
+            "{what}"
+        );
+    }
+    assert_eq!(
+        participation(Host::Embedding, TerminalArgs::default()),
+        session::Participation::Declined,
+        "an embedded window"
+    );
+    for (what, host, endpoint, participates) in [
+        ("local CLI", Host::YinzCli, session::Endpoint::Local, true),
+        (
+            "local embedded",
+            Host::Embedding,
+            session::Endpoint::Local,
+            false,
+        ),
+        (
+            "forwarded CLI",
+            Host::YinzCli,
+            session::Endpoint::Forwarded(Some("label".into())),
+            false,
+        ),
+        (
+            "forwarded embedded",
+            Host::Embedding,
+            session::Endpoint::Forwarded(None),
+            false,
+        ),
+    ] {
+        let (app, _peer) = open(switch_app(CliArgs::default()), host, endpoint);
+        assert_eq!(app.updates.is_some(), participates, "{what}");
+        assert_eq!(
+            matches!(app.handshake, session::Handshake::CaptureOpening),
+            participates,
+            "{what}"
+        );
+    }
+}
+
 fn pressure(failure: bool) {
     let (helper, mut app, mut source) = Helper::new();
     for i in 0..62 {

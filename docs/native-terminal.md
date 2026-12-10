@@ -2121,6 +2121,41 @@ or stale holder, before or after Complete.
 | `retired` after promotion | The window, still attached under the session's new state | No newer native grant can follow for that operation, and `--resume-client` is refused after a rename. The record stays recoverable only by a newer attempt from another destination that can grant, and the released lease by a claimant within its grace, otherwise it retires as an orphan. |
 | macOS | Lease-free restart | The running image's identity is its path metadata, which is weaker than Linux's `/proc/self/exe`. |
 
+#### Release updates
+
+Native windows take part in coordinated release updates on both channels (#258). The
+Sessions palette's **Update Yinz…** installs the latest stable release and **Update Yinz
+including prereleases…** the highest published version, prereleases included. Both
+restart every participating window in place through the native restart above, with the
+same failures and recovery. Each window keeps its original client: the successor
+promotes under it, and the window's pane content and input continue without
+reattachment, alongside the session's ordinary terminal clients.
+
+A window participates only when it is a local, interactive, graphical CLI opening: the
+window `yinz terminal` opens on this host, without `--record` or `--duration-secs`. Its opening advertises the native participant revision, and the
+server counts that as update support. It never advertises the terminal client's
+in-place exec or source-update support. Session switches and failed-restart reconnects
+keep the opening's participation. These windows do not participate:
+
+- forwarded (remote) windows;
+- windows embedded in another host;
+- `--record` and `--duration-secs` openings;
+- `--headless` attachments, which open no window;
+- windows from builds without native restart (before #257).
+
+What a non-participating window does to an update depends on the channel:
+
+| Update | Non-participating native window |
+|---|---|
+| Stable | Disconnected from the session during preparation, like any client without update support. The rest of the session updates. Reopen the window afterwards. |
+| Prerelease | The update refuses up front, before anything is prepared: `client N does not support prerelease updates; update it manually first`. Close or update that window, then retry. |
+| Local source (#259) | The update refuses up front: `client N does not support source updates; no installation was published`. Native windows do not support source updates yet. |
+
+On Linux the restart carries the clipboard publisher lease (see "Publisher lease across
+replacement"). On macOS, release updates are enabled and the restart is lease-free. A
+copy is written eagerly to the pasteboard, so no publisher has to outlive the window.
+Native verification that pasteboard text survives the replacement is tracked as #432.
+
 #### Native restart recovery
 
 After a native restart failed, the coordinator ends in RecoveryRequired with the
@@ -2161,6 +2196,33 @@ publisher across a forward replacement on Wayland and Xwayland, a lease reclaime
 a failed exec, rollback claims after a successor dies past Consume or past Activate, and
 another destination's claim after `retired`.
 
+Two cases run a complete release update of a mixed session, with an ordinary terminal
+client and a native window on the same pane: `native_restart_mixed_session_prerelease_update`
+and `native_restart_mixed_session_stable_update`. Each one checks the journal's channel and
+Complete phase, with both originals restarted and nothing disconnected or left for
+recovery. Publish must have installed new inodes. On Linux, the kernel's running image
+(`/proc/PID/exe`) of the replacement server, the terminal client and the window must be
+the published installation, by identity and by digest. The window must also have
+`execve`d in its own process. The replacement must list the terminal original as
+resumed, with exactly one successor for the window, which promoted, consumed under an
+authorized decision and retired its record. Pane content from before the update must
+reappear in both clients. Lines then typed from the terminal client and from the window
+must reach the pane and echo in both, with no reattachment. The release images are byte
+copies of the installed executables, so digests alone could not tell an updated process
+from an unchanged one: identity is the evidence.
+
+The stable case needs a stable label, but this worktree's build reports a prerelease
+version, and the coordinator requires the replacement to report exactly the pinned
+release. The fixtures therefore label each channel's release from the build's version
+(`channel_release`), and the coordinator worker pins the build's version as
+`PINNED_BUILD_VERSION`. That thread-local exists only under `cfg(test)`, so the shipped
+binary has no argv or environment switch that reaches it. It replaces the label only
+where the coordinator compares a participant's or the replacement's actual running or
+installed version with the release. Label decisions (the up-front prerelease and
+source-update gates, prerelease capability checks, downgrade checks, notices) still read
+the label. The prerelease case uses the build's own version as the label, so the real
+comparison stays covered.
+
 The failed-exec case has no held copies to deliver, and none can exist there. By the
 time the coordinator sends the native restart, it has already transferred the panes to
 the replacement and frozen the source, so no session copy reaches the source window while
@@ -2185,15 +2247,24 @@ answers the support probes in-process with the production reports. Every other i
 real `yinz`. The seams are only the surface-free driver, injected exec failures and the
 ordering points: a non-blocking consume deferral, holds after Consume and after Activate,
 an interruption between the consumption marker and the unlink, and the shim's own
-pre-admission hold. Those hooks compile only with `attachment-test-support`, and only
+pre-admission hold. The surface-free driver also reports each window's visible text
+when it changes, so a case can see a source window's and a successor's pane content. A
+headless successor with no armed ordering point types lines from the test through the
+production typed-text path. Those hooks compile only with `attachment-test-support`, and only
 test code arms them. The shipped binary has no environment or argv switch that reaches
 them. A case that acts after readiness defers the successor at the consume gate and runs
 the coordinator to completion first: the worker has exited with the journal Complete
 and the original restarted, so its session update lock is free for a later
 `--resume-client`.
 
-The release-mode and source-mode enablement (#258, #259) can reuse the shim staging
-(`ShimInstall`), the JSON progress events (`Proc`) and the ordering points.
+Source-mode enablement (#259) can reuse the shim staging (`ShimInstall`), the JSON
+progress events (`Proc`), the screen and typed-input hooks, and the channel-parameterised
+`Restart`.
+
+Platform coverage: these suites have run only on Linux. The headless cases are not
+Linux-specific: on macOS the kernel running-image checks are compiled out and the
+self-reported identities remain, but no macOS run is recorded. The macOS pasteboard
+acceptance is tracked as #432.
 
 ```sh
 cargo x test -- -p yinz -E 'binary(yinz) & test(/^live_update::tests::client_update_real::native_restart::/)' --no-tests fail

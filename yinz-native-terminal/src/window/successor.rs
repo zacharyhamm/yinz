@@ -95,6 +95,10 @@ pub(crate) mod hooks {
         Relinquished { why: String },
         /// Before promotion: the successor fell back to an ordinary attachment.
         Fallback { error: String },
+        /// The surface-free window's visible text changed (#258): its rows, trailing blanks
+        /// and blank trailing rows trimmed. Reported by the fixture driver for source windows
+        /// and successors alike, never by the production successor itself.
+        Screen { text: String },
     }
 
     const UNARMED: u8 = 0;
@@ -103,6 +107,7 @@ pub(crate) mod hooks {
     static GATE: AtomicU8 = AtomicU8::new(UNARMED);
     static HOLD: Mutex<Option<fn(HoldPoint)>> = Mutex::new(None);
     static OBSERVER: Mutex<Option<fn(&Observed)>> = Mutex::new(None);
+    static TYPED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     /// Defer every later successor's Consume request until [`open_consume_gate`].
     pub fn arm_consume_gate() {
@@ -140,6 +145,27 @@ pub(crate) mod hooks {
         if let Some(observe) = observe {
             observe(&event);
         }
+    }
+
+    /// Whether an observer is installed, so the fixture driver skips work nobody reads.
+    pub(in crate::window) fn observed() -> bool {
+        OBSERVER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
+    }
+
+    /// Queue `text` for the surface-free fixture driver to type into its window through the
+    /// production typed-text path, as an IME commit would (#258).
+    pub fn type_text(text: String) {
+        TYPED
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(text);
+    }
+
+    pub(in crate::window) fn take_typed() -> Vec<String> {
+        std::mem::take(&mut *TYPED.lock().unwrap_or_else(|error| error.into_inner()))
     }
 }
 

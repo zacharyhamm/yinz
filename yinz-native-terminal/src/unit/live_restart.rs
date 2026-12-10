@@ -10,6 +10,10 @@
 //! [`run_resume_surface_free`] is the production successor without a surface: the shim's
 //! leased entry admits through it, so reopen, provisional attachment, promotion and the
 //! successor's decisions all run unchanged.
+//!
+//! For the release-update acceptance (#258) the driver reports each window's visible text to
+//! an installed observer when it changes, and types queued fixture text through the production
+//! typed-text path, as an IME commit does.
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use yinz_client::update::resume::{
@@ -320,6 +324,45 @@ impl NativeParticipant {
     }
 }
 
+/// The window's visible text: each row's text with trailing blanks trimmed, and blank
+/// trailing rows dropped.
+fn visible_text(app: &App) -> String {
+    let screen = app.state.screen();
+    let size = screen.size();
+    let rows: Vec<String> = (0..size.rows)
+        .map(|row| {
+            let mut text = String::new();
+            for col in 0..size.cols {
+                screen.push_text_to(row, col, &mut text);
+            }
+            text.trim_end_matches(|c: char| c.is_whitespace() || c == '\0')
+                .to_owned()
+        })
+        .collect();
+    let used = rows
+        .iter()
+        .rposition(|row| !row.is_empty())
+        .map_or(0, |last| last + 1);
+    rows[..used].join("\n")
+}
+
+/// The fixture's view and hands (#258): report the visible text to an installed observer when
+/// it changed, and type the queued text through the production typed-text path.
+fn observe_and_type(app: &mut App, shown: &mut Option<String>) -> Result<()> {
+    use super::successor::hooks;
+    if hooks::observed() {
+        let text = visible_text(app);
+        if shown.as_deref() != Some(text.as_str()) {
+            hooks::observe(hooks::Observed::Screen { text: text.clone() });
+            *shown = Some(text);
+        }
+    }
+    for text in hooks::take_typed() {
+        app.type_text(text).context("type fixture text")?;
+    }
+    Ok(())
+}
+
 /// The event loop's work without a surface: one wake at a time, then the timed steps
 /// `about_to_wait` runs. Restart failures move to `failures` as they happen.
 fn drive(
@@ -328,6 +371,7 @@ fn drive(
     stop: &AtomicBool,
     failures: &Mutex<Vec<String>>,
 ) -> Result<()> {
+    let mut shown = None;
     while !stop.load(Ordering::Relaxed) {
         match wakes.recv_timeout(Duration::from_millis(10)) {
             Ok(id) => {
@@ -351,6 +395,7 @@ fn drive(
         app.restart_tick(now);
         app.successor_tick(now);
         app.recovery_tick(now, SystemTime::now());
+        observe_and_type(app, &mut shown)?;
         if !app.restart_failures.is_empty() {
             let mut failures = failures.lock().unwrap_or_else(|e| e.into_inner());
             for failure in app.restart_failures.drain(..) {

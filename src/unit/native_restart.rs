@@ -24,8 +24,14 @@
 //! The deferred successor's loop stays live and answers the coordinator's Commit request.
 //!
 //! The headless cases are lease-free. The Linux lease cases are in `restart_desktop.rs`.
+//!
+//! Release updates (#258): the mixed-session cases update a terminal client and a native
+//! window together on each channel and follow the pane through the windows' `screen` reports
+//! and the terminal's output, typing into the successor through the shim's `type:` lines.
+//! A stable label for this prerelease build is reconciled by the coordinator worker's
+//! test-only `PINNED_BUILD_VERSION` (see `channel_release`).
 use super::native::{
-    fixture_release, run_coordinator, update_journal, wait_for_native, write_receipt,
+    channel_release, run_coordinator, update_journal, wait_for_native, write_receipt,
 };
 use super::*;
 use crate::live_update::journal::{Journal, Phase};
@@ -40,6 +46,7 @@ use yinz_client::update::resume::{
     native_input::{BACKUP_FILE, MARKER_FILE, ORIGINAL_FILE},
     ExecutableIdentity,
 };
+use yinz_types::session_update::ReleaseChannel;
 
 /// The real `yinz` the shim forwards everything else to.
 pub(super) const YINZ_ENV: &str = "YINZ_TEST_NATIVE_RESTART_YINZ";
@@ -154,6 +161,49 @@ impl Proc {
     /// Wait for the first event named `name`.
     pub(super) fn event(&self, name: &str) -> Event {
         self.nth(name, 0, |_| true)
+    }
+
+    /// Type `text` and a newline into an unheld successor's window through the production
+    /// typed-text path (the shim's `type:` stdin line).
+    pub(super) fn type_text(&mut self, text: &str) {
+        assert!(!text.contains('\n'), "one line: {text:?}");
+        let stdin = self.stdin.as_mut().expect("the process has a stdin");
+        stdin
+            .write_all(format!("type:{text}\n").as_bytes())
+            .unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// Wait for a `screen` report, after the first event named `after` (or any, for `None`),
+    /// whose visible text contains every one of `expected`.
+    pub(super) fn screen_showing(&self, after: Option<&str>, expected: &[&str]) -> Event {
+        let what = format!(
+            "{} to show {expected:?}{}",
+            self.name,
+            after
+                .map(|after| format!(" after {after}"))
+                .unwrap_or_default()
+        );
+        self.events.wait_until_described(
+            &what,
+            TIMEOUT,
+            |events| {
+                let start = match after {
+                    Some(after) => events.iter().position(|event| event.name() == after)?,
+                    None => 0,
+                };
+                events[start..]
+                    .iter()
+                    .find(|event| {
+                        event.name() == "screen"
+                            && event.value["text"].as_str().is_some_and(|text| {
+                                expected.iter().all(|expected| text.contains(expected))
+                            })
+                    })
+                    .cloned()
+            },
+            |events| describe_events(events),
+        )
     }
 
     /// Write the one byte that releases the current hold.
@@ -281,10 +331,13 @@ pub(super) struct Restart {
     /// The source window's original client.
     pub(super) native: ClientId,
     pub(super) source: Proc,
+    /// The channel the update installs on.
+    pub(super) channel: ReleaseChannel,
     surface: &'static str,
     processes: RefCell<Vec<(String, Events, PathBuf)>>,
     spawned: std::cell::Cell<usize>,
-    _first: Attached,
+    /// The ordinary terminal client, attached to the first tab.
+    pub(super) first: Attached,
 }
 
 impl Restart {
@@ -298,6 +351,7 @@ impl Restart {
     pub(super) fn start_with(holds: &str, failures: usize, release_image: &Path) -> Self {
         Self::start_on(
             "headless",
+            ReleaseChannel::Prerelease,
             holds,
             failures,
             release_image,
@@ -306,10 +360,24 @@ impl Restart {
         )
     }
 
-    /// Start on a `surface`, with `configure` adjusting the fixture before the session starts
-    /// and `environment` every shim process's command.
+    /// A headless, unheld update on `channel` (#258).
+    pub(super) fn start_release(channel: ReleaseChannel) -> Self {
+        Self::start_on(
+            "headless",
+            channel,
+            "",
+            0,
+            &shim_binary(),
+            |_| {},
+            |_: &mut Command| {},
+        )
+    }
+
+    /// Start on a `surface` for an update on `channel`, with `configure` adjusting the fixture
+    /// before the session starts and `environment` every shim process's command.
     pub(super) fn start_on(
         surface: &'static str,
+        channel: ReleaseChannel,
         holds: &str,
         failures: usize,
         release_image: &Path,
@@ -329,7 +397,9 @@ impl Restart {
         let first = Attached::start(&fixture);
         first.wait_for("READY-first");
         let operation = uuid::Uuid::new_v4().to_string();
-        let release = fixture_release();
+        // Both installations' receipts pin the release the coordinator is given: Prepare
+        // refuses an operation reused with other release metadata.
+        let release = channel_release(channel).release;
         fixture.prepare(&operation);
         write_receipt(&fixture.data, &fixture.binary, &operation, &release);
         let window = ShimInstall::stage(&fixture, &operation, &release, release_image);
@@ -345,10 +415,11 @@ impl Restart {
             operation,
             window,
             native: ClientId::new(1),
+            channel,
             surface,
             processes: RefCell::new(Vec::new()),
             spawned: std::cell::Cell::new(0),
-            _first: first,
+            first,
         };
         restart.source = restart.spawn_source("source", holds, failures);
         restart.source.event("attached");
@@ -428,17 +499,19 @@ impl Restart {
         recovery_error: Option<&str>,
     ) {
         let path = self.fixture.root.path().join("coordinator.json");
+        let release = channel_release(self.channel);
         fs::write(
             &path,
             serde_json::to_vec(&CoordinatorFixture {
                 socket: self.fixture.socket(),
                 data: self.fixture.data.clone(),
                 operation: self.operation.clone(),
-                release: fixture_release(),
+                release: release.release,
                 stale_clients: false,
                 expect_recovery,
                 resume,
                 recovery_error: recovery_error.map(str::to_owned),
+                build_version: release.build_version,
             })
             .unwrap(),
         )
@@ -1086,4 +1159,202 @@ fn native_restart_refuses_an_unsupported_published_image() {
             .any(|error| error.contains("unsupported-executable")),
         "{journal:?}"
     );
+}
+
+/// Wait until the terminal client's output after byte `offset` contains `expected`.
+fn terminal_shows_after(terminal: &Attached, offset: usize, expected: &str) {
+    terminal.screen.wait_until(
+        &format!("the terminal client to show {expected} after byte {offset}"),
+        TIMEOUT,
+        |screen| {
+            String::from_utf8_lossy(&screen[offset.min(screen.len())..])
+                .contains(expected)
+                .then_some(())
+        },
+    );
+}
+
+/// Wait until a process that is not this test's child has exited. There is no portable exit
+/// notification for an arbitrary PID, so liveness is polled within the deadline.
+fn wait_for_exit(pid: u32, what: &str) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !yinz_process::liveness::has_exited(pid).unwrap() {
+        assert!(Instant::now() < deadline, "{what} (PID {pid}) did not exit");
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+}
+
+/// The SHA-256 of a file's bytes.
+fn digest(path: &Path) -> String {
+    crate::live_update::artifacts::digest_file(path).unwrap()
+}
+
+/// R1/R2 (#258): an update on `channel` of a session with an ordinary terminal client and a
+/// native window. Both originals restart in place: the server and terminal client run the
+/// published installation, the window really execs its published installation and promotes
+/// under its original client, pane content survives in both clients, and both clients type
+/// into the pane afterwards without any reattachment.
+fn check_mixed_release_update(channel: ReleaseChannel) {
+    let mut restart = Restart::start_release(channel);
+    let before = restart.inventory();
+    let terminal = before
+        .clients
+        .iter()
+        .find(|client| client.supports_update && !client.native_update)
+        .expect("the terminal client takes part in the update")
+        .id;
+    assert_ne!(terminal, restart.native);
+    restart
+        .first
+        .master
+        .write_all(b"before-update-terminal\n")
+        .unwrap();
+    restart.first.wait_for("ECHO-first:before-update-terminal");
+    // The window shows the same pane: its first tab, which the typed input below targets.
+    restart
+        .source
+        .screen_showing(None, &["READY-first", "ECHO-first:before-update-terminal"]);
+    let offset = restart.first.screen.lock().len();
+    let installed_server = ExecutableIdentity::of_path(&restart.fixture.binary).unwrap();
+    let installed_window = ExecutableIdentity::of_path(&restart.window.executable).unwrap();
+    let prepared_server = digest(&restart.fixture.release().join("yinz"));
+    let prepared_window = digest(&restart.fixture.executables().join("window-release/yinz"));
+
+    restart.coordinate(None, false);
+
+    let journal = restart.journal();
+    assert_eq!(journal.phase, Phase::Complete, "{journal:?}");
+    assert_eq!(journal.channel, channel, "{journal:?}");
+    for original in [terminal, restart.native] {
+        assert!(
+            journal.restarted_clients.contains(&original),
+            "client {original} restarted: {journal:?}"
+        );
+    }
+    assert!(journal.restart_required.is_empty(), "{journal:?}");
+    assert!(journal.disconnected_clients.is_empty(), "{journal:?}");
+    let after = restart.inventory();
+    assert_ne!(after.server_pid, before.server_pid, "a replacement server");
+    wait_for_exit(before.server_pid, "the retired source server");
+
+    // Running images: Publish installed new inodes, and each process runs the published one.
+    // The release images are byte copies of the installed executables, so the digests alone
+    // cannot tell an updated process from an unchanged one; the identities can.
+    let server = ExecutableIdentity::of_path(&restart.fixture.binary).unwrap();
+    let window = ExecutableIdentity::of_path(&restart.window.executable).unwrap();
+    assert_ne!(
+        server, installed_server,
+        "Publish replaced the server installation"
+    );
+    assert_ne!(
+        window, installed_window,
+        "Publish replaced the window installation"
+    );
+    assert_eq!(digest(&restart.fixture.binary), prepared_server);
+    assert_eq!(digest(&restart.window.executable), prepared_window);
+    let launch = restart.source.event("launch");
+    assert_eq!(launch.value["failed"], false);
+    assert_eq!(identity(&launch.value["executable"]), window);
+    let entered = restart.source.event("entered");
+    assert_eq!(
+        entered.value["pid"], launch.value["pid"],
+        "the successor runs in the source's process: a real execve"
+    );
+    assert_eq!(identity(&entered.value["running"]), window);
+    #[cfg(target_os = "linux")]
+    for (what, pid, image, published) in [
+        (
+            "replacement server",
+            after.server_pid,
+            &server,
+            &restart.fixture.binary,
+        ),
+        (
+            "terminal client",
+            restart.first.child.id(),
+            &server,
+            &restart.fixture.binary,
+        ),
+        (
+            "native window",
+            restart.source.pid(),
+            &window,
+            &restart.window.executable,
+        ),
+    ] {
+        assert_eq!(
+            &running_image(pid),
+            image,
+            "the kernel runs the {what}'s published image"
+        );
+        assert_eq!(
+            digest(Path::new(&format!("/proc/{pid}/exe"))),
+            digest(published),
+            "the {what}'s running bytes"
+        );
+    }
+
+    // Acknowledgements: the terminal original resumed in the replacement and the window's
+    // successor promoted under its original client, consumed under the destination's
+    // decision and retired its record.
+    assert!(
+        after
+            .clients
+            .iter()
+            .any(|client| client.resumed == Some((restart.operation.clone(), terminal))),
+        "the terminal original resumed: {after:?}"
+    );
+    assert_eq!(
+        restart.resumed().len(),
+        1,
+        "the successor attached with the original client's identity"
+    );
+    restart.source.event("promoted");
+    let decision = restart
+        .source
+        .nth("decision", 0, |value| value["transition"] == "Consume");
+    assert_eq!(decision.value["refusal"], Value::Null);
+    restart.source.event("consumed");
+    assert_eq!(restart.source.event("retired").value["complete"], true);
+
+    // The pane's content migrated: both clients show it again from the replacement.
+    for expected in ["READY-first", "ECHO-first:before-update-terminal"] {
+        terminal_shows_after(&restart.first, offset, expected);
+    }
+    restart.source.screen_showing(
+        Some("promoted"),
+        &["READY-first", "ECHO-first:before-update-terminal"],
+    );
+
+    // Input from both clients reaches the pane with no reattachment.
+    restart
+        .first
+        .master
+        .write_all(b"after-update-terminal\n")
+        .unwrap();
+    terminal_shows_after(&restart.first, offset, "ECHO-first:after-update-terminal");
+    restart
+        .source
+        .screen_showing(Some("promoted"), &["ECHO-first:after-update-terminal"]);
+    restart.source.type_text("after-update-native");
+    restart.source.event("typed");
+    restart
+        .source
+        .screen_showing(Some("promoted"), &["ECHO-first:after-update-native"]);
+    terminal_shows_after(&restart.first, offset, "ECHO-first:after-update-native");
+    assert_eq!(
+        fs::read_to_string(restart.fixture.root.path().join("first-input")).unwrap(),
+        "before-update-terminal\nafter-update-terminal\nafter-update-native\n"
+    );
+    assert!(!restart.source.exited(), "the successor keeps running");
+}
+
+#[test]
+fn native_restart_mixed_session_prerelease_update() {
+    check_mixed_release_update(ReleaseChannel::Prerelease);
+}
+
+#[test]
+fn native_restart_mixed_session_stable_update() {
+    check_mixed_release_update(ReleaseChannel::Stable);
 }

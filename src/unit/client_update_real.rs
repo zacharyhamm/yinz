@@ -1384,6 +1384,11 @@ struct CoordinatorFixture {
     /// Text the recovery error must contain, when not the `--resume-client` guidance.
     #[serde(default)]
     recovery_error: Option<String>,
+    /// The version the staged build reports when `release` is labelled otherwise, as a
+    /// stable-labelled update of this prerelease build is (#258). The worker pins it as the
+    /// coordinator's `PINNED_BUILD_VERSION`.
+    #[serde(default)]
+    build_version: Option<String>,
 }
 
 #[test]
@@ -1392,6 +1397,12 @@ fn coordinator_test_worker() {
     let path =
         std::env::var_os("YINZ_TEST_UPDATE_COORDINATOR").expect("coordinator fixture request");
     let request: CoordinatorFixture = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    // The coordinator compares versions only on this thread: it spawns no threads.
+    if let Some(version) = &request.build_version {
+        eprintln!("coordinator stage: the staged build reports {version}");
+        crate::live_update::coordinator::PINNED_BUILD_VERSION
+            .set(Some(crate::update::version(version).unwrap()));
+    }
     if let Some((original, current)) = request.resume {
         eprintln!("coordinator stage: resume client {original} through {current}");
         let resumed = crate::live_update::coordinator::resume_client(
@@ -1654,6 +1665,7 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool) {
             expect_recovery: false,
             resume: None,
             recovery_error: None,
+            build_version: None,
         })
         .unwrap(),
     )

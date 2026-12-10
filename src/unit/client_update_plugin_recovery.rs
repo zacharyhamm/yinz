@@ -83,6 +83,7 @@ fn run_worker(fixture: &Fixture, operation: &str, release: &crate::update::Relea
                 expect_recovery: false,
                 resume: None,
                 recovery_error: None,
+                build_version: None,
             },
             initial,
         })

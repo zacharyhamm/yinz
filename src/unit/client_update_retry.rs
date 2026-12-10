@@ -306,6 +306,7 @@ fn coordinator_keeps_backups_after_client_startup_failure_and_repeated_recovery(
                 expect_recovery: false,
                 resume: None,
                 recovery_error: None,
+                build_version: None,
             },
             server_binary: fixture.binary.clone(),
             client_binary: client_install.binary.clone(),
