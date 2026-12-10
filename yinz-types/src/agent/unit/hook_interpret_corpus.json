@@ -1582,5 +1582,83 @@
         }
       }
     }
+  },
+  {
+    "name": "interp-prose-assistant-messages-drop-oldest",
+    "provider": "claude",
+    "kind": "prose",
+    "origin": "yinz-types/src/agent/hooks.rs pruned_to: a budget that keeps the three newest assistant_messages and drops exactly the oldest",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "_yinz_claude_turn_complete": true,
+      "assistant_messages": [
+        {
+          "source_id": "transcript/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60",
+          "turn_id": "t1",
+          "text": "Opening context the budget cannot carry."
+        },
+        {
+          "source_id": "s2",
+          "turn_id": "t1",
+          "text": "Second message."
+        },
+        {
+          "worker_id": "w1",
+          "created_at_ms": 1700000000000,
+          "source_id": "s3",
+          "turn_id": "t1",
+          "text": "Dritte Nachricht, kürzer."
+        },
+        {
+          "source_id": "s4",
+          "turn_id": "t1",
+          "text": "最後のメッセージ",
+          "incomplete": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "interp-prose-assistant-messages-drop-two",
+    "provider": "claude",
+    "kind": "prose",
+    "origin": "yinz-types/src/agent/hooks.rs pruned_to: the newest-first walk stops at the first message that cannot fit, so the two oldest assistant_messages are dropped",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "_yinz_claude_turn_complete": true,
+      "assistant_messages": [
+        {
+          "source_id": "s1",
+          "turn_id": "t1",
+          "text": "A short first message that would fit."
+        },
+        {
+          "worker_id": "worker:reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer",
+          "source_id": "s2",
+          "turn_id": "t1",
+          "text": "Worker summary."
+        },
+        {
+          "source_id": "s3",
+          "turn_id": "t1",
+          "text": "Third."
+        },
+        {
+          "source_id": "s4",
+          "turn_id": "t1",
+          "text": "Fourth, with é."
+        },
+        {
+          "source_id": "s5",
+          "turn_id": "t1",
+          "text": "Fifth and newest.",
+          "incomplete": true
+        }
+      ]
+    }
   }
 ]

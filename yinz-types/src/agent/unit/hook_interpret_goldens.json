@@ -9978,6 +9978,152 @@
           "accepted-other-turn": "null matches=false acknowledges=false"
         }
       }
+    },
+    "interp-prose-assistant-messages-drop-oldest": {
+      "hook_state": "Idle",
+      "waiting_needs_a_person": true,
+      "hook_detail": null,
+      "tool_summary": null,
+      "waiting_detail": null,
+      "question_text": null,
+      "is_claude_interruption": false,
+      "is_worker": false,
+      "pruned": {
+        "pruned(),262144": "{\"hook_event_name\":\"Stop\",\"session_id\":\"conversation\",\"prompt_id\":\"prompt\",\"_yinz_claude_turn_complete\":true,\"source\":null,\"cwd\":null,\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null,\"assistant_messages\":[{\"source_id\":\"transcript/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60\",\"turn_id\":\"t1\",\"text\":\"Opening context the budget cannot carry.\",\"incomplete\":false},{\"source_id\":\"s2\",\"turn_id\":\"t1\",\"text\":\"Second message.\",\"incomplete\":false},{\"worker_id\":\"w1\",\"created_at_ms\":1700000000000,\"source_id\":\"s3\",\"turn_id\":\"t1\",\"text\":\"Dritte Nachricht, kürzer.\",\"incomplete\":false},{\"source_id\":\"s4\",\"turn_id\":\"t1\",\"text\":\"最後のメッセージ\",\"incomplete\":false}]}",
+        "0,16,64": "{\"hook_event_name\":\"Stop\",\"session_id\":\"conversation\",\"prompt_id\":\"prompt\",\"_yinz_claude_turn_complete\":true,\"source\":null,\"cwd\":null,\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null,\"messages_omitted\":true}",
+        "512": "{\"hook_event_name\":\"Stop\",\"session_id\":\"conversation\",\"prompt_id\":\"prompt\",\"_yinz_claude_turn_complete\":true,\"source\":null,\"cwd\":null,\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null,\"assistant_messages\":[{\"source_id\":\"s2\",\"turn_id\":\"t1\",\"text\":\"Second message.\",\"incomplete\":false},{\"worker_id\":\"w1\",\"created_at_ms\":1700000000000,\"source_id\":\"s3\",\"turn_id\":\"t1\",\"text\":\"Dritte Nachricht, kürzer.\",\"incomplete\":false},{\"source_id\":\"s4\",\"turn_id\":\"t1\",\"text\":\"最後のメッセージ\",\"incomplete\":false}],\"messages_omitted\":true}"
+      },
+      "broadcast": {
+        "input_bytes": 894,
+        "borrowed": true,
+        "raw": "<input>",
+        "event": "{\"hook_event_name\":\"Stop\",\"session_id\":\"conversation\",\"prompt_id\":\"prompt\",\"_yinz_claude_turn_complete\":true,\"source\":null,\"cwd\":null,\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null,\"assistant_messages\":[{\"source_id\":\"transcript/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60/0f3c9a7e-5b21-4d8e-9a64-2c7b1e9d4f60\",\"turn_id\":\"t1\",\"text\":\"Opening context the budget cannot carry.\",\"incomplete\":false},{\"source_id\":\"s2\",\"turn_id\":\"t1\",\"text\":\"Second message.\",\"incomplete\":false},{\"worker_id\":\"w1\",\"created_at_ms\":1700000000000,\"source_id\":\"s3\",\"turn_id\":\"t1\",\"text\":\"Dritte Nachricht, kürzer.\",\"incomplete\":false},{\"source_id\":\"s4\",\"turn_id\":\"t1\",\"text\":\"最後のメッセージ\",\"incomplete\":false}]}"
+      },
+      "agent_event": {
+        "pane_id": 7,
+        "kind": "claude",
+        "hook": "Stop",
+        "session_id": "conversation",
+        "state": "Idle",
+        "detail": null,
+        "prompt": null,
+        "last_message": null,
+        "tool_name": null,
+        "cwd": null,
+        "raw": "<input>"
+      },
+      "kinds": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+          "hook_state_for": "Idle",
+          "hook_wait_reason": "other",
+          "hook_detail_for": null,
+          "hook_outcome": "reported {\"kind\":\"<kind>\",\"state\":\"Idle\",\"source\":\"Reported\",\"detail\":null,\"waiting_on\":null,\"wait_needs_a_person\":false,\"cwd\":null,\"session_id\":\"conversation\",\"run_id\":null}",
+          "is_claude_task_notification": false
+        },
+        "agy": {
+          "hook_state_for": "Busy",
+          "hook_wait_reason": "other",
+          "hook_detail_for": null,
+          "hook_outcome": "reported {\"kind\":\"<kind>\",\"state\":\"Busy\",\"source\":\"Reported\",\"detail\":null,\"waiting_on\":null,\"wait_needs_a_person\":false,\"cwd\":null,\"session_id\":\"conversation\",\"run_id\":null}",
+          "is_claude_task_notification": false
+        }
+      },
+      "observe": {
+        "claude,codex,muse,pi": {
+          "new": "null matches=false acknowledges=false",
+          "new-other-prompt": "null matches=false acknowledges=false",
+          "new-unpinned": "\"target_changed\" matches=false acknowledges=false changed={\"finished\":true}",
+          "accepted": "\"completed\" matches=false acknowledges=true changed={\"finished\":true}",
+          "accepted-other-turn": "null matches=false acknowledges=false"
+        },
+        "agy": {
+          "new": "null matches=false acknowledges=false",
+          "new-other-prompt": "null matches=false acknowledges=false",
+          "new-unpinned": "\"target_changed\" matches=false acknowledges=false changed={\"finished\":true}",
+          "accepted": "null matches=false acknowledges=true",
+          "accepted-other-turn": "null matches=false acknowledges=false"
+        },
+        "custom": {
+          "new": "\"status_unavailable\" matches=false acknowledges=false",
+          "new-other-prompt": "\"status_unavailable\" matches=false acknowledges=false",
+          "new-unpinned": "\"status_unavailable\" matches=false acknowledges=false",
+          "accepted": "\"completed\" matches=false acknowledges=true changed={\"finished\":true}",
+          "accepted-other-turn": "null matches=false acknowledges=false"
+        }
+      }
+    },
+    "interp-prose-assistant-messages-drop-two": {
+      "hook_state": "Idle",
+      "waiting_needs_a_person": true,
+      "hook_detail": null,
+      "tool_summary": null,
+      "waiting_detail": null,
+      "question_text": null,
+      "is_claude_interruption": false,
+      "is_worker": false,
+      "pruned": {
+        "pruned(),262144": "{\"hook_event_name\":\"Stop\",\"session_id\":\"conversation\",\"prompt_id\":\"prompt\",\"_yinz_claude_turn_complete\":true,\"source\":null,\"cwd\":null,\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null,\"assistant_messages\":[{\"source_id\":\"s1\",\"turn_id\":\"t1\",\"text\":\"A short first message that would fit.\",\"incomplete\":false},{\"worker_id\":\"worker:reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer\",\"source_id\":\"s2\",\"turn_id\":\"t1\",\"text\":\"Worker summary.\",\"incomplete\":false},{\"source_id\":\"s3\",\"turn_id\":\"t1\",\"text\":\"Third.\",\"incomplete\":false},{\"source_id\":\"s4\",\"turn_id\":\"t1\",\"text\":\"Fourth, with é.\",\"incomplete\":false},{\"source_id\":\"s5\",\"turn_id\":\"t1\",\"text\":\"Fifth and newest.\",\"incomplete\":true}]}",
+        "0,16,64": "{\"hook_event_name\":\"Stop\",\"session_id\":\"conversation\",\"prompt_id\":\"prompt\",\"_yinz_claude_turn_complete\":true,\"source\":null,\"cwd\":null,\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null,\"messages_omitted\":true}",
+        "512": "{\"hook_event_name\":\"Stop\",\"session_id\":\"conversation\",\"prompt_id\":\"prompt\",\"_yinz_claude_turn_complete\":true,\"source\":null,\"cwd\":null,\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null,\"assistant_messages\":[{\"source_id\":\"s3\",\"turn_id\":\"t1\",\"text\":\"Third.\",\"incomplete\":false},{\"source_id\":\"s4\",\"turn_id\":\"t1\",\"text\":\"Fourth, with é.\",\"incomplete\":false},{\"source_id\":\"s5\",\"turn_id\":\"t1\",\"text\":\"Fifth and newest.\",\"incomplete\":true}],\"messages_omitted\":true}"
+      },
+      "broadcast": {
+        "input_bytes": 932,
+        "borrowed": true,
+        "raw": "<input>",
+        "event": "{\"hook_event_name\":\"Stop\",\"session_id\":\"conversation\",\"prompt_id\":\"prompt\",\"_yinz_claude_turn_complete\":true,\"source\":null,\"cwd\":null,\"notification_type\":null,\"tool_use_id\":null,\"tool_name\":null,\"tool_input\":null,\"last_assistant_message\":null,\"message\":null,\"permission_mode\":null,\"prompt\":null,\"agent_id\":null,\"assistant_messages\":[{\"source_id\":\"s1\",\"turn_id\":\"t1\",\"text\":\"A short first message that would fit.\",\"incomplete\":false},{\"worker_id\":\"worker:reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer-reviewer\",\"source_id\":\"s2\",\"turn_id\":\"t1\",\"text\":\"Worker summary.\",\"incomplete\":false},{\"source_id\":\"s3\",\"turn_id\":\"t1\",\"text\":\"Third.\",\"incomplete\":false},{\"source_id\":\"s4\",\"turn_id\":\"t1\",\"text\":\"Fourth, with é.\",\"incomplete\":false},{\"source_id\":\"s5\",\"turn_id\":\"t1\",\"text\":\"Fifth and newest.\",\"incomplete\":true}]}"
+      },
+      "agent_event": {
+        "pane_id": 7,
+        "kind": "claude",
+        "hook": "Stop",
+        "session_id": "conversation",
+        "state": "Idle",
+        "detail": null,
+        "prompt": null,
+        "last_message": null,
+        "tool_name": null,
+        "cwd": null,
+        "raw": "<input>"
+      },
+      "kinds": {
+        "muse,codex,claude,cursor,qwen,gemini,aider,cline,pi,opencode,custom": {
+          "hook_state_for": "Idle",
+          "hook_wait_reason": "other",
+          "hook_detail_for": null,
+          "hook_outcome": "reported {\"kind\":\"<kind>\",\"state\":\"Idle\",\"source\":\"Reported\",\"detail\":null,\"waiting_on\":null,\"wait_needs_a_person\":false,\"cwd\":null,\"session_id\":\"conversation\",\"run_id\":null}",
+          "is_claude_task_notification": false
+        },
+        "agy": {
+          "hook_state_for": "Busy",
+          "hook_wait_reason": "other",
+          "hook_detail_for": null,
+          "hook_outcome": "reported {\"kind\":\"<kind>\",\"state\":\"Busy\",\"source\":\"Reported\",\"detail\":null,\"waiting_on\":null,\"wait_needs_a_person\":false,\"cwd\":null,\"session_id\":\"conversation\",\"run_id\":null}",
+          "is_claude_task_notification": false
+        }
+      },
+      "observe": {
+        "claude,codex,muse,pi": {
+          "new": "null matches=false acknowledges=false",
+          "new-other-prompt": "null matches=false acknowledges=false",
+          "new-unpinned": "\"target_changed\" matches=false acknowledges=false changed={\"finished\":true}",
+          "accepted": "\"completed\" matches=false acknowledges=true changed={\"finished\":true}",
+          "accepted-other-turn": "null matches=false acknowledges=false"
+        },
+        "agy": {
+          "new": "null matches=false acknowledges=false",
+          "new-other-prompt": "null matches=false acknowledges=false",
+          "new-unpinned": "\"target_changed\" matches=false acknowledges=false changed={\"finished\":true}",
+          "accepted": "null matches=false acknowledges=true",
+          "accepted-other-turn": "null matches=false acknowledges=false"
+        },
+        "custom": {
+          "new": "\"status_unavailable\" matches=false acknowledges=false",
+          "new-other-prompt": "\"status_unavailable\" matches=false acknowledges=false",
+          "new-unpinned": "\"status_unavailable\" matches=false acknowledges=false",
+          "accepted": "\"completed\" matches=false acknowledges=true changed={\"finished\":true}",
+          "accepted-other-turn": "null matches=false acknowledges=false"
+        }
+      }
     }
   },
   "oversize": {
