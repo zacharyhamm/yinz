@@ -499,7 +499,11 @@ const TEST_ONLY_FEATURES: &[&str] = &["test-support"];
 /// and Agent's native tests check plugin sources through it without waiting for the plugin host.
 /// `yinz-config` provides the manifest validator to consumers without pulling in an engine.
 /// `yinz-plugin-protocol` provides command decoding and byte positions to runners and SDKs.
-const ENGINE_FREE: &[&str] = &["yinz-plugin-authoring", "yinz-config", "yinz-plugin-protocol"];
+const ENGINE_FREE: &[&str] = &[
+    "yinz-plugin-authoring",
+    "yinz-config",
+    "yinz-plugin-protocol",
+];
 const ENGINES: &[&str] = &[
     "yinz-steel",
     "steel-core",
