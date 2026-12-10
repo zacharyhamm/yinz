@@ -2107,15 +2107,16 @@ consumes. It keeps the record of a launched original while that record is recove
 every other unclaimed record and finishes partial retires. A kept record stays in the
 private runtime directory until a successor retires it. Until then `--resume-client`
 recovers the original, and its newer attempt and grant supersede a still-attached stale
-successor. That covers a successor refused `superseded` or `detached`, a consume
-interrupted between its marker and the unlink, and a stalled, crashed or stale holder,
-before or after Complete.
+successor. That covers a successor refused `superseded`, a successor whose client was
+detached, a consume interrupted between its marker and the unlink, and a stalled, crashed
+or stale holder, before or after Complete.
 
 | Failure | What remains | Recovery |
 |---|---|---|
 | Refused prepare or launch, hold limit, failed exec | The window, reconnected as a participant; the record when retryable | `yinz update --resume-client ORIGINAL --client CURRENT --session SESSION` with the reconnected window as CURRENT reuses the record with a newer attempt. |
 | Successor refused or expired before promotion | An ordinary participant attachment of the recorded session (probed, never created) that keeps launcher ownership of the record; the lease returns to released | The same `--resume-client` recovery, with the fallback window as CURRENT. A missing or dead session shows `yinz terminal -- SESSION` guidance. |
-| `superseded` or `detached` after promotion | The window, still attached; the record and released lease untouched | The epoch is live, so a newer grant and attempt follow through `--resume-client`, before or after Complete. |
+| `superseded` after promotion | The window, still attached; the record and released lease untouched | The epoch is live, so a newer grant and attempt follow through `--resume-client`, before or after Complete. |
+| Successor's client detached after promotion | Nothing of the window: the server sends `Exit` before it removes the client, so the successor ends its attachment and exits before any Consume. The record stays untouched and recoverable, its input claim ends with the process, and a provisional lease claim returns the lease to released. The `detached` refusal answers only a decision request that the server reads after the removal. | `--resume-client` with another window as CURRENT: the epoch is live, so a newer grant and attempt follow, before or after Complete. |
 | Successor killed after its consumption marker, before the unlink | The original, the marker and the backup, recoverable after Complete | `--resume-client` with another window as CURRENT. The newer successor finishes the unlink from the marker, republished under its attempt, without consuming twice. Rerunning the interrupted attempt's own entry is refused `already-consumed-by-attempt`. |
 | `retired` after promotion | The window, still attached under the session's new state | No newer native grant can follow for that operation, and `--resume-client` is refused after a rename. The record stays recoverable only by a newer attempt from another destination that can grant, and the released lease by a claimant within its grace, otherwise it retires as an orphan. |
 | macOS | Lease-free restart | The running image's identity is its path metadata, which is weaker than Linux's `/proc/self/exe`. |
@@ -2150,7 +2151,8 @@ Consume and Activate decisions, consumption, marker reconciliation and retiremen
 all production code. The cases are a successful replacement, an injected `exec-failed`
 retry, an expired attempt's fallback, an interrupted consume and its recovery, a
 consumed attempt's rerun, `retired` after a rename and after a migration preparation, a
-detached successor, a stale holder superseded by a newer attempt, an entry run from
+detached successor (which exits on the server's `Exit`) and its recovery, a stale holder
+superseded by a newer attempt, an entry run from
 another image (`binding-mismatch` on the executable), and an image without native
 support published in place of the release (`unsupported-executable` at the prepare
 probe). `src/unit/native_terminal/restart_desktop.rs` adds the Linux publisher lease on
@@ -2158,6 +2160,19 @@ private headless sway, with real winit windows and the shipped publisher: the sa
 publisher across a forward replacement on Wayland and Xwayland, a lease reclaimed after
 a failed exec, rollback claims after a successor dies past Consume or past Activate, and
 another destination's claim after `retired`.
+
+The failed-exec case has no held copies to deliver, and none can exist there. By the
+time the coordinator sends the native restart, it has already transferred the panes to
+the replacement and frozen the source, so no session copy reaches the source window while
+its lease is prepared. A copy the window makes itself while the lease is prepared is held,
+and that held copy refuses the release (`newer_write`, step 4 of the publisher lease), so
+the exec never runs: the window cancels the lease, which delivers the held copies in order,
+and reconnects. After a successful release, the release, the exec and the reclaim run in
+one turn of the window thread, after the window detached. The case therefore proves that
+the reclaimed publisher, the same process, keeps serving the copy from before the restart
+and publishes the window's later copies. Held-copy delivery on a refused release is
+covered by the publisher controller's unit tests (`newer_write`, then cancel) and by the
+desktop replacement suite (`clipboard_replacement.rs`).
 
 The display-free successor is a shim installation. The test-only `native_restart`
 example (`examples/native_restart/`) is staged as the native window's own installation

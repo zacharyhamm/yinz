@@ -893,7 +893,9 @@ impl App {
     }
 
     /// After a failed exec: claim the released publisher back for the attempt this window
-    /// authorized, activate it and end the lease, so held copies reach it in order.
+    /// authorized, activate it and end the lease, so later copies reach it. No copy is held
+    /// here: a copy held since preparation refuses the release (`NewerWrite`), and the release,
+    /// exec and this reclaim run in one turn of the window thread.
     #[cfg(target_os = "linux")]
     fn reclaim_lease(&mut self, prepared: &Prepared, ticket: &AttemptTicket) {
         use crate::input::clipboard_publisher::lease;

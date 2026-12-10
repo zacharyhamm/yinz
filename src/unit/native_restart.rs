@@ -906,9 +906,13 @@ fn assert_retired(restart: &mut Restart, record: &Path) {
     assert!(marker(record).is_none());
 }
 
-/// A6: a successor whose client was detached after Complete is refused `detached`, or, if the
-/// window reacts to the detach first, relinquishes without touching the record. A fresh window
-/// then recovers with a newer grant.
+/// A6: a successor whose client was detached after Complete. The server's detach sends the
+/// window `Exit` before it removes the client, so the production window ends its attachment
+/// and exits before any decision: it never sends Consume, and the record stays untouched and
+/// recoverable (the docs' failure table). A fresh window then recovers with a newer grant.
+///
+/// The consume gate is never opened: the window exits on its own, so nothing is written to
+/// its stdin after the detach.
 #[test]
 fn native_restart_detached_successor_recovers_with_a_newer_grant() {
     let mut restart = Restart::start("before-consume@1", 0);
@@ -923,31 +927,39 @@ fn native_restart_detached_successor_recovers_with_a_newer_grant() {
             client_ids: vec![successor],
         })
         .unwrap();
+    let outcome = restart.source.events.wait_until_described(
+        "the detached successor's outcome",
+        TIMEOUT,
+        |events| {
+            events.iter().find_map(|event| match event.name() {
+                "decision" | "relinquished" | "exit" | "stopped" | "refused" => Some(event.clone()),
+                _ => None,
+            })
+        },
+        |events| describe_events(events),
+    );
+    assert_eq!(
+        outcome.name(),
+        "exit",
+        "the detach ends the successor's attachment and process: {outcome:?}"
+    );
+    let status = restart.source.wait_exit();
+    assert!(status.success(), "the successor exits normally: {status}");
     restart.inventory_until("the successor's client to detach", |inventory| {
         !inventory
             .clients
             .iter()
             .any(|client| client.id == successor)
     });
-    if !restart.source.exited() {
-        restart.source.release();
+    for never in ["requested", "decision", "consumed", "gate-open"] {
+        assert!(
+            restart.source.named(never).is_empty(),
+            "a detached successor reports no {never}: {}",
+            describe_events(&restart.source.events())
+        );
     }
-    let outcome = restart.source.events.wait_until_described(
-        "the detached successor's outcome",
-        TIMEOUT,
-        |events| {
-            events.iter().find_map(|event| match event.name() {
-                "decision" | "relinquished" | "exit" | "stopped" => Some(event.clone()),
-                _ => None,
-            })
-        },
-        |events| describe_events(events),
-    );
-    if outcome.name() == "decision" {
-        assert_eq!(outcome.value["refusal"], "detached", "{outcome:?}");
-    }
-    assert!(restart.source.named("consumed").is_empty());
     assert_eq!(record_entries(&record), before, "the record is untouched");
+    assert!(marker(&record).is_none());
     assert!(restart.recoverable(&record));
 
     let (window, current) = restart.fresh_window("current", "");

@@ -317,7 +317,14 @@ fn native_restart_desktop_forward_keeps_the_publisher_x11() {
 }
 
 /// L2: an injected exec failure reclaims the released lease with the window's own attempt:
-/// the same publisher keeps serving, and copies after the reclaim publish in order.
+/// the same publisher keeps serving the copy from before the restart, and the window's copies
+/// after the reclaim publish through it, in order.
+///
+/// No copy is held across the failed exec, because production allows none (see "Real-process
+/// acceptance" in docs/native-terminal.md). The panes are already on the replacement when
+/// the restart starts, so no session copy reaches this window while its lease is prepared. A
+/// copy the window held itself would refuse the release (`newer_write`) and the exec would
+/// never run. After the release, the exec and the reclaim run in one window-thread turn.
 #[test]
 #[ignore = "needs headless sway, Xwayland and wl-clipboard"]
 fn native_restart_desktop_failed_exec_reclaims_the_lease() {
