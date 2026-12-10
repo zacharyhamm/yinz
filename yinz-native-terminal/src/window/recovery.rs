@@ -455,6 +455,11 @@ impl App {
             return;
         }
         self.pending_switch = None;
+        if self.restart_recovery.is_some() {
+            // A failed restart's reconnect lost the source it was staged beside (#260).
+            self.resume_restart_recovery(&diagnostic, now);
+            return;
+        }
         self.begin_reconnecting(&diagnostic, now);
     }
 
@@ -714,7 +719,7 @@ impl App {
         }
     }
 
-    fn attempt_failed(&mut self, number: usize, error: anyhow::Error, now: Instant) {
+    pub(super) fn attempt_failed(&mut self, number: usize, error: anyhow::Error, now: Instant) {
         if self.stop_if_recovery_cancelled() {
             return;
         }
@@ -731,6 +736,11 @@ impl App {
             return;
         }
         log::warn!("Remote attachment attempt {number} failed: {diagnostic}");
+        if self.restart_recovery.is_some() && self.sender.is_some() {
+            // A failed restart's reconnect beside its source (#260) now leaves the source.
+            self.leave_source_for_recovery(diagnostic, now);
+            return;
+        }
         if let Some(recovery) = &mut self.recovery {
             // A staged write or its forward's cleanup can block after the event-loop sample.
             // Start the full delay once the attempt has finished.

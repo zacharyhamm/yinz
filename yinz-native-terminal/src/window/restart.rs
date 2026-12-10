@@ -44,6 +44,10 @@ const UNCLAIMED_LIMIT: Duration = Duration::from_secs(2);
 /// ends its forward's ssh and execs (#260), so the `Restarting` reply and the detach reach the
 /// session first. Within [`LAUNCH_LIMIT`].
 pub(super) const FORWARD_RELEASE_LIMIT: Duration = Duration::from_secs(2);
+
+/// What a remote window's reconnect reports after an exec failed, once its forward was
+/// released for that exec: a neutral line that names no SSH failure.
+const FORWARD_RELEASED: &str = "the forward was released for the native restart";
 /// How long a released lease waits for its claimant: the successor's admission budget plus
 /// a recovery attempt.
 #[cfg(target_os = "linux")]
@@ -795,6 +799,19 @@ impl App {
         prepared: Option<Prepared>,
         replied: bool,
     ) {
+        self.fail_restart_after(request, error, prepared, replied, None);
+    }
+
+    /// [`Self::fail_restart`], with the diagnostic of the forward loss that ended the restart,
+    /// if one did.
+    fn fail_restart_after(
+        &mut self,
+        request: Request,
+        error: anyhow::Error,
+        prepared: Option<Prepared>,
+        replied: bool,
+        lost: Option<&str>,
+    ) {
         log::error!("native restart failed: {error:#}");
         #[cfg(feature = "attachment-test-support")]
         self.restart_failures.push(format!("{error:#}"));
@@ -812,7 +829,7 @@ impl App {
                 log_cleanup("refused native resume record", prepared.record.discard());
             }
         }
-        self.reconnect_after_restart(request.target, request.original, reason);
+        self.reconnect_after_restart(request.target, request.original, reason, lost);
     }
 
     /// The attachment was lost during a native restart (#260), so nothing more can be
@@ -829,19 +846,22 @@ impl App {
             Stage::Capturing { .. } | Stage::Preparing { .. } => None,
         };
         let error = anyhow!("the attachment was lost during the native restart: {diagnostic}");
-        self.fail_restart(restart.request, error, prepared, true);
+        self.fail_restart_after(restart.request, error, prepared, true, Some(diagnostic));
         true
     }
 
     /// Never stay on the retired source: attach to the restart target, the replacement
     /// server, as an ordinary participant. The reconnect replaces any other staged switch,
     /// since cancelling that one would leave the window on the retired source. A remote window
-    /// reconnects through recovery to its own host (#260), never to a local session.
+    /// reconnects through recovery to its own host (#260), never to a local session: beside its
+    /// source while that forward is healthy, or with recovery's backoff once it is gone. `lost`
+    /// is the diagnostic of a forward loss that ended the restart.
     fn reconnect_after_restart(
         &mut self,
         target: SessionConnection,
         original: ClientId,
         reason: String,
+        lost: Option<&str>,
     ) {
         log::info!("reconnecting the native window to {:?}", target.name);
         if let Some(pending) = self.pending_switch.take() {
@@ -849,7 +869,14 @@ impl App {
         }
         let failed = FailedRestart::new(original, &target, reason, &self.endpoint, &self.opts);
         if failed.host.is_some() && self.recovery.is_some() {
-            self.recover_after_restart(failed);
+            if self.sender.is_some() {
+                self.reconnect_beside_source(failed);
+            } else {
+                // The restart's reason is not a forward diagnostic: an OS error in it, such as
+                // EACCES from a failed exec, must not read as a permanent SSH failure.
+                self.restart_recovery = Some(failed);
+                self.resume_restart_recovery(lost.unwrap_or(FORWARD_RELEASED), Instant::now());
+            }
             return;
         }
         let id = self.next_connection_id;
@@ -873,27 +900,85 @@ impl App {
         }
     }
 
-    /// A remote window's reconnect after a failed restart (#260): release whatever attachment
-    /// is left and recover to the restart target on the window's host, with the backoff,
-    /// attempt deadline and permanent-failure policy of any lost forward, so an outage that
-    /// outlasts one attempt does not end the window. Each attempt reattaches only to an existing
-    /// session and opens as a participant. The target's name replaces the attached one, which
-    /// may be the source's `.retired-<operation>` name. Adoption shows the failed restart's
-    /// notice; a recovery that stops shows its way back.
-    fn recover_after_restart(&mut self, failed: FailedRestart) {
+    /// A remote window's reconnect after a restart that failed before exec, while its forward
+    /// is healthy (#260): stage one recovery attempt to the restart target on the window's host
+    /// and stay attached to the source until it lands. The refusal or `Restarting` reply already
+    /// written then reaches the session, and the coordinator, which counts a client as refusing
+    /// only while it is still attached, records the refusal. Esc cannot cancel the attempt. An
+    /// attempt that fails transiently releases the source as an exec does and continues with
+    /// recovery's backoff; a permanent failure stops with the restart's way back. A source lost
+    /// meanwhile hands the reconnect to recovery too.
+    fn reconnect_beside_source(&mut self, failed: FailedRestart) {
+        let Some(recovery) = &mut self.recovery else {
+            return;
+        };
+        recovery.attempt_number = recovery.attempt_number.saturating_add(1);
+        let number = recovery.attempt_number;
+        let reattach = recovery.reattach.clone();
+        let host = recovery.host.clone();
+        let id = self.next_connection_id;
+        self.next_connection_id += 1;
+        let destination = failed.session.clone();
+        self.switch_notice = None;
+        self.capture_pending = None;
+        self.restart_recovery = Some(failed);
+        let now = Instant::now();
+        match PendingSwitch::stage_recovery(
+            self,
+            reattach,
+            host,
+            id,
+            number,
+            now + yinz_client::remote_recovery::ATTEMPT_TIMEOUT,
+            destination,
+        ) {
+            Ok(pending) => self.pending_switch = Some(pending),
+            Err(error) => self.attempt_failed(number, error, now),
+        }
+        self.pacer.schedule();
+    }
+
+    /// The failed restart's reconnect staged beside the source it has not left yet: its
+    /// overlay shows, and Esc cannot cancel it.
+    pub(super) fn reconnecting_beside_source(&self) -> Option<&FailedRestart> {
+        self.restart_recovery.as_ref().filter(|_| {
+            self.sender.is_some()
+                && self
+                    .pending_switch
+                    .as_ref()
+                    .is_some_and(|pending| pending.attempt.is_some())
+        })
+    }
+
+    /// A reconnect attempt beside the source failed transiently: release the source's forward
+    /// gracefully, as before an exec, so ssh carries what was written to it, then continue
+    /// with recovery's backoff.
+    pub(super) fn leave_source_for_recovery(&mut self, diagnostic: &str, now: Instant) {
+        self.detach_for_exec(Instant::now() + FORWARD_RELEASE_LIMIT);
+        self.resume_restart_recovery(diagnostic, now);
+    }
+
+    /// Recover a remote window to its failed restart's target (#260) once no forward is left,
+    /// with the backoff, attempt deadline and permanent-failure policy of any lost forward, so
+    /// an outage that outlasts one attempt does not end the window. Each attempt reattaches
+    /// only to an existing session and opens as a participant. The target's name replaces the
+    /// attached one, which may be the source's `.retired-<operation>` name. `diagnostic` is a
+    /// forward's, classified as for any loss. Adoption shows the failed restart's notice; a
+    /// recovery that stops shows its way back.
+    pub(super) fn resume_restart_recovery(&mut self, diagnostic: &str, now: Instant) {
         self.lost.borrow_mut().take();
         self.release_attachment();
         self.reset_pointer_state();
         // Late wakes from a released reader now name a retired id, which matches nothing.
         self.connection_id = self.next_connection_id;
         self.next_connection_id += 1;
-        self.args.session_name = Some(failed.session.clone());
+        if let Some(failed) = &self.restart_recovery {
+            self.args.session_name = Some(failed.session.clone());
+        }
         self.renamed_from = None;
         self.switch_notice = None;
         self.capture_pending = None;
-        let diagnostic = failed.reason.clone();
-        self.restart_recovery = Some(failed);
-        self.begin_reconnecting(&diagnostic, Instant::now());
+        self.begin_reconnecting(diagnostic, now);
     }
 
     /// The reconnect after a failed restart failed or timed out: show the way back instead
@@ -903,6 +988,11 @@ impl App {
             "the native window could not reconnect to {} after a failed restart: {error:#}",
             failed.session
         );
+        if self.sender.is_some() && self.prepared.is_some() {
+            // A remote reconnect staged beside its source (#260) releases that forward
+            // gracefully, as before an exec.
+            self.detach_for_exec(Instant::now() + FORWARD_RELEASE_LIMIT);
+        }
         self.startup_error = Some(failed.reconnect_failed_text(&error, self.paths.log_file()));
         self.error_title = "Yinz: update failed".to_owned();
         self.error_screen = ErrorScreen::ConnectionLost;
@@ -1012,13 +1102,14 @@ impl App {
         } else {
             log_cleanup("refused native resume record", record.discard());
         }
-        self.reconnect_after_restart(request.target, request.original, refusal_text(&error));
+        self.reconnect_after_restart(request.target, request.original, refusal_text(&error), None);
         Ok(())
     }
 
     /// Detach before exec: the source session hears ClientExited before the image is replaced.
     /// A remote window then ends its forward (#260), whose ssh is this process's child and
-    /// would otherwise outlive the exec. It first waits, within [`FORWARD_RELEASE_LIMIT`], for
+    /// would otherwise outlive the exec. A failed restart's reconnect releases a source it
+    /// staged beside the same way. It first waits, within [`FORWARD_RELEASE_LIMIT`], for
     /// the session to close the detached attachment, so ssh has carried the `Restarting` reply
     /// and the detach: killing it with them unsent would leave the coordinator's launch request
     /// unanswered until the server's request window ends. The successor prepares its own.

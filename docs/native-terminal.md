@@ -2188,10 +2188,18 @@ end a launched remote window.
 A lost forward during an update reconnects to the session's name, never to the source's
 `.retired-<operation>` name, which commit ends. A loss while the restart is capturing,
 preparing or held ends the restart, keeps a prepared record for a newer attempt and
-reconnects to the restart target. A failed restart, including a failed exec, reconnects to
-the restart target on HOST through recovery: the same reconnecting overlay, backoff,
-attempt deadline and permanent-failure policy as any lost forward, so an outage that
-outlasts one attempt only delays the reconnect. Every attempt reattaches to the existing
+reconnects to the restart target. A restart refused before exec, while the forward is
+healthy, keeps the window attached to the source while one reconnect attempt to the
+restart target on HOST runs beside it, so the refusal reaches the session and the
+coordinator records `Native client N refused restart`. Esc does not cancel that attempt. If
+it fails transiently, the window detaches from the source, waits for the session to close
+the attachment before ending the forward (as before an exec), and continues through
+recovery. A failed exec, or a forward lost during the restart, reconnects to the restart
+target on HOST through recovery straight away. Recovery uses the same reconnecting overlay,
+backoff, attempt deadline and permanent-failure policy as any lost forward, so an outage
+that outlasts one attempt only delays the reconnect. Only an SSH or forward diagnostic can
+stop recovery as permanent. The restart's own failure text cannot, so an exec denied with
+`Permission denied (os error 13)` still reconnects. Every attempt reattaches to the existing
 session as a participant and never creates one. A successor that cannot promote, or cannot
 prepare its forward at all, falls back to the session on HOST through recovery too, keeping
 the record. Recovery commands for these windows run on the session's host, because run on

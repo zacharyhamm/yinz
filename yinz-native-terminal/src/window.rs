@@ -3862,6 +3862,17 @@ impl App {
             .pending_switch
             .as_ref()
             .and_then(|pending| pending.restart.as_ref())
+            .or_else(|| {
+                // A remote failed restart's reconnect beside its source (#260), borrowed by
+                // field so the scene can use the cache.
+                let staged = self
+                    .pending_switch
+                    .as_ref()
+                    .is_some_and(|pending| pending.attempt.is_some());
+                self.restart_recovery
+                    .as_ref()
+                    .filter(|_| staged && self.sender.is_some())
+            })
         {
             Notice::Text(&failed.overlay)
         } else if let Some(pending) = &self.pending_switch {
@@ -4358,6 +4369,7 @@ impl App {
                         .pending_switch
                         .as_ref()
                         .is_some_and(|pending| pending.restart.is_none())
+                    && self.reconnecting_beside_source().is_none()
                     && let Some(pending) = self.pending_switch.take()
                 {
                     self.retire_updates(pending.id);

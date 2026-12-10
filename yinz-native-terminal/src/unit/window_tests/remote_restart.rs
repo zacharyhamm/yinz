@@ -1,7 +1,8 @@
 //! A `yinz terminal --remote` window as an in-place update participant (#260), over a relayed
 //! stub forward: its opening, its restart record, the forward's release around the exec, its
-//! reconnect after a failed restart (retried with recovery's backoff), a loss while the restart
-//! is held, and recovery while the source is retired.
+//! reconnect after a failed restart (beside a healthy source, or retried with recovery's
+//! backoff once the forward is gone), a loss while the restart is held, and recovery while the
+//! source is retired.
 use super::*;
 use crate::prepared_tests::{stub_ssh, Fixture, Mode};
 use crate::window::restart::{FailedRestart, FORWARD_RELEASE_LIMIT, PREPARE_LIMIT};
@@ -26,14 +27,29 @@ fn launch_env() -> yinz_types::envs::EnvironmentVariables {
 /// participant helpers.
 fn installation(dir: &Path) -> PathBuf {
     let path = dir.join("yinz");
+    write_installation(&path, true);
+    path
+}
+
+/// Write the installation at `path`. Without `remote`, it is an older image that answers the
+/// native probe but not the remote-target probe.
+fn write_installation(path: &Path, remote: bool) {
     let support = yinz_client::update::resume::support_report(true).unwrap();
-    let remote = yinz_client::update::resume::remote_target_support_report(true).unwrap();
+    let target = if remote {
+        let report = yinz_client::update::resume::remote_target_support_report(true).unwrap();
+        format!(
+            r#"if [ "$1" = "{}" ]; then printf '%s\n' '{report}'; exit 0; fi"#,
+            update_client::NATIVE_REMOTE_TARGET_SUPPORT_ARG
+        )
+    } else {
+        String::new()
+    };
     yinz_test_support::write_warm_script(
-        &path,
+        path,
         &format!(
             r#"
 if [ "$1" = "{input}" ]; then printf '%s\n' '{support}'; exit 0; fi
-if [ "$1" = "{target}" ]; then printf '%s\n' '{remote}'; exit 0; fi
+{target}
 input=$(cat)
 case "$input" in
     *'"Publish"'*) printf '{{"Ok":"publish"}}\n' ;;
@@ -41,10 +57,8 @@ case "$input" in
 esac
 "#,
             input = update_client::NATIVE_INPUT_SUPPORT_ARG,
-            target = update_client::NATIVE_REMOTE_TARGET_SUPPORT_ARG,
         ),
     );
-    path
 }
 
 fn refuse_exec(
@@ -54,6 +68,17 @@ fn refuse_exec(
     _: &NativeGrant,
 ) -> anyhow::Error {
     anyhow::Error::new(NativeInputError::ExecFailed(nix::libc::ENOEXEC))
+        .context("exec pinned native resume executable")
+}
+
+/// An exec the kernel denies, as on a `noexec` mount: its reason reads `Permission denied`.
+fn deny_exec(
+    _: &BoundRecord,
+    _: &PinnedExecutable,
+    _: &AttemptTicket,
+    _: &NativeGrant,
+) -> anyhow::Error {
+    anyhow::Error::new(NativeInputError::ExecFailed(nix::libc::EACCES))
         .context("exec pinned native resume executable")
 }
 
@@ -189,6 +214,45 @@ impl Participant {
         }
     }
 
+    /// Replace the published installation with an older image that refuses the remote target,
+    /// so the restart is refused before exec while the forward is healthy.
+    fn refuse_remote_target(&self) {
+        write_installation(&self.executable, false);
+    }
+
+    /// Phase 1 until the window gave up its restart, which it refused before exec.
+    fn refuse_restart(&mut self) {
+        self.send("restart", self.restart());
+        let end = Instant::now() + PREPARE_LIMIT + Duration::from_secs(5);
+        while self.window.app.restart.is_some() {
+            assert!(Instant::now() < end, "the restart never ended");
+            self.window.app.restart_tick(Instant::now());
+            std::thread::park_timeout(Duration::from_millis(2));
+        }
+    }
+
+    /// The refused window stays attached to its source through a healthy forward, so the
+    /// coordinator sees a refusing client, while its reconnect to the restart target on its own
+    /// host is staged beside it.
+    fn beside_source(&self) -> &FailedRestart {
+        let app = &self.window.app;
+        assert!(app.restart.is_none() && app.startup_error.is_none());
+        assert!(
+            app.sender.is_some() && app.prepared.is_some() && !app.recovering(),
+            "the window stays attached to its source"
+        );
+        assert!(
+            !self.window.fixture.reaped(),
+            "the source's forward is still running"
+        );
+        assert!(app.updates.is_some());
+        let pending = app.pending_switch.as_ref().expect("a staged reconnect");
+        assert!(pending.attempt.is_some() && pending.restart.is_none());
+        assert_eq!(pending.destination, "work");
+        app.reconnecting_beside_source()
+            .expect("the reconnect carries the failed restart")
+    }
+
     fn launch(&self) -> ClientRequest {
         ClientRequest::NativeLaunch {
             operation: self.operation.clone(),
@@ -254,6 +318,12 @@ impl Participant {
     fn reconnect_after_refusal(&mut self) -> (String, Fixture, RemotePeer) {
         let expected = self.reconnecting().notice();
         let next = self.refused_attempt();
+        self.reconnect_at(next, expected)
+    }
+
+    /// The attempt due at `next` lands on the restart target as a participant and shows
+    /// `expected`, after one refused attempt.
+    fn reconnect_at(&mut self, next: Instant, expected: String) -> (String, Fixture, RemotePeer) {
         let (replacement, prepared) = Fixture::start(&self.test, Mode::Relay);
         self.replacements.push(Ok(prepared));
         self.window.tick(next);
@@ -430,6 +500,152 @@ fn remote_native_restart_releases_the_forward_within_its_bound_when_the_session_
 }
 
 const LAUNCH_LIMIT_FOR_TESTS: Duration = crate::window::restart::LAUNCH_LIMIT;
+
+#[test]
+fn remote_native_restart_denied_exec_still_reconnects() {
+    const TEST: &str =
+        "window::tests::remote_restart::remote_native_restart_denied_exec_still_reconnects";
+    if stub_ssh() {
+        return;
+    }
+    let mut participant = Participant::attach(TEST);
+    participant.prepare();
+    participant.window.app.exec = deny_exec;
+    let launch = participant.launch();
+    let session = session_end(participant.window.peer.take().unwrap(), true);
+    participant.send("launch", launch);
+    session.join().unwrap();
+    // The reason names an OS `Permission denied`, which is no SSH failure: recovery still tries.
+    assert!(
+        participant
+            .reconnecting()
+            .notice()
+            .contains("Permission denied (os error 13)"),
+        "{}",
+        participant.reconnecting().notice()
+    );
+    let (notice, replacement, peer) = participant.reconnect_after_refusal();
+    assert!(notice.contains("exec-failed"), "{notice}");
+    participant.window.finish();
+    drop(peer);
+    assert!(replacement.reaped());
+}
+
+#[test]
+fn remote_native_restart_refused_before_exec_stays_attached_until_the_reconnect_lands() {
+    const TEST: &str = "window::tests::remote_restart::remote_native_restart_refused_before_exec_stays_attached_until_the_reconnect_lands";
+    if stub_ssh() {
+        return;
+    }
+    let mut participant = Participant::attach(TEST);
+    participant.refuse_remote_target();
+    let (replacement, prepared) = Fixture::start(TEST, Mode::Relay);
+    participant.replacements.push(Ok(prepared));
+    participant.refuse_restart();
+    let reply = participant.reply();
+    assert_eq!(reply.token, "restart");
+    let reason = reply
+        .result
+        .expect_err("the older image refuses the restart");
+    assert!(reason.starts_with("unsupported-remote-target"), "{reason}");
+    let expected = participant.beside_source().notice();
+    participant
+        .window
+        .press(Key::Named(NamedKey::Escape), ModifiersState::empty(), false);
+    assert!(
+        participant
+            .window
+            .app
+            .reconnecting_beside_source()
+            .is_some(),
+        "Esc cannot cancel the window's way off the retired source"
+    );
+    let mut peer = RemotePeer::new(replacement.accept_peer());
+    let assets = peer.opened_assets(&participant.window.app.paints);
+    assert_eq!(
+        assets.native_participant,
+        Some(update_client::NATIVE_PARTICIPANT_REVISION),
+        "the reconnect opens as a participant"
+    );
+    peer.send(advertisement(Some(
+        yinz_types::render_negotiation::REVISION,
+    )));
+    participant.window.pump("the replacement's offer", |app| {
+        app.pending_switch
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.handshake, session::Handshake::Offered(..)))
+    });
+    peer.select();
+    peer.send(destination_frame());
+    participant.window.pump("the reconnect's adoption", |app| {
+        app.pending_switch.is_none()
+    });
+    // Only the adoption detached the source, after its refusal was sent.
+    let source = participant.peer();
+    loop {
+        match source.recv() {
+            ClientToServerMsg::ClientExited => break,
+            ClientToServerMsg::UpdateReply(reply) => panic!("unexpected reply {reply:?}"),
+            _ => {},
+        }
+    }
+    let app = &participant.window.app;
+    assert_eq!(*participant.replacements.names.lock().unwrap(), ["work"]);
+    assert!(app.startup_error.is_none() && app.restart_recovery.is_none());
+    assert!(!app.recovering() && app.updates.is_some());
+    assert_eq!(app.switch_notice.as_deref(), Some(expected.as_str()));
+    assert!(
+        participant.window.fixture.reaped(),
+        "the source's forward ended with the adoption"
+    );
+    participant.window.finish();
+    drop(peer);
+    assert!(replacement.reaped());
+}
+
+#[test]
+fn remote_native_restart_refused_before_exec_leaves_its_source_gracefully_and_retries() {
+    const TEST: &str = "window::tests::remote_restart::remote_native_restart_refused_before_exec_leaves_its_source_gracefully_and_retries";
+    if stub_ssh() {
+        return;
+    }
+    let mut participant = Participant::attach(TEST);
+    participant.refuse_remote_target();
+    // The first reconnect attempt is refused, a transient failure.
+    let session = session_end(participant.window.peer.take().unwrap(), true);
+    participant.refuse_restart();
+    let expected = participant.beside_source().notice();
+    participant
+        .window
+        .pump("the refused attempt", |app| app.pending_switch.is_none());
+    let (replies, _peer) = session.join().unwrap();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    let (token, result) = &replies[0];
+    assert_eq!(token, "restart");
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|reason| reason.starts_with("unsupported-remote-target")),
+        "the refusal reached the session before the detach: {result:?}"
+    );
+    assert!(
+        participant.window.fixture.reaped(),
+        "the source's forward was released once the session closed"
+    );
+    assert_eq!(participant.reconnecting().notice(), expected);
+    let next = participant
+        .window
+        .app
+        .recovery
+        .as_ref()
+        .and_then(|recovery| recovery.reconnecting.as_ref()?.next_retry)
+        .expect("the next attempt waits out its backoff");
+    let (notice, replacement, peer) = participant.reconnect_at(next, expected);
+    assert!(notice.contains("unsupported-remote-target"), "{notice}");
+    participant.window.finish();
+    drop(peer);
+    assert!(replacement.reaped());
+}
 
 #[test]
 fn remote_native_restart_lost_while_held_keeps_the_record_and_reconnects_to_the_target() {
