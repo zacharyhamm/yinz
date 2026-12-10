@@ -3452,7 +3452,7 @@ fn assert_reload_recovers(absolute: bool, by_url: bool) {
     let cache = crate::test_env::test_paths()
         .cache_dir()
         .to_path_buf()
-        .join(Url::from(&config.location).to_string())
+        .join(yinz_runtime::plugin_location::location_url(&config.location).to_string())
         .join("plugin_cache");
     context.plugin_own_cache_dir = cache.clone();
     std::fs::create_dir_all(&cache).unwrap();
@@ -6483,7 +6483,10 @@ fn background_storage_preserves_initial_owner_on_reload() {
             .unwrap();
         }
         let mut reloaded_source = source.clone();
-        let owner = Url::from(&RunPluginLocation::File(source.canonicalize().unwrap())).to_string();
+        let owner = yinz_runtime::plugin_location::location_url(&RunPluginLocation::File(
+            source.canonicalize().unwrap(),
+        ))
+        .to_string();
         let namespace = yinz_storage::plugin_data_store::private_namespace(&owner);
         let store = test.bridge.data_access.plugin_data();
         store

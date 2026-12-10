@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 use yinz_runtime::errors::prelude::*;
+use yinz_runtime::plugin_location::validate_git_plugin;
 use yinz_types::input::git_plugin::{GitPlugin, GitRevision};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -86,7 +87,7 @@ fn git(directory: Option<&Path>, args: &[&str], cancel: &AtomicBool) -> Result<S
 }
 
 fn entrypoint(root: &Path, plugin: &GitPlugin, commit: Option<String>) -> Result<InstalledPlugin> {
-    plugin.validate().map_err(|e| anyhow!(e))?;
+    validate_git_plugin(plugin).map_err(|e| anyhow!(e))?;
     let root = root.canonicalize().context("resolve repository root")?;
     let entrypoint = root
         .join(&plugin.entrypoint)
@@ -110,7 +111,7 @@ fn entrypoint(root: &Path, plugin: &GitPlugin, commit: Option<String>) -> Result
 
 /// Read the selected commit without Git, locking, fetching or creating directories.
 pub fn status(data_dir: &Path, plugin: &GitPlugin) -> Result<Option<InstalledPlugin>> {
-    plugin.validate().map_err(|e| anyhow!(e))?;
+    validate_git_plugin(plugin).map_err(|e| anyhow!(e))?;
     if plugin.is_local() {
         return entrypoint(Path::new(&plugin.repo), plugin, None).map(Some);
     }
@@ -155,7 +156,7 @@ pub fn install(
     update: bool,
     cancel: &AtomicBool,
 ) -> Result<InstalledPlugin> {
-    plugin.validate().map_err(|e| anyhow!(e))?;
+    validate_git_plugin(plugin).map_err(|e| anyhow!(e))?;
     check_cancel(cancel)?;
     if plugin.is_local() {
         return entrypoint(Path::new(&plugin.repo), plugin, None);

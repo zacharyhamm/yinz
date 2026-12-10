@@ -312,3 +312,79 @@ fn fixed_size_pane_splits_its_space_among_flexible_children() {
         );
     }
 }
+
+#[cfg(unix)]
+mod file_locations {
+    use super::*;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    fn serialized(path: &Path) -> String {
+        RunPlugin {
+            location: RunPluginLocation::File(path.to_owned()),
+            ..Default::default()
+        }
+        .location_for_serialization()
+    }
+
+    #[test]
+    fn file_locations_match_url_from_file_path() {
+        let paths = [
+            "/",
+            "/a b/c#d?e%f.scm",
+            "/tmp/ü/ñ.scm",
+            "/tmp/日本 copy #?%23/main.scm",
+            "/a//b/./c/../d/",
+            "/a/./b",
+            "/a/..",
+            "/trailing/",
+            "/a\\b`{}\"<>\t\r\n\u{7f}.scm",
+            "/x/~y:z;@&=+$,!'()*[]|^.scm",
+            "/percent%20.scm",
+            "/hash#.scm",
+            "/query?.scm",
+        ];
+        for path in paths {
+            let path = Path::new(path);
+            let expected = url::Url::from_file_path(path).unwrap().to_string();
+            assert_eq!(serialized(path), expected, "{path:?}");
+        }
+        let raw = Path::new(OsStr::from_bytes(b"/tmp/bad\xff\xfe name.scm"));
+        assert_eq!(
+            serialized(raw),
+            url::Url::from_file_path(raw).unwrap().to_string()
+        );
+    }
+
+    #[test]
+    fn relative_and_missing_file_locations_keep_their_fallbacks() {
+        let relative = Path::new("rel/x #?.scm");
+        assert!(url::Url::from_file_path(relative).is_err());
+        assert_eq!(serialized(relative), "file:rel/x #?.scm");
+
+        let missing = RunPlugin {
+            location: RunPluginLocation::File("/yinz-missing-452/keys.scm".into()),
+            relative_path: Some("keys.scm".into()),
+            ..Default::default()
+        };
+        assert_eq!(missing.location_for_serialization(), "file:keys.scm");
+
+        let existing = RunPlugin {
+            location: RunPluginLocation::File("/".into()),
+            relative_path: Some("root".into()),
+            ..Default::default()
+        };
+        assert_eq!(existing.location_for_serialization(), "file:///");
+
+        let declared = RunPlugin {
+            location: RunPluginLocation::File("/canonical/a.scm".into()),
+            declared_path: Some("/declared/a b.scm".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            declared.location_for_serialization(),
+            url::Url::from_file_path("/declared/a b.scm")
+                .unwrap()
+                .to_string()
+        );
+    }
+}

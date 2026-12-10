@@ -12,7 +12,6 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
 };
-use url::Url;
 use yinz_core::geometry::{PercentOrFixed, SplitDirection, SplitSize};
 use yinz_core::internal_ids::TabPosition;
 use yinz_core::pane_size::{Dimension, PaneGeom, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
@@ -448,6 +447,52 @@ pub struct RunPlugin {
     pub declared_path: Option<PathBuf>,
 }
 
+/// The bytes `url` percent-encodes in a `file:` path segment (its `SPECIAL_PATH_SEGMENT` set).
+#[cfg(unix)]
+const FILE_PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'<')
+    .add(b'>')
+    .add(b'`')
+    .add(b'#')
+    .add(b'?')
+    .add(b'{')
+    .add(b'}')
+    .add(b'/')
+    .add(b'%')
+    .add(b'\\');
+
+/// The `file://` URL of an absolute path, spelled as `url::Url::from_file_path` spells it on Unix.
+/// `None` for a relative path.
+#[cfg(unix)]
+fn file_url(path: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut url = String::from("file://");
+    let mut empty = true;
+    for component in path.components().skip(1) {
+        empty = false;
+        url.push('/');
+        url.extend(percent_encoding::percent_encode(
+            component.as_os_str().as_bytes(),
+            FILE_PATH_SEGMENT,
+        ));
+    }
+    if empty {
+        url.push('/');
+    }
+    Some(url)
+}
+
+/// Yinz builds only for Unix; elsewhere a file location keeps its `file:<path>` spelling.
+#[cfg(not(unix))]
+fn file_url(_path: &Path) -> Option<String> {
+    None
+}
+
 impl RunPlugin {
     /// Keep plugin-directory fallback when the cwd-resolved file is confirmed missing.
     pub fn location_for_serialization(&self) -> String {
@@ -458,9 +503,7 @@ impl RunPlugin {
             {
                 return format!("file:{}", relative_path.display());
             }
-            return Url::from_file_path(path)
-                .map(|url| url.to_string())
-                .unwrap_or_else(|_| format!("file:{}", path.display()));
+            return file_url(path).unwrap_or_else(|| format!("file:{}", path.display()));
         }
         self.location.display()
     }
@@ -699,20 +742,6 @@ impl RunPluginLocation {
             RunPluginLocation::Yinz(plugin_tag) => format!("yinz:{}", plugin_tag),
             RunPluginLocation::Git(plugin) => plugin.descriptor(),
         }
-    }
-}
-
-impl From<&RunPluginLocation> for Url {
-    fn from(location: &RunPluginLocation) -> Self {
-        let url = match location {
-            RunPluginLocation::File(path) => format!(
-                "file:{}",
-                path.clone().into_os_string().into_string().unwrap()
-            ),
-            RunPluginLocation::Yinz(tag) => format!("yinz:{}", tag),
-            RunPluginLocation::Git(plugin) => plugin.descriptor(),
-        };
-        Self::parse(&url).unwrap()
     }
 }
 

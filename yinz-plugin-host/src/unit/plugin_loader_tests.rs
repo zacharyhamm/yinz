@@ -100,7 +100,7 @@ fn loading_context_uses_canonical_file_identity_for_storage_and_cache() {
     let link = relative.with_file_name("linked.scm");
     std::os::unix::fs::symlink(&absolute, &link).unwrap();
     let location = RunPluginLocation::File(absolute.clone());
-    let owner = Url::from(&location);
+    let owner = yinz_runtime::plugin_location::location_url(&location);
     let cache = crate::test_env::test_paths()
         .cache_dir()
         .to_path_buf()
@@ -196,7 +196,8 @@ fn unload_during_initialization_cannot_publish_or_resurrect_metadata() {
         let mut test = TestBridge::new();
         let context = test.context(1, 1, SOURCE);
         let id = context.plugin_id;
-        let url = Url::from(&context.plugin_config.location).to_string();
+        let url = yinz_runtime::plugin_location::location_url(&context.plugin_config.location)
+            .to_string();
         let path = context.plugin_own_data_dir.clone();
         test.bridge.loading_plugins.insert((id, run_plugin()));
         let held = HeldLoad::start(&test, context);

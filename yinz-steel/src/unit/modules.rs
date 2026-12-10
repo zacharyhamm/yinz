@@ -355,7 +355,10 @@ fn repository_and_embedded_targets_retain_source_identity() {
     .unwrap()
     .with_location(RunPluginLocation::Git(repository.clone()));
     assert_eq!(sources.location().unwrap(), repository.descriptor());
-    let resolved = GitPlugin::from_descriptor(&sources.resolve("./finder.scm").unwrap()).unwrap();
+    let resolved = yinz_runtime::plugin_location::git_plugin_from_descriptor(
+        &sources.resolve("./finder.scm").unwrap(),
+    )
+    .unwrap();
     assert_eq!(resolved.repo, repository.repo);
     assert_eq!(resolved.revision, repository.revision);
     assert_eq!(resolved.entrypoint, Path::new("plugins/finder.scm"));

@@ -10,11 +10,11 @@ fn scheme_repository_entrypoints_preserve_their_extension_and_boundary() {
             revision: None,
         };
         assert_eq!(
-            GitPlugin::from_descriptor(&plugin.descriptor()).unwrap(),
+            git_plugin_from_descriptor(&plugin.descriptor()).unwrap(),
             plugin
         );
         plugin.entrypoint = format!("../main.{extension}").into();
-        assert!(plugin.validate().is_err());
+        assert!(validate_git_plugin(&plugin).is_err());
     }
 }
 
@@ -43,7 +43,7 @@ fn git_plugin_descriptors_serialize_and_preserve_identity() {
             location
         );
         assert_eq!(
-            GitPlugin::from_descriptor(&plugin.descriptor()).unwrap(),
+            git_plugin_from_descriptor(&plugin.descriptor()).unwrap(),
             plugin
         );
     }
@@ -177,7 +177,7 @@ fn git_plugin_descriptor_parsing_matches_the_recorded_url_behaviour() {
     ];
     for (descriptor, expected) in cases {
         assert_eq!(
-            GitPlugin::from_descriptor(descriptor),
+            git_plugin_from_descriptor(descriptor),
             expected,
             "{descriptor}"
         );
@@ -207,7 +207,11 @@ fn git_remote_validation_matches_the_recorded_url_behaviour() {
         ("", Err("repo must be a nonempty path or Git remote")),
     ];
     for (repo, expected) in cases {
-        assert_eq!(git(repo, "main.scm", None).validate(), expected, "{repo}");
+        assert_eq!(
+            validate_git_plugin(&git(repo, "main.scm", None)),
+            expected,
+            "{repo}"
+        );
     }
 }
 

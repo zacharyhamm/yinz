@@ -385,7 +385,7 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
             },
         )
         .unwrap();
-        env.data_owner = url::Url::from(&env.plugin_config.location);
+        env.data_owner = yinz_runtime::plugin_location::location_url(&env.plugin_config.location);
         if name == "web" {
             env.web = crate::web_host::WebHost::new(Some(site.clone()));
             env.web.set_target(Some(env.plugin_id));

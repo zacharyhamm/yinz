@@ -513,7 +513,7 @@ fn steel_git_plugins_pin_imports_workers_and_attached_clients_until_reload() {
     harness.rendered("two two two one");
     // The source, not the selected path, remains the permission and private-data identity.
     let location = RunPluginLocation::Git(source);
-    let identity = url::Url::from(&location).to_string();
+    let identity = yinz_runtime::plugin_location::location_url(&location).to_string();
     assert!(!identity.contains(first.root.to_str().unwrap()));
     let permissions = yinz_config::permission::PermissionCache::from_path(
         harness.directory.path().join("permissions.kdl"),

@@ -186,7 +186,7 @@ fn copied_plugins_keep_their_root_and_reject_unconfined_descriptors() {
     let copied = controller
         .copy_plugin(&mut source, "日本 copy #?%23")
         .unwrap();
-    let plugin = GitPlugin::from_descriptor(&copied).unwrap();
+    let plugin = yinz_runtime::plugin_location::git_plugin_from_descriptor(&copied).unwrap();
     let repository = home.join("日本 copy #?%23");
     assert_eq!(plugin.repo, repository.to_str().unwrap());
     assert_eq!(plugin.entrypoint, Path::new("src/main.scm"));

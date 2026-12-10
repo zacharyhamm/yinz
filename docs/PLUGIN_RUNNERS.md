@@ -495,14 +495,15 @@ location names it explicitly. There is no automatic discovery.
   `entrypoint "plugin.kdl"` or `entrypoint "tools/plugin.kdl"`. The manifest's
   directory is the plugin root.
 - An unspecified git entrypoint keeps today's `main.scm` default, applied at
-  parse time (`yinz-config/src/kdl/plugin_aliases.rs`,
-  `yinz-layout-types/src/git_plugin.rs`). Existing aliases, their descriptors and
-  plugin identities are unchanged. A repository containing both `plugin.kdl` and
-  `main.scm` loads as Steel unless the alias names `plugin.kdl`. An explicitly
-  configured entrypoint always wins.
-- #405 widens the entrypoint gates (`GitPlugin::validate`, the git installer's
-  entrypoint check, `is_script_plugin`, `PluginConfig::from_run_plugin`) to
-  accept a file named exactly `plugin.kdl` alongside Scheme files.
+  parse time (`yinz-config/src/kdl/plugin_aliases.rs`, and
+  `git_plugin_from_descriptor` in `yinz-plugin-location/src/git_plugin.rs`).
+  Existing aliases, their descriptors and plugin identities are unchanged. A
+  repository containing both `plugin.kdl` and `main.scm` loads as Steel unless
+  the alias names `plugin.kdl`. An explicitly configured entrypoint always wins.
+- #405 widens the entrypoint gates (`validate_git_plugin` in
+  `yinz-plugin-location/src/git_plugin.rs`, the git installer's entrypoint
+  check, `is_script_plugin`, `PluginConfig::from_run_plugin`) to accept a file
+  named exactly `plugin.kdl` alongside Scheme files.
 
 Owners: #403 (manifest parsing), #405 (location resolution and extension gates),
 #406 (manifest loading).

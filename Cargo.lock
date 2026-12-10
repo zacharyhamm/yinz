@@ -7323,6 +7323,8 @@ dependencies = [
 name = "yinz-layout-types"
 version = "0.1.2-alpha.38"
 dependencies = [
+ "form_urlencoded",
+ "percent-encoding",
  "serde",
  "serde_json",
  "thiserror 2.0.19",

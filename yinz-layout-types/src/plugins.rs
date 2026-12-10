@@ -80,21 +80,23 @@ impl PluginAliases {
 }
 
 use std::path::PathBuf;
-use url::Url;
 #[derive(thiserror::Error, Debug, PartialEq)]
 pub enum PluginsConfigError {
     #[error("Duplication in plugin tag names is not allowed: '{}'", String::from(.0.clone()))]
     DuplicatePlugins(PluginTag),
     #[error("Invalid repository plugin: {0}")]
     InvalidRepository(String),
-    #[error("Failed to parse url: {0:?}")]
-    InvalidUrl(#[from] url::ParseError),
+    /// The `url::ParseError` variant name.
+    #[error("Failed to parse url: {0}")]
+    InvalidUrl(String),
+    /// The URL in its normalized serialization.
     #[error("Only 'file:', 'yinz:' and 'git://plugin' locations are supported for plugin lookup. '{0}' does not match any of them.")]
-    InvalidUrlScheme(Url),
+    InvalidUrlScheme(String),
     #[error("Could not find plugin at the path: '{0:?}'")]
     InvalidPluginLocation(PathBuf),
+    /// The URL in its normalized serialization.
     #[error("remote plugins are not supported ('{0}'): load a local plugin with file:<path>")]
-    RemotePluginUnsupported(Url),
+    RemotePluginUnsupported(String),
     #[error("Lua plugins are no longer supported ({0}); migrate to Steel Scheme")]
     UnsupportedLuaPlugin(String),
 }

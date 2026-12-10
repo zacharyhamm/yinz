@@ -7,6 +7,32 @@ use yinz_layout_types::{
     },
     plugins::{PluginAliases, PluginTag, PluginsConfigError},
 };
+
+mod git_plugin;
+pub use git_plugin::{git_plugin_from_descriptor, validate_git_plugin};
+
+/// The URL a plugin location names; the host keys plugin data and identities by it.
+///
+/// # Panics
+///
+/// Panics if a file location's path is not valid UTF-8.
+pub fn location_url(location: &RunPluginLocation) -> Url {
+    let url = match location {
+        RunPluginLocation::File(path) => format!(
+            "file:{}",
+            path.clone().into_os_string().into_string().unwrap()
+        ),
+        RunPluginLocation::Yinz(tag) => format!("yinz:{}", tag),
+        RunPluginLocation::Git(plugin) => plugin.descriptor(),
+    };
+    Url::parse(&url).unwrap()
+}
+
+/// Render a URL parse failure as before, with the error's variant name.
+fn invalid_url(error: url::ParseError) -> PluginsConfigError {
+    PluginsConfigError::InvalidUrl(format!("{error:?}"))
+}
+
 pub fn run_plugin_or_alias_from_url(
     url: &str,
     configuration: &Option<BTreeMap<String, String>>,
@@ -106,11 +132,11 @@ fn parse_location(
             location.to_owned(),
         ));
     }
-    let url = url?;
+    let url = url.map_err(invalid_url)?;
     match url.scheme() {
         "git" => Ok(RunPlugin {
             location: RunPluginLocation::Git(
-                yinz_layout_types::git_plugin::GitPlugin::from_descriptor(location)
+                git_plugin_from_descriptor(location)
                     .map_err(|e| PluginsConfigError::InvalidRepository(e.into()))?,
             ),
             ..Default::default()
@@ -168,8 +194,8 @@ fn parse_location(
         // Plugins are never downloaded. Refuse remote urls here, everywhere a plugin url is
         // read (config, layouts, hooks, the CLI and a plugin loading another), rather than
         // letting them fall through to an alias lookup that names nothing.
-        "https" | "http" => Err(PluginsConfigError::RemotePluginUnsupported(url)),
-        _ => Err(PluginsConfigError::InvalidUrlScheme(url)),
+        "https" | "http" => Err(PluginsConfigError::RemotePluginUnsupported(url.to_string())),
+        _ => Err(PluginsConfigError::InvalidUrlScheme(url.to_string())),
     }
 }
 /// Refresh an incoming launch request without changing identities of running instances.
@@ -227,7 +253,8 @@ pub fn resolve_repository_path(
         ));
     }
     if plugin.repo.starts_with("file:") {
-        if Url::parse(&plugin.repo)?
+        if Url::parse(&plugin.repo)
+            .map_err(invalid_url)?
             .host_str()
             .is_some_and(|host| host != "localhost")
         {
@@ -249,9 +276,7 @@ pub fn resolve_repository_path(
         let path = expand_plugin_path(PathBuf::from(&plugin.repo));
         plugin.repo = base.join(path).to_string_lossy().into_owned();
     }
-    plugin
-        .validate()
-        .map_err(|e| PluginsConfigError::InvalidRepository(e.into()))
+    validate_git_plugin(plugin).map_err(|e| PluginsConfigError::InvalidRepository(e.into()))
 }
 
 #[cfg(test)]

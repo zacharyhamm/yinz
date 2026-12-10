@@ -18,7 +18,7 @@ fn reload_metadata_lookup_needs_no_guest_and_deduplicates_clients() {
                 PluginId::new(id),
                 super::PluginMetadata {
                     config: config.clone(),
-                    data_owner: url::Url::from(&config.location),
+                    data_owner: yinz_runtime::plugin_location::location_url(&config.location),
                     resolved_source_path: Some(resolved.clone()),
                     cache_dir: "/cache".into(),
                     cwd: "/cwd".into(),

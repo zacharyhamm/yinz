@@ -314,7 +314,8 @@ impl LoadingContext {
                 paths
                     .cache_dir()
                     .join(make_plugin_url_path_safe(
-                        Url::from(&plugin_config.location).to_string(),
+                        yinz_runtime::plugin_location::location_url(&plugin_config.location)
+                            .to_string(),
                     ))
                     .join("plugin_cache")
             });
@@ -336,7 +337,9 @@ impl LoadingContext {
             data_owner = previous
                 .as_ref()
                 .map(|metadata| metadata.data_owner.clone())
-                .unwrap_or_else(|| Url::from(&plugin_config.location));
+                .unwrap_or_else(|| {
+                    yinz_runtime::plugin_location::location_url(&plugin_config.location)
+                });
             let resolved_source_path = previous.and_then(|metadata| metadata.resolved_source_path);
             plugin_map.remember_plugin(
                 plugin_id,

@@ -367,7 +367,7 @@ impl Controller {
             bail!("integration test requires a shipped builtin: {path}");
         }
         if path.starts_with("git:") {
-            let mut plugin = yinz_types::input::git_plugin::GitPlugin::from_descriptor(path)
+            let mut plugin = yinz_runtime::plugin_location::git_plugin_from_descriptor(path)
                 .map_err(anyhow::Error::msg)?;
             let home = self
                 .root
@@ -956,7 +956,7 @@ impl Controller {
                     yinz_runtime::plugin_location::parse_plugin_location(&location, None)
                         .map_err(|error| anyhow!(error))?;
                 // Match production's existing private namespace serialization.
-                let location = url::Url::from(&location);
+                let location = yinz_runtime::plugin_location::location_url(&location);
                 let namespace =
                     yinz_storage::plugin_data_store::private_namespace(location.as_ref());
                 let request = yinz_types::plugin_data::FetchRequest::entity(

@@ -6574,7 +6574,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::RunPluginLoc
             x if x == ProtoRunPluginLocation::Git as i32 => {
                 if let LocationData::GitDescriptor(value) = location_data {
                     Ok(Self::Git(
-                        yinz_types::input::git_plugin::GitPlugin::from_descriptor(&value)
+                        yinz_runtime::plugin_location::git_plugin_from_descriptor(&value)
                             .map_err(|e| anyhow!(e))?,
                     ))
                 } else {
