@@ -75,6 +75,13 @@ name = "clipboard_lease_fixture"
 path = "examples/clipboard_lease_fixture/main.rs"
 required-features = ["native-terminal"]
 
+[[example]]
+# Test-only shim installation for the real-process native restart tests (#428):
+# src/unit/native_restart.rs and src/unit/native_terminal/restart_desktop.rs.
+name = "native_restart"
+path = "examples/native_restart/main.rs"
+required-features = ["native-terminal"]
+
 [[test]]
 name = "agent_report"
 path = "src/tests/agent_report.rs"

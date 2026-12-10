@@ -45,8 +45,110 @@ pub(super) enum Stage {
         transition: NativeTransition,
         deadline: Instant,
     },
+    /// A fixture's closed consume gate holds the request back without a decision deadline.
+    /// The loop stays live: the authority poll runs and server messages are handled.
+    #[cfg(feature = "attachment-test-support")]
+    Deferred { transition: NativeTransition },
     /// Retired, or relinquished after a refusal.
     Settled { retired: bool },
+}
+
+/// Test-only ordering points and observations of a successor (#428). Compiled only with
+/// `attachment-test-support`, which release builds never enable, and armed only by explicit
+/// calls from test or fixture code: no environment variable or argument of the shipped binary
+/// arms them. Unarmed, every point is a no-op and the production path is unchanged.
+#[cfg(feature = "attachment-test-support")]
+pub(crate) mod hooks {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Mutex;
+    use yinz_types::update_client::NativeTransition;
+
+    /// Where a blocking hold stops the successor. Nothing of the window runs while it is held,
+    /// so a fixture holds only a process it will kill or whose loop it does not need.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HoldPoint {
+        /// After the record was consumed, before the Activate request or the retire.
+        AfterConsume,
+        /// After the leased publisher was adopted, before the retire and lease close.
+        AfterActivate,
+    }
+
+    /// What a successor did, in order.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Observed {
+        /// The promoted attachment's first frame was applied; deciding starts.
+        Promoted,
+        /// The closed consume gate deferred the Consume request.
+        Deferred,
+        /// The request for this transition was sent.
+        Requested(NativeTransition),
+        /// The destination decided: `None` authorized it, otherwise the refusal token.
+        Decision {
+            transition: NativeTransition,
+            refusal: Option<&'static str>,
+        },
+        /// The record was consumed.
+        Consumed,
+        /// The consumed record was retired; `complete` when nothing of it was kept.
+        Retired { complete: bool },
+        /// The successor let go of its input and lease without retiring.
+        Relinquished { why: String },
+        /// Before promotion: the successor fell back to an ordinary attachment.
+        Fallback { error: String },
+    }
+
+    const UNARMED: u8 = 0;
+    const CLOSED: u8 = 1;
+    const OPEN: u8 = 2;
+    static GATE: AtomicU8 = AtomicU8::new(UNARMED);
+    static HOLD: Mutex<Option<fn(HoldPoint)>> = Mutex::new(None);
+    static OBSERVER: Mutex<Option<fn(&Observed)>> = Mutex::new(None);
+
+    /// Defer every later successor's Consume request until [`open_consume_gate`].
+    pub fn arm_consume_gate() {
+        GATE.store(CLOSED, Ordering::SeqCst);
+    }
+
+    /// Let a deferred successor ask to consume on its next tick.
+    pub fn open_consume_gate() {
+        GATE.store(OPEN, Ordering::SeqCst);
+    }
+
+    pub(in crate::window) fn consume_gate_closed() -> bool {
+        GATE.load(Ordering::SeqCst) == CLOSED
+    }
+
+    /// Call `hold` at each [`HoldPoint`]; it returns when the successor may continue.
+    pub fn set_hold(hold: fn(HoldPoint)) {
+        *HOLD.lock().unwrap_or_else(|error| error.into_inner()) = Some(hold);
+    }
+
+    pub(in crate::window) fn hold(point: HoldPoint) {
+        let hold = *HOLD.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(hold) = hold {
+            hold(point);
+        }
+    }
+
+    /// Call `observe` for each [`Observed`] step.
+    pub fn set_observer(observe: fn(&Observed)) {
+        *OBSERVER.lock().unwrap_or_else(|error| error.into_inner()) = Some(observe);
+    }
+
+    pub(in crate::window) fn observe(event: Observed) {
+        let observe = *OBSERVER.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(observe) = observe {
+            observe(&event);
+        }
+    }
+}
+
+/// Report a step to an armed fixture observer; nothing in production builds.
+macro_rules! observe {
+    ($event:expr) => {
+        #[cfg(feature = "attachment-test-support")]
+        hooks::observe($event);
+    };
 }
 
 impl Successor {
@@ -106,6 +208,21 @@ fn recovery(reason: NativeTransitionRefusal) -> &'static str {
     }
 }
 
+/// A promoted successor's first stage: deciding Consume, unless a test armed the consume
+/// deferral (#428).
+fn first_stage(now: Instant) -> Stage {
+    #[cfg(feature = "attachment-test-support")]
+    if hooks::consume_gate_closed() {
+        return Stage::Deferred {
+            transition: NativeTransition::Consume,
+        };
+    }
+    Stage::Deciding {
+        transition: NativeTransition::Consume,
+        deadline: now + DECISION_LIMIT,
+    }
+}
+
 impl App {
     /// Start deciding after the promoted attachment's first frame: ask to consume.
     pub(super) fn start_successor(
@@ -116,18 +233,22 @@ impl App {
     ) {
         let binding = input.binding();
         let now = Instant::now();
+        observe!(hooks::Observed::Promoted);
+        let stage = first_stage(now);
+        let deciding = matches!(stage, Stage::Deciding { .. });
         self.successor = Some(Successor {
             operation: binding.operation,
             original: binding.source_client,
             grant,
             holder: Holder::Input(input),
             lease,
-            stage: Stage::Deciding {
-                transition: NativeTransition::Consume,
-                deadline: now + DECISION_LIMIT,
-            },
+            stage,
             next_check: now + AUTHORITY_POLL,
         });
+        if !deciding {
+            observe!(hooks::Observed::Deferred);
+            return;
+        }
         self.request_transition(NativeTransition::Consume);
     }
 
@@ -152,8 +273,11 @@ impl App {
                     .map_err(session::mark_send_failure)
                     .context("send native transition request")
             });
-        if let Err(error) = sent {
-            self.successor_stopped(&format!("{error:#}"));
+        match sent {
+            Ok(()) => {
+                observe!(hooks::Observed::Requested(transition));
+            },
+            Err(error) => self.successor_stopped(&format!("{error:#}")),
         }
     }
 
@@ -174,6 +298,10 @@ impl App {
             );
             return;
         }
+        observe!(hooks::Observed::Decision {
+            transition,
+            refusal: decision.result.err().map(NativeTransitionRefusal::token),
+        });
         if let Err(reason) = decision.result {
             self.successor_refused(reason);
             return;
@@ -198,6 +326,9 @@ impl App {
             bail!("the native successor holds no input to consume");
         };
         successor.holder = Holder::Admitted(input.consume()?);
+        observe!(hooks::Observed::Consumed);
+        #[cfg(feature = "attachment-test-support")]
+        hooks::hold(hooks::HoldPoint::AfterConsume);
         if successor.leased() {
             successor.stage = Stage::Deciding {
                 transition: NativeTransition::Activate,
@@ -233,6 +364,8 @@ impl App {
         let handle = provisional.activate(desktop.context.clone())?;
         clipboard.adopt(handle, desktop.context);
         drop(clipboard);
+        #[cfg(feature = "attachment-test-support")]
+        hooks::hold(hooks::HoldPoint::AfterActivate);
         self.retire_successor();
         Ok(())
     }
@@ -257,6 +390,9 @@ impl App {
             } else {
                 log::warn!("kept part of the retired native resume record: {outcome:?}");
             }
+            observe!(hooks::Observed::Retired {
+                complete: outcome.complete()
+            });
         }
         successor.stage = Stage::Settled { retired: true };
         #[cfg(target_os = "linux")]
@@ -276,20 +412,27 @@ impl App {
             reason.token(),
             recovery(reason)
         );
-        self.settle_unretired();
+        self.settle_unretired(reason.token());
     }
 
     fn successor_stopped(&mut self, why: &str) {
         log::warn!(
             "the native successor stopped deciding: {why}; the record stays for a newer attempt"
         );
-        self.settle_unretired();
+        self.settle_unretired(why);
     }
 
-    fn settle_unretired(&mut self) {
+    #[cfg_attr(
+        not(feature = "attachment-test-support"),
+        expect(unused_variables, reason = "only a fixture observer reads why")
+    )]
+    fn settle_unretired(&mut self, why: &str) {
         if let Some(successor) = self.successor.as_mut() {
             successor.release();
             successor.stage = Stage::Settled { retired: false };
+            observe!(hooks::Observed::Relinquished {
+                why: why.to_owned()
+            });
         }
         #[cfg(target_os = "linux")]
         if let Ok(mut clipboard) = self.clipboard.lock() {
@@ -302,14 +445,27 @@ impl App {
         let Some(successor) = self.successor.as_mut() else {
             return;
         };
-        let Stage::Deciding {
-            transition,
-            deadline,
-        } = successor.stage
-        else {
-            return;
+        let deadline = match successor.stage {
+            Stage::Deciding {
+                transition,
+                deadline,
+            } => Some((transition, deadline)),
+            #[cfg(feature = "attachment-test-support")]
+            Stage::Deferred { transition } if !hooks::consume_gate_closed() => {
+                successor.stage = Stage::Deciding {
+                    transition,
+                    deadline: now + DECISION_LIMIT,
+                };
+                self.request_transition(transition);
+                return;
+            },
+            #[cfg(feature = "attachment-test-support")]
+            Stage::Deferred { .. } => None,
+            Stage::Settled { .. } => return,
         };
-        if now >= deadline {
+        if let Some((transition, deadline)) = deadline
+            && now >= deadline
+        {
             self.successor_stopped(&format!("no {transition:?} decision arrived in time"));
             return;
         }
@@ -329,6 +485,11 @@ impl App {
                 .successor
                 .as_ref()
                 .map(|successor| deadline.min(successor.next_check)),
+            #[cfg(feature = "attachment-test-support")]
+            Stage::Deferred { .. } => self
+                .successor
+                .as_ref()
+                .map(|successor| successor.next_check),
             Stage::Settled { .. } => None,
         }
     }
@@ -381,6 +542,9 @@ impl App {
         let identity = reopen.bound_identity();
         let original = identity.as_ref().map(|(_, _, original)| *original);
         let name = reopen.name().to_owned();
+        observe!(hooks::Observed::Fallback {
+            error: format!("{error:#}")
+        });
         reopen.abandon();
         #[cfg(target_os = "linux")]
         if let Ok(mut clipboard) = self.clipboard.lock() {

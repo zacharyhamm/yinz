@@ -126,6 +126,15 @@ filter = 'binary(yinz) & test(/^live_update::tests::client_update_real::native::
 test-group = 'native-coordinator'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# The real-process native restart cases (#428) stage the server installation plus a shim
+# installation and its release, and the expired-attempt case waits out the server's 30-second
+# attempt lifetime after a 10-second readiness timeout. They share the native coordinator's
+# disk budget, so they share its group.
+[[profile.unit.overrides]]
+filter = 'binary(yinz) & test(/^live_update::tests::client_update_real::(native_restart|restart_desktop)::/)'
+test-group = 'native-coordinator'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # Every other real update fixture installs, releases and stages up to three copies of the
 # debug executable (about 460 MB each), plus second installations in some cases. They live
 # in each fixture's storage tree under this worktree's target/, not the shared /tmp tmpfs

@@ -1,0 +1,41 @@
+//! Test-only shim installation for the real-process native restart acceptance tests (#428):
+//! `src/unit/native_restart.rs` and `src/unit/native_terminal/restart_desktop.rs`. It is never
+//! part of the shipped `yinz` binary.
+//!
+//! The tests stage this executable as a native window's own installation and as that
+//! installation's prepared release, so the coordinator's Publish replaces the installation with
+//! a new inode of the shim. The window pins that inode as its forward image and really execs
+//! it, so the successor's running image is the pinned one.
+//!
+//! - `source --session S [--fail-execs N]` runs the production source window: surface-free
+//!   (`headless`) or a real winit window (`desktop`), chosen by `YINZ_TEST_NATIVE_RESTART_SURFACE`.
+//!   Its first N execs fail with the retryable `exec-failed`; later ones exec for real.
+//! - `--resume-client ...` runs the production `resume::entry` (argument parsing, `open_input`
+//!   with its running-image check) and admits through the production admission: the
+//!   surface-free successor (`headless`) or `admit_native_input` with a winit window (`desktop`).
+//! - `--native-resume-support` and `--native-clipboard-publisher-support` print the production
+//!   reports in-process, so the launcher's exact-report and identity checks apply to the shim.
+//! - Everything else (participant helpers, version queries, the clipboard publisher) is
+//!   exec-forwarded with unchanged arguments to the real `yinz` named by
+//!   `YINZ_TEST_NATIVE_RESTART_YINZ`.
+//!
+//! Progress goes to stdout as one JSON object per line, flushed before any exec.
+//! `YINZ_TEST_NATIVE_RESTART_HOLDS` arms ordering points by attempt sequence, as a comma list of
+//! `point@sequence` (or `point@*`): `pre-admission` (before the entry, example-only),
+//! `before-consume` (the non-blocking consume deferral), `after-consume`, `after-activate`,
+//! and `interrupt-consume` (killed after the consumption marker, before the unlink). Each held
+//! point waits for one unbuffered stdin byte, so a byte meant for an exec'd image is never
+//! consumed early. The hooks it arms are compiled only with `attachment-test-support`.
+#[cfg(unix)]
+mod unix;
+
+#[cfg(unix)]
+fn main() {
+    unix::main();
+}
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("native_restart runs only on Unix");
+    std::process::exit(64);
+}

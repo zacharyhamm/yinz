@@ -2069,7 +2069,9 @@ An in-place update restarts a native window in two phases, so the destination's
 4. **Admit** (within 24 seconds of the successor's start). The successor presents the
    attempt's grant on the provisional socket, measures, applies and acknowledges the
    baseline and promotes, as a reopened window does. A Linux lease claim runs alongside
-   and is bounded at 2 seconds; a refused or late claim continues lease-free. The
+   and is bounded at 2 seconds; a refused or late claim continues lease-free. Like a
+   fresh window, the successor captures its display environment before its event loop,
+   so the claim carries the desktop identity its clipboard binds to. The
    promoted attachment is a participant and answers readiness (pending, then resumed).
 5. **Consume and activate.** After the promoted first frame the successor asks the
    destination to authorize consuming its record, and, when leased, to authorize
@@ -2099,13 +2101,22 @@ with `yinz terminal -- SESSION` and the `--resume-client` recovery instead of si
 dropping input. Once it lands, a notice says the window was not updated and gives
 `yinz update --resume-client ORIGINAL --client CURRENT --session SESSION` with the
 original filled in; Esc dismisses it. Closing a window discards a record no launch
-claimed, and Complete discards every unclaimed record in the journal.
+claimed. Complete follows the successor's readiness, so it can land before the successor
+consumes. It keeps the record of a launched original while that record is recoverable
+(the original, or a consumption marker with the backup), claimed or not. It discards
+every other unclaimed record and finishes partial retires. A kept record stays in the
+private runtime directory until a successor retires it. Until then `--resume-client`
+recovers the original, and its newer attempt and grant supersede a still-attached stale
+successor. That covers a successor refused `superseded` or `detached`, a consume
+interrupted between its marker and the unlink, and a stalled, crashed or stale holder,
+before or after Complete.
 
 | Failure | What remains | Recovery |
 |---|---|---|
 | Refused prepare or launch, hold limit, failed exec | The window, reconnected as a participant; the record when retryable | `yinz update --resume-client ORIGINAL --client CURRENT --session SESSION` with the reconnected window as CURRENT reuses the record with a newer attempt. |
 | Successor refused or expired before promotion | An ordinary participant attachment of the recorded session (probed, never created) that keeps launcher ownership of the record; the lease returns to released | The same `--resume-client` recovery, with the fallback window as CURRENT. A missing or dead session shows `yinz terminal -- SESSION` guidance. |
-| `superseded` or `detached` after promotion | The window, still attached; the record and released lease untouched | The epoch is live, so a newer grant and attempt follow through `--resume-client`. |
+| `superseded` or `detached` after promotion | The window, still attached; the record and released lease untouched | The epoch is live, so a newer grant and attempt follow through `--resume-client`, before or after Complete. |
+| Successor killed after its consumption marker, before the unlink | The original, the marker and the backup, recoverable after Complete | `--resume-client` with another window as CURRENT. The newer successor finishes the unlink from the marker, republished under its attempt, without consuming twice. Rerunning the interrupted attempt's own entry is refused `already-consumed-by-attempt`. |
 | `retired` after promotion | The window, still attached under the session's new state | No newer native grant can follow for that operation, and `--resume-client` is refused after a rename. The record stays recoverable only by a newer attempt from another destination that can grant, and the released lease by a claimant within its grace, otherwise it retires as an orphan. |
 | macOS | Lease-free restart | The running image's identity is its path metadata, which is weaker than Linux's `/proc/self/exe`. |
 
@@ -2122,3 +2133,55 @@ window as CURRENT. The coordinator prepares it with the journal's record, obtain
 fresh grant for the original and launches it. The newer attempt fences any stale
 holder of the record, and the newer grant retires any stale provisional successor.
 Source updates are refused up front when a native window lacks source-update support.
+
+The same command recovers a record that Complete kept (see above). Readiness then
+requires a resumed client other than the stale successor. Once a successor has retired
+the record, `--resume-client` reports success without a launch. After a session rename
+it is refused, because the recorded replacement no longer serves the session.
+
+#### Real-process acceptance
+
+`src/unit/native_restart.rs` (#428) runs the restart with real processes. The real
+coordinator and migration run in the coordinator worker, against real source and
+replacement servers from this worktree's `yinz`. The production source window really
+`execve`s the published installation, and the production leased entry checks the running
+image in `open_input`. Admission, provisional attachment, promotion, the destination's
+Consume and Activate decisions, consumption, marker reconciliation and retirement are
+all production code. The cases are a successful replacement, an injected `exec-failed`
+retry, an expired attempt's fallback, an interrupted consume and its recovery, a
+consumed attempt's rerun, `retired` after a rename and after a migration preparation, a
+detached successor, a stale holder superseded by a newer attempt, an entry run from
+another image (`binding-mismatch` on the executable), and an image without native
+support published in place of the release (`unsupported-executable` at the prepare
+probe). `src/unit/native_terminal/restart_desktop.rs` adds the Linux publisher lease on
+private headless sway, with real winit windows and the shipped publisher: the same
+publisher across a forward replacement on Wayland and Xwayland, a lease reclaimed after
+a failed exec, rollback claims after a successor dies past Consume or past Activate, and
+another destination's claim after `retired`.
+
+The display-free successor is a shim installation. The test-only `native_restart`
+example (`examples/native_restart/`) is staged as the native window's own installation
+and as that installation's prepared release. Participant helpers and Publish then work on
+a real installation, Publish installs a new inode of the shim, and the window's `execve`
+runs that pinned inode, so the running-image check sees the forward image. The shim runs
+the production window and successor (surface-free, or real winit in `desktop` mode), and
+answers the support probes in-process with the production reports. Every other invocation
+(participant helpers, version queries, the clipboard publisher) is exec-forwarded to the
+real `yinz`. The seams are only the surface-free driver, injected exec failures and the
+ordering points: a non-blocking consume deferral, holds after Consume and after Activate,
+an interruption between the consumption marker and the unlink, and the shim's own
+pre-admission hold. Those hooks compile only with `attachment-test-support`, and only
+test code arms them. The shipped binary has no environment or argv switch that reaches
+them. A case that acts after readiness defers the successor at the consume gate and runs
+the coordinator to completion first: the worker has exited with the journal Complete
+and the original restarted, so its session update lock is free for a later
+`--resume-client`.
+
+The release-mode and source-mode enablement (#258, #259) can reuse the shim staging
+(`ShimInstall`), the JSON progress events (`Proc`) and the ordering points.
+
+```sh
+cargo x test -- -p yinz -E 'binary(yinz) & test(/^live_update::tests::client_update_real::native_restart::/)' --no-tests fail
+# Linux with sway, Xwayland and wl-clipboard:
+cargo x test -- -p yinz --run-ignored only -j 2 -E 'binary(yinz) & test(/^live_update::tests::client_update_real::restart_desktop::/)' --no-tests fail
+```

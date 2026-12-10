@@ -224,6 +224,25 @@ pub fn admit_native_input(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     input: yinz_client::update::resume::NativeInput,
 ) -> anyhow::Result<i32> {
+    admit(paths, input, Surface::Window)
+}
+
+/// Where an admitted successor runs. The checks, refusals and record handling before it are
+/// shared, so a fixture's surface-free successor admits exactly as the window does.
+#[derive(Clone, Copy)]
+enum Surface {
+    /// The production winit window; a refusal opens an error window.
+    Window,
+    /// The surface-free driver of the real-process fixtures (#428); a refusal is returned.
+    #[cfg(feature = "attachment-test-support")]
+    Free,
+}
+
+fn admit(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
+    input: yinz_client::update::resume::NativeInput,
+    surface: Surface,
+) -> anyhow::Result<i32> {
     use yinz_runtime::errors::prelude::*;
     let state = resume::NativeResume::decode_bound(&input)?;
     let binding = input.binding();
@@ -246,19 +265,25 @@ pub fn admit_native_input(
             input.path().display(),
             window::reopen::reattach_guidance(name.as_str())
         );
-        window::run(
-            paths.clone(),
-            yinz_cli::args::TerminalArgs {
-                session_name: Some(name.as_str().to_owned()),
-                ..Default::default()
+        match surface {
+            Surface::Window => {
+                window::run(
+                    paths.clone(),
+                    yinz_cli::args::TerminalArgs {
+                        session_name: Some(name.as_str().to_owned()),
+                        ..Default::default()
+                    },
+                    Default::default(),
+                    None,
+                    None,
+                    Host::YinzCli,
+                    Err(error),
+                )?;
+                Ok(1)
             },
-            Default::default(),
-            None,
-            None,
-            Host::YinzCli,
-            Err(error),
-        )?;
-        Ok(1)
+            #[cfg(feature = "attachment-test-support")]
+            Surface::Free => Err(error),
+        }
     };
     match yinz_session::sessions::session_status(&paths, &name) {
         Ok(yinz_ipc::probe::SessionProbe::Alive) => {},
@@ -273,14 +298,14 @@ pub fn admit_native_input(
         Ok(stream) => stream,
         Err(error) => return refuse(format!("refused the connection ({error})")),
     };
-    window::reopen::run_resume(
-        paths,
-        state,
-        grant,
-        window::reopen::Record::Bound(input),
-        stream,
-        socket,
-    )
+    let record = window::reopen::Record::Bound(input);
+    match surface {
+        Surface::Window => window::reopen::run_resume(paths, state, grant, record, stream, socket),
+        #[cfg(feature = "attachment-test-support")]
+        Surface::Free => window::live_restart::run_resume_surface_free(
+            paths, state, grant, record, stream, socket,
+        ),
+    }
 }
 
 pub mod host_reply;
@@ -358,10 +383,27 @@ mod remote_tests;
 pub use window::live_forward::ForwardedWindow;
 #[cfg(feature = "attachment-test-support")]
 pub use window::live_window::exercise_live_switch;
-/// The production window as a surface-free native update participant (#257).
+/// The production window as a surface-free native update participant (#257), the
+/// surface-free production successor, and the successor's test-only ordering points (#428).
 #[cfg(feature = "attachment-test-support")]
 pub mod restart_fixture {
-    pub use crate::window::live_restart::{Launch, NativeParticipant};
+    pub use crate::window::live_restart::{
+        run_desktop_source, Launch, NativeParticipant, SourceOptions,
+    };
+    pub use crate::window::successor::hooks::{
+        arm_consume_gate, open_consume_gate, set_hold, set_observer, HoldPoint, Observed,
+    };
+
+    /// Admit a verified bound input exactly as [`crate::admit_native_input`] does, then run
+    /// the production successor without a surface: reopen, provisional attachment, promotion,
+    /// and Consume/Activate gated on the destination's decisions. A refusal before the window
+    /// would open is returned instead of shown.
+    pub fn admit_surface_free(
+        paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
+        input: yinz_client::update::resume::NativeInput,
+    ) -> anyhow::Result<i32> {
+        crate::admit(paths, input, crate::Surface::Free)
+    }
 }
 
 /// Independent clients, raw publisher drivers and the surface-free window driver for the

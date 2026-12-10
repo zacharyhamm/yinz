@@ -41,6 +41,7 @@ does not run them:
 |---|---|
 | `cargo x remote-test` | Docker with a real SSH server |
 | `cargo x test -- -p yinz --test native_terminal --run-ignored only -j 4 -E 'test(/native_clipboard_publisher_/)' --no-tests fail` | Linux with `sway`, `Xwayland` and `wl-clipboard`; starts private headless desktops |
+| `cargo x test -- -p yinz --run-ignored only -j 2 -E 'binary(yinz) & test(/^live_update::tests::client_update_real::restart_desktop::/)' --no-tests fail` | Linux with `sway`, `Xwayland` and `wl-clipboard`; real-process native restarts with the clipboard publisher lease on private headless desktops |
 | `env PLAYWRIGHT_BROWSERS_PATH=$PWD/target/web-browser cargo x integration-test --run-ignored only -E 'test(web_builtin_browser_phone_flows)' -j 16` | Node 20 or newer, the test-only Playwright package and its Firefox in this worktree; see [PLUGIN_TESTING.md](docs/PLUGIN_TESTING.md#builtin-web-app) |
 
 For the remote suite, run `--build` before `--test`.

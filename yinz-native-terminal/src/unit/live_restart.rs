@@ -2,9 +2,14 @@
 //! coordinator tests (#257). It attaches to a real session as a local CLI window, serves the
 //! coordinator's participant requests through its own `Updates`, and runs the production
 //! two-phase restart: capture, record, probes, authorize, release and detach. Only the exec is
-//! a seam. A successful exec never returns, as a replaced image never does; an injected
-//! failure returns the retryable `exec-failed` refusal, and the window recovers as production
-//! code does.
+//! a seam: the first `failures` execs return the retryable `exec-failed` refusal, and the
+//! window recovers as production code does. Otherwise an in-process fixture parks forever, as a
+//! replaced image never returns, and the real-process shim (#428) execs the pinned image
+//! through the production [`BoundRecord::exec`].
+//!
+//! [`run_resume_surface_free`] is the production successor without a surface: the shim's
+//! leased entry admits through it, so reopen, provisional attachment, promotion and the
+//! successor's decisions all run unchanged.
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use yinz_client::update::resume::{
@@ -27,9 +32,24 @@ pub struct Launch {
     pub failed: bool,
 }
 
+/// How a source window launches.
+#[derive(Debug, Clone, Default)]
+pub struct SourceOptions {
+    /// The prepared installation the window reports, when not its own executable.
+    pub installation: Option<std::path::PathBuf>,
+    /// How many execs fail with the retryable `exec-failed` before one runs.
+    pub failures: usize,
+    /// Exec the pinned image for real instead of parking, as the shim does.
+    pub real_exec: bool,
+    /// Called with each launch on the window thread, before any exec.
+    pub on_launch: Option<fn(&Launch)>,
+}
+
 /// One participant per test process: the exec seam is a function pointer.
 static LAUNCHES: Mutex<Option<mpsc::Sender<Launch>>> = Mutex::new(None);
 static FAILURES: AtomicUsize = AtomicUsize::new(0);
+static REAL_EXEC: AtomicBool = AtomicBool::new(false);
+static ON_LAUNCH: Mutex<Option<fn(&Launch)>> = Mutex::new(None);
 
 fn exec(
     record: &BoundRecord,
@@ -49,6 +69,10 @@ fn exec(
         grant: grant.clone(),
         failed,
     };
+    let on_launch = *ON_LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(on_launch) = on_launch {
+        on_launch(&launch);
+    }
     if let Some(launches) = LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let _ = launches.send(launch);
     }
@@ -56,9 +80,110 @@ fn exec(
         return anyhow::Error::new(NativeInputError::ExecFailed(nix::libc::ENOEXEC))
             .context("exec pinned native resume executable (injected)");
     }
+    if REAL_EXEC.load(Ordering::SeqCst) {
+        return restart::exec(record, executable, ticket, grant);
+    }
     // The image was replaced: nothing of this window runs again.
     loop {
         std::thread::park();
+    }
+}
+
+/// Arm the exec seam for this process's one source window.
+fn install_seam(options: &SourceOptions) {
+    FAILURES.store(options.failures, Ordering::SeqCst);
+    REAL_EXEC.store(options.real_exec, Ordering::SeqCst);
+    *ON_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = options.on_launch;
+}
+
+/// Run the production winit window, attached to `session` as a local CLI window that
+/// launches as `options` says, until it exits. Only the exec is the seam; a successful exec
+/// replaces this process. The window uses its own executable as its installation.
+pub fn run_desktop_source(
+    paths: yinz_runtime::RuntimePaths,
+    session: &str,
+    options: SourceOptions,
+) -> Result<()> {
+    anyhow::ensure!(
+        options.installation.is_none(),
+        "a desktop source window installs from its own executable"
+    );
+    install_seam(&options);
+    super::run_with(
+        Arc::new(paths),
+        TerminalArgs {
+            session_name: Some(session.to_owned()),
+            ..Default::default()
+        },
+        CliArgs::default(),
+        None,
+        None,
+        Host::YinzCli,
+        Ok(()),
+        |app| app.exec = exec,
+    )
+}
+
+/// The content area every surface-free window measures.
+fn fixture_geometry() -> Geometry {
+    Geometry {
+        cell: SizeInPixels {
+            width: 8,
+            height: 18,
+        },
+        grid: Size { cols: 80, rows: 24 },
+    }
+}
+
+/// Run the production successor of an admitted bound input without a surface, until the
+/// window exits. See the module documentation.
+pub(crate) fn run_resume_surface_free(
+    paths: Arc<yinz_runtime::RuntimePaths>,
+    state: crate::resume::NativeResume,
+    grant: NativeGrant,
+    record: reopen::Record,
+    stream: interprocess::local_socket::Stream,
+    socket: std::path::PathBuf,
+) -> Result<i32> {
+    let (wake, wakes) = mpsc::channel();
+    let args = TerminalArgs {
+        session_name: state
+            .target
+            .name
+            .as_ref()
+            .map(|name| name.as_str().to_owned()),
+        ..Default::default()
+    };
+    let opts = CliArgs::default();
+    let mut config = load_native_config(&opts, &paths).unwrap_or_else(|error| {
+        log::warn!("reopening with default configuration: {error:#}");
+        Default::default()
+    });
+    config.0.terminal = state.settings.clone();
+    let mut app = App::new(
+        paths,
+        args,
+        opts,
+        config,
+        Arc::new(move |id| wake.send(id).is_ok()),
+        Clipboard::in_memory,
+    )?;
+    app.last_measured_geometry = Some(fixture_geometry());
+    app.install_reopen(state, grant, record, stream, socket);
+    let mut exited = false;
+    if let Err(error) = app.start_reopen() {
+        app.reopen_failed(error, || exited = true);
+    }
+    app.exit_requested |= exited;
+    let failures = Mutex::new(Vec::new());
+    let driven = drive(&mut app, &wakes, &AtomicBool::new(false), &failures);
+    app.cancel_reopen();
+    app.discard_native_record();
+    app.release_attachment();
+    match (driven, app.error.take(), app.cancelled) {
+        (Err(error), _, _) | (Ok(()), Some(error), _) => Err(error),
+        (Ok(()), None, Some(status)) => Ok(status),
+        (Ok(()), None, None) => Ok(0),
     }
 }
 
@@ -88,9 +213,29 @@ impl NativeParticipant {
         installation: std::path::PathBuf,
         failures: usize,
     ) -> Result<Self> {
+        Self::attach_with(
+            paths,
+            opts,
+            session,
+            SourceOptions {
+                installation: Some(installation),
+                failures,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Attach to `session` as a local CLI window that launches as `options` says.
+    pub fn attach_with(
+        paths: yinz_runtime::RuntimePaths,
+        opts: CliArgs,
+        session: &str,
+        options: SourceOptions,
+    ) -> Result<Self> {
         let (send, launches) = mpsc::channel();
         *LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()) = Some(send);
-        FAILURES.store(failures, Ordering::SeqCst);
+        install_seam(&options);
+        let installation = options.installation;
         let stop = Arc::new(AtomicBool::new(false));
         let (attached, ready) = mpsc::channel();
         let session = session.to_owned();
@@ -122,18 +267,15 @@ impl NativeParticipant {
                     )?;
                     app.splash = None;
                     app.exec = exec;
-                    app.last_measured_geometry = Some(Geometry {
-                        cell: SizeInPixels {
-                            width: 8,
-                            height: 18,
-                        },
-                        grid: Size { cols: 80, rows: 24 },
-                    });
+                    app.last_measured_geometry = Some(fixture_geometry());
                     app.open_connection(None, Host::YinzCli)?;
-                    app.updates
+                    let updates = app
+                        .updates
                         .as_mut()
-                        .context("a local CLI window participates in updates")?
-                        .set_test_executable(installation);
+                        .context("a local CLI window participates in updates")?;
+                    if let Some(installation) = installation {
+                        updates.set_test_executable(installation);
+                    }
                     let _ = attached.send(Ok(()));
                     drive(&mut app, &wakes, &thread_stop, &thread_restart_failures)
                 };
@@ -197,6 +339,15 @@ fn drive(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         let now = Instant::now();
+        if app.reopen_overdue(now) {
+            // As `about_to_wait` does: a successor that did not promote in time falls back.
+            let mut exited = false;
+            app.reopen_failed(
+                yinz_client::update::native_attach::Failure::Expired.into(),
+                || exited = true,
+            );
+            app.exit_requested |= exited;
+        }
         app.restart_tick(now);
         app.successor_tick(now);
         app.recovery_tick(now, SystemTime::now());

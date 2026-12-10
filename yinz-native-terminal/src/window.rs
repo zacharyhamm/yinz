@@ -2,7 +2,7 @@ mod capture;
 mod paste;
 pub(crate) mod restart;
 mod splash;
-mod successor;
+pub(crate) mod successor;
 use crate::emulation::color::Paints;
 use crate::emulation::screen_buffer::CursorShape;
 use crate::emulation::selection::LocalSelection;
@@ -823,6 +823,34 @@ pub fn run(
     host: Host,
     validation: Result<()>,
 ) -> Result<()> {
+    run_with(
+        paths,
+        args,
+        opts,
+        forwarded,
+        cli_exit,
+        host,
+        validation,
+        |_| {},
+    )
+}
+
+/// [`run`], with `prepare` adjusting the window before its session starts. Only the
+/// real-process restart fixture (#428) passes anything but a no-op: it installs its exec seam.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run's inputs, passed through once, and the fixture's adjustment"
+)]
+fn run_with(
+    paths: Arc<yinz_runtime::RuntimePaths>,
+    args: TerminalArgs,
+    opts: CliArgs,
+    forwarded: Option<Result<session::Connection>>,
+    cli_exit: Option<crate::remote::RemoteExit>,
+    host: Host,
+    validation: Result<()>,
+    prepare: impl FnOnce(&mut App),
+) -> Result<()> {
     #[cfg(any(test, feature = "attachment-test-support"))]
     if let Some(observer) = crate::local_entry_test::OBSERVER.take() {
         observer
@@ -884,6 +912,7 @@ pub fn run(
     if let Some(error) = startup_error {
         app.enter_startup_error(error);
     }
+    prepare(&mut app);
     // A bounded queue holds at most two messages between IPC and the window thread.
     // The event proxy only wakes the loop; frames remain in this bounded queue.
     app.start_session(forwarded, host)?;

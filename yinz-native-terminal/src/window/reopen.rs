@@ -587,6 +587,11 @@ pub(crate) fn run_resume(
         Default::default()
     });
     config.0.terminal = state.settings.clone();
+    // As `run` does: the clipboard binds to the environment from before the event loop, and a
+    // successor claims its record's publisher lease with that binding's desktop identity
+    // (#428). Without it the claim is refused and copies fall back to the in-process clipboard.
+    #[cfg(target_os = "linux")]
+    let display_env = crate::input::clipboard_context::DisplayEnv::capture();
     let event_loop = EventLoop::<u64>::with_user_event()
         .build()
         .map_err(|error| anyhow::Error::from(error).context(NO_DISPLAY))?;
@@ -599,6 +604,10 @@ pub(crate) fn run_resume(
         Arc::new(move |id| proxy.send_event(id).is_ok()),
         Clipboard::open,
     )?;
+    #[cfg(target_os = "linux")]
+    {
+        app.display_env = Some(display_env);
+    }
     app.show_errors = show_errors;
     app.install_reopen(state, grant, record, stream, socket);
     let ran = event_loop

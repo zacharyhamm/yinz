@@ -1,0 +1,357 @@
+//! The shim itself; see `main.rs`.
+use std::{
+    ffi::OsString,
+    io::Write,
+    os::unix::process::CommandExt,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use yinz_client::update::resume::{
+    self, ExecutableIdentity, NativeCallbacks, NativeClaim, NativeInput,
+};
+use yinz_native_terminal::restart_fixture::{self as fx, HoldPoint, Launch, Observed};
+use yinz_runtime::RuntimePaths;
+use yinz_types::update_client::{
+    NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG, NATIVE_EXPECT_ARG, NATIVE_INPUT_SUPPORT_ARG, RESUME_ARG,
+};
+
+/// The real `yinz` that serves every invocation the shim does not handle itself.
+const YINZ_ENV: &str = "YINZ_TEST_NATIVE_RESTART_YINZ";
+/// `headless` (the default) or `desktop`.
+const SURFACE_ENV: &str = "YINZ_TEST_NATIVE_RESTART_SURFACE";
+/// The armed ordering points, see `main.rs`.
+const HOLDS_ENV: &str = "YINZ_TEST_NATIVE_RESTART_HOLDS";
+
+/// Write one JSON line and flush it, so it is out before any exec or kill.
+fn report(event: serde_json::Value) {
+    let mut line = event.to_string();
+    line.push('\n');
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(line.as_bytes());
+    let _ = stdout.flush();
+}
+
+fn pid() -> u32 {
+    std::process::id()
+}
+
+/// Block for one unbuffered stdin byte. False at end of input.
+fn wait_for_byte() -> bool {
+    loop {
+        let mut byte = [0u8; 1];
+        match nix::unistd::read(std::io::stdin(), &mut byte) {
+            Ok(1) => return true,
+            Err(nix::errno::Errno::EINTR) => {},
+            _ => return false,
+        }
+    }
+}
+
+fn die() -> ! {
+    // SIGKILL, so nothing is cleaned up, as a crash would leave it.
+    let _ = nix::sys::signal::kill(nix::unistd::getpid(), nix::sys::signal::Signal::SIGKILL);
+    std::process::exit(137);
+}
+
+fn desktop() -> bool {
+    std::env::var(SURFACE_ENV).is_ok_and(|surface| surface == "desktop")
+}
+
+/// The ordering points armed for this process's attempt.
+struct Holds {
+    points: Vec<(String, Option<u64>)>,
+    sequence: Option<u64>,
+}
+
+static HOLDS: OnceLock<Holds> = OnceLock::new();
+
+impl Holds {
+    fn from_env(sequence: Option<u64>) -> Self {
+        let points = std::env::var(HOLDS_ENV)
+            .unwrap_or_default()
+            .split(',')
+            .filter(|point| !point.is_empty())
+            .map(|point| match point.split_once('@') {
+                Some((name, "*")) => (name.to_owned(), None),
+                Some((name, sequence)) => (name.to_owned(), sequence.parse().ok()),
+                None => (point.to_owned(), None),
+            })
+            .collect();
+        Self { points, sequence }
+    }
+
+    fn armed(&self, name: &str) -> bool {
+        self.points.iter().any(|(point, sequence)| {
+            point == name && sequence.is_none_or(|s| Some(s) == self.sequence)
+        })
+    }
+
+    fn get() -> Option<&'static Self> {
+        HOLDS.get()
+    }
+}
+
+/// Hold here until the test writes a byte.
+fn hold(point: &str) {
+    report(serde_json::json!({ "event": "hold", "point": point, "pid": pid() }));
+    let released = wait_for_byte();
+    report(serde_json::json!({ "event": "released", "point": point, "eof": !released }));
+}
+
+fn hold_point(point: HoldPoint) {
+    let name = match point {
+        HoldPoint::AfterConsume => "after-consume",
+        HoldPoint::AfterActivate => "after-activate",
+    };
+    if Holds::get().is_some_and(|holds| holds.armed(name)) {
+        hold(name);
+    }
+}
+
+fn observed(event: &Observed) {
+    let line = match event {
+        Observed::Promoted => serde_json::json!({ "event": "promoted" }),
+        Observed::Deferred => serde_json::json!({ "event": "deferred" }),
+        Observed::Requested(transition) => {
+            serde_json::json!({ "event": "requested", "transition": format!("{transition:?}") })
+        },
+        Observed::Decision {
+            transition,
+            refusal,
+        } => serde_json::json!({
+            "event": "decision",
+            "transition": format!("{transition:?}"),
+            "refusal": refusal,
+        }),
+        Observed::Consumed => serde_json::json!({ "event": "consumed" }),
+        Observed::Retired { complete } => {
+            serde_json::json!({ "event": "retired", "complete": complete })
+        },
+        Observed::Relinquished { why } => {
+            serde_json::json!({ "event": "relinquished", "why": why })
+        },
+        Observed::Fallback { error } => serde_json::json!({ "event": "fallback", "error": error }),
+    };
+    report(line);
+}
+
+fn interrupted() {
+    report(serde_json::json!({ "event": "interrupted", "pid": pid() }));
+    die();
+}
+
+/// The clipboard publisher lease a bound record carries, if any.
+fn record_lease(record: &std::path::Path) -> Option<serde_json::Value> {
+    fn find(value: &serde_json::Value) -> Option<serde_json::Value> {
+        match value {
+            serde_json::Value::Object(map) => map
+                .get("clipboard_lease")
+                .cloned()
+                .or_else(|| map.values().find_map(find)),
+            serde_json::Value::Array(items) => items.iter().find_map(find),
+            _ => None,
+        }
+    }
+    find(&serde_json::from_slice(&std::fs::read(record).ok()?).ok()?)
+}
+
+fn launched(launch: &Launch) {
+    report(serde_json::json!({
+        "lease": record_lease(&launch.record),
+        "event": "launch",
+        "pid": pid(),
+        "record": launch.record,
+        "executable": launch.executable,
+        "entry": launch.entry.iter().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>(),
+        "grant": launch.grant,
+        "failed": launch.failed,
+    }));
+}
+
+pub(super) fn main() {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let code = match args.first().and_then(|arg| arg.to_str()) {
+        Some(RESUME_ARG) => resume_entry(&args[1..]),
+        Some(NATIVE_INPUT_SUPPORT_ARG) => print_report(resume::support_report(true)),
+        Some(NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG) => {
+            print_report(resume::publisher_support_report(cfg!(target_os = "linux")))
+        },
+        Some("source") => match source(&args[1..]) {
+            Ok(code) => code,
+            Err(error) => {
+                report(serde_json::json!({ "event": "stopped", "error": format!("{error:#}") }));
+                1
+            },
+        },
+        _ => forward(&args),
+    };
+    std::process::exit(code);
+}
+
+fn print_report(report: anyhow::Result<String>) -> i32 {
+    match report {
+        Ok(report) => {
+            println!("{report}");
+            0
+        },
+        Err(error) => {
+            eprintln!("Error: {error:#}");
+            1
+        },
+    }
+}
+
+/// Hand every other invocation to the real `yinz` unchanged.
+fn forward(args: &[OsString]) -> i32 {
+    let Some(yinz) = std::env::var_os(YINZ_ENV) else {
+        eprintln!("native_restart: {YINZ_ENV} is not set");
+        return 64;
+    };
+    let error = std::process::Command::new(yinz).args(args).exec();
+    eprintln!("native_restart: forward to yinz: {error}");
+    127
+}
+
+fn process_paths() -> anyhow::Result<RuntimePaths> {
+    let paths = RuntimePaths::from_process()?;
+    yinz_runtime::logging::configure_logger(&paths);
+    Ok(paths)
+}
+
+/// The production source window, until it execs or stops.
+fn source(args: &[OsString]) -> anyhow::Result<i32> {
+    let mut session = None;
+    let mut failures = 0;
+    let mut args = args.iter().map(|arg| arg.to_string_lossy().into_owned());
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--session" => session = args.next(),
+            "--fail-execs" => {
+                failures = args
+                    .next()
+                    .and_then(|count| count.parse().ok())
+                    .ok_or_else(|| anyhow::anyhow!("--fail-execs needs a count"))?;
+            },
+            other => anyhow::bail!("unknown source argument {other:?}"),
+        }
+    }
+    let session = session.ok_or_else(|| anyhow::anyhow!("source needs --session"))?;
+    let paths = process_paths()?;
+    let options = fx::SourceOptions {
+        installation: None,
+        failures,
+        real_exec: true,
+        on_launch: Some(launched),
+    };
+    if desktop() {
+        return desktop_source(paths, &session, options);
+    }
+    let participant =
+        fx::NativeParticipant::attach_with(paths, Default::default(), &session, options)?;
+    report(serde_json::json!({ "event": "attached", "pid": pid() }));
+    watch(|| participant.failure(), || participant.restart_failures())
+}
+
+/// Report restart failures as they happen until the window stops. A successful exec replaces
+/// this process, so it never returns then.
+fn watch(
+    failure: impl Fn() -> Option<String>,
+    restart_failures: impl Fn() -> Vec<String>,
+) -> anyhow::Result<i32> {
+    let mut reported = 0;
+    loop {
+        let failures = restart_failures();
+        for failure in &failures[reported..] {
+            report(serde_json::json!({ "event": "restart-failed", "error": failure }));
+        }
+        reported = failures.len();
+        if let Some(failure) = failure() {
+            report(serde_json::json!({ "event": "stopped", "error": failure }));
+            return Ok(1);
+        }
+        std::thread::park_timeout(Duration::from_millis(20));
+    }
+}
+
+fn desktop_source(
+    paths: RuntimePaths,
+    session: &str,
+    options: fx::SourceOptions,
+) -> anyhow::Result<i32> {
+    // The test waits for the window's participant in the server's inventory.
+    report(serde_json::json!({ "event": "attached", "pid": pid() }));
+    fx::run_desktop_source(paths, session, options)?;
+    report(serde_json::json!({ "event": "stopped", "status": 0 }));
+    Ok(0)
+}
+
+/// The attempt sequence the leased entry names, if any.
+fn attempt_sequence(args: &[OsString]) -> Option<u64> {
+    let expect = args.iter().position(|arg| arg == NATIVE_EXPECT_ARG)?;
+    args.get(expect + 2)?.to_str()?.parse().ok()
+}
+
+/// The production leased entry and admission, with this attempt's ordering points armed.
+fn resume_entry(args: &[OsString]) -> i32 {
+    let sequence = attempt_sequence(args);
+    report(serde_json::json!({
+        "event": "entered",
+        "pid": pid(),
+        "running": ExecutableIdentity::current().ok(),
+        "sequence": sequence,
+    }));
+    let holds = HOLDS.get_or_init(|| Holds::from_env(sequence));
+    if holds.armed("pre-admission") {
+        // Example-only: nothing of the production entry has run yet.
+        hold("pre-admission");
+    }
+    if holds.armed("before-consume") {
+        fx::arm_consume_gate();
+        std::thread::spawn(|| {
+            let opened = wait_for_byte();
+            fx::open_consume_gate();
+            report(serde_json::json!({ "event": "gate-open", "eof": !opened }));
+        });
+    }
+    if holds.armed("interrupt-consume") {
+        resume::test_hooks::set_consume_interruption(interrupted);
+    }
+    fx::set_hold(hold_point);
+    fx::set_observer(observed);
+    let paths = match process_paths() {
+        Ok(paths) => Arc::new(paths),
+        Err(error) => {
+            report(
+                serde_json::json!({ "event": "refused", "code": null, "error": format!("{error:#}") }),
+            );
+            return 1;
+        },
+    };
+    let admit: Box<dyn FnOnce(Arc<RuntimePaths>, NativeInput) -> anyhow::Result<i32>> = if desktop()
+    {
+        Box::new(yinz_native_terminal::admit_native_input)
+    } else {
+        Box::new(fx::admit_surface_free)
+    };
+    let native = NativeCallbacks {
+        reopen: Box::new(|_: Arc<RuntimePaths>, _: NativeClaim| {
+            anyhow::bail!("the native_restart shim admits only bound records")
+        }),
+        admit,
+    };
+    match resume::entry(paths, args, Some(native)) {
+        Ok(status) => {
+            report(serde_json::json!({ "event": "exit", "status": status }));
+            status
+        },
+        Err(error) => {
+            report(serde_json::json!({
+                "event": "refused",
+                "code": resume::input_error(&error).map(|error| error.code()),
+                "error": format!("{error:#}"),
+            }));
+            eprintln!("{}", resume::entry_failure_report(&error));
+            1
+        },
+    }
+}

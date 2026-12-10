@@ -1,8 +1,44 @@
 //! Private headless desktops for the clipboard publisher fixtures: a headless sway in its own
 //! 0700 runtime directory, and optionally a rootful Xwayland on it as an independent X server.
 //! Every process is killed and reaped when the desktop is dropped.
-use super::*;
-use std::os::fd::{AsRawFd, OwnedFd};
+//!
+//! Mounted in two test trees: the `native_terminal` suites and, for the real-process restart
+//! cases, `client_update_real::restart_desktop` in the `yinz` binary's unit tests. Its imports
+//! are explicit so it compiles in both.
+use std::{
+    fs,
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+/// A child killed and reaped when dropped.
+#[allow(
+    dead_code,
+    reason = "used only by the native_terminal clipboard suites"
+)]
+pub(super) struct Owned(Child);
+
+impl Owned {
+    #[allow(
+        dead_code,
+        reason = "used only by the native_terminal clipboard suites"
+    )]
+    fn spawn(command: &mut Command) -> Self {
+        Self(command.spawn().unwrap())
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 pub(super) struct Desktop {
     pub(super) runtime: PathBuf,
@@ -217,7 +253,11 @@ impl Desktop {
     }
 
     /// An independent owner of `primary` or the regular selection holding `text`, until killed.
-    pub(super) fn competing_copy(&self, primary: bool, text: &str) -> GuardedChild {
+    #[allow(
+        dead_code,
+        reason = "used only by the native_terminal clipboard suites"
+    )]
+    pub(super) fn competing_copy(&self, primary: bool, text: &str) -> Owned {
         let mut command = self.wayland_client("wl-copy");
         command.arg("--foreground");
         if primary {
@@ -227,7 +267,7 @@ impl Desktop {
             .arg(text)
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
-        GuardedChild::spawn(&mut command)
+        Owned::spawn(&mut command)
     }
 }
 

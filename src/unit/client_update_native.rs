@@ -435,12 +435,7 @@ impl Scenario {
     }
 
     fn release(&self) -> crate::update::Release {
-        crate::update::Release {
-            channel: yinz_types::session_update::ReleaseChannel::Prerelease,
-            source: None,
-            tag_name: yinz_runtime::consts::VERSION.into(),
-            assets: vec![],
-        }
+        fixture_release()
     }
 
     fn write_request(
@@ -511,69 +506,20 @@ impl Scenario {
     fn coordinate(&self, resume: Option<(ClientId, ClientId)>, expect_recovery: bool) {
         let (threads_before, restarts_before) = self.fixture_failures();
         let request = self.write_request(resume, expect_recovery);
-        let log_path = self.fixture.root.path().join("coordinator.log");
-        let log = File::create(&log_path).unwrap();
-        let environment = self.fixture.command();
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        self.fixture.root.inherit(&mut command);
-        command.env_clear();
-        for (name, value) in environment.get_envs() {
-            if let Some(value) = value {
-                command.env(name, value);
-            }
-        }
-        let mut child = command
-            .current_dir(environment.get_current_dir().unwrap())
-            .env("YINZ_TEST_UPDATE_COORDINATOR", &request)
-            .args([
-                "--exact",
-                "live_update::tests::client_update_real::coordinator_test_worker",
-                "--ignored",
-                "--nocapture",
-            ])
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(240);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            let (threads, restarts) = self.fixture_failures();
-            let failed = threads.len() > threads_before.len()
-                || (!expect_recovery && restarts.len() > restarts_before.len());
-            if failed || Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!(
-                    "coordinator {}: {}",
-                    if failed {
-                        "stopped after a fixture failure"
-                    } else {
-                        "timed out"
-                    },
-                    self.diagnostics(&log_path)
-                );
-            }
-            std::thread::park_timeout(Duration::from_millis(10));
-        };
-        assert!(
-            status.success(),
-            "coordinator: {}",
-            self.diagnostics(&log_path)
+        run_coordinator(
+            &self.fixture,
+            &request,
+            &|| {
+                let (threads, restarts) = self.fixture_failures();
+                threads.len() > threads_before.len()
+                    || (!expect_recovery && restarts.len() > restarts_before.len())
+            },
+            &|log_path| self.diagnostics(log_path),
         );
     }
 
     fn journal(&self) -> crate::live_update::journal::Journal {
-        let path = self
-            .fixture
-            .data
-            .join("updates")
-            .join(&self.operation)
-            .join("journal.json");
-        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+        update_journal(&self.fixture, &self.operation)
     }
 
     fn event(&self) -> Event {
@@ -621,7 +567,108 @@ impl Scenario {
     }
 }
 
-fn wait_for_native(
+/// Run the coordinator worker for `request` in the fixture's isolated environment and require
+/// that it exits successfully. It is killed as soon as `failed` reports a fixture failure, or
+/// after four minutes; `diagnostics` explains either.
+pub(super) fn run_coordinator(
+    fixture: &Fixture,
+    request: &Path,
+    failed: &dyn Fn() -> bool,
+    diagnostics: &dyn Fn(&Path) -> String,
+) {
+    let log_path = fixture.root.path().join("coordinator.log");
+    let log = File::create(&log_path).unwrap();
+    let environment = fixture.command();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    fixture.root.inherit(&mut command);
+    command.env_clear();
+    for (name, value) in environment.get_envs() {
+        if let Some(value) = value {
+            command.env(name, value);
+        }
+    }
+    let mut child = command
+        .current_dir(environment.get_current_dir().unwrap())
+        .env("YINZ_TEST_UPDATE_COORDINATOR", request)
+        .args([
+            "--exact",
+            "live_update::tests::client_update_real::coordinator_test_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(240);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        let failed = failed();
+        if failed || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "coordinator {}: {}",
+                if failed {
+                    "stopped after a fixture failure"
+                } else {
+                    "timed out"
+                },
+                diagnostics(&log_path)
+            );
+        }
+        std::thread::park_timeout(Duration::from_millis(10));
+    };
+    assert!(status.success(), "coordinator: {}", diagnostics(&log_path));
+}
+
+/// The fixture session's journal for `operation`, as the coordinator last saved it.
+pub(super) fn update_journal(
+    fixture: &Fixture,
+    operation: &str,
+) -> crate::live_update::journal::Journal {
+    let path = fixture
+        .data
+        .join("updates")
+        .join(operation)
+        .join("journal.json");
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+/// Pin `release` as the participant receipt of the installation `executable` in `data`, as a
+/// finished Prepare leaves it.
+pub(super) fn write_receipt(
+    data: &Path,
+    executable: &Path,
+    operation: &str,
+    release: &crate::update::Release,
+) {
+    use sha2::{Digest, Sha256};
+    let receipts = data.join("updates").join(operation).join("participants");
+    fs::create_dir_all(&receipts).unwrap();
+    let executable = executable.canonicalize().unwrap();
+    let key = crate::update::hex(&Sha256::digest(executable.as_os_str().as_encoded_bytes()));
+    fs::write(
+        receipts.join(format!("{key}.json")),
+        serde_json::to_vec(release).unwrap(),
+    )
+    .unwrap();
+}
+
+/// The release every fixture client installs: this worktree's executable, labelled newer.
+pub(super) fn fixture_release() -> crate::update::Release {
+    crate::update::Release {
+        channel: yinz_types::session_update::ReleaseChannel::Prerelease,
+        source: None,
+        tag_name: yinz_runtime::consts::VERSION.into(),
+        assets: vec![],
+    }
+}
+
+pub(super) fn wait_for_native(
     peer: &mut Peer,
     operation: &str,
     accept: impl Fn(&yinz_types::session_update::Client) -> bool,

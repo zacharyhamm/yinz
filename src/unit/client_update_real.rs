@@ -43,6 +43,13 @@ mod retry;
 #[path = "client_update_native.rs"]
 mod native;
 
+#[path = "native_restart.rs"]
+mod native_restart;
+
+#[cfg(target_os = "linux")]
+#[path = "native_terminal/restart_desktop.rs"]
+mod restart_desktop;
+
 #[path = "client_update_plugin_recovery.rs"]
 mod plugin_recovery;
 
@@ -1387,14 +1394,21 @@ fn coordinator_test_worker() {
     let request: CoordinatorFixture = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     if let Some((original, current)) = request.resume {
         eprintln!("coordinator stage: resume client {original} through {current}");
-        crate::live_update::coordinator::resume_client(
+        let resumed = crate::live_update::coordinator::resume_client(
             &yinz_runtime::RuntimePaths::from_process().unwrap(),
             &request.socket,
             &request.data,
             original,
             current,
-        )
-        .unwrap();
+        );
+        // A recovery the test expects to be refused names its reason (#428).
+        if let Some(expected) = &request.recovery_error {
+            let error = resumed.unwrap_err();
+            eprintln!("coordinator stage: resume refused: {error:#}");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            return;
+        }
+        resumed.unwrap();
         eprintln!("coordinator stage: complete");
         return;
     }
