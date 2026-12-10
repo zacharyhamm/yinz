@@ -1314,6 +1314,38 @@ pub fn discard_unclaimed(path: &Path) -> Result<CleanupOutcome> {
     Ok(cleanup(&dir, &held))
 }
 
+/// Whether the record at `path` still holds input a newer attempt can admit for `operation`
+/// and `source_client`: the original, or a bound consumption marker plus the backup. This is
+/// durable on-disk state, so the answer does not depend on whether a holder claims the record
+/// right now.
+///
+/// `Ok(false)` when the directory is gone or holds nothing recoverable, for example a partial
+/// retire that already removed the backup. Like [`AttemptWatch`], it pins the directory but
+/// takes no directory lock or entry claim and writes nothing, so it never disturbs a live
+/// holder or an authorize. Any other verification failure (a replaced directory, rebound
+/// entries, a record naming another operation or client) is an error.
+pub fn record_recoverable(
+    path: &Path,
+    operation: uuid::Uuid,
+    source_client: ClientId,
+) -> Result<bool> {
+    let directory = path.parent().context("missing native resume directory")?;
+    if matches!(std::fs::symlink_metadata(directory), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(false);
+    }
+    let dir = PinnedDir::of_original(path)?;
+    match verify_record(&dir, operation, source_client) {
+        Ok(_) => Ok(true),
+        Err(error) => match input_error(&error) {
+            Some(
+                NativeInputError::EntryMissing(_) | NativeInputError::MissingWithoutConsumption,
+            ) => Ok(false),
+            _ => Err(error),
+        },
+    }
+}
+
 /// An executable file pinned by an open descriptor, so its identity cannot be reused while a
 /// launcher checks and execs it.
 pub struct PinnedExecutable {
@@ -1575,6 +1607,8 @@ impl NativeInput {
                         dir.sync()?;
                     },
                 }
+                #[cfg(feature = "attachment-test-support")]
+                test_hooks::consume_interrupted();
                 dir.unlink(Entry::Original, &selected.file)?;
                 dir.sync()?;
                 drop(selected);
@@ -1720,6 +1754,32 @@ pub fn open_input(path: &Path, expected: &AttemptTicket) -> Result<NativeInput> 
         selected,
         backup,
     })))
+}
+
+/// Test-only ordering points of the bound input (#428). Compiled only with
+/// `attachment-test-support`, which release builds never enable, and armed only by an explicit
+/// call from test or fixture code: no environment variable or argument arms them.
+#[cfg(feature = "attachment-test-support")]
+pub mod test_hooks {
+    static CONSUME_INTERRUPTION: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+
+    /// Run `interrupt` inside [`super::NativeInput::consume`] after the consumption marker was
+    /// written and synced and before the original is unlinked, as a crash or lost reply
+    /// between the two steps would. A real-process fixture aborts there.
+    pub fn set_consume_interruption(interrupt: fn()) {
+        *CONSUME_INTERRUPTION
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(interrupt);
+    }
+
+    pub(super) fn consume_interrupted() {
+        let interrupt = *CONSUME_INTERRUPTION
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(interrupt) = interrupt {
+            interrupt();
+        }
+    }
 }
 
 #[cfg(test)]

@@ -86,7 +86,8 @@ pub struct Journal {
     pub restart_required: Vec<yinz_types::data::ClientId>,
     pub errors: Vec<String>,
     /// Each native window's bound record (#257), keyed by its original client. A retry names
-    /// it, so a newer attempt reuses it; Complete discards whatever no launch claimed.
+    /// it, so a newer attempt reuses it. Complete keeps a launched original's record while it
+    /// is recoverable and discards the rest when unclaimed (#428).
     #[serde(default)]
     pub native_records: Vec<(yinz_types::data::ClientId, PathBuf)>,
 }
@@ -330,10 +331,39 @@ impl Store {
 }
 
 impl Store {
-    /// Remove the native records no launch claimed. A busy or replaced entry is logged and
+    /// At Complete, keep each record of a launched original (one in `restart_attempted`) that
+    /// is still recoverable on disk: its original, or a consumption marker plus the backup.
+    /// `--resume-client` recovers such an original whether or not a holder claims the record
+    /// right now (#428), so a successor that was refused, crashed mid-consume or relinquished
+    /// leaves the same state before or after Complete. Every other record (never launched,
+    /// nothing left to admit, or a partial retire) is removed when no launch claims it, which
+    /// also finishes a partial retire. A busy, replaced or unverifiable entry is logged and
     /// kept, never forced.
     fn discard_native_records(&self) {
+        let operation = uuid::Uuid::parse_str(&self.journal.operation).ok();
         for (original, path) in &self.journal.native_records {
+            if let Some(operation) = operation
+                && self.journal.restart_attempted.contains(original)
+            {
+                match yinz_client::update::resume::record_recoverable(path, operation, *original) {
+                    Ok(false) => {},
+                    Ok(true) => {
+                        log::info!(
+                            "keeping native resume record {} of original client {original} for \
+                             `yinz update --resume-client` recovery",
+                            path.display()
+                        );
+                        continue;
+                    },
+                    Err(error) => {
+                        log::warn!(
+                            "kept native resume record {} for original client {original}: {error:#}",
+                            path.display()
+                        );
+                        continue;
+                    },
+                }
+            }
             match yinz_client::update::resume::discard_unclaimed(path) {
                 Ok(outcome) if outcome.complete() => {},
                 Ok(outcome) => log::warn!(

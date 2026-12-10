@@ -45,15 +45,18 @@ pub(super) fn resume_client(
         store.journal.restart_attempted.contains(&original),
         "original client {original} has no recorded replacement attempt"
     );
-    if store.journal.phase == Phase::Complete && store.journal.restarted_clients.contains(&original)
-    {
+    // A native original whose successor reached readiness but never retired its record stays
+    // recoverable after Complete: the record on disk, not a live claim, decides (#428).
+    let native_pending = native_recoverable(&store.journal, original);
+    let completed = store.journal.phase == Phase::Complete;
+    if completed && store.journal.restarted_clients.contains(&original) && !native_pending {
         return Ok(());
     }
     anyhow::ensure!(
         matches!(
             store.journal.phase,
             Phase::Reconnect | Phase::Commit | Phase::RecoveryRequired
-        ),
+        ) || (completed && native_pending),
         "this update is not awaiting client recovery"
     );
     let mut replacement =
@@ -71,12 +74,21 @@ pub(super) fn resume_client(
             && inventory.assets.update_target.as_deref() == Some(operation),
         "replacement no longer owns this update's session"
     );
-    let already_ready = inventory.clients.iter().any(|client| {
+    let resumed_for_original = |client: &yinz_types::session_update::Client| {
         client
             .resumed
             .as_ref()
             .is_some_and(|(op, id)| op == operation && *id == original)
-    });
+    };
+    // A still-attached successor whose record stayed recoverable is stale: a newer attempt
+    // supersedes it, and only a resumed client outside this snapshot proves the recovery.
+    let stale: Vec<ClientId> = inventory
+        .clients
+        .iter()
+        .filter(|client| resumed_for_original(client))
+        .map(|client| client.id)
+        .collect();
+    let already_ready = !native_pending && !stale.is_empty();
     let result = (|| -> Result<()> {
         if !already_ready {
             let attached = inventory
@@ -202,12 +214,11 @@ pub(super) fn resume_client(
                 let inventory: Inventory =
                     serde_json::from_value(replacement.request(operation, Command::Inventory)?)
                         .context("wait for explicitly recovered client readiness")?;
-                if inventory.clients.iter().any(|client| {
-                    client
-                        .resumed
-                        .as_ref()
-                        .is_some_and(|(op, id)| op == operation && *id == original)
-                }) {
+                if inventory
+                    .clients
+                    .iter()
+                    .any(|client| resumed_for_original(client) && !stale.contains(&client.id))
+                {
                     break;
                 }
                 anyhow::ensure!(
@@ -226,6 +237,10 @@ pub(super) fn resume_client(
             .disconnected_clients
             .retain(|id| *id != original);
         store.save()?;
+        if completed {
+            // Commit and source retirement already ran before Complete.
+            return Ok(());
+        }
         let mut source = locate_server(&store, false)?;
         finish_forward(paths, &mut store, source.as_mut(), Some(&mut replacement))
     })();
@@ -241,6 +256,30 @@ pub(super) fn resume_client(
         }
     }
     result
+}
+
+/// Whether `original`'s bound record still holds input a newer attempt can admit. A record
+/// that cannot be verified is reported and treated as not pending, as before #428.
+fn native_recoverable(journal: &Journal, original: ClientId) -> bool {
+    let Some(path) = journal.native_record(original) else {
+        return false;
+    };
+    let recoverable = uuid::Uuid::parse_str(&journal.operation)
+        .context("invalid update operation id")
+        .and_then(|operation| {
+            yinz_client::update::resume::record_recoverable(&path, operation, original)
+        });
+    match recoverable {
+        Ok(recoverable) => recoverable,
+        Err(error) => {
+            log::warn!(
+                "native resume record {} of original client {original} cannot be recovered: \
+                 {error:#}",
+                path.display()
+            );
+            false
+        },
+    }
 }
 
 pub fn run(

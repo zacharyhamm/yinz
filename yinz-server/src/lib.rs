@@ -1079,6 +1079,10 @@ pub(crate) struct SessionState {
     /// Promoted native successors' validity points, see [`update::native_attachment::NativeReadiness`].
     native_readiness: HashMap<ClientId, update::native_attachment::NativeReadiness>,
     pending_update_clients: HashMap<(String, ClientId), (Config, InputMode)>,
+    /// Restored state of native originals whose successor promoted, kept for a newer grant: a
+    /// promoted successor may never retire its record, and `--resume-client` then recovers the
+    /// original through a newer attempt (#428).
+    promoted_update_clients: HashMap<(String, ClientId), (Config, InputMode)>,
 }
 
 impl SessionState {
@@ -1103,6 +1107,7 @@ impl SessionState {
             pending_native_resumed: HashMap::new(),
             native_readiness: HashMap::new(),
             pending_update_clients: HashMap::new(),
+            promoted_update_clients: HashMap::new(),
             update_executable: std::env::current_exe()
                 .ok()
                 .and_then(|p| p.canonicalize().ok()),
@@ -1145,6 +1150,33 @@ impl SessionState {
         self.native_readiness.remove(&client_id);
         self.pipes.retain(|_p_id, c_id| c_id != &client_id);
         self.retire_interactive(client_id)
+    }
+
+    /// The restored state an attaching client of `identity` receives. A promoted native
+    /// original is restored once per grant: its state moves aside until a newer grant re-arms
+    /// it ([`Self::rearm_native_restore`]). Other originals may attach repeatedly.
+    fn take_update_restore(
+        &mut self,
+        identity: &(String, ClientId),
+        native_promotion: bool,
+    ) -> Option<(Config, InputMode)> {
+        if !native_promotion {
+            return self.pending_update_clients.get(identity).cloned();
+        }
+        let restored = self.pending_update_clients.remove(identity)?;
+        self.promoted_update_clients
+            .insert(identity.clone(), restored.clone());
+        Some(restored)
+    }
+
+    /// A newer grant for `identity` was issued: its next promotion restores the original's
+    /// state again, since the destination never admits the older grant once more.
+    fn rearm_native_restore(&mut self, identity: &(String, ClientId)) {
+        if let Some(restored) = self.promoted_update_clients.remove(identity) {
+            self.pending_update_clients
+                .entry(identity.clone())
+                .or_insert(restored);
+        }
     }
 
     /// Record that `client` resumed the original attachment `resumed`: readiness observed (V1)
@@ -2184,13 +2216,10 @@ fn run_server(
                         continue;
                     };
                     let restored_update = cli_assets.update_resume.as_ref().and_then(|identity| {
-                        let mut state = session_state.write().ok()?;
-                        if cli_assets.native_promotion.is_some() {
-                            // A promoted native original is restored exactly once.
-                            state.pending_update_clients.remove(identity)
-                        } else {
-                            state.pending_update_clients.get(identity).cloned()
-                        }
+                        session_state
+                            .write()
+                            .ok()?
+                            .take_update_restore(identity, cli_assets.native_promotion.is_some())
                     });
                     let config = restored_update
                         .as_ref()

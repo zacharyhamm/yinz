@@ -661,6 +661,52 @@ fn native_input_discard_unclaimed_reports_busy_and_retains_replacements() {
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "unexpected");
 }
 
+/// Complete keeps a launched original's record, and `--resume-client` recovers it, while it is
+/// recoverable on disk (#428). The answer never depends on a live claim.
+#[test]
+fn native_input_record_recoverable_follows_durable_state_without_claims() {
+    // Fresh: the original is present, with or without a holder.
+    let (_root, mut record) = fresh();
+    let path = record.path();
+    assert!(record_recoverable(&path, operation(), client()).unwrap());
+    let ticket = record
+        .authorize(Direction::Forward, &grant(1, "a"))
+        .unwrap();
+    let held = open_input(&path, &ticket).unwrap();
+    let before = snapshot(&record);
+    assert!(record_recoverable(&path, operation(), client()).unwrap());
+    assert_eq!(snapshot(&record), before, "the check writes nothing");
+    assert!(held.authority_current().unwrap(), "and claims nothing");
+
+    // Consumed: a bound marker plus the backup, the original unlinked, holder gone.
+    drop(held.consume().unwrap());
+    assert!(!path.exists());
+    assert!(record_recoverable(&path, operation(), client()).unwrap());
+
+    // Another operation or client is a refusal, never a quiet answer.
+    assert_eq!(
+        code(record_recoverable(
+            &path,
+            uuid::Uuid::from_u128(0x362),
+            client()
+        )),
+        "binding-mismatch"
+    );
+    assert_eq!(
+        code(record_recoverable(&path, operation(), ClientId::new(8))),
+        "binding-mismatch"
+    );
+
+    // Partially retired: the backup is gone, so nothing is left to admit.
+    std::fs::remove_file(entry_path(&record, Entry::Backup)).unwrap();
+    assert!(!record_recoverable(&path, operation(), client()).unwrap());
+
+    // Absent: the whole directory is gone.
+    assert!(discard_unclaimed(&path).unwrap().complete());
+    assert!(!record_recoverable(&path, operation(), client()).unwrap());
+    record.hand_off();
+}
+
 #[test]
 fn native_input_authority_turns_false_after_a_newer_authorize() {
     let (_root, mut record) = fresh();

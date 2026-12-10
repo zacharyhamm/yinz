@@ -33,7 +33,8 @@ enum Event {
         named: Option<PathBuf>,
         record: PathBuf,
     },
-    Launched,
+    /// The launch, with the grant the window received for it.
+    Launched(NativeGrant),
     Promoted,
 }
 
@@ -221,7 +222,7 @@ impl Scripted {
                 },
                 ClientRequest::NativeLaunch { grant, .. } => {
                     window.reply(request.token, Ok(ClientReply::Restarting));
-                    let _ = self.events.send(Event::Launched);
+                    let _ = self.events.send(Event::Launched(grant.clone()));
                     window.send(ClientToServerMsg::ClientExited);
                     if plan == Plan::FailExec {
                         self.spawn(Plan::Succeed);
@@ -581,6 +582,36 @@ impl Scenario {
             .expect("scripted window event")
     }
 
+    /// Every replacement client resumed for the native original.
+    fn resumed(&self) -> Vec<ClientId> {
+        let mut replacement = Peer::connect(&self.fixture.socket());
+        replacement
+            .inventory(&self.operation)
+            .clients
+            .into_iter()
+            .filter(|client| {
+                client
+                    .resumed
+                    .as_ref()
+                    .is_some_and(|(op, id)| *op == self.operation && *id == self.native)
+            })
+            .map(|client| client.id)
+            .collect()
+    }
+
+    /// Complete kept the launched original's record, recoverable for `--resume-client`.
+    fn assert_recoverable(&self, record: &Path) {
+        assert!(
+            yinz_client::update::resume::record_recoverable(
+                record,
+                uuid::Uuid::parse_str(&self.operation).unwrap(),
+                self.native,
+            )
+            .unwrap(),
+            "Complete keeps the launched original's recoverable record"
+        );
+    }
+
     /// The replacement's native participant that is not a promoted successor.
     fn reconnected(&self) -> ClientId {
         let mut replacement = Peer::connect(&self.fixture.socket());
@@ -623,17 +654,16 @@ fn full_update_coordinator_replaces_native_window() {
         panic!("expected the prepare phase first");
     };
     assert_eq!(named, None, "the first restart names no record");
-    assert!(matches!(scenario.event(), Event::Launched));
+    assert!(matches!(scenario.event(), Event::Launched(_)));
     assert!(matches!(scenario.event(), Event::Promoted));
     let journal = scenario.journal();
     assert_eq!(journal.phase, crate::live_update::journal::Phase::Complete);
     assert!(journal.restarted_clients.contains(&scenario.native));
     assert!(!journal.restart_required.contains(&scenario.native));
     assert_eq!(journal.native_record(scenario.native), Some(record.clone()));
-    assert!(
-        !record.parent().unwrap().exists(),
-        "Complete discards the unclaimed record"
-    );
+    // The scripted successor never claims or retires the record, exactly the state a
+    // relinquished successor leaves: Complete keeps it for `--resume-client` (#428).
+    scenario.assert_recoverable(&record);
     scenario.assert_healthy(0);
 }
 
@@ -689,13 +719,88 @@ fn native_coordinator_resume_client_recovers_a_native_window() {
         panic!("expected the recovery's prepare phase");
     };
     assert_eq!(named, None, "the refused restart recorded no record");
-    assert!(matches!(scenario.event(), Event::Launched));
+    assert!(matches!(scenario.event(), Event::Launched(_)));
     assert!(matches!(scenario.event(), Event::Promoted));
     let journal = scenario.journal();
     assert_eq!(journal.phase, crate::live_update::journal::Phase::Complete);
     assert!(journal.restarted_clients.contains(&scenario.native));
     assert!(journal.restart_required.is_empty(), "{journal:?}");
-    assert!(!record.parent().unwrap().exists());
+    scenario.assert_recoverable(&record);
+    scenario.assert_healthy(0);
+}
+
+/// The first successor reached readiness, so the update completed, but it never retired its
+/// record (#428). An explicit recovery through a fresh participant window names the kept
+/// record, gets a newer grant from the replacement and waits for a resumed client other than
+/// the stale successor. Only launcher- and coordinator-side facts are asserted, so this holds
+/// for the scripted successor and for a real one.
+#[test]
+fn native_coordinator_resume_client_after_complete_issues_a_newer_grant() {
+    let scenario = Scenario::start(Plan::Succeed);
+    scenario.coordinate(None, false);
+    let Event::Prepared { record, .. } = scenario.event() else {
+        panic!("expected the prepare phase first");
+    };
+    let Event::Launched(first) = scenario.event() else {
+        panic!("expected the first launch");
+    };
+    assert!(matches!(scenario.event(), Event::Promoted));
+    let errors = scenario.journal().errors.len();
+    let stale = scenario.resumed();
+    assert_eq!(stale.len(), 1, "the first successor is resumed");
+    scenario.scripted.spawn(Plan::Succeed);
+    let current = scenario.reconnected();
+    scenario.coordinate(Some((scenario.native, current)), false);
+    let Event::Prepared { named, .. } = scenario.event() else {
+        panic!("expected the recovery's prepare phase");
+    };
+    assert_eq!(
+        named,
+        Some(record.clone()),
+        "the recovery names the kept record"
+    );
+    let Event::Launched(recovery) = scenario.event() else {
+        panic!("expected the recovery's launch");
+    };
+    assert!(
+        recovery.claim.generation > first.claim.generation,
+        "the recovery presents a newer grant: {recovery:?} after {first:?}"
+    );
+    assert!(matches!(scenario.event(), Event::Promoted));
+    let resumed = scenario.resumed();
+    assert!(
+        resumed.iter().any(|id| !stale.contains(id)),
+        "a client other than the stale successor resumed: {resumed:?}"
+    );
+    let journal = scenario.journal();
+    assert_eq!(journal.phase, crate::live_update::journal::Phase::Complete);
+    assert!(journal.restarted_clients.contains(&scenario.native));
+    assert_eq!(journal.errors.len(), errors, "{:?}", journal.errors);
+    scenario.assert_healthy(0);
+}
+
+/// Once a successor retired the record, `--resume-client` reports success without a launch.
+#[test]
+fn native_coordinator_resume_client_after_retire_is_a_no_op() {
+    let scenario = Scenario::start(Plan::Succeed);
+    scenario.coordinate(None, false);
+    let Event::Prepared { record, .. } = scenario.event() else {
+        panic!("expected the prepare phase first");
+    };
+    assert!(matches!(scenario.event(), Event::Launched(_)));
+    assert!(matches!(scenario.event(), Event::Promoted));
+    // The scripted successor holds no claim, so this leaves a successor's retired state.
+    assert!(yinz_client::update::resume::discard_unclaimed(&record)
+        .unwrap()
+        .complete());
+    scenario.coordinate(Some((scenario.native, scenario.native)), false);
+    assert!(
+        scenario.events.try_recv().is_err(),
+        "no prepare or launch follows a retired record"
+    );
+    let journal = scenario.journal();
+    assert_eq!(journal.phase, crate::live_update::journal::Phase::Complete);
+    assert!(journal.restarted_clients.contains(&scenario.native));
     scenario.assert_healthy(0);
 }
 
@@ -706,7 +811,7 @@ fn native_coordinator_failed_exec_then_retry() {
     let Event::Prepared { record, .. } = scenario.event() else {
         panic!("expected the prepare phase");
     };
-    assert!(matches!(scenario.event(), Event::Launched));
+    assert!(matches!(scenario.event(), Event::Launched(_)));
     let journal = scenario.journal();
     assert_eq!(
         journal.phase,
@@ -739,7 +844,7 @@ fn native_coordinator_failed_exec_then_retry() {
         "the retry names the journal's record for reuse"
     );
     assert_eq!(reused, record);
-    assert!(matches!(scenario.event(), Event::Launched));
+    assert!(matches!(scenario.event(), Event::Launched(_)));
     assert!(matches!(scenario.event(), Event::Promoted));
     let journal = scenario.journal();
     assert_eq!(journal.phase, crate::live_update::journal::Phase::Complete);

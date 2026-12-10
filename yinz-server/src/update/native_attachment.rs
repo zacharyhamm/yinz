@@ -636,6 +636,11 @@ impl Attachments {
         if let Some(previous) = slot.current.take() {
             previous.retire();
         }
+        state
+            .write()
+            .to_anyhow()
+            .context("re-arm the native original's restored state")?
+            .rearm_native_restore(&(operation.to_owned(), source));
         slot.generation = generation;
         slot.epoch = Arc::downgrade(&proof.receipt.epoch);
         slot.current = Some(Attempt {

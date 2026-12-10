@@ -353,6 +353,161 @@ fn native_restart_journal_records_default_for_old_journals() {
     );
 }
 
+/// One journal with four native records whose originals' successors all stopped holding
+/// before Complete, the order that timing alone cannot produce reliably (#428).
+struct NativeRecords {
+    _root: tempfile::TempDir,
+    store: Store,
+    operation: uuid::Uuid,
+    records: std::path::PathBuf,
+}
+
+impl NativeRecords {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let operation = uuid::Uuid::new_v4();
+        let store = Store::open(
+            &root.path().join("session"),
+            &root.path().join("data"),
+            &operation.to_string(),
+        )
+        .unwrap();
+        let records = root.path().join("records");
+        yinz_runtime::shared::ensure_secure_dir(&records).unwrap();
+        Self {
+            _root: root,
+            store,
+            operation,
+            records,
+        }
+    }
+
+    /// A record for `original`, launched (`restart_attempted`) or not, pinned to this test
+    /// executable so its own leased input can claim it.
+    fn record(
+        &mut self,
+        original: u32,
+        launched: bool,
+    ) -> (
+        yinz_types::data::ClientId,
+        yinz_client::update::resume::BoundRecord,
+    ) {
+        use yinz_client::update::resume::{BoundRecord, ExecutableIdentity, Executables};
+        let original = yinz_types::data::ClientId::new(original);
+        let running = ExecutableIdentity::current().unwrap();
+        let record = BoundRecord::create_in(
+            &self.records,
+            self.operation,
+            original,
+            Executables {
+                forward: running,
+                rollback: running,
+            },
+            &serde_json::json!({ "original": original.get() }),
+        )
+        .unwrap();
+        self.store.journal.record_native(original, record.path());
+        if launched {
+            self.store.journal.restart_attempted.push(original);
+        }
+        (original, record)
+    }
+
+    /// Authorize, claim and consume the record as a successor does, then let go of it: the
+    /// marker and backup stay, the original is unlinked and nothing is claimed.
+    fn consume(record: &mut yinz_client::update::resume::BoundRecord) {
+        use yinz_client::update::resume::{open_input, Direction};
+        use yinz_types::{session_update::ServerIdentity, update_client::NativeClaim};
+        let ticket = record
+            .authorize(
+                Direction::Forward,
+                &NativeClaim {
+                    attempt: uuid::Uuid::new_v4(),
+                    generation: 1,
+                    destination: ServerIdentity {
+                        server_pid: 1,
+                        server_instance: "destination".into(),
+                    },
+                },
+            )
+            .unwrap();
+        drop(
+            open_input(&record.path(), &ticket)
+                .unwrap()
+                .consume()
+                .unwrap(),
+        );
+    }
+}
+
+fn names(path: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn native_record_complete_keeps_an_unclaimed_unconsumed_original_of_a_launched_client() {
+    let mut journal = NativeRecords::new();
+    let (original, record) = journal.record(4, true);
+    let path = record.hand_off();
+    let before = names(&path);
+    journal.store.phase(Phase::Complete).unwrap();
+    assert_eq!(names(&path), before, "nothing of the record was touched");
+    assert!(
+        yinz_client::update::resume::record_recoverable(&path, journal.operation, original)
+            .unwrap()
+    );
+}
+
+#[test]
+fn native_record_complete_keeps_an_unclaimed_consumed_record() {
+    let mut journal = NativeRecords::new();
+    let (original, mut record) = journal.record(5, true);
+    NativeRecords::consume(&mut record);
+    let path = record.hand_off();
+    assert!(!path.exists(), "the consumed original was unlinked");
+    let before = names(&path);
+    journal.store.phase(Phase::Complete).unwrap();
+    assert_eq!(
+        names(&path),
+        before,
+        "the marker and backup stay for a newer attempt"
+    );
+    assert!(
+        yinz_client::update::resume::record_recoverable(&path, journal.operation, original)
+            .unwrap()
+    );
+}
+
+#[test]
+fn native_record_complete_discards_a_record_whose_original_was_never_launched() {
+    let mut journal = NativeRecords::new();
+    let (_, record) = journal.record(6, false);
+    let path = record.hand_off();
+    journal.store.phase(Phase::Complete).unwrap();
+    assert!(!path.parent().unwrap().exists());
+}
+
+#[test]
+fn native_record_complete_finishes_a_partial_retire() {
+    use yinz_client::update::resume::native_input::BACKUP_FILE;
+    let mut journal = NativeRecords::new();
+    let (_, mut record) = journal.record(7, true);
+    NativeRecords::consume(&mut record);
+    let path = record.hand_off();
+    // The retire removed the backup, then stopped: nothing is left to admit.
+    std::fs::remove_file(path.with_file_name(BACKUP_FILE)).unwrap();
+    journal.store.phase(Phase::Complete).unwrap();
+    assert!(
+        !path.parent().unwrap().exists(),
+        "Complete removes the marker, attempt and directory"
+    );
+}
+
 /// A replacement starts at the size the session had when it froze, not the size its source
 /// server's first client had at startup - which no resize ever updates. Likewise it takes the
 /// file themes the source last held, not any its own startup assets inherited.

@@ -253,3 +253,34 @@ fn native_resume_assets_cannot_fall_through_to_ordinary_attach() {
     });
     assert!(unadmitted_native_resume(&assets));
 }
+
+/// A promoted native original is restored once per grant. Its state stays aside, and only a
+/// newer grant (`--resume-client` recovering an unretired successor, #428) re-arms it. An
+/// ordinary original may attach repeatedly.
+#[test]
+fn promoted_native_restore_is_rearmed_only_by_a_newer_grant() {
+    let mut state = crate::SessionState::new();
+    let native = ("operation".to_owned(), ClientId::from(3));
+    let ordinary = ("operation".to_owned(), ClientId::from(4));
+    for identity in [&native, &ordinary] {
+        state
+            .pending_update_clients
+            .insert(identity.clone(), (Config::default(), InputMode::Locked));
+    }
+    assert!(state.take_update_restore(&ordinary, false).is_some());
+    assert!(state.take_update_restore(&ordinary, false).is_some());
+
+    assert!(state.take_update_restore(&native, true).is_some());
+    assert!(
+        state.take_update_restore(&native, true).is_none(),
+        "the same grant never restores twice"
+    );
+    state.rearm_native_restore(&native);
+    let (_, mode) = state
+        .take_update_restore(&native, true)
+        .expect("a newer grant restores the original again");
+    assert_eq!(mode, InputMode::Locked);
+    assert!(state.take_update_restore(&native, true).is_none());
+    state.rearm_native_restore(&ordinary);
+    assert!(state.take_update_restore(&ordinary, false).is_some());
+}
